@@ -18,7 +18,7 @@ use serde_json::Value;
 
 /// Oxgraft: the best of every coding agent, grafted into one.
 #[derive(Debug, Parser)]
-#[command(name = "oxgraft", version, about, args_conflicts_with_subcommands = true)]
+#[command(name = "oxgraft", version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

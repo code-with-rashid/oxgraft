@@ -119,3 +119,6 @@ otherwise an error explaining how to choose one.
 - **AC28** `run --ephemeral` writes no session file and takes no checkpoints.
 - **AC29** `/commit` never stages untracked files the session didn't create,
   and leaves the index as it was when it fails.
+- **AC30** Shared options (`--model`, `--mode`, `--profile`, …) work before or
+  after the subcommand: `oxgraft --mode read-only run x` equals
+  `oxgraft run --mode read-only x`.

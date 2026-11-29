@@ -136,6 +136,19 @@ fn exit_codes() {
     assert_eq!(ws.oxgraft(&["run", "--json", "--model", &model, "x"]).status.code(), Some(1));
 }
 
+// SPEC-0004 AC30: shared options work before the subcommand too.
+#[test]
+fn shared_options_work_before_the_subcommand() {
+    let ws = Ws::new("global-flags");
+    let model = ws.script(json!([{"text": "hi"}]));
+    let out = ws.oxgraft(&["--model", &model, "--mode", "read-only", "run", "--json", "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let model = ws.script(json!([{"text": "hi"}]));
+    let out = ws.oxgraft(&["--profile", "default", "run", "--model", &model, "-q", "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+}
+
 // Headless runs without --yes decline `ask` actions instead of hanging.
 #[test]
 fn headless_declines_writes_without_yes() {
