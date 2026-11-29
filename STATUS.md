@@ -3,11 +3,11 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-11-25 by the second autonomous session (Claude Code), iterations 53–155._
+_Last updated: 2026-11-29 after merging PR #1 (iterations 78–155) into `main`._
 
-**Branches:** `main` has iterations 1–77 (being tried against a real model by the
-maintainer). Iterations 78–155 are on `next`, in draft PR #1, until that
-feedback is in. Items below marked (next) are only on that branch.
+**Branches:** `main` has iterations 1–155 (PR #1 merged `next` into it on
+2026-11-25). None of it has been tried against a real model yet; the
+maintainer's real-model test is the next step.
 
 ## Current milestone
 
@@ -19,12 +19,12 @@ feedback is in. Items below marked (next) are only on that branch.
   fallbacks, thinking blocks preserved), 10 OpenAI-compatible presets, `mock:`.
   **Streaming** (SSE) for both, with `text_delta` events; retries with backoff
   and `retry-after`. `auto` profile picks the edit format by model family.
-  (next) Adaptive thinking on supporting Claude models; aliases `opus`/`sonnet`/
+  Adaptive thinking on supporting Claude models; aliases `opus`/`sonnet`/
   `haiku`/`fable`; 32k compaction window by default for Ollama and LM Studio.
 - **Tools**: read, write, edit (4 formats, old/new_string, batched `edits`), ls,
   glob, grep, `map` (ranked repo outline), bash (POSIX sh, Git Bash or PowerShell
   on Windows), todo, web_fetch, skill, MCP (stdio), read-only `task` subagent.
-  (next) MCP over Streamable HTTP; `@file` mentions; grep `context`; long shell
+  MCP over Streamable HTTP; `@file` mentions; grep `context`; long shell
   output saved in full to `.oxgraft/outputs/`.
 - **Safety**: workspace path confinement (symlinks included); deny-wins rules with
   per-part shell checks, justifications and self-testing `match`/`not_match`
@@ -34,7 +34,7 @@ feedback is in. Items below marked (next) are only on that branch.
   (`fewer-prompts` profile); OS sandbox profile (fails closed); fail-closed
   pre_tool hooks; trusted-workspace gate for hooks, MCP, rules, model, profile,
   approval mode, verify_command and the repo's own `profiles/`; `@imports`
-  confined to the workspace; web/MCP output fenced as `<untrusted>`. (next)
+  confined to the workspace; web/MCP output fenced as `<untrusted>`.
   "always" scoped to the command prefix (bash) or host (web_fetch); web_fetch
   refuses cloud-metadata and link-local destinations on every redirect hop.
 - **Recovery**: per-turn **checkpoints** in a private repo under the user data dir (captures
@@ -46,7 +46,7 @@ feedback is in. Items below marked (next) are only on that branch.
   strategies, verify_command loop, `run --until <check>`.
 - **CLI**: chat, run (`--json`, `--resume`, `--fork ID@N`, `--until`), init,
   doctor (`--live` sends a real reply and a tool call), sessions, checkpoints,
-  restore, undo, models, strategies, profile. (next) custom commands
+  restore, undo, models, strategies, profile. Custom commands
   (`.agents/commands/*.md`), chat `!command`, `--plan`, `--append-system-prompt`
   and `instructions`, `export` (Markdown), `prune`, `user_prompt`/`stop` hooks,
   `files_changed` event, todo reminder, failure hints, `run --quiet` and
@@ -54,7 +54,7 @@ feedback is in. Items below marked (next) are only on that branch.
   in chat `/compact`, `/mode`, `/model`, `/init`, multi-line `"""` input,
   decline-with-guidance at approval prompts, diff-style edit previews;
   `subagent_model`, `verify_command = "auto"`, whitespace-tolerant `old_string`.
-  (next, 126–155) `run --worktree`, `--output-schema`, `--allow-tool`/`--deny-tool`,
+  `run --worktree`, `--output-schema`, `--allow-tool`/`--deny-tool`,
   `--ephemeral`; chat `/diff`, `/commit`, `/resume`, `/export`, `/cost`, `/agents`;
   background shell commands with `bash_output` (filter, stop; never outlive
   Oxgraft); named subagents from `.agents/agents` / `.claude/agents`;
@@ -79,7 +79,7 @@ feedback is in. Items below marked (next) are only on that branch.
 - goose v1.61.0 and Claude Code v2.1.332 were reviewed from their release notes
   (iterations 122–125): empty/thinking-only replies, terminal control codes,
   named pipes and huge hook output are now handled.
-- **A second independent review (iterations 77–97, on `next`) found 12 problems;
+- **A second independent review (iterations 77–97) found 12 problems;
   all are fixed** (iterations 98–101). The serious ones: URL hosts were parsed
   differently from the HTTP client (`https://evil.com\@docs.rs/`), which could
   bypass the metadata guard and per-host "always"; "always" for a harmless bash
