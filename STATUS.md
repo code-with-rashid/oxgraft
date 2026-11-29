@@ -5,10 +5,10 @@ Keep it short: current truth, not history (history is in git and `learning/`).
 
 _Last updated: 2026-11-29: user docs with diagrams (`docs/`), iteration 156._
 
-**Branches:** `main` has iterations 1–155 (PR #1 merged `next` into it on
-2026-11-25). None of it has been tried against a real model yet; the
-maintainer's real-model test is the next step. Branch `docs-visual` adds the
-user docs and iteration 156.
+**Branches:** `main` has iterations 1–156 (PR #1 merged `next` on
+2026-11-25; PR #2 merged the user docs and iteration 156 on 2026-11-29).
+None of it has been tried against a real model yet; the maintainer's
+real-model test is the next step.
 
 **Docs:** `docs/README.md` is the entry point: getting started, a no-key
 tutorial with the `mock:` model, six concept pages with Mermaid diagrams
