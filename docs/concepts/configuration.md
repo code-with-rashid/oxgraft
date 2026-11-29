@@ -1,0 +1,90 @@
+# Configuration
+
+Settings come from five places. Later layers override earlier ones, so a
+flag always beats a file.
+
+```mermaid
+flowchart BT
+    d["<b>1 · Built-in defaults</b><br/>profile auto · mode suggest · 50 turns"]
+    u["<b>2 · User config</b><br/>~/.config/oxgraft/config.toml<br/>(Windows: %APPDATA%\oxgraft\config.toml)"]
+    w["<b>3 · Workspace config</b><br/>.oxgraft/config.toml, .mcp.json<br/>⚠ partly ignored until trusted"]
+    e["<b>4 · Environment</b><br/>OXGRAFT_MODEL, OXGRAFT_APPROVAL_MODE, …"]
+    f["<b>5 · Flags</b><br/>--model, --mode, --profile, …"]
+    d --> u --> w --> e --> f
+```
+
+`oxgraft config` prints the settings in effect in the current directory,
+after every layer, and whether the workspace is trusted. Start there when
+something doesn't apply.
+
+## How layers combine
+
+| Kind of setting | Rule |
+|---|---|
+| Single values (`model`, `profile`, `max_turns`, …) | the highest layer that sets it wins |
+| `instructions` | added up across layers |
+| `[[rules]]`, `[[hooks]]`, `[mcp_servers]` | user's first, then the workspace's (if trusted); flags `--allow-tool` / `--deny-tool` come last |
+| `trusted_workspaces` | read from the user config only |
+
+Rules are not "last file wins": all of them apply, any matching deny wins,
+otherwise the last matching rule decides. See [Safety](safety.md).
+
+## Trust changes what a workspace may set
+
+A cloned repository could otherwise pick a model that sends your code
+somewhere, turn on `full-auto`, or register a hook that runs on every tool
+call. So until you list it in `trusted_workspaces`, these workspace settings
+are ignored (with a one-line notice each):
+
+`model` · `profile` · `approval_mode` · `rules` · `hooks` · `mcp_servers` ·
+`.mcp.json` · `verify_command` · `instructions` · `subagent_model` ·
+`profiles/*.toml` · named subagents.
+
+```toml
+# ~/.config/oxgraft/config.toml (user config)
+trusted_workspaces = ["/home/me/code/my-repo"]
+```
+
+Worktrees that Oxgraft creates under a trusted repository's
+`.oxgraft/worktrees/` are trusted too.
+
+## "Why didn't my setting apply?"
+
+| You see | Likely reason |
+|---|---|
+| ``ignoring `approval_mode = "full-auto"` in …/.oxgraft/config.toml: workspace not trusted`` | add the repo to `trusted_workspaces` in your user config |
+| `approval_mode = "auto-edit"` is in your config but edits still ask | `OXGRAFT_APPROVAL_MODE` or `--mode` overrides it, or an `ask` rule of yours matches later; check `oxgraft config` |
+| `--allow-tool bash` still asks for `rm -rf build` | risk rails ask every time, whatever the rules |
+| An allow rule never fires | a deny rule matches too, and deny wins; or a later rule matches the same thing |
+| ``rule `bash cargo *`: example `cargo test` is listed under `match` but the pattern does not match it`` | a rule's `match` / `not_match` self-test failed; fix the pattern |
+| Hooks or MCP servers from the repo don't run | the workspace isn't trusted |
+| `verify_command = "auto"` does nothing | `auto` works only in trusted workspaces |
+
+## A typical setup
+
+```toml
+# ~/.config/oxgraft/config.toml
+model = "anthropic/claude-opus-5-5"   # or: ollama/qwen3, openai/<model>, ...
+subagent_model = "haiku"              # cheaper model for read-only helpers
+trusted_workspaces = ["/home/me/code/my-repo"]
+
+[[rules]]
+tool = "bash"
+resource = "cargo *"
+decision = "allow"
+match = ["cargo test", "cargo clippy --all-targets"]
+```
+
+```toml
+# my-repo/.oxgraft/config.toml (applies once the repo is trusted)
+verify_command = "cargo test -q"
+instructions = "Run cargo fmt before finishing."
+
+[[hooks]]
+event = "post_tool"
+tools = ["edit", "write"]
+command = "cargo fmt --all"
+```
+
+The full list of keys, hooks and MCP options is in the
+[usage reference](../usage.md#configure).

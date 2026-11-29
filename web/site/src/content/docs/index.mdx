@@ -5,9 +5,15 @@ template: splash
 hero:
   tagline: A Rust coding-agent harness that keeps learning from every open source harness, adopting their strengths, avoiding their limitations, and proving each change with evidence.
   actions:
+    - text: Get started
+      link: /start/getting-started/
+      icon: right-arrow
+    - text: How it works
+      link: /concepts/how-it-works/
+      variant: secondary
     - text: How Oxgraft learns
       link: /learning/
-      icon: right-arrow
+      variant: secondary
     - text: GitHub
       link: https://github.com/code-with-rashid/oxgraft
       icon: external
@@ -15,6 +21,12 @@ hero:
 ---
 
 import { Card, CardGrid } from "@astrojs/starlight/components";
+
+## One run at a glance
+
+![One Oxgraft run: your task goes to the model, its tool calls pass the safety checks (or ask you), tools run, results go back, and every changing turn is checkpointed](/images/overview.svg)
+
+## How it is built
 
 <CardGrid>
   <Card title="Rootstock" icon="setting">

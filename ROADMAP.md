@@ -60,6 +60,13 @@ Still open (new): parallel read-only tool calls within a turn; a live "thinking"
 indicator in the terminal; switching model or mode inside chat; Bedrock and
 Vertex; image input.
 
+## Docs
+
+- [x] User docs with diagrams: getting started, no-key tutorial, concepts, headless reference
+- [x] Docs site renders `docs/` with Mermaid and working cross-links
+- [ ] Publish the docs site (GitHub Pages or similar)
+- [ ] Terminal recordings (asciinema or SVG) of approvals, undo and `--json`
+
 ## M4: Evidence
 
 - [ ] agentic-arena adapter for oxgraft (headless JSONL)

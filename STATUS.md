@@ -3,11 +3,18 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-11-29 after merging PR #1 (iterations 78–155) into `main`._
+_Last updated: 2026-11-29: user docs with diagrams (`docs/`), iteration 156._
 
 **Branches:** `main` has iterations 1–155 (PR #1 merged `next` into it on
 2026-11-25). None of it has been tried against a real model yet; the
-maintainer's real-model test is the next step.
+maintainer's real-model test is the next step. Branch `docs-visual` adds the
+user docs and iteration 156.
+
+**Docs:** `docs/README.md` is the entry point: getting started, a no-key
+tutorial with the `mock:` model, six concept pages with Mermaid diagrams
+(how it works, safety, sessions/undo, configuration, subagents, seams), and
+a headless reference. Diagrams were checked against the code; the docs site
+renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Current milestone
 
@@ -61,7 +68,7 @@ maintainer's real-model test is the next step.
   `AGENTS.local.md` / `CLAUDE.local.md`; JSON/TOML syntax notes after edits;
   `read` on a directory lists it; `doctor` reports named agents.
 - **Learning**: 16 of 17 watched harnesses reviewed at pinned tags (Roo Code is
-  archived); 109 graft records; 155 logged iterations; specs SPEC-0001..0006;
+  archived); 109 graft records; 156 logged iterations; specs SPEC-0001..0006;
   ADRs 0001–0007.
 
 ## Not verified
@@ -113,6 +120,9 @@ maintainer's real-model test is the next step.
    read-only tool calls, image input.
 
 ## Known problems
+
+- The `context` seam (`pinned_then_in_order`) is selected by every profile but
+  never consulted by the agent loop; compaction is the only context management.
 
 - Checkpoints restore removes files that became tracked after `.gitignore`
   changed; the pre-restore checkpoint keeps them recoverable.

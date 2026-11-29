@@ -1,5 +1,9 @@
 # Using Oxgraft
 
+The reference: every command, flag and config key. New here? Start with
+[Getting started](getting-started.md); for the ideas behind it, see
+[How it works](concepts/how-it-works.md).
+
 ## Install
 
 From source (Rust 1.88+):
@@ -35,7 +39,6 @@ Short names work for Anthropic's current models: `--model opus`, `sonnet`,
   prompts (Oxgraft's instructions and tool list come first):
   `OLLAMA_CONTEXT_LENGTH=32768 ollama serve`.
 - Use a model that supports tool calling; `oxgraft doctor --live` checks.
-oxgraft config                            # settings in effect here, after every layer, and why
 - For local providers Oxgraft assumes a 32k window and compacts the context
   before it fills up; set `context_window` if your server uses another size.
 
@@ -61,6 +64,7 @@ oxgraft undo                              # restore files changed by the latest 
 oxgraft checkpoints                       # workspace snapshots of the latest session, one per changing turn
 oxgraft restore 2                         # put the workspace back to checkpoint 2 (undoable)
 oxgraft diff                              # everything the latest session changed, as a patch
+oxgraft config                            # settings in effect here, after every layer
 oxgraft --profile sandboxed run "…"       # shell commands confined to the workspace, offline
 oxgraft --mode read-only run "explain the auth flow"   # no edits or commands at all
 oxgraft run --plan "migrate to the new API"     # read-only; ends with a plan. Then: oxgraft run --resume last "go ahead"
@@ -78,23 +82,14 @@ Exit codes: `0` done, `1` provider or internal failure, `2` usage/config error,
 
 ### Headless events (`--json`)
 
-One JSON object per line, each with a `type` (protocol version 1; new event
-types and optional fields may be added, so ignore what you don't know):
-
-| type | meaning |
-|---|---|
-| `session_started` | protocol version, profile, session id, model |
-| `strategy_selected` | one per seam: which strategy the profile picked |
-| `turn_started` | a request to the model is going out (`turn`) |
-| `text_delta` | streamed assistant text; the full text follows in `message` |
-| `message` | a complete assistant reply |
-| `tool_call` / `tool_result` | a tool call and its result (`ok`, `output`) |
-| `approval_requested` / `approval_resolved` | an `ask` decision (`risk` set for risky commands) |
-| `retrying` / `warning` | provider retries; anything worth knowing |
-| `files_changed` | files the run changed (from its checkpoints) |
-| `session_finished` | `ok`, `reason`, `turns`, token counts; always last |
+One JSON object per line (protocol version 1). The event list, a sequence
+diagram, exit codes and scripting recipes are in [Headless runs](headless.md).
 
 ## Configure
+
+How the layers combine and what an untrusted workspace may set:
+[Configuration](concepts/configuration.md).
+
 
 `~/.config/oxgraft/config.toml` (Windows: `%APPDATA%\oxgraft\config.toml`), or
 `.oxgraft/config.toml` in a workspace. Flags and `OXGRAFT_*` env vars override files.
@@ -141,6 +136,9 @@ cloned repository can't change which model you talk to or what runs without
 asking until you add it to `trusted_workspaces`.
 
 ### Approval rules
+
+The full decision order, as a flowchart: [Safety model](concepts/safety.md).
+
 
 Rules are added after the built-in ones (read-only tools allowed; edit, write
 and bash ask; `*.env` denied). `*` matches any text. Any matching `deny` wins;

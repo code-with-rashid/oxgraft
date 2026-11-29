@@ -1,0 +1,113 @@
+# How Oxgraft works
+
+Oxgraft runs a loop: it sends your task to a model, the model asks for tools,
+Oxgraft checks and runs them, sends the results back, and repeats until the
+model gives a final answer that passes every check you asked for.
+
+```mermaid
+flowchart TD
+    you(["You: a task"]) --> prompt["Build the request<br/>system prompt, instructions,<br/>tools, history"]
+    prompt --> model{{"Model"}}
+    model -- "tool calls" --> check["Check each call<br/>rules, risk rails,<br/>approval"]
+    check -- "allowed" --> run["Run the tool<br/>inside the workspace"]
+    check -- "ask" --> ask(["You: y / n / always"])
+    ask --> run
+    check -- "denied" --> results
+    run --> results["Results go back<br/>to the model"]
+    results --> snap[("Checkpoint<br/>after changing turns")]
+    snap --> prompt
+    model -- "final answer" --> finish{"Finish checks<br/>--until, schema,<br/>stop hooks"}
+    finish -- "fail: feedback" --> prompt
+    finish -- "pass" --> done(["Answer + change summary"])
+```
+
+Every arrow above is also an event in the [JSONL stream](../headless.md), so
+scripts see exactly what a person sees in the terminal.
+
+## One run, step by step
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor You
+    participant CLI as oxgraft (CLI)
+    participant Core as Agent loop (core)
+    participant Model
+    participant Tools
+    You->>CLI: oxgraft run "fix the failing test"
+    CLI->>CLI: resolve config, profile, trust
+    CLI->>Core: task + toolkit + approver
+    Core->>Core: start checkpoint, user_prompt hook
+    loop each turn (up to max_turns)
+        Core->>Model: system prompt + history + tool specs
+        Model-->>Core: text (streamed) + tool calls
+        Core->>Core: loop guard, pre_tool hook, approval
+        Core->>Tools: run allowed calls
+        Tools-->>Core: results
+        Core->>Core: verify_command after edits, checkpoint
+    end
+    Model-->>Core: final answer
+    Core->>Core: --until check, stop hooks
+    Core-->>CLI: session_finished
+    CLI-->>You: answer, files changed, how to undo
+```
+
+1. **Configuration.** The CLI merges defaults, your user config, the
+   workspace config (only the parts allowed for its trust level), environment
+   variables and flags. See [Configuration](configuration.md).
+2. **System prompt.** Base instructions, the environment (workspace, OS,
+   date), a short git summary, and the project's instruction files
+   (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`,
+   then `AGENTS.local.md` / `CLAUDE.local.md`).
+3. **`@mentions`** in your task attach workspace files, unless a rule denies
+   reading them.
+4. **Turns.** Each turn is one model request. Replies stream as they are
+   written. Provider errors are retried with backoff (6 attempts, honouring
+   `retry-after`).
+5. **Tool calls** pass through the [safety pipeline](safety.md) one by one.
+   A call that names an unknown tool or has broken JSON is sent back to the
+   model privately (up to twice) instead of polluting the history.
+6. **After a turn that changed something**, `verify_command` runs (if set)
+   and a [checkpoint](sessions-and-undo.md) is taken.
+7. **A final answer** must pass the finish checks: `--output-schema`,
+   `--until "<command>"` and `stop` hooks. A failure goes back to the model
+   as feedback, up to 3 times each.
+
+## Guards that keep long runs sane
+
+| Guard | What it does | Limit |
+|---|---|---|
+| Max turns | stops the run | `max_turns`, default 50 |
+| Token budget | stops the run | `max_session_tokens` |
+| Calls per turn | extra calls fail | 32 |
+| Loop guard | blocks a repeated identical call | 4th in a row |
+| Mistake breaker | nudges, then stops | 6 / 12 consecutive errors |
+| Read before edit | refuses edits to files the model hasn't read, or that changed since | always |
+| Compaction | replaces history with a handover summary | 80% of `context_window` |
+| Ctrl-C | interrupts the turn and any running command; twice quits | always |
+
+A stopped run exits with code `3`, so scripts can tell "gave up" from "failed".
+
+## How the code is organised
+
+```mermaid
+flowchart TB
+    cli["<b>oxgraft-cli</b><br/>the binary: config, trust,<br/>approvals UI, chat, wiring"]
+    core["<b>oxgraft-core</b><br/>agent loop, sessions,<br/>checkpoints, hooks, prompt"]
+    seams["<b>oxgraft-seams</b><br/>traits: Provider, Tool,<br/>EditFormat, Approval, Sandbox"]
+    strategies["<b>oxgraft-strategies</b><br/>interchangeable answers<br/>to each seam"]
+    providers["<b>oxgraft-providers</b><br/>Anthropic, OpenAI-compatible,<br/>mock"]
+    tools["<b>oxgraft-tools</b><br/>read, edit, bash, grep, map,<br/>MCP, skills, OS sandbox"]
+    protocol["<b>oxgraft-protocol</b><br/>versioned JSONL events"]
+    cli --> core & strategies & providers & tools & protocol
+    core --> seams & protocol
+    strategies --> seams
+    providers --> seams
+    tools --> seams
+```
+
+The rule that shapes everything: **core never depends on strategies,
+providers or tools**. It only knows the seams; the CLI injects the
+implementations. That is what lets a profile swap the edit format or the
+approval policy without touching the loop. See
+[Seams and strategies](seams-and-strategies.md).

@@ -1,0 +1,122 @@
+# Headless runs
+
+`oxgraft run` works without a person: in CI, from scripts, or driven by
+another program. Three output styles:
+
+| You want | Use |
+|---|---|
+| Everything that happens, machine-readable | `--json` (one event per line) |
+| Only the final answer | `-q` / `--quiet` (plus `--output-last-message FILE`) |
+| A structured answer | `-q --output-schema schema.json` (prints compact JSON matching it) |
+
+Without a terminal there is nobody to answer prompts, so `ask` actions are
+**declined** unless you pass `--yes` (deny rules still apply) or a mode such
+as `--mode auto-edit`.
+
+## The event stream
+
+```mermaid
+sequenceDiagram
+    participant S as your script
+    participant O as oxgraft run --json
+    O-->>S: session_started {protocol: 1, session_id, model}
+    O-->>S: strategy_selected × 4 (one per seam)
+    loop every turn
+        O-->>S: turn_started {turn}
+        O-->>S: text_delta … (while streaming)
+        O-->>S: message {role, text}
+        opt tool calls
+            O-->>S: tool_call {id, tool, input}
+            opt needs approval
+                O-->>S: approval_requested {id, tool, resource, risk?}
+                O-->>S: approval_resolved {id, decision}
+            end
+            O-->>S: tool_result {id, ok, output}
+        end
+    end
+    O-->>S: files_changed {files}
+    O-->>S: session_finished {ok, reason?, turns, tokens}
+    Note over S,O: retrying and warning can appear anywhere
+```
+
+| `type` | Fields | Meaning |
+|---|---|---|
+| `session_started` | `protocol`, `profile`, `session_id`, `model` | always first |
+| `strategy_selected` | `seam`, `strategy` | which strategy the profile picked |
+| `turn_started` | `turn` | a model request is going out |
+| `text_delta` | `text` | streamed text; the full reply follows in `message` |
+| `message` | `role`, `text` | a complete assistant reply |
+| `tool_call` | `id`, `tool`, `input` | the model asked for a tool |
+| `approval_requested` | `id`, `tool`, `resource`, `risk` | an `ask` decision; `risk` is set when a risk rail fired |
+| `approval_resolved` | `id`, `decision` | `allow`, `deny` or `ask_declined` |
+| `tool_result` | `id`, `ok`, `output` | what the model will see |
+| `retrying` | `attempt`, `wait_ms`, `message` | a provider error is being retried |
+| `warning` | `message` | anything worth knowing (ignored settings, compaction, repairs) |
+| `files_changed` | `files` | files the run changed, from its checkpoints |
+| `session_finished` | `ok`, `reason`, `turns`, `input_tokens`, `output_tokens` | always last |
+
+Protocol version 1. New event types and optional fields may be added;
+existing ones are never removed or renamed without bumping `protocol`.
+Ignore what you don't recognise.
+
+## Exit codes
+
+| Code | Meaning | Typical cause |
+|---|---|---|
+| `0` | done | the model finished and every finish check passed |
+| `1` | failed | provider error after retries, bad credentials, internal error |
+| `2` | usage or config error | unknown flag, bad model string, a rule's self-test failed |
+| `3` | stopped by a guard | max turns, token budget, refusal, mistake breaker, interrupt |
+| `130` | interrupted twice | second Ctrl-C |
+
+## Recipes
+
+Fail a CI job unless the tests pass at the end:
+
+```sh
+oxgraft run --mode full-auto --until "cargo test" "fix the failing tests"
+```
+
+Changed files, for a follow-up step:
+
+```sh
+oxgraft run --json --yes "…" | jq -r 'select(.type=="files_changed") | .files[]'
+```
+
+Total tokens of a run:
+
+```sh
+oxgraft run --json --yes "…" | jq 'select(.type=="session_finished") | .input_tokens + .output_tokens'
+```
+
+A summary into a file:
+
+```sh
+oxgraft run -q --mode read-only "summarise the changes since v1.2 for the changelog" > notes.md
+```
+
+Structured output:
+
+```sh
+cat > schema.json <<'EOF'
+{"type": "object", "required": ["risk", "files"],
+ "properties": {"risk": {"enum": ["low", "medium", "high"]},
+                "files": {"type": "array", "items": {"type": "string"}}}}
+EOF
+oxgraft run -q --mode read-only --output-schema schema.json "assess the risk of the diff on this branch"
+```
+
+Try changes on a branch without touching your checkout:
+
+```sh
+oxgraft run --worktree --mode auto-edit "try the refactor"   # prints the branch to merge
+```
+
+Run without leaving anything behind:
+
+```sh
+oxgraft run --ephemeral -q --mode read-only "what does this repo do?"
+```
+
+To see a full stream without an API key, use the
+[scripted model](try-without-a-key.md#5-the-same-run-for-scripts).

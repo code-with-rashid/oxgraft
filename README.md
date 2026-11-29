@@ -8,6 +8,8 @@ behaviour, Gemini CLI, goose, Aider, Cline, Pi, OpenHands, SWE-agent and more),
 **grafts in their best ideas, avoids their limitations, and records the
 evidence for each change.**
 
+![One Oxgraft run: your task goes to the model, its tool calls pass the safety checks (or ask you), tools run, results go back, and each changing turn is checkpointed](docs/images/overview.svg)
+
 - **Any model.** Anthropic (native API, prompt caching, refusal fallbacks), OpenAI,
   OpenRouter, DeepSeek, Groq, Gemini, xAI, Mistral, Ollama, LM Studio, or any
   OpenAI-compatible server. Replies stream as they are written.
@@ -42,7 +44,15 @@ oxgraft                                 # interactive
 oxgraft run "add a --verbose flag and test it"
 ```
 
-Full guide: [docs/usage.md](docs/usage.md).
+No API key yet? [Try it with the scripted model](docs/try-without-a-key.md).
+
+## Documentation
+
+| | |
+|---|---|
+| **Start** | [Getting started](docs/getting-started.md) · [Try it without a key](docs/try-without-a-key.md) |
+| **Concepts** (with diagrams) | [How it works](docs/concepts/how-it-works.md) · [Safety model](docs/concepts/safety.md) · [Sessions, checkpoints and undo](docs/concepts/sessions-and-undo.md) · [Configuration](docs/concepts/configuration.md) · [Subagents](docs/concepts/subagents.md) · [Seams and strategies](docs/concepts/seams-and-strategies.md) |
+| **Reference** | [Usage](docs/usage.md) · [Headless runs and events](docs/headless.md) · [Architecture decisions](docs/adr/) |
 
 ## How it learns
 
