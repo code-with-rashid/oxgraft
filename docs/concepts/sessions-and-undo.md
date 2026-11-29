@@ -1,0 +1,88 @@
+# Sessions, checkpoints and undo
+
+Every run is a **session**: its history is saved as it goes, so it can be
+resumed, forked, exported or undone, and a crash loses at most the turn in
+flight.
+
+## Checkpoints
+
+After every turn that could have changed files (any tool other than read,
+search and planning tools), Oxgraft snapshots the **whole workspace** into a
+private git repository in your data directory. It never touches your own
+`.git`, your index or your branches, and it captures changes made by shell
+commands too, not just by the edit tools.
+
+```mermaid
+gitGraph
+    commit id: "0 start"
+    commit id: "1 turn 2 (edit)"
+    commit id: "2 turn 4 (bash: npm i)"
+    commit id: "3 turn 5 (edit)"
+    commit id: "4 pre-restore" type: HIGHLIGHT
+```
+
+Above: after turn 5 you run `oxgraft restore 1`. Oxgraft first saves the
+current state as checkpoint 4, *pre-restore*, then puts the workspace back to
+checkpoint 1. Changed your mind? `oxgraft restore 4` brings it all back.
+
+```text
+$ oxgraft checkpoints
+checkpoints of session 20261129-145822-6eab (restore with: oxgraft restore N --session 20261129-145822-6eab):
+    0  start      fc1abf75b4
+    1  turn 2     eb533eadb4  1 file changed, 3 insertions(+), 1 deletion(-)
+```
+
+Where they live: `OXGRAFT_DATA_DIR`, else `~/.local/share/oxgraft`
+(Linux), `~/Library/Application Support/oxgraft` (macOS) or
+`%LOCALAPPDATA%\oxgraft` (Windows), under `checkpoints/`. Ignored files
+(per `.gitignore`) are not captured or touched. Turn checkpoints off with
+`checkpoints = false`; `run --ephemeral` takes none.
+
+## Restore or undo?
+
+| | `oxgraft restore N` | `oxgraft undo` |
+|---|---|---|
+| Scope | the whole workspace, back to checkpoint N | only files the edit/write tools changed |
+| Catches shell changes (`npm i`, `sed -i`, generated files) | yes | no |
+| Granularity | any turn | the whole session |
+| Can itself be undone | yes (pre-restore checkpoint) | no |
+| Needs git installed | yes | no |
+| In chat | `/checkpoints`, `/restore N` | `/undo` |
+
+Use `restore` by default. `undo` exists for machines without git and for
+sessions recorded with checkpoints off.
+
+Neither can undo effects **outside** the workspace: a pushed commit, an API
+call, a database migration. That is what approvals are for.
+
+## Resume, fork, export
+
+```mermaid
+flowchart LR
+    s1["Session A<br/>msg 1 · 2 · 3 · 4 · 5 · 6"]
+    s1 -- "run --resume A" --> s1b["Session A continues<br/>msg 1…6 · 7 · 8"]
+    s1 -- "run --fork A@4" --> s2["Session B (new)<br/>msg 1…4 · 5' · 6'"]
+    s1 -- "export A" --> md["A.md<br/>Markdown transcript"]
+```
+
+| Command | What it does |
+|---|---|
+| `oxgraft sessions` | list this workspace's sessions (`--json` for scripts) |
+| `oxgraft run --resume last "…"` | continue the latest session with a new message |
+| `oxgraft run --fork ID@N "…"` | new session from the first N messages of another; the original is untouched |
+| `oxgraft export -o run.md` | the latest session as a readable transcript |
+| `oxgraft diff` | everything the latest session changed, as a patch |
+| `oxgraft prune --keep 20` | delete older sessions and their backups |
+| `oxgraft run --ephemeral "…"` | save nothing: no session file, no checkpoints |
+| `oxgraft run --worktree "…"` | run on a new branch in `.oxgraft/worktrees/`; your checkout stays untouched |
+
+Sessions are JSON files in `.oxgraft/sessions/`. If a run was killed
+mid-turn, the next resume repairs the history (closing tool calls that never
+got a result) and says so.
+
+## Long sessions: compaction
+
+When a request uses more than 80% of the model's context window, Oxgraft asks
+the model for a handover summary and replaces the history with the task plus
+that summary. Nothing is edited in place: the history is append-only until
+it is replaced as a whole. In chat, `/compact` does this on demand.

@@ -5,6 +5,10 @@ dist/
 web/site/src/content/docs/guides/
 web/site/src/content/docs/learning/
 web/site/src/content/docs/adr/
+web/site/src/content/docs/start/
+web/site/src/content/docs/concepts/
+web/site/src/content/docs/reference/
+web/site/public/images/
 packaging/pypi/dist/
 *.env
 .env*

@@ -1,0 +1,131 @@
+# Safety model
+
+Oxgraft assumes the model will sometimes be wrong, and that a repository you
+just cloned may be hostile. Safety comes in layers, and each layer **fails
+closed**: if it can't be enforced, the action is refused rather than run
+unprotected.
+
+```mermaid
+flowchart TB
+    subgraph atstart["When Oxgraft starts"]
+        trust["<b>Trust gate</b><br/>an untrusted repo can't run hooks or MCP servers,<br/>add rules, or pick your model, profile or mode"]
+        selftest["<b>Rule self-tests</b><br/>a rule whose match / not_match examples fail<br/>stops Oxgraft from starting"]
+    end
+    subgraph percall["For every tool call"]
+        guard["Loop guard · pre_tool hooks · read-before-edit"]
+        rules["<b>Rules</b>: deny wins, else last match<br/>(built-ins → mode → your config → flags)"]
+        rails["<b>Risk rails</b>: pipe-to-shell, rm -rf,<br/>raw disk, mkfs, sudo → always ask"]
+        protected["<b>Protected paths</b>: .git, CI, agent config → always ask"]
+        human["<b>You</b>: y / n / always / say what to do instead"]
+    end
+    subgraph atrun["While the tool runs"]
+        confine["<b>Path confinement</b>: file tools stay in the workspace,<br/>symlinks included"]
+        sandbox["<b>OS sandbox</b> (optional): bubblewrap / Seatbelt,<br/>no network, writes only to the workspace"]
+        env["<b>Secret scrubbing</b>: KEY, TOKEN, SECRET… env vars hidden"]
+        fence["<b>Untrusted fencing</b>: web and MCP output marked as data"]
+    end
+    atstart --> percall --> atrun
+```
+
+## How one tool call is decided
+
+```mermaid
+flowchart TD
+    start(["Model asks to run a tool"]) --> hook{"pre_tool hook?"}
+    hook -- "exit 2 or error" --> deny
+    hook -- "ok / none" --> stale{"edit/write on a file<br/>not read, or changed<br/>since?"}
+    stale -- "yes" --> err(["Error back to model:<br/>read it first"])
+    stale -- "no" --> anydeny{"Any matching<br/>deny rule?"}
+    anydeny -- "yes" --> deny(["Denied<br/>(justification sent<br/>to the model)"])
+    anydeny -- "no" --> last["Decision of the<br/>last matching rule"]
+    last --> shell{"bash?"}
+    shell -- "yes" --> parts["Split on && || ; | newlines<br/>decide each part, worst wins<br/>$(...) or backticks: allow→ask"]
+    parts --> rail{"Risk rail hit?"}
+    rail -- "yes" --> fresh["ask, and 'always' is ignored"]
+    rail -- "no" --> prot
+    shell -- "no" --> prot{"Protected path?"}
+    prot -- "yes" --> askp["at least ask"]
+    prot -- "no" --> always{"Ask, but you said<br/>'always' earlier?"}
+    always -- "yes" --> allow
+    always -- "no" --> decide{"allow / ask"}
+    askp --> askq
+    fresh --> askq
+    decide -- "ask" --> askq(["Prompt you"])
+    decide -- "allow" --> allow(["Run it"])
+    askq -- "y / always" --> allow
+    askq -- "n / guidance" --> declined(["Declined: model told<br/>not to retry"])
+```
+
+Two things to notice:
+
+- **A deny always wins.** No mode, flag or "always" answer turns a deny into
+  an allow. The built-in deny is reading or writing `*.env`.
+- **Some commands always ask.** The risk rails apply even in `full-auto` and
+  after you answered "always": downloads piped into a shell, forced
+  recursive deletes, raw disk writes, `mkfs`, and `sudo`/`doas`/`su`.
+
+## Approval modes
+
+A mode is a set of rules added after the built-ins, so your own rules and
+`--allow-tool` / `--deny-tool` still apply on top.
+
+| Mode | Read & search | Edit & write | Shell | `web_fetch` | MCP tools |
+|---|---|---|---|---|---|
+| `read-only` (and `--plan`) | ✅ | ⛔ | ⛔ | ❓ ask | ⛔ |
+| `suggest` (default) | ✅ | ❓ ask | ❓ ask | ❓ ask | ❓ ask |
+| `auto-edit` | ✅ | ✅ | ❓ ask | ❓ ask | ❓ ask |
+| `full-auto` | ✅ | ✅ | ✅ | ❓ ask | ❓ ask |
+
+✅ runs without asking · ❓ asks you · ⛔ refused. Anything with no rule asks.
+
+In every mode, edits to `.git/`, `.github/workflows/`, `.oxgraft/`,
+`.agents/`, `.claude/`, `.gemini/`, `.mcp.json`, `AGENTS.md`, `CLAUDE.md` and
+`GEMINI.md` ask first, and risky shell commands ask every time.
+
+## What "always" covers
+
+"Always" is remembered for the current run only, and is deliberately narrow:
+
+| Tool | "always" means |
+|---|---|
+| `bash` | this command prefix (`cargo test`, `git status`); commands with wrappers or `$(...)` get no "always", only "yes" |
+| `web_fetch` | this host |
+| anything else | this tool |
+
+## Trusted workspaces
+
+A repository is untrusted until you add it to `trusted_workspaces` in your
+**user** config. Until then Oxgraft reads its instruction files and skills,
+but ignores everything that could run code or change what you agreed to:
+
+| From the repository | Untrusted | Trusted |
+|---|---|---|
+| `AGENTS.md`, `CLAUDE.md`, skills, custom commands | read | read |
+| `hooks`, `mcp_servers`, `.mcp.json` | ignored | used |
+| `rules`, `approval_mode` | ignored | used |
+| `model`, `profile`, `profiles/*.toml` | ignored | used |
+| `verify_command`, `instructions`, `subagent_model` | ignored | used |
+| named subagents in `.agents/agents/` | ignored | used |
+| `trusted_workspaces` | always ignored | always ignored |
+
+Oxgraft prints one line per ignored setting, so nothing is silently dropped.
+`oxgraft doctor` shows the trust state.
+
+## The OS sandbox
+
+Rules decide *whether* a command runs; the sandbox limits *what it can do*
+once it runs. The `sandboxed` profile runs shell commands under bubblewrap
+(Linux) or Seatbelt (macOS) with no network and writes only inside the
+workspace. If the sandbox tool is missing, the command is refused, not run
+unconfined. On Windows there is no OS sandbox yet; use `read-only` or
+`suggest` there, or run inside a container with the `ci` profile.
+
+## Limits worth knowing
+
+- Checkpoints undo file changes, not side effects outside the workspace
+  (a `git push`, an API call, a database write).
+- Secret scrubbing hides variables from a command's environment; on Linux a
+  command could still read Oxgraft's own environment through `/proc` unless
+  it runs in the `sandboxed` profile.
+- Rules match text. They are a seatbelt for mistakes, not a sandbox against a
+  determined attacker; use the OS sandbox for that.
