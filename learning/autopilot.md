@@ -51,12 +51,12 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (213) raised max_tokens can 400 and fail the run
   - [x] (214) compaction accepts a reply with a tool call as the summary
 - [x] Independent review of iterations 200–221: 4 serious, 4 correctness, 7 minor findings (fixes in flight as iterations 228–241):
-  - [ ] (228) renaming `.github` escapes the read-only `.github/workflows` (bwrap and Seatbelt)
+  - [x] (228) renaming `.github` escapes the read-only `.github/workflows` (bwrap and Seatbelt)
   - [ ] (229) another Oxgraft process can remove a placeholder a running sandbox relies on
   - [ ] (230) bash spill files: no total cap; pruning can unlink files still being written
-  - [ ] (231) network rail misses fetchers after a leading redirect or inside a function body
-  - [ ] (232) deny rules bypassed by process substitution, leading redirects, functions and `case` arms
-  - [ ] (233) PowerShell network rail misses backslash paths
+  - [x] (231) network rail misses fetchers after a leading redirect or inside a function body
+  - [x] (232) deny rules bypassed by process substitution, leading redirects, functions and `case` arms
+  - [x] (233) PowerShell network rail misses backslash paths
   - [ ] (234) commit signing set in an included git config file is turned off
   - [ ] (235) Gemini's ordinary 429 ("quota … billing") fails fast instead of retrying
   - [ ] (236) trust-store stale-lock takeover race
