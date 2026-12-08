@@ -3,14 +3,14 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–262._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–279._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
 all 17 watched harnesses re-reviewed at their latest tags, nine newly
 discovered harnesses reviewed and watched (26 in total), a quieter watcher
 with harness discovery, an offline eval runner, and ~80 grafts and fixes
-(iterations 157–262, three independent reviews with their fixes). Work
+(iterations 157–279, four independent reviews with their fixes). Work
 queue and log: `learning/autopilot.md`. A scheduled task runs a weekly triage
 of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 `profiles/default.toml`. None of it has been tried against a real model yet;
@@ -157,14 +157,15 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
-- **Review of iterations 246–263** found 3 serious deny-rule bypasses
-  (`git $'push'`, `git p${X}ush` and similar unmodelled shell forms;
-  `/usr/bin/git push`; a git alias whose value starts with global options),
-  two regressions from fix 251 (rules matching `.env` deny commands that only
-  mention it, such as a commit message about `.env`; `VAR="x" cmd` asks),
-  and other correctness and minor items. 272–279 are fixed; the shell-rule
-  fixes 265–271 are in flight (`learning/autopilot.md`). Under allow-all, a model can still write
-  a script and run it; deny rules are a seatbelt, not a sandbox.
+- **Review of iterations 246–263** found 15 problems; all are fixed
+  (265–279), including 3 deny-rule bypasses (`git $'push'`, `git p${X}ush`,
+  `/usr/bin/git push`, git aliases with global options) and two regressions
+  from fix 251 (`.env` mentions denied; `VAR="x" cmd` asked). Trade-off: an
+  expansion in the command word is treated as "could be anything", so a deny
+  rule starting with `*` (e.g. `*curl*`) also denies `echo "$X"`. Still not
+  caught (script-and-run class): `git config alias.p push && git p`,
+  `alias g=git; g push`, `./x.sh`, `make push`. Deny rules are a seatbelt,
+  not a sandbox.
 
 - **Review of iterations 222–245** found 14 problems; all are fixed
   (248–261), including 2 serious ones (symlinked protected names in the

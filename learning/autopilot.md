@@ -67,14 +67,14 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [x] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys ask (env-var git config such as `GIT_SSH_COMMAND` still out of scope)
 - [x] (264) `approval_resolved` says `decided_by: "user"` when `--yes` answered: no change; docs/headless.md defines `user` as "the approver was asked (with `--yes`, the automatic yes)" and documented filters rely on it. A person-vs-automatic distinction would be a new optional field (protocol is append-only); left for the maintainer
-- [x] Independent review of iterations 246–263: 3 serious, 6 correctness, 6 minor findings (fixes in flight as iterations 265–279):
-  - [ ] (265) unmodelled shell forms beat deny rules: `$'…'`, `$"…"`, `${X}`, `${IFS}`, brace lists, globs in the command word
-  - [ ] (266) a path-qualified command word (`/usr/bin/git push`) skips deny rules
-  - [ ] (267) a git alias whose value starts with global options escapes AC53; env-var git config (`GIT_CONFIG_*`)
-  - [ ] (268) regression from 251: the dequoted view feeds the `*.env` deny, so `git commit -m "… .env"` is denied
-  - [ ] (269) regression from 251: a leading quoted assignment (`RUSTFLAGS="-D warnings" cargo build`) asks
-  - [ ] (270) git `-c` key list misses `init.templateDir` and over-matches harmless keys (`core.quotepath`, `diff.renames` …)
-  - [ ] (271) "always" on `/usr/bin/git status` stores `bash:/usr/bin/git`, covering push
+- [x] Independent review of iterations 246–263: 3 serious, 6 correctness, 6 minor findings (all fixed, iterations 265–279):
+  - [x] (265) unmodelled shell forms beat deny rules: `$'…'`, `$"…"`, `${X}`, `${IFS}`, brace lists, globs in the command word
+  - [x] (266) a path-qualified command word (`/usr/bin/git push`) skips deny rules
+  - [x] (267) a git alias whose value starts with global options escapes AC53; env-var git config (`GIT_CONFIG_*`)
+  - [x] (268) regression from 251: the dequoted view feeds the `*.env` deny, so `git commit -m "… .env"` is denied
+  - [x] (269) regression from 251: a leading quoted assignment (`RUSTFLAGS="-D warnings" cargo build`) asks
+  - [x] (270) git `-c` key list misses `init.templateDir` and over-matches harmless keys (`core.quotepath`, `diff.renames` …)
+  - [x] (271) "always" on `/usr/bin/git status` stores `bash:/usr/bin/git`, covering push
   - [x] (272) parallel reads record the mtime after the batch, so a file rewritten meanwhile counts as read
   - [x] (273) fix 262 misses commands moved to the background at their timeout
   - [x] (274) verify gate: `cd sub || exit 1; cargo test` counts as a change
@@ -199,3 +199,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   reveal cap, placeholder dev/inode record, compact_at floor per turn).
   In flight: shell-rule fixes 265–271, egress proxy (0174), diagnostics
   after edits (0175).
+- 2026-12-08: shell-rule fixes 265–271 merged; every finding of the 246–263
+  review is fixed. The review probes are kept as
+  `crates/oxgraft-strategies/tests/deny_rule_bypasses.rs`.
