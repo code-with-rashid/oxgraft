@@ -880,6 +880,8 @@ fn run(
     }
     let mut session = open_session(&s, resume, fork)?;
     session.ephemeral = output.ephemeral;
+    // One process per session (GRAFT-0126); released when `run` returns.
+    let _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
     let approver: Box<dyn Approver> = if common.yes || json || !std::io::stdin().is_terminal() {
         Box::new(Fixed(if common.yes { Answer::Yes } else { Answer::No }))
     } else {
@@ -1351,6 +1353,8 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
     let _stop_background = oxgraft_tools::background::StopOnDrop;
     let s = setup(common)?;
     let mut session = open_session(&s, resume, fork)?;
+    // One process per session (GRAFT-0126); swapped on /resume and /clear.
+    let mut _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
     let approver: Box<dyn Approver> =
         if common.yes { Box::new(Fixed(Answer::Yes)) } else { Box::new(TerminalApprover) };
     // One toolkit per approval mode, so `/mode` can switch without restarting.
@@ -1441,6 +1445,13 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                 match load_session(&s.ws, id) {
                     Ok(other) if other.id == session.id => eprintln!("already in session {}", session.id),
                     Ok(other) => {
+                        match other.lock() {
+                            Ok(lock) => _lock = lock,
+                            Err(e) => {
+                                eprintln!("{e}");
+                                continue;
+                            }
+                        }
                         session = other;
                         let last = session
                             .messages
@@ -1587,6 +1598,10 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
             }
             "/clear" | "/new" => {
                 session = Session::new(&current_spec, &s.toolkit.profile.name, &s.ws);
+                _lock = session.lock().unwrap_or_else(|e| {
+                    eprintln!("oxgraft: warning: {e}");
+                    None
+                });
                 eprintln!("started a new session {}", session.id);
                 continue;
             }

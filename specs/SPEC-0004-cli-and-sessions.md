@@ -39,7 +39,10 @@ otherwise an error explaining how to choose one.
 - **AC3** Sessions are saved under `.oxgraft/sessions/<id>.json` after every
   turn with an atomic write; `--resume` continues with the same history. `last` (for `--resume`,
   `/resume` and the commands that default to it) is the most recently saved
-  session, and `sessions` lists them in that order (GRAFT-0116).
+  session, and `sessions` lists them in that order (GRAFT-0116). Only one process
+  may drive a session: a second `run`/`chat` resuming it while the first is
+  alive fails with "session <id> is in use by pid N; use --fork …"; a lock
+  left by a dead process on the same host is reclaimed (GRAFT-0126).
 - **AC4** `undo` restores every file the session wrote to its pre-session
   content (deleting files the session created) and reports what it did.
 - **AC5** Profiles resolve by name from `profiles/` in the workspace, then the

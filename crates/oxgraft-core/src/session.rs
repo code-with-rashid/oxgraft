@@ -206,7 +206,13 @@ impl Session {
     /// the ids removed (or that would be, with `dry_run`).
     pub fn prune(workspace: &Path, keep: usize, dry_run: bool) -> std::io::Result<Vec<String>> {
         let dir = Self::dir(workspace);
-        let old: Vec<String> = by_recency(&dir).into_iter().skip(keep).map(|(_, s)| s.id).collect();
+        let old: Vec<String> = by_recency(&dir)
+            .into_iter()
+            .skip(keep)
+            .map(|(_, s)| s.id)
+            // Never delete a session another process is using (GRAFT-0126).
+            .filter(|id| crate::lock::holder(&dir.join(format!("{id}.lock"))).is_none())
+            .collect();
         if !dry_run {
             for id in &old {
                 std::fs::remove_file(dir.join(format!("{id}.json")))?;
@@ -217,6 +223,15 @@ impl Session {
             }
         }
         Ok(old)
+    }
+
+    /// Take this session's lock so no other process drives it at the same time
+    /// (GRAFT-0126). `None` for ephemeral sessions, which write nothing.
+    pub fn lock(&self) -> Result<Option<crate::lock::SessionLock>, String> {
+        if self.ephemeral {
+            return Ok(None);
+        }
+        crate::lock::acquire(&Self::dir(&self.workspace), &self.id).map(Some)
     }
 
     /// All sessions in a workspace, most recently saved first (GRAFT-0116), so

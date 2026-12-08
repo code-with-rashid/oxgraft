@@ -6,6 +6,7 @@ pub mod checkpoint;
 pub mod context;
 pub mod git;
 pub mod hooks;
+pub mod lock;
 pub mod prompt;
 pub mod retry;
 pub mod schema;

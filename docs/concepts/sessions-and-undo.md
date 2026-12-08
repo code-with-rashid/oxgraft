@@ -81,6 +81,10 @@ mid-turn, the next resume repairs the history (closing tool calls that never
 got a result) and says so. "Latest" and `last` mean the session saved most
 recently, so resuming an older session makes it the latest; `sessions` lists
 them in that order and `prune` keeps the most recently saved ones.
+A session can be driven by one process at a time: while a run or chat has it
+open, `.oxgraft/sessions/<id>.lock` names its process, and a second
+`--resume` of the same session is refused (use `--fork` to continue in a
+copy). A lock left by a process that died is taken over automatically.
 
 ## Long sessions: compaction
 

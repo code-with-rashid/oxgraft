@@ -113,6 +113,19 @@ fn resume_continues_a_session() {
     assert_eq!(files.len(), 1, "resume must not create a new session");
     let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(files[0].path()).unwrap()).unwrap();
     assert_eq!(saved["messages"].as_array().unwrap().len(), 4);
+
+    // SPEC-0004 AC3 (GRAFT-0126): the lock is gone after the run, and a session held by a live
+    // process can't be resumed by a second one (this test process stands in).
+    let id = files[0].path().file_stem().unwrap().to_string_lossy().into_owned();
+    let lock = dir.join(format!("{id}.lock"));
+    assert!(!lock.exists(), "the lock is released when the run ends");
+    std::fs::write(&lock, format!("{} {}\n", std::process::id(), oxgraft_core::lock::hostname())).unwrap();
+    let model = ws.script(json!([{"text": "third"}]));
+    let out = ws.oxgraft(&["run", "--json", "--model", &model, "--resume", "last", "three"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains(&format!("in use by pid {}", std::process::id())) && err.contains("--fork"), "{err}");
+    assert!(ws.oxgraft(&["run", "--json", "--model", &model, "--fork", &id, "three"]).status.success());
 }
 
 // SPEC-0004 AC2: usage errors exit 2, guard stops exit 3, failures exit 1.
