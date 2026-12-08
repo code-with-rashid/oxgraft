@@ -100,3 +100,12 @@ command (its `action` is `bash` on that command), and an MCP call
 (`mcp__…`) counts as a change (its effects are unknown, so fail closed) and
 never as a verification. SPEC-0003 AC45; test
 `verify_gate_judges_custom_and_mcp_tools_by_what_they_do`.
+
+## Review fix (iteration 274)
+
+An `exit` in a branch that may not run (`cd sub || exit 1; cargo test`, the
+usual guard idiom) still marked the rest of the command as unreachable, so the
+check counted as a change and pushed the gate toward refusing edits. Only an
+`exit` that starts a `;`-chain (and is not piped) now ends the command; a
+`{ exit 1; }` group still does. SPEC-0003 AC52; test
+`hidden_changes_and_checks_that_do_not_run`.

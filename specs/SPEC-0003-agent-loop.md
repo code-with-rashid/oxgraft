@@ -171,3 +171,7 @@ trips. Every step is an event on the protocol stream.
   expanded command, with the same per-command-prefix rules as for `bash`
   (AC14): it never approves later calls whose expanded command it would not
   cover as a `bash` command, and the prompt names that scope.
+- **AC52** For AC35, only an `exit` (or `return`) that is sure to run stops a
+  later check from counting: one after `||` or `&&` (`cd sub || exit 1;
+  cargo test`, `[ -f x ] || exit 1; cargo test`) or inside a pipeline may not
+  end the command, so the check after the next `;` or newline still counts.

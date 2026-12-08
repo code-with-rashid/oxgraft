@@ -58,7 +58,10 @@ pub(crate) fn classify(tool: &str, input: &Value, known: &[&str]) -> Kind {
 /// to be reached and nothing after it may change files, `Mutation` if
 /// something after it may (review fix 253). `None` when no reachable check runs.
 /// `false && cargo test`, `true || cargo test` and `exit; cargo test` never run
-/// the check; a `;` or newline starts a fresh chain (an `exit` doesn't).
+/// the check; a `;` or newline starts a fresh chain (an `exit` doesn't). Only
+/// an `exit` that is sure to run ends the command: one after `||` or `&&`
+/// (`cd sub || exit 1; cargo test`) may not run, and one in a pipeline runs
+/// in a subshell (review fix 274).
 fn check_kind(command: &str) -> Option<Kind> {
     let parts = segments_with_ops(command);
     let (mut skipped, mut exited, mut last_check) = (false, false, None);
@@ -70,7 +73,10 @@ fn check_kind(command: &str) -> Option<Kind> {
         }
         let w = words(s);
         let first = w.first().copied().unwrap_or("");
-        if matches!(first, "exit" | "return") {
+        // `{ exit 1; }` is a group in this shell: its `exit` ends the command too.
+        let word = if first == "{" { w.get(1).copied().unwrap_or("") } else { first };
+        let unconditional = *op == ";" && !matches!(parts.get(i + 1), Some((next, _)) if *next == "|");
+        if !skipped && unconditional && matches!(word, "exit" | "return") {
             exited = true;
         }
         if !skipped && !exited && is_check(&w) {
@@ -378,9 +384,14 @@ mod tests {
         ] {
             assert_eq!(bash(change), Kind::Mutation, "{change}");
         }
-        for not_a_check in
-            ["false && cargo test", "exit 0; cargo test", "true || cargo test", "ls && false && npm test"]
-        {
+        for not_a_check in [
+            "false && cargo test",
+            "exit 0; cargo test",
+            "true || cargo test",
+            "ls && false && npm test",
+            "{ exit 1; }; cargo test",
+            "true || true; exit; cargo test",
+        ] {
             assert_ne!(bash(not_a_check), Kind::Verification, "{not_a_check}");
         }
         for check in [
@@ -390,6 +401,14 @@ mod tests {
             "a || b; cargo test",
             "cargo test || true",
             "cargo fmt && cargo test && git status",
+            // SPEC-0003 AC52 (review fix 274): an `exit` that may not run
+            // doesn't stop the check after it.
+            "cd sub || exit 1; cargo test",
+            "[ -f Cargo.toml ] || exit 1; cargo test",
+            "test -d sub && exit 0; cargo test",
+            "false || exit 1\ncargo test",
+            "echo x | exit 3; cargo test",
+            "true || exit 1; cargo test",
         ] {
             assert_eq!(bash(check), Kind::Verification, "{check}");
         }
