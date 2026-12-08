@@ -162,3 +162,16 @@ expansion decisions use `<call id>:expansion-<n>` and the re-run's checks
 `<call id>:rerun`, so one id gets one `approval_resolved` (SPEC-0006 AC146;
 protocol unchanged, documented in docs/headless.md). Test:
 `one_approval_id_gets_one_resolution`.
+
+## Review fix (iteration 320)
+
+Three claims had no test: at most four refused entries are looked at, a
+subagent's call is never offered an expansion, and a host grant reaches the
+egress proxy on the re-run. Tests now cover each (SPEC-0006 AC131, AC134,
+AC147): `pick_offers_the_first_acceptable_entry` (the cap),
+`subagents_are_never_offered_an_expansion` (a writing subagent's refusal
+reaches it unannotated; fails without the `depth`/`writer` gate), and
+`a_host_grant_reaches_the_proxy_on_the_rerun` (the re-run's confinement
+proxies exactly that host; the next command's doesn't). The host test checks
+the confinement handed to `bash`, not a real proxy connection (no network
+here).

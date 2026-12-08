@@ -572,3 +572,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   the entries are looked at); the re-run's checks use `<call id>:rerun`. So
   one approval id gets exactly one `approval_resolved` (an `edited` answer
   still adds one for the rewritten command). No event or field is renamed.
+- **AC147** (review fix 320) Tested, not only claimed: the four-entry cap
+  of AC131 (an acceptable fifth entry is never offered), subagents never
+  being offered an expansion (a writing subagent sees its refusal as it
+  was), and a host grant reaching the egress proxy on the re-run (the
+  re-run's confinement proxies exactly that host, the next command's
+  doesn't).

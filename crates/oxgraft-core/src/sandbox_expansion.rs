@@ -846,6 +846,14 @@ mod tests {
         assert_eq!(offer.map(|o| o.1), Some(Grant::Host("pypi.org".into())));
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].describe(), "network 10.0.0.1");
+        // Review fix M3 (SPEC-0006 AC131, AC147): at most four entries are looked
+        // at; an acceptable fifth (here a host after four refused paths) is
+        // never offered.
+        let five = SandboxDenial { paths: vec![t.p("home/.ssh/x"); 4], hosts: vec!["pypi.org".into()] };
+        let (offer, refused) = pick(&five, &t.ws(), &restricted, &t.settings());
+        assert_eq!((offer, refused.len()), (None, MAX_CANDIDATES));
+        let four = SandboxDenial { paths: vec![t.p("home/.ssh/x"); 3], hosts: vec!["pypi.org".into()] };
+        assert!(pick(&four, &t.ws(), &restricted, &t.settings()).0.is_some());
         assert_eq!(pick(&hosts, &t.ws(), &Confinement::None, &t.settings()), (None, Vec::new()));
     }
 

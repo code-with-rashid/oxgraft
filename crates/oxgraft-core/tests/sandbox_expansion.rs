@@ -42,8 +42,9 @@ impl Drop for Dirs {
 }
 
 /// `bash` whose command `touch PATH` succeeds only when the confinement makes
-/// PATH's directory writable; otherwise it fails as a sandbox refusal does.
-/// Records the writable roots of every run.
+/// PATH's directory writable, and `fetch HOST` only when the egress proxy lets
+/// HOST through; otherwise it fails as a sandbox refusal does. Records the
+/// writable roots (`touch`) or proxied hosts (`fetch`) of every run.
 struct FakeBash(std::sync::Arc<Mutex<Vec<Vec<String>>>>);
 
 impl Tool for FakeBash {
@@ -59,8 +60,21 @@ impl Tool for FakeBash {
     }
     fn run(&self, input: &Value, ctx: &ToolContext<'_>) -> ToolOutput {
         let command = input["command"].as_str().unwrap_or_default();
-        let target = command.strip_prefix("touch ").unwrap_or_default();
         let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![command.into()] };
+        if let Some(host) = command.strip_prefix("fetch ") {
+            let hosts = match ctx.sandbox.confinement(&probe) {
+                Confinement::Restricted { allowed_hosts, .. } => allowed_hosts,
+                Confinement::None => vec![host.into()],
+            };
+            self.0.lock().unwrap().push(hosts.clone());
+            if hosts.iter().any(|h| h == host) {
+                return ToolOutput::ok("exit code: 0");
+            }
+            let mut out = ToolOutput::ok(format!("exit code: 1\nproxy refused {host}\n"));
+            out.sandbox_denial = Some(SandboxDenial { paths: Vec::new(), hosts: vec![host.into()] });
+            return out;
+        }
+        let target = command.strip_prefix("touch ").unwrap_or_default();
         let writable = match ctx.sandbox.confinement(&probe) {
             Confinement::Restricted { writable, .. } => writable,
             Confinement::None => vec!["/".into()],
@@ -133,6 +147,28 @@ struct Run {
     events: Vec<Event>,
     results: Vec<(bool, String)>,
     writable: Vec<Vec<String>>,
+    /// Every request's messages, as JSON (what the model saw, subagents' too).
+    requests: Vec<String>,
+}
+
+/// The mock provider, recording every request's messages.
+struct Recording {
+    inner: Mock,
+    seen: Mutex<Vec<String>>,
+}
+
+impl oxgraft_seams::Provider for Recording {
+    fn id(&self) -> &str {
+        "mock"
+    }
+
+    fn complete(
+        &self,
+        req: &oxgraft_seams::CompletionRequest,
+    ) -> Result<oxgraft_seams::Completion, oxgraft_seams::ProviderError> {
+        self.seen.lock().unwrap().push(serde_json::to_string(&req.messages).unwrap());
+        self.inner.complete(req)
+    }
 }
 
 /// Run `commands` (one `bash` call per turn) in `session` with `approver`.
@@ -147,12 +183,26 @@ fn run(
     let mut turns: Vec<Value> =
         commands.iter().map(|c| json!({"tool_calls": [{"name": "bash", "input": {"command": c}}]})).collect();
     turns.push(json!({"text": "done"}));
+    run_turns(d, approval, approver, expansion, session, turns, false)
+}
+
+/// Run the scripted `turns` (with writing subagents on when `writing`).
+fn run_turns(
+    d: &Dirs,
+    approval: &str,
+    approver: &dyn Approver,
+    expansion: bool,
+    session: &mut Session,
+    turns: Vec<Value>,
+    writing: bool,
+) -> Run {
     let script: Script = serde_json::from_value(json!({ "turns": turns })).unwrap();
-    let provider = Mock::new(script);
+    let provider = Recording { inner: Mock::new(script), seen: Mutex::new(Vec::new()) };
     let toolkit = toolkit(approval);
     let mut config = AgentConfig::new("mock", d.ws());
     config.max_turns = 10;
     config.checkpoints = false;
+    config.writing_subagents = writing;
     if expansion {
         config.sandbox_expansion = Some(d.settings());
     }
@@ -170,7 +220,8 @@ fn run(
         })
         .collect();
     let writable = seen.lock().unwrap().clone();
-    Run { events, results, writable }
+    let requests = provider.seen.lock().unwrap().clone();
+    Run { events, results, writable, requests }
 }
 
 /// The `expansion` field of approval events: (kind, decision or "", decided_by, expansion).
@@ -432,4 +483,68 @@ fn a_session_grant_is_kept_only_when_the_rerun_runs() {
     let person = Person::new(vec![Answer::Yes, Answer::Yes], vec![Expand::Session]);
     run(&d, "ordered_rules", &person, true, &mut session, &[touch(&d.outside(), "b")]);
     assert_eq!(session.sandbox_grants.writable, vec![d.outside().display().to_string()]);
+}
+
+// Review fix M3 (iteration 320, SPEC-0006 AC134, AC147): a host grant reaches the
+// egress proxy: the re-run's confinement lets exactly that host through, and
+// the next command's doesn't.
+#[test]
+fn a_host_grant_reaches_the_proxy_on_the_rerun() {
+    let d = Dirs::new("host");
+    let person = Person::new(vec![], vec![Expand::Once]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let cmds = ["fetch pypi.org".to_string(), "fetch pypi.org".to_string()];
+    let r = run(&d, "allow_all", &person, true, &mut session, &cmds);
+    assert_eq!(person.asked.lock().unwrap()[0].grant, Grant::Host("pypi.org".into()));
+    assert_eq!(r.writable, vec![vec![], vec!["pypi.org".to_string()], Vec::<String>::new()]);
+    assert!(r.results[0].0 && r.results[0].1.contains("network pypi.org"), "{:?}", r.results[0]);
+}
+
+/// A git repository in `d`'s workspace (writing subagents need one), or
+/// `None` without git.
+fn git_init(d: &Dirs) -> bool {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(d.ws())
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !git(&["init", "-q"]) {
+        return false;
+    }
+    std::fs::write(d.ws().join("a.txt"), "one\n").unwrap();
+    git(&["add", "."]) && git(&["commit", "-q", "-m", "init"])
+}
+
+// Review fix M3 (iteration 320, SPEC-0006 AC131, AC147): a subagent's call is never
+// offered an expansion (its sandbox is its worktree): a writing subagent's
+// refused write is reported as it is, no one is asked, and no expansion
+// event is emitted.
+#[test]
+fn subagents_are_never_offered_an_expansion() {
+    let d = Dirs::new("subagent");
+    if !git_init(&d) {
+        return;
+    }
+    let person = Person::new(vec![], vec![Expand::Session]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let turns = vec![
+        json!({"tool_calls": [{"name": "task", "input": {"prompt": "run", "isolation": "worktree"}}]}),
+        json!({"tool_calls": [{"name": "bash", "input": {"command": touch(&d.outside(), "a")}}]}),
+        json!({"text": "REPORT"}),
+        json!({"text": "done"}),
+    ];
+    let r = run_turns(&d, "allow_all", &person, true, &mut session, turns, true);
+    assert_eq!(r.writable.len(), 1, "the subagent's command ran once: {:?}", r.writable);
+    assert!(person.asked.lock().unwrap().is_empty());
+    assert!(expansion_events(&r.events).is_empty(), "{:?}", expansion_events(&r.events));
+    // What the subagent saw: the refusal as it was, with no expansion note.
+    let child = &r.requests[2];
+    assert!(child.contains("Read-only file system") && !child.contains("expanded"), "{child}");
+    assert!(!d.outside().join("a").exists());
+    assert!(session.sandbox_grants.is_empty());
 }
