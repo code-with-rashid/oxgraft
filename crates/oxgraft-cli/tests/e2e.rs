@@ -1370,3 +1370,75 @@ fn yes_does_not_approve_risky_commands() {
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert!(!ws.0.join("victim").exists(), "--yes-risky approves it");
 }
+
+/// Run `oxgraft chat` with `input` on stdin.
+fn chat_with(ws: &Ws, args: &[&str], input: &str) -> Output {
+    use std::io::Write as _;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .arg("chat")
+        .args(args)
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn refused(out: &Output, why: &str) -> bool {
+    events(out).iter().any(|e| matches!(e, Event::ToolResult { ok: false, output, .. } if output.contains(why)))
+}
+
+// GRAFT-0139: a resumed (or forked) session keeps the restrictions it was
+// started with; no flags on the resume command can't widen them.
+#[test]
+fn resumed_sessions_keep_their_restrictions() {
+    let ws = Ws::new("resume-restrictions");
+    let write = json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "x.txt", "content": "x"}}]},
+        {"text": "done"}
+    ]);
+    let model = ws.script(json!([{"text": "looked"}]));
+    let out = ws.oxgraft(&["run", "--mode", "read-only", "--model", &model, "look"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--mode read-only \"...\""), "the resume hint names the restriction: {err}");
+    let model = ws.script(write.clone());
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--resume", "last", "--model", &model, "now write"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(refused(&out, "read-only") && !ws.0.join("x.txt").exists());
+    // A fork keeps them too.
+    let model = ws.script(write.clone());
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--fork", "last", "--model", &model, "now write"]);
+    assert!(refused(&out, "read-only") && !ws.0.join("x.txt").exists());
+    // An explicit flag widens, with a warning naming what was widened.
+    let model = ws.script(write.clone());
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--resume", "last", "--mode", "suggest", "--model", &model, "go"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("widened by this command: approval mode read-only -> suggest"), "{err}");
+    assert!(ws.0.join("x.txt").exists());
+
+    let ws = Ws::new("resume-deny");
+    let bash = json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo ran > ran.txt"}}]},
+        {"text": "done"}
+    ]);
+    let model = ws.script(json!([{"text": "ok"}]));
+    assert_eq!(ws.oxgraft(&["run", "--json", "--deny-tool", "bash", "--model", &model, "x"]).status.code(), Some(0));
+    let model = ws.script(bash.clone());
+    let out =
+        ws.oxgraft(&["run", "--json", "--yes", "--resume", "last", "--deny-tool", "web_fetch", "--model", &model, "y"]);
+    assert!(refused(&out, "--deny-tool") && !ws.0.join("ran.txt").exists());
+
+    // Chat `/resume` (no flags) keeps them as well.
+    let model = ws.script(bash);
+    let out = chat_with(&ws, &["--yes", "--model", &model], "/resume last\nrun it\n/exit\n");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("kept the session's restrictions:") && err.contains("--deny-tool bash"), "{err}");
+    assert!(!ws.0.join("ran.txt").exists(), "{err}");
+}

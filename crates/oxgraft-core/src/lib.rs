@@ -8,12 +8,14 @@ pub mod git;
 pub mod hooks;
 pub mod lock;
 pub mod prompt;
+pub mod restrictions;
 pub mod retry;
 pub mod schema;
 pub mod secrets;
 pub mod session;
 
 pub use agent::{Agent, AgentConfig, Answer, Approver, Fixed, Outcome, Status, SubagentType};
+pub use restrictions::Restrictions;
 pub use secrets::Secrets;
 pub use session::Session;
 

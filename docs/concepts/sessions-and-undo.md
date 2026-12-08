@@ -86,6 +86,13 @@ open, `.oxgraft/sessions/<id>.lock` names its process, and a second
 `--resume` of the same session is refused (use `--fork` to continue in a
 copy). A lock left by a process that died is taken over automatically.
 
+A resumed or forked session keeps the restrictions it was started with:
+`--mode`, `--plan`, `--deny-tool`, `--allow-tool` and an explicit `--profile`
+(chat `/resume` too). New flags add to them: deny rules are combined and the
+stricter mode wins. To loosen them, say so on the resume command (for example
+`--mode suggest` to carry out a plan); Oxgraft prints a warning naming what
+was widened.
+
 ## Long sessions: compaction
 
 When a request uses more than 80% of the model's context window, Oxgraft asks

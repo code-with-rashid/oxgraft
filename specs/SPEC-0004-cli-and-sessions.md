@@ -127,3 +127,9 @@ otherwise an error explaining how to choose one.
 - **AC30** Shared options (`--model`, `--mode`, `--profile`, …) work before or
   after the subcommand: `oxgraft --mode read-only run x` equals
   `oxgraft run --mode read-only x`.
+- **AC31** A session saves the restrictions it was started with (`--mode`,
+  `--plan`, `--allow-tool`, `--deny-tool`, an explicit `--profile`). `run
+  --resume`, `run --fork` and chat `/resume` apply them: deny rules are unioned
+  and the stricter mode wins. Only an explicit flag on the resume command
+  widens them, with a warning naming what was widened. The resume hint after a
+  run repeats the restriction flags.

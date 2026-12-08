@@ -67,7 +67,7 @@ oxgraft diff                              # everything the latest session change
 oxgraft config                            # settings in effect here, after every layer
 oxgraft --profile sandboxed run "…"       # shell commands confined to the workspace, offline
 oxgraft --mode read-only run "explain the auth flow"   # no edits or commands at all
-oxgraft run --plan "migrate to the new API"     # read-only; ends with a plan. Then: oxgraft run --resume last "go ahead"
+oxgraft run --plan "migrate to the new API"     # read-only; ends with a plan. Then: oxgraft run --resume last --mode suggest "go ahead"
 oxgraft --mode auto-edit                  # edits without asking; commands still ask
 oxgraft --mode full-auto run "…"          # edits and commands without asking (risky ones still ask)
 oxgraft run --allow-tool 'bash:cargo *' --deny-tool web_fetch "…"   # per-run permissions

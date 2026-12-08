@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod profiles;
 mod render;
+mod restrict;
 mod secrets;
 mod trust;
 
@@ -13,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use oxgraft_core::{Agent, AgentConfig, Answer, Approver, Available, Fixed, Profile, Session, Status, Toolkit};
+use oxgraft_core::{
+    Agent, AgentConfig, Answer, Approver, Available, Fixed, Profile, Restrictions, Session, Status, Toolkit,
+};
 use oxgraft_protocol::Event;
 use oxgraft_seams::Action;
 use serde_json::Value;
@@ -63,7 +66,7 @@ struct Common {
     #[arg(long = "deny-tool", global = true, value_name = "TOOL[:PATTERN]")]
     deny_tool: Vec<String>,
     /// Plan only: read-only mode, and the model returns a step-by-step plan
-    /// instead of changing anything. Continue with `--resume last`.
+    /// instead of changing anything. Carry it out with `--resume last --mode suggest`.
     #[arg(long, global = true, conflicts_with = "mode")]
     plan: bool,
     /// Workspace directory (default: current directory).
@@ -807,6 +810,44 @@ fn status_code(status: &Status) -> u8 {
     }
 }
 
+/// The restriction flags given on this command line (GRAFT-0139).
+fn flag_restrictions(common: &Common) -> Restrictions {
+    Restrictions {
+        mode: common.mode.clone(),
+        plan: common.plan,
+        allow_tools: common.allow_tool.clone(),
+        deny_tools: common.deny_tool.clone(),
+        profile: common.profile.clone(),
+    }
+}
+
+/// A resumed or forked session keeps the restrictions it was started with
+/// (GRAFT-0139): returns the flags with the saved ones combined in, never
+/// wider unless a flag on this command widens them, which is reported.
+fn resumed_common(common: &Common, resume: Option<&str>, fork: Option<&str>) -> Result<Common, (u8, String)> {
+    let id = match (fork, resume) {
+        (Some(spec), _) => spec.rsplit_once('@').map_or(spec, |(id, _)| id),
+        (None, Some(id)) => id,
+        (None, None) => return Ok(common.clone()),
+    };
+    let source = load_session(&workspace(common)?, id)?;
+    let (r, widened) = restrict::merge(&source.restrictions, &flag_restrictions(common));
+    if !widened.is_empty() {
+        eprintln!(
+            "oxgraft: warning: session {} was started with stricter settings; widened by this command: {}",
+            source.id,
+            widened.join("; ")
+        );
+    }
+    let mut common = common.clone();
+    common.mode = if r.plan { None } else { r.mode };
+    common.plan = r.plan;
+    common.allow_tool = r.allow_tools;
+    common.deny_tool = r.deny_tools;
+    common.profile = r.profile;
+    Ok(common)
+}
+
 /// The session to work in: resumed, forked (GRAFT-0049), or new.
 fn open_session(s: &Setup, resume: Option<String>, fork: Option<String>) -> Result<Session, (u8, String)> {
     if let Some(spec) = fork {
@@ -886,6 +927,7 @@ fn run(
             None => {}
         }
     }
+    let common = &resumed_common(common, resume.as_deref(), fork.as_deref())?;
     let mut s = setup(common)?;
     s.config.finish_check = until;
     s.config.output_schema = output.schema.clone();
@@ -894,6 +936,7 @@ fn run(
     }
     let mut session = open_session(&s, resume, fork)?;
     session.ephemeral = output.ephemeral;
+    session.restrictions = flag_restrictions(common);
     // One process per session (GRAFT-0126); released when `run` returns.
     let _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
     let approver: Box<dyn Approver> = if common.yes || json || !std::io::stdin().is_terminal() {
@@ -937,7 +980,9 @@ fn run(
         if session.ephemeral {
             eprintln!("ephemeral run: session not saved");
         } else {
-            eprintln!("session {} · resume with: oxgraft run --resume {} \"...\"", session.id, session.id);
+            // The restriction flags too (GRAFT-0139); resuming keeps them anyway.
+            let flags = restrict::flags(&session.restrictions);
+            eprintln!("session {} · resume with: oxgraft run --resume {}{flags} \"...\"", session.id, session.id);
         }
     }
     if let Some(path) = &output.last_message {
@@ -1366,22 +1411,33 @@ fn change_summary(ws: &Path, session: &Session, before: usize) {
 
 fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliResult {
     let _stop_background = oxgraft_tools::background::StopOnDrop;
+    let common = &resumed_common(common, resume.as_deref(), fork.as_deref())?;
     let s = setup(common)?;
     let mut session = open_session(&s, resume, fork)?;
     // One process per session (GRAFT-0126); swapped on /resume and /clear.
     let mut _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
+    // What this chat enforces, kept in the session (GRAFT-0139).
+    session.restrictions = flag_restrictions(common);
+    let mut restrictions = session.restrictions.clone();
     let approver: Box<dyn Approver> =
         if common.yes { Box::new(Unattended { risky: common.yes_risky }) } else { Box::new(TerminalApprover) };
-    // One toolkit per approval mode, so `/mode` can switch without restarting.
-    let mode_toolkits: Vec<Toolkit> = MODES
-        .iter()
-        .map(|m| {
-            let mut rules = mode_rules(m).map_err(usage)?;
-            rules.extend(s.user_rules.clone());
-            let profile = Profile::from_toml(&s.profile_text).map_err(usage)?;
-            Toolkit::assemble(profile, available_with(rules)).map_err(usage)
-        })
-        .collect::<Result<_, _>>()?;
+    // One toolkit per approval mode, so `/mode` can switch without restarting;
+    // rebuilt with extra deny rules when `/resume` picks up a session's
+    // (GRAFT-0139). They live until exit, like switched-to providers.
+    let build_toolkits = |deny: &[String]| -> Result<&'static [Toolkit], (u8, String)> {
+        let toolkits = MODES
+            .iter()
+            .map(|m| {
+                let mut rules = mode_rules(m).map_err(usage)?;
+                rules.extend(s.user_rules.clone());
+                rules.extend(flag_rules(&[], deny));
+                let profile = Profile::from_toml(&s.profile_text).map_err(usage)?;
+                Toolkit::assemble(profile, available_with(rules)).map_err(usage)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Box::leak(toolkits.into_boxed_slice()))
+    };
+    let mut mode_toolkits = build_toolkits(&[])?;
     let (effort, thinking, bell) = (s.effort.clone(), s.thinking, s.bell);
     let (context_window, context_window_default) = (s.context_window, s.context_window_default);
     let mut current_spec = s.model.clone();
@@ -1459,7 +1515,38 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                 let id = if id.is_empty() { "last" } else { id };
                 match load_session(&s.ws, id) {
                     Ok(other) if other.id == session.id => eprintln!("already in session {}", session.id),
+                    // A profile can carry a sandbox; this chat can't switch profiles (GRAFT-0139).
+                    Ok(other)
+                        if other.restrictions.profile.is_some()
+                            && other.restrictions.profile != restrictions.profile =>
+                    {
+                        eprintln!(
+                            "resume: session {} was started with --profile {}; resume it with `oxgraft chat --resume {}`",
+                            other.id,
+                            other.restrictions.profile.as_deref().unwrap_or_default(),
+                            other.id
+                        );
+                    }
                     Ok(other) => {
+                        // Keep the stricter of this chat's restrictions and the session's (GRAFT-0139).
+                        let mut current = restrictions.clone();
+                        if current.mode.is_none() && !current.plan {
+                            current.mode = Some(mode.clone());
+                        }
+                        let merged = restrict::stricter(&current, &other.restrictions);
+                        let toolkits = if merged.deny_tools != restrictions.deny_tools {
+                            let extra: Vec<String> =
+                                merged.deny_tools.iter().filter(|d| !common.deny_tool.contains(d)).cloned().collect();
+                            match build_toolkits(&extra) {
+                                Ok(t) => Some(t),
+                                Err((_, e)) => {
+                                    eprintln!("resume: {e}");
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         match other.lock() {
                             Ok(lock) => _lock = lock,
                             Err(e) => {
@@ -1467,7 +1554,25 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                                 continue;
                             }
                         }
+                        if let Some(t) = toolkits {
+                            mode_toolkits = t;
+                        }
                         session = other;
+                        if merged.plan && !restrictions.plan {
+                            set_plan(&mut agent.config, true);
+                        }
+                        if merged.plan || merged.mode.is_some() {
+                            mode =
+                                if merged.plan { "read-only".into() } else { merged.mode.clone().unwrap_or_default() };
+                        }
+                        if let Some(i) = MODES.iter().position(|x| *x == mode) {
+                            agent.toolkit = &mode_toolkits[i];
+                        }
+                        if merged != current {
+                            eprintln!("kept the session's restrictions:{}", restrict::flags(&merged));
+                        }
+                        restrictions = merged;
+                        session.restrictions = restrictions.clone();
                         let last = session
                             .messages
                             .iter()
@@ -1573,6 +1678,16 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                 } else if let Some(i) = MODES.iter().position(|x| *x == wanted) {
                     agent.toolkit = &mode_toolkits[i];
                     mode = wanted.to_string();
+                    // An explicit choice: the session keeps it (GRAFT-0139), and plan mode ends.
+                    restrictions.mode = Some(mode.clone());
+                    if restrictions.plan {
+                        restrictions.plan = false;
+                        set_plan(&mut agent.config, false);
+                    }
+                    session.restrictions = restrictions.clone();
+                    if !session.messages.is_empty() {
+                        let _ = session.save();
+                    }
                     eprintln!("mode: {mode} (risky commands and protected paths still ask)");
                 } else {
                     eprintln!("unknown mode `{wanted}`; choose one of: {}", MODES.join(", "));
@@ -1613,6 +1728,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
             }
             "/clear" | "/new" => {
                 session = Session::new(&current_spec, &s.toolkit.profile.name, &s.ws);
+                session.restrictions = restrictions.clone();
                 _lock = session.lock().unwrap_or_else(|e| {
                     eprintln!("oxgraft: warning: {e}");
                     None
@@ -1670,6 +1786,20 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
     oxgraft_tools::background::kill_all();
     eprintln!("session {} saved", session.id);
     Ok(last)
+}
+
+/// Turn plan mode (GRAFT-0070) on or off for the following messages.
+fn set_plan(config: &mut AgentConfig, on: bool) {
+    let mut parts: Vec<String> = config
+        .append_system
+        .take()
+        .map(|a| a.split("\n\n").filter(|p| *p != PLAN_INSTRUCTIONS).map(str::to_string).collect())
+        .unwrap_or_default();
+    if on {
+        parts.push(PLAN_INSTRUCTIONS.into());
+    }
+    config.todo_reminder = !on;
+    config.append_system = if parts.is_empty() { None } else { Some(parts.join("\n\n")) };
 }
 
 /// Prompts on the terminal for `ask` decisions.

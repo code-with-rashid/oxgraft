@@ -60,6 +60,9 @@ pub struct Session {
     /// sessions saved before it existed; the file's modification time stands in.
     #[serde(default)]
     pub updated: u64,
+    /// Restrictions it was started with, kept on resume and fork (GRAFT-0139).
+    #[serde(default, skip_serializing_if = "crate::Restrictions::is_empty")]
+    pub restrictions: crate::Restrictions,
 }
 
 fn now_ms() -> u64 {
@@ -150,6 +153,7 @@ impl Session {
             checkpoints: Vec::new(),
             forked_from: None,
             updated: 0,
+            restrictions: Default::default(),
             run_start: None,
             ephemeral: false,
         }
