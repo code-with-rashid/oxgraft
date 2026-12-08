@@ -165,14 +165,19 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
-- **Review of iterations 282–296** found 14 problems (fixes 297–310). Fixed:
-  306–310. Behaviour change: writing subagents (trial `writing_subagents`)
-  now need an OS sandbox whose writable root is the worktree, i.e. `--profile
-  sandboxed` on Linux with bubblewrap or macOS; the default profile and
-  Windows can't use them. On macOS a process that starts its own session
-  (`setsid`) can outlive a writer's command. Images are capped at 20 MiB per
-  request. In flight: shell deny-rule fixes (297–301) and sandbox/proxy
-  fixes (302–305).
+- **Review of iterations 282–296** found 14 problems; all are fixed
+  (297–310). Behaviour changes: writing subagents (trial
+  `writing_subagents`) now need an OS sandbox whose writable root is the
+  worktree, i.e. `--profile sandboxed` on Linux with bubblewrap or macOS (the
+  default profile and Windows can't use them); on macOS a process that starts
+  its own session (`setsid`) can outlive a writer's command. Images are capped
+  at 20 MiB per request. The sandbox refuses every unix socket, a command's
+  own included (Python multiprocessing needs the `spawn` start method; ADR
+  0013 explains why). With `sandbox_network`, `CONNECT` goes to port 443
+  unless an entry names the port (`host:8443`). Shell rules: any mention of a
+  git variable outside `NAME=VALUE` makes later git parts ask (`unset
+  GIT_PAGER; git log`); `… | xargs rm` meets an `rm -rf*` deny. The bubblewrap
+  < 0.5 path (forwarder copy after an upgrade) is unit-tested only.
 
 - **Review of iterations 265–281** found 17 problems; all are fixed
   (283–295). The sandbox now blocks host unix sockets (seccomp on Linux;
