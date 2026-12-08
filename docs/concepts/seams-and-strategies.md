@@ -64,6 +64,10 @@ what was said, read, changed and run, and keeps the rest unchanged;
 `summary_with_trace_fallback` asks the model for a summary as usual and uses
 such a trace only when the summary fails.
 
+A sandbox's confinement can also carry a host allowlist (ADR 0013): with
+`sandbox_network` set, `workspace_write` commands keep their empty network but
+may reach the listed hosts over HTTP(S) through Oxgraft's proxy (GRAFT-0174).
+
 ## Profiles
 
 | Profile | edit_format | approval | sandbox | When to use it |

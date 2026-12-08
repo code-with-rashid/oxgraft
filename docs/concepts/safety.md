@@ -155,9 +155,48 @@ workspace or in a user-writable directory on PATH); `oxgraft doctor` shows
 which one. On Windows there is no OS sandbox yet; use `read-only` or
 `suggest` there, or run inside a container with the `ci` profile.
 
+### Network allowlist
+
+By default a sandboxed command has no network at all. To let package managers
+fetch from a few registries, list them in `sandbox_network` (user config, or a
+trusted workspace's config, which adds to yours; an untrusted repository's
+entries are ignored):
+
+```toml
+sandbox_network = ["crates.io", "static.crates.io", "index.crates.io", "*.npmjs.org", "pypi.org", "files.pythonhosted.org"]
+```
+
+An entry is a host name, or `*.` and a host name for its subdomains
+(`*.npmjs.org` covers `registry.npmjs.org`, not `npmjs.org`). URLs, ports, IP
+addresses, `localhost` and cloud metadata names are refused when the config is
+read.
+
+With a non-empty list, Oxgraft runs a small HTTP proxy and points sandboxed
+commands at it (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their lowercase
+forms; `NO_PROXY` empty). The proxy relays `CONNECT` (HTTPS) and plain-HTTP
+requests to listed hosts only. It resolves names itself and refuses IP
+literals and any name that resolves to loopback, link-local or metadata
+addresses, so a listed name can't be pointed at your machine's own services.
+Everything else gets `403 Forbidden` with a body naming the host and
+`sandbox_network`, and the bash result notes which hosts were refused.
+Programs that ignore proxy variables, and non-HTTP protocols (git over ssh,
+raw sockets, DNS), still have no network.
+
+- Linux: the sandbox keeps its own empty network namespace (`--unshare-net`).
+  The proxy listens on a unix socket that is bound into the sandbox, and the
+  command runs under a small forwarder (the `oxgraft` binary itself) listening
+  on `127.0.0.1` inside the sandbox.
+- macOS: the proxy listens on `127.0.0.1`, and the Seatbelt profile allows
+  outbound connections to that one port.
+
+If the proxy or the forwarder can't be started, sandboxed commands are
+refused; they never fall back to the host's network. `oxgraft doctor` lists
+the allowed hosts.
+
 The model is told these limits in its system prompt (where it can write,
-that `.git` is read-only, that there is no network), so it reports a command
-that needs to run outside the sandbox instead of retrying it.
+that `.git` is read-only, whether there is network and which hosts the proxy
+lets through), so it reports a command that needs to run outside the sandbox
+instead of retrying it.
 
 ## Limits worth knowing
 

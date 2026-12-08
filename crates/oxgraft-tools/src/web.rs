@@ -102,7 +102,7 @@ impl Tool for WebFetch {
 /// Addresses `web_fetch` never connects to (GRAFT-0073): link-local (cloud
 /// metadata lives there), unspecified, and known metadata addresses. Loopback and
 /// private networks stay allowed (local dev servers).
-fn blocked_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn blocked_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
         IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.octets() == [100, 100, 100, 200],

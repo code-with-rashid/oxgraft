@@ -1636,6 +1636,36 @@ fn the_prompt_describes_the_sandbox_only_when_there_is_one() {
     assert!(!prompt(&open).contains("Sandbox:"), "no note without a sandbox");
 }
 
+// GRAFT-0174 (SPEC-0006 AC86): with `sandbox_network`, the note names the
+// hosts reachable through the proxy instead of "blocked".
+#[test]
+fn the_sandbox_note_names_the_proxied_hosts() {
+    let ws = Ws::new("sandbox-net-note");
+    let profile = Profile::from_toml(
+        "name = \"t\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \"pinned_then_in_order\"\napproval = \"allow_all\"\nsandbox = \"workspace_write\"\n",
+    )
+    .unwrap();
+    let hosts = vec!["crates.io".to_string(), "*.npmjs.org".to_string()];
+    let available = Available {
+        edit_formats: oxgraft_strategies::edit_formats(),
+        contexts: oxgraft_strategies::contexts(),
+        approvals: oxgraft_strategies::approvals(),
+        sandboxes: oxgraft_strategies::sandboxes()
+            .into_iter()
+            .map(|s| oxgraft_strategies::sandbox::NetworkAllowlist::wrap(s, &hosts))
+            .collect(),
+    };
+    let tk = Toolkit::assemble(profile, available).unwrap();
+    let provider = Mock::new(serde_json::from_value(json!({"turns": []})).unwrap());
+    let approver = Fixed(Answer::Yes);
+    let prompt =
+        Agent::new(&tk, &provider, oxgraft_tools::builtin(), &approver, AgentConfig::new("mock", ws.0.clone()))
+            .system_prompt();
+    assert!(prompt.contains("Network access is limited to HTTP(S) through a proxy"), "{prompt}");
+    assert!(prompt.contains("`crates.io`, `*.npmjs.org`"), "{prompt}");
+    assert!(!prompt.contains("Network access is blocked"), "{prompt}");
+}
+
 /// Says yes, but first changes files on disk as if another process did while
 /// the prompt was open.
 struct Meddling(Vec<(std::path::PathBuf, &'static str)>);

@@ -633,12 +633,28 @@ fn run_parallel(jobs: &[Job<'_>], env: &ToolEnv<'_>) -> Vec<Option<Ran>> {
 /// unconfined, so profiles without a sandbox keep their prompt unchanged.
 fn sandbox_note(sandbox: &dyn oxgraft_seams::Sandbox) -> Option<String> {
     let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![String::new()] };
-    let oxgraft_seams::Confinement::Restricted { writable, network } = sandbox.confinement(&probe) else {
+    let oxgraft_seams::Confinement::Restricted { writable, network, allowed_hosts } = sandbox.confinement(&probe)
+    else {
         return None;
     };
     let mut places = vec!["the workspace".to_string(), "the temp directory".to_string()];
     places.extend(writable.iter().map(|w| format!("`{w}`")));
-    let net = if network { "allowed" } else { "blocked (no downloads, package installs or git fetch/push)" };
+    // GRAFT-0174: name the hosts the egress proxy lets through, so the model
+    // neither gives up on `cargo fetch` nor keeps retrying other downloads.
+    let proxied;
+    let net = if network {
+        "allowed"
+    } else if allowed_hosts.is_empty() {
+        "blocked (no downloads, package installs or git fetch/push)"
+    } else {
+        let hosts: Vec<String> = allowed_hosts.iter().map(|h| format!("`{h}`")).collect();
+        proxied = format!(
+            "limited to HTTP(S) through a proxy (already set in HTTP_PROXY/HTTPS_PROXY) to {}; every other host, \
+             IP addresses and non-HTTP protocols (e.g. git over ssh) are refused",
+            hosts.join(", ")
+        );
+        proxied.as_str()
+    };
     Some(format!(
         "\nSandbox: bash commands run in an OS sandbox. They can write only to {}; .git, agent config \
          (.agents, .claude, .oxgraft, .github/workflows, AGENTS.md, .mcp.json …) and everything outside are \

@@ -189,7 +189,8 @@ impl Server {
                 c.args(&config.args);
                 (c, None)
             }
-            Confinement::Restricted { writable, network } => {
+            // Language servers get no proxied network (ADR 0013): `allowed_hosts` is for shell commands.
+            Confinement::Restricted { writable, network, .. } => {
                 let line = std::iter::once(program.to_string_lossy().to_string())
                     .chain(config.args.iter().cloned())
                     .map(|a| sh_quote(&a))

@@ -591,6 +591,21 @@ pub fn confined(
     writable: &[String],
     network: bool,
 ) -> Result<(Command, Placeholders), String> {
+    confined_net(command, workspace, writable, network, None)
+}
+
+/// [`confined`], with `proxy` (GRAFT-0174) as the command's only network when
+/// `network` is false: see `sandbox_net`.
+pub(crate) fn confined_net(
+    command: &str,
+    workspace: &Path,
+    writable: &[String],
+    network: bool,
+    proxy: Option<&crate::sandbox_net::Proxy>,
+) -> Result<(Command, Placeholders), String> {
+    if network && proxy.is_some() {
+        return Err("a proxied sandbox has no other network".into());
+    }
     let ws = workspace.canonicalize().map_err(|e| format!("workspace: {e}"))?;
     let roots = writable_roots(&ws, writable);
     let read_only = read_only_paths(&roots);
@@ -629,8 +644,12 @@ pub fn confined(
         let ancestors: Vec<PathBuf> = ancestors.into_iter().filter(exists).collect();
         let lock = ws.join(".oxgraft").join("placeholders.lock");
         let hidden: Vec<PathBuf> = [lock].into_iter().filter(|p| p.is_file()).collect();
+        let mut args = bwrap_args(&ws, writable, &read_only, &ancestors, &hidden, network, command);
+        if let Some(p) = proxy {
+            args = crate::sandbox_net::bwrap_route(args, p, crate::sandbox_net::forwarder())?;
+        }
         let mut c = Command::new(bwrap);
-        c.args(bwrap_args(&ws, writable, &read_only, &ancestors, &hidden, network, command));
+        c.args(args);
         return Ok((c, placeholders));
     }
     if cfg!(target_os = "macos") {
@@ -641,9 +660,15 @@ pub fn confined(
         // Seatbelt's path rules also deny creating paths that don't exist yet,
         // so no placeholders are needed.
         let literals: Vec<PathBuf> = ancestors.into_iter().chain(links).collect();
-        let profile = seatbelt_profile(&ws, writable, &read_only, &literals, network);
+        let mut profile = seatbelt_profile(&ws, writable, &read_only, &literals, network);
+        let mut env = Vec::new();
+        if let Some(p) = proxy {
+            let (rule, vars) = crate::sandbox_net::seatbelt_rule(p)?;
+            profile.push_str(&rule);
+            env = vars;
+        }
         let mut c = Command::new(exec);
-        c.args(["-p", &profile, "sh", "-c", command]);
+        c.args(["-p", &profile, "sh", "-c", command]).envs(env);
         return Ok((c, Placeholders::default()));
     }
     Err("no OS sandbox is supported on this platform (Linux: bubblewrap, macOS: Seatbelt)".into())

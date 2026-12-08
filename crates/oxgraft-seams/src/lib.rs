@@ -215,7 +215,12 @@ pub enum Confinement {
     /// Runs with the user's full authority.
     None,
     /// Restricted to these writable paths, with or without network.
-    Restricted { writable: Vec<String>, network: bool },
+    ///
+    /// `allowed_hosts` (ADR 0013, GRAFT-0174) only matters when `network` is
+    /// false: shell commands may then reach these hosts (exact names, or
+    /// `*.example.com` for any subdomain) through an HTTP proxy the harness
+    /// runs, and nothing else. Empty means no network at all.
+    Restricted { writable: Vec<String>, network: bool, allowed_hosts: Vec<String> },
 }
 
 /// How shell commands are confined.

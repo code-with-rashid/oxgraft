@@ -244,7 +244,7 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_STOPPED: u8 = 3;
 
 fn available() -> Available {
-    available_with(Vec::new())
+    available_with(Vec::new(), &[])
 }
 
 /// A new git worktree for a run (GRAFT-0102, after Claude Code's `--worktree`):
@@ -438,7 +438,7 @@ fn approvals_suggest(common: &Common, min: usize) -> CliResult {
     let profile = Profile::from_toml(&profile_text).map_err(usage)?;
     let mut rules = mode_rules(&cfg.approval_mode).map_err(usage)?;
     rules.extend(cfg.rules.clone());
-    let toolkit = Toolkit::assemble(profile, available_with(rules)).map_err(usage)?;
+    let toolkit = Toolkit::assemble(profile, available_with(rules, &[])).map_err(usage)?;
     // Session files in an untrusted workspace may have come with the repository,
     // so their "approvals" prove nothing (C6 review fix, as for other workspace files).
     if !cfg.trusted {
@@ -476,7 +476,9 @@ fn approvals_suggest(common: &Common, min: usize) -> CliResult {
     Ok(0)
 }
 
-fn available_with(rules: Vec<oxgraft_strategies::approval::Rule>) -> Available {
+/// `sandbox_network`: hosts sandboxed commands may reach through the egress
+/// proxy (GRAFT-0174); empty leaves every sandbox as it is.
+fn available_with(rules: Vec<oxgraft_strategies::approval::Rule>, sandbox_network: &[String]) -> Available {
     Available {
         edit_formats: oxgraft_strategies::edit_formats(),
         contexts: oxgraft_strategies::contexts(),
@@ -487,7 +489,10 @@ fn available_with(rules: Vec<oxgraft_strategies::approval::Rule>) -> Available {
             )),
             Box::new(oxgraft_strategies::approval::AllowAll),
         ],
-        sandboxes: oxgraft_strategies::sandboxes(),
+        sandboxes: oxgraft_strategies::sandboxes()
+            .into_iter()
+            .map(|s| oxgraft_strategies::sandbox::NetworkAllowlist::wrap(s, sandbox_network))
+            .collect(),
     }
 }
 
@@ -540,7 +545,16 @@ fn stop_on_termination() {
 }
 
 fn main() -> ExitCode {
-    let cli = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
+    // Inside the OS sandbox: relay the command's proxy connections to the
+    // egress proxy's socket (GRAFT-0174). Nothing else runs in this mode.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == oxgraft_tools::sandbox_net::FORWARD_ARG) {
+        std::process::exit(oxgraft_tools::sandbox_net::forward_main(&args[2..]));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        oxgraft_tools::sandbox_net::set_forwarder(exe);
+    }
+    let cli = parse_cli(args).unwrap_or_else(|e| e.exit());
     #[cfg(unix)]
     stop_on_termination();
     match dispatch(cli) {
@@ -831,6 +845,8 @@ struct Setup {
     /// What built `toolkit`, so chat can build one per approval mode (GRAFT-0077).
     profile_text: String,
     user_rules: Vec<oxgraft_strategies::approval::Rule>,
+    /// GRAFT-0174: hosts reachable from the sandbox through the egress proxy.
+    sandbox_network: Vec<String>,
     mode: String,
     provider: Box<dyn oxgraft_seams::Provider>,
     model: String,
@@ -884,7 +900,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     let mut rules = mode_rules(&cfg.approval_mode).map_err(usage)?;
     rules.extend(cfg.rules.clone());
     rules.extend(flag_rules(&common.allow_tool, &common.deny_tool));
-    let toolkit = Toolkit::assemble(profile, available_with(rules)).map_err(usage)?;
+    let toolkit = Toolkit::assemble(profile, available_with(rules, &cfg.sandbox_network)).map_err(usage)?;
     let mut config = AgentConfig::new(&model_ref.model, ws.clone());
     config.max_turns = cfg.max_turns;
     config.max_tokens = cfg.max_tokens;
@@ -1014,6 +1030,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             r.extend(flag_rules(&common.allow_tool, &common.deny_tool));
             r
         },
+        sandbox_network: cfg.sandbox_network.clone(),
         mode: cfg.approval_mode.clone(),
         provider,
         model: model_spec,
@@ -1719,7 +1736,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                 rules.extend(s.user_rules.clone());
                 rules.extend(flag_rules(&[], deny));
                 let profile = Profile::from_toml(&s.profile_text).map_err(usage)?;
-                Toolkit::assemble(profile, available_with(rules)).map_err(usage)
+                Toolkit::assemble(profile, available_with(rules, &s.sandbox_network)).map_err(usage)
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Box::leak(toolkits.into_boxed_slice()))
@@ -2409,6 +2426,13 @@ fn doctor(common: &Common, live: bool) -> CliResult {
                     match oxgraft_tools::sandbox_check(&ws) {
                         Ok(program) => line(true, "sandbox", format!("OS sandbox works here ({program})")),
                         Err(e) => line(false, "sandbox", format!("{e} (shell commands will be refused)")),
+                    }
+                    if !cfg.sandbox_network.is_empty() {
+                        line(
+                            true,
+                            "sandbox network",
+                            format!("HTTP(S) through the egress proxy to {}", cfg.sandbox_network.join(", ")),
+                        );
                     }
                 }
             }

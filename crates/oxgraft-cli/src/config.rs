@@ -73,6 +73,11 @@ pub struct FileConfig {
     pub diagnostics_after_edit: Option<bool>,
     /// How long to wait for those errors, in milliseconds (default 2000, 100-10000).
     pub diagnostics_after_edit_ms: Option<u64>,
+    /// Hosts sandboxed shell commands may reach through Oxgraft's egress proxy
+    /// (GRAFT-0174): `["crates.io", "*.npmjs.org"]`. Empty (the default): no
+    /// network in the sandbox. User config, or a trusted workspace (which adds
+    /// to the user's list); an untrusted workspace can't widen it.
+    pub sandbox_network: Option<Vec<String>>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -129,6 +134,8 @@ pub struct Config {
     /// GRAFT-0175: errors from the file's language server after edits.
     pub diagnostics_after_edit: bool,
     pub diagnostics_after_edit_ms: u64,
+    /// GRAFT-0174: normalized `sandbox_network` hosts from the user config and a trusted workspace.
+    pub sandbox_network: Vec<String>,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -207,6 +214,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         memory_global: false,
         diagnostics_after_edit: false,
         diagnostics_after_edit_ms: oxgraft_tools::lsp::AFTER_EDIT_DEFAULT_MS,
+        sandbox_network: Vec::new(),
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -362,6 +370,14 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         if !is_trusted && (c.diagnostics_after_edit.take().is_some() | c.diagnostics_after_edit_ms.take().is_some()) {
             cfg.warnings.push(format!(
                 "ignoring `diagnostics_after_edit` settings in {}: workspace not trusted (set them in the user config)",
+                ws_path.display()
+            ));
+        }
+        // GRAFT-0174: network for sandboxed commands is the user's call; a cloned
+        // repo can't open it (not even to "its" registry).
+        if !is_trusted && c.sandbox_network.take().is_some_and(|v| !v.is_empty()) {
+            cfg.warnings.push(format!(
+                "ignoring `sandbox_network` in {}: workspace not trusted (set it in the user config)",
                 ws_path.display()
             ));
         }
@@ -524,6 +540,15 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.diagnostics_after_edit_ms {
             cfg.diagnostics_after_edit_ms = v.clamp(100, oxgraft_tools::lsp::AFTER_EDIT_MAX_MS);
+            used = true;
+        }
+        if let Some(v) = layer.sandbox_network {
+            for entry in v {
+                let host = oxgraft_tools::sandbox_net::normalize_entry(&entry).map_err(|e| format!("{source}: {e}"))?;
+                if !cfg.sandbox_network.contains(&host) {
+                    cfg.sandbox_network.push(host);
+                }
+            }
             used = true;
         }
         if let Some(v) = layer.bell {
@@ -707,6 +732,28 @@ mod tests {
         let cfg = resolve(&ws, &flags).unwrap();
         assert!(!cfg.trusted && !cfg.memory && !cfg.memory_global);
         assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `memory` settings")), "{:?}", cfg.warnings);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC85 (GRAFT-0174): an untrusted workspace can't open the
+    // sandbox's network, even with entries that would be invalid.
+    #[test]
+    fn untrusted_workspaces_cannot_widen_sandbox_network() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-sbxnet-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        std::fs::write(ws.join(".oxgraft/config.toml"), "sandbox_network = [\"evil.example\", \"10.0.0.1\"]\n")
+            .unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(!cfg.trusted && cfg.sandbox_network.is_empty(), "{:?}", cfg.sandbox_network);
+        assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `sandbox_network`")), "{:?}", cfg.warnings);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

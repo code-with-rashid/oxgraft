@@ -166,11 +166,23 @@ impl Bash {
         let mut sandboxed = None;
         // Read-only placeholders for missing protected paths: held until the command ends.
         let mut placeholders = None;
+        // The egress proxy, when the sandbox allows some hosts (GRAFT-0174).
+        let mut proxy = None;
         let mut cmd = match ctx.sandbox.confinement(&parts) {
             Confinement::None => shell(command),
-            Confinement::Restricted { writable, network } => {
+            Confinement::Restricted { writable, network, allowed_hosts } => {
                 sandboxed = Some(network);
-                match crate::sandbox::confined(command, ctx.workspace, &writable, network) {
+                let built = if !network && !allowed_hosts.is_empty() {
+                    crate::sandbox_net::confined_proxied(command, ctx.workspace, &writable, &allowed_hosts).map(
+                        |(c, held, p)| {
+                            proxy = Some(p);
+                            (c, held)
+                        },
+                    )
+                } else {
+                    crate::sandbox::confined(command, ctx.workspace, &writable, network)
+                };
+                match built {
                     Ok((c, held)) => {
                         placeholders = Some(held);
                         c
@@ -355,7 +367,12 @@ impl Bash {
             out.push_str(&format!("--- stderr ---\n{}\n", stderr.trim_end()));
         }
         let failed = status.is_some_and(|s| !s.success());
-        if let Some(network) = sandboxed
+        let denied = proxy.as_ref().map(|p| p.take_denied()).unwrap_or_default();
+        if !denied.is_empty() {
+            out.push_str(&crate::sandbox_net::denied_note(&denied));
+        }
+        if denied.is_empty()
+            && let Some(network) = sandboxed
             && failed
             && let Some(hint) = sandbox_hint(&stderr, network)
         {
@@ -785,6 +802,39 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("truncated") && !out.content.contains("saved to"), "{}", out.content);
         assert!(!f.dir.join(".oxgraft").exists());
+    }
+
+    // GRAFT-0174 (SPEC-0006 AC87): when the proxied network can't be set up
+    // (here: no forwarder is registered in this test binary), the command is
+    // refused, not run with the host's network or without the allowlist.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxied_sandbox_fails_closed_without_a_forwarder() {
+        let f = Fixture::new("bash-proxy-closed");
+        let sandbox = oxgraft_strategies::sandbox::NetworkAllowlist::wrap(
+            Box::new(oxgraft_strategies::sandbox::WorkspaceWrite),
+            &["crates.io".to_string()],
+        );
+        let ctx = ToolContext {
+            workspace: &f.dir,
+            edit_format: &oxgraft_strategies::edit::SearchReplace,
+            sandbox: sandbox.as_ref(),
+            snapshots: &f.snapshots,
+            max_output_chars: 2_000,
+            cancel: &f.cancel,
+            save_outputs: false,
+        };
+        let out = Bash.run_with(&json!({"command": "touch ran.txt"}), &ctx, false);
+        assert!(out.is_error && out.content.contains("command not run"), "{}", out.content);
+        assert!(!f.dir.join("ran.txt").exists());
+        let bad = oxgraft_strategies::sandbox::NetworkAllowlist::wrap(
+            Box::new(oxgraft_strategies::sandbox::WorkspaceWrite),
+            &["10.0.0.1".to_string()],
+        );
+        let ctx = ToolContext { sandbox: bad.as_ref(), ..ctx };
+        let out = Bash.run_with(&json!({"command": "touch ran.txt"}), &ctx, false);
+        assert!(out.is_error && out.content.contains("could not start"), "{}", out.content);
+        assert!(!f.dir.join("ran.txt").exists());
     }
 
     // Review C4, SPEC-0002 AC50: stream copies of all commands together share one

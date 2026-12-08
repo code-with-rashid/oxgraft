@@ -1,0 +1,39 @@
+---
+status: accepted
+date: 2026-12-08
+---
+
+# ADR 0013: The sandbox seam can carry a network allowlist
+
+## Context
+
+`Confinement::Restricted { writable, network: bool }` let a sandbox say "no
+network" or "all network". GRAFT-0174 (after Claude Code's `allowedDomains`)
+adds a third state: no direct network, but HTTP(S) to a short list of hosts
+through a proxy Oxgraft runs. The list is user configuration
+(`sandbox_network`), not part of a sandbox strategy, and two consumers need
+it: the bash tool (to start the proxy and route the command through it) and
+core's sandbox note in the system prompt (GRAFT-0147), which only sees the
+sandbox seam. Neither a global in `oxgraft-tools` nor a CLI-written instruction
+would keep both in step.
+
+## Decision
+
+- `Confinement::Restricted` gains `allowed_hosts: Vec<String>`. It only
+  matters when `network` is false; empty means no network, as before.
+- Strategies keep returning an empty list. The CLI wraps the profile's sandbox
+  in `oxgraft_strategies::sandbox::NetworkAllowlist` when `sandbox_network` is
+  set; the wrapper keeps the inner strategy's id and provenance, and changes
+  only a `Restricted` confinement without network.
+- Enforcement lives in `oxgraft-tools` (`sandbox_net`). Anything that can't
+  route a command through the proxy (language servers today) treats a
+  non-empty list as no network.
+
+## Consequences
+
+- Every pattern on `Restricted` names the new field or uses `..`; all such
+  patterns are in this repository (bash, LSP, core's prompt note, tests).
+- The `sandboxed` profile and its strategy id are unchanged, so profiles,
+  sessions and the event protocol need nothing new; `doctor` shows the list.
+- The CLI binary gains a hidden `__sandbox-net-forward` mode, used only inside
+  the Linux sandbox.

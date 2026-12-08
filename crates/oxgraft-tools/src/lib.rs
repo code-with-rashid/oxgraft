@@ -9,6 +9,7 @@ pub mod lsp;
 pub mod mcp;
 mod repomap;
 mod sandbox;
+pub mod sandbox_net;
 mod search;
 pub mod util;
 mod web;

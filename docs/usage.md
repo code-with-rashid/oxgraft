@@ -123,6 +123,10 @@ memory = false                 # trial: the model may propose short notes for la
 memory_scope = "workspace"     # where notes are kept: "workspace" (one list per workspace) or "global"
 diagnostics_after_edit = false # trial: after edit/write, append the file's errors from your [lsp_servers] (see "Errors after each edit")
 diagnostics_after_edit_ms = 2000  # how long an edit waits for them (100-10000)
+sandbox_network = []           # hosts sandboxed commands may reach over HTTP(S) through Oxgraft's proxy, e.g.
+                               # ["crates.io", "static.crates.io", "index.crates.io", "*.npmjs.org"]; exact names or
+                               # "*." + name (subdomains only); empty = no network in the sandbox. User config, or a
+                               # trusted workspace (adds to yours); see "The OS sandbox" in Safety
 
 # User config only: workspaces whose own hooks and MCP servers may run.
 trusted_workspaces = ["/home/me/code/my-repo"]

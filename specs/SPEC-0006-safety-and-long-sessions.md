@@ -2,7 +2,7 @@
 id: SPEC-0006
 title: Sandbox, interrupts, budgets, compaction
 status: implemented
-grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148, GRAFT-0149, GRAFT-0157, GRAFT-0158, GRAFT-0159, GRAFT-0161, GRAFT-0168, GRAFT-0169]
+grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148, GRAFT-0149, GRAFT-0157, GRAFT-0158, GRAFT-0159, GRAFT-0161, GRAFT-0168, GRAFT-0169, GRAFT-0174]
 ---
 
 # SPEC-0006: Safety and long sessions
@@ -269,3 +269,34 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   A hooks or template directory or an included file (`core.hooksPath`,
   `init.templateDir`, `include[If].path`, other than `/dev/null`) can't be
   read, so it is denied when any shell deny rule exists.
+- **AC80** `sandbox_network` (GRAFT-0174, ADR 0013) is empty by default, and
+  then a sandboxed command has no network, exactly as before. A non-empty list
+  only adds hosts to a sandbox without network (`Confinement::Restricted`
+  gains `allowed_hosts`); unconfined runs and the strategy id are unchanged.
+- **AC81** An entry is a host name or `*.` plus a host name (subdomains only,
+  not the name itself, not lookalikes); case and a trailing dot are ignored.
+  URLs, ports, IP addresses, other wildcards, `localhost` and cloud metadata
+  names are a config error.
+- **AC82** With a non-empty list, sandboxed commands get `HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY` (and lowercase) pointing at Oxgraft's proxy and
+  an empty `NO_PROXY`. The proxy relays `CONNECT host:port` and absolute-URI
+  `http://` requests to listed hosts (with the checked `Host` header, no
+  `Proxy-*` headers); any other host gets `403` with a body naming the host and
+  `sandbox_network`, and the bash result ends with a note listing refused hosts.
+- **AC83** The proxy refuses IP literals in any spelling, cloud metadata
+  names, names that resolve only to loopback, link-local, unspecified,
+  multicast or metadata addresses, and requests that are not proxy requests.
+- **AC84** On Linux the sandbox keeps `--unshare-net`; the proxy's unix socket
+  and the forwarder are bound in after every other mount, and the command runs
+  under the forwarder, which listens on 127.0.0.1 inside the sandbox. In the
+  real sandbox, `curl` reaches a listed host over HTTP and through `CONNECT`, a
+  non-listed host gets 403, and bypassing the proxy reaches nothing. On macOS
+  the Seatbelt profile allows outbound connections only to the proxy's
+  loopback port.
+- **AC85** A workspace's `sandbox_network` is read only when the workspace is
+  trusted (and then adds to the user's list); otherwise it is ignored with a
+  warning.
+- **AC86** The sandbox note in the system prompt names the hosts reachable
+  through the proxy instead of saying network is blocked.
+- **AC87** When the proxy can't start (e.g. an invalid allowlist) or no
+  forwarder is available, sandboxed commands are refused and not run.
