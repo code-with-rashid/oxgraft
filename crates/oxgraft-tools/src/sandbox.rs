@@ -130,6 +130,111 @@ fn read_only_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
     kept
 }
 
+/// Empty stand-ins for protected paths that don't exist yet (review fix of
+/// GRAFT-0133). bubblewrap can only mount over a path that exists, and inside the
+/// writable workspace bind any mount point it created would land on the host
+/// anyway; so Oxgraft creates an empty directory (or, for the protected file
+/// names, an empty file) itself, mounts it read-only, and removes it again when
+/// this guard drops, if it is still empty and no other sandboxed command still
+/// uses it. A crash can leave such empty placeholders behind.
+#[derive(Debug, Default)]
+pub struct Placeholders {
+    /// Paths this guard holds a reference to, parents before children.
+    paths: Vec<PathBuf>,
+}
+
+type Registry = std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>;
+
+/// Placeholders in use, with how many live guards hold each.
+fn placeholder_registry() -> &'static Registry {
+    static R: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+impl Placeholders {
+    /// Make every path in `read_only` exist, creating empty placeholders for the
+    /// missing ones. Paths under a writable root that doesn't exist are skipped
+    /// (nothing is mounted there, so they stay read-only). Fails closed when a
+    /// path can't be protected.
+    fn ensure(read_only: &[PathBuf], roots: &[PathBuf]) -> Result<Placeholders, String> {
+        let mut reg = placeholder_registry().lock().unwrap_or_else(|e| e.into_inner());
+        // Dropped on an early return: releases what was taken so far.
+        let mut guard = Placeholders::default();
+        for p in read_only {
+            // The innermost root: a nested one that doesn't exist yet must not be created.
+            let Some(root) = roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.components().count()) else {
+                continue;
+            };
+            if !root.is_dir() {
+                continue;
+            }
+            // Every component below the root, so `.github/workflows` gets a `.github` too.
+            let mut chain: Vec<&Path> = p.ancestors().take_while(|a| a.starts_with(root) && a != root).collect();
+            chain.reverse();
+            for (i, part) in chain.iter().enumerate() {
+                let last = i + 1 == chain.len();
+                if let Some(count) = reg.get_mut(*part) {
+                    *count += 1;
+                    guard.paths.push(part.to_path_buf());
+                    continue;
+                }
+                if std::fs::symlink_metadata(part).is_ok() {
+                    let Ok(meta) = std::fs::metadata(part) else {
+                        drop(reg);
+                        return Err(format!("{} is a dangling symlink, so it can't be kept read-only", part.display()));
+                    };
+                    if !last && !meta.is_dir() {
+                        drop(reg);
+                        return Err(format!(
+                            "{} is not a directory, so {} can't be kept read-only",
+                            part.display(),
+                            p.display()
+                        ));
+                    }
+                    continue;
+                }
+                let file = last && p.file_name().is_some_and(|n| READ_ONLY_FILES.iter().any(|f| n == *f));
+                let made = if file {
+                    std::fs::OpenOptions::new().write(true).create_new(true).open(part).map(drop)
+                } else {
+                    std::fs::create_dir(part)
+                };
+                if let Err(e) = made {
+                    drop(reg);
+                    return Err(format!("cannot create a read-only placeholder at {}: {e}", part.display()));
+                }
+                reg.insert(part.to_path_buf(), 1);
+                guard.paths.push(part.to_path_buf());
+            }
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for Placeholders {
+    fn drop(&mut self) {
+        let mut reg = placeholder_registry().lock().unwrap_or_else(|e| e.into_inner());
+        for p in self.paths.iter().rev() {
+            let Some(count) = reg.get_mut(p) else { continue };
+            *count -= 1;
+            if *count > 0 {
+                continue;
+            }
+            reg.remove(p);
+            // Only while still an empty placeholder: anything put there since stays.
+            match std::fs::symlink_metadata(p) {
+                Ok(m) if m.is_dir() => {
+                    let _ = std::fs::remove_dir(p);
+                }
+                Ok(m) if m.is_file() && m.len() == 0 => {
+                    let _ = std::fs::remove_file(p);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// bubblewrap arguments (everything after the program name).
 fn bwrap_args(ws: &Path, writable: &[String], read_only: &[PathBuf], network: bool, command: &str) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().to_string();
@@ -143,10 +248,11 @@ fn bwrap_args(ws: &Path, writable: &[String], read_only: &[PathBuf], network: bo
     for w in writable {
         a.extend(["--bind-try".into(), w.clone(), w.clone()]);
     }
-    // After the writable binds, so these mounts win (GRAFT-0133). `-try` skips
-    // paths that don't exist.
+    // After the writable binds, so these mounts win (GRAFT-0133). Not `-try`:
+    // missing paths get a placeholder first (`Placeholders`), and one that
+    // vanished since makes bwrap fail rather than leave the path creatable.
     for p in read_only {
-        a.extend(["--ro-bind-try".into(), s(p), s(p)]);
+        a.extend(["--ro-bind".into(), s(p), s(p)]);
     }
     if !network {
         a.push("--unshare-net".into());
@@ -185,8 +291,14 @@ fn seatbelt_profile(ws: &Path, writable: &[String], read_only: &[PathBuf], netwo
 }
 
 /// Build a command that runs `command` with writes limited to the workspace (plus
-/// `writable`) and, unless `network`, no network access.
-pub fn confined(command: &str, workspace: &Path, writable: &[String], network: bool) -> Result<Command, String> {
+/// `writable`) and, unless `network`, no network access. Keep the returned
+/// [`Placeholders`] alive until the command and everything it started has ended.
+pub fn confined(
+    command: &str,
+    workspace: &Path,
+    writable: &[String],
+    network: bool,
+) -> Result<(Command, Placeholders), String> {
     let ws = workspace.canonicalize().map_err(|e| format!("workspace: {e}"))?;
     let roots = writable_roots(&ws, writable);
     let read_only = read_only_paths(&roots);
@@ -204,19 +316,24 @@ pub fn confined(command: &str, workspace: &Path, writable: &[String], network: b
                 String::from_utf8_lossy(&probe.stderr).trim()
             ));
         }
+        let placeholders = Placeholders::ensure(&read_only, &roots)?;
+        // Paths under a writable root that doesn't exist aren't mounted at all.
+        let read_only: Vec<PathBuf> = read_only.into_iter().filter(|p| p.symlink_metadata().is_ok()).collect();
         let mut c = Command::new(bwrap);
         c.args(bwrap_args(&ws, writable, &read_only, network, command));
-        return Ok(c);
+        return Ok((c, placeholders));
     }
     if cfg!(target_os = "macos") {
         let exec = Path::new("/usr/bin/sandbox-exec");
         if !exec.exists() {
             return Err("sandbox-exec is not available".into());
         }
+        // Seatbelt's path rules also deny creating paths that don't exist yet,
+        // so no placeholders are needed.
         let profile = seatbelt_profile(&ws, writable, &read_only, network);
         let mut c = Command::new(exec);
         c.args(["-p", &profile, "sh", "-c", command]);
-        return Ok(c);
+        return Ok((c, Placeholders::default()));
     }
     Err("no OS sandbox is supported on this platform (Linux: bubblewrap, macOS: Seatbelt)".into())
 }
@@ -224,7 +341,7 @@ pub fn confined(command: &str, workspace: &Path, writable: &[String], network: b
 /// Check that the OS sandbox can actually run a command here; returns the sandbox
 /// program it uses (shown by `doctor`).
 pub fn check(workspace: &Path) -> Result<String, String> {
-    let mut c = confined("true", workspace, &[], false)?;
+    let (mut c, _placeholders) = confined("true", workspace, &[], false)?;
     let program = c.get_program().to_string_lossy().to_string();
     let out = c.current_dir(workspace).output().map_err(|e| e.to_string())?;
     if out.status.success() { Ok(program) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
@@ -264,9 +381,73 @@ mod tests {
         let w = ws.to_string_lossy().to_string();
         let git = ws.join(".git").to_string_lossy().to_string();
         let bind = pos(&args, &["--bind", &w, &w]);
-        let ro_git = pos(&args, &["--ro-bind-try", &git, &git]);
+        let ro_git = pos(&args, &["--ro-bind", &git, &git]);
         assert!(bind < ro_git, "read-only mounts must come after the writable bind: {args:?}");
         assert!(ro_git < pos(&args, &["--"]));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0133 review fix: protected paths that don't exist get empty read-only
+    // placeholders (bwrap can only mount over an existing path), mounted without
+    // `-try`, and removed again when the guard drops. Not run under bwrap here.
+    #[test]
+    fn missing_protected_paths_get_placeholders_that_are_removed_after() {
+        let ws = temp_ws("ro-missing");
+        let roots = writable_roots(&ws, &[]);
+        let ro = read_only_paths(&roots);
+        let held = Placeholders::ensure(&ro, &roots).unwrap();
+        for d in [".git", ".claude", ".agents", ".oxgraft", ".codex", ".gemini", ".aws", ".github/workflows"] {
+            assert!(ws.join(d).is_dir(), "{d}");
+        }
+        for f in READ_ONLY_FILES {
+            let m = std::fs::metadata(ws.join(f)).unwrap();
+            assert!(m.is_file() && m.len() == 0, "{f}");
+        }
+        let args = bwrap_args(&ws, &[], &ro, false, "true");
+        assert!(!args.iter().any(|a| a == "--ro-bind-try"), "{args:?}");
+        for name in [".claude", "AGENTS.md", ".github/workflows", ".git"] {
+            let p = ws.join(name).to_string_lossy().to_string();
+            assert!(pos(&args, &["--ro-bind", &p, &p]) > pos(&args, &["--bind"]), "{name}");
+        }
+        // A second sandboxed command shares the placeholders: they outlive the first.
+        let second = Placeholders::ensure(&ro, &roots).unwrap();
+        // Something written from outside the sandbox (Oxgraft's own output dir) is kept.
+        std::fs::create_dir_all(ws.join(".oxgraft/outputs")).unwrap();
+        drop(held);
+        assert!(ws.join(".claude").is_dir() && ws.join("AGENTS.md").is_file());
+        drop(second);
+        let left: Vec<_> = std::fs::read_dir(&ws).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from(".oxgraft")], "only non-empty paths stay");
+        // A user's own empty file is never removed.
+        std::fs::write(ws.join("CLAUDE.md"), "").unwrap();
+        drop(Placeholders::ensure(&ro, &roots).unwrap());
+        assert!(ws.join("CLAUDE.md").is_file());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0133 review fix: what can't be protected fails closed; a writable
+    // root that doesn't exist gets nothing (it isn't mounted, so stays read-only).
+    #[cfg(unix)]
+    #[test]
+    fn unprotectable_paths_fail_closed() {
+        let ws = temp_ws("ro-unprotectable");
+        std::os::unix::fs::symlink(ws.join("nowhere"), ws.join(".claude")).unwrap();
+        let roots = writable_roots(&ws, &[]);
+        let err = Placeholders::ensure(&read_only_paths(&roots), &roots).unwrap_err();
+        assert!(err.contains("dangling symlink"), "{err}");
+        assert!(!ws.join(".git").exists(), "what was made before the failure is removed");
+        std::fs::remove_file(ws.join(".claude")).unwrap();
+        std::fs::write(ws.join(".github"), "a file").unwrap();
+        let err = Placeholders::ensure(&read_only_paths(&roots), &roots).unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+        std::fs::remove_file(ws.join(".github")).unwrap();
+
+        let missing = ws.join("not-there").to_string_lossy().to_string();
+        let roots = writable_roots(&ws, &[missing]);
+        let held = Placeholders::ensure(&read_only_paths(&roots), &roots).unwrap();
+        assert!(!ws.join("not-there").exists());
+        drop(held);
+        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -345,8 +526,9 @@ mod tests {
         let ws = temp_ws("ro-real");
         std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(ws.join("src")).unwrap();
-        let cmd = "touch .git/hooks/x 2>/dev/null; touch src/x; mkdir -p .claude/commands 2>/dev/null; echo done";
-        let mut c = match confined(cmd, &ws, &[], false) {
+        let cmd = "touch .git/hooks/x 2>/dev/null; touch src/x; mkdir -p .claude/commands 2>/dev/null; \
+                   echo x > AGENTS.md 2>/dev/null; mkdir -p .github/workflows/x 2>/dev/null; echo done";
+        let (mut c, held) = match confined(cmd, &ws, &[], false) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("skipping: {e}");
@@ -357,15 +539,18 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("done"), "{out:?}");
         assert!(ws.join("src/x").exists(), "ordinary files must stay writable");
         assert!(!ws.join(".git/hooks/x").exists(), ".git must be read-only in the sandbox");
-        if cfg!(target_os = "macos") {
-            assert!(!ws.join(".claude").exists(), "agent config can't be created either");
+        // Missing agent config can't be created either (review fix), and no
+        // placeholder is left behind once the command is done.
+        drop(held);
+        for p in [".claude", "AGENTS.md", ".github"] {
+            assert!(!ws.join(p).exists(), "{p} was created or left behind");
         }
         let has_git = std::process::Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
         if has_git {
             let _ = std::fs::remove_dir_all(ws.join(".git"));
             let init = std::process::Command::new("git").args(["init", "-q"]).current_dir(&ws).status().unwrap();
             assert!(init.success());
-            let mut c = confined("git status --short && git diff --stat && echo ok", &ws, &[], false).unwrap();
+            let (mut c, _held) = confined("git status --short && git diff --stat && echo ok", &ws, &[], false).unwrap();
             let out = c.current_dir(&ws).output().unwrap();
             assert!(String::from_utf8_lossy(&out.stdout).contains("ok"), "git status must work: {out:?}");
         }
@@ -452,7 +637,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let outside = dirs_outside();
         let cmd = format!("echo in > inside.txt; echo out > '{}' 2>/dev/null; echo done", outside.display());
-        let mut c = match confined(&cmd, &ws, &[], false) {
+        let (mut c, _held) = match confined(&cmd, &ws, &[], false) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("skipping: {e}");

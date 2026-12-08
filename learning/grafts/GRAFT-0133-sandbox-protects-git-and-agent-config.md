@@ -81,6 +81,33 @@ per-profile writable list, so there is no `git commit` opt-out key yet.
 Unit tests only so far; the real-sandbox test needs bwrap with user namespaces
 (or macOS).
 
+Review fix (2026-12-08, iteration 210): bwrap's `--ro-bind-try` skipped
+protected paths that didn't exist, so a sandboxed command could create
+`.claude/`, `.oxgraft/config.toml`, `.mcp.json`, `AGENTS.md`,
+`.github/workflows` or `.git`. bwrap can only mount over an existing path, and
+any mount point it made inside the writable workspace bind would be created on
+the host anyway, so Oxgraft now creates empty placeholders itself (a directory,
+or an empty file for `.mcp.json`/`AGENTS.md`/`CLAUDE.md`/`GEMINI.md`; `.github`
+too when missing), mounts every protected path with `--ro-bind` (no `-try`),
+and removes the placeholders when the command ends (foreground) or is stopped
+and forgotten (background, including a command moved to the background at its
+timeout), only if still empty and no other sandboxed command
+in the process holds them (a refcounted registry). A dangling symlink or a
+non-directory parent (`.github` as a file) fails closed. Seatbelt already
+denied creating missing paths (path rules, no mount points), so macOS needs no
+placeholders. Tests: `missing_protected_paths_get_placeholders_that_are_removed_after`,
+`unprotectable_paths_fail_closed`, and the real-sandbox test now also tries to
+create `.claude`, `AGENTS.md` and `.github/workflows` and checks nothing is
+left. Not run under bwrap (not installed where this was written): the bwrap
+arguments are unit-tested only. Residual: while a sandboxed command runs, the
+placeholders are visible in the workspace (e.g. `git status` shows an empty
+`AGENTS.md`); a crash leaves them behind; a second Oxgraft process in the same
+workspace doesn't share the registry, so one finishing can remove a placeholder
+the other still has mounted. `git init` inside the sandbox in a workspace
+without `.git` now fails (the empty `.git` is read-only), as the prompt note
+already says. A protected path that is a symlink is protected at its target,
+but the link itself can still be replaced (pre-existing).
+
 ## Decision
 
 Pending maintainer review.

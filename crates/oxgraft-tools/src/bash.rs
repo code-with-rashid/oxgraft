@@ -160,12 +160,17 @@ impl Bash {
         };
         let parts = oxgraft_seams::Command { program: "shell".into(), args: vec![command.into()] };
         let mut sandboxed = None;
+        // Read-only placeholders for missing protected paths: held until the command ends.
+        let mut placeholders = None;
         let mut cmd = match ctx.sandbox.confinement(&parts) {
             Confinement::None => shell(command),
             Confinement::Restricted { writable, network } => {
                 sandboxed = Some(network);
                 match crate::sandbox::confined(command, ctx.workspace, &writable, network) {
-                    Ok(c) => c,
+                    Ok((c, held)) => {
+                        placeholders = Some(held);
+                        c
+                    }
                     // Fail closed: never fall back to running unconfined.
                     Err(e) => return ToolOutput::error(format!("sandbox unavailable, command not run: {e}")),
                 }
@@ -203,7 +208,7 @@ impl Bash {
             Err(e) => return ToolOutput::error(format!("could not start shell: {e}")),
         };
         if background && input.get("background").and_then(Value::as_bool).unwrap_or(false) {
-            return match crate::background::start(child, command) {
+            return match crate::background::start(child, command, placeholders) {
                 Ok(id) => ToolOutput::ok(format!(
                     "started background command {id}; read its output with bash_output {{\"id\": {id}}} (it is stopped when the run ends)"
                 )),
@@ -265,7 +270,7 @@ impl Bash {
                         // Still running at its timeout: keep it running in the
                         // background when there is room (GRAFT-0141).
                         if !cancelled && promote {
-                            match crate::background::adopt(child, command) {
+                            match crate::background::adopt(child, command, &mut placeholders) {
                                 Ok((id, buffer)) => {
                                     for c in &captures {
                                         c.lock().unwrap_or_else(|e| e.into_inner()).forward = Some(buffer.clone());

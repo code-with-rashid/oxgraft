@@ -33,6 +33,9 @@ struct Process {
     reaped: bool,
     /// The model has been told that it exited (GRAFT-0142).
     notified: bool,
+    /// Read-only placeholders the OS sandbox made for this command; removed
+    /// when the process is forgotten (after it was stopped).
+    _placeholders: Option<crate::sandbox::Placeholders>,
 }
 
 impl Process {
@@ -111,7 +114,12 @@ fn registry() -> &'static Mutex<BTreeMap<u32, Process>> {
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Register a spawned child whose stdout/stderr are piped; returns its id.
-pub fn start(mut child: Child, command: &str) -> Result<u32, String> {
+/// `placeholders` (from the OS sandbox) are kept until the process is stopped and forgotten.
+pub fn start(
+    mut child: Child,
+    command: &str,
+    placeholders: Option<crate::sandbox::Placeholders>,
+) -> Result<u32, String> {
     let mut reg = registry().lock().map_err(|_| "background registry poisoned")?;
     prune(&mut reg);
     let running = reg.values_mut().map(Process::running).filter(|r| *r).count();
@@ -145,7 +153,16 @@ pub fn start(mut child: Child, command: &str) -> Result<u32, String> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     reg.insert(
         id,
-        Process { child, output, shown: 0, command: command.to_string(), exit: None, reaped: false, notified: false },
+        Process {
+            child,
+            output,
+            shown: 0,
+            command: command.to_string(),
+            exit: None,
+            reaped: false,
+            notified: false,
+            _placeholders: placeholders,
+        },
     );
     Ok(id)
 }
@@ -155,7 +172,12 @@ pub fn start(mut child: Child, command: &str) -> Result<u32, String> {
 /// already being read: the caller forwards further output into the returned
 /// buffer. On Unix the child must lead its own process group. Gives the child
 /// back when the registry is full.
-pub(crate) fn adopt(child: Child, command: &str) -> Result<(u32, Arc<Mutex<Buffer>>), Child> {
+/// The sandbox's `placeholders` move with it on success (they must outlive the process).
+pub(crate) fn adopt(
+    child: Child,
+    command: &str,
+    placeholders: &mut Option<crate::sandbox::Placeholders>,
+) -> Result<(u32, Arc<Mutex<Buffer>>), Child> {
     let Ok(mut reg) = registry().lock() else { return Err(child) };
     prune(&mut reg);
     if reg.values_mut().map(Process::running).filter(|r| *r).count() >= MAX_PROCESSES {
@@ -171,6 +193,7 @@ pub(crate) fn adopt(child: Child, command: &str) -> Result<(u32, Arc<Mutex<Buffe
         exit: None,
         reaped: false,
         notified: false,
+        _placeholders: placeholders.take(),
     };
     reg.insert(id, process);
     Ok((id, output))
@@ -608,6 +631,7 @@ mod tests {
                 exit: None,
                 reaped: false,
                 notified: false,
+                _placeholders: None,
             }
         };
         let mut reg = BTreeMap::new();
