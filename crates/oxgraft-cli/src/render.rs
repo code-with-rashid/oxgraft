@@ -303,7 +303,9 @@ pub fn models() {
     );
     println!(
         "(†) vertex: ANTHROPIC_VERTEX_PROJECT_ID and CLOUD_ML_REGION (`global` or e.g. `us-east5`); the token comes \
-         from GOOGLE_OAUTH_ACCESS_TOKEN or VERTEX_ACCESS_TOKEN, else from `gcloud auth print-access-token`."
+         from GOOGLE_OAUTH_ACCESS_TOKEN or VERTEX_ACCESS_TOKEN, else application-default credentials \
+         (GOOGLE_APPLICATION_CREDENTIALS or `gcloud auth application-default login`; user credentials only), else \
+         `gcloud auth print-access-token`."
     );
     println!("{:<12} {:<34} {:<26} mock:tests/fixtures/hello.json", "mock", "-", "-");
     println!("\nShort names:");

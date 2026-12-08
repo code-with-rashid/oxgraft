@@ -1,12 +1,15 @@
-//! Claude through Google Cloud Vertex AI (GRAFT-0183, SPEC-0001 AC70-AC79).
+//! Claude through Google Cloud Vertex AI (GRAFT-0183, SPEC-0001 AC70-AC79;
+//! application-default credentials GRAFT-0187, AC93-AC96).
 //!
 //! `rawPredict` and `streamRawPredict` on
 //! `projects/{project}/locations/{region}/publishers/anthropic/models/{model}`
 //! take the Anthropic Messages body with `anthropic_version:
 //! "vertex-2023-10-16"` and the model in the URL; the stream is the same
 //! server-sent events as the Anthropic API. Auth is an OAuth access token from
-//! the environment, or from `gcloud auth print-access-token` (with a timeout,
-//! cached, fetched again once after a 401).
+//! the environment; else one refreshed from application-default credentials
+//! of type `authorized_user` (`gcloud auth application-default login`); else
+//! one from `gcloud auth print-access-token` (with a timeout). Fetched tokens
+//! are cached and fetched again once after a 401.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -18,7 +21,7 @@ use oxgraft_seams::{Completion, CompletionRequest, ErrorKind, Provider, Provider
 use serde_json::{Value, json};
 
 use crate::anthropic::{StreamState, base_model_id, parse_response_as, platform_body};
-use crate::http::{post_json, post_sse};
+use crate::http::{post_json, post_json_bytes, post_sse};
 use crate::sigv4::uri_encode;
 
 pub const ID: &str = "vertex";
@@ -28,6 +31,11 @@ pub const EXAMPLE: &str = "vertex/claude-sonnet-4-5@20250929";
 /// gcloud tokens live an hour; fetch a new one well before.
 const TOKEN_TTL: Duration = Duration::from_secs(45 * 60);
 const TOKEN_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Google's OAuth 2.0 token endpoint, where a refresh token is exchanged.
+const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Name of the application-default credentials file in gcloud's config directory.
+const ADC_FILE: &str = "application_default_credentials.json";
 
 #[cfg(windows)]
 const GCLOUD: &str = "gcloud.cmd";
@@ -37,6 +45,9 @@ const GCLOUD: &str = "gcloud";
 enum TokenSource {
     /// `GOOGLE_OAUTH_ACCESS_TOKEN` or `VERTEX_ACCESS_TOKEN`.
     Static(String),
+    /// Application-default credentials of type `authorized_user`, whose
+    /// refresh token is exchanged for access tokens (GRAFT-0187).
+    AuthorizedUser(AuthorizedUser),
     /// A command that prints a token (`gcloud auth print-access-token`).
     /// With `recheck`, the program is a gcloud found by [`find_gcloud`] and
     /// is checked again before every run, against these untrusted roots,
@@ -44,11 +55,24 @@ enum TokenSource {
     Command { program: PathBuf, args: Vec<String>, timeout: Duration, recheck: Option<Vec<PathBuf>> },
 }
 
+/// An `authorized_user` credentials file (`gcloud auth application-default
+/// login`): an OAuth client and a refresh token for it.
+struct AuthorizedUser {
+    client_id: String,
+    client_secret: String,
+    refresh_token: String,
+    /// The OAuth token endpoint (Google's; a local server in tests).
+    token_url: String,
+    /// The file it came from, named in errors.
+    file: PathBuf,
+}
+
 pub struct Vertex {
     project: String,
     region: String,
     base_url: String,
     source: TokenSource,
+    /// A fetched token and when it stops being used.
     cached: Mutex<Option<(String, Instant)>>,
     effort: Option<String>,
     thinking: bool,
@@ -75,8 +99,8 @@ fn config_error(message: impl Into<String>) -> ProviderError {
 fn no_token_error() -> ProviderError {
     config_error(
         "no Google access token: set GOOGLE_OAUTH_ACCESS_TOKEN (e.g. from `gcloud auth print-access-token`), or \
-         install the gcloud CLI and run `gcloud auth login`; service-account key files and Application Default \
-         Credentials are not read",
+         run `gcloud auth application-default login`, or install the gcloud CLI and run `gcloud auth login`; \
+         service-account key files are not read",
     )
 }
 
@@ -84,9 +108,24 @@ fn no_token_error() -> ProviderError {
 /// keys from the environment (GRAFT-0145). The last few are kept.
 static FETCHED_TOKENS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Access tokens this process fetched at run time (not from the environment).
+/// Secrets read from a credentials file (refresh token, client secret), kept
+/// for masking as long as the process runs (GRAFT-0187).
+static FILE_SECRETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Access tokens this process fetched at run time (not from the environment),
+/// and the secrets of the application-default credentials file it read.
 pub fn fetched_tokens() -> Vec<String> {
-    FETCHED_TOKENS.lock().map(|t| t.clone()).unwrap_or_default()
+    let mut all = FETCHED_TOKENS.lock().map(|t| t.clone()).unwrap_or_default();
+    all.extend(FILE_SECRETS.lock().map(|t| t.clone()).unwrap_or_default());
+    all
+}
+
+fn remember_file_secret(secret: &str) {
+    if let Ok(mut secrets) = FILE_SECRETS.lock()
+        && !secrets.iter().any(|s| s == secret)
+    {
+        secrets.push(secret.to_string());
+    }
 }
 
 fn remember_token(token: &str) {
@@ -311,11 +350,154 @@ fn valid_name(value: &str, extra: &[u8]) -> bool {
         && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || extra.contains(&b))
 }
 
+/// What an application-default credentials file holds.
+enum Adc {
+    AuthorizedUser(AuthorizedUser),
+    /// Another `type` (`service_account`, `external_account`, ...), named.
+    Unsupported(String),
+}
+
+/// Read an application-default credentials file. Unreadable or invalid JSON,
+/// and an `authorized_user` file missing a field, are errors; a `type` Oxgraft
+/// can't use is [`Adc::Unsupported`]. Its secrets join the masked set.
+fn read_adc(file: &Path, token_url: &str) -> Result<Adc, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{} cannot be read: {e}", file.display()))?;
+    // serde_json's messages give a position, never the file's content.
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{} is not a credentials JSON file: {e}", file.display()))?;
+    let kind = v.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+    if kind != "authorized_user" {
+        let kind = if kind.is_empty() { "(no type)".to_string() } else { kind };
+        return Ok(Adc::Unsupported(kind));
+    }
+    let field = |name: &str| {
+        v.get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("{} is an `authorized_user` credentials file without `{name}`", file.display()))
+    };
+    let (client_id, client_secret, refresh_token) =
+        (field("client_id")?, field("client_secret")?, field("refresh_token")?);
+    remember_file_secret(&refresh_token);
+    remember_file_secret(&client_secret);
+    Ok(Adc::AuthorizedUser(AuthorizedUser {
+        client_id,
+        client_secret,
+        refresh_token,
+        token_url: token_url.to_string(),
+        file: file.to_path_buf(),
+    }))
+}
+
+fn unsupported_adc_error(file: &Path, kind: &str) -> ProviderError {
+    config_error(format!(
+        "GOOGLE_APPLICATION_CREDENTIALS points to {}, a `{kind}` credentials file, which Oxgraft can't use (only \
+         `authorized_user`, from `gcloud auth application-default login`); set GOOGLE_OAUTH_ACCESS_TOKEN (e.g. from \
+         `gcloud auth print-access-token`), or unset GOOGLE_APPLICATION_CREDENTIALS to use the gcloud CLI (a \
+         service account can be activated there with `gcloud auth activate-service-account`)",
+        file.display()
+    ))
+}
+
+/// The application-default credentials to use (GRAFT-0187, SPEC-0001 AC93,
+/// AC94): `explicit` (`GOOGLE_APPLICATION_CREDENTIALS`) must be a usable
+/// `authorized_user` file, or it is a configuration error (fail closed: never
+/// quietly another identity). Without it, the `well_known` file is used if it
+/// is one; a missing, unreadable or other-type well-known file is skipped, so
+/// the gcloud CLI is tried next.
+fn adc_source(
+    explicit: Option<&Path>,
+    well_known: Option<&Path>,
+    token_url: &str,
+) -> Result<Option<AuthorizedUser>, ProviderError> {
+    if let Some(file) = explicit {
+        return match read_adc(file, token_url) {
+            Ok(Adc::AuthorizedUser(user)) => Ok(Some(user)),
+            Ok(Adc::Unsupported(kind)) => Err(unsupported_adc_error(file, &kind)),
+            Err(why) => Err(config_error(format!(
+                "GOOGLE_APPLICATION_CREDENTIALS is set but {why}; point it at the file `gcloud auth \
+                 application-default login` writes, or unset it"
+            ))),
+        };
+    }
+    match well_known.filter(|f| f.is_file()).map(|f| read_adc(f, token_url)) {
+        Some(Ok(Adc::AuthorizedUser(user))) => Ok(Some(user)),
+        _ => Ok(None),
+    }
+}
+
+/// gcloud's well-known application-default credentials file:
+/// `$CLOUDSDK_CONFIG/application_default_credentials.json`, else
+/// `~/.config/gcloud/…` (Unix) or `%APPDATA%\gcloud\…` (Windows). Only an
+/// absolute directory counts: a relative one would name the workspace.
+fn well_known_adc_path(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let dir = match get("CLOUDSDK_CONFIG") {
+        Some(dir) => PathBuf::from(dir),
+        None if cfg!(windows) => PathBuf::from(get("APPDATA")?).join("gcloud"),
+        None => PathBuf::from(get("HOME")?).join(".config").join("gcloud"),
+    };
+    dir.is_absolute().then(|| dir.join(ADC_FILE))
+}
+
+/// Exchange the refresh token for an access token at the token endpoint
+/// (form-encoded `grant_type=refresh_token`). Returns the token and how long
+/// to use it: until shortly before `expires_in` runs out.
+fn refresh_access_token(user: &AuthorizedUser) -> Result<(String, Duration), ProviderError> {
+    let form = format!(
+        "grant_type=refresh_token&client_id={}&client_secret={}&refresh_token={}",
+        uri_encode(&user.client_id),
+        uri_encode(&user.client_secret),
+        uri_encode(&user.refresh_token)
+    );
+    let hint = format!(
+        "the application-default credentials in {} may have expired or been revoked: run `gcloud auth \
+         application-default login` again, or set GOOGLE_OAUTH_ACCESS_TOKEN",
+        user.file.display()
+    );
+    let headers = [("content-type", "application/x-www-form-urlencoded".to_string())];
+    let v =
+        post_json_bytes(ID, &user.token_url, &headers, form.as_bytes(), TOKEN_REQUEST_TIMEOUT).map_err(|mut e| {
+            // Network errors and 5xx stay transient (retried); the rest is auth.
+            if e.kind != ErrorKind::Transient {
+                e.kind = ErrorKind::Auth;
+            }
+            e.message = format!("could not get a Google access token: {} ({hint})", e.message);
+            e
+        })?;
+    // One header-safe line: anything else would corrupt the request.
+    let token = v
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(|| {
+            ProviderError::new(
+                ID,
+                ErrorKind::Auth,
+                format!("the Google token endpoint did not return an access token ({hint})"),
+            )
+        })?;
+    let expires_in = match v.get("expires_in") {
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        Some(n) => n.as_u64(),
+        None => None,
+    }
+    .unwrap_or(3600);
+    // Stop five minutes early (half the lifetime for short-lived tokens).
+    let lifetime = expires_in - (expires_in / 2).min(300);
+    Ok((token.to_string(), Duration::from_secs(lifetime)))
+}
+
 impl Vertex {
     /// Project: `ANTHROPIC_VERTEX_PROJECT_ID`, else `GOOGLE_CLOUD_PROJECT`.
     /// Region: `CLOUD_ML_REGION` (`global` or a region such as `us-east5`).
     /// Token: `GOOGLE_OAUTH_ACCESS_TOKEN` or `VERTEX_ACCESS_TOKEN`, else
-    /// `gcloud auth print-access-token` at the first request. Endpoint:
+    /// application-default credentials of type `authorized_user`
+    /// (`GOOGLE_APPLICATION_CREDENTIALS`, else gcloud's well-known file),
+    /// else `gcloud auth print-access-token`; fetched at the first request,
+    /// not here (files are only read here). Endpoint:
     /// `ANTHROPIC_VERTEX_BASE_URL`, else Google's for the region.
     pub fn from_env(effort: Option<String>) -> Result<Self, ProviderError> {
         Self::from_env_in(effort, &[])
@@ -332,20 +514,24 @@ impl Vertex {
                 "no Vertex AI region: set CLOUD_ML_REGION, e.g. `global` or `us-east5` (where the model is offered)",
             )
         })?;
+        let explicit = env("GOOGLE_APPLICATION_CREDENTIALS").map(PathBuf::from);
         let source = match env("GOOGLE_OAUTH_ACCESS_TOKEN").or_else(|| env("VERTEX_ACCESS_TOKEN")) {
             Some(token) => TokenSource::Static(token),
-            None => {
-                let roots = untrusted_roots(untrusted);
-                match find_gcloud(SYSTEM_DIRS, std::env::var_os("PATH").as_deref(), &roots).map_err(config_error)? {
-                    Some(program) => TokenSource::Command {
-                        program,
-                        args: vec!["auth".into(), "print-access-token".into()],
-                        timeout: TOKEN_COMMAND_TIMEOUT,
-                        recheck: Some(roots),
-                    },
-                    None => return Err(no_token_error()),
+            None => match adc_source(explicit.as_deref(), well_known_adc_path(env).as_deref(), GOOGLE_TOKEN_URL)? {
+                Some(user) => TokenSource::AuthorizedUser(user),
+                None => {
+                    let roots = untrusted_roots(untrusted);
+                    match find_gcloud(SYSTEM_DIRS, std::env::var_os("PATH").as_deref(), &roots).map_err(config_error)? {
+                        Some(program) => TokenSource::Command {
+                            program,
+                            args: vec!["auth".into(), "print-access-token".into()],
+                            timeout: TOKEN_COMMAND_TIMEOUT,
+                            recheck: Some(roots),
+                        },
+                        None => return Err(no_token_error()),
+                    }
                 }
-            }
+            },
         };
         let mut vertex = Self::build(&project, &region, env("ANTHROPIC_VERTEX_BASE_URL").as_deref(), source)?;
         vertex.effort = effort;
@@ -401,6 +587,24 @@ impl Vertex {
         Self::build(project, region, base_url, source)
     }
 
+    /// Explicit construction from an application-default credentials file of
+    /// type `authorized_user`, refreshed at `token_url` (tests, embedding).
+    /// Any other type is a configuration error, as for
+    /// `GOOGLE_APPLICATION_CREDENTIALS`.
+    pub fn with_credentials_file(
+        project: &str,
+        region: &str,
+        base_url: Option<&str>,
+        file: &Path,
+        token_url: &str,
+    ) -> Result<Self, ProviderError> {
+        if !(token_url.starts_with("https://") || token_url.starts_with("http://")) {
+            return Err(config_error(format!("token endpoint `{token_url}` must start with https://")));
+        }
+        let user = adc_source(Some(file), None, token_url)?.ok_or_else(no_token_error)?;
+        Self::build(project, region, base_url, TokenSource::AuthorizedUser(user))
+    }
+
     /// Turn adaptive thinking on or off (on by default for supporting models).
     pub fn with_thinking(mut self, on: bool) -> Self {
         self.thinking = on;
@@ -427,15 +631,29 @@ impl Vertex {
         )
     }
 
-    /// The access token: the fixed one, or a cached one from the command.
+    /// The access token: the fixed one, or a cached one fetched with the
+    /// credentials file's refresh token or the command, kept until it is due
+    /// to expire.
     fn token(&self) -> Result<String, ProviderError> {
         let (program, args, timeout, recheck) = match &self.source {
             TokenSource::Static(token) => return Ok(token.clone()),
+            TokenSource::AuthorizedUser(user) => {
+                let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((token, until)) = cached.as_ref()
+                    && Instant::now() < *until
+                {
+                    return Ok(token.clone());
+                }
+                let (token, lifetime) = refresh_access_token(user)?;
+                remember_token(&token);
+                *cached = Some((token.clone(), Instant::now() + lifetime));
+                return Ok(token);
+            }
             TokenSource::Command { program, args, timeout, recheck } => (program, args, *timeout, recheck),
         };
         let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((token, at)) = cached.as_ref()
-            && at.elapsed() < TOKEN_TTL
+        if let Some((token, until)) = cached.as_ref()
+            && Instant::now() < *until
         {
             return Ok(token.clone());
         }
@@ -458,7 +676,7 @@ impl Vertex {
         };
         let token = run_token_command(&run, arg0, args, timeout)?;
         remember_token(&token);
-        *cached = Some((token.clone(), Instant::now()));
+        *cached = Some((token.clone(), Instant::now() + TOKEN_TTL));
         Ok(token)
     }
 
@@ -471,7 +689,7 @@ impl Vertex {
     fn with_token<T>(&self, mut call: impl FnMut(&str) -> Result<T, ProviderError>) -> Result<T, ProviderError> {
         let token = self.token()?;
         match call(&token) {
-            Err(e) if e.status == Some(401) && matches!(self.source, TokenSource::Command { .. }) => {
+            Err(e) if e.status == Some(401) && !matches!(self.source, TokenSource::Static(_)) => {
                 *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let token = self.token()?;
                 call(&token).map_err(|e| self.explain(e))
@@ -934,5 +1152,98 @@ mod tests {
         assert!(e.message.contains("can be modified by another user"), "{}", e.message);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn adc_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oxgraft-adc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // GRAFT-0187, SPEC-0001 AC93: gcloud's well-known file is under
+    // CLOUDSDK_CONFIG, else ~/.config/gcloud (Unix) or %APPDATA%\gcloud
+    // (Windows); a relative directory is never used.
+    #[test]
+    fn the_well_known_adc_file_follows_gcloud() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        let abs = if cfg!(windows) { "C:\\cfg" } else { "/cfg" };
+        let with_config = |dir: &str| {
+            let dir = dir.to_string();
+            well_known_adc_path(move |k: &str| (k == "CLOUDSDK_CONFIG").then(|| dir.clone()))
+        };
+        assert_eq!(with_config(abs), Some(Path::new(abs).join(ADC_FILE)));
+        assert_eq!(with_config("rel/cfg"), None, "relative: would name the workspace");
+        if cfg!(windows) {
+            assert_eq!(
+                well_known_adc_path(vars(&[("APPDATA", "C:\\Users\\u\\AppData\\Roaming"), ("HOME", "C:\\h")])),
+                Some(Path::new("C:\\Users\\u\\AppData\\Roaming").join("gcloud").join(ADC_FILE))
+            );
+        } else {
+            assert_eq!(
+                well_known_adc_path(vars(&[("HOME", "/home/u"), ("APPDATA", "/x")])),
+                Some(PathBuf::from("/home/u/.config/gcloud/application_default_credentials.json"))
+            );
+        }
+        assert_eq!(well_known_adc_path(vars(&[])), None);
+    }
+
+    // GRAFT-0187, SPEC-0001 AC93, AC94, AC96: GOOGLE_APPLICATION_CREDENTIALS
+    // must be a usable authorized_user file (else a configuration error
+    // naming the problem, never a quiet fall-back); an unusable well-known
+    // file is skipped so gcloud is tried. The file's secrets are masked.
+    #[test]
+    fn application_default_credentials_are_chosen_or_refused() {
+        let dir = adc_dir("choose");
+        let user = dir.join("user.json");
+        let user_json = json!({"type": "authorized_user", "client_id": "cid.apps.googleusercontent.com",
+               "client_secret": "adc-unit-client-secret", "refresh_token": "1//adc-unit-refresh"});
+        std::fs::write(&user, user_json.to_string()).unwrap();
+        let sa = dir.join("sa.json");
+        std::fs::write(&sa, r#"{"type":"service_account","private_key":"-----BEGIN PRIVATE KEY-----x"}"#).unwrap();
+        let ext = dir.join("ext.json");
+        std::fs::write(&ext, r#"{"type":"external_account"}"#).unwrap();
+        let junk = dir.join("junk.json");
+        std::fs::write(&junk, "not json").unwrap();
+        let partial = dir.join("partial.json");
+        std::fs::write(&partial, r#"{"type":"authorized_user","client_id":"c","client_secret":"s"}"#).unwrap();
+        let missing = dir.join("missing.json");
+        let url = "http://127.0.0.1:9/token";
+
+        let got = adc_source(Some(&user), None, url).unwrap().unwrap();
+        assert_eq!(got.refresh_token, "1//adc-unit-refresh");
+        assert_eq!(got.token_url, url);
+        // The file's secrets join the masked set as soon as it is read.
+        let masked = fetched_tokens();
+        assert!(masked.contains(&"1//adc-unit-refresh".to_string()), "{masked:?}");
+        assert!(masked.contains(&"adc-unit-client-secret".to_string()), "{masked:?}");
+
+        for (file, wanted) in [
+            (&sa, "`service_account`"),
+            (&ext, "`external_account`"),
+            (&junk, "not a credentials JSON file"),
+            (&partial, "without `refresh_token`"),
+            (&missing, "cannot be read"),
+        ] {
+            // Explicit: refused even with a usable well-known file.
+            let e = adc_source(Some(file), Some(&user), url).err().unwrap();
+            assert_eq!(e.kind, ErrorKind::Config);
+            assert!(e.message.contains(wanted), "{}", e.message);
+            assert!(e.message.contains("GOOGLE_APPLICATION_CREDENTIALS"), "{}", e.message);
+            assert!(!e.message.contains("PRIVATE KEY"), "{}", e.message);
+            // Well-known: skipped, gcloud is next.
+            assert!(adc_source(None, Some(file), url).unwrap().is_none(), "{}", file.display());
+        }
+        let e = adc_source(Some(&sa), None, url).err().unwrap();
+        assert!(e.message.contains("GOOGLE_OAUTH_ACCESS_TOKEN") && e.message.contains("gcloud"), "{}", e.message);
+        assert!(adc_source(None, Some(&user), url).unwrap().is_some(), "a well-known authorized_user file is used");
+        assert!(adc_source(None, None, url).unwrap().is_none());
+        assert!(
+            Vertex::with_credentials_file("p", "global", None, &user, "file:///etc/passwd").is_err(),
+            "the token endpoint is http(s)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

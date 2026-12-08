@@ -318,3 +318,117 @@ fn vertex_refetches_a_rejected_token_once() {
     assert_eq!(e.kind, ErrorKind::Auth);
     assert!(e.message.contains("gcloud auth login"), "{}", e.message);
 }
+
+/// An `authorized_user` application-default credentials file in a fresh
+/// directory; returns the directory and the file.
+fn adc_file(name: &str, refresh_token: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("oxgraft-adc-it-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("application_default_credentials.json");
+    let adc = json!({"type": "authorized_user", "client_id": "123-abc.apps.googleusercontent.com",
+        "client_secret": "d-adc+secret/x", "refresh_token": refresh_token, "quota_project_id": "q"});
+    std::fs::write(&file, adc.to_string()).unwrap();
+    (dir, file)
+}
+
+fn form(body: &[u8]) -> Vec<(String, String)> {
+    let decode = |s: &str| {
+        let mut out = Vec::new();
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                out.push(if b[i] == b'+' { b' ' } else { b[i] });
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    };
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    text.split('&').map(|kv| kv.split_once('=').unwrap()).map(|(k, v)| (decode(k), decode(v))).collect()
+}
+
+fn token_json(token: &str, expires_in: u64) -> (u16, String, Vec<u8>) {
+    let body = json!({"access_token": token, "expires_in": expires_in, "token_type": "Bearer",
+        "scope": "https://www.googleapis.com/auth/cloud-platform"});
+    (200, "application/json".into(), body.to_string().into_bytes())
+}
+
+// GRAFT-0187, SPEC-0001 AC95, AC96: an authorized_user ADC file's refresh
+// token is exchanged at the token endpoint (form-encoded), the access token
+// is cached and used until it nears expiry, a 401 from Vertex refreshes it
+// once, and every secret joins the masked set.
+#[test]
+fn vertex_refreshes_application_default_credentials() {
+    let (dir, file) = adc_file("refresh", "1//adc-refresh-token");
+    let (token_url, tokens) = serve(vec![token_json("ya29.adc-1", 3599), token_json("ya29.adc-2", 3599)]);
+    let expired = r#"{"error":{"code":401,"message":"Request had invalid authentication credentials.","status":"UNAUTHENTICATED"}}"#;
+    let (url, calls) = serve(vec![
+        (200, "application/json".into(), RESPONSE.as_bytes().to_vec()),
+        (200, "application/json".into(), RESPONSE.as_bytes().to_vec()),
+        (401, "application/json".into(), expired.as_bytes().to_vec()),
+        (200, "application/json".into(), RESPONSE.as_bytes().to_vec()),
+    ]);
+    let p = Vertex::with_credentials_file("p", "us-east5", Some(&url), &file, &format!("{token_url}/token")).unwrap();
+    p.complete(&req(VERTEX_MODEL)).unwrap();
+    p.complete(&req(VERTEX_MODEL)).unwrap();
+    let exchange = tokens.recv().unwrap();
+    assert_eq!(exchange.path, "/token");
+    assert_eq!(exchange.header("content-type"), Some("application/x-www-form-urlencoded"));
+    let fields = form(&exchange.body);
+    let field = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!(field("grant_type"), Some("refresh_token"));
+    assert_eq!(field("client_id"), Some("123-abc.apps.googleusercontent.com"));
+    assert_eq!(field("client_secret"), Some("d-adc+secret/x"), "encoded, not mangled");
+    assert_eq!(field("refresh_token"), Some("1//adc-refresh-token"));
+    assert_eq!(calls.recv().unwrap().header("authorization"), Some("Bearer ya29.adc-1"));
+    assert_eq!(calls.recv().unwrap().header("authorization"), Some("Bearer ya29.adc-1"), "cached");
+    // The cached token is rejected: refreshed once and retried.
+    p.complete(&req(VERTEX_MODEL)).unwrap();
+    assert_eq!(calls.recv().unwrap().header("authorization"), Some("Bearer ya29.adc-1"));
+    assert_eq!(calls.recv().unwrap().header("authorization"), Some("Bearer ya29.adc-2"));
+    assert!(tokens.recv().is_ok(), "the second exchange");
+    let masked = oxgraft_providers::vertex::fetched_tokens();
+    for secret in ["ya29.adc-1", "ya29.adc-2", "1//adc-refresh-token", "d-adc+secret/x"] {
+        assert!(masked.contains(&secret.to_string()), "{secret} masked: {masked:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// GRAFT-0187, SPEC-0001 AC95: a token about to expire is not reused; a
+// refused refresh is an auth error saying to log in again, without secrets.
+#[test]
+fn vertex_adc_tokens_expire_and_refusals_are_clear() {
+    let (dir, file) = adc_file("expire", "1//adc-expiring-refresh");
+    // expires_in 0: due for refresh at once.
+    let (token_url, tokens) = serve(vec![token_json("ya29.short-1", 0), token_json("ya29.short-2", 0)]);
+    let (url, calls) = serve(vec![
+        (200, "application/json".into(), RESPONSE.as_bytes().to_vec()),
+        (200, "application/json".into(), RESPONSE.as_bytes().to_vec()),
+    ]);
+    let p = Vertex::with_credentials_file("p", "us-east5", Some(&url), &file, &token_url).unwrap();
+    p.complete(&req(VERTEX_MODEL)).unwrap();
+    p.complete(&req(VERTEX_MODEL)).unwrap();
+    assert_eq!(calls.recv().unwrap().header("authorization"), Some("Bearer ya29.short-1"));
+    assert_eq!(calls.recv().unwrap().header("authorization"), Some("Bearer ya29.short-2"));
+    assert!(tokens.recv().is_ok() && tokens.recv().is_ok(), "two exchanges");
+
+    let revoked = r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#;
+    let (token_url, _tokens) = serve_once(400, "application/json", revoked.as_bytes().to_vec());
+    let p = Vertex::with_credentials_file("p", "us-east5", Some("http://127.0.0.1:9"), &file, &token_url).unwrap();
+    let e = p.complete(&req(VERTEX_MODEL)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Auth);
+    assert!(e.message.contains("invalid_grant"), "{}", e.message);
+    assert!(e.message.contains("gcloud auth application-default login"), "{}", e.message);
+    assert!(!e.message.contains("1//adc-expiring-refresh") && !e.message.contains("d-adc+secret"), "{}", e.message);
+
+    let (token_url, _tokens) = serve_once(200, "application/json", br#"{"token_type":"Bearer"}"#.to_vec());
+    let p = Vertex::with_credentials_file("p", "us-east5", Some("http://127.0.0.1:9"), &file, &token_url).unwrap();
+    let e = p.complete(&req(VERTEX_MODEL)).unwrap_err();
+    assert!(e.message.contains("did not return an access token"), "{}", e.message);
+    let _ = std::fs::remove_dir_all(&dir);
+}

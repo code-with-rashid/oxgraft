@@ -23,7 +23,7 @@ Model strings are `provider/model`. Credentials come from environment variables.
 |---|---|---|
 | Anthropic | `anthropic/claude-opus-5-5` (default when the key is set) | `ANTHROPIC_API_KEY` |
 | Claude on Amazon Bedrock | `bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0` | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`, `AWS_BEARER_TOKEN_BEDROCK`, or a profile in `~/.aws/credentials`; `AWS_REGION` |
-| Claude on Google Vertex AI | `vertex/claude-sonnet-4-5@20250929` | `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`; token from `gcloud` or `GOOGLE_OAUTH_ACCESS_TOKEN` |
+| Claude on Google Vertex AI | `vertex/claude-sonnet-4-5@20250929` | `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`; token from `GOOGLE_OAUTH_ACCESS_TOKEN`, Application Default Credentials or `gcloud` |
 | OpenAI | `openai/<model>` | `OPENAI_API_KEY` |
 | OpenRouter | `openrouter/<vendor>/<model>` | `OPENROUTER_API_KEY` |
 | DeepSeek, Groq, Gemini, xAI, Mistral | `deepseek/<model>`, `groq/<model>`, … | `<PROVIDER>_API_KEY` |
@@ -91,13 +91,25 @@ oxgraft run --model vertex/claude-sonnet-4-5@20250929 "…"
 ```
 
 - The access token comes from `GOOGLE_OAUTH_ACCESS_TOKEN` (or
-  `VERTEX_ACCESS_TOKEN`) when set; otherwise Oxgraft runs
-  `gcloud auth print-access-token` at the first request (30 s timeout), keeps
-  the token for 45 minutes, and fetches a new one once if Vertex answers 401.
-  Service-account key files and Application Default Credentials are not read;
-  with a service account, activate it in gcloud
-  (`gcloud auth activate-service-account`) or pass a token in
-  `GOOGLE_OAUTH_ACCESS_TOKEN`.
+  `VERTEX_ACCESS_TOKEN`) when set. Otherwise Oxgraft uses Application Default
+  Credentials of type `authorized_user` (what
+  `gcloud auth application-default login` writes): the file named by
+  `GOOGLE_APPLICATION_CREDENTIALS`, else gcloud's well-known file
+  (`$CLOUDSDK_CONFIG/application_default_credentials.json`, else
+  `~/.config/gcloud/application_default_credentials.json`, or
+  `%APPDATA%\gcloud\application_default_credentials.json` on Windows). It
+  exchanges the refresh token at `https://oauth2.googleapis.com/token` at the
+  first request and keeps the access token until five minutes before it
+  expires. Otherwise it runs `gcloud auth print-access-token` at the first
+  request (30 s timeout) and keeps the token for 45 minutes. A fetched token
+  is fetched again once if Vertex answers 401.
+- Service-account key files and other credential types (workload identity
+  federation, impersonation) are not read: if `GOOGLE_APPLICATION_CREDENTIALS`
+  names one, or a file that is missing or not valid JSON, Oxgraft stops with
+  an error rather than trying another identity. Activate a service account in
+  gcloud (`gcloud auth activate-service-account`) and unset the variable, or
+  pass a token in `GOOGLE_OAUTH_ACCESS_TOKEN`. A well-known file of another
+  type is skipped and gcloud is used.
 - The project is `ANTHROPIC_VERTEX_PROJECT_ID` (or `GOOGLE_CLOUD_PROJECT`);
   the region `CLOUD_ML_REGION` is required. A proxy or private endpoint goes
   in `ANTHROPIC_VERTEX_BASE_URL`.
@@ -105,7 +117,8 @@ oxgraft run --model vertex/claude-sonnet-4-5@20250929 "…"
   `anthropic/`, for the models Vertex offers them on.
 - Quota errors (429) are retried after the delay Google gives; permission
   errors (403) and unknown models (404) are not, and the error says what to
-  check. Tokens are masked in tool output, including one fetched from gcloud.
+  check. Tokens are masked in tool output, including fetched ones and the refresh
+  token and client secret of an Application Default Credentials file.
 
 ### Local models (Ollama, LM Studio)
 

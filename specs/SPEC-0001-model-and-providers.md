@@ -223,7 +223,8 @@ provider-neutral conversation model and a small `Provider` trait.
   is sent. With neither a token variable nor a trusted `gcloud` (AC80),
   building the provider is a configuration error. After a 401, a fetched token is fetched
   again and the request retried once; a token from the environment is not.
-  Service-account key files and Application Default Credentials are not read.
+  Application Default Credentials come between the token variables and
+  gcloud (AC93-AC96); service-account key files are not read.
 - **AC74** Errors keep the shared mapping: 429 (`RESOURCE_EXHAUSTED`) and 5xx
   are retried, honouring Google's `RetryInfo.retryDelay`; 401/403 are auth
   errors that say to check the token, the Vertex AI API and the model's Model
@@ -326,3 +327,35 @@ provider-neutral conversation model and a small `Provider` trait.
   the masked secrets (AC67) when read; the access key id does not. No error
   message, auth hint or `Debug` output contains a value from the files; the
   auth hint names the profile the keys came from.
+- **AC93** (GRAFT-0187) With no token variable (AC73), Vertex uses
+  Application Default Credentials of type `authorized_user` (as
+  `gcloud auth application-default login` writes): the file named by
+  `GOOGLE_APPLICATION_CREDENTIALS`, else gcloud's well-known file,
+  `$CLOUDSDK_CONFIG/application_default_credentials.json`, else
+  `~/.config/gcloud/application_default_credentials.json` (Unix) or
+  `%APPDATA%\gcloud\application_default_credentials.json` (Windows); a
+  relative directory is not used. Only when neither gives such credentials is
+  the trusted gcloud (AC80) run. Files are read when the provider is built;
+  nothing is fetched until the first request.
+- **AC94** A `GOOGLE_APPLICATION_CREDENTIALS` file that is missing,
+  unreadable, not JSON, an `authorized_user` file without `client_id`,
+  `client_secret` or `refresh_token`, or of another type
+  (`service_account`, `external_account`, `impersonated_service_account`,
+  ...) is a configuration error when the provider is built, naming the file
+  and the type and suggesting `GOOGLE_OAUTH_ACCESS_TOKEN` or gcloud; it never
+  falls back to another identity. A well-known file that is missing, invalid
+  or of another type is skipped and gcloud is tried.
+- **AC95** The refresh token is exchanged at
+  `https://oauth2.googleapis.com/token` (form-encoded
+  `grant_type=refresh_token`, `client_id`, `client_secret`,
+  `refresh_token`; 30 s timeout) at the first request. The access token is
+  cached until five minutes (half its lifetime, if shorter) before
+  `expires_in` (3600 s if absent) runs out, then fetched again; after a 401
+  from Vertex it is fetched again and the request retried once, as for gcloud
+  (AC73). A refused exchange (e.g. `invalid_grant`) is an auth error saying
+  to run `gcloud auth application-default login` again; network errors and
+  5xx stay retryable; a response without a printable `access_token` is an
+  auth error.
+- **AC96** The credentials file's refresh token and client secret join the
+  masked set when the file is read, and every access token fetched with them
+  when fetched (as AC76). No error message or `Debug` output contains them.

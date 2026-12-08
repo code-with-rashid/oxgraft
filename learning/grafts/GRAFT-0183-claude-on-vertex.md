@@ -75,7 +75,8 @@ AC70-AC79); no seam or core change, so no ADR.
 - CLI: `oxgraft models` row. Docs: docs/usage.md "Claude on Google Vertex AI".
 
 Not supported (documented): service-account key files and Application Default
-Credentials (no JWT signing; activate the account in gcloud or pass a token),
+Credentials (no JWT signing; activate the account in gcloud or pass a token;
+ADC of type `authorized_user` was added later by GRAFT-0187),
 config-file keys for project and region (environment only), Vertex's
 `anthropic_beta` list. Never the default model.
 
