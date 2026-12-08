@@ -330,7 +330,7 @@ mod tests {
         }
     }
 
-    // GRAFT-0182, SPEC-0001 AC60: platform model ids map to the Claude name
+    // GRAFT-0182, SPEC-0001 AC60, AC78: platform model ids map to the Claude name
     // used for model checks.
     #[test]
     fn model_ids_map_to_claude_names() {

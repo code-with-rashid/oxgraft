@@ -42,7 +42,12 @@ pub fn values(vars: impl Iterator<Item = (String, String)>, servers: &BTreeMap<S
 /// A source core calls whenever it masks output.
 pub fn source(servers: &BTreeMap<String, ServerConfig>) -> Secrets {
     let servers = servers.clone();
-    Secrets::new(move || values(std::env::vars(), &servers))
+    Secrets::new(move || {
+        let mut found = values(std::env::vars(), &servers);
+        // Access tokens fetched at run time (`gcloud auth print-access-token`, GRAFT-0183).
+        found.extend(oxgraft_providers::vertex::fetched_tokens());
+        found
+    })
 }
 
 #[cfg(test)]

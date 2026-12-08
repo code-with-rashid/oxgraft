@@ -1,6 +1,7 @@
 //! Model providers (SPEC-0001). Pick one with a model string:
 //! `anthropic/claude-opus-5-5`, `openai/<model>`, `ollama/<model>`,
-//! `openrouter/<vendor>/<model>`, `bedrock/<bedrock model id>`, `mock:<script.json>`, ...
+//! `openrouter/<vendor>/<model>`, `bedrock/<bedrock model id>`, `vertex/<vertex model id>`,
+//! `mock:<script.json>`, ...
 
 pub mod anthropic;
 pub mod bedrock;
@@ -10,6 +11,7 @@ mod http;
 pub mod mock;
 pub mod openai;
 pub mod sigv4;
+pub mod vertex;
 
 use oxgraft_seams::{ErrorKind, Provider, ProviderError};
 
@@ -36,7 +38,7 @@ pub fn parse_model(spec: &str) -> Result<ModelRef, ProviderError> {
     if let Some(path) = spec.strip_prefix("mock:") {
         return Ok(ModelRef { provider: mock::ID.into(), model: path.into() });
     }
-    // `bedrock:<id>` is accepted as well as `bedrock/<id>` (GRAFT-0182).
+    // `bedrock:<id>` is accepted as well as `bedrock/<id>` (GRAFT-0182, GRAFT-0183).
     for platform in PLATFORMS {
         if let Some(model) = spec.strip_prefix(platform).and_then(|rest| rest.strip_prefix(':')) {
             return parse_model(&format!("{platform}/{model}"));
@@ -71,7 +73,7 @@ pub fn parse_model(spec: &str) -> Result<ModelRef, ProviderError> {
 }
 
 /// Cloud platforms serving Claude in the Anthropic Messages format.
-const PLATFORMS: &[&str] = &[bedrock::ID];
+const PLATFORMS: &[&str] = &[bedrock::ID, vertex::ID];
 
 pub fn known_providers() -> Vec<&'static str> {
     let mut ids = vec![anthropic::ID];
@@ -102,6 +104,9 @@ pub fn build(model: &ModelRef, options: &Options) -> Result<Box<dyn Provider>, P
     }
     if model.provider == bedrock::ID {
         return Ok(Box::new(bedrock::Bedrock::from_env(options.effort.clone())?.with_thinking(!options.no_thinking)));
+    }
+    if model.provider == vertex::ID {
+        return Ok(Box::new(vertex::Vertex::from_env(options.effort.clone())?.with_thinking(!options.no_thinking)));
     }
     let preset = openai::PRESETS.iter().find(|p| p.id == model.provider).copied().ok_or_else(|| {
         ProviderError::new("oxgraft", ErrorKind::Config, format!("unknown provider {}", model.provider))
@@ -146,5 +151,16 @@ mod tests {
         assert_eq!(parse_model(&format!("bedrock/{arn}")).unwrap().model, arn);
         assert!(parse_model("bedrock:").is_err());
         assert!(known_providers().contains(&"bedrock"));
+    }
+
+    // GRAFT-0183, SPEC-0001 AC70: Vertex model strings, `/` or `:` form.
+    #[test]
+    fn parses_vertex_model_strings() {
+        let id = "claude-sonnet-4-5@20250929";
+        for spec in [format!("vertex/{id}"), format!("vertex:{id}")] {
+            assert_eq!(parse_model(&spec).unwrap(), ModelRef { provider: "vertex".into(), model: id.into() });
+        }
+        assert!(parse_model("vertex/").is_err());
+        assert!(known_providers().contains(&"vertex"));
     }
 }

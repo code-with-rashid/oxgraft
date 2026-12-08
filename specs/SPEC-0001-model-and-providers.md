@@ -2,7 +2,7 @@
 id: SPEC-0001
 title: Conversation model and providers
 status: implemented
-grafts: [GRAFT-0045, GRAFT-0146, GRAFT-0156, GRAFT-0177, GRAFT-0182]
+grafts: [GRAFT-0045, GRAFT-0146, GRAFT-0156, GRAFT-0177, GRAFT-0182, GRAFT-0183]
 ---
 
 # SPEC-0001: Conversation model and providers
@@ -31,6 +31,9 @@ provider-neutral conversation model and a small `Provider` trait.
   - `bedrock`: Claude through Amazon Bedrock Runtime (`InvokeModel`,
     `InvokeModelWithResponseStream`), the Anthropic body with
     `anthropic_version: "bedrock-2023-05-31"`, SigV4-signed in-crate.
+  - `vertex`: Claude through Google Cloud Vertex AI (`rawPredict`,
+    `streamRawPredict`), the Anthropic body with
+    `anthropic_version: "vertex-2023-10-16"` and an OAuth bearer token.
   - `mock`: scripted responses from a JSON file, for deterministic tests.
 - Model strings are `provider/model` (e.g. `anthropic/claude-opus-5-5`,
   `ollama/qwen3`), or `mock:<path>`.
@@ -196,3 +199,49 @@ provider-neutral conversation model and a small `Provider` trait.
   not a region name (letters, digits, `-`) is refused before any request.
 - **AC69** `oxgraft models` lists `bedrock` with its variables, and
   `oxgraft doctor` checks its credentials like any provider's.
+- **AC70** `vertex/<model id>` (or `vertex:<model id>`) selects Claude on
+  Vertex AI (GRAFT-0183): requests go to
+  `{endpoint}/v1/projects/{project}/locations/{region}/publishers/anthropic/models/{model}:rawPredict`
+  (`:streamRawPredict` when streaming), the endpoint being
+  `https://aiplatform.googleapis.com` for region `global` and
+  `https://{region}-aiplatform.googleapis.com` otherwise. The model id
+  (`claude-sonnet-4-5@20250929`) is percent-encoded except `@`, so it can't
+  leave its path segment. Vertex is never the default model.
+- **AC71** The body is the one Bedrock sends (AC62) with
+  `anthropic_version: "vertex-2023-10-16"`; thinking blocks are tagged
+  `vertex`.
+- **AC72** Streaming sends `"stream": true` and reads the same server-sent
+  events as the Anthropic API, through the same parser (AC8).
+- **AC73** The access token is `GOOGLE_OAUTH_ACCESS_TOKEN`, else
+  `VERTEX_ACCESS_TOKEN`, else the output of `gcloud auth print-access-token`,
+  run at the first request (not when the provider is built, so `oxgraft doctor`
+  stays fast), killed after 30 s, and cached for 45 minutes. Its output must be
+  one printable line. A command that hangs, fails (its stderr is shown), prints
+  nothing or can't be started is an error saying what to run, and no request
+  is sent. With neither a token variable nor `gcloud` on `PATH`, building the
+  provider is a configuration error. After a 401, a fetched token is fetched
+  again and the request retried once; a token from the environment is not.
+  Service-account key files and Application Default Credentials are not read.
+- **AC74** Errors keep the shared mapping: 429 (`RESOURCE_EXHAUSTED`) and 5xx
+  are retried, honouring Google's `RetryInfo.retryDelay`; 401/403 are auth
+  errors that say to check the token, the Vertex AI API and the model's Model
+  Garden enablement; a 404 says to check the model id and that it is offered
+  in the region.
+- **AC75** The project is `ANTHROPIC_VERTEX_PROJECT_ID`, else
+  `GOOGLE_CLOUD_PROJECT`; the region is `CLOUD_ML_REGION` (required, no
+  default); `ANTHROPIC_VERTEX_BASE_URL` replaces the endpoint (http(s) only).
+  A project id or region outside its alphabet (lowercase letters, digits,
+  `-`; `.` and `:` for domain-scoped projects) is refused before any request.
+- **AC76** Token variables are masked in tool output (their names end in
+  `_TOKEN`, GRAFT-0145), and so is a token fetched with the command, which
+  joins the masked set when fetched. No error message or `Debug` output
+  contains a token.
+- **AC77** `oxgraft models` lists `vertex` with its variables, and
+  `oxgraft doctor` checks its configuration like any provider's.
+- **AC78** On both platforms, image input and adaptive thinking follow the
+  Claude model named inside the platform id (`base_model_id`): images are
+  accepted for any `claude-` model, thinking as for Anthropic (AC10).
+- **AC79** Opaque blocks are tagged with the platform that produced them
+  (`anthropic`, `bedrock`, `vertex`) and sent back only to it: after `/model`
+  moves a session between platforms, the other platform's thinking blocks stay
+  in the history but are not sent.

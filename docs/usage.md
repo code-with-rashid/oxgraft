@@ -23,6 +23,7 @@ Model strings are `provider/model`. Credentials come from environment variables.
 |---|---|---|
 | Anthropic | `anthropic/claude-opus-5-5` (default when the key is set) | `ANTHROPIC_API_KEY` |
 | Claude on Amazon Bedrock | `bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0` | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`, or `AWS_BEARER_TOKEN_BEDROCK`; `AWS_REGION` |
+| Claude on Google Vertex AI | `vertex/claude-sonnet-4-5@20250929` | `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`; token from `gcloud` or `GOOGLE_OAUTH_ACCESS_TOKEN` |
 | OpenAI | `openai/<model>` | `OPENAI_API_KEY` |
 | OpenRouter | `openrouter/<vendor>/<model>` | `OPENROUTER_API_KEY` |
 | DeepSeek, Groq, Gemini, xAI, Mistral | `deepseek/<model>`, `groq/<model>`, … | `<PROVIDER>_API_KEY` |
@@ -65,6 +66,37 @@ oxgraft run --model bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0 "…"
 - Throttling (429) and service errors (5xx) are retried; a bad signature or
   expired token (403) is not, and the error says what to check. The secret key,
   session token and Bedrock API key are masked in tool output.
+
+### Claude on Google Vertex AI
+
+`--model vertex/<model id>` (or `vertex:<model id>`) sends requests to
+Vertex AI in your Google Cloud project. The model id is the one Model Garden
+shows, such as `claude-sonnet-4-5@20250929`; enable the model in Model Garden
+and the Vertex AI API in the project first.
+
+```sh
+export ANTHROPIC_VERTEX_PROJECT_ID=my-project
+export CLOUD_ML_REGION=global          # or a region that offers the model, e.g. us-east5
+gcloud auth login                      # once; Oxgraft runs `gcloud auth print-access-token`
+oxgraft run --model vertex/claude-sonnet-4-5@20250929 "…"
+```
+
+- The access token comes from `GOOGLE_OAUTH_ACCESS_TOKEN` (or
+  `VERTEX_ACCESS_TOKEN`) when set; otherwise Oxgraft runs
+  `gcloud auth print-access-token` at the first request (30 s timeout), keeps
+  the token for 45 minutes, and fetches a new one once if Vertex answers 401.
+  Service-account key files and Application Default Credentials are not read;
+  with a service account, activate it in gcloud
+  (`gcloud auth activate-service-account`) or pass a token in
+  `GOOGLE_OAUTH_ACCESS_TOKEN`.
+- The project is `ANTHROPIC_VERTEX_PROJECT_ID` (or `GOOGLE_CLOUD_PROJECT`);
+  the region `CLOUD_ML_REGION` is required. A proxy or private endpoint goes
+  in `ANTHROPIC_VERTEX_BASE_URL`.
+- Streaming, tools, images, prompt caching and adaptive thinking work as with
+  `anthropic/`, for the models Vertex offers them on.
+- Quota errors (429) are retried after the delay Google gives; permission
+  errors (403) and unknown models (404) are not, and the error says what to
+  check. Tokens are masked in tool output, including one fetched from gcloud.
 
 ### Local models (Ollama, LM Studio)
 
