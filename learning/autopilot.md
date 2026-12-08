@@ -66,7 +66,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0148) Bind write approvals to the file identity seen at approval time (kilocode)
 - [x] (GRAFT-0147) Tell the model what the sandbox allows (codex C5)
 - [x] (GRAFT-0140) Tell the model when the approval mode changes (qwen-code; update GRAFT-0077)
-- [ ] Live AGENTS.md changes appended as instruction updates (opencode; update GRAFT-0037)
+- [x] (GRAFT-0160) Live AGENTS.md changes appended as instruction updates (opencode; GRAFT-0037 updated)
 - [x] (GRAFT-0145) Mask known secret values in tool output, streaming-safe (openhands)
 - [x] (GRAFT-0146) Prompt-cache key for OpenAI/OpenRouter and cached-token accounting (openhands)
 - [x] (GRAFT-0137) Stalled stream inside tool arguments retried only once, plus a lifetime cap (qwen-code)
@@ -95,7 +95,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0156) Quota/billing errors fail fast; HTTP-date Retry-After; a server wait longer than max_wait is reported, not retried early (codewhale 1)
 - [x] (GRAFT-0157) Hidden Unicode in a shell command is a risk rail (codewhale 3; extends GRAFT-0130)
 - [x] (GRAFT-0158) `decided_by` on approval_resolved, emitted for allows too (codewhale 4; `stats` cannot show it yet: sessions store messages, not events)
-- [ ] Fixed system prompt in chat; AGENTS.md changes appended as a diff message (codewhale 2; evidence for the live-AGENTS.md item)
+- [x] (GRAFT-0160) Fixed system prompt in chat; AGENTS.md changes appended as a diff message (codewhale 2; opt-in `pin_system_prompt`, needs a cache-hit evaluation)
 
 ## Needs a maintainer
 
