@@ -2924,3 +2924,51 @@ fn core_tool_names_are_reserved_for_custom_tools() {
         assert!(reserved.iter().any(|r| r == name), "`{name}` is not reserved: {reserved:?}");
     }
 }
+
+// SPEC-0003 AC46 (C5 review fix): "always" on a custom tool approves the
+// expanded command's prefixes, as it would for that bash command, not every
+// future value of the tool's parameters.
+#[test]
+fn always_for_a_custom_tool_is_scoped_to_the_expanded_command() {
+    let ws = Ws::new("always-custom");
+    let def: oxgraft_tools::custom::ToolDef = toml::from_str(
+        r#"name = "cargo_help"
+description = "Show help for a cargo subcommand"
+command = "cargo {sub} --help"
+[params]
+sub = { type = "string", description = "Subcommand" }"#,
+    )
+    .unwrap();
+    let (custom, warnings) =
+        oxgraft_tools::custom::compile(vec![("test".into(), def)], &oxgraft_tools::custom::reserved_names());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let call = |sub: &str| json!({"tool_calls": [{"name": "cargo_help", "input": {"sub": sub}}]});
+    let script: Script = serde_json::from_value(json!({"turns": [
+        call("check"),
+        call("check"),
+        {"tool_calls": [{"name": "bash", "input": {"command": "cargo check --help"}}]},
+        call("clean"),
+        {"text": "ok"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("ordered_rules");
+    let approver = Fixed(Answer::Always);
+    let config = AgentConfig::new("mock", ws.0.clone());
+    let mut tools = oxgraft_tools::builtin();
+    tools.extend(custom.into_iter().map(|t| Box::new(t) as Box<dyn oxgraft_seams::Tool>));
+    let mut agent = Agent::new(&toolkit, &provider, tools, &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    let asked: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalRequested { resource, .. } => Some(resource.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].starts_with("cargo check --help") && asked[1].starts_with("cargo clean --help"), "{asked:?}");
+}

@@ -2139,9 +2139,10 @@ impl Approver for TerminalApprover {
             if risk.is_some() {
                 eprint!("  allow {shown}: {detail}? [y]es / [n]o{edit}, or say what to do instead: ");
             } else {
-                let scope = match tool {
+                // Keyed on what runs (C5 review fix): a custom tool gets bash's prefixes.
+                let scope = match if action.tool == "bash" { "bash" } else { tool } {
                     "bash" => {
-                        let keys = oxgraft_core::agent::always_keys(tool, &action.resource);
+                        let keys = oxgraft_core::agent::always_keys("bash", &action.resource);
                         if keys.is_empty() {
                             "this exact command".to_string()
                         } else {

@@ -107,3 +107,13 @@ are now reserved, as is the `mcp__` prefix (core treats such calls as MCP
 calls), and a declaration using one is ignored with a warning. SPEC-0005
 AC46; tests `core_handled_names_are_refused`,
 `core_tool_names_are_reserved_for_custom_tools`.
+
+## Review fix (iteration 257)
+
+Review 222 (C5): the call is gated as `bash` on the expanded command, but an
+"always" answer was keyed on the bare tool name, so approving `clean` with
+`path=build` also approved `clean` with `path=src` for the rest of the
+session. "Always" is now keyed on the expanded command with bash's
+command-prefix rules (a quoted value gives no key, so "always" is a plain
+yes), and the terminal prompt names that scope. SPEC-0003 AC46; test
+`always_for_a_custom_tool_is_scoped_to_the_expanded_command`.

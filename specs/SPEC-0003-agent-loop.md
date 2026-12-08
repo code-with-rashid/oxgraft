@@ -167,3 +167,7 @@ trips. Every step is an event on the protocol stream.
   (a mutating command counts as a change, a test or build command as a
   verification); an MCP tool call always counts as a change and never as a
   verification.
+- **AC46** An "always" answer to a custom `[[tools]]` tool is keyed on the
+  expanded command, with the same per-command-prefix rules as for `bash`
+  (AC14): it never approves later calls whose expanded command it would not
+  cover as a `bash` command, and the prompt names that scope.

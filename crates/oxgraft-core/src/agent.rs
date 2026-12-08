@@ -2157,6 +2157,10 @@ impl<'a> Agent<'a> {
             return Err(ToolOutput::error(format!("Not saved: {why}.")));
         }
         let action = tool.action(input);
+        // "Always" answers are keyed on what runs (C5 review fix): a custom tool
+        // that runs a shell command gets bash's per-command-prefix keys for the
+        // expanded command, never a key for every future value of its parameters.
+        let always_tool = if action.tool == "bash" { "bash" } else { name };
         let protected = file.as_ref().is_some_and(|p| matches!(name, "edit" | "write") && self.is_protected(p));
         // Memory writes are asked about every time, like risk rails: no rule,
         // mode or "always" answer saves a note without the user's yes.
@@ -2171,7 +2175,7 @@ impl<'a> Agent<'a> {
             // "always" answer can fast-path changes to agent config, CI or git internals.
             Decision::Allow | Decision::Ask if protected || memory_write => Decision::Ask,
             // Risky commands (GRAFT-0042) are asked about every time.
-            Decision::Ask if fresh.is_none() && always_covers(&state.always, name, &action.resource) => {
+            Decision::Ask if fresh.is_none() && always_covers(&state.always, always_tool, &action.resource) => {
                 by = "session";
                 Decision::Allow
             }
@@ -2281,7 +2285,7 @@ impl<'a> Agent<'a> {
                         return Err(output);
                     }
                     Answer::Always => {
-                        state.always.extend(always_keys(name, &action.resource));
+                        state.always.extend(always_keys(always_tool, &action.resource));
                     }
                     Answer::Yes => {}
                 }
