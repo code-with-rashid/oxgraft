@@ -55,7 +55,7 @@ fn git_summary_with(workspace: &Path, program: &std::ffi::OsStr, timeout: std::t
     let git = |args: &[&str]| -> Result<Option<String>, ()> {
         let mut cmd = std::process::Command::new(program);
         // Repo config can't run programs here (GRAFT-0125): this runs at every session start.
-        crate::git::harden(&mut cmd).arg("-C").arg(workspace).args(args);
+        crate::git::harden_in(&mut cmd, workspace).args(args);
         match output_with_timeout(&mut cmd, timeout) {
             Ok(o) if o.status.success() => Ok(Some(String::from_utf8_lossy(&o.stdout).trim_end().to_string())),
             Ok(_) | Err(RunError::Spawn(_)) => Ok(None),
@@ -258,7 +258,11 @@ mod tests {
         let config = ws.join(".git/config");
         let mut text = std::fs::read_to_string(&config).unwrap();
         text.push_str(&format!("[core]\n\tfsmonitor = touch {0}\n\tpager = touch {0}\n", pwned.display()));
+        // A repo filter driver, which `git status` may run on racily-clean files
+        // (review fix; commit/diff paths: git.rs `planted_drivers_and_signing_programs_run_nothing`).
+        text.push_str(&format!("[filter \"x\"]\n\tclean = touch {0}\n\tprocess = touch {0}\n", pwned.display()));
         std::fs::write(&config, text).unwrap();
+        std::fs::write(ws.join(".gitattributes"), "* filter=x\n").unwrap();
         let summary = git_summary(&ws).unwrap();
         assert!(summary.contains("a.txt"), "{summary}");
         assert!(!pwned.exists(), "the planted fsmonitor command ran");

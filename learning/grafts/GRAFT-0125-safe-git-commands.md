@@ -54,6 +54,34 @@ disabled by name; `git status` may still run one configured in `.git/config`.
 Unit test `planted_git_config_runs_nothing` (oxgraft-core prompt.rs), which
 fails without the hardening; e2e `--worktree` and `/commit` tests still pass.
 
+Review fix (2026-12-08, iteration 209): a repo `diff.<driver>.textconv` ran
+from `/commit`'s `git diff --cached`, and repo `commit.gpgSign` with
+`gpg.program`/`gpg.ssh.program` ran from `/commit` and `--worktree` commits.
+Now every diff Oxgraft reads passes `--no-ext-diff --no-textconv`; `harden`
+sets `commit.gpgSign=false`/`tag.gpgSign=false` unless the user's *global*
+config enables signing, in which case `gpg.format`, `gpg.program`,
+`gpg.openpgp.program`, `gpg.ssh.program`, `gpg.x509.program` and
+`gpg.ssh.defaultKeyCommand` are pinned to their global values (or git's
+defaults); and `git::command`/`harden_in` list the repo's own
+(local/worktree scope, includes followed) `filter.*.{clean,smudge,process}` and
+`diff.*.{textconv,command}` with `git config --show-scope` (reading config runs
+nothing) and pin each to the global value or empty. This closes the
+filter-driver gap above. If that listing fails (git older than 2.26), the
+command is made to fail rather than run unprotected. Tests:
+`planted_drivers_and_signing_programs_run_nothing` (fails without the fix),
+`signing_programs_come_from_global_config_only`,
+`repo_drivers_are_pinned_to_global_values`, and a planted filter in
+`planted_git_config_runs_nothing`.
+
+Residual gaps, by reachability: `core.sshCommand`, `credential.helper`,
+`core.askPass` and `merge.<driver>.driver` only run on fetch/push, credential
+prompts or merges, none of which Oxgraft's own git calls (rev-parse, status,
+diff, ls-files, add, commit, reset, worktree add) do. A repo `user.signingKey`
+still reaches the pinned signing program as an argument. Cost: a filter set
+only in the repo's config (e.g. `git lfs install --local`) is skipped by
+Oxgraft's `add`, so such files are committed unfiltered; system-scope filters
+were already ignored (`GIT_CONFIG_NOSYSTEM`).
+
 ## Decision
 
 Pending maintainer review.

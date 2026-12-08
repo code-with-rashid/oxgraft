@@ -259,7 +259,7 @@ fn create_worktree(ws: &Path) -> Result<(PathBuf, String), String> {
 fn commit_worktree(path: &Path, title: &str) -> Result<bool, String> {
     let git = |args: &[&str]| oxgraft_core::git::command(path).args(args).output().map_err(|e| format!("git: {e}"));
     git(&["add", "-A"])?;
-    if git(&["diff", "--cached", "--quiet"])?.status.success() {
+    if git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"])?.status.success() {
         return Ok(false);
     }
     let message = format!("oxgraft: {}", if title.trim().is_empty() { "changes" } else { title.trim() });
@@ -1202,7 +1202,7 @@ fn commit_with_message(
         _ => Err(format!("git diff failed: {}", String::from_utf8_lossy(&git_out.stderr).trim())),
     };
     let mut left_out: Vec<String> = Vec::new();
-    let we_staged = !has_staged(git(&["diff", "--cached", "--quiet"])?)?;
+    let we_staged = !has_staged(git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"])?)?;
     if we_staged {
         let untracked = String::from_utf8_lossy(&git(&["ls-files", "--others", "--exclude-standard", "-z"])?.stdout)
             .split('\0')
@@ -1249,14 +1249,18 @@ fn commit_staged(
     model: &str,
 ) -> Result<String, String> {
     use oxgraft_seams::{CompletionRequest, Message};
-    if git(&["diff", "--cached", "--quiet"])?.status.code() == Some(0) {
+    if git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"])?.status.code() == Some(0) {
         return Err("nothing to commit".into());
     }
-    let files = String::from_utf8_lossy(&git(&["diff", "--cached", "--name-only"])?.stdout).trim().to_string();
-    let diff: String = String::from_utf8_lossy(&git(&["diff", "--cached", "--no-ext-diff", "--no-color"])?.stdout)
-        .chars()
-        .take(30_000)
-        .collect();
+    let files =
+        String::from_utf8_lossy(&git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only"])?.stdout)
+            .trim()
+            .to_string();
+    let diff: String =
+        String::from_utf8_lossy(&git(&["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"])?.stdout)
+            .chars()
+            .take(30_000)
+            .collect();
     let request = CompletionRequest {
         model: model.to_string(),
         system: "Write a git commit message for the diff the user sends: a subject line under 72 characters in the \

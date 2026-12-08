@@ -182,7 +182,8 @@ impl Checkpoints {
     pub fn snapshot(&self, message: &str) -> Result<String, String> {
         self.git(&["add", "-A", "--ignore-errors", "."])?;
         let has_head = self.git(&["rev-parse", "-q", "--verify", "HEAD"]).is_ok();
-        let unchanged = has_head && self.git(&["diff", "--no-ext-diff", "--cached", "--quiet"]).is_ok();
+        let unchanged =
+            has_head && self.git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"]).is_ok();
         if !unchanged {
             self.git(&["commit", "-q", "--no-verify", "--allow-empty", "-m", message])?;
         }
