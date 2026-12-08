@@ -165,6 +165,7 @@ fn render(message: &Message) -> String {
             Block::ToolResult { content, is_error, .. } => {
                 parts.push(if *is_error { format!("[failed] {content}") } else { content.clone() })
             }
+            Block::Image { media_type, .. } => parts.push(format!("[image {media_type}]")),
             Block::Opaque { .. } => {}
         }
     }

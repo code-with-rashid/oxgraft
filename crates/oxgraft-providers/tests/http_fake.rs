@@ -235,6 +235,43 @@ fn prompt_cache_key_and_cached_tokens_over_http() {
     assert_eq!((c.usage.input_tokens, c.usage.cached_input_tokens), (100, 70));
 }
 
+// SPEC-0001 AC41 (GRAFT-0177): images reach the server in each API's shape.
+#[test]
+fn images_go_out_in_each_api_shape_over_http() {
+    let with_image = || CompletionRequest {
+        messages: vec![Message {
+            role: oxgraft_seams::Role::User,
+            content: vec![Block::Image { media_type: "image/gif".into(), data: "R0lGODlh".into() }, Block::text("hi")],
+        }],
+        ..req("m")
+    };
+    let (url, rx) = serve_once(
+        200,
+        "",
+        r#"{"content":[{"type":"text","text":"a gif"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#,
+    );
+    Anthropic::new("k", &url, None, false).complete(&with_image()).unwrap();
+    let content = rx.recv().unwrap().body["messages"][0]["content"].clone();
+    assert_eq!(
+        content[0],
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/gif", "data": "R0lGODlh"}})
+    );
+    assert_eq!(content[1], json!({"type": "text", "text": "hi"}));
+
+    let (url, rx) = serve_once(200, "", r#"{"choices":[{"message":{"content":"a gif"},"finish_reason":"stop"}]}"#);
+    let preset = *PRESETS.iter().find(|p| p.id == "openai").unwrap();
+    OpenAiCompatible::new(preset, &url, Some("k".into())).complete(&with_image()).unwrap();
+    let user = rx.recv().unwrap().body["messages"][1].clone();
+    assert_eq!(user["role"], "user");
+    assert_eq!(
+        user["content"],
+        json!([
+            {"type": "image_url", "image_url": {"url": "data:image/gif;base64,R0lGODlh"}},
+            {"type": "text", "text": "hi"}
+        ])
+    );
+}
+
 // GRAFT-0156: an OpenAI quota error is not retried; an HTTP-date Retry-After is read.
 #[test]
 fn quota_errors_fail_fast_and_http_date_retry_after_is_read() {

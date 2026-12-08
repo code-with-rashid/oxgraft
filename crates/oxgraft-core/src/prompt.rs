@@ -522,6 +522,10 @@ pub fn expand_mentions(
         if rel.is_empty() || attached.len() >= MAX_FILES || attached.iter().any(|(r, _, _)| r == rel) {
             continue;
         }
+        // Image files are attached as images, never as text (GRAFT-0177).
+        if crate::image::has_image_extension(rel) {
+            continue;
+        }
         // Paths the approval policy denies reading (e.g. `*.env`) are never attached.
         if !may_read(rel) {
             continue;
@@ -577,6 +581,10 @@ mod mention_tests {
         std::fs::write(ws.join(".env"), "SECRET=1").unwrap();
         let (text, _) = expand_mentions(&ws, "see @.env", &|p| !p.ends_with(".env"));
         assert!(!text.contains("SECRET"), "denied paths are not attached");
+        // GRAFT-0177: an image-named file is never inlined as text, even if it is text.
+        std::fs::write(ws.join("diagram.svg.png"), "plain words").unwrap();
+        let (text, paths) = expand_mentions(&ws, "see @diagram.svg.png", &|_| true);
+        assert!(!text.contains("plain words") && paths.is_empty(), "{text}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

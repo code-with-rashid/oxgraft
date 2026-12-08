@@ -37,9 +37,24 @@ fn stub(tokens: usize) -> String {
     format!("[Older tool output elided to save context (about {tokens} tokens). Run the tool again if you need it.]")
 }
 
+/// Rough tokens for one image: Anthropic's estimate for a 1.15 megapixel image.
+pub const IMAGE_TOKENS: usize = 1_600;
+
+/// `messages` with each image replaced by a short text note, for a request to
+/// a model that can't take images (compaction summaries, GRAFT-0177).
+pub fn images_as_text(mut messages: Vec<Message>) -> Vec<Message> {
+    for block in messages.iter_mut().flat_map(|m| m.content.iter_mut()) {
+        if let Block::Image { media_type, .. } = block {
+            *block = Block::text(format!("[The user attached an image ({media_type}); it is not shown here.]"));
+        }
+    }
+    messages
+}
+
 fn block_tokens(block: &Block) -> usize {
     match block {
         Block::Text { text } => estimate_tokens(text),
+        Block::Image { .. } => IMAGE_TOKENS,
         Block::ToolUse { name, input, .. } => estimate_tokens(name) + estimate_tokens(&input.to_string()),
         Block::ToolResult { content, .. } => estimate_tokens(content),
         Block::Opaque { raw, .. } => estimate_tokens(&raw.to_string()),
@@ -205,6 +220,19 @@ pub fn all_but_recent(messages: &[Message]) -> BTreeSet<String> {
 mod tests {
     use super::*;
     use oxgraft_seams::{Provenance, Seam, Strategy, StrategyInfo};
+
+    // GRAFT-0177: an image counts as a fixed estimate, not its base64 length, and
+    // a summary request for a text-only model names images instead of sending them.
+    #[test]
+    fn images_are_estimated_and_can_be_named_as_text() {
+        let image = Block::Image { media_type: "image/png".into(), data: "A".repeat(400_000) };
+        let messages = vec![Message { role: Role::User, content: vec![image, Block::text("look")] }];
+        assert_eq!(view_tokens(&messages, &BTreeSet::new()), IMAGE_TOKENS + 1);
+        let named = images_as_text(messages.clone());
+        assert!(!named[0].has_images());
+        assert!(named[0].text().contains("attached an image (image/png)"), "{}", named[0].text());
+        assert!(messages[0].has_images(), "the history itself is untouched");
+    }
 
     /// Keeps pinned items, then the rest in the order offered while they fit.
     struct InOrder;

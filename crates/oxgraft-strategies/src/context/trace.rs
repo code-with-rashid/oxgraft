@@ -116,6 +116,8 @@ fn tokens(message: &Message) -> usize {
             Block::Text { text } => text.len(),
             Block::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
             Block::ToolResult { content, .. } => content.len(),
+            // About 1,600 tokens per image (GRAFT-0177), counted as 4 bytes each.
+            Block::Image { .. } => 6_400,
             Block::Opaque { raw, .. } => raw.to_string().len(),
         })
         .sum::<usize>()

@@ -49,6 +49,7 @@ oxgraft doctor --live                     # check setup, then send two tiny requ
 oxgraft                                   # interactive chat (prompts before edits and commands)
 oxgraft run "fix the failing test"        # one task, then exit
 oxgraft run "explain @src/main.rs"        # @path attaches a file from the workspace
+oxgraft run -i shot.png "why is the button cut off?"   # attach an image (see "Attach images" below)
 oxgraft run --json --yes "…"              # headless: JSONL events on stdout, approve `ask` actions (not risky shell commands; `--yes-risky`)
 oxgraft run -q "summarise CHANGELOG.md" > summary.txt   # only the final answer
 oxgraft run -q --output-schema schema.json "…"   # final answer is JSON matching the schema
@@ -84,6 +85,36 @@ press it again to quit.
 
 Exit codes: `0` done, `1` provider or internal failure, `2` usage/config error,
 `3` stopped by a guard (max turns, token budget, refusal, interrupt).
+
+### Attach images
+
+Give the model a screenshot or diagram with `--image` (`-i`, repeat it for
+more), or mention an image file with `@` in a task or chat message:
+
+```sh
+oxgraft run -i docs/shot.png "the header overlaps the menu; fix the CSS"
+oxgraft run -i before.png -i after.png "what changed between these?"
+oxgraft                                   # then: what does the error in @crash.webp mean?
+```
+
+- Formats: PNG, JPEG, GIF and WebP, at most 5 MiB each and 20 per message.
+  The format is read from the file's contents, so a text file named `x.png`
+  is refused.
+- Paths are relative to the workspace (absolute paths must be inside it) and
+  follow the same approval rules as the `read` tool: a path you deny reading,
+  such as `.env` under the default rules, can't be attached.
+- `run --image` refuses a bad path before anything is sent (exit code `2`).
+  An `@` mention of a missing file is left as text; one that exists but is
+  refused prints a warning and is not attached.
+- Images need a model that takes them: Claude models, and OpenAI-compatible
+  vision models (OpenAI, OpenRouter, Gemini, xAI, Mistral, Ollama or LM
+  Studio with a vision model). DeepSeek and the mock with `"images": false`
+  refuse them, and the run fails (exit code `1`) with an error naming the
+  model; images are never dropped silently. A text-only model behind an
+  OpenAI-compatible server answers with its own error.
+- Images are saved with the session (it grows by about 1.4 times each image's
+  size), so `--resume` sends them again. Resuming on a model that can't take
+  them fails the same way; `/compact` replaces the history with a text summary.
 
 ### Headless events (`--json`)
 

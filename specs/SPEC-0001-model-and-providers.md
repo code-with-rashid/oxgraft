@@ -2,7 +2,7 @@
 id: SPEC-0001
 title: Conversation model and providers
 status: implemented
-grafts: [GRAFT-0045, GRAFT-0146, GRAFT-0156]
+grafts: [GRAFT-0045, GRAFT-0146, GRAFT-0156, GRAFT-0177]
 ---
 
 # SPEC-0001: Conversation model and providers
@@ -15,7 +15,7 @@ provider-neutral conversation model and a small `Provider` trait.
 ## Design
 
 - `oxgraft-seams::model` holds the neutral types: `Message`, `Block`
-  (`Text`, `ToolUse`, `ToolResult`, `Opaque`), `ToolSpec`, `Completion`,
+  (`Text`, `Image`, `ToolUse`, `ToolResult`, `Opaque`), `ToolSpec`, `Completion`,
   `StopReason`, `Usage`, `ProviderError`.
 - `Block::Opaque { provider, raw }` carries provider-specific blocks that must
   be sent back unchanged (e.g. Anthropic `thinking` blocks). A provider
@@ -77,3 +77,25 @@ provider-neutral conversation model and a small `Provider` trait.
   rate limit; billing wording ("credit balance is too low", "out of
   credits", "payment required") and OpenAI's `insufficient_quota` are still
   not retried, whatever hint comes with them.
+- **AC41** User messages may carry images (`Block::Image`, ADR 0014): media
+  type plus base64 data, saved with the session and sent again on resume.
+  Anthropic gets native `image` blocks with a base64 source; OpenAI-compatible
+  servers get content parts with an `image_url` `data:` URI, in block order (a
+  message without images stays a plain string).
+- **AC42** `oxgraft run --image PATH` (`-i`, repeatable) attaches images to the
+  task's message. A path outside the workspace, one the `read` approval rules
+  deny (e.g. `.env`), a missing file or non-regular file, a file over 5 MiB,
+  more than 20 images, or bytes that are not PNG, JPEG, GIF or WebP (sniffed,
+  whatever the extension) is refused with an error naming the path (exit 2)
+  before any request is sent.
+- **AC43** A provider takes images only if it says so (`accepts_images`, default
+  no): images for a model that can't take them fail the run with an error
+  naming the provider and model (exit 1), whether they are new or in a resumed
+  history; they are never dropped from a request. Anthropic `claude-*` models
+  and every OpenAI-compatible preset but DeepSeek say yes; the mock says yes
+  unless its script sets `"images": false`, and `{images}` in a scripted reply
+  lists the images it was sent.
+- **AC44** In `run` and chat, `@path` mentions of `.png`, `.jpg`, `.jpeg`, `.gif`
+  and `.webp` files attach the image under the same rules instead of inlining
+  text; a mention of a missing file is ignored, one that is refused gives a
+  warning and is not attached.

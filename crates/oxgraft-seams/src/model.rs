@@ -28,6 +28,14 @@ pub enum Block {
         #[serde(default)]
         is_error: bool,
     },
+    /// An image the user attached (ADR 0014, GRAFT-0177): `media_type` is one of
+    /// `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `data` the file's
+    /// bytes in standard base64. Only user messages carry it; a provider that
+    /// cannot send it refuses the request instead of dropping it.
+    Image {
+        media_type: String,
+        data: String,
+    },
     /// A provider-specific block (e.g. Anthropic `thinking`) that must be sent
     /// back unchanged to the same provider and is dropped for others.
     Opaque {
@@ -67,6 +75,11 @@ impl Message {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Whether this message carries an image (ADR 0014).
+    pub fn has_images(&self) -> bool {
+        self.content.iter().any(|b| matches!(b, Block::Image { .. }))
     }
 
     /// The tool calls in this message, in order.
@@ -182,6 +195,13 @@ pub trait Provider: Send + Sync {
     /// One request/response round trip. Retries are the caller's job.
     fn complete(&self, request: &CompletionRequest) -> Result<Completion, ProviderError>;
 
+    /// Whether requests for `model` may carry `Block::Image` (ADR 0014). The
+    /// default is no: core refuses to send images to a provider that does not
+    /// say yes, rather than have them dropped on the way.
+    fn accepts_images(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Like `complete`, calling `on_text` with assistant text as it arrives (ADR 0007).
     /// The returned completion is the same as `complete` would return. The default
     /// does not stream: it reports the whole text once at the end.
@@ -213,6 +233,35 @@ mod tests {
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), m);
         assert_eq!(m.text(), "hi");
         assert_eq!(m.tool_uses().len(), 1);
+    }
+
+    // ADR 0014 / GRAFT-0177: an image block round-trips through JSON (sessions
+    // resume with it), is not text, and providers refuse images unless they opt in.
+    #[test]
+    fn image_blocks_round_trip_and_are_opt_in() {
+        let m = Message {
+            role: Role::User,
+            content: vec![
+                Block::Image { media_type: "image/png".into(), data: "iVBORw0KGgo=".into() },
+                Block::text("what is this?"),
+            ],
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""type":"image","media_type":"image/png""#), "{json}");
+        assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), m);
+        assert_eq!(m.text(), "what is this?");
+        assert!(m.has_images());
+        assert!(!Message::user("x").has_images());
+        struct TextOnly;
+        impl Provider for TextOnly {
+            fn id(&self) -> &str {
+                "t"
+            }
+            fn complete(&self, _: &CompletionRequest) -> Result<Completion, ProviderError> {
+                unreachable!()
+            }
+        }
+        assert!(!TextOnly.accepts_images("any"));
     }
 
     // ADR 0009 / GRAFT-0146: usage saved before cached tokens existed still loads,

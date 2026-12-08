@@ -188,6 +188,23 @@ fn messages_json(req: &CompletionRequest) -> Vec<Value> {
                         out.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}));
                     }
                 }
+                if m.has_images() {
+                    // Content parts in block order; images as data: URIs (ADR 0014, GRAFT-0177).
+                    let parts: Vec<Value> = m
+                        .content
+                        .iter()
+                        .filter_map(|b| match b {
+                            Block::Text { text } if !text.is_empty() => Some(json!({"type": "text", "text": text})),
+                            Block::Image { media_type, data } => Some(json!({
+                                "type": "image_url",
+                                "image_url": {"url": format!("data:{media_type};base64,{data}")},
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    out.push(json!({"role": "user", "content": parts}));
+                    continue;
+                }
                 let text = m.text();
                 if !text.is_empty() {
                     out.push(json!({"role": "user", "content": text}));
@@ -387,6 +404,13 @@ impl Provider for OpenAiCompatible {
         self.preset.id
     }
 
+    /// Image parts are part of the Chat Completions format, and a text-only model
+    /// behind these servers rejects them with an error (it does not drop them).
+    /// DeepSeek's API takes no image parts at all (ADR 0014).
+    fn accepts_images(&self, _model: &str) -> bool {
+        self.preset.id != "deepseek"
+    }
+
     fn complete(&self, req: &CompletionRequest) -> Result<Completion, ProviderError> {
         let url = format!("{}/chat/completions", self.base_url);
         let v = post_json(self.preset.id, &url, &self.headers(), &self.request_body(req), Duration::from_secs(600))?;
@@ -482,6 +506,43 @@ mod tests {
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["max_tokens"], 100);
         assert_eq!(provider("openai").request_body(&req)["max_completion_tokens"], 100);
+    }
+
+    // SPEC-0001 AC41 (GRAFT-0177): a user message with images becomes content
+    // parts with data: URIs; one without stays a plain string.
+    #[test]
+    fn images_are_sent_as_data_uri_parts() {
+        let req = CompletionRequest {
+            model: "m".into(),
+            system: String::new(),
+            messages: vec![
+                Message {
+                    role: Role::User,
+                    content: vec![
+                        Block::text("look"),
+                        Block::Image { media_type: "image/webp".into(), data: "UklG".into() },
+                    ],
+                },
+                Message::assistant(vec![Block::text("ok")]),
+                Message::user("plain"),
+            ],
+            tools: vec![],
+            max_tokens: 10,
+            session_id: None,
+        };
+        let body = provider("openai").request_body(&req);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs[0]["content"],
+            json!([
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/webp;base64,UklG"}}
+            ])
+        );
+        assert_eq!(msgs[2]["content"], "plain");
+        assert!(provider("openai").accepts_images("gpt-x"));
+        assert!(provider("ollama").accepts_images("llava"));
+        assert!(!provider("deepseek").accepts_images("deepseek-chat"));
     }
 
     #[test]

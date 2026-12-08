@@ -8,6 +8,7 @@ pub mod context;
 pub mod deferred;
 pub mod git;
 pub mod hooks;
+pub mod image;
 pub mod lock;
 pub mod memory;
 pub mod prompt;

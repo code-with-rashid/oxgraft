@@ -902,7 +902,7 @@ impl<'a> Agent<'a> {
                 "{role}{prompt}\n\nYou are a read-only subagent: investigate with the available tools, then reply \
                  with a concise, specific report (file paths, line numbers, findings). Do not ask questions."
             );
-            (self.run_at(&mut sub, &task, &mut |_| {}, 1, allowed, false), String::new())
+            (self.run_at(&mut sub, &task, Vec::new(), &mut |_| {}, 1, allowed, false), String::new())
         };
         // Book the subagent's tokens to the model(s) it actually used.
         for (model, usage) in &sub.usage_by_model {
@@ -986,7 +986,7 @@ impl<'a> Agent<'a> {
              they apply it. Do the task, check your work, then reply with a concise report of what you changed and \
              why. Do not ask questions."
         );
-        let outcome = child.run_at(sub, &task, &mut |_| {}, 1, allowed, true);
+        let outcome = child.run_at(sub, &task, Vec::new(), &mut |_| {}, 1, allowed, true);
         let note = match crate::worktree::finish(ws, &path, &record) {
             Ok(None) => "\n\n[Worktree: no files changed; it was removed.]".to_string(),
             Ok(Some(changes)) => format!(
@@ -1080,13 +1080,51 @@ impl<'a> Agent<'a> {
     /// Run one user task to completion. `emit` receives every protocol event;
     /// `session` is saved after every turn.
     pub fn run(&self, session: &mut Session, task: &str, emit: &mut dyn FnMut(&Event)) -> Outcome {
-        self.run_at(session, task, emit, 0, None, false)
+        self.run_at(session, task, Vec::new(), emit, 0, None, false)
     }
 
+    /// `run` with images (from [`Agent::attach_images`]) attached to the task's
+    /// message, before its text (ADR 0014, GRAFT-0177).
+    pub fn run_with_images(
+        &self,
+        session: &mut Session,
+        task: &str,
+        images: Vec<Block>,
+        emit: &mut dyn FnMut(&Event),
+    ) -> Outcome {
+        self.run_at(session, task, images, emit, 0, None, false)
+    }
+
+    /// Whether the approval policy lets the model `read` this path; attached files
+    /// and images follow the same rule (a denied path is never attached).
+    fn may_read(&self, rel: &str) -> bool {
+        self.toolkit.approval.decide(&Action { tool: "read".into(), resource: rel.into() }) != Decision::Deny
+    }
+
+    /// Load image files for `run --image` (GRAFT-0177): workspace files only, the
+    /// `read` approval rules apply, at most 5 MiB each, PNG/JPEG/GIF/WebP by content.
+    pub fn attach_images(&self, paths: &[String]) -> Result<Vec<Block>, crate::image::ImageError> {
+        crate::image::load_all(&self.config.workspace, paths, &|p| self.may_read(p))
+    }
+
+    /// The error for images the current model can't take, or `None` if it can.
+    fn images_refused(&self, depth: u32) -> Option<String> {
+        let (provider, model) = self.backend(depth);
+        (!provider.accepts_images(model)).then(|| {
+            format!(
+                "{}/{model} does not accept image input; pick a model that does (e.g. with --model), \
+                 or drop the images (`/compact` or `/clear` in chat)",
+                provider.id()
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_at(
         &self,
         session: &mut Session,
         task: &str,
+        mut images: Vec<Block>,
         emit: &mut dyn FnMut(&Event),
         depth: u32,
         tools: Option<Vec<String>>,
@@ -1111,13 +1149,28 @@ impl<'a> Agent<'a> {
             });
         }
         let (mut task_text, attached) = if depth == 0 {
-            let policy = &self.toolkit.approval;
-            let may_read =
-                |rel: &str| policy.decide(&Action { tool: "read".into(), resource: rel.into() }) != Decision::Deny;
+            let may_read = |rel: &str| self.may_read(rel);
+            // `@shot.png` attaches the image itself (GRAFT-0177).
+            let (mentioned, warnings) = crate::image::attach_mentions(&self.config.workspace, task, &may_read);
+            for message in warnings {
+                emit(&Event::Warning { message });
+            }
+            images.extend(mentioned);
             crate::prompt::expand_mentions(&self.config.workspace, task, &may_read)
         } else {
             (task.to_string(), Vec::new())
         };
+        // Fail closed: images are refused up front rather than dropped (ADR 0014).
+        if !images.is_empty() {
+            let refusal = if images.len() > crate::image::MAX_IMAGES {
+                Some(crate::image::ImageError::TooMany(images.len()).to_string())
+            } else {
+                self.images_refused(depth)
+            };
+            if let Some(reason) = refusal {
+                return self.finish(session, emit, Status::Failed(reason), 0, Usage::default(), String::new());
+            }
+        }
         // session_start hooks (GRAFT-0098) for a new session, then user_prompt hooks
         // (GRAFT-0062): add context, or block the task.
         if depth == 0 {
@@ -1145,6 +1198,8 @@ impl<'a> Agent<'a> {
         let update =
             if depth == 0 && self.config.pin_system_prompt { self.instruction_update(session, emit) } else { None };
         let mut user = Message::user(task_text);
+        // Images go before the text, as the Anthropic docs recommend.
+        user.content.splice(0..0, images);
         if let Some(update) = update {
             user.content.insert(0, Block::text(update));
         }
@@ -1238,6 +1293,13 @@ impl<'a> Agent<'a> {
                 emit(&Event::TurnStarted { turn });
             }
             self.prune_context(session, emit);
+            // History from a resumed session, or kept across `/model`, may hold
+            // images this model can't take: refuse, never strip them (ADR 0014).
+            if session.messages.iter().any(Message::has_images)
+                && let Some(reason) = self.images_refused(depth)
+            {
+                return self.finish(session, emit, Status::Failed(reason), turn - 1, usage, final_text);
+            }
             let request = CompletionRequest {
                 model: self.backend(depth).1.to_string(),
                 system: system.clone(),
@@ -2048,6 +2110,11 @@ impl<'a> Agent<'a> {
         loop {
             attempt += 1;
             let mut messages = crate::context::view(&session.messages, &elided);
+            // A model that can't take images still summarises a history holding
+            // some: this request names them instead (the history keeps them).
+            if !provider.accepts_images(model) {
+                messages = crate::context::images_as_text(messages);
+            }
             messages.push(instruction.clone());
             let request = CompletionRequest {
                 model: model.to_string(),

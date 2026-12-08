@@ -160,6 +160,11 @@ fn messages_json(req: &CompletionRequest) -> Vec<Value> {
                         "content": if content.is_empty() { "(no output)" } else { content.as_str() },
                         "is_error": is_error,
                     })),
+                    // Native image block with a base64 source (ADR 0014, GRAFT-0177).
+                    Block::Image { media_type, data } => Some(json!({
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": media_type, "data": data},
+                    })),
                     Block::Opaque { provider, raw } if provider == ID => Some(raw.clone()),
                     Block::Opaque { .. } => None,
                 })
@@ -340,6 +345,11 @@ impl Provider for Anthropic {
         ID
     }
 
+    /// Every Claude model since Claude 3 takes images (ADR 0014).
+    fn accepts_images(&self, model: &str) -> bool {
+        model.starts_with("claude-")
+    }
+
     fn stream(&self, req: &CompletionRequest, on_text: &mut dyn FnMut(&str)) -> Result<Completion, ProviderError> {
         let mut body = self.request_body(req);
         body["stream"] = json!(true);
@@ -410,6 +420,35 @@ mod tests {
         assert_eq!(assistant[0], thinking, "own opaque block sent back verbatim");
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
         assert!(body.get("temperature").is_none());
+    }
+
+    // SPEC-0001 AC41 (GRAFT-0177): images go out as native base64 image blocks,
+    // in the order they were attached, next to the text.
+    #[test]
+    fn images_are_sent_as_base64_image_blocks() {
+        let req = CompletionRequest {
+            model: DEFAULT_MODEL.into(),
+            system: String::new(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![
+                    Block::Image { media_type: "image/png".into(), data: "AAAA".into() },
+                    Block::text("what is this?"),
+                ],
+            }],
+            tools: vec![],
+            max_tokens: 10,
+            session_id: None,
+        };
+        let body = provider().request_body(&req);
+        let content = &body["messages"][0]["content"];
+        assert_eq!(
+            content[0],
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}})
+        );
+        assert_eq!(content[1], json!({"type": "text", "text": "what is this?"}));
+        assert!(provider().accepts_images(DEFAULT_MODEL));
+        assert!(!provider().accepts_images("not-claude"));
     }
 
     // SPEC-0001 AC3

@@ -119,6 +119,10 @@ enum Command {
         /// under .oxgraft/sessions, so the run can't be resumed.
         #[arg(long, conflicts_with = "worktree")]
         ephemeral: bool,
+        /// Attach an image (PNG, JPEG, GIF or WebP, at most 5 MiB) from the workspace
+        /// to the task; repeat for more. The `read` approval rules apply.
+        #[arg(long = "image", short = 'i', value_name = "PATH")]
+        images: Vec<String>,
     },
     /// Interactive session (the default when no command is given).
     Chat {
@@ -603,6 +607,7 @@ fn dispatch(cli: Cli) -> CliResult {
             output_schema,
             worktree,
             ephemeral,
+            images,
         }) => {
             // GRAFT-0163: from the command line only, like --until; read before the run.
             let rubric = match rubric {
@@ -619,7 +624,8 @@ fn dispatch(cli: Cli) -> CliResult {
                 }
                 None => None,
             };
-            let output = RunOutput { json, quiet, last_message: output_last_message, schema, ephemeral, rubric };
+            let output =
+                RunOutput { json, quiet, last_message: output_last_message, schema, ephemeral, rubric, images };
             if worktree {
                 let ws = workspace(&common)?;
                 let (path, branch) = create_worktree(&ws).map_err(|e| (EXIT_ERROR, e))?;
@@ -804,8 +810,15 @@ fn dispatch(cli: Cli) -> CliResult {
         Some(Command::Doctor { live }) => doctor(&common, live),
         // GRAFT-0032: Claude Code's and Codex's /init, as a preset task through the normal loop.
         Some(Command::Init { json }) => {
-            let output =
-                RunOutput { json, quiet: false, last_message: None, schema: None, ephemeral: false, rubric: None };
+            let output = RunOutput {
+                json,
+                quiet: false,
+                last_message: None,
+                schema: None,
+                ephemeral: false,
+                rubric: None,
+                images: Vec::new(),
+            };
             run(&common, vec![INIT_TASK.to_string()], output, None, None, None)
         }
         Some(Command::Models) => {
@@ -1186,6 +1199,8 @@ struct RunOutput {
     ephemeral: bool,
     /// `--rubric` criteria for the finish-time grader (GRAFT-0163).
     rubric: Option<Rubric>,
+    /// `--image` paths, attached to the task's message (GRAFT-0177).
+    images: Vec<String>,
 }
 
 fn run(
@@ -1264,10 +1279,12 @@ fn run(
     }
     let mut agent = Agent::new(&s.toolkit, s.provider.as_ref(), s.tools, approver.as_ref(), s.config);
     agent.subagent = s.subagent.as_ref().map(|(p, m)| (p.as_ref(), m.clone()));
+    // Refused images stop the run before anything is sent (GRAFT-0177).
+    let images = agent.attach_images(&output.images).map_err(usage)?;
     let mut renderer = render::Human::default();
     let started = std::time::Instant::now();
     let before = session.checkpoints.len();
-    let outcome = agent.run(&mut session, task.trim(), &mut |e: &Event| {
+    let outcome = agent.run_with_images(&mut session, task.trim(), images, &mut |e: &Event| {
         if json {
             println!("{}", e.to_jsonl());
             let _ = std::io::stdout().flush();

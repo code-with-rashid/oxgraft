@@ -7,6 +7,11 @@
 //!   {"text": "Done"}
 //! ]}
 //! ```
+//!
+//! `"images": false` at the top level makes the mock a text-only model (it
+//! refuses image input, ADR 0014). In a turn's text, `{images}` is replaced by
+//! the media types and decoded sizes of the images in the request, e.g.
+//! `image/png:67`, or `none`, so tests can check what was sent.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -20,6 +25,13 @@ pub const ID: &str = "mock";
 #[derive(Debug, Clone, Deserialize)]
 pub struct Script {
     pub turns: Vec<Turn>,
+    /// Whether this scripted model takes image input (default yes).
+    #[serde(default = "yes")]
+    pub images: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -48,11 +60,12 @@ pub struct Call {
 pub struct Mock {
     turns: Mutex<VecDeque<Turn>>,
     served: Mutex<usize>,
+    images: bool,
 }
 
 impl Mock {
     pub fn new(script: Script) -> Self {
-        Self { turns: Mutex::new(script.turns.into()), served: Mutex::new(0) }
+        Self { turns: Mutex::new(script.turns.into()), served: Mutex::new(0), images: script.images }
     }
 
     pub fn from_file(path: &str) -> Result<Self, ProviderError> {
@@ -67,6 +80,10 @@ impl Mock {
 impl Provider for Mock {
     fn id(&self) -> &str {
         ID
+    }
+
+    fn accepts_images(&self, _model: &str) -> bool {
+        self.images
     }
 
     fn complete(&self, req: &CompletionRequest) -> Result<Completion, ProviderError> {
@@ -102,7 +119,7 @@ impl Provider for Mock {
         }
         let mut content = Vec::new();
         if !turn.text.is_empty() {
-            content.push(Block::text(&turn.text));
+            content.push(Block::text(turn.text.replace("{images}", &seen_images(req))));
         }
         for (i, call) in turn.tool_calls.iter().enumerate() {
             content.push(Block::ToolUse {
@@ -128,6 +145,24 @@ impl Provider for Mock {
         };
         Ok(Completion { content, stop, usage })
     }
+}
+
+/// `image/png:67, image/jpeg:120` for the images in a request (bytes decoded
+/// from the base64 length), or `none`.
+fn seen_images(req: &CompletionRequest) -> String {
+    let seen: Vec<String> = req
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::Image { media_type, data } => {
+                let pad = data.bytes().rev().take_while(|c| *c == b'=').count();
+                Some(format!("{media_type}:{}", (data.len() / 4 * 3).saturating_sub(pad)))
+            }
+            _ => None,
+        })
+        .collect();
+    if seen.is_empty() { "none".into() } else { seen.join(", ") }
 }
 
 #[cfg(test)]
@@ -159,5 +194,22 @@ mod tests {
         assert_eq!(first.content.len(), 2);
         assert_eq!(mock.complete(&req()).unwrap().stop, StopReason::EndTurn);
         assert_eq!(mock.complete(&req()).unwrap_err().kind, ErrorKind::Exhausted);
+        assert!(mock.accepts_images("m"));
+    }
+
+    // SPEC-0001 AC43 (GRAFT-0177): the mock reports the images it was sent, and
+    // can play a text-only model.
+    #[test]
+    fn reports_images_and_can_refuse_them() {
+        let script: Script =
+            serde_json::from_str(r#"{"images": false, "turns":[{"text":"saw {images}"},{"text":"saw {images}"}]}"#)
+                .unwrap();
+        let mock = Mock::new(script);
+        assert!(!mock.accepts_images("m"));
+        let mut with_image = req();
+        with_image.messages[0].content.push(Block::Image { media_type: "image/png".into(), data: "AAECAw==".into() });
+        let c = mock.complete(&with_image).unwrap();
+        assert_eq!(c.content, vec![Block::text("saw image/png:4")]);
+        assert_eq!(mock.complete(&req()).unwrap().content, vec![Block::text("saw none")]);
     }
 }

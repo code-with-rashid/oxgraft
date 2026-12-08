@@ -2362,3 +2362,80 @@ fn writing_subagents_work_in_worktrees_until_applied() {
     assert_eq!(gone.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&gone.stderr).contains("no subagent worktree"));
 }
+
+fn replies(out: &Output) -> Vec<String> {
+    events(out)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Message { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+// SPEC-0001 AC41-AC44 (GRAFT-0177): `--image` and `@shot.png` attach images the
+// model receives, a resumed session still carries them, and refusals fail closed.
+#[test]
+fn images_attach_resume_and_fail_closed() {
+    let ws = Ws::new("images");
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01";
+    std::fs::write(ws.0.join("shot.png"), png).unwrap();
+    std::fs::write(ws.0.join("photo.JPG"), [0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10]).unwrap();
+    std::fs::write(ws.0.join("notes.png"), "not an image").unwrap();
+    std::fs::write(ws.0.join(".env"), png).unwrap();
+
+    let model = ws.script(json!([{"text": "saw {images}"}]));
+    let out = ws.oxgraft(&["run", "--json", "--model", &model, "-i", "shot.png", "what is this?"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(replies(&out), vec![format!("saw image/png:{}", png.len())]);
+
+    // The saved session holds the image; resuming sends it again.
+    let model = ws.script(json!([{"text": "still {images}"}]));
+    let out = ws.oxgraft(&["run", "--json", "--model", &model, "--resume", "last", "and now?"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(replies(&out), vec![format!("still image/png:{}", png.len())]);
+
+    // An @mention of an image file attaches the image, not its bytes as text.
+    let model = ws.script(json!([{"text": "saw {images}"}]));
+    let out = ws.oxgraft(&["run", "--json", "--model", &model, "compare @photo.JPG please"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(replies(&out), vec!["saw image/jpeg:6"]);
+
+    // Refused before anything is sent: usage errors (exit 2) naming the reason.
+    for (path, why) in [
+        (".env", "deny"),
+        ("notes.png", "not a PNG, JPEG, GIF or WebP"),
+        ("../elsewhere.png", "outside the workspace"),
+        ("missing.png", "can't be read"),
+    ] {
+        let out = ws.oxgraft(&["run", "--json", "--model", &model, "--image", path, "x"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{path}: {err}");
+        assert!(err.contains(why), "{path}: {err}");
+    }
+
+    // A model that can't take images fails with a clear error; nothing is dropped.
+    let p = ws.0.join("text-only.json");
+    std::fs::write(&p, json!({"images": false, "turns": [{"text": "saw {images}"}]}).to_string()).unwrap();
+    let text_only = format!("mock:{}", p.display());
+    let out = ws.oxgraft(&["run", "--json", "--model", &text_only, "-i", "shot.png", "what is this?"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(replies(&out).is_empty(), "the model was never called");
+    let finished = events(&out).into_iter().find_map(|e| match e {
+        Event::SessionFinished { reason, .. } => reason,
+        _ => None,
+    });
+    assert!(finished.as_deref().is_some_and(|r| r.contains("does not accept image input")), "{finished:?}");
+
+    // The same for history: resuming the image session on a text-only model.
+    let first = ws.oxgraft(&["sessions", "--json"]);
+    let id = String::from_utf8_lossy(&first.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|s| s["title"] == "what is this?" && s["messages"].as_u64().is_some_and(|n| n >= 4))
+        .and_then(|s| s["id"].as_str().map(str::to_string))
+        .expect("the first image session is listed");
+    let out = ws.oxgraft(&["run", "--json", "--model", &text_only, "--resume", &id, "more"]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(replies(&out).is_empty());
+}

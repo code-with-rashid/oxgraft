@@ -302,6 +302,9 @@ impl Session {
             for b in &m.content {
                 match (m.role, b) {
                     (Role::User, Block::Text { text }) => out.push_str(&format!("\n## User\n\n{}\n", text.trim())),
+                    // The transcript names attached images; their bytes stay in the session (GRAFT-0177).
+                    (_, Block::Image { media_type, data }) => out
+                        .push_str(&format!("\n*[image: {media_type}, {} KiB]*\n", (data.len() * 3 / 4).div_ceil(1024))),
                     (Role::Assistant, Block::Text { text }) if !text.trim().is_empty() => {
                         out.push_str(&format!("\n## Oxgraft\n\n{}\n", text.trim()))
                     }
