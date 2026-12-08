@@ -459,3 +459,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   sandbox's unix-socket refusal and pipes or `spawn` as the way out. The
   sandbox note in the system prompt says no unix socket can be used, the
   host's or a command's own (also with network on Linux).
+- **AC123** The forwarder's copy of AC106 (`--perms 0555 --file`) needs
+  bubblewrap 0.5 or later: Oxgraft asks `bwrap --version` before using it, and
+  with an older or unknown version the proxied command is refused with a
+  message naming the replaced binary and asking to restart Oxgraft or install
+  a newer bubblewrap. While the binary at its path is unchanged, any
+  bubblewrap works (it is bound read-only).

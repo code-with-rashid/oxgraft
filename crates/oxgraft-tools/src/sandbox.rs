@@ -842,7 +842,7 @@ pub(crate) fn confined_net(
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut args = bwrap_args(&ws, writable, &read_only, &ancestors, &hidden, network, command);
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut c = Command::new(bwrap);
+        let mut c = Command::new(&bwrap);
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut session = None;
         #[cfg(target_os = "linux")]
@@ -852,7 +852,7 @@ pub(crate) fn confined_net(
             let n = placeholders.pass_fd(seccomp_fd()?);
             args.splice(0..0, ["--seccomp".to_string(), n]);
             if let Some(p) = proxy {
-                let route = crate::sandbox_net::bwrap_route(args, p.0, p.1)?;
+                let route = crate::sandbox_net::bwrap_route(args, p.0, p.1, &bwrap)?;
                 args = route.args;
                 if let Some(fd) = route.pass {
                     let n = placeholders.pass_fd(fd);

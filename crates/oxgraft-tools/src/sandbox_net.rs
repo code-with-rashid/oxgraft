@@ -1056,7 +1056,7 @@ impl Forwarder {
     /// bubblewrap arguments that put the forwarder in the sandbox, the path to
     /// run it at there, and a descriptor bubblewrap copies it from, if any.
     #[cfg(target_os = "linux")]
-    fn mount(&self) -> Result<(Vec<String>, String, Option<std::os::fd::OwnedFd>), String> {
+    fn mount(&self, bwrap: &Path) -> Result<(Vec<String>, String, Option<std::os::fd::OwnedFd>), String> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::MetadataExt;
         let file = self.file.as_ref().map_err(|e| {
@@ -1071,6 +1071,10 @@ impl Forwarder {
             let p = self.path.to_string_lossy().to_string();
             return Ok((vec!["--ro-bind".into(), p.clone(), p.clone()], p, None));
         }
+        // `--perms` needs bubblewrap 0.5 (review fix M3 of iterations
+        // 282-296); without it `--file` makes a file that can't be run.
+        let version = Command::new(bwrap).arg("--version").output().map_err(|e| e.to_string());
+        perms_supported(version.map(|o| String::from_utf8_lossy(&o.stdout).to_string()), &self.path)?;
         // A fresh open file description: bubblewrap reads it from the start.
         let copy = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(|e| {
             format!(
@@ -1081,6 +1085,28 @@ impl Forwarder {
         })?;
         let args = ["--perms", "0555", "--file", PASS_FD, FORWARDER_COPY].map(String::from).into();
         Ok((args, FORWARDER_COPY.into(), Some(copy.into())))
+    }
+}
+
+/// Whether the bubblewrap whose `--version` printed `version` has `--perms`
+/// (0.5 and later), which the forwarder's copy needs; else why not, as an
+/// error naming the replaced binary `path` (fail closed).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn perms_supported(version: Result<String, String>, path: &Path) -> Result<(), String> {
+    let why = |found: &str| {
+        format!(
+            "the oxgraft binary ({}) was replaced or removed during this session, and giving the sandbox a copy of \
+             the running one needs bubblewrap 0.5 or later ({found}); restart oxgraft, or install a newer bubblewrap",
+            path.display()
+        )
+    };
+    let text = version.map_err(|e| why(&format!("`bwrap --version` failed: {e}")))?;
+    let v = text.split_whitespace().nth(1).unwrap_or_default();
+    let mut parts = v.split('.').map(|p| p.parse::<u32>());
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (0, 5) => Ok(()),
+        (Some(Ok(_)), Some(Ok(_))) => Err(why(&format!("found {v}"))),
+        _ => Err(why(&format!("unknown version {:?}", text.trim()))),
     }
 }
 
@@ -1125,6 +1151,7 @@ pub(crate) fn bwrap_route(
     args: Vec<String>,
     proxy: &Arc<Proxy>,
     forwarder: Option<&Forwarder>,
+    bwrap: &Path,
 ) -> Result<Route, String> {
     let fwd = forwarder.ok_or(
         "no in-sandbox network forwarder is available (only the oxgraft binary provides one), so the command \
@@ -1134,7 +1161,7 @@ pub(crate) fn bwrap_route(
     if n < 4 || args[n - 4] != "--" || args[n - 3] != "sh" || !args.iter().any(|a| a == "--unshare-net") {
         return Err("unexpected bubblewrap arguments for a proxied command".into());
     }
-    let (mount, exec, pass) = fwd.mount()?;
+    let (mount, exec, pass) = fwd.mount(bwrap)?;
     let (session, control) = proxy.channel()?;
     let mut out = args[..n - 4].to_vec();
     out.extend(mount);
@@ -1767,17 +1794,27 @@ mod tests {
                 .map(String::from)
                 .into();
         let fwd = Forwarder::open(bin.clone());
-        assert!(bwrap_route(base.clone(), &p, None).err().unwrap().contains("forwarder"), "fails closed");
-        let route = bwrap_route(base.clone(), &p, Some(&fwd)).unwrap();
+        let bw = Path::new("/usr/bin/bwrap");
+        assert!(bwrap_route(base.clone(), &p, None, bw).err().unwrap().contains("forwarder"), "fails closed");
+        let route = bwrap_route(base.clone(), &p, Some(&fwd), bw).unwrap();
         assert!(route.pass.is_none());
         let tail: Vec<&str> = route.args.iter().map(String::as_str).skip(5).collect();
         assert_eq!(tail, ["--ro-bind", &b, &b, "--", &b, FORWARD_ARG, "--", "sh", "-c", "curl x"]);
         let open: Vec<String> = base.iter().filter(|a| *a != "--unshare-net").cloned().collect();
-        assert!(bwrap_route(open, &p, Some(&fwd)).is_err(), "never with the host's network");
-        // Replaced (an upgrade): a copy of the opened file.
+        assert!(bwrap_route(open, &p, Some(&fwd), bw).is_err(), "never with the host's network");
+        // Replaced (an upgrade): a copy of the opened file, which needs a
+        // bubblewrap with `--perms` (SPEC-0006 AC123); fails closed when
+        // its version can't be told.
         std::fs::remove_file(&bin).unwrap();
         std::fs::write(&bin, "new").unwrap();
-        let route = bwrap_route(base.clone(), &p, Some(&fwd)).unwrap();
+        let err = bwrap_route(base.clone(), &p, Some(&fwd), &dir.join("no-bwrap")).err().unwrap();
+        assert!(err.contains("bubblewrap 0.5 or later") && err.contains("restart oxgraft"), "{err}");
+        if !bw.exists() {
+            eprintln!("skipping the copy: no /usr/bin/bwrap");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let route = bwrap_route(base.clone(), &p, Some(&fwd), bw).unwrap();
         assert!(route.pass.is_some());
         let tail: Vec<&str> = route.args.iter().map(String::as_str).skip(5).collect();
         assert_eq!(
@@ -1798,7 +1835,22 @@ mod tests {
             ]
         );
         let missing = Forwarder::open(dir.join("nothing"));
-        assert!(bwrap_route(base, &p, Some(&missing)).err().unwrap().contains("can't be opened"));
+        assert!(bwrap_route(base, &p, Some(&missing), bw).err().unwrap().contains("can't be opened"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // SPEC-0006 AC123 (review fix M3 of iterations 282-296): `--perms` arrived
+    // in bubblewrap 0.5; older or unknown versions fail closed, saying why.
+    #[test]
+    fn forwarder_copy_needs_bubblewrap_0_5() {
+        let path = Path::new("/usr/bin/oxgraft");
+        let ok = |v: &str| perms_supported(Ok(v.to_string()), path);
+        assert!(ok("bubblewrap 0.5.0\n").is_ok() && ok("bubblewrap 0.9.0").is_ok() && ok("bubblewrap 1.0").is_ok());
+        for old in ["bubblewrap 0.4.1", "bubblewrap 0.3.3", "", "bubblewrap", "bubblewrap x.y"] {
+            let err = ok(old).unwrap_err();
+            assert!(err.contains("/usr/bin/oxgraft") && err.contains("bubblewrap 0.5 or later"), "{old:?}: {err}");
+        }
+        assert!(ok("bubblewrap 0.4.1").unwrap_err().contains("found 0.4.1"));
+        assert!(perms_supported(Err("not found".into()), path).unwrap_err().contains("not found"));
     }
 }

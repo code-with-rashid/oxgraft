@@ -225,7 +225,8 @@ you need.
 
 - Linux: the sandbox keeps its own empty network namespace (`--unshare-net`).
   The command runs under a small forwarder (the `oxgraft` binary itself, as
-  opened at startup, so upgrading Oxgraft mid-session doesn't break it)
+  opened at startup, so upgrading Oxgraft mid-session doesn't break it; with
+  bubblewrap older than 0.5 proxied commands then ask you to restart Oxgraft)
   listening on `127.0.0.1` inside the sandbox; it hands each connection to the
   proxy over a socket pair, so no socket file is involved.
 - macOS: the proxy listens on a `127.0.0.1` port for each command, and the

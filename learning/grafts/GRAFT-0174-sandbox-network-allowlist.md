@@ -178,3 +178,16 @@ the port (`host:8443`, now accepted in `sandbox_network`), otherwise 403 and
 `host:port` is reported as refused. AC101 now says what is guaranteed.
 SPEC-0006 AC101, AC120, AC121; tests `malformed_heads_are_refused`,
 `connect_goes_to_443_or_a_listed_port` (both failed first).
+
+## Review fix (iteration 304)
+
+Review M3 of iterations 282-296: the forwarder's copy after a mid-session
+upgrade used `--perms 0555 --file`, and `--perms` arrived in bubblewrap 0.5
+(Ubuntu 20.04 and Debian 11 ship 0.4, whose `--file` makes a file that can't
+be run). Oxgraft now asks `bwrap --version` before it needs the copy and,
+below 0.5 or when the version can't be read, refuses the proxied command
+with a message naming the replaced binary and asking to restart Oxgraft (or
+upgrade bubblewrap). Not reproduced against a real 0.4 (only 0.9 here); the
+version parsing and the refusal are unit-tested. SPEC-0006 AC123; tests
+`forwarder_copy_needs_bubblewrap_0_5`,
+`bwrap_route_runs_the_command_under_the_forwarder`.
