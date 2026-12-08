@@ -1442,3 +1442,30 @@ fn resumed_sessions_keep_their_restrictions() {
     assert!(err.contains("kept the session's restrictions:") && err.contains("--deny-tool bash"), "{err}");
     assert!(!ws.0.join("ran.txt").exists(), "{err}");
 }
+
+// GRAFT-0140: after `/mode`, the next message tells the model the new mode.
+#[test]
+fn chat_mode_change_is_noted_in_the_next_message() {
+    let ws = Ws::new("chatmode-note");
+    let model = ws.script(json!([{"text": "one"}, {"text": "two"}, {"text": "three"}]));
+    let out = chat_with(&ws, &["--model", &model], "first\n/mode read-only\nsecond\nthird\n/mode suggest\n/exit\n");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let file = std::fs::read_dir(ws.0.join(".oxgraft/sessions"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
+    let users: Vec<String> = saved["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| m["content"].to_string())
+        .collect();
+    assert_eq!(users.len(), 3, "{users:?}");
+    assert!(!users[0].contains("Approval mode"), "{}", users[0]);
+    assert!(users[1].contains("second") && users[1].contains("[Approval mode is now read-only:"), "{}", users[1]);
+    assert!(!users[2].contains("Approval mode"), "noted once: {}", users[2]);
+    assert_eq!(saved["restrictions"]["mode"], "suggest", "/mode is kept in the session: {saved}");
+}

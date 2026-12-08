@@ -1442,6 +1442,8 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
     let (context_window, context_window_default) = (s.context_window, s.context_window_default);
     let mut current_spec = s.model.clone();
     let mut mode = s.mode.clone();
+    // The approval mode the model was last told about (GRAFT-0140).
+    let mut mode_told = mode.clone();
     let mut agent = Agent::new(&s.toolkit, s.provider.as_ref(), s.tools, approver.as_ref(), s.config);
     agent.subagent = s.subagent.as_ref().map(|(p, m)| (p.as_ref(), m.clone()));
     eprintln!(
@@ -1573,6 +1575,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                         }
                         restrictions = merged;
                         session.restrictions = restrictions.clone();
+                        mode_told = mode.clone();
                         let last = session
                             .messages
                             .iter()
@@ -1733,6 +1736,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                     eprintln!("oxgraft: warning: {e}");
                     None
                 });
+                mode_told = mode.clone();
                 eprintln!("started a new session {}", session.id);
                 continue;
             }
@@ -1777,7 +1781,13 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
         let before = session.checkpoints.len();
         // Custom commands (GRAFT-0057): `/name args` expands to the command's prompt.
         let task = commands::expand(&s.ws, line).unwrap_or_else(|| line.to_string());
-        let task = format!("{}{task}", std::mem::take(&mut shell_context));
+        let mut task = format!("{}{task}", std::mem::take(&mut shell_context));
+        // Tell the model when the approval mode changed (GRAFT-0140): a note in
+        // this new message, so history is only appended to.
+        if mode != mode_told {
+            task.push_str(&format!("\n\n{}", mode_note(&mode)));
+            mode_told = mode.clone();
+        }
         let outcome = agent.run(&mut session, &task, &mut |e: &Event| renderer.event(e));
         change_summary(&s.ws, &session, before);
         ring_if_long(started, bell);
@@ -1800,6 +1810,20 @@ fn set_plan(config: &mut AgentConfig, on: bool) {
     }
     config.todo_reminder = !on;
     config.append_system = if parts.is_empty() { None } else { Some(parts.join("\n\n")) };
+}
+
+/// The note added to the next message after `/mode` (GRAFT-0140, after Qwen
+/// Code's permission-mode notice), so the model doesn't keep trying what the
+/// new mode refuses, or keep asking for what it now allows.
+fn mode_note(mode: &str) -> String {
+    let what = match mode {
+        "read-only" => "edits, shell commands and MCP tools will be refused; describe changes instead",
+        "suggest" => "edits and shell commands need the user's approval",
+        "auto-edit" => "edits run without asking; shell commands need the user's approval",
+        "full-auto" => "edits and shell commands run without asking (risky ones still ask)",
+        _ => "some actions may now be refused or need approval",
+    };
+    format!("[Approval mode is now {mode}: {what}.]")
 }
 
 /// Prompts on the terminal for `ask` decisions.

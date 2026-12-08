@@ -133,3 +133,5 @@ otherwise an error explaining how to choose one.
   and the stricter mode wins. Only an explicit flag on the resume command
   widens them, with a warning naming what was widened. The resume hint after a
   run repeats the restriction flags.
+- **AC32** In chat, after `/mode X` changes the approval mode, the next user
+  message carries one note saying the new mode and what it refuses or allows.
