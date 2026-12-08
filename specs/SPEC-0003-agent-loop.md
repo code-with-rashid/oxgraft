@@ -328,3 +328,10 @@ trips. Every step is an event on the protocol stream.
   tick of a coarse-timestamp filesystem, or a file renamed over it with the
   same time and size, is still named by `report_changed_files` and still
   refused by the stale-file guard until read again.
+- **AC101** (review fix 349, amends AC11) A check Oxgraft runs itself
+  (`verify_command`, `oxgraft run --until`) has its output waited for only
+  until the check's timeout runs out (at least 250 ms after it exits), so a
+  process it left in the background holding stdout or stderr open (`sleep
+  100 &`) cannot stall the run. A check whose output is still held open then
+  fails (fail closed), with what was read and a note saying the output was cut
+  off.

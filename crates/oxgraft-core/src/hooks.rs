@@ -24,7 +24,6 @@
 //! wins. Plain stdout that names no decision is ignored, as before; an unknown
 //! decision, or a decision that is not exactly one JSON object, blocks (fail closed).
 
-use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -352,19 +351,11 @@ pub fn run_check(shell: &Shell, command: &str, workspace: &Path, timeout_secs: u
         Ok(c) => c,
         Err(e) => return (false, format!("could not start `{command}`: {e}")),
     };
-    let mut out = child.stdout.take();
-    let mut err = child.stderr.take();
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(o) = out.as_mut() {
-            let _ = o.read_to_string(&mut s);
-        }
-        if let Some(e) = err.as_mut() {
-            let _ = e.read_to_string(&mut s);
-        }
-        s
-    });
-    let ok = match child.wait_timeout(Duration::from_secs(timeout_secs.max(1))) {
+    let started = Instant::now();
+    let out_pipe = PipeReader::spawn(child.stdout.take());
+    let err_pipe = PipeReader::spawn(child.stderr.take());
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let ok = match child.wait_timeout(timeout) {
         Ok(Some(status)) => status.success(),
         Ok(None) => {
             let _ = child.kill();
@@ -373,7 +364,26 @@ pub fn run_check(shell: &Shell, command: &str, workspace: &Path, timeout_secs: u
         }
         Err(e) => return (false, e.to_string()),
     };
-    let text = reader.join().unwrap_or_default();
+    // A process the check left in the background may still hold its stdout or
+    // stderr open: wait for the pipes only until the check's timeout runs out
+    // (at least PIPE_GRACE after exit), then go on with what was read. A check
+    // whose output was cut off fails (fail closed; review fix 349, SPEC-0003 AC101).
+    let deadline = (started + timeout).max(Instant::now() + PIPE_GRACE);
+    let (out_bytes, out_done) = out_pipe.finish(deadline);
+    let (err_bytes, err_done) = err_pipe.finish(deadline);
+    let mut text = String::from_utf8_lossy(&out_bytes).into_owned();
+    text.push_str(&String::from_utf8_lossy(&err_bytes));
+    let cut_off = !(out_done && err_done);
+    if cut_off {
+        text = format!(
+            "{}\n[`{command}` exited, but a process it started still held its output open after \
+             {}s; output was cut off and the check counts as failed (redirect a \
+             background command's output, e.g. `cmd >/dev/null 2>&1 &`)]",
+            text.trim_end(),
+            timeout.as_secs()
+        );
+    }
+    let ok = ok && !cut_off;
     let chars: Vec<char> = text.trim_end().chars().collect();
     let tail: String = chars[chars.len().saturating_sub(8_000)..].iter().collect();
     (ok, tail)
@@ -503,6 +513,28 @@ mod tests {
         let mut h = hook("sleep 30 >/dev/null 2>&1 & exit 0");
         h.timeout_secs = 1;
         assert_eq!(h.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None), HookResult::Ok);
+    }
+
+    // Review fix 349, SPEC-0003 AC101: a background process holding a check's
+    // output open (verify_command, `--until`) doesn't stall the run past the
+    // check's timeout; the check fails closed with a note.
+    #[cfg(unix)]
+    #[test]
+    fn a_background_process_holding_output_cannot_stall_a_check() {
+        let ws = std::env::temp_dir();
+        let started = Instant::now();
+        let (ok, text) = run_check(&Shell::default(), "sleep 5 & echo checked; exit 0", &ws, 1, true);
+        assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
+        assert!(!ok, "a check whose output was cut off must fail: {text}");
+        assert!(text.contains("checked") && text.contains("still held its output open"), "{text}");
+        // A redirected background command passes, and output is kept.
+        let (ok, text) =
+            run_check(&Shell::default(), "sleep 5 >/dev/null 2>&1 & echo fine; echo warn 1>&2", &ws, 1, true);
+        assert!(ok, "{text}");
+        assert_eq!(text, "fine\nwarn");
+        // A failing check still fails with its output.
+        let (ok, text) = run_check(&Shell::default(), "echo broken; exit 3", &ws, 5, true);
+        assert!(!ok && text == "broken", "{text}");
     }
 
     #[test]

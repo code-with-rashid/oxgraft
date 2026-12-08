@@ -37,3 +37,14 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 349)
+
+`run_check` (used by `verify_command` and `oxgraft run --until`) read the
+check's stdout and stderr until the pipes closed, so a check that left a
+background process holding them open (`sleep 100 &`) stalled the run past the
+check's timeout. It now reuses the hooks' pipe readers (iteration 346): the
+pipes are waited for only until the timeout runs out (at least 250 ms after
+exit), and a check whose output is still held open fails (fail closed) with a
+note that its output was cut off (SPEC-0003 AC101). Test: hooks
+`a_background_process_holding_output_cannot_stall_a_check`.
