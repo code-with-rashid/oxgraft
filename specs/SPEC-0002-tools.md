@@ -109,7 +109,9 @@ tools beat many overlapping ones) that is safe by default.
   `.oxgraft/outputs/<stamp>-<tool>.txt` (the 20 newest are kept; a symlinked
   `.oxgraft` or `outputs` is never followed) and the result is a head-and-tail
   preview, lines over 1000 characters clipped, that names the file. `--ephemeral`
-  runs write nothing and just truncate.
+  runs write nothing and just truncate. Web and MCP output is saved inside the
+  same `<untrusted>` fence as the preview, and the note says the file holds
+  untrusted content.
 - **AC27** A failed tool call whose cause is known reports it in the
   `tool_result` event's optional `error_kind` (omitted otherwise): `edit`
   reports `no_match`, `ambiguous_match`, `malformed_edit`, `no_change` and

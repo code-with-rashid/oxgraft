@@ -95,8 +95,7 @@ impl Tool for WebFetch {
         }
         let body = String::from_utf8_lossy(&bytes);
         let text = if content_type.contains("html") { html_to_text(&body) } else { body.into_owned() };
-        let (preview, note) = crate::util::spill(ctx, "web_fetch", text.trim());
-        ToolOutput::ok(crate::util::untrusted(url, &preview) + &note)
+        ToolOutput::ok(crate::util::untrusted_output(ctx, "web_fetch", url, text.trim()))
     }
 }
 
