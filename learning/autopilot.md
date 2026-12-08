@@ -42,25 +42,25 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Independent review of iterations 157+ once they land (fresh reviewer)
 
 ### Evidence (M4)
-- [ ] Offline evaluation runner: task suite + `oxgraft run --json` driver that
+- [ ] (in flight) Offline evaluation runner: task suite + `oxgraft run --json` driver that
       records pass/fail, turns, tokens per profile; runs with any provider,
       smoke-tested with `mock:`
 - [ ] Results page on the docs site generated from graft records
 
 ### Proposed, not started (from the 2026-12-08 reviews; details in the harness profiles)
-- [ ] Resumed sessions keep their restrictions (`--mode`, `--deny-tool`, `--plan`) (pi P3) — security
-- [ ] Windows Git Bash: pass long commands via an env var (pi P2)
-- [ ] Shell timeout moves the command to the background instead of killing it (opencode; update GRAFT-0104)
-- [ ] Tell the agent when a background command finishes (crush; update GRAFT-0104)
+- [ ] (in flight, GRAFT-0139) Resumed sessions keep their restrictions (`--mode`, `--deny-tool`, `--plan`) (pi P3) — security
+- [ ] (in flight, GRAFT-0143) Windows Git Bash: pass long commands via an env var (pi P2)
+- [ ] (in flight, GRAFT-0141) Shell timeout moves the command to the background instead of killing it (opencode; update GRAFT-0104)
+- [ ] (in flight, GRAFT-0142) Tell the agent when a background command finishes (crush; update GRAFT-0104)
 - [ ] Bind write approvals to the file identity seen at approval time (kilocode)
 - [ ] Tell the model what the sandbox allows (codex C5)
-- [ ] Tell the model when the approval mode changes (qwen-code; update GRAFT-0077)
+- [ ] (in flight, GRAFT-0140) Tell the model when the approval mode changes (qwen-code; update GRAFT-0077)
 - [ ] Live AGENTS.md changes appended as instruction updates (opencode; update GRAFT-0037)
 - [ ] Mask known secret values in tool output, streaming-safe (openhands)
 - [ ] Prompt-cache key for OpenAI/OpenRouter and cached-token accounting (openhands)
-- [ ] Stalled stream inside tool arguments retried only once, plus a lifetime cap (qwen-code)
-- [ ] Reasoning used the whole output budget: warn and retry with more (goose; update GRAFT-0090)
-- [ ] Subagents fail closed without an approver: spec + test before writing subagents (openhands)
+- [x] (GRAFT-0137) Stalled stream inside tool arguments retried only once, plus a lifetime cap (qwen-code)
+- [x] (GRAFT-0138) Reasoning used the whole output budget: warn and retry with more (goose; update GRAFT-0090)
+- [x] (GRAFT-0144, SPEC-0003 AC20) Subagents fail closed without an approver: spec + test before writing subagents (openhands)
 - [ ] Deferred tool schemas behind `tool_search` (qwen-code, vtcode)
 - [ ] Declarative shell-backed custom tools, trust-gated (crush)
 - [ ] Compaction threshold cap on 1M-token windows (claude-code; needs evaluation)
