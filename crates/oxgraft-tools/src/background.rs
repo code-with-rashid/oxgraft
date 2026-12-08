@@ -83,14 +83,14 @@ fn prune(reg: &mut BTreeMap<u32, Process>) {
 /// The newest output of a process. Trimmed by the reader threads as output
 /// arrives (review fix), so a chatty watcher can't grow it without limit.
 #[derive(Default)]
-struct Buffer {
+pub(crate) struct Buffer {
     data: Vec<u8>,
     /// Bytes dropped from the front so far.
     dropped: usize,
 }
 
 impl Buffer {
-    fn push(&mut self, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
         // Trim in chunks, so the copy happens once per quarter-buffer of output.
         if self.data.len() > MAX_BUFFER + MAX_BUFFER / 4 {
@@ -145,13 +145,53 @@ pub fn start(mut child: Child, command: &str) -> Result<u32, String> {
     Ok(id)
 }
 
+/// Take over a foreground command still running at its timeout (GRAFT-0141,
+/// after OpenCode's timed-out shell commands that keep running). Its pipes are
+/// already being read: the caller forwards further output into the returned
+/// buffer. On Unix the child must lead its own process group. Gives the child
+/// back when the registry is full.
+pub(crate) fn adopt(child: Child, command: &str) -> Result<(u32, Arc<Mutex<Buffer>>), Child> {
+    let Ok(mut reg) = registry().lock() else { return Err(child) };
+    prune(&mut reg);
+    if reg.values_mut().map(Process::running).filter(|r| *r).count() >= MAX_PROCESSES {
+        return Err(child);
+    }
+    let output = Arc::new(Mutex::new(Buffer::default()));
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let process =
+        Process { child, output: output.clone(), shown: 0, command: command.to_string(), exit: None, reaped: false };
+    reg.insert(id, process);
+    Ok((id, output))
+}
+
+/// Process groups of foreground commands now running (GRAFT-0141: they lead
+/// their own group so they can move to the background), stopped by `kill_all`
+/// on SIGTERM, SIGHUP and a second Ctrl-C.
+fn foreground() -> &'static Mutex<Vec<u32>> {
+    static F: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+    F.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub(crate) fn track_foreground(pid: u32, running: bool) {
+    let mut f = foreground().lock().unwrap_or_else(|e| e.into_inner());
+    f.retain(|p| *p != pid);
+    if running {
+        f.push(pid);
+    }
+}
+
 /// Send `signal` to the process group led by `child` (Unix). The group is
 /// signalled even when the shell itself has exited, since commands like
 /// `server &` leave the real work running in the group.
 #[cfg(unix)]
 fn signal_group(child: &Child, signal: &str) {
+    signal_pgid(child.id(), signal);
+}
+
+#[cfg(unix)]
+pub(crate) fn signal_pgid(pgid: u32, signal: &str) {
     let _ = std::process::Command::new("kill")
-        .args(["-s", signal, "--", &format!("-{}", child.id())])
+        .args(["-s", signal, "--", &format!("-{pgid}")])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
@@ -203,6 +243,13 @@ pub fn kill_all() {
     let mut procs: Vec<&mut Process> = reg.values_mut().collect();
     stop_all(&mut procs);
     reg.clear();
+    let groups = std::mem::take(&mut *foreground().lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(unix)]
+    for pgid in groups {
+        signal_pgid(pgid, "KILL");
+    }
+    #[cfg(not(unix))]
+    drop(groups);
 }
 
 /// Stops every background process when dropped, so early returns and panics

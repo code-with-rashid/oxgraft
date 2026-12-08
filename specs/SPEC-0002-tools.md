@@ -22,7 +22,7 @@ tools beat many overlapping ones) that is safe by default.
 | `ls` | `path?` | One level, dirs marked `/` |
 | `glob` | `pattern`, `path?` | Respects `.gitignore` |
 | `grep` | `pattern`, `path?`, `glob?` | Regex, respects `.gitignore`, `file:line: text` |
-| `bash` | `command`, `timeout_secs?` | `sh -c` / `cmd /C`, workspace cwd, timeout kills the process |
+| `bash` | `command`, `timeout_secs?` | `sh -c` / `cmd /C`, workspace cwd, timeout moves it to the background or kills it (AC23) |
 
 ## Acceptance criteria
 
@@ -92,3 +92,8 @@ tools beat many overlapping ones) that is safe by default.
 - **AC21** `bash_output` with `filter` returns only the new lines matching the
   regex; an invalid regex is an error.
 - **AC22** `read` on a directory returns the directory's listing.
+- **AC23** A foreground `bash` command still running at its timeout moves to
+  the background registry (result: "still running after N s; moved to
+  background id K …"), keeping its output so far in the result and the rest
+  for `bash_output`. When the registry is full, or the command is sandboxed,
+  it is killed with everything it started, as before.

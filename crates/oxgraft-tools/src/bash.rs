@@ -81,7 +81,8 @@ impl Tool for Bash {
             description: format!(
                 "Run a shell command ({shell}) in the workspace directory. Returns the exit code, stdout and \
                  stderr. Non-interactive: no prompts, no pagers. Default timeout {DEFAULT_TIMEOUT_SECS}s, max \
-                 {MAX_TIMEOUT_SECS}s. Use `background: true` for servers and watchers. Prefer the read/grep/glob tools \
+                 {MAX_TIMEOUT_SECS}s; a command still running at its timeout moves to the background. Use \
+                 `background: true` for servers and watchers. Prefer the read/grep/glob tools \
                  for looking at files."
             ),
             input_schema: json!({
@@ -101,6 +102,14 @@ impl Tool for Bash {
     }
 
     fn run(&self, input: &Value, ctx: &ToolContext<'_>) -> ToolOutput {
+        self.run_with(input, ctx, true)
+    }
+}
+
+impl Bash {
+    /// `promote`: a command still running at its timeout may move to the
+    /// background (GRAFT-0141) instead of being killed.
+    fn run_with(&self, input: &Value, ctx: &ToolContext<'_>, promote: bool) -> ToolOutput {
         let command = match str_field(input, "command") {
             Ok(c) if c.trim().is_empty() => return ToolOutput::error("`command` is empty"),
             Ok(c) => c,
@@ -141,9 +150,12 @@ impl Tool for Bash {
         }
         let background = input.get("background").and_then(Value::as_bool).unwrap_or(false);
         // A background command gets its own process group, so stopping it also stops
-        // whatever it started (a dev server under `npm run dev`, for example).
+        // whatever it started (a dev server under `npm run dev`, for example). So
+        // does an unconfined foreground one, which may move to the background at
+        // its timeout (GRAFT-0141); a sandboxed one is killed at its timeout.
+        let promote = promote && sandboxed.is_none();
         #[cfg(unix)]
-        if background {
+        if background || promote {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
@@ -158,6 +170,10 @@ impl Tool for Bash {
                 )),
                 Err(e) => ToolOutput::error(e),
             };
+        }
+        let pid = child.id();
+        if promote {
+            crate::background::track_foreground(pid, true);
         }
 
         // Stream the pipes on threads (GRAFT-0129): a chatty process can't
@@ -200,24 +216,51 @@ impl Tool for Bash {
         // Wait in short slices so a user interrupt (Ctrl-C) stops the command promptly.
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
         let mut interrupted = false;
+        let mut moved = None;
         let status = loop {
             match child.wait_timeout(Duration::from_millis(200)) {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {
                     let cancelled = ctx.cancel.load(std::sync::atomic::Ordering::Relaxed);
                     if cancelled || std::time::Instant::now() >= deadline {
+                        // Still running at its timeout: keep it running in the
+                        // background when there is room (GRAFT-0141).
+                        if !cancelled && promote {
+                            match crate::background::adopt(child, command) {
+                                Ok((id, buffer)) => {
+                                    for c in &captures {
+                                        c.lock().unwrap_or_else(|e| e.into_inner()).forward = Some(buffer.clone());
+                                    }
+                                    moved = Some(id);
+                                    break None;
+                                }
+                                Err(back) => child = back,
+                            }
+                        }
                         interrupted = cancelled;
+                        // The whole group, so nothing it started outlives it.
+                        #[cfg(unix)]
+                        if promote {
+                            crate::background::signal_pgid(pid, "KILL");
+                        }
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
                     }
                 }
-                Err(e) => return ToolOutput::error(format!("waiting for command failed: {e}")),
+                Err(e) => {
+                    crate::background::track_foreground(pid, false);
+                    return ToolOutput::error(format!("waiting for command failed: {e}"));
+                }
             }
         };
+        if promote {
+            crate::background::track_foreground(pid, false);
+        }
 
-        // Grandchildren may keep pipes open; take what has arrived after a grace period.
-        let grace = std::time::Instant::now() + DRAIN_GRACE;
+        // Grandchildren may keep pipes open; take what has arrived after a grace
+        // period. A command moved to the background keeps its pipes.
+        let grace = std::time::Instant::now() + if moved.is_some() { Duration::ZERO } else { DRAIN_GRACE };
         for _ in 0..2 {
             if done_rx.recv_timeout(grace.saturating_duration_since(std::time::Instant::now())).is_err() {
                 break;
@@ -233,6 +276,10 @@ impl Tool for Bash {
         match status {
             Some(s) => out.push_str(&format!("exit code: {}\n", s.code().map_or("signal".into(), |c| c.to_string()))),
             None if interrupted => out.push_str("interrupted by the user; process killed\n"),
+            None if let Some(id) = moved => out.push_str(&format!(
+                "still running after {timeout}s; moved to background id {id}: check it with bash_output \
+                 {{\"id\": {id}}} (or stop it with `kill: true`), and don't start another copy\n"
+            )),
             None => out.push_str(&format!("timed out after {timeout}s; process killed\n")),
         }
         if !stdout.trim().is_empty() {
@@ -264,7 +311,7 @@ impl Tool for Bash {
                 out.push_str(&format!("[full {name} saved to {rel}; use `read` or `grep` on it]\n"));
             }
         }
-        if status.is_none() { ToolOutput::error(out) } else { ToolOutput::ok(out) }
+        if status.is_none() && moved.is_none() { ToolOutput::error(out) } else { ToolOutput::ok(out) }
     }
 }
 
@@ -349,6 +396,9 @@ struct Capture {
     tail: VecDeque<u8>,
     dropped: u64,
     spill: Spill,
+    /// Once the command moved to the background (GRAFT-0141), its output goes
+    /// there (and still to the complete copy, if one is being written).
+    forward: Option<Arc<Mutex<crate::background::Buffer>>>,
 }
 
 enum Spill {
@@ -359,10 +409,17 @@ enum Spill {
 
 impl Capture {
     fn new(budget: usize) -> Self {
-        Capture { budget, head: Vec::new(), tail: VecDeque::new(), dropped: 0, spill: Spill::None }
+        Capture { budget, head: Vec::new(), tail: VecDeque::new(), dropped: 0, spill: Spill::None, forward: None }
     }
 
     fn push(&mut self, bytes: &[u8], open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
+        if let Some(buffer) = &self.forward {
+            if let Spill::File(file, ..) = &mut self.spill {
+                let _ = file.write_all(bytes);
+            }
+            buffer.lock().unwrap_or_else(|e| e.into_inner()).push(bytes);
+            return;
+        }
         self.spill_bytes(bytes, open);
         let half = self.budget / 2;
         let mut rest = bytes;
@@ -624,14 +681,55 @@ mod tests {
         assert!(f.run(&Bash, json!({"command": "  "})).is_error);
     }
 
+    /// Run without moving a timed-out command to the background, as when
+    /// the registry is full or the command is sandboxed.
+    fn run_killing(f: &Fixture, input: Value) -> ToolOutput {
+        let ctx = ToolContext {
+            workspace: &f.dir,
+            edit_format: &oxgraft_strategies::edit::SearchReplace,
+            sandbox: &oxgraft_strategies::sandbox::NoSandbox,
+            snapshots: &f.snapshots,
+            max_output_chars: 2_000,
+            cancel: &f.cancel,
+        };
+        Bash.run_with(&input, &ctx, false)
+    }
+
     #[cfg(unix)]
     #[test]
     fn times_out_without_hanging() {
         let f = Fixture::new("timeout");
         let start = std::time::Instant::now();
-        let out = f.run(&Bash, json!({"command": "sleep 30", "timeout_secs": 1}));
+        let out = run_killing(&f, json!({"command": "sleep 30", "timeout_secs": 1}));
         assert!(out.is_error && out.content.contains("timed out"), "{}", out.content);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    // GRAFT-0141: a command still running at its timeout moves to the
+    // background instead of being killed; its later output and exit are there.
+    #[test]
+    fn timed_out_commands_move_to_the_background() {
+        if !matches!(shell_kind(), ShellKind::Posix(_)) {
+            return;
+        }
+        let f = Fixture::new("timeout-moves");
+        let start = std::time::Instant::now();
+        let out = f.run(&Bash, json!({"command": "echo before; sleep 2; echo after", "timeout_secs": 1}));
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("still running after 1s; moved to background id "), "{}", out.content);
+        assert!(out.content.contains("don't start another copy") && out.content.contains("before"), "{}", out.content);
+        assert!(!out.content.contains("\nafter"), "{}", out.content);
+        let id: u64 = out.content.split("background id ").nth(1).unwrap().split(':').next().unwrap().parse().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut seen = String::new();
+        while !seen.contains("exited with 0") {
+            assert!(std::time::Instant::now() < deadline, "{seen}");
+            std::thread::sleep(Duration::from_millis(100));
+            seen.push_str(&f.run(&crate::background::BashOutput, json!({"id": id})).content);
+        }
+        assert!(seen.contains("\nafter") && !seen.contains("before"), "{seen}");
+        f.run(&crate::background::BashOutput, json!({"id": id, "kill": true}));
     }
 
     #[test]
