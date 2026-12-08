@@ -1842,3 +1842,59 @@ command = "true"
     let r = results(&out);
     assert!(r[0].0 && r[0].1.contains("hello world"), "{r:?} {}", String::from_utf8_lossy(&out.stderr));
 }
+
+// SPEC-0006 AC40-AC43 (GRAFT-0169): with `recall = true`, a compacted run keeps
+// the replaced messages in an archive next to the session; a resumed run can
+// search it with `recall`, a fork gets a copy, and prune deletes it.
+#[test]
+fn recall_searches_history_compacted_in_an_earlier_run() {
+    let ws = Ws::new("recall");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join("notes.txt"), "build flag: ZEBRA-4417\n").unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "recall = true\ncontext_window = 10\n").unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "read", "input": {"path": "notes.txt"}}]},
+        {"text": "SUMMARY: read notes.txt"},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "read the notes"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let id = events(&out)
+        .into_iter()
+        .find_map(|e| match e {
+            Event::SessionStarted { session_id, .. } => session_id,
+            _ => None,
+        })
+        .unwrap();
+    let archive = ws.0.join(format!(".oxgraft/sessions/{id}.archive.jsonl"));
+    assert!(ws.read(&format!(".oxgraft/sessions/{id}.archive.jsonl")).contains("ZEBRA-4417"));
+
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "recall = true\n").unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "recall", "input": {"query": "zebra-4417"}}]},
+        {"text": "the flag is ZEBRA-4417"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "--resume", &id, "which flag?"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let found = events(&out).into_iter().any(|e| {
+        matches!(e, Event::ToolResult { ok: true, output, .. } if output.contains("tool result") && output.contains("ZEBRA-4417"))
+    });
+    assert!(found, "{}", String::from_utf8_lossy(&out.stdout));
+
+    let model = ws.script(json!([{"text": "forked"}]));
+    let out = ws.oxgraft(&["run", "--json", "--model", &model, "--fork", &id, "again"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let fork = events(&out)
+        .into_iter()
+        .find_map(|e| match e {
+            Event::SessionStarted { session_id, .. } => session_id,
+            _ => None,
+        })
+        .unwrap();
+    let copied = ws.0.join(format!(".oxgraft/sessions/{fork}.archive.jsonl"));
+    assert_eq!(std::fs::read(&copied).unwrap(), std::fs::read(&archive).unwrap());
+
+    let out = ws.oxgraft(&["prune", "--keep", "0"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!archive.exists() && !copied.exists(), "prune deletes archives with their sessions");
+}

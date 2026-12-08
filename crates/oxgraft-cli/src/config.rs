@@ -54,6 +54,9 @@ pub struct FileConfig {
     /// Ask the model to verify from a clean state when no verify_command is
     /// set (GRAFT-0171, trial; default false).
     pub verify_prompt: Option<bool>,
+    /// Archive compacted history and offer the `recall` tool (GRAFT-0169,
+    /// trial; default false).
+    pub recall: Option<bool>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -101,6 +104,7 @@ pub struct Config {
     pub defer_mcp_tools: bool,
     pub compact_at: Option<u64>,
     pub verify_prompt: bool,
+    pub recall: bool,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -173,6 +177,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         defer_mcp_tools: false,
         compact_at: None,
         verify_prompt: false,
+        recall: false,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -446,6 +451,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.verify_prompt {
             cfg.verify_prompt = v;
+            used = true;
+        }
+        if let Some(v) = layer.recall {
+            cfg.recall = v;
             used = true;
         }
         if let Some(v) = layer.bell {

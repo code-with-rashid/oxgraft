@@ -27,7 +27,7 @@ commands (`--yes-risky` opts in, 0149); `approval_resolved` is now emitted for
 calls allowed without asking, with `decided_by` (0158).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
-`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168),
+`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169),
 `verify_gate` (0162), `run --rubric` (0163), profiles `trace-compaction` /
 `summary-fallback` (0159), `lean-context` (0111/0155). Interactive additions:
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`

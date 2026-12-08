@@ -127,6 +127,10 @@ pub struct AgentConfig {
     /// claims success, when no `verify_command` checks its work (GRAFT-0171,
     /// after deepagents). Off by default (trial; needs an A/B).
     pub verify_prompt: bool,
+    /// Archive the messages compaction replaces and give the model a `recall`
+    /// tool to search them (GRAFT-0169, after Hermes Agent and Codewhale). A
+    /// failed archive write cancels the compaction. Off by default (trial).
+    pub recall: bool,
 }
 
 impl AgentConfig {
@@ -159,6 +163,7 @@ impl AgentConfig {
             defer_mcp_tools: false,
             compact_at: None,
             verify_prompt: false,
+            recall: false,
         }
     }
 
@@ -466,7 +471,7 @@ struct RunState {
 
 /// Tools that can't change the workspace, so a turn using only these needs no checkpoint.
 const READ_ONLY_TOOLS: &[&str] =
-    &["read", "ls", "glob", "grep", "map", "skill", "todo", "task", "web_fetch", "bash_output"];
+    &["read", "ls", "glob", "grep", "map", "skill", "todo", "task", "web_fetch", "bash_output", "recall"];
 
 /// What the model is told about shell confinement (GRAFT-0147, after Codex): a
 /// sandboxed command that fails with "permission denied" or a network error is
@@ -576,6 +581,18 @@ impl<'a> Agent<'a> {
             });
         }
         specs
+    }
+
+    /// Whether compaction archives at this depth: top level, saved sessions,
+    /// `recall` on (GRAFT-0169).
+    fn archives(&self, session: &Session, depth: u32) -> bool {
+        self.config.recall && depth == 0 && !session.ephemeral
+    }
+
+    /// Whether `recall` is offered: archiving is on and something was archived.
+    fn recall_listed(&self, session: &Session, depth: u32) -> bool {
+        self.archives(session, depth)
+            && std::fs::metadata(crate::archive::path(session)).is_ok_and(|m| m.is_file() && m.len() > 0)
     }
 
     /// Self-modification and persistence paths (after Qwen Code's protected list).
@@ -861,12 +878,19 @@ impl<'a> Agent<'a> {
                 model: self.backend(depth).1.to_string(),
                 system: system.clone(),
                 messages: crate::context::view(&session.messages, &session.elided_outputs),
-                tools: if depth == 0 && self.config.defer_mcp_tools {
-                    let mut found = crate::deferred::used_in(&session.messages);
-                    found.extend(state.found_tools.iter().cloned());
-                    crate::deferred::visible(&specs, &found)
-                } else {
-                    specs.clone()
+                tools: {
+                    let mut tools = if depth == 0 && self.config.defer_mcp_tools {
+                        let mut found = crate::deferred::used_in(&session.messages);
+                        found.extend(state.found_tools.iter().cloned());
+                        crate::deferred::visible(&specs, &found)
+                    } else {
+                        specs.clone()
+                    };
+                    // Listed once there is an archive to search (GRAFT-0169).
+                    if self.recall_listed(session, depth) {
+                        tools.push(crate::archive::spec());
+                    }
+                    tools
                 },
                 max_tokens,
                 // Keeps this session on one provider prompt cache (GRAFT-0146).
@@ -958,13 +982,14 @@ impl<'a> Agent<'a> {
             let mut requeries = 0;
             while requeries < MAX_REQUERIES && completion.stop != StopReason::MaxTokens {
                 let bad = Message::assistant(completion.content.clone());
-                let errors = if depth == 0 && self.config.defer_mcp_tools {
-                    let mut checked = specs.clone();
+                let mut checked = specs.clone();
+                if depth == 0 && self.config.defer_mcp_tools {
                     checked.push(crate::deferred::search_spec(0));
-                    malformed_calls(&bad, &checked)
-                } else {
-                    malformed_calls(&bad, &specs)
-                };
+                }
+                if self.recall_listed(session, depth) {
+                    checked.push(crate::archive::spec());
+                }
+                let errors = malformed_calls(&bad, &checked);
                 if errors.is_empty() {
                     break;
                 }
@@ -1430,6 +1455,20 @@ impl<'a> Agent<'a> {
         depth: u32,
         reason: &str,
     ) -> bool {
+        // GRAFT-0169: a compaction that can't be archived doesn't happen (fail
+        // closed), checked before the summary is paid for.
+        let archive = self.archives(session, depth).then(|| crate::archive::path(session));
+        if let Some(path) = &archive
+            && let Err(e) = crate::archive::writable(path)
+        {
+            emit(&Event::Warning {
+                message: format!(
+                    "context compaction skipped: could not write the archive {} ({e}); continuing with the full history",
+                    path.display()
+                ),
+            });
+            return false;
+        }
         let context = &*self.toolkit.context;
         let model_free = |session: &Session, emit: &mut dyn FnMut(&Event)| {
             let c = context.compact_without_model(&session.messages)?;
@@ -1479,6 +1518,32 @@ impl<'a> Agent<'a> {
                 return false;
             }
         };
+        // GRAFT-0169: archive what is about to be replaced; if that fails, keep the history.
+        let recall_note = match &archive {
+            None => String::new(),
+            Some(path) => match crate::archive::append(path, &session.messages[..keep_from]) {
+                Ok(first) => {
+                    let last = first + keep_from - 1;
+                    let anchors = crate::archive::anchors(first, &session.messages[..keep_from]);
+                    let anchors = if anchors.is_empty() { anchors } else { format!("\n{anchors}") };
+                    format!(
+                        "\n\n[The {keep_from} messages this replaced are archived as #{first}-#{last}. Call `recall` \
+                         with search words to recover exact details the summary dropped (errors, command output, \
+                         file contents, decisions), or with `from`/`to` to read archived messages by number.]{anchors}"
+                    )
+                }
+                Err(e) => {
+                    emit(&Event::Warning {
+                        message: format!(
+                            "context compaction skipped: could not write the archive {} ({e}); continuing with the \
+                             full history",
+                            path.display()
+                        ),
+                    });
+                    return false;
+                }
+            },
+        };
         let tokens_before = crate::context::view_tokens(&session.messages, &session.elided_outputs) as u64;
         // The whole history is replaced: a new first message, then the kept
         // messages exactly as they were (append-only; provider blocks round-trip).
@@ -1504,13 +1569,13 @@ impl<'a> Agent<'a> {
         }
         let first = if by_model {
             format!(
-                "{task}\n\n[Context was compacted. Your handover summary of the work so far:]\n{summary}\n\n\
+                "{task}\n\n[Context was compacted. Your handover summary of the work so far:]\n{summary}{recall_note}\n\n\
                  Continue the task from where you left off."
             )
         } else {
             let after = if kept.is_empty() { "" } else { " The most recent messages follow unchanged." };
             format!(
-                "{task}\n\n[Context was compacted. The earlier work, as a trace:]\n{summary}\n\
+                "{task}\n\n[Context was compacted. The earlier work, as a trace:]\n{summary}{recall_note}\n\
                  Continue the task from where you left off.{after}"
             )
         };
@@ -1608,6 +1673,12 @@ impl<'a> Agent<'a> {
         if name == crate::deferred::TOOL_SEARCH && state.depth == 0 && self.config.defer_mcp_tools {
             let all = self.specs(0, None);
             return ToolOutput::ok(crate::deferred::search(&all, input, &mut state.found_tools));
+        }
+        if name == crate::archive::RECALL && self.recall_listed(session, state.depth) {
+            return match crate::archive::run(&crate::archive::path(session), input) {
+                Ok(text) => ToolOutput::ok(text),
+                Err(e) => ToolOutput::error(e),
+            };
         }
         let visible = state.depth == 0 || subagent_may_use(name, state.tools.as_deref());
         let Some(tool) = self.tools.iter().find(|t| visible && t.spec(edit).name == name) else {

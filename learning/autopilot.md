@@ -97,7 +97,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0153) `error_kind` on tool_result events, counted in `stats` (oh-my-pi D) — helps M4
 - [x] (GRAFT-0154) `context_compacted` protocol event instead of matching warning text (eval runner finding)
 - [x] (GRAFT-0155) lean-context refinement: protect the last 2 whole tool batches, keep inputs ≤1 KiB (vtcode B; GRAFT-0111)
-- [ ] `recall` tool over pre-compaction history + anchor index in summaries (hermes A; needs evaluation)
+- [x] `recall` tool over pre-compaction history + anchor index in summaries (hermes A; done as opt-in trial, GRAFT-0169, iteration 243; needs evaluation)
 - [x] (GRAFT-0159) Deterministic trace compaction as a profile and as fallback when the summary fails (forgecode P1; ADR 0012; needs long real-model evals)
 - [x] (GRAFT-0163) `run --rubric FILE` finish-time grader (deepagents A; the open "model-based verifier")
 - [x] (GRAFT-0164) `oxgraft approvals suggest` from approval history, rails excluded (hermes C)
@@ -145,3 +145,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   fixes 208–211: all nine findings of the 157–199 review are fixed. In flight:
   trace compaction (0159), pinned prompt + AGENTS.md diff (0160), verify_gate
   (0162), `run --rubric` (0163), and an independent review of 200–221.
+- 2026-12-08: review fixes 228, 231–241 logged (sandbox ancestors, git
+  signing includes, Gemini quota 429s, trust-store lock takeover, fenced saved
+  output, frontmatter `#`); opt-in `recall` over compacted history (0169,
+  iteration 243). Still in flight: review fixes 229–230, bounded memory (0170).

@@ -111,7 +111,7 @@ fn by_recency(dir: &Path) -> Vec<(u64, Session)> {
 /// Sessions hold prompts, file contents and command output: on Unix, make the
 /// file readable by its owner only and the folder private (GRAFT-0095).
 #[cfg(unix)]
-fn private(file: &Path, dir: Option<&Path>) -> std::io::Result<()> {
+pub(crate) fn private(file: &Path, dir: Option<&Path>) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
     if let Some(dir) = dir {
@@ -121,7 +121,7 @@ fn private(file: &Path, dir: Option<&Path>) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn private(_file: &Path, _dir: Option<&Path>) -> std::io::Result<()> {
+pub(crate) fn private(_file: &Path, _dir: Option<&Path>) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -231,6 +231,11 @@ impl Session {
         if !dry_run {
             for id in &old {
                 std::fs::remove_file(dir.join(format!("{id}.json")))?;
+                // The compacted history `recall` reads (GRAFT-0169).
+                let archive = dir.join(format!("{id}.archive.jsonl"));
+                if archive.exists() {
+                    std::fs::remove_file(archive)?;
+                }
                 let backups = dir.join(id);
                 if backups.is_dir() {
                     std::fs::remove_dir_all(backups)?;
@@ -504,6 +509,7 @@ mod prune_tests {
             s.id = format!("20261125-00000{i}-aaaa");
             s.save().unwrap();
             std::fs::create_dir_all(s.backup_dir()).unwrap();
+            crate::archive::append(&crate::archive::path(&s), &[Message::user("old")]).unwrap();
             ids.push(s.id);
         }
         std::fs::write(Session::dir(&ws).join("notes.json"), "not a session").unwrap();
@@ -514,6 +520,9 @@ mod prune_tests {
         let left: Vec<String> = Session::list(&ws).into_iter().map(|s| s.id).collect();
         assert_eq!(left, vec![ids[3].clone(), ids[2].clone()]);
         assert!(!Session::dir(&ws).join(&ids[0]).exists(), "backups go too");
+        // SPEC-0006 AC43 (GRAFT-0169): so does the archive of compacted history.
+        assert!(!Session::dir(&ws).join(format!("{}.archive.jsonl", ids[0])).exists());
+        assert!(Session::dir(&ws).join(format!("{}.archive.jsonl", ids[3])).exists());
         assert!(Session::dir(&ws).join("notes.json").exists(), "non-session files stay");
         let _ = std::fs::remove_dir_all(&ws);
     }

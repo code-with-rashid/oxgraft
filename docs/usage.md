@@ -109,6 +109,7 @@ max_session_tokens = 2000000   # stop a run above this many tokens
 context_window = 200000        # compaction at 80%; 0 disables
 verify_prompt = false          # trial: without a verify_command, ask the model to check its work by running it, from a clean state
 compact_at = 0                 # trial: also compact once a request reaches this many tokens (e.g. 400000 on 1M-token models); 0 = off
+recall = false                 # trial: archive what compaction replaces (.oxgraft/sessions/<id>.archive.jsonl) and give the model a `recall` tool to search it
 instructions = "Use British English. Prefer small commits."   # added to the system prompt (also --append-system-prompt)
 verify_command = "auto"       # or a command; after edits, failures go back to the model (trusted workspaces)
 verify_gate = 3                # trial, off by default: after 3 file changes with no test or build run, refuse more until one runs

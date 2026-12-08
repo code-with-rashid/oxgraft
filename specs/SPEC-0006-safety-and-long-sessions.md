@@ -2,7 +2,7 @@
 id: SPEC-0006
 title: Sandbox, interrupts, budgets, compaction
 status: implemented
-grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148, GRAFT-0149, GRAFT-0157, GRAFT-0159]
+grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148, GRAFT-0149, GRAFT-0157, GRAFT-0158, GRAFT-0159, GRAFT-0161, GRAFT-0168, GRAFT-0169]
 ---
 
 # SPEC-0006: Safety and long sessions
@@ -103,6 +103,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   than N tokens triggers compaction even when 80% of the context window is
   further away; the earlier of the two points wins, and the thrash breaker
   and all other compaction behaviour are unchanged.
+<<<<<<< HEAD
 - **AC30** Under `workspace_write`, a directory between a writable root and a
   protected path below it (`.github` for `.github/workflows`, or the
   directories above the target of a symlinked protected path) can't be
@@ -125,3 +126,28 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   cmdlets as the program they name: `C:\Windows\System32\curl.exe …`,
   `& 'C:\…\curl.exe' …`, `Microsoft.PowerShell.Utility\Invoke-WebRequest …`,
   and wrappers given by a Windows path (`C:\Windows\System32\cmd.exe /c curl …`).
+=======
+- **AC40** With `recall = true` (off by default), before compaction replaces
+  the history the replaced messages are appended unchanged (provider blocks
+  and `<untrusted>` fences included) to `<session id>.archive.jsonl` next to
+  the session file, one `{index, message}` line each, numbered on from what
+  the archive already holds. If the archive can't be written, compaction
+  does not happen: a warning names the archive and the history is left as it
+  was (checked before the summary call, and again when writing).
+- **AC41** Once a session has archived messages, the model gets a `recall`
+  tool (top level only). With `query` it returns up to 8 archived messages
+  matching the words case-insensitively, ranked by distinct words matched,
+  then by matches, then most recent, each as a numbered excerpt of a few
+  hundred characters; with `from`/`to` it returns up to 10 archived messages
+  in full (8,000 characters each, 24,000 in all). A cut of text that held an
+  `<untrusted>` fence is returned inside a fence of its own whose closing tag
+  can't be forged from inside.
+- **AC42** After a compaction that archived messages, the handover message
+  says which archive numbers it replaced, that `recall` can recover exact
+  details the summary dropped, and lists a mechanically built anchor index:
+  the user messages, each file the tools named (`path`/`file_path`), and
+  failed calls, by archive number.
+- **AC43** Ephemeral sessions and subagents archive nothing and are not told
+  about `recall`. A fork gets a copy of its source's archive; `prune` deletes
+  a session's archive with the session.
+>>>>>>> 6b46419 (feat(core): opt-in recall tool searches the history compaction replaced (GRAFT-0169))

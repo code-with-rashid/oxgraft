@@ -2289,3 +2289,123 @@ fn verify_prompt_appears_only_without_a_verify_command() {
         .contains("VERIFYING YOUR WORK")
     );
 }
+
+// SPEC-0006 AC40-AC42 (GRAFT-0169): with `recall`, compaction archives the
+// replaced messages next to the session, the handover names the archive and
+// anchors, and `recall` (listed only once something is archived) finds them.
+#[test]
+fn recall_recovers_compacted_history() {
+    let ws = Ws::new("recall");
+    std::fs::write(ws.0.join("notes.txt"), "the deploy key is MAGIC-7731\n").unwrap();
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"tool_calls": [{"name": "read", "input": {"path": "notes.txt"}}]},
+        {"text": "noted"},
+        {"text": "SUMMARY: read the notes"},
+        {"tool_calls": [{"name": "recall", "input": {"query": "magic-7731"}}]},
+        {"tool_calls": [{"name": "recall", "input": {"from": 0, "to": 3}}]},
+        {"text": "the key is MAGIC-7731"}
+    ]}))
+    .unwrap();
+    let provider = RecordAll(Mock::new(script), Default::default());
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.stream = false;
+    config.recall = true;
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    agent.run(&mut session, "remember the key", &mut |_| {});
+    let listed = |r: &oxgraft_seams::CompletionRequest| r.tools.iter().any(|t| t.name == "recall");
+    assert!(!provider.1.lock().unwrap().iter().any(listed), "nothing archived yet: not listed");
+    assert!(agent.compact_session(&mut session, &mut |_| {}));
+    let archive = oxgraft_core::archive::path(&session);
+    let entries = oxgraft_core::archive::load(&archive).unwrap();
+    assert_eq!(entries.len(), 4, "task, read call, its result, answer");
+    assert!(serde_json::to_string(&entries[2].message).unwrap().contains("MAGIC-7731"));
+    let first = session.messages[0].text();
+    assert!(first.contains("SUMMARY: read the notes"), "{first}");
+    assert!(first.contains("archived as #0-#3") && first.contains("`recall`"), "{first}");
+    assert!(first.contains("- notes.txt: #1") && first.contains("- user messages: #0"), "{first}");
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "what was the key?", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done);
+    assert!(provider.1.lock().unwrap().last().is_some_and(listed));
+    let r = tool_results(&events);
+    assert!(r[0].0 && r[0].1.contains("#2 tool result") && r[0].1.contains("MAGIC-7731"), "{r:?}");
+    assert!(
+        r[1].0 && r[1].1.contains("#0 user:\nremember the key") && r[1].1.contains("#3 assistant:\nnoted"),
+        "{r:?}"
+    );
+
+    // A second compaction numbers on from the first.
+    let before = entries.len();
+    let script: Script = serde_json::from_value(json!({"turns": [{"text": "SUMMARY 2"}]})).unwrap();
+    let provider = Mock::new(script);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.recall = true;
+    let agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    let n = session.messages.len();
+    assert!(agent.compact_session(&mut session, &mut |_| {}));
+    let entries = oxgraft_core::archive::load(&archive).unwrap();
+    assert_eq!(entries.len(), before + n);
+    assert!(session.messages[0].text().contains(&format!("archived as #{before}-#{}", before + n - 1)));
+}
+
+// SPEC-0006 AC40 (GRAFT-0169): if the archive can't be written, compaction
+// doesn't happen: a warning, and the history is left as it was.
+#[test]
+fn compaction_fails_closed_when_the_archive_cannot_be_written() {
+    let ws = Ws::new("recall-closed");
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"text": "first answer"},
+        {"text": "SUMMARY"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.recall = true;
+    let agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    let mut session = Session::new("mock", "test", &ws.0);
+    agent.run(&mut session, "a question", &mut |_| {});
+    let before = session.messages.clone();
+    std::fs::create_dir_all(oxgraft_core::archive::path(&session)).unwrap(); // a directory where the file goes
+    let mut events = Vec::new();
+    assert!(!agent.compact_session(&mut session, &mut |e| events.push(e.clone())));
+    assert_eq!(session.messages, before);
+    assert_eq!(session.compactions, 0);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Warning { message } if message.contains("could not write the archive"))),
+        "{events:?}"
+    );
+}
+
+// SPEC-0006 AC43 (GRAFT-0169): ephemeral sessions archive nothing and don't
+// mention `recall`; with `recall` off nothing changes.
+#[test]
+fn ephemeral_and_default_sessions_write_no_archive() {
+    for (ephemeral, recall) in [(true, true), (false, false)] {
+        let ws = Ws::new(&format!("recall-off-{ephemeral}"));
+        let script: Script = serde_json::from_value(json!({"turns": [
+            {"text": "first answer"},
+            {"text": "SUMMARY"}
+        ]}))
+        .unwrap();
+        let provider = Mock::new(script);
+        let toolkit = toolkit("allow_all");
+        let approver = Fixed(Answer::Yes);
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.recall = recall;
+        let agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+        let mut session = Session::new("mock", "test", &ws.0);
+        session.ephemeral = ephemeral;
+        agent.run(&mut session, "a question", &mut |_| {});
+        assert!(agent.compact_session(&mut session, &mut |_| {}));
+        assert!(!oxgraft_core::archive::path(&session).exists());
+        assert!(!session.messages[0].text().contains("recall"));
+    }
+}

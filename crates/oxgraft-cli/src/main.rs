@@ -820,6 +820,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.defer_mcp_tools = cfg.defer_mcp_tools;
     config.compact_at = cfg.compact_at;
     config.verify_prompt = cfg.verify_prompt;
+    config.recall = cfg.recall;
     let (program, args) = oxgraft_tools::shell_program();
     config.shell = oxgraft_core::hooks::Shell { program, args };
     config.hooks = cfg.hooks.clone();
@@ -972,6 +973,14 @@ fn open_session(s: &Setup, resume: Option<String>, fork: Option<String>) -> Resu
     }
 }
 
+/// A fork gets a copy of its source's archive of compacted history, so
+/// `recall` finds what the inherited summary points to (GRAFT-0169).
+fn inherit_archive(session: &Session) {
+    if let Err(e) = oxgraft_core::archive::inherit(session) {
+        eprintln!("oxgraft: warning: could not copy the archived history of the forked session: {e}");
+    }
+}
+
 /// How `run` reports (GRAFT-0075 for quiet and last-message).
 struct RunOutput {
     json: bool,
@@ -1043,6 +1052,7 @@ fn run(
     }
     let mut session = open_session(&s, resume, fork)?;
     session.ephemeral = output.ephemeral;
+    inherit_archive(&session);
     session.restrictions = flag_restrictions(common);
     // One process per session (GRAFT-0126); released when `run` returns.
     let _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
@@ -1241,6 +1251,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "defer_mcp_tools", cfg.defer_mcp_tools),
         format!("{:<20} {}", "compact_at", cfg.compact_at.map_or("off".to_string(), |v| v.to_string())),
         format!("{:<20} {}", "verify_prompt", cfg.verify_prompt),
+        format!("{:<20} {}", "recall", cfg.recall),
         format!("{:<20} {}", "bell", cfg.bell),
         format!("{:<20} {}", "max_turns", cfg.max_turns),
         format!("{:<20} {}", "max_tokens", cfg.max_tokens),
@@ -1548,6 +1559,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
     let common = &resumed_common(common, resume.as_deref(), fork.as_deref())?;
     let s = setup(common)?;
     let mut session = open_session(&s, resume, fork)?;
+    inherit_archive(&session);
     // One process per session (GRAFT-0126); swapped on /resume and /clear.
     let mut _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
     // What this chat enforces, kept in the session (GRAFT-0139).

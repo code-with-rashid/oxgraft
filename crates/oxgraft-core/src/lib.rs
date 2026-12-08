@@ -2,6 +2,7 @@
 //! available strategy and a [`Profile`] picks one per seam.
 
 pub mod agent;
+pub mod archive;
 pub mod checkpoint;
 pub mod context;
 pub mod deferred;
