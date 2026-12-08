@@ -104,3 +104,24 @@ eval set. Behaviour is covered by the tests above.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 344)
+
+A deny could be lost, so the call ran: stdout that was not UTF-8 was dropped
+whole (`read_to_string` failed), the legacy `decision` was read before
+`permissionDecision` (so `approve` plus a Claude Code `deny` allowed it), and a
+decision followed by a log line was ignored as unparsable. Stdout is now read
+as bytes and decoded lossily (SPEC-0005 AC51), the stricter of the two fields
+decides (unknown > deny > ask > allow, AC52), and output that looks like a
+decision but is not exactly one JSON object blocks the call (fail closed,
+AC51). Test: hooks `a_hooks_deny_is_never_ignored`.
+
+## Review fix (iteration 346)
+
+With stdout piped for decisions, a hook that left a background process holding
+its stdout (or stderr) open stalled the call until that process exited, past
+the hook's timeout. The pipes are now read on threads that keep what they
+read, and are waited for only until the timeout runs out; a pre_tool hook
+whose output is still held open blocks the call, other events go on with what
+was read (SPEC-0005 AC53). Test: hooks
+`a_background_process_holding_output_cannot_stall_a_hook`.

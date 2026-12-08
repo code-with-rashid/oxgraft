@@ -167,3 +167,20 @@ scripts) without letting a cloned repository run code unasked.
   tools are treated the same way.
 - **AC50** A deny rule, and a later hook that blocks (exit 2, `deny`) or
   fails, still win over an `ask`, without a prompt.
+- **AC51** (review fix 344, amends AC47) A pre_tool hook's stdout is read as
+  bytes; bytes that are not UTF-8 are replaced, so a decision whose reason is
+  in another encoding still counts. Stdout that is not exactly one JSON object
+  but starts with `{` or mentions `"decision"` or `"permissionDecision"` (a
+  log line before or after the object, a cut-off object) blocks the call
+  (fail closed) with a message saying to print only the object on stdout.
+  Plain text naming no decision is still ignored.
+- **AC52** (review fix 344, amends AC47) When an object carries both the
+  legacy `decision` and `hookSpecificOutput.permissionDecision`, the stricter
+  one decides: unknown (blocks as a failure) > `deny`/`block` > `ask` >
+  `allow`/`approve`, with that field's reason.
+- **AC53** (review fix 346) A hook's stdout and stderr are waited for only
+  until the hook's timeout runs out (at least a quarter second after it
+  exits): a process it left in the background holding them open can't stall
+  the run. A pre_tool hook whose output was still held open blocks the call
+  (fail closed), saying to redirect the background command's output; other
+  events go on with what was read.

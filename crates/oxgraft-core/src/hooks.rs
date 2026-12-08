@@ -20,13 +20,15 @@
 //! mode or rules say (headless: denied); `"deny"`/`"block"` blocks it like exit 2;
 //! `"allow"`/`"approve"` changes nothing (the approval policy still decides). The
 //! Claude Code shape `{"hookSpecificOutput": {"permissionDecision": "ask",
-//! "permissionDecisionReason": "…"}}` is read too. Stdout that is not a JSON object
-//! with a decision is ignored, as before; an unknown decision blocks (fail closed).
+//! "permissionDecisionReason": "…"}}` is read too; when both are given the strictest
+//! wins. Plain stdout that names no decision is ignored, as before; an unknown
+//! decision, or a decision that is not exactly one JSON object, blocks (fail closed).
 
 use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use wait_timeout::ChildExt;
@@ -148,23 +150,11 @@ impl Hook {
             Ok(c) => c,
             Err(e) => return HookResult::Failed(format!("hook `{}` could not start: {e}", self.command)),
         };
-        let mut stderr = child.stderr.take();
-        let reader = std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(e) = stderr.as_mut() {
-                let _ = e.read_to_string(&mut s);
-            }
-            s
-        });
-        let mut stdout = child.stdout.take();
-        let out_reader = std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(o) = stdout.as_mut() {
-                let _ = o.read_to_string(&mut s);
-            }
-            s
-        });
-        let status = match child.wait_timeout(Duration::from_secs(self.timeout_secs.max(1))) {
+        let started = Instant::now();
+        let err_pipe = PipeReader::spawn(child.stderr.take());
+        let out_pipe = PipeReader::spawn(child.stdout.take());
+        let timeout = Duration::from_secs(self.timeout_secs.max(1));
+        let status = match child.wait_timeout(timeout) {
             Ok(Some(s)) => s,
             Ok(None) => {
                 let _ = child.kill();
@@ -173,10 +163,25 @@ impl Hook {
             }
             Err(e) => return HookResult::Failed(format!("hook `{}`: {e}", self.command)),
         };
+        // A process the hook left in the background may still hold its stdout or
+        // stderr open: wait for the pipes only until the hook's timeout runs out
+        // (review fix 346, SPEC-0005 AC53), then go on with what was read. A
+        // pre_tool hook whose output is incomplete blocks the call (fail closed).
+        let deadline = (started + timeout).max(Instant::now() + PIPE_GRACE);
+        let (err_bytes, err_done) = err_pipe.finish(deadline);
+        let (out_bytes, out_done) = out_pipe.finish(deadline);
+        if decides && !(err_done && out_done) {
+            return HookResult::Failed(format!(
+                "hook `{}` exited, but a process it started still held its output open after {}s \
+                 (redirect a background command's output, e.g. `cmd >/dev/null 2>&1 &`)",
+                self.command, self.timeout_secs
+            ));
+        }
         // Hook output goes to the model: keep the end of very long output (GRAFT-0093,
         // after Claude Code 2.1.332 shortening hook text over ~50,000 characters).
-        let err = keep_tail(reader.join().unwrap_or_default().trim(), MAX_HOOK_OUTPUT);
-        let raw = out_reader.join().unwrap_or_default();
+        // Bytes that are not UTF-8 are replaced, never dropped (review fix 344).
+        let err = keep_tail(String::from_utf8_lossy(&err_bytes).trim(), MAX_HOOK_OUTPUT);
+        let raw = String::from_utf8_lossy(&out_bytes);
         let out: String = raw.trim().chars().take(20_000).collect();
         match status.code() {
             Some(0) if decides => self.decision(raw.trim()),
@@ -192,32 +197,104 @@ impl Hook {
 
 impl Hook {
     /// A pre_tool hook's decision printed on stdout (GRAFT-0184, SPEC-0005
-    /// AC47). Anything that is not a JSON object naming a decision is `Ok`, as
-    /// before decisions existed.
+    /// AC47). Plain text that names no decision is `Ok`, as before decisions
+    /// existed. Output that looks like a decision but is not exactly one JSON
+    /// object (a log line around it, a truncated object) blocks the call, and
+    /// when both the legacy `decision` and `permissionDecision` are given the
+    /// strictest wins (review fix 344, SPEC-0005 AC51-AC52).
     fn decision(&self, stdout: &str) -> HookResult {
-        let Ok(serde_json::Value::Object(v)) = serde_json::from_str::<serde_json::Value>(stdout) else {
-            return HookResult::Ok;
+        let v = match serde_json::from_str::<serde_json::Value>(stdout) {
+            Ok(serde_json::Value::Object(v)) => v,
+            _ if stdout.starts_with('{')
+                || stdout.contains("\"decision\"")
+                || stdout.contains("\"permissionDecision\"") =>
+            {
+                return HookResult::Failed(format!(
+                    "hook `{}` printed a decision that is not one JSON object; the call is blocked \
+                     (print only the JSON object on stdout, logs on stderr)",
+                    self.command
+                ));
+            }
+            _ => return HookResult::Ok,
         };
         let specific = v.get("hookSpecificOutput");
-        let (decision, reason) = match v.get("decision") {
-            Some(d) => (Some(d), v.get("reason")),
-            None => (
+        let candidates = [
+            (v.get("decision"), v.get("reason")),
+            (
                 specific.and_then(|s| s.get("permissionDecision")),
                 specific.and_then(|s| s.get("permissionDecisionReason")),
             ),
-        };
-        let Some(decision) = decision else { return HookResult::Ok };
-        let reason = reason.and_then(serde_json::Value::as_str).map(str::trim).filter(|r| !r.is_empty());
-        let reason = |fallback: String| reason.map_or(fallback, |r| keep_tail(r, MAX_HOOK_OUTPUT));
-        match decision.as_str() {
-            Some("ask") => HookResult::Ask(reason(format!("hook `{}` asks for your approval", self.command))),
-            Some("deny" | "block") => HookResult::Feedback(reason(format!("blocked by hook `{}`", self.command))),
-            Some("allow" | "approve") => HookResult::Ok,
-            _ => HookResult::Failed(format!(
-                "hook `{}` printed an unknown decision {decision} (expected ask, deny or allow)",
-                self.command
-            )),
+        ];
+        // Strictness: unknown (fails closed) > deny > ask > allow.
+        let mut strictest: Option<(u8, HookResult)> = None;
+        for (decision, reason) in candidates {
+            let Some(decision) = decision else { continue };
+            let reason = reason.and_then(serde_json::Value::as_str).map(str::trim).filter(|r| !r.is_empty());
+            let reason = |fallback: String| reason.map_or(fallback, |r| keep_tail(r, MAX_HOOK_OUTPUT));
+            let judged = match decision.as_str() {
+                Some("allow" | "approve") => (0, HookResult::Ok),
+                Some("ask") => (1, HookResult::Ask(reason(format!("hook `{}` asks for your approval", self.command)))),
+                Some("deny" | "block") => {
+                    (2, HookResult::Feedback(reason(format!("blocked by hook `{}`", self.command))))
+                }
+                _ => (
+                    3,
+                    HookResult::Failed(format!(
+                        "hook `{}` printed an unknown decision {decision} (expected ask, deny or allow)",
+                        self.command
+                    )),
+                ),
+            };
+            if strictest.as_ref().is_none_or(|(rank, _)| judged.0 > *rank) {
+                strictest = Some(judged);
+            }
         }
+        strictest.map_or(HookResult::Ok, |(_, result)| result)
+    }
+}
+
+/// How long to wait for a hook's pipes after it exits when its timeout has
+/// already run out.
+const PIPE_GRACE: Duration = Duration::from_millis(250);
+
+/// Reads a child's pipe on a thread, keeping what it has read where the caller
+/// can take it without waiting for the end of the stream (review fix 346).
+struct PipeReader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    fn spawn(pipe: Option<impl std::io::Read + Send + 'static>) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (tx, done) = mpsc::channel();
+        let shared = Arc::clone(&buf);
+        std::thread::spawn(move || {
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+        Self { buf, done }
+    }
+
+    /// What was read by `deadline`, and whether the pipe reached its end.
+    fn finish(self, deadline: Instant) -> (Vec<u8>, bool) {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let done = self.done.recv_timeout(wait).is_ok();
+        let bytes = std::mem::take(&mut *self.buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        (bytes, done)
     }
 }
 
@@ -367,6 +444,65 @@ mod tests {
             Some(""),
         );
         assert_eq!(post, HookResult::Ok);
+    }
+
+    // Review fix 344, SPEC-0005 AC51-AC52: a deny can't be lost on the way.
+    #[cfg(unix)]
+    #[test]
+    fn a_hooks_deny_is_never_ignored() {
+        let ws = std::env::temp_dir();
+        let run = |command: &str| hook(command).run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None);
+        // SPEC-0005 AC51: stdout that is not UTF-8 is still read.
+        assert!(
+            matches!(run(r#"printf '{"decision":"deny","reason":"caf\351"}'"#), HookResult::Feedback(r) if r.starts_with("caf")),
+        );
+        // SPEC-0005 AC52: the strictest of `decision` and `permissionDecision` wins.
+        let both = |legacy: &str, specific: &str| {
+            run(&format!(
+                r#"echo '{{"decision":"{legacy}","reason":"legacy","hookSpecificOutput":{{"permissionDecision":"{specific}","permissionDecisionReason":"specific"}}}}'"#
+            ))
+        };
+        assert_eq!(both("approve", "deny"), HookResult::Feedback("specific".into()));
+        assert_eq!(both("deny", "allow"), HookResult::Feedback("legacy".into()));
+        assert_eq!(both("allow", "ask"), HookResult::Ask("specific".into()));
+        assert_eq!(both("ask", "block"), HookResult::Feedback("specific".into()));
+        assert!(matches!(both("deny", "maybe"), HookResult::Failed(_)));
+        assert_eq!(both("allow", "approve"), HookResult::Ok);
+        // SPEC-0005 AC51: a decision with anything else on stdout blocks.
+        let blocked =
+            |command: &str| matches!(run(command), HookResult::Failed(m) if m.contains("not one JSON object"));
+        assert!(blocked(r#"echo '{"decision":"deny"}'; echo checked"#));
+        assert!(blocked(r#"echo checking; echo '{"decision":"deny"}'"#));
+        assert!(blocked(r#"echo '{"hookSpecificOutput":{"permissionDecision":"deny"}}' ; echo '{}'"#));
+        assert!(blocked(r#"printf '{"decision":'"#));
+        // Plain text is still ignored.
+        assert_eq!(run("echo all good"), HookResult::Ok);
+    }
+
+    // Review fix 346, SPEC-0005 AC53: a background process holding the hook's
+    // output open doesn't stall the call past the hook's timeout.
+    #[cfg(unix)]
+    #[test]
+    fn a_background_process_holding_output_cannot_stall_a_hook() {
+        let ws = std::env::temp_dir();
+        let mut h = hook(r#"sleep 30 & echo '{"decision":"allow"}'"#);
+        h.timeout_secs = 1;
+        let started = Instant::now();
+        let result = h.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None);
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+        assert!(matches!(result, HookResult::Failed(m) if m.contains("still held its output open")));
+        // Other events go on with what was read.
+        let mut h = hook("sleep 30 & echo context");
+        h.timeout_secs = 1;
+        h.event = HookEvent::UserPrompt;
+        let started = Instant::now();
+        let result = h.run(&Shell::default(), &ws, HookEvent::UserPrompt, "", "task", None);
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+        assert_eq!(result, HookResult::Context("context".into()));
+        // A redirected background command is fine.
+        let mut h = hook("sleep 30 >/dev/null 2>&1 & exit 0");
+        h.timeout_secs = 1;
+        assert_eq!(h.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None), HookResult::Ok);
     }
 
     #[test]

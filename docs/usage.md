@@ -322,8 +322,12 @@ hook decides whether a call goes ahead:
 | exits 0 printing `{"decision": "deny", "reason": "…"}` | is blocked, like exit 2 |
 
 The JSON may also use the Claude Code shape, `{"hookSpecificOutput":
-{"permissionDecision": "ask", "permissionDecisionReason": "…"}}`; `allow`
-changes nothing, and an unknown decision blocks. An `ask` reaches the prompt
+{"permissionDecision": "ask", "permissionDecisionReason": "…"}}` (given both,
+the stricter decides); `allow` changes nothing, and an unknown decision
+blocks. Print only the JSON object on stdout (logs go to stderr): a decision
+with other text around it blocks the call, and so does a background process
+still holding the hook's output open when its timeout runs out
+(`cmd >/dev/null 2>&1 &` avoids that). An `ask` reaches the prompt
 in every mode, `auto-edit` and `full-auto` included, past allow rules and
 earlier "always" answers; the prompt shows the hook's reason and offers no
 "always". Only a person can approve it: `--yes`, `--yes-risky` and headless
