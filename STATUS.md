@@ -29,7 +29,7 @@ sandbox refuses commands when a protected name is a symlink (e.g.
 `CLAUDE.md -> AGENTS.md`; make it a file containing `@AGENTS.md`, 248).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
-`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173),
+`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175),
 `verify_gate` (0162), `run --rubric` (0163), profiles `trace-compaction` /
 `summary-fallback` (0159), `hashline` (0172), `lean-context` (0111/0155). Interactive additions:
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`
@@ -151,7 +151,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
 1. Real-model smoke tests (Anthropic, OpenAI-compatible, Ollama), streaming on and off.
 2. agentic-arena adapter for `oxgraft run --json`, then evaluate edit formats
    (GRAFT-0001/0015/0024/0038) and `fewer-prompts` vs default.
-3. Remaining backlog (ROADMAP): egress proxy allowlist, LSP diagnostics,
+3. Remaining backlog (ROADMAP): egress proxy allowlist (in flight),
    worktree-isolated writing subagents, sandbox expansion on denial, image
    input.
 

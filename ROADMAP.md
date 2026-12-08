@@ -46,7 +46,7 @@ Tick items in the same change that completes them. Target for M1–M4: 2026-12-0
 8. ~~Goal mode~~ (`run --until <check>`: GRAFT-0054; model-based verifier: `run --rubric`, GRAFT-0163, trial)
 9. ~~Fork a session~~ (`--fork ID@N`: GRAFT-0049; a browsable session tree is still open)
 10. ~~Batched multi-edits matched against the original file~~ (done: GRAFT-0050)
-11. ~~Repo map under a budget~~ (`map` tool: GRAFT-0053); LSP diagnostics after edits (opencode, claude-code) still open
+11. ~~Repo map under a budget~~ (`map` tool: GRAFT-0053); LSP diagnostics after edits: opt-in trial `diagnostics_after_edit` (GRAFT-0175)
 12. Worktree-isolated writing subagents (claude-code); sandbox expansion on denial (gemini-cli; a denial hint is done, iteration 72)
 
 Done on `next` (iterations 78–97, draft PR #1): `@file` mentions, custom
