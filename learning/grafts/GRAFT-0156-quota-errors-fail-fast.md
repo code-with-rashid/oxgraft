@@ -60,3 +60,17 @@ Behaviour on errors only; the tests are the evidence.
 ## Decision
 
 Pending.
+
+## Review fixes (2026-12-08, iterations 235 and 237)
+
+Gemini's ordinary per-minute 429 says "You exceeded your current quota, please
+check your plan and billing details" and carries a `google.rpc.RetryInfo`
+`retryDelay`, so every Gemini rate limit failed fast. A response that says when
+to retry (`Retry-After`, or `retryDelay` in the body, now also used as the
+delay) is treated as a rate limit, and the quota phrases don't count for the
+`gemini` preset; OpenAI's `insufficient_quota` code still fails fast. Tests:
+`gemini_rate_limits_with_quota_wording_are_retried`,
+`gemini_rate_limits_are_retried_with_the_body_delay`. Also, an HTTP-date
+`Retry-After` with a year past 9999 overflowed (a panic in debug builds); such
+dates are rejected and the arithmetic is checked
+(`retry_after_with_a_huge_year_is_rejected`).

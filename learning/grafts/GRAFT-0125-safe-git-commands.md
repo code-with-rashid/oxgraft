@@ -85,3 +85,15 @@ were already ignored (`GIT_CONFIG_NOSYSTEM`).
 ## Decision
 
 Pending maintainer review.
+
+## Review fixes (2026-12-08, iteration 234)
+
+The signing check read `git config --global --get`, which ignores
+`include`/`includeIf`, so a user who keeps `commit.gpgSign` (or `gpg.format =
+ssh`) in an included file had signing switched off (or pinned to openpgp) on
+Oxgraft's commits. Signing config is now listed with `--includes
+--show-scope` and only `global`/`command` entries count; `git::command` reads
+it in the repository directory in the same config call as the driver
+overrides, so `includeIf "gitdir:…"` applies too. Tests:
+`signing_config_in_an_included_file_is_honoured`,
+`signing_programs_come_from_global_config_only`.

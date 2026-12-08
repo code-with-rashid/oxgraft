@@ -71,3 +71,12 @@ atomic temp-file rename; a `run --worktree` worktree is trusted through its repo
 the files it loads itself equal the repository's fingerprinted ones. Tests:
 `a_profile_named_by_path_is_fingerprinted`, `record_fails_closed_on_a_corrupt_store_and_keeps_other_entries`,
 `a_worktree_must_load_the_config_its_repository_was_trusted_with`.
+
+## Review fixes (2026-12-08, iteration 236)
+
+Two processes that both found a `trust.json.lock` older than 30 s could both
+remove it, the second removing the fresh lock the first had just taken. The
+store lock is now the session lock from `oxgraft_core::lock` (GRAFT-0126): it
+names its owner, a dead owner's lock is reclaimed at once by one process at a
+time under the takeover marker, and a live owner's lock is never taken over.
+Test: `the_store_lock_is_taken_over_only_from_a_dead_owner`.

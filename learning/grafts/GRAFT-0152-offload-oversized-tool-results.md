@@ -70,3 +70,12 @@ Not yet run: needs the M4 evaluation runner and a real model.
 ## Decision
 
 Pending maintainer review.
+
+## Review fixes (2026-12-08, iteration 238)
+
+Only the preview of an oversized `web_fetch` or MCP result was fenced as
+untrusted; the full file, read back with `read`, came back as ordinary file
+content. The saved file now holds the same `<untrusted>` fence (forged closing
+tags defused, injection warning included), and the note says the file is
+untrusted content to treat as data. Test:
+`saved_untrusted_output_stays_fenced_in_the_file`.
