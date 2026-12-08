@@ -169,6 +169,13 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
+- **Review of GRAFT-0178 (sandbox expansion)** found 8 problems; all are
+  fixed (313–320). Expansion now refuses any directory holding a protected
+  name below it, Oxgraft's data and config directories, hidden paths under
+  home, `~/Library`, PATH directories, system directories and other users'
+  homes; macOS firmlink forms are folded before every check. Behaviour
+  change: `~/.cache/<tool>` is no longer offered. The macOS path is untested.
+
 - **Review of iterations 282–296** found 14 problems; all are fixed
   (297–310). Behaviour changes: writing subagents (trial
   `writing_subagents`) now need an OS sandbox whose writable root is the
