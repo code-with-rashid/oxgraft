@@ -79,8 +79,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [ ] (291) proxy socket directories are never removed
   - [ ] (292) proxied commands fail after the binary is upgraded mid-session
   - [ ] (293) NAT64 forms of metadata addresses; unclear error for non-ASCII host entries; path normalized and URL credentials dropped
-  - [ ] (294) diagnostics after edits ignores `ask` rules and `/mode` switches
-  - [ ] (295) language servers survive a second Ctrl-C or SIGTERM; a server that never initializes is respawned on every edit
+  - [x] (294) diagnostics after edits ignores `ask` rules and `/mode` switches
+  - [x] (295) language servers survive a second Ctrl-C or SIGTERM; a server that never initializes is respawned on every edit
 - [x] Independent review of iterations 246–263: 3 serious, 6 correctness, 6 minor findings (all fixed, iterations 265–279):
   - [x] (265) unmodelled shell forms beat deny rules: `$'…'`, `$"…"`, `${X}`, `${IFS}`, brace lists, globs in the command word
   - [x] (266) a path-qualified command word (`/usr/bin/git push`) skips deny rules
