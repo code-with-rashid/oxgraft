@@ -124,10 +124,22 @@ impl OrderedRules {
     /// Only rules naming the shell tool apply: the catch-all `*` path rules (the
     /// default `*.env` deny) are for paths, and a quoted argument such as
     /// `git commit -m "fill .env"` must not read as one (review fix 268).
+    ///
+    /// A view with [`wrappers::ANY`] in it (an expansion, glob or brace list) is
+    /// denied when some text it can become matches the rule (review fix 265).
     fn view_deny(&self, view: &str) -> Option<(Decision, Option<&Rule>)> {
+        let wild = view.contains(wrappers::ANY);
         self.rules
             .iter()
-            .find(|r| r.decision == Decision::Deny && r.tool != "*" && r.matches("bash", view))
+            .find(|r| {
+                r.decision == Decision::Deny
+                    && r.tool != "*"
+                    && if wild {
+                        wildcard(&r.tool, "bash") && overlaps(&r.resource, view)
+                    } else {
+                        r.matches("bash", view)
+                    }
+            })
             .map(|r| (Decision::Deny, Some(r)))
     }
 
@@ -161,17 +173,12 @@ impl OrderedRules {
         let mut quoted_word = false;
         for part in split_quoted(command) {
             // Rules match the part as the shell reads it too (review fix 251).
-            if let Some((plain, quoted)) = wrappers::dequote(part) {
-                if let Some(d) = self.view_deny(&plain) {
+            // `"git" push`, `/usr/bin/git push`, `git p${X}ush` (review fixes 251, 265, 266).
+            if let Some(v) = wrappers::part_views(part) {
+                if let Some(d) = v.views.iter().find_map(|view| self.view_deny(view)) {
                     return d;
                 }
-                quoted_word |= quoted;
-            }
-            // `/usr/bin/git push` is `git push` to the rules (review fix 266).
-            for view in wrappers::basename_views(part) {
-                if let Some(d) = self.view_deny(&view) {
-                    return d;
-                }
+                quoted_word |= v.not_literal;
             }
             // `git -c k=v -C dir push` is `git push` to the rules (review fix 263).
             if let Some(d) = self.decide_git(part, depth) {
@@ -235,15 +242,10 @@ impl OrderedRules {
             }
         }
         for part in split_quoted(&flat) {
-            if let Some((plain, _)) = wrappers::dequote(part)
-                && let Some(d) = self.view_deny(&plain)
+            if let Some(d) =
+                wrappers::part_views(part).and_then(|v| v.views.iter().find_map(|view| self.view_deny(view)))
             {
                 return Some(d);
-            }
-            for view in wrappers::basename_views(part) {
-                if let Some(d) = self.view_deny(&view) {
-                    return Some(d);
-                }
             }
             if let Some(d) = self.decide_git(part, depth)
                 && d.0 == Decision::Deny
@@ -456,6 +458,30 @@ impl ApprovalPolicy for AllowAll {
     fn decide(&self, _action: &Action) -> Decision {
         Decision::Allow
     }
+}
+
+/// Whether some text matches both the rule pattern `rule` (`*` is any run of
+/// characters) and the view `view` ([`wrappers::ANY`] is any run; `*` is
+/// literal there), review fix 265.
+fn overlaps(rule: &str, view: &str) -> bool {
+    let (r, v): (Vec<char>, Vec<char>) = (rule.chars().collect(), view.chars().collect());
+    let width = v.len() + 1;
+    // ok[i * width + j]: r[i..] and v[j..] have a match in common.
+    let mut ok = vec![false; (r.len() + 1) * width];
+    for i in (0..=r.len()).rev() {
+        for j in (0..=v.len()).rev() {
+            ok[i * width + j] = if i == r.len() && j == v.len() {
+                true
+            } else if r.get(i) == Some(&'*') {
+                ok[(i + 1) * width + j] || (j < v.len() && ok[i * width + j + 1])
+            } else if v.get(j) == Some(&wrappers::ANY) {
+                ok[i * width + j + 1] || (i < r.len() && ok[(i + 1) * width + j])
+            } else {
+                i < r.len() && j < v.len() && r[i] == v[j] && ok[(i + 1) * width + j + 1]
+            };
+        }
+    }
+    ok[0]
 }
 
 /// `*` matches any run of characters; everything else matches literally.
@@ -891,6 +917,105 @@ mod tests {
             assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
         }
         assert_eq!(allow_all.decide(&act("bash", "git --frobnicate status")), Decision::Allow, "no git deny rule");
+    }
+
+    #[test]
+    fn deny_rules_see_through_ansi_c_quoting_expansions_globs_and_braces() {
+        // Review fix 265, SPEC-0006 AC54: each was Allow under allow-all + deny and
+        // Ask (so run under `--yes`) under default + deny.
+        let deny = Rule::new("bash", "git push*", Decision::Deny);
+        let with_allow = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow), deny.clone()]);
+        let deny_only = OrderedRules::with_extra(vec![deny]);
+        for cmd in [
+            "git $'push'",
+            "git p$'\\x75'sh",
+            "git p$'\\165'sh",
+            "git p$'\\u0075'sh",
+            "$'git' push",
+            "git $\"push\"",
+            "$\"git\" push",
+            "git -C . $'push'",
+            "git p${X}ush",
+            "g${X}it push",
+            "git -C . p${X}ush",
+            "git${IFS}push",
+            "\"$X\" push",
+            "a=git; $a push",
+            "set -- git push; \"$@\"",
+            "git `echo push`",
+            "{git,push}",
+            "{git,-C,.,push}",
+            "/usr/bin/gi[t] push",
+            "/usr/bin/gi? push",
+            "gi[t] push",
+            "g*t push",
+            "git pu{s,}h",
+            "timeout 5 git p${X}ush",
+            "bash -c 'git $'\\''push'\\'''",
+            "echo $'\\''; \"git\" push",
+        ] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (allow-all + deny)");
+            assert_eq!(deny_only.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (default + deny)");
+        }
+        // Without a matching deny rule, a command word or subcommand that isn't
+        // literal is still never auto-allowed.
+        let allow_all = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        // Under a `git push*` deny, those that could become `git push…` are denied.
+        for (cmd, with_deny) in [
+            ("$CMD", Decision::Deny),
+            ("\"$EDITOR\" x", Decision::Deny),
+            ("{ls,-la}", Decision::Deny),
+            ("l[s] -la", Decision::Ask),
+            ("make $TARGET", Decision::Ask),
+            ("cargo $SUB", Decision::Ask),
+            ("git -C . $SUB", Decision::Deny),
+            ("git p*", Decision::Deny),
+        ] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Ask, "{cmd:?}");
+            assert_eq!(with_allow.decide(&act("bash", cmd)), with_deny, "{cmd:?}");
+        }
+        // Expansions, globs and braces in arguments don't ask, and only deny when a
+        // deny rule could match what they become.
+        for cmd in [
+            "cargo test",
+            "git status",
+            "npm run build",
+            "echo \"$HOME\"",
+            "ls *.rs",
+            "for f in *.rs; do wc -l \"$f\"; done",
+            "git -C \"$DIR\" status",
+            "git log -1 HEAD@{1}",
+            "echo ${HOME}/x",
+            "cp *.txt out/",
+            "[ -f x ] && echo y",
+            "rm -f \"$TMP\"",
+            "echo $'a\\tb'",
+            "find . -name '*.rs' -exec wc -l {} +",
+            "cargo build --features \"$FEATURES\"",
+        ] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn overlapping_patterns() {
+        // Review fix 265: `*` is a wildcard in the rule, ANY in the view.
+        let any = |s: &str| s.replace('#', &wrappers::ANY.to_string());
+        for (rule, view) in [
+            ("git push*", "git p#sh"),
+            ("git push*", "#"),
+            ("git push*", "g#it push"),
+            ("git push*", "git#push"),
+            ("git push*", "# push"),
+            ("*rm -rf*", "echo #"),
+            ("git push*", "git push"),
+        ] {
+            assert!(overlaps(rule, &any(view)), "{rule:?} / {view:?}");
+        }
+        for (rule, view) in [("git push*", "echo #"), ("git push*", "git commit -m #"), ("git push", "git push*")] {
+            assert!(!overlaps(rule, &any(view)), "{rule:?} / {view:?}");
+        }
     }
 
     #[test]

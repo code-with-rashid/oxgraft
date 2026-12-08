@@ -30,10 +30,175 @@ struct Token {
     value: String,
     /// Whether quote removal or a backslash escape changed the word.
     quoted: bool,
+    /// The word as a pattern of what it can become: every parameter expansion
+    /// (`$X`, `${X}`, `$@`), substitution, unquoted glob (`*`, `?`, `[…]`) and
+    /// brace list (`{a,b}`, `{1..3}`) is [`ANY`] (review fix 265).
+    pattern: String,
 }
 
-/// Split `s` into shell words honouring quotes and backslashes. `None` when a quote
-/// is left open (a parse failure: the command can't be inspected reliably).
+impl Token {
+    /// Whether the word's text is only known when the shell runs it.
+    fn dynamic(&self) -> bool {
+        self.pattern.contains(ANY)
+    }
+}
+
+/// Stands for any text in [`Token::pattern`] (a shell word can't contain NUL).
+pub(super) const ANY: char = '\0';
+
+/// How one character of a word was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seg {
+    /// Quoted or escaped: literal.
+    Quoted(char),
+    /// Unquoted: globs and brace lists apply.
+    Bare(char),
+    /// An expansion or substitution: anything.
+    Dynamic,
+}
+
+type Chars<'a> = std::iter::Peekable<std::str::CharIndices<'a>>;
+
+/// After a `$` (already read): read a parameter expansion into `value`. Returns
+/// whether there was one; otherwise the `$` is literal.
+fn expansion(chars: &mut Chars, value: &mut String) -> bool {
+    match chars.peek().map(|&(_, c)| c) {
+        Some('{') => {
+            let mut depth = 0;
+            for (_, ch) in chars.by_ref() {
+                value.push(ch);
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+        // `$(…)`, `$((…))`: the substitution's text is read on as usual.
+        Some('(') => true,
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+            while let Some(&(_, ch)) = chars.peek() {
+                if !(ch.is_ascii_alphanumeric() || ch == '_') {
+                    break;
+                }
+                value.push(ch);
+                chars.next();
+            }
+            true
+        }
+        Some(c) if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
+            value.push(c);
+            chars.next();
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The body of a `"…"` or `$"…"` (opening quote read). `None` when it isn't closed.
+fn double_quoted(chars: &mut Chars, value: &mut String, segs: &mut Vec<Seg>) -> Option<()> {
+    loop {
+        match chars.next()? {
+            (_, '"') => return Some(()),
+            (_, '\\') => match chars.next()? {
+                (_, ch) if matches!(ch, '"' | '\\' | '$' | '`') => {
+                    value.push(ch);
+                    segs.push(Seg::Quoted(ch));
+                }
+                // A backslash-newline joins lines inside double quotes too.
+                (_, '\n') => {}
+                (_, ch) => {
+                    value.push('\\');
+                    value.push(ch);
+                    segs.extend([Seg::Quoted('\\'), Seg::Quoted(ch)]);
+                }
+            },
+            (_, '$') => {
+                value.push('$');
+                segs.push(if expansion(chars, value) { Seg::Dynamic } else { Seg::Quoted('$') });
+            }
+            (_, '`') => {
+                value.push('`');
+                segs.push(Seg::Dynamic);
+            }
+            (_, ch) => {
+                value.push(ch);
+                segs.push(Seg::Quoted(ch));
+            }
+        }
+    }
+}
+
+/// Up to `max` digits in `radix`, appended to `n`; `None` when there are none.
+fn digits(chars: &mut Chars, radix: u32, max: usize, mut n: u32) -> Option<u32> {
+    let mut len = 0;
+    while len < max
+        && let Some(d) = chars.peek().and_then(|&(_, c)| c.to_digit(radix))
+    {
+        n = n.saturating_mul(radix).saturating_add(d);
+        len += 1;
+        chars.next();
+    }
+    (len > 0).then_some(n)
+}
+
+/// The body of a `$'…'` (opening `$'` read) with bash's backslash escapes
+/// decoded (`$'\x75'`, `$'\165'` and `$'u'` are `u`). `None` when it isn't closed.
+fn ansi_c_quoted(chars: &mut Chars, value: &mut String, segs: &mut Vec<Seg>) -> Option<()> {
+    let mut push = |ch: char| {
+        // bash ends the string at a NUL; nothing after it reaches the command.
+        if ch != '\0' {
+            value.push(ch);
+            segs.push(Seg::Quoted(ch));
+        }
+    };
+    loop {
+        match chars.next()? {
+            (_, '\'') => return Some(()),
+            (_, '\\') => {
+                let (_, e) = chars.next()?;
+                let decoded = match e {
+                    'a' => Some('\u{7}'),
+                    'b' => Some('\u{8}'),
+                    'e' | 'E' => Some('\u{1b}'),
+                    'f' => Some('\u{c}'),
+                    'n' => Some('\n'),
+                    'r' => Some('\r'),
+                    't' => Some('\t'),
+                    'v' => Some('\u{b}'),
+                    '\\' | '\'' | '"' | '?' => Some(e),
+                    '0'..='7' => {
+                        let first = e.to_digit(8).unwrap_or(0);
+                        let n = digits(chars, 8, 2, first).unwrap_or(first);
+                        char::from_u32(n & 0xff)
+                    }
+                    'x' => digits(chars, 16, 2, 0).and_then(char::from_u32),
+                    'u' => digits(chars, 16, 4, 0).and_then(char::from_u32),
+                    'U' => digits(chars, 16, 8, 0).and_then(char::from_u32),
+                    'c' => chars.next().and_then(|(_, ch)| char::from_u32(ch as u32 & 0x1f)),
+                    _ => {
+                        push('\\');
+                        Some(e)
+                    }
+                };
+                if let Some(ch) = decoded {
+                    push(ch);
+                }
+            }
+            (_, ch) => push(ch),
+        }
+    }
+}
+
+/// Split `s` into shell words honouring quotes (`'…'`, `"…"`, `$'…'`, `$"…"`) and
+/// backslashes. `None` when a quote is left open (a parse failure: the command
+/// can't be inspected reliably).
 fn tokens(s: &str) -> Option<Vec<Token>> {
     let mut out = Vec::new();
     let mut chars = s.char_indices().peekable();
@@ -43,61 +208,124 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
             continue;
         }
         let mut value = String::new();
+        let mut segs = Vec::new();
         let mut quoted = false;
         while let Some(&(_, c)) = chars.peek() {
             if c.is_whitespace() {
                 break;
             }
             chars.next();
-            quoted |= matches!(c, '\'' | '"' | '\\');
+            let next = chars.peek().map(|&(_, n)| n);
             match c {
-                '\'' => loop {
-                    match chars.next() {
-                        Some((_, '\'')) => break,
-                        Some((_, ch)) => value.push(ch),
-                        None => return None,
-                    }
-                },
-                '"' => loop {
-                    match chars.next() {
-                        Some((_, '"')) => break,
-                        Some((_, '\\')) => match chars.next() {
-                            Some((_, ch)) if matches!(ch, '"' | '\\' | '$' | '`') => value.push(ch),
-                            Some((_, ch)) => {
-                                value.push('\\');
+                '\'' => {
+                    quoted = true;
+                    loop {
+                        match chars.next()? {
+                            (_, '\'') => break,
+                            (_, ch) => {
                                 value.push(ch);
+                                segs.push(Seg::Quoted(ch));
                             }
-                            None => return None,
-                        },
-                        Some((_, ch)) => value.push(ch),
-                        None => return None,
+                        }
                     }
-                },
-                '\\' => match chars.next() {
-                    // A backslash-newline joins lines (`git pu\<newline>sh` is `git push`).
-                    Some((_, '\n')) => {}
-                    Some((_, ch)) => value.push(ch),
-                    None => value.push('\\'),
-                },
-                _ => value.push(c),
+                }
+                '"' => {
+                    quoted = true;
+                    double_quoted(&mut chars, &mut value, &mut segs)?;
+                }
+                '\\' => {
+                    quoted = true;
+                    match chars.next() {
+                        // A backslash-newline joins lines (`git pu\<newline>sh` is `git push`).
+                        Some((_, '\n')) => {}
+                        Some((_, ch)) => {
+                            value.push(ch);
+                            segs.push(Seg::Quoted(ch));
+                        }
+                        None => {
+                            value.push('\\');
+                            segs.push(Seg::Quoted('\\'));
+                        }
+                    }
+                }
+                // ANSI-C (`$'\x75'`) and locale (`$"…"`) quoting (review fix 265).
+                '$' if next == Some('\'') => {
+                    chars.next();
+                    quoted = true;
+                    ansi_c_quoted(&mut chars, &mut value, &mut segs)?;
+                }
+                '$' if next == Some('"') => {
+                    chars.next();
+                    quoted = true;
+                    double_quoted(&mut chars, &mut value, &mut segs)?;
+                }
+                '$' => {
+                    value.push('$');
+                    segs.push(if expansion(&mut chars, &mut value) { Seg::Dynamic } else { Seg::Bare('$') });
+                }
+                '`' => {
+                    value.push('`');
+                    segs.push(Seg::Dynamic);
+                }
+                _ => {
+                    value.push(c);
+                    segs.push(Seg::Bare(c));
+                }
             }
         }
-        out.push(Token { start, value, quoted });
+        out.push(Token { start, value, quoted, pattern: pattern(&segs) });
     }
     Some(out)
 }
 
-/// The simple command `part` as the shell reads it: its words with quotes and
-/// escapes removed, joined by single spaces (`"git" push`, `gi't' push`,
-/// `\git push`, `git pu\sh` → `git push`), and whether its command word needed
-/// quote removal (review fix 251). `None` when a quote is left open. The command
-/// word is the first word after leading assignments and redirections
-/// (`RUSTFLAGS="-D warnings" cargo build` has the plain command word `cargo`,
-/// review fix 269).
-pub(super) fn dequote(part: &str) -> Option<(String, bool)> {
-    let toks = tokens(part)?;
-    let quoted = toks.get(command_word(part, &toks)).is_some_and(|t| t.quoted);
-    Some((toks.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" "), quoted))
+/// A word's [`Token::pattern`]: expansions, unquoted globs and brace lists become [`ANY`].
+fn pattern(segs: &[Seg]) -> String {
+    let mut out = String::new();
+    let any = |out: &mut String| {
+        if !out.ends_with(ANY) {
+            out.push(ANY);
+        }
+    };
+    let mut k = 0;
+    while k < segs.len() {
+        let close = match segs[k] {
+            Seg::Bare('[') => segs[k + 1..].iter().position(|s| *s == Seg::Bare(']')).map(|c| c + 1),
+            Seg::Bare('{') => brace_list(&segs[k..]),
+            _ => None,
+        };
+        match (segs[k], close) {
+            (_, Some(close)) => {
+                any(&mut out);
+                k += close;
+            }
+            (Seg::Dynamic | Seg::Bare('*' | '?'), _) => any(&mut out),
+            (Seg::Bare(c) | Seg::Quoted(c), _) => out.push(c),
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Where the brace list `segs` starts with closes (`{a,b}`, `{1..3}`: an
+/// unquoted `,` or `..` at its top level), or `None` when it isn't one.
+fn brace_list(segs: &[Seg]) -> Option<usize> {
+    let mut depth = 0;
+    let mut list = false;
+    for (k, s) in segs.iter().enumerate() {
+        match s {
+            Seg::Bare('{') => depth += 1,
+            Seg::Bare('}') => {
+                depth -= 1;
+                if depth == 0 {
+                    return list.then_some(k);
+                }
+            }
+            Seg::Bare(',') if depth == 1 => list = true,
+            Seg::Bare('.') if depth == 1 && segs.get(k + 1) == Some(&Seg::Bare('.')) => list = true,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The program names the command word at `toks[i]` may stand for: its base name
@@ -113,20 +341,100 @@ fn command_names(part: &str, toks: &[Token], i: usize) -> Vec<String> {
     names
 }
 
-/// `part` with its command word replaced by its program name, when that differs
-/// (`/usr/bin/git push` → `git push`, `./node_modules/.bin/x` → `x`,
-/// `C:\x\git.exe push` → `git push`), so rules written for the bare name match
-/// a path-qualified call too (review fix 266). Quotes are removed, as in [`dequote`].
-pub(super) fn basename_views(part: &str) -> Vec<String> {
-    let Some(toks) = tokens(part) else { return Vec::new() };
+/// Tools whose first argument picks a subcommand (`git push`, `cargo publish`):
+/// that word is read like the command word.
+const SUBCOMMAND_TOOLS: &[&str] = &[
+    "git",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "npx",
+    "go",
+    "docker",
+    "kubectl",
+    "uv",
+    "poetry",
+    "pip",
+    "pip3",
+    "dotnet",
+    "gradle",
+    "mvn",
+    "make",
+    "rustup",
+    "brew",
+    "apt",
+    "gh",
+    "terraform",
+    "helm",
+];
+
+/// How shell rules also read one simple command, beyond its raw text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct PartViews {
+    /// Views a deny rule is matched against:
+    /// - the words as the shell reads them, quotes and escapes removed (`"git" push`,
+    ///   `gi't' push`, `git $'push'` → `git push`; review fixes 251, 265);
+    /// - the command word replaced by its program name (`/usr/bin/git push`,
+    ///   `C:\x\git.exe push` → `git push`; review fix 266);
+    /// - when a word has an expansion, glob or brace list, the words as patterns
+    ///   with [`ANY`] for each (`git p${X}ush` → `git p␀ush`), also with the program
+    ///   name and past git's global options (review fix 265).
+    pub views: Vec<String>,
+    /// Whether the command word (after assignments and redirections) or, for a
+    /// subcommand tool, its subcommand is quoted, escaped or not literal: an allow
+    /// rule was written for the plain spelling, so it is never auto-allowed.
+    pub not_literal: bool,
+}
+
+/// [`PartViews`] for `part`; `None` when a quote is left open.
+pub(super) fn part_views(part: &str) -> Option<PartViews> {
+    let toks = tokens(part)?;
     let i = command_word(part, &toks);
-    let Some(word) = toks.get(i) else { return Vec::new() };
-    let rest: Vec<&str> = toks[i + 1..].iter().map(|t| t.value.as_str()).collect();
-    command_names(part, &toks, i)
-        .into_iter()
-        .filter(|name| *name != word.value && !name.is_empty())
-        .map(|name| if rest.is_empty() { name } else { format!("{name} {}", rest.join(" ")) })
-        .collect()
+    let words = |f: fn(&Token) -> &str| toks.iter().map(f).collect::<Vec<_>>();
+    let values = words(|t| t.value.as_str());
+    let mut views = vec![values.join(" ")];
+    let renamed = |names: Vec<String>, words: &[&str]| -> Vec<String> {
+        let Some(word) = words.get(i) else { return Vec::new() };
+        names
+            .into_iter()
+            .filter(|name| name != word && !name.is_empty())
+            .map(|name| {
+                std::iter::once(name.as_str()).chain(words[i + 1..].iter().copied()).collect::<Vec<_>>().join(" ")
+            })
+            .collect()
+    };
+    views.extend(renamed(command_names(part, &toks, i), &values));
+    let as_patterns: Vec<Token> = toks.iter().map(|t| Token { value: t.pattern.clone(), ..t.clone() }).collect();
+    if toks.iter().any(Token::dynamic) {
+        let patterns = words(|t| t.pattern.as_str());
+        views.push(patterns.join(" "));
+        if let Some(word) = toks.get(i) {
+            views.extend(renamed(vec![program(&word.pattern)], &patterns));
+        }
+        if let Some(call) = as_patterns.get(i..).and_then(|rest| git_call_toks(part, rest)) {
+            views.extend(call.plain.into_iter().chain(call.unknown).chain(call.aliases));
+        }
+    }
+    let mut not_literal = toks.get(i).is_some_and(|t| t.quoted || t.dynamic());
+    if !not_literal && toks.get(i).is_some() {
+        let names = command_names(part, &toks, i);
+        if names.iter().any(|n| n == "git") {
+            if let Some(call) = git_call_toks(part, &as_patterns[i..])
+                && call.unknown.is_empty()
+                && let Some(sub) = call.sub
+            {
+                not_literal = as_patterns[i + sub].dynamic();
+            }
+        } else if names.iter().any(|n| SUBCOMMAND_TOOLS.contains(&n.as_str()))
+            && let Some(sub) = toks.get(i + 1)
+        {
+            not_literal = sub.dynamic() && !sub.pattern.starts_with('-');
+        }
+    }
+    views.dedup();
+    Some(PartViews { views, not_literal })
 }
 
 /// A `git` call read past its global options (review fix 263).
@@ -143,6 +451,8 @@ pub(super) struct GitCall {
     pub programs: Vec<Option<String>>,
     /// `-c alias.x=push`: a non-`!` alias runs `git VALUE`.
     pub aliases: Vec<String>,
+    /// The index of the subcommand word, when the options were all known.
+    pub sub: Option<usize>,
 }
 
 /// Global options that take a value (`-C dir`, `--git-dir=d`, `--git-dir d`).
@@ -264,8 +574,12 @@ pub(super) fn git_key_runs_programs(key: &str, value: Option<&str>) -> bool {
 /// close. Leading assignments, redirections and wrappers are seen through by the
 /// caller ([`unwrap`]), which re-reads their payload.
 pub(super) fn git_call(part: &str) -> Option<GitCall> {
-    let toks = tokens(part)?;
-    if !command_names(part, &toks, 0).iter().any(|n| n == "git") {
+    git_call_toks(part, &tokens(part)?)
+}
+
+/// [`git_call`] on the words `toks` of `part`, the first being the command word.
+fn git_call_toks(part: &str, toks: &[Token]) -> Option<GitCall> {
+    if !command_names(part, toks, 0).iter().any(|n| n == "git") {
         return None;
     }
     let words: Vec<&str> = toks.iter().map(|t| t.value.as_str()).collect();
@@ -342,6 +656,9 @@ pub(super) fn git_call(part: &str) -> Option<GitCall> {
     if i > 1 {
         call.plain = Some(once_git(&words[i.min(words.len())..]));
     }
+    if call.unknown.is_empty() && i < words.len() {
+        call.sub = Some(i);
+    }
     Some(call)
 }
 
@@ -354,20 +671,26 @@ fn once_git(rest: &[&str]) -> String {
 pub fn split_quoted(command: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let (mut single, mut double, mut escaped) = (false, false, false);
+    // Inside `$'…'`, where a backslash escapes `'` (review fix 265).
+    let mut ansi = false;
+    let mut dollar = false;
     let mut start = 0;
     let bytes = command.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
+        let after_dollar = std::mem::replace(&mut dollar, false);
         if escaped {
             escaped = false;
-        } else if b == b'\\' && !single {
+        } else if b == b'\\' && (!single || ansi) {
             escaped = true;
         } else if b == b'\'' && !double {
+            ansi = !single && after_dollar;
             single = !single;
         } else if b == b'"' && !single {
             double = !double;
         } else if !single && !double {
+            dollar = b == b'$';
             let width = match b {
                 b';' | b'\n' => 1,
                 b'&' if bytes.get(i + 1) == Some(&b'&') => 2,
@@ -1466,11 +1789,48 @@ mod tests {
     }
 
     #[test]
+    fn words_decode_ansi_c_quoting_and_mark_what_is_not_literal() {
+        // Review fix 265, SPEC-0006 AC54.
+        let words = |s: &str| tokens(s).unwrap().into_iter().map(|t| (t.value, t.pattern)).collect::<Vec<_>>();
+        let a = ANY.to_string();
+        let w = |v: &str, p: &str| (v.to_string(), p.replace('#', &a));
+        assert_eq!(
+            words("p$'\\x75'sh $'\\165\\t\\'\\cA' $\"q\""),
+            vec![w("push", "push"), w("u\t'\u{1}", "u\t'\u{1}"), w("q", "q")]
+        );
+        assert_eq!(
+            words("p${X}ush git${IFS}push \"$@\" a$b"),
+            vec![w("p${X}ush", "p#ush"), w("git${IFS}push", "git#push"), w("$@", "#"), w("a$b", "a#")]
+        );
+        assert_eq!(
+            words("{git,push} gi[t] g?t *.rs '*' \\* {} { x{1..3} ${a:-{b,c}}"),
+            vec![
+                w("{git,push}", "#"),
+                w("gi[t]", "gi#"),
+                w("g?t", "g#t"),
+                w("*.rs", "#.rs"),
+                w("*", "*"),
+                w("*", "*"),
+                w("{}", "{}"),
+                w("{", "{"),
+                w("x{1..3}", "x#"),
+                w("${a:-{b,c}}", "#")
+            ]
+        );
+        assert_eq!(words("$ a$ $%"), vec![w("$", "$"), w("a$", "a$"), w("$%", "$%")], "a lone `$` is literal");
+        assert!(tokens("git $'push").is_none(), "an open `$'` fails the parse");
+    }
+
+    #[test]
     fn splits_outside_quotes_only() {
         assert_eq!(split_quoted("a 'b;c' && d | e"), vec!["a 'b;c'", "d", "e"]);
         assert_eq!(split_quoted("bash -c \"x; y\"; z"), vec!["bash -c \"x; y\"", "z"]);
         // Review fix 206: a lone `&` separates; redirections and quoted `&` don't.
         assert_eq!(split_quoted("true & git push &"), vec!["true", "git push"]);
         assert_eq!(split_quoted("a 2>&1 && b &> f |& c <&3 'x & y'"), vec!["a 2>&1", "b &> f", "c <&3 'x & y'"]);
+        // Review fix 265: `\'` doesn't end a `$'…'` string; it does end `'…'`.
+        assert_eq!(split_quoted("echo $'a\\'; b'; c"), vec!["echo $'a\\'; b'", "c"]);
+        assert_eq!(split_quoted("echo 'a\\'; c"), vec!["echo 'a\\'", "c"]);
+        assert_eq!(split_quoted("echo \\$'a\\'; c'"), vec!["echo \\$'a\\'", "c'"]);
     }
 }

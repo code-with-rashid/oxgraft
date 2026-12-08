@@ -182,3 +182,20 @@ are checked. Related (271): "always" on `/usr/bin/git status` stored
 recased or glob command word of a subcommand tool now gives no key (the safe
 option; `./build.sh` keeps its exact-path key). SPEC-0006 AC55, tests
 `deny_rules_see_path_qualified_command_words`, `always_for_web_fetch_is_per_host`.
+
+## Review fix (iteration 265)
+
+The word reader handled only `'…'`, `"…"` and `\`, so shell forms it didn't
+model beat a `git push*` deny (Allow under allow-all + deny, Ask under
+default + deny): ANSI-C and locale quoting (`git $'push'`, `git p$'\x75'sh`,
+`git $"push"`), expansions (`git p${X}ush`, `g${X}it push`, `git${IFS}push`,
+`"$X" push`), brace lists (`{git,push}`) and globs (`/usr/bin/gi[t] push`).
+`$'…'` is now decoded with bash's escapes and `$"…"` read as `"…"` (also by the
+part splitter, where `\'` doesn't end a `$'…'`). Each word also carries a
+pattern in which every expansion, substitution, unquoted glob and brace list
+stands for any text; a deny rule that could match that pattern (also with the
+program name and past git's global options) denies. A command word, or a
+subcommand tool's subcommand, that isn't literal is at least `ask`; expansions
+in ordinary arguments don't ask. SPEC-0006 AC54, tests
+`deny_rules_see_through_ansi_c_quoting_expansions_globs_and_braces`,
+`overlapping_patterns`, `words_decode_ansi_c_quoting_and_mark_what_is_not_literal`.

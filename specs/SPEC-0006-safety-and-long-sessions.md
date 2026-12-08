@@ -209,6 +209,18 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   user's own empty file or directory with a protected name, named by a
   tampered or committed record (another identity, or an entry without one), is
   never removed, and such entries are dropped from the record.
+- **AC54** Quote removal (AC50) also decodes ANSI-C (`$'…'`, with bash's
+  backslash escapes: `git p$'\x75'sh` is `git push`) and locale (`$"…"`)
+  quoting. A word containing a parameter expansion (`$X`, `${X}`, `$@`,
+  `${IFS}`), a substitution, an unquoted glob (`*`, `?`, `[…]`) or an unquoted
+  brace list (`{a,b}`, `{1..3}`) can become anything there: the part is denied
+  when any shell deny rule could match it with those spans replaced by any
+  text (`git p${X}ush`, `g${X}it push`, `git${IFS}push`, `{git,push}`,
+  `/usr/bin/gi[t] push`, `"$X" push` against `git push*`), and a part whose
+  command word, or the subcommand of a subcommand tool (`git`, `cargo`,
+  `make` …, past git's global options), is not literal is at least `ask`.
+  Expansions and globs in other arguments (`echo "$HOME"`, `ls *.rs`) don't
+  ask.
 - **AC55** Shell rules also match each part with its command word replaced by
   its program name (base name, lowercased, `.exe` removed, read as a POSIX path
   and as a literal Windows path): `/usr/bin/git push`, `./git push`,
