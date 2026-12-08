@@ -126,3 +126,11 @@ other users' homes are refused (SPEC-0006 AC142). This drops the most common
 use, `~/.cache/<tool>`: a cache later installs trust is a code-run location
 too, so it stays refused (fail closed). Test:
 `persistence_and_code_run_locations_are_refused`.
+
+## Review fix (iteration 316)
+
+Only the top-level check folded macOS's `/System/Volumes/Data` and `/private`
+firmlink prefixes, so `/System/Volumes/Data/Users/me` passed the home,
+workspace and protected checks (inferred, not run on macOS). Every comparison
+now folds both prefixes on all of its operands (SPEC-0006 AC143). Test:
+`macos_firmlink_forms_are_checked_like_the_plain_ones` (synthetic paths).

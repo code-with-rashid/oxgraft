@@ -552,3 +552,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `/snap`, `/var/spool`, `/var/lib`, `/var/db`, `/var/root`, `/Library`,
   `/System`, `/Applications`; and other users' home directories (`/home/*`,
   `/Users/*`, `/root` unless the home directory is in it).
+- **AC143** (review fix 316) macOS firmlink forms are folded before every
+  path check (top level, system directories, workspace, home, other users'
+  homes, protected and already-writable paths): `/System/Volumes/Data/x` and
+  `/private/x` are checked as `/x`, so `/System/Volumes/Data/Users/me/.zshrc`
+  is refused like `/Users/me/.zshrc`. The grant keeps the path as resolved.

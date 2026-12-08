@@ -323,22 +323,29 @@ fn scan_for_protected(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `path` with a macOS firmlink prefix folded away: `/private/etc` is
+/// `/etc` and `/System/Volumes/Data/Users/me` is `/Users/me` (macOS's
+/// `realpath` keeps both forms). Review fix C2 (iteration 316): every
+/// comparison uses this form, so neither form slips past a check written in
+/// the other. Only for comparisons; a grant keeps the path as resolved.
+fn firm(path: &Path) -> PathBuf {
+    for prefix in ["/System/Volumes/Data", "/private"] {
+        if let Ok(rest) = path.strip_prefix(prefix) {
+            return firm(&Path::new("/").join(rest));
+        }
+    }
+    path.to_path_buf()
+}
+
+/// `/` or a top-level directory (after [`firm`]: `/private/etc`,
+/// `/System/Volumes/Data/Users`).
+fn is_top_level(path: &Path) -> bool {
+    firm(path).components().filter(|c| matches!(c, Component::Normal(_))).count() < 2
+}
+
 /// The writable path an expansion for a refused `reported` path would add, or
 /// why none may be offered. `writable` are the sandbox's current extra
 /// writable roots.
-/// `/`, a top-level directory, or one reached through a macOS firmlink root
-/// (`/etc` resolves to `/private/etc`; `/System/Volumes/Data/Users`).
-fn is_top_level(path: &Path) -> bool {
-    let mut rest = path;
-    for prefix in ["/private", "/System/Volumes/Data"] {
-        if let Ok(r) = path.strip_prefix(prefix) {
-            rest = r;
-            break;
-        }
-    }
-    rest.components().filter(|c| matches!(c, Component::Normal(_))).count() < 2
-}
-
 pub fn check_path(reported: &str, workspace: &Path, writable: &[String], settings: &Settings) -> Result<Grant, String> {
     let given = Path::new(reported);
     if !given.is_absolute() {
@@ -356,29 +363,50 @@ pub fn check_path(reported: &str, workspace: &Path, writable: &[String], setting
             _ => return Err("neither the path nor its directory exists".into()),
         },
     };
-    if let Some(name) = has_protected_name(&target) {
+    let resolved = |p: &Path| firm(&canonical_or_lexical(p));
+    let home = settings.home.as_deref().map(resolved);
+    let never: Vec<PathBuf> = settings.never().iter().map(|p| firm(p)).collect();
+    let writable: Vec<PathBuf> = writable.iter().map(|w| resolved(Path::new(w))).collect();
+    check_resolved(given, &target, &resolved(workspace), home.as_deref(), &never, &writable)?;
+    // `symlink_metadata`: `target` is canonical, so this is the directory itself.
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+        scan_for_protected(&target)?;
+    }
+    Ok(Grant::Write(target))
+}
+
+/// The checks of [`check_path`] on paths alone: `target` as resolved, and
+/// `ws`, `home`, `never` and `writable` already in [`firm`] form.
+fn check_resolved(
+    given: &Path,
+    target: &Path,
+    ws: &Path,
+    home: Option<&Path>,
+    never: &[PathBuf],
+    writable: &[PathBuf],
+) -> Result<(), String> {
+    if let Some(name) = has_protected_name(target) {
         return Err(format!("it resolves into `{name}`, a protected path (git internals, agent config or keys)"));
     }
-    if is_top_level(given) || is_top_level(&target) {
+    if is_top_level(given) || is_top_level(target) {
         return Err(format!("`{}` is the root or a top-level directory", target.display()));
     }
+    let target = &firm(target);
     if SYSTEM_DIRS.iter().any(|d| target.starts_with(d)) {
         return Err("it is a system path (kernel, devices, system configuration or installed programs)".into());
     }
-    let ws = canonical_or_lexical(workspace);
-    if target.starts_with(&ws) {
+    if target.starts_with(ws) {
         return Err(
             "it is inside the workspace, which is already writable: what the sandbox keeps read-only there is \
              a protected path (.git, agent config)"
                 .into(),
         );
     }
-    if ws.starts_with(&target) {
+    if ws.starts_with(target) {
         return Err("it holds the workspace, whose .git and agent config must stay read-only".into());
     }
-    let home = settings.home.as_deref().map(canonical_or_lexical);
-    if let Some(home) = &home {
-        if home.starts_with(&target) {
+    if let Some(home) = home {
+        if home.starts_with(target) {
             return Err("it is the home directory or holds it".into());
         }
         // Review fix C1 (iteration 315): under the home directory only plain
@@ -403,24 +431,20 @@ pub fn check_path(reported: &str, workspace: &Path, writable: &[String], setting
             target.strip_prefix(homes).ok().and_then(|r| r.components().next()).map(|c| homes.join(c))
         };
         if let Some(user) = user
-            && !home.as_ref().is_some_and(|h| h.starts_with(&user))
+            && !home.is_some_and(|h| h.starts_with(&user))
         {
             return Err(format!("`{}` is another user's home directory", user.display()));
         }
     }
-    for p in settings.never() {
-        if target.starts_with(&p) || p.starts_with(&target) {
+    for p in never {
+        if target.starts_with(p) || p.starts_with(target) {
             return Err(format!("`{}` is protected (it runs code or holds configuration)", p.display()));
         }
     }
-    if writable.iter().any(|w| target.starts_with(canonical_or_lexical(Path::new(w)))) {
+    if writable.iter().any(|w| target.starts_with(w)) {
         return Err("it is already writable in the sandbox, so the failure has another cause".into());
     }
-    // `symlink_metadata`: `target` is canonical, so this is the directory itself.
-    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
-        scan_for_protected(&target)?;
-    }
-    Ok(Grant::Write(target))
+    Ok(())
 }
 
 /// The host an expansion for a refused `entry` would add, or why none may be
@@ -625,6 +649,45 @@ mod tests {
             std::os::unix::fs::symlink(t.0.join("home/.ssh"), t.0.join("home/cache/keys")).unwrap();
             refused(&t.p("home/cache/keys"), &[], "protected");
         }
+    }
+
+    // Review fix C2 (iteration 316, SPEC-0006 AC143): macOS's firmlink forms
+    // (`/System/Volumes/Data/...`, `/private/...`) are folded before every
+    // check, not only the top-level one. Synthetic paths: runs anywhere.
+    #[cfg(unix)]
+    #[test]
+    fn macos_firmlink_forms_are_checked_like_the_plain_ones() {
+        assert_eq!(firm(Path::new("/System/Volumes/Data/Users/me/x")), Path::new("/Users/me/x"));
+        assert_eq!(firm(Path::new("/private/etc/hosts")), Path::new("/etc/hosts"));
+        assert_eq!(firm(Path::new("/System/Volumes/Data/private/var/x")), Path::new("/var/x"));
+        assert_eq!(firm(Path::new("/Users/me")), Path::new("/Users/me"));
+        let home = Path::new("/Users/me");
+        let ws = Path::new("/Users/me/proj");
+        let never = [PathBuf::from("/Users/me/tools/bin")];
+        let writable = [PathBuf::from("/Users/me/docs")];
+        let check = |target: &str| {
+            let p = Path::new(target);
+            check_resolved(p, p, ws, Some(home), &never, &writable)
+        };
+        let refused = |target: &str, want: &str| {
+            let why = check(target).unwrap_err();
+            assert!(why.contains(want), "{target}: {why}");
+        };
+        let data = "/System/Volumes/Data";
+        refused(&format!("{data}/Users/me"), "holds the workspace");
+        refused(&format!("{data}/Users"), "top-level");
+        refused(&format!("{data}/Users/me/.zshrc"), "hidden");
+        refused(&format!("{data}/Users/me/Library/LaunchAgents"), "Library");
+        refused(&format!("{data}/Users/me/proj/src"), "inside the workspace");
+        refused(&format!("{data}/Users/me/tools/bin"), "protected");
+        refused(&format!("{data}/Users/me/tools"), "protected");
+        refused(&format!("{data}/Users/me/docs/x"), "already writable");
+        refused(&format!("{data}/Users/other/x"), "another user's");
+        refused("/private/etc/periodic", "system path");
+        refused(&format!("{data}/private/var/db/x"), "system path");
+        refused(&format!("{data}/usr/local/bin"), "system path");
+        assert_eq!(check(&format!("{data}/Users/me/code")), Ok(()));
+        assert_eq!(check("/private/var/folders/x"), Ok(()));
     }
 
     // Review fix C1 (iteration 315, SPEC-0006 AC142): persistence and
