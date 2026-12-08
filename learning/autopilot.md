@@ -138,7 +138,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0161) Edit a shell command at the approval prompt, re-checked by the full chain (warp P6; core Answer variant)
 - [x] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi; done as trial profile `hashline`, GRAFT-0172, iteration 246; real-model A/B still needed, command in the graft record)
 - [ ] (GRAFT-0176, iteration 282) Worktree-isolated writing subagents, opt-in (ROADMAP 12; in flight)
-- [ ] (GRAFT-0174, iteration 280) Sandbox network egress via a host proxy with an allowlist, empty by default (ROADMAP 2; in flight)
+- [x] (GRAFT-0174, iteration 280) Sandbox network egress via a host proxy with an allowlist, empty by default (ROADMAP 2; ADR 0013; macOS path untested)
 - [x] (GRAFT-0175, iteration 281) LSP diagnostics appended after edits, opt-in `diagnostics_after_edit` (ROADMAP 11; reports all errors in the file, not only new ones)
 - [x] Parallel read-only tool calls within a turn (ROADMAP backlog; done as opt-in trial `parallel_reads`, GRAFT-0173, iteration 247)
 - [x] Bounded memory applied next session, user data dir only (hermes D, letta P4; done as opt-in trial, GRAFT-0170, iteration 244)
@@ -203,3 +203,5 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: shell-rule fixes 265–271 merged; every finding of the 246–263
   review is fixed. The review probes are kept as
   `crates/oxgraft-strategies/tests/deny_rule_bypasses.rs`.
+- 2026-12-08: diagnostics after edits (0175, 281) and the sandbox network
+  allowlist (0174, 280, ADR 0013) merged. In flight: writing subagents (0176).

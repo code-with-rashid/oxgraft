@@ -29,7 +29,7 @@ sandbox refuses commands when a protected name is a symlink (e.g.
 `CLAUDE.md -> AGENTS.md`; make it a file containing `@AGENTS.md`, 248).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
-`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175),
+`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013),
 `verify_gate` (0162), `run --rubric` (0163), profiles `trace-compaction` /
 `summary-fallback` (0159), `hashline` (0172), `lean-context` (0111/0155). Interactive additions:
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`
@@ -94,7 +94,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
   `read` on a directory lists it; `doctor` reports named agents.
 - **Learning**: all 26 watched harnesses reviewed at their latest tags on
   2026-12-08 (Roo Code and Continue are archived; Warp is `manual`); `pnpm watch` supports `tag_pattern`, `--git` and `--discover`;
-  135+ graft records; specs SPEC-0001..0006; ADRs 0001–0012.
+  135+ graft records; specs SPEC-0001..0006; ADRs 0001–0013.
 - **Since 156 (PR #4)**: context seam consulted (`lean-context` trial profile
   prunes old tool output, ADR 0008); overflow → compact and retry once;
   compaction thrash breaker; stalled streams retried once with a lifetime cap;
@@ -145,14 +145,17 @@ renders them (`pnpm site:dev`) and so does GitHub.
 - Release workflow never run (no tag pushed). Packages not published.
 - No comparative evaluation: every graft is `trial`. The `auto` profile is a trial default.
 - macOS Seatbelt profile is exercised only by CI's test, not by a human.
+- `sandbox_network` (0174): the macOS path has never run (no Mac in the dev
+  container; CI covers only its unit tests). SOCKS, git over ssh and programs
+  that ignore proxy variables still get no network; language servers get no
+  network; proxy refusals aren't reported for background commands.
 
 ## Next up
 
 1. Real-model smoke tests (Anthropic, OpenAI-compatible, Ollama), streaming on and off.
 2. agentic-arena adapter for `oxgraft run --json`, then evaluate edit formats
    (GRAFT-0001/0015/0024/0038) and `fewer-prompts` vs default.
-3. Remaining backlog (ROADMAP): egress proxy allowlist (in flight),
-   worktree-isolated writing subagents, sandbox expansion on denial, image
+3. Remaining backlog (ROADMAP): worktree-isolated writing subagents (in flight), sandbox expansion on denial, image
    input.
 
 ## Known problems
