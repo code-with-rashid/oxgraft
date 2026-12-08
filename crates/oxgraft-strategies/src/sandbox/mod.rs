@@ -38,7 +38,7 @@ static WORKSPACE_WRITE: StrategyInfo = StrategyInfo {
         harness: Some("codex"),
         license: Some("Apache-2.0"),
         graft: Some("GRAFT-0025"),
-        notes: "Codex's workspace-write sandbox mode; Claude Code also sandboxes bash with bubblewrap / Seatbelt.",
+        notes: "Codex's workspace-write sandbox mode; Claude Code also sandboxes bash with bubblewrap / Seatbelt. .git and agent config stay read-only (GRAFT-0133).",
     },
 };
 

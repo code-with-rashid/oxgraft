@@ -1,5 +1,9 @@
 //! OS-level confinement for shell commands (GRAFT-0025).
 //! Linux: bubblewrap. macOS: Seatbelt (`sandbox-exec`). Elsewhere: unavailable.
+//!
+//! Inside the writable workspace, version-control metadata and per-project agent
+//! config stay read-only (GRAFT-0133): a sandboxed command must not plant a git hook,
+//! or an agent hook or command, that later runs unconfined.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,10 +12,124 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|p| p.join(name)).find(|p| p.is_file()))
 }
 
+/// Directories kept read-only under every writable root (GRAFT-0133). The same set
+/// as core's protected paths (GRAFT-0040, `is_protected` in oxgraft-core's agent.rs),
+/// plus `.codex` and `.aws` (after Codex). Keep the two lists in step.
+const READ_ONLY_DIRS: &[&str] =
+    &[".git", ".oxgraft", ".agents", ".claude", ".codex", ".gemini", ".github/workflows", ".aws"];
+/// Files kept read-only at the top of every writable root (GRAFT-0133, GRAFT-0040).
+const READ_ONLY_FILES: &[&str] = &[".mcp.json", "AGENTS.md", "CLAUDE.md", "GEMINI.md"];
+
+/// The workspace first, then the extra writable paths, canonicalized where they exist.
+fn writable_roots(ws: &Path, writable: &[String]) -> Vec<PathBuf> {
+    let mut roots = vec![ws.to_path_buf()];
+    roots.extend(writable.iter().map(|w| Path::new(w).canonicalize().unwrap_or_else(|_| PathBuf::from(w))));
+    roots
+}
+
+/// The real git directory a worktree's `.git` pointer file names (`gitdir: …`), and
+/// the shared repository directory it points at (`commondir`), when they exist.
+fn pointed_gitdirs(dot_git: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(dot_git) else { return Vec::new() };
+    let Some(target) = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim) else {
+        return Vec::new();
+    };
+    let base = dot_git.parent().unwrap_or(Path::new("/"));
+    let Ok(gitdir) = base.join(target).canonicalize() else { return Vec::new() };
+    let mut out = vec![gitdir.clone()];
+    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir"))
+        && let Ok(common) = gitdir.join(common.trim()).canonicalize()
+    {
+        out.push(common);
+    }
+    out
+}
+
+/// Paths to keep read-only inside the writable roots (GRAFT-0133): the protected
+/// names under each root (canonicalized when they exist, so a symlink can't steer
+/// the mount elsewhere) and, for a git worktree, the real gitdir its `.git` file
+/// names. Only paths inside a writable root are returned; anything else is already
+/// read-only. A path listed explicitly in `writable` stays writable (the opt-out).
+fn read_only_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        for name in READ_ONLY_DIRS.iter().chain(READ_ONLY_FILES) {
+            let p = root.join(name);
+            if *name == ".git" && p.is_file() {
+                found.extend(pointed_gitdirs(&p));
+            }
+            found.push(p.canonicalize().unwrap_or(p));
+        }
+    }
+    let explicit = roots.get(1..).unwrap_or_default();
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for p in found {
+        if roots.iter().any(|r| p.starts_with(r)) && !explicit.contains(&p) && !kept.contains(&p) {
+            kept.push(p);
+        }
+    }
+    kept
+}
+
+/// bubblewrap arguments (everything after the program name).
+fn bwrap_args(ws: &Path, writable: &[String], read_only: &[PathBuf], network: bool, command: &str) -> Vec<String> {
+    let s = |p: &Path| p.to_string_lossy().to_string();
+    // A private PID namespace: /proc shows only sandboxed processes, so a command
+    // can't read the harness's environment through /proc/<pid>/environ.
+    let mut a: Vec<String> =
+        ["--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--tmpfs", "/tmp"]
+            .map(String::from)
+            .into();
+    a.extend(["--bind".into(), s(ws), s(ws)]);
+    for w in writable {
+        a.extend(["--bind-try".into(), w.clone(), w.clone()]);
+    }
+    // After the writable binds, so these mounts win (GRAFT-0133). `-try` skips
+    // paths that don't exist.
+    for p in read_only {
+        a.extend(["--ro-bind-try".into(), s(p), s(p)]);
+    }
+    if !network {
+        a.push("--unshare-net".into());
+    }
+    a.extend(["--die-with-parent", "--chdir"].map(String::from));
+    a.push(s(ws));
+    a.extend(["--", "sh", "-c"].map(String::from));
+    a.push(command.into());
+    a
+}
+
+/// The Seatbelt profile: writes allowed in the workspace, `writable` and the temp
+/// dirs, then denied again under the read-only paths (later rules win).
+fn seatbelt_profile(ws: &Path, writable: &[String], read_only: &[PathBuf], network: bool) -> String {
+    let quote = |p: &str| p.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut allow = format!("(subpath \"{}\")", quote(&ws.to_string_lossy()));
+    for w in writable {
+        allow.push_str(&format!(" (subpath \"{}\")", quote(w)));
+    }
+    let mut profile = format!(
+        "(version 1)(allow default)(deny file-write*)\
+         (allow file-write* {allow} (subpath \"/private/tmp\") (subpath \"/private/var/folders\") \
+         (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/stdout\") (literal \"/dev/stderr\"))"
+    );
+    if !read_only.is_empty() {
+        profile.push_str("(deny file-write*");
+        for p in read_only {
+            profile.push_str(&format!(" (subpath \"{}\")", quote(&p.to_string_lossy())));
+        }
+        profile.push(')');
+    }
+    if !network {
+        profile.push_str("(deny network*)(allow network* (local unix))");
+    }
+    profile
+}
+
 /// Build a command that runs `command` with writes limited to the workspace (plus
 /// `writable`) and, unless `network`, no network access.
 pub fn confined(command: &str, workspace: &Path, writable: &[String], network: bool) -> Result<Command, String> {
     let ws = workspace.canonicalize().map_err(|e| format!("workspace: {e}"))?;
+    let read_only = read_only_paths(&writable_roots(&ws, writable));
     if cfg!(target_os = "linux") {
         let bwrap = find_in_path("bwrap")
             .ok_or("bubblewrap (`bwrap`) is not installed; install it or use sandbox = \"none\"")?;
@@ -27,18 +145,7 @@ pub fn confined(command: &str, workspace: &Path, writable: &[String], network: b
             ));
         }
         let mut c = Command::new(bwrap);
-        // A private PID namespace: /proc shows only sandboxed processes, so a command
-        // can't read the harness's environment through /proc/<pid>/environ.
-        c.args(["--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--tmpfs", "/tmp"]);
-        let ws_s = ws.to_string_lossy().to_string();
-        c.args(["--bind", &ws_s, &ws_s]);
-        for w in writable {
-            c.args(["--bind-try", w, w]);
-        }
-        if !network {
-            c.arg("--unshare-net");
-        }
-        c.args(["--die-with-parent", "--chdir", &ws_s, "--", "sh", "-c", command]);
+        c.args(bwrap_args(&ws, writable, &read_only, network, command));
         return Ok(c);
     }
     if cfg!(target_os = "macos") {
@@ -46,19 +153,7 @@ pub fn confined(command: &str, workspace: &Path, writable: &[String], network: b
         if !exec.exists() {
             return Err("sandbox-exec is not available".into());
         }
-        let quote = |p: &str| p.replace('\\', "\\\\").replace('"', "\\\"");
-        let mut allow = format!("(subpath \"{}\")", quote(&ws.to_string_lossy()));
-        for w in writable {
-            allow.push_str(&format!(" (subpath \"{}\")", quote(w)));
-        }
-        let mut profile = format!(
-            "(version 1)(allow default)(deny file-write*)\
-             (allow file-write* {allow} (subpath \"/private/tmp\") (subpath \"/private/var/folders\") \
-             (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/stdout\") (literal \"/dev/stderr\"))"
-        );
-        if !network {
-            profile.push_str("(deny network*)(allow network* (local unix))");
-        }
+        let profile = seatbelt_profile(&ws, writable, &read_only, network);
         let mut c = Command::new(exec);
         c.args(["-p", &profile, "sh", "-c", command]);
         return Ok(c);
@@ -76,6 +171,142 @@ pub fn check(workspace: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_ws(tag: &str) -> PathBuf {
+        let ws = std::env::temp_dir().join(format!("oxgraft-sbx-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        ws.canonicalize().unwrap()
+    }
+
+    fn pos(args: &[String], window: &[&str]) -> usize {
+        args.windows(window.len())
+            .position(|w| w.iter().zip(window).all(|(a, b)| a == b))
+            .unwrap_or_else(|| panic!("{window:?} not in {args:?}"))
+    }
+
+    // GRAFT-0133, SPEC-0006 AC10: `.git` and agent config are re-mounted read-only after the
+    // writable workspace bind, canonicalized.
+    #[test]
+    fn bwrap_keeps_git_and_agent_config_read_only() {
+        let ws = temp_ws("ro-args");
+        for d in [".git/hooks", ".claude", ".agents", ".oxgraft", "src"] {
+            std::fs::create_dir_all(ws.join(d)).unwrap();
+        }
+        let ro = read_only_paths(&writable_roots(&ws, &[]));
+        for d in [".git", ".claude", ".agents", ".oxgraft", "AGENTS.md", ".github/workflows"] {
+            assert!(ro.contains(&ws.join(d)), "{d} must be read-only: {ro:?}");
+        }
+        assert!(!ro.iter().any(|p| p.ends_with("src")));
+        let args = bwrap_args(&ws, &[], &ro, false, "true");
+        let w = ws.to_string_lossy().to_string();
+        let git = ws.join(".git").to_string_lossy().to_string();
+        let bind = pos(&args, &["--bind", &w, &w]);
+        let ro_git = pos(&args, &["--ro-bind-try", &git, &git]);
+        assert!(bind < ro_git, "read-only mounts must come after the writable bind: {args:?}");
+        assert!(ro_git < pos(&args, &["--"]));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0133: a symlinked protected dir is protected at its real location.
+    #[cfg(unix)]
+    #[test]
+    fn protected_symlinks_are_canonicalized() {
+        let ws = temp_ws("ro-link");
+        std::fs::create_dir_all(ws.join("real-claude")).unwrap();
+        std::os::unix::fs::symlink(ws.join("real-claude"), ws.join(".claude")).unwrap();
+        let ro = read_only_paths(&writable_roots(&ws, &[]));
+        assert!(ro.contains(&ws.join("real-claude")), "{ro:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0133: for a git worktree, the real gitdir named by the `.git` pointer
+    // file (and the repository's common dir) stay read-only when writable.
+    #[test]
+    fn worktree_gitdir_is_followed() {
+        let base = temp_ws("ro-worktree");
+        let repo = base.join("repo");
+        let gitdir = repo.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        let ws = base.join("wt");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+
+        // The repository is writable too: its gitdir must be protected.
+        let roots = writable_roots(&ws, &[repo.to_string_lossy().to_string()]);
+        let ro = read_only_paths(&roots);
+        assert!(ro.contains(&ws.join(".git")), "the pointer file itself: {ro:?}");
+        assert!(ro.contains(&gitdir), "{ro:?}");
+        assert!(ro.contains(&repo.join(".git")), "{ro:?}");
+
+        // Outside every writable root it is already read-only: nothing to add.
+        let ro = read_only_paths(&writable_roots(&ws, &[]));
+        assert!(!ro.contains(&gitdir), "{ro:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // GRAFT-0133: listing a protected path explicitly as writable is the opt-out.
+    #[test]
+    fn explicitly_writable_path_is_not_reprotected() {
+        let ws = temp_ws("ro-optout");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        let git = ws.join(".git").to_string_lossy().to_string();
+        let ro = read_only_paths(&writable_roots(&ws, &[git]));
+        assert!(!ro.contains(&ws.join(".git")), "{ro:?}");
+        assert!(ro.contains(&ws.join(".claude")));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0133: Seatbelt denies writes under the protected paths after the allows,
+    // including paths that don't exist yet (so they can't be created).
+    #[test]
+    fn seatbelt_denies_protected_paths_after_allowing_the_workspace() {
+        let ws = temp_ws("ro-seatbelt");
+        let ro = read_only_paths(&writable_roots(&ws, &[]));
+        let profile = seatbelt_profile(&ws, &[], &ro, false);
+        let allow = profile.find("(allow file-write*").unwrap();
+        let deny_git = profile.find(&format!("(subpath \"{}\")", ws.join(".git").display())).unwrap();
+        assert!(allow < deny_git, "{profile}");
+        assert!(profile[allow..].contains("(deny file-write* (subpath"), "{profile}");
+        assert!(profile.contains(&format!("(subpath \"{}\")", ws.join(".claude").display())));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0133, SPEC-0006 AC10: for real, where the OS sandbox works: `.git` can't be written,
+    // ordinary files can, and `git status` still runs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn git_metadata_is_read_only_in_the_sandbox_when_available() {
+        let ws = temp_ws("ro-real");
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        let cmd = "touch .git/hooks/x 2>/dev/null; touch src/x; mkdir -p .claude/commands 2>/dev/null; echo done";
+        let mut c = match confined(cmd, &ws, &[], false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping: {e}");
+                return;
+            }
+        };
+        let out = c.current_dir(&ws).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("done"), "{out:?}");
+        assert!(ws.join("src/x").exists(), "ordinary files must stay writable");
+        assert!(!ws.join(".git/hooks/x").exists(), ".git must be read-only in the sandbox");
+        if cfg!(target_os = "macos") {
+            assert!(!ws.join(".claude").exists(), "agent config can't be created either");
+        }
+        let has_git = std::process::Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
+        if has_git {
+            let _ = std::fs::remove_dir_all(ws.join(".git"));
+            let init = std::process::Command::new("git").args(["init", "-q"]).current_dir(&ws).status().unwrap();
+            assert!(init.success());
+            let mut c = confined("git status --short && git diff --stat && echo ok", &ws, &[], false).unwrap();
+            let out = c.current_dir(&ws).output().unwrap();
+            assert!(String::from_utf8_lossy(&out.stdout).contains("ok"), "git status must work: {out:?}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

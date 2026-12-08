@@ -2,7 +2,7 @@
 id: SPEC-0006
 title: Sandbox, interrupts, budgets, compaction
 status: implemented
-grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094]
+grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133]
 ---
 
 # SPEC-0006: Safety and long sessions
@@ -36,3 +36,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
 - **AC9** Shell commands run by the model get no environment variable whose
   name contains KEY, TOKEN, SECRET, PASSWORD, PASSWD or CREDENTIAL, unless it
   is listed in `OXGRAFT_SHELL_ENV_KEEP`.
+- **AC10** Under `workspace_write`, these stay read-only inside every writable
+  root: `.git` (and, for a git worktree, the gitdir and common dir its `.git`
+  file names, when writable), `.oxgraft`, `.agents`, `.claude`, `.codex`,
+  `.gemini`, `.github/workflows`, `.aws`, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`
+  and `GEMINI.md`. Ordinary files stay writable and `git status`/`git diff`
+  work; `git commit` from a sandboxed command fails. A path listed explicitly
+  as writable stays writable. On Linux only paths that exist are protected.

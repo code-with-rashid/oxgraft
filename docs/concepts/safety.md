@@ -116,8 +116,12 @@ Oxgraft prints one line per ignored setting, so nothing is silently dropped.
 Rules decide *whether* a command runs; the sandbox limits *what it can do*
 once it runs. The `sandboxed` profile runs shell commands under bubblewrap
 (Linux) or Seatbelt (macOS) with no network and writes only inside the
-workspace. If the sandbox tool is missing, the command is refused, not run
-unconfined. On Windows there is no OS sandbox yet; use `read-only` or
+workspace. Inside the workspace, `.git` and per-project agent config
+(`.oxgraft`, `.agents`, `.claude`, `.mcp.json`, `AGENTS.md`, …) stay read-only,
+so a sandboxed command can't plant a git hook or an agent hook that later runs
+outside the sandbox; `git status` and `git diff` work, `git commit` does not
+(commit outside the sandbox). If the sandbox tool is missing, the command is
+refused, not run unconfined. On Windows there is no OS sandbox yet; use `read-only` or
 `suggest` there, or run inside a container with the `ci` profile.
 
 ## Limits worth knowing
