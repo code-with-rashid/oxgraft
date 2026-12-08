@@ -934,6 +934,32 @@ fn tool_flags_allow_and_deny_for_a_run() {
     assert!(denied);
 }
 
+// Review fix: --deny-tool given both before and after the subcommand keeps
+// both (clap's global args let the subcommand's values replace the others).
+#[test]
+fn tool_flags_on_both_sides_of_the_subcommand_combine() {
+    let ws = Ws::new("toolflags-split");
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo ran > ran.txt"}}]},
+        {"text": "done"}
+    ]));
+    let out =
+        ws.oxgraft(&["--deny-tool", "bash", "run", "--json", "--yes", "--deny-tool", "write", "--model", &model, "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let denied = events(&out)
+        .into_iter()
+        .any(|e| matches!(e, Event::ToolResult { ok: false, output, .. } if output.contains("--deny-tool")));
+    assert!(denied && !ws.0.join("ran.txt").exists());
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo ran > ran.txt"}}]},
+        {"text": "done"}
+    ]));
+    let out =
+        ws.oxgraft(&["--allow-tool", "write", "run", "--json", "--allow-tool", "bash:echo *", "--model", &model, "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ws.0.join("ran.txt").exists());
+}
+
 // GRAFT-0100: /resume switches to a saved session inside chat.
 #[test]
 fn chat_resume_switches_session() {

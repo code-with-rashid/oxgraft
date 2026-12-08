@@ -10,7 +10,7 @@ use std::io::{BufRead, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use oxgraft_core::{Agent, AgentConfig, Answer, Approver, Available, Fixed, Profile, Session, Status, Toolkit};
 use oxgraft_protocol::Event;
 use oxgraft_seams::Action;
@@ -329,8 +329,37 @@ fn available_with(rules: Vec<oxgraft_strategies::approval::Rule>) -> Available {
     }
 }
 
+/// Repeatable options accepted both before and after the subcommand. clap's
+/// `global` args let the subcommand's values replace the top-level ones, which
+/// would drop a `--deny-tool` (review fix), so these are defined at both levels
+/// under different ids and combined.
+/// (top-level id, subcommand-level id).
+const REPEATABLE_SHARED: &[(&str, &str)] = &[("allow_tool", "allow_tool__sub"), ("deny_tool", "deny_tool__sub")];
+
+fn cli_command() -> clap::Command {
+    let cmd = Cli::command();
+    let args: Vec<clap::Arg> = REPEATABLE_SHARED
+        .iter()
+        .filter_map(|(id, sub)| cmd.get_arguments().find(|a| a.get_id() == *id).map(|a| a.clone().id(*sub)))
+        .collect();
+    let cmd = REPEATABLE_SHARED.iter().fold(cmd, |cmd, (id, _)| cmd.mut_arg(*id, |a| a.global(false)));
+    cmd.mut_subcommands(|sc| args.iter().fold(sc, |sc, a| sc.arg(a.clone())))
+}
+
+fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Cli, clap::Error> {
+    let mut cmd = cli_command();
+    let matches = cmd.try_get_matches_from_mut(args)?;
+    let mut cli = Cli::from_arg_matches(&matches).map_err(|e| e.format(&mut cmd))?;
+    if let Some((_, sub)) = matches.subcommand() {
+        let values = |id: &str| sub.get_many::<String>(id).into_iter().flatten().cloned().collect::<Vec<_>>();
+        cli.common.allow_tool.extend(values("allow_tool__sub"));
+        cli.common.deny_tool.extend(values("deny_tool__sub"));
+    }
+    Ok(cli)
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
     match dispatch(cli) {
         Ok(code) => ExitCode::from(code),
         Err((code, message)) => {
@@ -1877,6 +1906,25 @@ fn doctor(common: &Common, live: bool) -> CliResult {
 #[cfg(test)]
 mod input_tests {
     use super::read_message;
+
+    // Review fix: repeatable shared options combine across both positions.
+    #[test]
+    fn repeatable_shared_options_combine_across_positions() {
+        let args = ["oxgraft", "--deny-tool", "bash", "--allow-tool", "read", "run", "--deny-tool", "write", "x"];
+        let cli = super::parse_cli(args.iter().map(Into::into)).unwrap();
+        assert_eq!(cli.common.deny_tool, ["bash", "write"]);
+        assert_eq!(cli.common.allow_tool, ["read"]);
+        let cli = super::parse_cli(["oxgraft", "--deny-tool", "bash"].iter().map(Into::into)).unwrap();
+        assert_eq!(cli.common.deny_tool, ["bash"]);
+        // Every repeatable global option must be handled this way, or a later
+        // occurrence silently replaces an earlier one.
+        use clap::CommandFactory as _;
+        for a in super::Cli::command().get_arguments() {
+            if a.is_global_set() && matches!(a.get_action(), clap::ArgAction::Append) {
+                assert!(super::REPEATABLE_SHARED.iter().any(|(id, _)| a.get_id() == *id), "{}", a.get_id());
+            }
+        }
+    }
 
     #[test]
     fn context_usage_lines() {
