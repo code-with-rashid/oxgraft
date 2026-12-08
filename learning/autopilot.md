@@ -67,13 +67,13 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [x] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys ask (env-var git config such as `GIT_SSH_COMMAND` still out of scope)
 - [x] (264) `approval_resolved` says `decided_by: "user"` when `--yes` answered: no change; docs/headless.md defines `user` as "the approver was asked (with `--yes`, the automatic yes)" and documented filters rely on it. A person-vs-automatic distinction would be a new optional field (protocol is append-only); left for the maintainer
-- [x] Independent review of iterations 312–321: 1 serious, 5 correctness, 4 minor findings (fixes in flight as iterations 325–334):
-  - [ ] (325) sandbox expansion: bare repositories (`proj.git`) aren't spotted by the protected-name walk
-  - [ ] (326) sandbox expansion: an "always" grant is kept when the re-run's sandbox can't be set up, breaking every later bash call
-  - [ ] (327) sandbox expansion: editing the command at the re-run prompt can open a second expansion and keep a grant while saying nothing was kept
-  - [ ] (328) sandbox expansion: persistence locations outside $HOME (WSL Windows profile and Startup, /run/user/<uid>/systemd, /var/home homes)
-  - [ ] (329) sandbox expansion: a checklist file outside the config directory isn't protected
-  - [ ] (330) sandbox expansion: a session-granted directory isn't re-checked when a repository appears in it later
+- [x] Independent review of iterations 312–321: 1 serious, 5 correctness, 4 minor findings (all fixed: 325–334):
+  - [x] (325) sandbox expansion: bare repositories (`proj.git`) aren't spotted by the protected-name walk
+  - [x] (326) sandbox expansion: an "always" grant is kept when the re-run's sandbox can't be set up, breaking every later bash call
+  - [x] (327) sandbox expansion: editing the command at the re-run prompt can open a second expansion and keep a grant while saying nothing was kept
+  - [x] (328) sandbox expansion: persistence locations outside $HOME (WSL Windows profile and Startup, /run/user/<uid>/systemd, /var/home homes)
+  - [x] (329) sandbox expansion: a checklist file outside the config directory isn't protected
+  - [x] (330) sandbox expansion: a session-granted directory isn't re-checked when a repository appears in it later
   - [x] (331) finish checklist sent with one turn left turns a successful run into "reached max turns"
   - [x] (332) finish checklist: an exhausted budget or Ctrl-C after it turns Done into Stopped and leaves a dangling message
   - [x] (333) thinking line erased for the whole request by the "elided older tool outputs" warning
@@ -275,3 +275,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: started Bedrock and Vertex providers (GRAFT-0182/0183, iterations 323–324); independent review of 312–321 running.
 - 2026-12-08: review of 312–321 done (1 serious, 5 correctness, 4 minor); fixes 325–334 started (R20 sandbox expansion, R21 checklist and thinking line).
 - 2026-12-08: review fixes 331–334 merged (checklist needs two turns left and never turns a finished answer into stopped; thinking line survives notices; missing AC tests added). In flight: 325–330.
+- 2026-12-08: review fixes 325–330 merged (git directories by content, grants only when the re-run ran, no nested expansion after an edit, persistence locations outside home refused by class, checklist file protected, grants re-checked before use). All 10 findings of the 312–321 review are fixed.

@@ -175,6 +175,10 @@ renders them (`pnpm site:dev`) and so does GitHub.
   home, `~/Library`, PATH directories, system directories and other users'
   homes; macOS firmlink forms are folded before every check. Behaviour
   change: `~/.cache/<tool>` is no longer offered. The macOS path is untested.
+  A second review (325–334) added: bare repositories are refused by content,
+  a grant is kept only when the re-run ran, persistence locations outside
+  home are refused by class (WSL and Silverblue untested), grants are
+  re-checked before each use, and a new `error_kind` `sandbox_unavailable`.
 
 - **Review of iterations 282–296** found 14 problems; all are fixed
   (297–310). Behaviour changes: writing subagents (trial
