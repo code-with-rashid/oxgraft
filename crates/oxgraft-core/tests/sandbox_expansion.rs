@@ -287,6 +287,7 @@ fn fixed_answers_never_approve_an_expansion() {
 
 // SPEC-0006 AC132: protected and over-broad paths are refused with a reason
 // before anyone is asked.
+#[cfg(unix)] // Unix paths; Windows has no OS sandbox to expand.
 #[test]
 fn unsafe_expansions_are_refused_without_asking() {
     let d = Dirs::new("refused");
