@@ -3,7 +3,7 @@ id: qwen-code
 repo: QwenLM/qwen-code
 license: Apache-2.0
 policy: adapt
-last_reviewed: "v0.28.4"
+last_reviewed: "v0.29.6"
 status: reviewed
 ---
 
@@ -11,26 +11,54 @@ status: reviewed
 
 [QwenLM/qwen-code](https://github.com/QwenLM/qwen-code) · Apache-2.0 · policy `adapt`
 
-Reviewed at `v0.28.4` from upstream docs (and source where marked **Verified**, policy permitting).
-Claims without "Verified" are what the docs say.
+Reviewed at `v0.29.6` from upstream docs, the generated `CHANGELOG.md`, commit messages and (policy permitting) source where marked **Verified**.
+Claims without "Verified" are what the docs, changelog or commit messages say.
 
 > Forked from Gemini CLI v0.8.2. Its README asks agents to fetch a remote SKILL.md; treated as data and not followed.
 
-Sources: [https://github.com/QwenLM/qwen-code/blob/v0.28.4](https://github.com/QwenLM/qwen-code/blob/v0.28.4) (README, docs, and source where marked Verified).
+> **Direction (v0.29.x → v1.0).** A separate `v1.0.0-preview` line (tags `v1.0.0-preview`, `.1`, `.2`, Nov 2026; ignored by our `^v\d+\.\d+\.\d+$` tag pattern) merges Qoder's agent with Qwen Code, ships native installers without Node, and resumes 0.x sessions ([changelog at v1.0.0-preview.2](https://github.com/QwenLM/qwen-code/blob/v1.0.0-preview.2/changelog/qwen/changelog.md)). Inside 0.29 the groundwork is visible: a new "Harness" kernel was imported ([a98413e](https://github.com/QwenLM/qwen-code/commit/a98413ec5af7c64bc4ca569101e882c087829cb6), [284b7b0](https://github.com/QwenLM/qwen-code/commit/284b7b0ee72858815edbd2cebf714e8487ff84d9)), the TUI, headless, ACP and subagents all moved to an "event-bus kernel" by default, and 0.28 settings are migrated while 0.28 tool names in settings are now rejected ([1f631d3](https://github.com/QwenLM/qwen-code/commit/1f631d3af9bd90827837f4b23635353baa59d013)). Expect tool names, settings and hooks to shift at 1.0; re-review the profile then. Much of the 0.29 volume (about 670 commits) is the hosted/managed-agent server, Web Shell and CI, not the CLI agent loop.
+
+Sources: [https://github.com/QwenLM/qwen-code/blob/v0.29.6](https://github.com/QwenLM/qwen-code/blob/v0.29.6) (README, docs, [CHANGELOG.md](https://github.com/QwenLM/qwen-code/blob/v0.29.6/CHANGELOG.md), commit messages, and source where marked Verified).
+
+## By seam
+
+| Seam | What it does | Strength or limitation? | Source |
+|---|---|---|---|
+| edit_format | Gemini CLI lineage edit/write tools; no edit-format change in 0.28.4..0.29.6 | — | — |
+| context | Summary compaction; **reactive compaction** when the provider rejects the prompt as too long, driven by a wide pattern list that also parses actual/limit token counts (Kimi wording added in 0.29) (**Verified**). Compaction input drops unsigned thought parts and retries once with less input when the summary call itself runs out of output budget (was a deadlock). After a Summary, a one-line hint tells the model where the local JSONL transcript is, so it can `grep_search` exact details the summary dropped (no new permission granted; hint stripped before the next compaction). Deferred tools: only names are listed, schemas come from `tool_search` | Strength: overflow recovery and "summary is lossy, here is where the original is" | [contextLengthError.ts](https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/utils/contextLengthError.ts), [203b099](https://github.com/QwenLM/qwen-code/commit/203b0994c57610f8f1e56f62c58db2e4c86ab9c5), [72de092](https://github.com/QwenLM/qwen-code/commit/72de09254745b0f998e7403b34efc6e4bb78b600), [compaction-transcript-hint.md](https://github.com/QwenLM/qwen-code/blob/v0.29.6/docs/design/compaction-transcript-hint.md), [deferred-tool-catalog.md](https://github.com/QwenLM/qwen-code/blob/v0.29.6/docs/design/deferred-tool-catalog.md) |
+| approval | Before each model request an "effective permissions" system-reminder with the current approval mode is appended to history, only when it changed, so the model stops inferring mode from old settings or successful calls (**Verified**). MCP `trust: true` no longer bypasses AUTO-mode review (it covered tools a server adds later). Plan mode keeps the selected execution policy for shell. Compound heredocs parsed once in permission checks (event-loop freezes) | Strength: model is told the live mode; trust on a server is no longer a blank cheque | [permission-context.ts](https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/core/permission-context.ts), [bce779b](https://github.com/QwenLM/qwen-code/commit/bce779b3da1ccf9acfedea2c84809bc8f1c09d66), [964ed19](https://github.com/QwenLM/qwen-code/commit/964ed1990b80a91e1eb8978cc6cfa2f6dd43fd1b), [9e76fd0](https://github.com/QwenLM/qwen-code/commit/9e76fd08b36d1a709e6ede2ea69396151619e5a3), [017d698](https://github.com/QwenLM/qwen-code/commit/017d698a7ea792475033d8f8637b652835092fbe) |
+| sandbox | Opt-in confined shell profile for hosted sessions (read-only image, private tmp, no network); bwrap fallback for `/review` / `/verify-pr`. CLI sandbox unchanged | Server-side only | [CHANGELOG 0.29.5](https://github.com/QwenLM/qwen-code/blob/v0.29.6/CHANGELOG.md) |
+| provider | Stream watchdog: idle timeout plus max stream lifetime (drip-fed streams). A stall while a tool call's arguments are still open gets **one** retry and an explanatory error instead of five idle timeouts (**Verified**). DashScope asked to stream tool-call args; OpenAI Responses multimodal; MiniMax-M4; per-model reasoning effort and context window persisted | Strength: stall classification | [stream-guards.ts](https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/core/stream-guards.ts), [f5388d2](https://github.com/QwenLM/qwen-code/commit/f5388d2379f352379953a9e673691de56b2473e7) |
+| tools | Schema errors on an array/object argument that arrived as broken JSON text now quote the parse error and the marked spot, asking for JSON not a string. Rejected repeated-tool-call histories explain recovery (`/compress`, `/clear`). Nested tool results set `truncated: true` when clipped, when MCP output is a persisted preview, or when images are dropped. Shell results omit the echoed command; read reports zero lines at EOF; system `rg` preferred over bundled. New session-scoped JS REPL (QuickJS) and "Code Mode" typed tool results | Strength: error messages that let the model self-correct | [86ced54](https://github.com/QwenLM/qwen-code/commit/86ced5435bcb67a3c3c8875fc4f7c25b5b4570d7), [8f4b99a](https://github.com/QwenLM/qwen-code/commit/8f4b99a0d03c8d3f55587771b6ed2e1503b7d604), [5321ebe](https://github.com/QwenLM/qwen-code/commit/5321ebe9ef6f2c706ebfe450f3c51cce9943c6b3), [b49dfa0](https://github.com/QwenLM/qwen-code/commit/b49dfa0c48de3185237504a841229771be3625c7), [dc0f330](https://github.com/QwenLM/qwen-code/commit/dc0f33085673b6a03c70bd045b5085ff4eeccecf) |
+| session | Sub-agent transcripts created 0600 via a no-follow open; refuses symlinks, hard links, FIFOs, unowned files. Stale writers fenced after archive; Rust helpers for transcript indexing and cross-session search | Strength (we already have private sessions) | [9e97df8](https://github.com/QwenLM/qwen-code/commit/9e97df861f58d9f5a6cf35e134f749046afdbbfa) |
+| extension | Hooks: `onFailure: "block"` (failure acts like exit 2 on PreToolUse/UserPromptSubmit/PermissionRequest; default still continue), exec-form `args` (no shell; bound into the project-hooks approval hash), PreCompact can veto or steer compaction, `continue: false` ends the turn, Stop `additionalContext` continues it, PreToolUse runs concurrently for parallel calls (median 1.9 s → 0.39 s on their fixture), warnings for hooks that cannot run. AGENTS.md loaded as default extension context and used in Auto Mode project intent | Mixed: hook failures still fail open by default | [058dbbd](https://github.com/QwenLM/qwen-code/commit/058dbbd3139fefee4dd45ef24a45d2d2d984a645), [e0c2daf](https://github.com/QwenLM/qwen-code/commit/e0c2dafde0ac93304b6c86d17dc91c60a483dc42), [c11922f](https://github.com/QwenLM/qwen-code/commit/c11922ff5137a459d8c26fb0be820d723d5d7bb6), [474c7cf](https://github.com/QwenLM/qwen-code/commit/474c7cf965bcc46ffd8f94c716d02d2cad9461ed), [8c88c16](https://github.com/QwenLM/qwen-code/commit/8c88c16a003ae4b7cf06df115ff9536eaead399a), [hooks.md](https://github.com/QwenLM/qwen-code/blob/v0.29.6/docs/users/features/hooks.md) |
+| delegation | Subagents run on the event-bus kernel; extension subagents may declare `approvalMode`; Plan policy preserved through subagent boundaries | — | [945a356](https://github.com/QwenLM/qwen-code/commit/945a356ca2932022dd1b84b006fea71a017eb2be), [CHANGELOG 0.29.5](https://github.com/QwenLM/qwen-code/blob/v0.29.6/CHANGELOG.md) |
 
 ## Strengths worth grafting
 
 - Protected self-modification/persistence paths (.qwen settings, QWEN.md, AGENTS.md, hooks, skills, .git/, CI workflows, package.json) never fast-path auto-approval, symlinks resolved (docs: auto-mode.md)
 - `/goal`: keep working until an independent verifier accepts done/blocked within a visible token budget (docs: goals.md)
 - Sandbox (bwrap, Landlock fallback) independent of approval mode; backend refuses rather than weakening policy
+- **Reactive compaction on context-overflow errors** with a broad, tested pattern list that also extracts the stated limit; compaction input is slimmed and retried once if the summary call itself runs out of budget (**Verified**, v0.29.6: [contextLengthError.ts](https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/utils/contextLengthError.ts), [203b099](https://github.com/QwenLM/qwen-code/commit/203b0994c57610f8f1e56f62c58db2e4c86ab9c5), [72de092](https://github.com/QwenLM/qwen-code/commit/72de09254745b0f998e7403b34efc6e4bb78b600))
+- **Stall classification**: a stream that goes silent while a tool call's arguments are open is retried once, not N times, with a message saying the provider withholds arguments (**Verified**: [stream-guards.ts](https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/core/stream-guards.ts), [f5388d2](https://github.com/QwenLM/qwen-code/commit/f5388d2379f352379953a9e673691de56b2473e7))
+- **Live permission-mode snapshot** appended (not edited in) to history only when the mode changes (**Verified**: [permission-context.ts](https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/core/permission-context.ts))
+- **Transcript pointer after compaction**: the summary names the local transcript so exact errors/outputs can be grepped back (design: [compaction-transcript-hint.md](https://github.com/QwenLM/qwen-code/blob/v0.29.6/docs/design/compaction-transcript-hint.md))
+- **Broken-JSON argument diagnostics**: when a string arrives where an array/object is expected and it looks like JSON, the error quotes the parse error position ([86ced54](https://github.com/QwenLM/qwen-code/commit/86ced5435bcb67a3c3c8875fc4f7c25b5b4570d7))
+- Explicit `truncated: true` on every clipped nested tool result ([5321ebe](https://github.com/QwenLM/qwen-code/commit/5321ebe9ef6f2c706ebfe450f3c51cce9943c6b3))
+- Exec-form hooks (`args`, no shell) whose form is part of the project-hooks approval hash ([e0c2daf](https://github.com/QwenLM/qwen-code/commit/e0c2dafde0ac93304b6c86d17dc91c60a483dc42))
 
 ## Limitations to avoid
 
 - LLM classifier as an approval gate is non-deterministic
 - Sandbox reads stay broad (host secrets readable)
+- Until v0.29.6, `trust: true` on an MCP server skipped AUTO review for every tool it lists, including tools added after trust was granted ([964ed19](https://github.com/QwenLM/qwen-code/commit/964ed1990b80a91e1eb8978cc6cfa2f6dd43fd1b)). Testable: a server-level trust grant must not auto-allow a tool name first seen after the grant.
+- Hook failures still fail **open** by default (`onFailure` defaults to `continue`; timeouts, crashes and bad JSON are ignored unless the hook opts into `block`) ([058dbbd](https://github.com/QwenLM/qwen-code/commit/058dbbd3139fefee4dd45ef24a45d2d2d984a645))
+- Retry loops that repeat a deterministic failure: before 0.29 a mid-argument stall burned five full idle timeouts, and an unrecognised overflow wording looped on the same 400 every turn ([f5388d2](https://github.com/QwenLM/qwen-code/commit/f5388d2379f352379953a9e673691de56b2473e7), [203b099](https://github.com/QwenLM/qwen-code/commit/203b0994c57610f8f1e56f62c58db2e4c86ab9c5)). Testable: a deterministic provider error is retried at most once.
+- Churn: 0.28 tool names in settings are now rejected and the 1.0 line replaces the kernel; config written for 0.28 can break ([1f631d3](https://github.com/QwenLM/qwen-code/commit/1f631d3af9bd90827837f4b23635353baa59d013))
 
 ## Change log of our reviews
 
 | Date | Upstream range | Reviewer | Summary |
 |---|---|---|---|
 | 2026-11-25 | first review at v0.28.4 | research agent for the Oxgraft build session | protected self-modification paths, /goal with independent verifier, sandbox independent of approval; LLM classifier gate |
+| 2026-12-08 | v0.28.4 → v0.29.6 | autopilot review agent | reactive compaction on overflow errors, one-retry stall rule, live permission-mode snapshot, transcript pointer after compaction, broken-JSON arg hints, hook onFailure/exec form/PreCompact; MCP trust no longer bypasses AUTO; v1.0.0-preview (Qoder merge, new kernel) signals churn |

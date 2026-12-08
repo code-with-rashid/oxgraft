@@ -13,6 +13,7 @@
 # tag_pattern: optional regex for repos that tag several products; the newest
 # matching tag (by version order) counts as the latest release.
 # Licenses verified via the GitHub API on 2026-11-24; re-check on each review.
+# Catch-up review of 13 harnesses on 2026-12-08 (autopilot, see learning/autopilot.md).
 
 [[harness]]
 id = "codex"
@@ -21,7 +22,7 @@ repo = "openai/codex"
 license = "Apache-2.0"
 language = "Rust"
 policy = "adapt"
-last_reviewed = "rust-v0.172.0"
+last_reviewed = "rust-v0.174.0"
 tag_pattern = "^rust-v\\d+\\.\\d+\\.\\d+$"
 focus = ["sandbox", "approval", "edit_format"]
 
@@ -32,7 +33,7 @@ repo = "aaif-goose/goose"
 license = "Apache-2.0"
 language = "Rust"
 policy = "adapt"
-last_reviewed = "v1.61.0"
+last_reviewed = "v1.62.0"
 focus = ["mcp", "recipes", "extensions"]
 
 [[harness]]
@@ -42,7 +43,7 @@ repo = "anomalyco/opencode"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v1.19.6"
+last_reviewed = "v2.4.6"
 tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["approval", "sessions", "server_api"]
 
@@ -53,7 +54,7 @@ repo = "anthropics/claude-code"
 license = "proprietary"
 language = "TypeScript"
 policy = "reference"
-last_reviewed = "v2.1.332"
+last_reviewed = "v2.1.339"
 focus = ["context", "skills", "hooks", "subagents"]
 notes = "The public repo holds issues, plugins and the changelog, not the source."
 
@@ -64,7 +65,7 @@ repo = "google-gemini/gemini-cli"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.71.1"
+last_reviewed = "v0.72.1"
 focus = ["context", "tools"]
 
 [[harness]]
@@ -74,7 +75,7 @@ repo = "earendil-works/pi"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v1.6.0"
+last_reviewed = "v1.8.0"
 focus = ["minimal_tools", "sessions", "compaction"]
 
 [[harness]]
@@ -84,7 +85,7 @@ repo = "deepseek-ai/deepseek-harness"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "dsh-v0.2.3-alpha.2"
+last_reviewed = "dsh-v0.2.3-alpha.4"
 tag_pattern = "^dsh-v\\d+\\.\\d+\\.\\d+(-(alpha|beta|rc)\\.\\d+)?$"
 focus = ["plugins", "event_log", "profiles"]
 
@@ -95,7 +96,7 @@ repo = "Aider-AI/aider"
 license = "Apache-2.0"
 language = "Python"
 policy = "adapt"
-last_reviewed = "v0.86.0"
+last_reviewed = "v0.86.2"
 focus = ["edit_format", "context", "git"]
 
 [[harness]]
@@ -105,7 +106,7 @@ repo = "cline/cline"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v4.1.27"
+last_reviewed = "v4.1.28"
 focus = ["checkpoints", "approval", "headless"]
 
 [[harness]]
@@ -115,7 +116,7 @@ repo = "Kilo-Org/kilocode"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v7.8.32"
+last_reviewed = "v7.8.44"
 focus = ["modes", "orchestration"]
 
 [[harness]]
@@ -149,7 +150,7 @@ repo = "QwenLM/qwen-code"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.28.4"
+last_reviewed = "v0.29.6"
 tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["context", "tools"]
 
@@ -160,7 +161,7 @@ repo = "OpenHands/OpenHands"
 license = "MIT"
 language = "Python"
 policy = "adapt"
-last_reviewed = "v1.45.0"
+last_reviewed = "v1.50.0"
 focus = ["sandbox", "remote_workspace", "events"]
 notes = "Agent core lives in OpenHands/software-agent-sdk (MIT, Python)."
 
@@ -192,7 +193,7 @@ license = "FSL-1.1-MIT"
 spdx = "NOASSERTION"   # what the GitHub API reports for this license
 language = "Go"
 policy = "clean-room"
-last_reviewed = "v0.102.0"
+last_reviewed = "v0.105.0"
 focus = ["tui", "lsp"]
 notes = "FSL-1.1-MIT: source-available; Competing Use excluded, so clean-room only. Each version becomes MIT two years after release."
 
