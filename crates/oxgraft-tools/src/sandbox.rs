@@ -327,11 +327,13 @@ mod tests {
         let ws = temp_ws("ro-seatbelt");
         let ro = read_only_paths(&writable_roots(&ws, &[]));
         let profile = seatbelt_profile(&ws, &[], &ro, false);
+        // Paths appear quoted as in the profile (backslashes doubled on Windows).
+        let subpath = |p: PathBuf| format!("(subpath \"{}\")", p.display().to_string().replace('\\', "\\\\"));
         let allow = profile.find("(allow file-write*").unwrap();
-        let deny_git = profile.find(&format!("(subpath \"{}\")", ws.join(".git").display())).unwrap();
+        let deny_git = profile.find(&subpath(ws.join(".git"))).unwrap();
         assert!(allow < deny_git, "{profile}");
         assert!(profile[allow..].contains("(deny file-write* (subpath"), "{profile}");
-        assert!(profile.contains(&format!("(subpath \"{}\")", ws.join(".claude").display())));
+        assert!(profile.contains(&subpath(ws.join(".claude"))));
         let _ = std::fs::remove_dir_all(&ws);
     }
 
