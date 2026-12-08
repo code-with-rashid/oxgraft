@@ -97,6 +97,182 @@ pub(super) fn dequote(part: &str) -> Option<(String, bool)> {
     Some((toks.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" "), quoted))
 }
 
+/// A `git` call read past its global options (review fix 263).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct GitCall {
+    /// `git SUBCOMMAND ARGS…` without the global options (`git -C d push` → `git push`),
+    /// or `None` when no global option was given.
+    pub plain: Option<String>,
+    /// After an unknown leading option, `git W…` for every later start word: any
+    /// of them could be the subcommand.
+    pub unknown: Vec<String>,
+    /// Program-running config (`-c core.pager=…`, `-c alias.x=…`): its value as a
+    /// shell script, or `None` when it can't be read (`--config-env`, no value).
+    pub programs: Vec<Option<String>>,
+    /// `-c alias.x=push`: a non-`!` alias runs `git VALUE`.
+    pub aliases: Vec<String>,
+}
+
+/// Global options that take a value (`-C dir`, `--git-dir=d`, `--git-dir d`).
+const GIT_VALUE_OPTIONS: &[&str] = &[
+    "-c",
+    "-C",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--exec-path",
+    "--config-env",
+    "--super-prefix",
+    "--list-cmds",
+    "--attr-source",
+];
+/// Global options that are flags.
+const GIT_FLAGS: &[&str] = &[
+    "-p",
+    "-P",
+    "--paginate",
+    "--no-pager",
+    "--bare",
+    "--no-replace-objects",
+    "--no-lazy-fetch",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+    "--no-optional-locks",
+    "--no-advice",
+    "--html-path",
+    "--man-path",
+    "--info-path",
+    "--version",
+    "--help",
+    "-v",
+    "-h",
+];
+
+/// Config keys whose value names a program or command git runs (or a file of
+/// such config): `alias.*`, `core.pager`, `core.sshCommand`, `diff.*.textconv`,
+/// `filter.*`, `credential.helper`, `gpg.program`, `include.path` … Matched
+/// broadly and case-insensitively, as git reads keys.
+pub(super) fn git_key_runs_programs(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    const SECTIONS: &[&str] = &[
+        "alias.",
+        "include",
+        "filter.",
+        "pager.",
+        "credential",
+        "gpg.",
+        "submodule.",
+        "sendemail.",
+        "instaweb.",
+        "browser.",
+        "web.",
+        "man.",
+        "merge.",
+        "mergetool.",
+        "diff.",
+        "difftool.",
+        "remote.",
+        "protocol.",
+        "url.",
+        "uploadpack.",
+        "hook.",
+        "sequence.",
+        "interactive.",
+        "core.pager",
+        "core.editor",
+        "core.sshcommand",
+        "core.fsmonitor",
+        "core.hookspath",
+        "core.askpass",
+        "core.gitproxy",
+    ];
+    const ENDINGS: &[&str] =
+        &["pager", "command", "editor", "program", "helper", "cmd", "textconv", "driver", "path", "hook", "proxy"];
+    SECTIONS.iter().any(|s| k.starts_with(s)) || ENDINGS.iter().any(|e| k.ends_with(e))
+}
+
+/// Read `part` as a `git` call past its global options (`git -c k=v -C dir
+/// --no-pager push`): `None` when its command word isn't `git` or the quotes don't
+/// close. Leading assignments, redirections and wrappers are seen through by the
+/// caller ([`unwrap`]), which re-reads their payload.
+pub(super) fn git_call(part: &str) -> Option<GitCall> {
+    let toks = tokens(part)?;
+    if program(&toks.first()?.value) != "git" {
+        return None;
+    }
+    let words: Vec<&str> = toks.iter().map(|t| t.value.as_str()).collect();
+    let mut call = GitCall::default();
+    let config = |key_value: &str, from_env: bool, call: &mut GitCall| {
+        let (key, value) = match key_value.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (key_value, None),
+        };
+        if !git_key_runs_programs(key) {
+            return;
+        }
+        let value = if from_env { None } else { value };
+        if key.to_ascii_lowercase().starts_with("alias.")
+            && let Some(v) = value
+            && !v.starts_with('!')
+        {
+            call.aliases.push(format!("git {v}"));
+        }
+        call.programs.push(value.map(|v| v.strip_prefix('!').unwrap_or(v).to_string()));
+    };
+    let mut i = 1;
+    while let Some(&w) = words.get(i) {
+        if !w.starts_with('-') || w == "-" {
+            break;
+        }
+        if w == "--" {
+            i += 1;
+            break;
+        }
+        let (name, attached) = match w.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v)),
+            _ => (w, None),
+        };
+        // `--exec-path`, `--super-prefix` and `--list-cmds` take a value only after `=`.
+        let eq_only = matches!(name, "--exec-path" | "--super-prefix" | "--list-cmds");
+        if eq_only && attached.is_none() {
+            i += 1;
+        } else if GIT_VALUE_OPTIONS.contains(&name) {
+            let value = match attached {
+                Some(v) => v,
+                None => {
+                    i += 1;
+                    words.get(i).copied().unwrap_or("")
+                }
+            };
+            match name {
+                "-c" => config(value, false, &mut call),
+                // `--config-env=key=ENVVAR`: the value is only known when it runs.
+                "--config-env" => config(value, true, &mut call),
+                // Subcommands are looked up in this directory.
+                "--exec-path" => call.programs.push(None),
+                _ => {}
+            }
+            i += 1;
+        } else if GIT_FLAGS.contains(&name) && attached.is_none() {
+            i += 1;
+        } else {
+            // Unknown: it may take a value, so any later word may be the subcommand.
+            call.unknown = (i + 1..=words.len()).map(|k| once_git(&words[k..])).collect();
+            break;
+        }
+    }
+    if i > 1 {
+        call.plain = Some(once_git(&words[i.min(words.len())..]));
+    }
+    Some(call)
+}
+
+fn once_git(rest: &[&str]) -> String {
+    if rest.is_empty() { "git".to_string() } else { format!("git {}", rest.join(" ")) }
+}
+
 /// Split a command line into simple commands on `;`, newlines, `&&`, `||`, `|` and a
 /// lone `&` (not the `&` of `2>&1`, `<&3` or `&> f`), honouring quotes (unlike [`super::split_command`], which splits more eagerly).
 pub fn split_quoted(command: &str) -> Vec<&str> {
@@ -1124,6 +1300,38 @@ mod tests {
         for cmd in ["env -Z git push", "sudo -Q git push", "xargs -y git push", "timeout --bogus 5 git push", "nice -n"]
         {
             assert_eq!(unwrap(cmd), Unwrapped::Opaque, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn git_calls_are_read_past_global_options() {
+        // Review fix 263, SPEC-0006 AC51-AC53.
+        let plain = |s: &str| git_call(s).and_then(|c| c.plain);
+        assert_eq!(plain("git -c a=b -C 'my dir' --no-pager push -f").as_deref(), Some("git push -f"));
+        assert_eq!(plain("git --git-dir=.git --work-tree . status").as_deref(), Some("git status"));
+        assert_eq!(plain("git --exec-path push").as_deref(), Some("git push"), "bare --exec-path takes no value");
+        assert_eq!(plain("git -C").as_deref(), Some("git"));
+        assert_eq!(plain("git push"), None, "no global options");
+        assert!(git_call("gitk -C . push").is_none());
+        assert!(git_call("echo git -C . push").is_none());
+        let c = git_call("git --frob x push").unwrap();
+        assert_eq!(c.unknown, vec!["git x push", "git push", "git"]);
+        let c = git_call("git -c alias.p=push -c alias.q='!sh x' --config-env=core.pager=P -c user.name=n p").unwrap();
+        assert_eq!(c.aliases, vec!["git push"]);
+        assert_eq!(c.programs, vec![Some("push".to_string()), Some("sh x".to_string()), None]);
+        for key in [
+            "alias.x",
+            "core.pager",
+            "pager.log",
+            "core.sshCommand",
+            "diff.x.textconv",
+            "filter.a.clean",
+            "gpg.program",
+        ] {
+            assert!(git_key_runs_programs(key), "{key}");
+        }
+        for key in ["user.name", "color.ui", "core.autocrlf", "init.defaultBranch"] {
+            assert!(!git_key_runs_programs(key), "{key}");
         }
     }
 

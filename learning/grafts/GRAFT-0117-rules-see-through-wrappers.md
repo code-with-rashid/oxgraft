@@ -120,3 +120,19 @@ it is a code-evaluating wrapper (its operand is a script: expansions make it
 uninspectable; an unknown option is opaque) and gives no "always" key; the
 network rail reads it too. SPEC-0006 AC50, test
 `deny_rules_see_through_quote_removal_escapes_and_trap`.
+
+## Review fix (iteration 263)
+
+git's global options sit between `git` and its subcommand, so a deny on
+`git push*` missed `git -c x=y push`, `git -C . push`, `git --git-dir=.git push`,
+`git --no-pager push`, `git -P push`, `git --work-tree . push`. Each `git` part
+is now also matched with its global options removed (separate and `--opt=value`
+forms). After an unknown leading option every later word is tried as the
+subcommand (deny if any view matches; at least `ask` when a `git` deny rule
+exists). Program-running config (`-c alias.*`, `core.pager`, `core.sshCommand`,
+`diff.*.textconv`, `filter.*`, `credential.helper`, `gpg.program` … and
+`--config-env`, `--exec-path=`) is at least `ask`; its value is checked as a
+script and an unreadable one is denied when shell deny rules exist. Git calls
+with global options give no "always" key. SPEC-0006 AC51-AC53, tests
+`deny_rules_see_past_git_global_options`, `git_calls_are_read_past_global_options`,
+`always_for_web_fetch_is_per_host`.

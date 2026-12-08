@@ -181,3 +181,21 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   tool definitions plus 2,000 tokens of headroom is ignored for the run, with
   one warning naming the smallest useful value, and compaction falls back to
   80% of the context window instead of compacting every turn.
+- **AC51** Shell rules also match a `git` call with its global options removed
+  (`-c k=v`, `-C dir`, `--git-dir[=]d`, `--work-tree[=]d`, `--namespace`,
+  `--config-env`, `--no-pager`, `-P`, `-p`, `--bare`, the pathspec flags …),
+  so `git -c x=y -C dir --no-pager push` is denied by a deny on `git push*`,
+  directly, behind wrappers and inside substitutions.
+- **AC52** After an unknown option before the subcommand (`git --frob x push`),
+  every later word is tried as the subcommand: a deny rule matching any of
+  those views denies, and with any shell deny rule starting with `git` the
+  call is at least `ask`.
+- **AC53** Config that makes git run a program (`-c`/`--config-env` with a key
+  such as `alias.*`, `core.pager`, `pager.*`, `core.sshCommand`,
+  `core.editor`, `core.fsmonitor`, `core.hooksPath`, `diff.*.textconv`,
+  `filter.*`, `credential.*`, `gpg.*`, `sequence.editor`, `include.path`,
+  matched case-insensitively), and `--exec-path=DIR`, is at least `ask`. The
+  value is checked as a shell script (a non-`!` alias as `git VALUE`); a value
+  that can't be read (`--config-env`, `--exec-path`, an expansion) is denied
+  when any shell deny rule exists. A `git` call with global options gives no
+  "always" key.

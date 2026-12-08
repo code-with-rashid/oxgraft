@@ -1173,6 +1173,12 @@ fn always_for_web_fetch_is_per_host() {
         "while true; do git push; done",
         // Review fix 251 (SPEC-0006 AC50): `trap` evaluates its operand like `eval`.
         "trap reboot EXIT",
+        // Review fix 263 (SPEC-0006 AC53): git global options give no key.
+        "git --no-pager log",
+        "git -P log",
+        "git --git-dir=.git status",
+        "git -c core.pager=less log",
+        "git --config-env=core.pager=P log",
     ] {
         assert!(always_keys("bash", keyless).is_empty(), "{keyless}");
     }

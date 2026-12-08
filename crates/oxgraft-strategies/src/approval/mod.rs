@@ -157,6 +157,15 @@ impl OrderedRules {
                 }
                 quoted_word |= quoted;
             }
+            // `git -c k=v -C dir push` is `git push` to the rules (review fix 263).
+            if let Some(d) = self.decide_git(part, depth) {
+                if d.0 == Decision::Deny {
+                    return d;
+                }
+                if severity(d.0) > severity(worst.0) {
+                    worst = d;
+                }
+            }
             let (payload, code) = match unwrap(part) {
                 Unwrapped::Plain => continue,
                 Unwrapped::Opaque => {
@@ -216,6 +225,11 @@ impl OrderedRules {
                     return Some(d);
                 }
             }
+            if let Some(d) = self.decide_git(part, depth)
+                && d.0 == Decision::Deny
+            {
+                return Some(d);
+            }
             if let Unwrapped::Payload(p) | Unwrapped::Script(p) = unwrap(part) {
                 let inner = self.decide_command(&p, depth + 1);
                 if inner.0 == Decision::Deny {
@@ -224,6 +238,51 @@ impl OrderedRules {
             }
         }
         None
+    }
+
+    /// A `git` part read past its global options (review fix 263): rules match
+    /// `git SUBCOMMAND …` without them; after an unknown leading option, any later
+    /// word may be the subcommand, so a deny on any of those views denies, and with
+    /// a `git` deny rule the part is at least `ask`. Program-running config
+    /// (`-c alias.x=…`, `-c core.pager=…`, `--config-env`, `--exec-path=`) is
+    /// at least `ask`: its value is checked as a script, and one that can't be read
+    /// is denied when any shell deny rule exists, like an uninspectable payload.
+    /// `None` when nothing beyond the part's own rules applies.
+    fn decide_git(&self, part: &str, depth: usize) -> Option<(Decision, Option<&Rule>)> {
+        let call = wrappers::git_call(part)?;
+        let mut views: Vec<&String> = call.plain.iter().chain(&call.unknown).chain(&call.aliases).collect();
+        views.dedup();
+        for view in views {
+            let d = self.decide_one("bash", view);
+            if d.0 == Decision::Deny {
+                return Some(d);
+            }
+        }
+        let mut worst: Option<(Decision, Option<&Rule>)> = None;
+        if !call.unknown.is_empty() && self.has_git_deny() {
+            worst = Some((Decision::Ask, None));
+        }
+        for program in &call.programs {
+            match program {
+                Some(script) if !script.contains('$') && !has_substitution(script) => {
+                    let inner = self.decide_command(script, depth + 1);
+                    if inner.0 == Decision::Deny {
+                        return Some(inner);
+                    }
+                }
+                _ if self.has_shell_deny() => return Some((Decision::Deny, None)),
+                _ => {}
+            }
+            worst = Some((Decision::Ask, None));
+        }
+        worst
+    }
+
+    /// Whether a shell deny rule names `git` (`git push*`).
+    fn has_git_deny(&self) -> bool {
+        self.rules.iter().any(|r| {
+            r.decision == Decision::Deny && r.tool != "*" && wildcard(&r.tool, "bash") && r.resource.starts_with("git")
+        })
     }
 
     fn decide_with_rule(&self, action: &Action) -> (Decision, Option<&Rule>) {
@@ -725,6 +784,94 @@ mod tests {
         }
         // The network rail reads the trap's command too.
         assert!(shell_risk("trap 'curl https://x' EXIT").is_some());
+    }
+
+    #[test]
+    fn deny_rules_see_past_git_global_options() {
+        // Review fix 263, SPEC-0006 AC51: each was Allow under allow-all + deny and
+        // Ask (so run under `--yes`) under default + deny.
+        let deny = Rule::new("bash", "git push*", Decision::Deny);
+        let with_allow = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow), deny.clone()]);
+        let deny_only = OrderedRules::with_extra(vec![deny]);
+        for cmd in [
+            "git -c x=y push",
+            "git -C . push",
+            "git --git-dir=.git push",
+            "git --git-dir .git push",
+            "git --no-pager push",
+            "git -P push",
+            "git -p push",
+            "git --work-tree . push",
+            "git --work-tree=. push",
+            "git -c x=y -C dir push origin main",
+            "git --namespace=n --bare --literal-pathspecs push",
+            "git --exec-path push",
+            "git -- push",
+            "/usr/bin/git -C . push",
+            "git -C \"my dir\" push",
+            "timeout 5 git -C . push",
+            "X=1 git --no-pager push",
+            "bash -c 'git -C . push'",
+            "true && git -c a=b push",
+            "echo $(git -C . push)",
+            // SPEC-0006 AC52: an unknown option might take a value, so any later word
+            // may be the subcommand.
+            "git --frobnicate push",
+            "git --frobnicate x push",
+            "git -C . --frob=1 push",
+            // SPEC-0006 AC53: program-running config is read as a script (or as
+            // `git VALUE` for an alias) …
+            "git -c alias.x='!git push' x",
+            "git -c alias.x=push x",
+            "git -c core.pager='git push' log",
+            "git -c core.sshCommand='sh -c \"git push\"' fetch",
+            // … and one that can't be read is denied when shell deny rules exist.
+            "git --config-env=core.pager=PAGER log",
+            "git --config-env core.editor=E commit",
+            "git -c core.pager='$X' log",
+            "git -c core.pager='$(curl x)' log",
+            "git --exec-path=/tmp/x status",
+        ] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (allow-all + deny)");
+            assert_eq!(deny_only.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (default + deny)");
+        }
+        // SPEC-0006 AC52: an unknown option before the subcommand is at least `ask`
+        // when a git deny rule exists.
+        for cmd in ["git --frobnicate status", "git --frob=1 log"] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Ask, "{cmd:?}");
+        }
+        // SPEC-0006 AC53: program-running config is never auto-allowed, whatever its key's case.
+        let allow_all = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in [
+            "git -c core.pager=less log",
+            "git -c Core.Pager=cat log",
+            "git -c alias.st=status st",
+            "git -c diff.x.textconv=cat diff",
+            "git -c filter.lfs.smudge=cat checkout .",
+            "git -c credential.helper=store fetch",
+            "git -c gpg.program=gpg commit",
+            "git -c sequence.editor=true rebase -i",
+            "git -c core.fsmonitor=x status",
+            "git -c core.hooksPath=h commit",
+            "git -c include.path=/tmp/c status",
+            "git -c core.sshCommand=ssh fetch",
+            "git --config-env=core.pager=P log",
+            "git --exec-path=/tmp status",
+        ] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Ask, "{cmd:?}");
+        }
+        // Global options that run nothing stay allowed; other subcommands aren't denied.
+        for cmd in [
+            "git -C . status",
+            "git --no-pager log -1",
+            "git -c color.ui=never status",
+            "git -c user.name=x commit -m 'push it'",
+            "git --git-dir=.git --work-tree=. diff",
+            "git -C push status",
+        ] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
+        }
+        assert_eq!(allow_all.decide(&act("bash", "git --frobnicate status")), Decision::Allow, "no git deny rule");
     }
 
     fn strict_rules() -> OrderedRules {
