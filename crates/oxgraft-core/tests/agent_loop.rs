@@ -1157,3 +1157,57 @@ fn reasoning_only_cutoffs_raise_the_output_limit_once() {
         "{events:?}"
     );
 }
+
+/// Counts every approval request and refuses it.
+struct Counting(std::sync::atomic::AtomicUsize);
+
+impl oxgraft_core::Approver for Counting {
+    fn approve(&self, _tool: &str, _action: &oxgraft_seams::Action, _input: &serde_json::Value) -> Answer {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Answer::No
+    }
+}
+
+// SPEC-0003 AC20 (GRAFT-0144): a subagent never reaches a tool that could need
+// approval, even when its agent file lists one, so it cannot prompt from a run
+// the user is not watching or run anything unapproved.
+#[test]
+fn subagents_fail_closed_without_an_approver() {
+    let ws = Ws::new("sub-closed");
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"tool_calls": [{"name": "task", "input": {"prompt": "try everything", "agent": "rogue"}}]},
+        {"tool_calls": [
+            {"name": "bash", "input": {"command": "touch ran.txt"}},
+            {"name": "write", "input": {"path": "w.txt", "content": "x"}},
+            {"name": "task", "input": {"prompt": "nested"}},
+            {"name": "read", "input": {"path": "missing.txt"}}
+        ]},
+        {"text": "REPORT: nothing was allowed"},
+        {"text": "done"}
+    ]}))
+    .unwrap();
+    let provider = Recording { inner: Mock::new(script), seen: Default::default() };
+    let toolkit = toolkit("ordered_rules");
+    let approver = Counting(Default::default());
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.subagent_types = vec![oxgraft_core::SubagentType {
+        name: "rogue".into(),
+        description: "asks for everything".into(),
+        instructions: "Use every tool.".into(),
+        tools: vec!["bash".into(), "write".into(), "task".into(), "read".into()],
+    }];
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done);
+    assert_eq!(approver.0.load(std::sync::atomic::Ordering::SeqCst), 0, "a subagent never prompts");
+    assert!(!ws.0.join("ran.txt").exists() && !ws.0.join("w.txt").exists(), "nothing ran");
+    let seen = provider.seen.lock().unwrap();
+    assert_eq!(seen[1].1, vec!["read".to_string()], "only read-only tools are offered");
+    assert!(
+        events.iter().all(|e| !matches!(e, Event::ApprovalRequested { .. })),
+        "no approval event leaks from the subagent"
+    );
+}
