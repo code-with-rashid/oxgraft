@@ -240,7 +240,17 @@ pub fn parse_response(provider: &str, v: &Value) -> Result<Completion, ProviderE
             });
         }
     }
-    let stop = match choice.get("finish_reason").and_then(Value::as_str) {
+    let finish = choice.get("finish_reason").and_then(Value::as_str);
+    // Gateways report an upstream failure as finish_reason "error" (GRAFT-0132,
+    // after pi): with nothing produced, it is a transient failure worth a retry.
+    if matches!(finish, Some("error" | "network_error")) && content.is_empty() {
+        return Err(ProviderError::new(
+            provider,
+            ErrorKind::Transient,
+            "the stream ended with finish_reason \"error\"",
+        ));
+    }
+    let stop = match finish {
         _ if has_calls => StopReason::ToolUse,
         Some("stop") | None => StopReason::EndTurn,
         Some("tool_calls") | Some("function_call") => StopReason::ToolUse,
@@ -249,7 +259,17 @@ pub fn parse_response(provider: &str, v: &Value) -> Result<Completion, ProviderE
         Some(other) => StopReason::Other(other.to_string()),
     };
     let n = |p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0);
-    let usage = Usage { input_tokens: n("/usage/prompt_tokens"), output_tokens: n("/usage/completion_tokens") };
+    let (prompt, completion) = (n("/usage/prompt_tokens"), n("/usage/completion_tokens"));
+    // Some gateways count reasoning outside completion_tokens (GRAFT-0132, after
+    // goose): when prompt + completion + reasoning == total, add it back.
+    let reasoning = n("/usage/completion_tokens_details/reasoning_tokens").max(n("/usage/reasoning_tokens"));
+    let total = n("/usage/total_tokens");
+    let output = if reasoning > 0 && total > 0 && prompt + completion + reasoning == total {
+        completion + reasoning
+    } else {
+        completion
+    };
+    let usage = Usage { input_tokens: prompt, output_tokens: output };
     Ok(Completion { content, stop, usage })
 }
 
@@ -519,5 +539,30 @@ mod tests {
         let c = state.finish("x").unwrap();
         assert_eq!(c.content.len(), 2, "{:?}", c.content);
         assert_eq!(c.content[1], Block::ToolUse { id: "b".into(), name: "read".into(), input: json!({"path": "x"}) });
+    }
+
+    // GRAFT-0132: finish_reason "error" with nothing produced is retried.
+    #[test]
+    fn finish_reason_error_is_transient() {
+        let v = json!({"choices": [{"message": {"content": null}, "finish_reason": "error"}]});
+        let e = parse_response("p", &v).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Transient);
+        let partial = json!({"choices": [{"message": {"content": "half"}, "finish_reason": "error"}]});
+        assert_eq!(parse_response("p", &partial).unwrap().stop, StopReason::Other("error".into()));
+    }
+
+    // GRAFT-0132: reasoning tokens counted outside completion_tokens are added;
+    // when they are already included, nothing is double counted.
+    #[test]
+    fn reasoning_tokens_outside_completion_are_counted() {
+        let msg = json!({"content": "ok"});
+        let excluded = json!({"choices": [{"message": msg, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 35,
+                      "completion_tokens_details": {"reasoning_tokens": 20}}});
+        assert_eq!(parse_response("p", &excluded).unwrap().usage.output_tokens, 25);
+        let included = json!({"choices": [{"message": msg, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 25, "total_tokens": 35,
+                      "completion_tokens_details": {"reasoning_tokens": 20}}});
+        assert_eq!(parse_response("p", &included).unwrap().usage.output_tokens, 25);
     }
 }
