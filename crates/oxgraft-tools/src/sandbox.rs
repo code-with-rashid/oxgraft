@@ -847,10 +847,13 @@ mod tests {
         std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
         let record = ws.join(".oxgraft/placeholders");
         let (dev, ino) = identity(&ws.join("GEMINI.md")).unwrap();
+        // An inode `.claude` surely doesn't have (filesystems such as APFS hand
+        // out inodes in sequence, so `ino + 1` may be `.claude` itself).
+        let (_, claude_ino) = identity(&ws.join(".claude")).unwrap();
         let lines = format!(
             "{}\n{dev} {} {}\n{dev} {ino} {}\n",
             ws.join("GEMINI.md").display(),
-            ino + 1,
+            claude_ino ^ (1 << 40),
             ws.join(".claude").display(),
             ws.join("AGENTS.md").display()
         );
