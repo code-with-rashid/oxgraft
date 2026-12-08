@@ -467,6 +467,7 @@ mod tests {
         assert!(is_top_level(Path::new("/private/etc")));
         assert!(is_top_level(Path::new("/System/Volumes/Data/Users")));
         assert!(!is_top_level(Path::new("/private/var/folders")));
+        #[cfg(target_os = "linux")] // macOS has no /proc (refused there as missing).
         refused("/proc/self/x", &[], "kernel");
         refused(&t.p("home/proj/x"), &[], "inside the workspace");
         refused(&t.p("home"), &[], "holds the workspace");
