@@ -24,7 +24,9 @@ environment, so list extra variables in `env_vars` (0135); a trusted workspace
 whose hooks/MCP/rules change becomes untrusted until `oxgraft trust` (0118);
 globs containing `..` are refused (0114); `--yes` declines risk-rail shell
 commands (`--yes-risky` opts in, 0149); `approval_resolved` is now emitted for
-calls allowed without asking, with `decided_by` (0158).
+calls allowed without asking, with `decided_by` (0158); on Linux the
+sandbox refuses commands when a protected name is a symlink (e.g.
+`CLAUDE.md -> AGENTS.md`; make it a file containing `@AGENTS.md`, 248).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
 `pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173),

@@ -66,9 +66,9 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (240) cycle loop guard blocks `sleep` + `bash_output` polling
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [x] Independent review of iterations 222–245: 2 serious, 6 correctness, 6 minor findings (fixes in flight as iterations 248–261):
-  - [ ] (248) symlinked protected names (`CLAUDE.md -> AGENTS.md`) can be replaced from inside the sandbox
-  - [ ] (249) placeholders leak when two Oxgraft processes overlap
-  - [ ] (250) a root-run sandboxed command can flock `placeholders.lock`
+  - [x] (248) symlinked protected names (`CLAUDE.md -> AGENTS.md`) can be replaced from inside the sandbox
+  - [x] (249) placeholders leak when two Oxgraft processes overlap
+  - [x] (250) a root-run sandboxed command can flock `placeholders.lock`
   - [ ] (251) deny rules beaten by shell quoting (`"git" push`, `gi't' push`, `\git push`, `trap '…' EXIT`)
   - [ ] (252) custom-tool templates: PowerShell expandable strings, unquoted heredoc placeholders
   - [ ] (253) verify gate's read-only list misses `env rm`, `$(rm …)`; `false && cargo test` counts as verified
@@ -168,3 +168,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   iteration 243). Then review fixes 229 (cross-process placeholder lock) and
   230 (saved-output byte cap) and opt-in bounded memory (0170, iteration 244):
   every finding of the 200–221 review is fixed.
+- 2026-12-08: hashline trial profile (0172, 246) and opt-in parallel reads
+  (0173, 247); review fixes 248–250 (symlinked protected names, overlapping
+  placeholders, lock hidden from the sandbox); CI flake fixed (262: exits wait
+  for output to drain). CI now uses Rust 1.100 (deprecated `fetch_update`).
