@@ -218,8 +218,8 @@ provider-neutral conversation model and a small `Provider` trait.
   stays fast), killed after 30 s, and cached for 45 minutes. Its output must be
   one printable line. A command that hangs, fails (its stderr is shown), prints
   nothing or can't be started is an error saying what to run, and no request
-  is sent. With neither a token variable nor `gcloud` on `PATH`, building the
-  provider is a configuration error. After a 401, a fetched token is fetched
+  is sent. With neither a token variable nor a trusted `gcloud` (AC80),
+  building the provider is a configuration error. After a 401, a fetched token is fetched
   again and the request retried once; a token from the environment is not.
   Service-account key files and Application Default Credentials are not read.
 - **AC74** Errors keep the shared mapping: 429 (`RESOURCE_EXHAUSTED`) and 5xx
@@ -245,3 +245,18 @@ provider-neutral conversation model and a small `Provider` trait.
   (`anthropic`, `bedrock`, `vertex`) and sent back only to it: after `/model`
   moves a session between platforms, the other platform's thinking blocks stay
   in the history but are not sent.
+- **AC80** `gcloud` is run only from a trusted location (review fix S1,
+  iteration 335; as `bwrap` is, GRAFT-0134): the system directories, then each
+  `PATH` entry, taking the first that is an absolute path, not inside the
+  workspace or the current directory (checked through symlinks, the link's own
+  directory too), with the file and every directory above it owned by root or
+  the current user and not group- or world-writable. Empty and relative `PATH`
+  entries are skipped. When every gcloud found fails, building the provider is
+  a configuration error naming each one and why, and suggesting
+  `GOOGLE_OAUTH_ACCESS_TOKEN`. The check is repeated before every run.
+- **AC81** The token command runs in the home directory (never the
+  workspace) with only the environment gcloud needs: `HOME`, user and locale
+  variables, `CLOUDSDK_*`, proxy and CA-bundle variables (and on Windows the
+  system variables a `.cmd` needs). API keys, cloud credentials and tokens are
+  not passed. Its `PATH` holds only the trusted system directories and
+  gcloud's own (where it finds its Python).

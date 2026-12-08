@@ -954,7 +954,11 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     let model_ref = oxgraft_providers::parse_model(&model_spec).map_err(usage)?;
     let provider = oxgraft_providers::build(
         &model_ref,
-        &oxgraft_providers::Options { effort: cfg.effort.clone(), no_thinking: !cfg.thinking },
+        &oxgraft_providers::Options {
+            effort: cfg.effort.clone(),
+            no_thinking: !cfg.thinking,
+            workspace: Some(ws.clone()),
+        },
     )
     .map_err(usage)?;
     let (_, profile_text) =
@@ -1103,7 +1107,11 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         Some(spec) => {
             let m =
                 oxgraft_providers::parse_model(spec).map_err(|e| usage(format!("subagent_model: {}", e.message)))?;
-            let options = oxgraft_providers::Options { effort: cfg.effort.clone(), no_thinking: !cfg.thinking };
+            let options = oxgraft_providers::Options {
+                effort: cfg.effort.clone(),
+                no_thinking: !cfg.thinking,
+                workspace: Some(ws.clone()),
+            };
             let p =
                 oxgraft_providers::build(&m, &options).map_err(|e| usage(format!("subagent_model: {}", e.message)))?;
             Some((p, m.model))
@@ -2085,7 +2093,11 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                 let built = oxgraft_providers::parse_model(wanted).and_then(|r| {
                     oxgraft_providers::build(
                         &r,
-                        &oxgraft_providers::Options { effort: effort.clone(), no_thinking: !thinking },
+                        &oxgraft_providers::Options {
+                            effort: effort.clone(),
+                            no_thinking: !thinking,
+                            workspace: Some(s.ws.clone()),
+                        },
                     )
                     .map(|p| (r, p))
                 });
@@ -2609,9 +2621,13 @@ fn doctor(common: &Common, live: bool) -> CliResult {
             None => {
                 line(false, "model", "none configured: set ANTHROPIC_API_KEY or pass --model provider/model".into())
             }
-            Some(spec) => match oxgraft_providers::parse_model(spec)
-                .and_then(|m| oxgraft_providers::build(&m, &oxgraft_providers::Options::default()).map(|_| m))
-            {
+            Some(spec) => match oxgraft_providers::parse_model(spec).and_then(|m| {
+                oxgraft_providers::build(
+                    &m,
+                    &oxgraft_providers::Options { workspace: Some(ws.clone()), ..Default::default() },
+                )
+                .map(|_| m)
+            }) {
                 Ok(m) => {
                     line(true, "model", format!("{spec} (credentials found for `{}`)", m.provider));
                     if m.provider == "ollama" {
@@ -2623,8 +2639,11 @@ fn doctor(common: &Common, live: bool) -> CliResult {
                         );
                     }
                     if live {
-                        let options =
-                            oxgraft_providers::Options { effort: cfg.effort.clone(), no_thinking: !cfg.thinking };
+                        let options = oxgraft_providers::Options {
+                            effort: cfg.effort.clone(),
+                            no_thinking: !cfg.thinking,
+                            workspace: Some(ws.clone()),
+                        };
                         match oxgraft_providers::build(&m, &options) {
                             Ok(provider) => {
                                 for (ok, what, detail) in live_checks(provider.as_ref(), &m.model) {
@@ -2640,7 +2659,11 @@ fn doctor(common: &Common, live: bool) -> CliResult {
         }
         // The subagent's model needs working credentials too.
         if let Some(spec) = &cfg.subagent_model {
-            let options = oxgraft_providers::Options { effort: cfg.effort.clone(), no_thinking: !cfg.thinking };
+            let options = oxgraft_providers::Options {
+                effort: cfg.effort.clone(),
+                no_thinking: !cfg.thinking,
+                workspace: Some(ws.clone()),
+            };
             match oxgraft_providers::parse_model(spec).and_then(|m| oxgraft_providers::build(&m, &options).map(|_| m)) {
                 Ok(m) => line(true, "subagent", format!("{spec} (credentials found for `{}`)", m.provider)),
                 Err(e) => line(false, "subagent", format!("{spec}: {}", e.message)),

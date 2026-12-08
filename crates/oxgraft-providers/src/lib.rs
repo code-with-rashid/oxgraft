@@ -90,6 +90,10 @@ pub struct Options {
     pub effort: Option<String>,
     /// Don't request adaptive thinking from Anthropic models (GRAFT-0071).
     pub no_thinking: bool,
+    /// The workspace: a helper program found inside it (Vertex's `gcloud`)
+    /// is never run, since a sandboxed command could have planted it (review
+    /// fix S1, iteration 335). The current directory is always excluded too.
+    pub workspace: Option<std::path::PathBuf>,
 }
 
 /// Build the provider for a model reference.
@@ -106,7 +110,10 @@ pub fn build(model: &ModelRef, options: &Options) -> Result<Box<dyn Provider>, P
         return Ok(Box::new(bedrock::Bedrock::from_env(options.effort.clone())?.with_thinking(!options.no_thinking)));
     }
     if model.provider == vertex::ID {
-        return Ok(Box::new(vertex::Vertex::from_env(options.effort.clone())?.with_thinking(!options.no_thinking)));
+        return Ok(Box::new(
+            vertex::Vertex::from_env_in(options.effort.clone(), options.workspace.as_slice())?
+                .with_thinking(!options.no_thinking),
+        ));
     }
     let preset = openai::PRESETS.iter().find(|p| p.id == model.provider).copied().ok_or_else(|| {
         ProviderError::new("oxgraft", ErrorKind::Config, format!("unknown provider {}", model.provider))

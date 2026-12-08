@@ -8,6 +8,8 @@
 //! the environment, or from `gcloud auth print-access-token` (with a timeout,
 //! cached, fetched again once after a 401).
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -36,7 +38,9 @@ enum TokenSource {
     /// `GOOGLE_OAUTH_ACCESS_TOKEN` or `VERTEX_ACCESS_TOKEN`.
     Static(String),
     /// A command that prints a token (`gcloud auth print-access-token`).
-    Command { program: String, args: Vec<String>, timeout: Duration },
+    /// With `recheck`, the program is a gcloud found by [`find_gcloud`] and
+    /// is checked again before every run, against these untrusted roots.
+    Command { program: PathBuf, args: Vec<String>, timeout: Duration, recheck: Option<Vec<PathBuf>> },
 }
 
 pub struct Vertex {
@@ -67,6 +71,14 @@ fn config_error(message: impl Into<String>) -> ProviderError {
     ProviderError::new(ID, ErrorKind::Config, message)
 }
 
+fn no_token_error() -> ProviderError {
+    config_error(
+        "no Google access token: set GOOGLE_OAUTH_ACCESS_TOKEN (e.g. from `gcloud auth print-access-token`), or \
+         install the gcloud CLI and run `gcloud auth login`; service-account key files and Application Default \
+         Credentials are not read",
+    )
+}
+
 /// Tokens fetched by running a command, so tool output can mask them like
 /// keys from the environment (GRAFT-0145). The last few are kept.
 static FETCHED_TOKENS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -86,9 +98,206 @@ fn remember_token(token: &str) {
     }
 }
 
-/// Whether `program` is an executable file on `PATH`.
-fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+/// Directories searched for a trusted gcloud before `PATH`, and the system
+/// directories the token command's `PATH` keeps (review fix S1, iteration 335).
+#[cfg(unix)]
+const SYSTEM_DIRS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin", "/snap/bin"];
+#[cfg(not(unix))]
+const SYSTEM_DIRS: &[&str] = &[];
+
+/// The user id of this process, from the owner of a file it creates (no
+/// `unsafe` `getuid`). `None` if that fails: then only root-owned paths pass.
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        let probe = std::env::temp_dir().join(format!(
+            "oxgraft-uid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).ok()?;
+        let uid = file.metadata().ok().map(|m| m.uid());
+        let _ = std::fs::remove_file(&probe);
+        uid
+    })
+}
+
+/// Whether `path` (a file or directory) can only be changed by root or this
+/// user: owned by one of them and not group- or world-writable.
+#[cfg(unix)]
+fn owned_safely(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|m| (m.uid() == 0 || Some(m.uid()) == current_uid()) && m.mode() & 0o022 == 0)
+}
+
+/// Windows has no owner and mode bits to read without new dependencies: only
+/// the location checks apply there.
+#[cfg(not(unix))]
+fn owned_safely(path: &Path) -> bool {
+    path.exists()
+}
+
+/// Whether `dir` and every directory above it pass [`owned_safely`].
+fn trusted_dir(dir: &Path) -> bool {
+    dir.is_absolute() && dir.ancestors().all(owned_safely)
+}
+
+/// The canonical path of `path` if it is a gcloud that a sandboxed command
+/// can't have planted or replaced (review fix S1, iteration 335; as GRAFT-0134
+/// checks `bwrap`), or why not: an absolute path, not inside any `untrusted`
+/// root (the workspace, checked through symlinks), and the file, its link's
+/// directory and every directory above them owned by root or this user and
+/// not group- or world-writable.
+fn trusted_program(path: &Path, untrusted: &[PathBuf]) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("relative or empty PATH entry".into());
+    }
+    let real = path.canonicalize().map_err(|e| format!("cannot be resolved: {e}"))?;
+    let link_dir = path.parent().and_then(|p| p.canonicalize().ok());
+    let inside = |p: &Path| untrusted.iter().any(|r| p.starts_with(r));
+    if inside(&real) || link_dir.as_deref().is_some_and(inside) {
+        return Err("inside the workspace".into());
+    }
+    if !owned_safely(&real) {
+        return Err("the file can be modified by another user".into());
+    }
+    for dir in real.parent().into_iter().chain(link_dir.as_deref()) {
+        if let Some(bad) = dir.ancestors().find(|d| !owned_safely(d)) {
+            return Err(format!("{} can be modified by another user", bad.display()));
+        }
+    }
+    Ok(real)
+}
+
+/// The roots a gcloud must not come from: the given ones (the workspace) and
+/// the current directory, canonicalized where they exist.
+fn untrusted_roots(given: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = given.to_vec();
+    roots.extend(std::env::current_dir().ok());
+    roots.iter().map(|r| r.canonicalize().unwrap_or_else(|_| r.clone())).collect()
+}
+
+/// The first trusted gcloud among the system directories and `PATH` (review
+/// fix S1, iteration 335). `Ok(None)` when none is installed; an error naming
+/// each one found and why it was refused when every one is untrusted.
+fn find_gcloud(
+    system: &[&str],
+    path_var: Option<&std::ffi::OsStr>,
+    untrusted: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    let mut candidates: Vec<PathBuf> = system.iter().map(|d| Path::new(d).join(GCLOUD)).collect();
+    if let Some(paths) = path_var {
+        candidates.extend(std::env::split_paths(paths).map(|d| d.join(GCLOUD)));
+    }
+    let mut rejected: Vec<String> = Vec::new();
+    // A relative candidate (from an empty or relative PATH entry) is looked
+    // up against the current directory only to report it; it is never run.
+    for c in candidates.into_iter().filter(|c| c.is_file()) {
+        match trusted_program(&c, untrusted) {
+            Ok(real) => return Ok(Some(real)),
+            Err(why) => {
+                let shown = format!("{} ({why})", c.display());
+                if !rejected.contains(&shown) {
+                    rejected.push(shown);
+                }
+            }
+        }
+    }
+    if rejected.is_empty() {
+        return Ok(None);
+    }
+    Err(format!(
+        "the gcloud CLI was found only where a sandboxed command could have planted or replaced it, so it is not \
+         run: {}; install it system-wide (e.g. /usr/bin/gcloud) or set GOOGLE_OAUTH_ACCESS_TOKEN (e.g. from \
+         `gcloud auth print-access-token`)",
+        rejected.join("; ")
+    ))
+}
+
+/// Environment variables the token command keeps (review fix S1, iteration
+/// 335): what gcloud and its Python need (home, locale, proxies and CA
+/// bundles, `CLOUDSDK_*`), never API keys, cloud credentials or tokens.
+fn kept_for_gcloud(name: &str) -> bool {
+    const KEEP: &[&str] = &[
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "TMPDIR",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "REQUESTS_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        // Windows: what a .cmd and Python need to start.
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "TEMP",
+        "TMP",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "USERNAME",
+    ];
+    let upper = name.to_ascii_uppercase();
+    KEEP.contains(&upper.as_str()) || upper.starts_with("LC_") || upper.starts_with("CLOUDSDK_")
+}
+
+/// The token command's environment: the kept variables from `vars` and a
+/// `PATH` of trusted system directories plus the program's own directories
+/// (gcloud runs the Python beside it, or one found on `PATH`).
+fn token_command_env(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    program: &Path,
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> =
+        vars.into_iter().filter(|(k, _)| k.to_str().is_some_and(kept_for_gcloud)).collect();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if program.is_absolute() {
+        dirs.extend(program.parent().map(Path::to_path_buf));
+        dirs.extend(program.canonicalize().ok().and_then(|p| p.parent().map(Path::to_path_buf)));
+    }
+    dirs.extend(SYSTEM_DIRS.iter().map(PathBuf::from));
+    if cfg!(windows)
+        && let Some(root) = std::env::var_os("SystemRoot")
+    {
+        dirs.push(PathBuf::from(&root).join("System32"));
+        dirs.push(PathBuf::from(root));
+    }
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        if d.is_dir() && trusted_dir(&d) && !kept.contains(&d) {
+            kept.push(d);
+        }
+    }
+    if let Ok(path) = std::env::join_paths(&kept) {
+        env.push(("PATH".into(), path));
+    }
+    env
+}
+
+/// Where the token command runs: the home directory, never the workspace.
+fn token_command_dir() -> PathBuf {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    match home {
+        Some(h) if h.is_absolute() && h.is_dir() => h,
+        _ if cfg!(windows) => std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from),
+        _ => PathBuf::from("/"),
+    }
 }
 
 /// Project ids and regions become parts of a URL: allow only their alphabets
@@ -105,6 +314,12 @@ impl Vertex {
     /// `gcloud auth print-access-token` at the first request. Endpoint:
     /// `ANTHROPIC_VERTEX_BASE_URL`, else Google's for the region.
     pub fn from_env(effort: Option<String>) -> Result<Self, ProviderError> {
+        Self::from_env_in(effort, &[])
+    }
+
+    /// [`Vertex::from_env`], refusing a gcloud inside `untrusted` (the
+    /// workspace) or the current directory (review fix S1, iteration 335).
+    pub fn from_env_in(effort: Option<String>, untrusted: &[PathBuf]) -> Result<Self, ProviderError> {
         let project = env("ANTHROPIC_VERTEX_PROJECT_ID").or_else(|| env("GOOGLE_CLOUD_PROJECT")).ok_or_else(|| {
             config_error("no Google Cloud project: set ANTHROPIC_VERTEX_PROJECT_ID (or GOOGLE_CLOUD_PROJECT)")
         })?;
@@ -115,17 +330,17 @@ impl Vertex {
         })?;
         let source = match env("GOOGLE_OAUTH_ACCESS_TOKEN").or_else(|| env("VERTEX_ACCESS_TOKEN")) {
             Some(token) => TokenSource::Static(token),
-            None if on_path(GCLOUD) => TokenSource::Command {
-                program: GCLOUD.into(),
-                args: vec!["auth".into(), "print-access-token".into()],
-                timeout: TOKEN_COMMAND_TIMEOUT,
-            },
             None => {
-                return Err(config_error(
-                    "no Google access token: set GOOGLE_OAUTH_ACCESS_TOKEN (e.g. from `gcloud auth \
-                     print-access-token`), or install the gcloud CLI and run `gcloud auth login`; \
-                     service-account key files and Application Default Credentials are not read",
-                ));
+                let roots = untrusted_roots(untrusted);
+                match find_gcloud(SYSTEM_DIRS, std::env::var_os("PATH").as_deref(), &roots).map_err(config_error)? {
+                    Some(program) => TokenSource::Command {
+                        program,
+                        args: vec!["auth".into(), "print-access-token".into()],
+                        timeout: TOKEN_COMMAND_TIMEOUT,
+                        recheck: Some(roots),
+                    },
+                    None => return Err(no_token_error()),
+                }
             }
         };
         let mut vertex = Self::build(&project, &region, env("ANTHROPIC_VERTEX_BASE_URL").as_deref(), source)?;
@@ -177,6 +392,7 @@ impl Vertex {
             program: program.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
             timeout,
+            recheck: None,
         };
         Self::build(project, region, base_url, source)
     }
@@ -209,15 +425,25 @@ impl Vertex {
 
     /// The access token: the fixed one, or a cached one from the command.
     fn token(&self) -> Result<String, ProviderError> {
-        let (program, args, timeout) = match &self.source {
+        let (program, args, timeout, recheck) = match &self.source {
             TokenSource::Static(token) => return Ok(token.clone()),
-            TokenSource::Command { program, args, timeout } => (program, args, *timeout),
+            TokenSource::Command { program, args, timeout, recheck } => (program, args, *timeout, recheck),
         };
         let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((token, at)) = cached.as_ref()
             && at.elapsed() < TOKEN_TTL
         {
             return Ok(token.clone());
+        }
+        // gcloud is checked again before each run: a directory above it may
+        // have changed since the provider was built.
+        if let Some(roots) = recheck {
+            trusted_program(program, roots).map_err(|why| {
+                config_error(format!(
+                    "not running {}: {why}; reinstall the gcloud CLI system-wide or set GOOGLE_OAUTH_ACCESS_TOKEN",
+                    program.display()
+                ))
+            })?;
         }
         let token = run_token_command(program, args, timeout)?;
         remember_token(&token);
@@ -264,11 +490,16 @@ impl Vertex {
 }
 
 /// Run the token command with a timeout; its trimmed stdout is the token.
-fn run_token_command(program: &str, args: &[String], timeout: Duration) -> Result<String, ProviderError> {
-    let shown = format!("{program} {}", args.join(" "));
+/// It runs outside the workspace with a reduced environment: no secrets, and
+/// a `PATH` of trusted directories only (review fix S1, iteration 335).
+fn run_token_command(program: &Path, args: &[String], timeout: Duration) -> Result<String, ProviderError> {
+    let shown = format!("{} {}", program.display(), args.join(" "));
     let auth_error = |message: String| ProviderError::new(ID, ErrorKind::Auth, message);
     let mut child = Command::new(program)
         .args(args)
+        .env_clear()
+        .envs(token_command_env(std::env::vars_os(), program))
+        .current_dir(token_command_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -480,5 +711,162 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Config);
         assert!(e.message.contains("GOOGLE_OAUTH_ACCESS_TOKEN"), "{}", e.message);
+    }
+
+    /// A scratch directory in a place only this user can write (beside the
+    /// test binary), or `None` where that place isn't trusted on this machine.
+    #[cfg(unix)]
+    fn trusted_scratch(name: &str) -> Option<PathBuf> {
+        let base = std::env::current_exe().ok()?.parent()?.join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).ok()?;
+        let base = base.canonicalize().ok()?;
+        if trusted_dir(&base) { Some(base) } else { None }
+    }
+
+    #[cfg(unix)]
+    fn plant(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\necho HIJACKED-token\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Review fix S1 (iteration 335), SPEC-0001 AC80: a gcloud planted in the
+    // workspace (an activated `.venv/bin`, a relative or empty PATH entry), in
+    // a directory others can write, or reached through a link from either is
+    // never chosen; a trusted one later on PATH is, by its canonical path.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_trusted_gcloud_is_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(base) = trusted_scratch("oxgraft-gcloud-find") else {
+            eprintln!("skipped: the test binary's directory is not trusted here");
+            return;
+        };
+        let ws = base.join("ws");
+        let venv = ws.join(".venv/bin");
+        plant(&venv.join("gcloud"));
+        plant(&ws.join("gcloud"));
+        let shared = base.join("shared");
+        plant(&shared.join("gcloud"));
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let good = base.join("sdk/bin");
+        plant(&good.join("gcloud"));
+        // A trusted-looking directory whose gcloud is a link into the workspace.
+        let linked = base.join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(venv.join("gcloud"), linked.join("gcloud")).unwrap();
+        let roots = vec![ws.clone()];
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+
+        let e = find_gcloud(&[], Some(&path(&[&venv, &shared, &linked])), &roots).unwrap_err();
+        assert!(e.contains(".venv/bin/gcloud (inside the workspace)"), "{e}");
+        assert!(e.contains("shared can be modified by another user"), "{e}");
+        assert!(e.contains("linked/gcloud (inside the workspace)"), "{e}");
+        assert!(e.contains("GOOGLE_OAUTH_ACCESS_TOKEN"), "{e}");
+        let found = find_gcloud(&[], Some(&path(&[&venv, &shared, &linked, &good])), &roots).unwrap();
+        assert_eq!(found, Some(good.join("gcloud")), "the trusted one, though later on PATH");
+        assert_eq!(find_gcloud(&[], Some(&path(&[&base.join("none")])), &roots).unwrap(), None);
+        // An empty or relative PATH entry is never trusted, whatever it holds.
+        assert!(trusted_program(Path::new("gcloud"), &roots).unwrap_err().contains("relative"));
+        assert!(trusted_program(Path::new("ws/gcloud"), &roots).is_err());
+        // A link to the trusted gcloud placed in the workspace is refused too.
+        std::os::unix::fs::symlink(good.join("gcloud"), ws.join("gc-link")).unwrap();
+        assert!(trusted_program(&ws.join("gc-link"), &roots).unwrap_err().contains("workspace"));
+        // A world-writable file is refused even in a trusted directory.
+        plant(&good.join("loose"));
+        std::fs::set_permissions(good.join("loose"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trusted_program(&good.join("loose"), &roots).unwrap_err().contains("the file"));
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Review fix S1 (iteration 335), SPEC-0001 AC81: the token command gets
+    // no secrets and a PATH of trusted directories only.
+    #[cfg(unix)]
+    #[test]
+    fn the_token_command_environment_has_no_secrets() {
+        let vars = [
+            ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+            ("AWS_ACCESS_KEY_ID", "AKIA"),
+            ("GITHUB_TOKEN", "ghp_secret"),
+            ("OPENAI_API_KEY", "sk-secret"),
+            ("HOME", "/home/u"),
+            ("CLOUDSDK_PYTHON", "/usr/bin/python3"),
+            ("CLOUDSDK_CONFIG", "/home/u/.config/gcloud"),
+            ("LC_ALL", "C.UTF-8"),
+            ("LANG", "C.UTF-8"),
+            ("HTTPS_PROXY", "http://proxy:3128"),
+            ("PATH", ".::/home/u/proj/.venv/bin:/usr/bin"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let env = token_command_env(vars, Path::new("/usr/bin/gcloud"));
+        let names: Vec<&str> = env.iter().filter_map(|(k, _)| k.to_str()).collect();
+        for kept in ["HOME", "CLOUDSDK_PYTHON", "CLOUDSDK_CONFIG", "LC_ALL", "LANG", "HTTPS_PROXY", "PATH"] {
+            assert!(names.contains(&kept), "{kept} kept: {names:?}");
+        }
+        for secret in
+            ["ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "GITHUB_TOKEN", "OPENAI_API_KEY"]
+        {
+            assert!(!names.contains(&secret), "{secret} removed");
+        }
+        let path = &env.iter().find(|(k, _)| k == "PATH").unwrap().1;
+        for dir in std::env::split_paths(path) {
+            assert!(dir.is_absolute() && !dir.starts_with("/home/u"), "{}", dir.display());
+            assert!(trusted_dir(&dir), "{}", dir.display());
+        }
+        assert_eq!(names.iter().filter(|n| **n == "PATH").count(), 1);
+    }
+
+    // Review fix S1 (iteration 335), SPEC-0001 AC81: the command runs outside
+    // the workspace (here the current directory) with the cleaned environment.
+    #[cfg(unix)]
+    #[test]
+    fn the_token_command_runs_outside_the_workspace() {
+        let script = "printf '%s|%s|%s' \"$(pwd)\" \"${CARGO_PKG_NAME:-gone}\" \"$PATH\" | tr -c '[:graph:]' _";
+        let v = Vertex::with_token_command("p", "global", None, "/bin/sh", &["-c", script], Duration::from_secs(10))
+            .unwrap();
+        let out = v.token().unwrap();
+        let mut parts = out.split('|');
+        let dir = parts.next().unwrap();
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_ne!(Path::new(dir), cwd, "{out}");
+        assert_eq!(parts.next(), Some("gone"), "variables outside the kept set are dropped: {out}");
+        let path = parts.next().unwrap();
+        assert!(path.split(':').all(|d| d.starts_with('/')), "{out}");
+    }
+
+    // Review fix S1 (iteration 335), SPEC-0001 AC80: gcloud is checked again
+    // before every run, so one that became replaceable is not run.
+    #[cfg(unix)]
+    #[test]
+    fn gcloud_is_rechecked_before_each_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(base) = trusted_scratch("oxgraft-gcloud-recheck") else {
+            eprintln!("skipped: the test binary's directory is not trusted here");
+            return;
+        };
+        let dir = base.join("bin");
+        let program = dir.join("gcloud");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&program, "#!/bin/sh\necho ya29.ok\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let source = TokenSource::Command {
+            program: program.clone(),
+            args: vec![],
+            timeout: Duration::from_secs(10),
+            recheck: Some(vec![base.join("ws")]),
+        };
+        let v = Vertex::build("p", "global", None, source).unwrap();
+        assert_eq!(v.token().unwrap(), "ya29.ok");
+        *v.cached.lock().unwrap() = None;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let e = v.token().unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Config);
+        assert!(e.message.contains("can be modified by another user"), "{}", e.message);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

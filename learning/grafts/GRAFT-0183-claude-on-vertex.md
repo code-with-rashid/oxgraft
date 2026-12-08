@@ -93,3 +93,18 @@ and fake-server tests: `cargo test -p oxgraft-providers`.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 335)
+
+`gcloud` was found by a plain `PATH` lookup and run unsandboxed, in the
+workspace, with the full environment: a sandboxed command could plant
+`./gcloud` (picked through an empty or `.` `PATH` entry) or `.venv/bin/gcloud`
+(or the `python3` gcloud falls back to) and have it run unconfined with every
+secret at the next token fetch. gcloud is now taken only from a trusted
+location (absolute, outside the workspace, owned by root or the user and not
+group- or world-writable all the way up; checked again before each run), and
+runs in the home directory with secrets removed and a `PATH` of trusted
+directories only. With no trusted gcloud the provider refuses to build and
+suggests `GOOGLE_OAUTH_ACCESS_TOKEN` (SPEC-0001 AC80, AC81). Tests:
+`only_a_trusted_gcloud_is_found`, `the_token_command_environment_has_no_secrets`,
+`the_token_command_runs_outside_the_workspace`, `gcloud_is_rechecked_before_each_run`.
