@@ -201,3 +201,14 @@ and removed in a directory, a file opened for appending) (SPEC-0006 AC151).
 Tests: `a_rerun_whose_sandbox_cant_be_set_up_keeps_nothing`,
 `a_path_the_user_cant_write_is_never_offered` (the permission case runs only
 as an ordinary user: root writes anyway).
+
+## Review fix (iteration 327)
+
+Editing the command at the re-run's approval prompt ran the edited command
+through the whole call path again, so when the sandbox refused it a second,
+nested expansion was offered under the same call (`<id>:rerun:expansion-1`);
+an "always" there was kept while the outer note said "nothing was kept". The
+re-run now marks the call: a command edited there runs as a new call without
+the expansion and is never offered one, and the note says it was edited at
+the re-run's prompt and that nothing was kept (SPEC-0006 AC152). Test:
+`an_edit_at_the_reruns_prompt_opens_no_second_expansion`.

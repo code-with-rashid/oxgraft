@@ -264,7 +264,9 @@ question in an interactive session:
   `n` leaves the failure as it was.
 - The re-run goes through every check again (rules, hooks, risk rails, and
   the command's own approval prompt when its rule asks), except the loop
-  guard, which already counted the call.
+  guard, which already counted the call. If you edit the command at the
+  re-run's prompt, the edited command is a new call: it runs without the
+  expansion, is never offered one of its own, and nothing is kept.
 - Only a person can say yes. `--yes`, `--yes-risky` and headless runs never
   expand the sandbox: the result says what was refused and that no one could
   approve it.

@@ -564,6 +564,11 @@ struct RunState {
     /// The next check is for a sandbox expansion's re-run (GRAFT-0178): the
     /// same call, already counted, so the loop guard is skipped (review fix C3).
     rerun: bool,
+    /// A sandbox expansion's re-run is being checked and run (GRAFT-0178):
+    /// a command edited at its prompt is a new call that runs without the
+    /// expansion and is never offered one of its own (review fix C2,
+    /// iteration 327).
+    in_rerun: bool,
 }
 
 /// Tools that can't change the workspace, so a turn using only these needs no checkpoint.
@@ -1353,6 +1358,7 @@ impl<'a> Agent<'a> {
             found_tools: HashSet::new(),
             pushed: 0,
             rerun: false,
+            in_rerun: false,
         };
         // Attached files count as read, so the model can edit them straight away.
         for path in attached {
@@ -2431,7 +2437,8 @@ impl<'a> Agent<'a> {
                 };
                 let ran = run_tool(ready.tool, name, input, ready.file.as_deref(), &env);
                 let output = self.complete_call(session, state, name, ready, ran, emit);
-                if expanding && output.sandbox_denial.as_ref().is_some_and(|d| !d.is_empty()) {
+                // Never inside a re-run (review fix C2): one expansion per call.
+                if expanding && !state.in_rerun && output.sandbox_denial.as_ref().is_some_and(|d| !d.is_empty()) {
                     return self.offer_expansion(session, state, id, name, input, output, emit);
                 }
                 output
@@ -2522,9 +2529,24 @@ impl<'a> Agent<'a> {
         // Every check again (hooks, rules, risk rails, prompts) but the loop
         // guard, which already counted this call (review fix C3).
         // Its approval events carry `<call id>:rerun` (review fix M2).
+        // Review fix C2 (iteration 327, SPEC-0006 AC152): a command edited at
+        // the re-run's prompt runs there as a new call, without this
+        // expansion and never offered another; seen by its `edited` answer.
+        let rerun_id = format!("{id}:rerun");
+        let mut edited = false;
         state.rerun = true;
-        let prepared = self.prepare_call(session, state, &format!("{id}:rerun"), name, input, emit);
+        state.in_rerun = true;
+        let prepared = self.prepare_call(session, state, &rerun_id, name, input, &mut |e: &Event| {
+            if let Event::ApprovalResolved { id, decision, .. } = e
+                && *id == rerun_id
+                && decision == "edited"
+            {
+                edited = true;
+            }
+            emit(e)
+        });
         state.rerun = false;
+        state.in_rerun = false;
         let (ran, mut output) = match prepared {
             Prepared::Done(output) => (false, output),
             Prepared::Run(ready) => {
@@ -2547,6 +2569,12 @@ impl<'a> Agent<'a> {
             format!(
                 "[The sandbox refused `{denied}`. The user allowed re-running the command with the sandbox \
                  expanded ({described}) {scope}. Result of the re-run:]\n"
+            )
+        } else if edited {
+            format!(
+                "[The sandbox refused `{denied}`. The user allowed expanding the sandbox ({described}), but then \
+                 edited the command at the re-run's approval prompt. The edited command was handled as a new call \
+                 without the expansion, and nothing was kept:]\n"
             )
         } else if output.error_kind == Some(ToolErrorKind::SandboxUnavailable) {
             format!(

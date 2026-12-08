@@ -592,3 +592,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `sandbox_unavailable`; the command did not run, so no grant is kept and
   the result says the sandbox could not be set up with the expansion, not
   "Result of the re-run".
+- **AC152** (review fix 327, amends AC134 and AC145) A command edited at the
+  re-run's approval prompt is a new call: it is checked and run with the
+  sandbox as it was before the expansion (session grants only), and no
+  expansion is ever offered inside a re-run. Nothing is kept, and the result
+  says the user edited the command at the re-run's prompt and that it ran
+  (or was refused) without the expansion.

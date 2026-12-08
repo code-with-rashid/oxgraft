@@ -595,3 +595,34 @@ fn a_rerun_whose_sandbox_cant_be_set_up_keeps_nothing() {
     assert_eq!(r.writable[2], Vec::<String>::new(), "{:?}", r.writable);
     assert!(!dir.join("a").exists());
 }
+
+// Review fix C2 (iteration 327, SPEC-0006 AC152): a command edited at the
+// re-run's approval prompt is a new call: it runs without the expansion just
+// approved and is never offered one of its own (no nested expansion, no
+// grant), and the note says what happened.
+#[cfg(unix)]
+#[test]
+fn an_edit_at_the_reruns_prompt_opens_no_second_expansion() {
+    let d = Dirs::new("edit-rerun");
+    let other = d.0.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let edited = touch(&other, "y");
+    let person = Person::new(
+        vec![Answer::Yes, Answer::Edit(edited.clone()), Answer::Yes],
+        vec![Expand::Once, Expand::Session],
+    );
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let r = run(&d, "ordered_rules", &person, true, &mut session, &[touch(&d.outside(), "a")]);
+    assert_eq!(person.asked.lock().unwrap().len(), 1, "asked about one expansion only");
+    assert!(session.sandbox_grants.is_empty(), "{:?}", session.sandbox_grants);
+    assert!(!other.join("y").exists() && !d.outside().join("a").exists());
+    // The original run, then the edited command with the sandbox as it was.
+    assert_eq!(r.writable, vec![Vec::<String>::new(), Vec::new()], "{:?}", r.writable);
+    let out = &r.results[0].1;
+    assert!(out.contains("edited the command at the re-run's approval prompt"), "{out}");
+    assert!(out.contains("without the expansion, and nothing was kept"), "{out}");
+    assert!(!out.contains("for the rest of this session") && !out.contains("Result of the re-run"), "{out}");
+    let (_, requested) = resolutions(&r.events);
+    assert!(!requested.iter().any(|i| i.contains(":rerun:")), "{requested:?}");
+}
