@@ -219,3 +219,19 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   assignments and redirections: a quoted assignment value
   (`RUSTFLAGS="-D warnings" cargo build`, `CC='gcc -m32' make`) does not make
   the command word count as quoted.
+- **AC59** The program-running keys of AC53 are an explicit list, not
+  prefixes: `alias.*`, `include.path`, `includeIf.*.path`, `core.pager`,
+  `pager.*`, `core.editor`, `sequence.editor`, `core.sshCommand`,
+  `core.fsmonitor`, `core.hooksPath`, `core.askPass`, `core.gitProxy`,
+  `core.alternateRefsCommand`, `init.templateDir`, `diff.external`,
+  `diff.*.textconv`, `diff.*.command`, `difftool.*.cmd|path`,
+  `mergetool.*.cmd|path`, `merge.*.driver`, `filter.*.clean|smudge|process`,
+  `credential[.*].helper`, `gpg[.*].program`, `uploadpack.packObjectsHook`,
+  `remote.*.uploadpack|receivepack|vcs`, `url.*.[push]insteadOf`,
+  `sendemail.*`, browser, man, hook and trailer commands, plus
+  `protocol[.*].allow=always` and `submodule.*.update=!cmd`. Harmless keys
+  (`core.quotepath`, `diff.renames`, `diff.noprefix`, `protocol.version`,
+  `remote.origin.url`, `merge.conflictstyle`, `submodule.recurse`) don't ask.
+  A hooks or template directory or an included file (`core.hooksPath`,
+  `init.templateDir`, `include[If].path`, other than `/dev/null`) can't be
+  read, so it is denied when any shell deny rule exists.

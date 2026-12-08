@@ -883,6 +883,54 @@ mod tests {
     }
 
     #[test]
+    fn git_program_keys_are_an_explicit_list() {
+        // Review fix 270, SPEC-0006 AC59.
+        let allow_all = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        let with_allow = OrderedRules::with_extra(vec![
+            Rule::new("bash", "*", Decision::Allow),
+            Rule::new("bash", "git push*", Decision::Deny),
+        ]);
+        // Harmless keys the old prefix match asked for.
+        for cmd in [
+            "git -c core.quotepath=off status",
+            "git -c diff.renames=true diff",
+            "git -c diff.noprefix=true diff",
+            "git -c merge.conflictstyle=diff3 merge x",
+            "git -c protocol.version=2 fetch",
+            "git -c remote.origin.url=x fetch",
+            "git -c submodule.recurse=true pull",
+            "git -c http.proxy=x fetch",
+            "git -c protocol.file.allow=never fetch",
+        ] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
+        }
+        // Program-running keys the old list missed.
+        for cmd in [
+            "git -c core.gitProxy=p fetch",
+            "git -c uploadpack.packObjectsHook=h fetch",
+            "git -c remote.origin.uploadpack=u fetch",
+            "git -c remote.origin.receivepack=r push",
+            "git -c protocol.ext.allow=always fetch",
+            "git -c url.ext::x.insteadOf=y fetch",
+            "git -c submodule.s.update='!sh x' submodule update",
+            "git -c merge.x.driver=d merge y",
+            "git -c diff.external=d diff",
+            "git -c difftool.x.cmd=d difftool",
+            "git -c core.askPass=a fetch",
+            "git -c sendemail.smtpServer=/bin/x send-email p",
+            "git -c core.hooksPath=/dev/null commit -m x",
+        ] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Ask, "{cmd:?}");
+        }
+        // A template or hooks directory brings code that can't be read: denied under shell deny rules.
+        for cmd in ["git -c init.templateDir=t clone u d", "git -c core.hooksPath=h commit -m x"] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Ask, "{cmd:?}");
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?}");
+        }
+    }
+
+    #[test]
     fn derived_shell_views_ignore_path_rules() {
         // Review fix 268, SPEC-0006 AC57: the default `*`-tool `*.env` deny matched
         // the dequoted view of these, which were Allow before fix 251.

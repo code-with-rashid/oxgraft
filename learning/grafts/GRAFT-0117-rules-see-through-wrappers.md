@@ -154,3 +154,17 @@ allow-all (they were Allow before 251). Derived views (dequoted, git options
 removed, and the later base-name and wildcard views) now consult only rules
 whose tool names `bash`; the raw part keeps its old behaviour. SPEC-0006 AC57,
 test `derived_shell_views_ignore_path_rules`.
+
+## Review fix (iteration 270)
+
+Fix 263 matched program-running `-c` keys by broad prefixes and endings: it
+missed `init.templateDir` (whose `hooks/post-checkout` runs during clone, so
+`git -c init.templateDir=t clone u d` was Allow under allow-all + deny
+`git push*`) and asked for harmless keys (`core.quotepath`, `diff.renames`,
+`diff.noprefix`, `protocol.version`, `remote.origin.url`,
+`merge.conflictstyle`, `submodule.recurse`, `http.proxy`). The keys are now an
+explicit list of patterns (with `protocol.*.allow=always` and
+`submodule.*.update=!cmd` decided by value); a hooks/template directory or
+included file is unreadable code, denied when shell deny rules exist.
+SPEC-0006 AC59, tests `git_program_keys_are_an_explicit_list`,
+`git_calls_are_read_past_global_options`.

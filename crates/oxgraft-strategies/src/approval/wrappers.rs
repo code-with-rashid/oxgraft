@@ -153,47 +153,81 @@ const GIT_FLAGS: &[&str] = &[
     "-h",
 ];
 
-/// Config keys whose value names a program or command git runs (or a file of
-/// such config): `alias.*`, `core.pager`, `core.sshCommand`, `diff.*.textconv`,
-/// `filter.*`, `credential.helper`, `gpg.program`, `include.path` … Matched
-/// broadly and case-insensitively, as git reads keys.
-pub(super) fn git_key_runs_programs(key: &str) -> bool {
+/// Config keys whose value names a program or command git runs, or a file or
+/// directory that brings such config or hooks along (review fix 270: an explicit
+/// list, not broad prefixes, so `core.quotepath` or `diff.renames` don't ask).
+/// Lowercase `*` patterns: `*` stands for a subsection such as a remote or driver name.
+const GIT_PROGRAM_KEYS: &[&str] = &[
+    "alias.*",
+    "include.path",
+    "includeif.*.path",
+    "core.pager",
+    "pager.*",
+    "core.editor",
+    "sequence.editor",
+    "core.sshcommand",
+    "core.fsmonitor",
+    "core.hookspath",
+    "core.askpass",
+    "core.gitproxy",
+    "core.alternaterefscommand",
+    "init.templatedir",
+    "diff.external",
+    "diff.*.textconv",
+    "diff.*.command",
+    "difftool.*.cmd",
+    "difftool.*.path",
+    "mergetool.*.cmd",
+    "mergetool.*.path",
+    "merge.*.driver",
+    "filter.*.clean",
+    "filter.*.smudge",
+    "filter.*.process",
+    "credential.helper",
+    "credential.*.helper",
+    "gpg.program",
+    "gpg.*.program",
+    "gpg.ssh.defaultkeycommand",
+    "uploadpack.packobjectshook",
+    "remote.*.uploadpack",
+    "remote.*.receivepack",
+    "remote.*.vcs",
+    "url.*.insteadof",
+    "url.*.pushinsteadof",
+    "sendemail.*",
+    "instaweb.*",
+    "browser.*.cmd",
+    "browser.*.path",
+    "web.browser",
+    "help.browser",
+    "man.viewer",
+    "man.*.cmd",
+    "man.*.path",
+    "guitool.*.cmd",
+    "interactive.difffilter",
+    "hook.*.command",
+    "trailer.*.command",
+    "trailer.*.cmd",
+];
+
+/// Whether `-c KEY=VALUE` (or `--config-env KEY=…`, `value` unknown) makes git
+/// run a program (SPEC-0006 AC59). Keys match case-insensitively, as git reads
+/// them. `protocol.*.allow` counts when it may enable a transport such as
+/// `ext::` (`always`, or a value that isn't known); `submodule.*.update` when it
+/// is a `!command`.
+pub(super) fn git_key_runs_programs(key: &str, value: Option<&str>) -> bool {
     let k = key.to_ascii_lowercase();
-    const SECTIONS: &[&str] = &[
-        "alias.",
-        "include",
-        "filter.",
-        "pager.",
-        "credential",
-        "gpg.",
-        "submodule.",
-        "sendemail.",
-        "instaweb.",
-        "browser.",
-        "web.",
-        "man.",
-        "merge.",
-        "mergetool.",
-        "diff.",
-        "difftool.",
-        "remote.",
-        "protocol.",
-        "url.",
-        "uploadpack.",
-        "hook.",
-        "sequence.",
-        "interactive.",
-        "core.pager",
-        "core.editor",
-        "core.sshcommand",
-        "core.fsmonitor",
-        "core.hookspath",
-        "core.askpass",
-        "core.gitproxy",
-    ];
-    const ENDINGS: &[&str] =
-        &["pager", "command", "editor", "program", "helper", "cmd", "textconv", "driver", "path", "hook", "proxy"];
-    SECTIONS.iter().any(|s| k.starts_with(s)) || ENDINGS.iter().any(|e| k.ends_with(e))
+    if GIT_PROGRAM_KEYS.iter().any(|p| super::wildcard(p, &k)) {
+        return true;
+    }
+    let v = value.map(|v| v.trim().to_ascii_lowercase());
+    if k == "protocol.allow" || super::wildcard("protocol.*.allow", &k) {
+        return v.is_none_or(|v| v == "always");
+    }
+    if super::wildcard("submodule.*.update", &k) {
+        return v.is_none_or(|v| v.starts_with('!'));
+    }
+    false
 }
 
 /// Read `part` as a `git` call past its global options (`git -c k=v -C dir
@@ -212,15 +246,25 @@ pub(super) fn git_call(part: &str) -> Option<GitCall> {
             Some((k, v)) => (k, Some(v)),
             None => (key_value, None),
         };
-        if !git_key_runs_programs(key) {
+        let value = if from_env { None } else { value };
+        if !git_key_runs_programs(key, value) {
             return;
         }
-        let value = if from_env { None } else { value };
         if key.to_ascii_lowercase().starts_with("alias.")
             && let Some(v) = value
             && !v.starts_with('!')
         {
             call.aliases.push(format!("git {v}"));
+        }
+        // A hooks or template directory, or an included config file, brings code
+        // that can't be read from the command line (review fix 270).
+        let lower = key.to_ascii_lowercase();
+        let code_dir = ["include.path", "includeif.*.path", "core.hookspath", "init.templatedir"]
+            .iter()
+            .any(|p| super::wildcard(p, &lower));
+        if code_dir && !value.is_some_and(|v| v.is_empty() || v == "/dev/null") {
+            call.programs.push(None);
+            return;
         }
         call.programs.push(value.map(|v| v.strip_prefix('!').unwrap_or(v).to_string()));
     };
@@ -1348,11 +1392,47 @@ mod tests {
             "diff.x.textconv",
             "filter.a.clean",
             "gpg.program",
+            // Review fix 270, SPEC-0006 AC59.
+            "init.templateDir",
+            "core.gitProxy",
+            "uploadpack.packObjectsHook",
+            "remote.origin.uploadpack",
+            "remote.origin.receivepack",
+            "url.ext::sh.insteadOf",
+            "merge.x.driver",
+            "diff.external",
+            "diff.x.command",
+            "difftool.x.cmd",
+            "mergetool.x.cmd",
+            "core.askPass",
+            "sendemail.smtpServer",
+            "includeIf.gitdir:x.path",
         ] {
-            assert!(git_key_runs_programs(key), "{key}");
+            assert!(git_key_runs_programs(key, Some("x")), "{key}");
         }
-        for key in ["user.name", "color.ui", "core.autocrlf", "init.defaultBranch"] {
-            assert!(!git_key_runs_programs(key), "{key}");
+        assert!(git_key_runs_programs("protocol.ext.allow", Some("always")));
+        assert!(git_key_runs_programs("protocol.allow", None));
+        assert!(!git_key_runs_programs("protocol.ext.allow", Some("never")));
+        assert!(git_key_runs_programs("submodule.x.update", Some("!sh x")));
+        assert!(!git_key_runs_programs("submodule.x.update", Some("rebase")));
+        for key in [
+            "user.name",
+            "color.ui",
+            "core.autocrlf",
+            "init.defaultBranch",
+            // Review fix 270: harmless keys the old prefixes caught.
+            "core.quotepath",
+            "diff.renames",
+            "diff.noprefix",
+            "protocol.version",
+            "remote.origin.url",
+            "merge.conflictstyle",
+            "submodule.recurse",
+            "http.proxy",
+            "core.excludesFile",
+            "commit.template",
+        ] {
+            assert!(!git_key_runs_programs(key, Some("x")), "{key}");
         }
     }
 
