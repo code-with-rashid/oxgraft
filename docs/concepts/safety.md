@@ -123,6 +123,7 @@ but ignores everything that could run code or change what you agreed to:
 | `rules`, `approval_mode` | ignored | used |
 | `model`, `profile`, `profiles/*.toml` | ignored | used |
 | `verify_command`, `instructions`, `subagent_model` | ignored | used |
+| `finish_checklist` file (`true` needs no trust) | built-in list used | used |
 | named subagents in `.agents/agents/` | ignored | used |
 | `trusted_workspaces` | always ignored | always ignored |
 

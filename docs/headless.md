@@ -60,6 +60,7 @@ sequenceDiagram
 | `context_compacted` | `reason`, `messages`, `tokens_before`, `tokens_after` | the history was replaced by a handover summary; `reason` is `threshold` (context past 80% of the window), `overflow` (the provider said the request was too large) or `manual` (`/compact`); token counts are estimates of the history before and after. A `warning` is still emitted too |
 | `instructions_updated` | `files`, `added`, `removed` | with `pin_system_prompt = true`: project instruction files (`AGENTS.md`, `CLAUDE.md`, …) changed since the model last saw them, so the user message about to be sent starts with a `<context_update>` diff instead of the system prompt being rebuilt; `added` / `removed` count changed lines |
 | `rubric_graded` | `round`, `passed`, `criteria` (`criterion`, `pass`, `reason` each), `error` | with `--rubric`: the grader's verdict each time the model tried to finish; `passed` only when every criterion passed. `error` is set (and `criteria` empty) when no valid verdict came back, which stops the run |
+| `finish_checklist` | `source` | with `finish_checklist` on: the model tried to finish after changing files and was sent the pre-finish checklist (once per user turn); `source` is `built_in` or `file` |
 | `files_changed` | `files` | files the run changed, from its checkpoints |
 | `session_finished` | `ok`, `reason`, `turns`, `input_tokens`, `output_tokens`, `cached_input_tokens` (part of `input_tokens` read from the provider's prompt cache; omitted when 0) | always last |
 

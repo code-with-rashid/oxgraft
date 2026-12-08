@@ -144,6 +144,13 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// The model tried to finish after changing files and was sent the
+    /// pre-finish checklist once before its answer is accepted (GRAFT-0179,
+    /// `finish_checklist`). `source` is `built_in` or `file`.
+    FinishChecklist {
+        #[serde(default)]
+        source: String,
+    },
     SessionFinished {
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,6 +255,7 @@ mod tests {
                 error: None,
             },
             Event::RubricGraded { round: 2, passed: false, criteria: Vec::new(), error: Some("malformed".into()) },
+            Event::FinishChecklist { source: "built_in".into() },
             Event::SessionFinished {
                 ok: true,
                 reason: None,

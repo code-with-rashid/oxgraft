@@ -2,7 +2,7 @@
 id: SPEC-0003
 title: Agent loop, approvals, stability guards
 status: implemented
-grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147, GRAFT-0160, GRAFT-0163]
+grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147, GRAFT-0160, GRAFT-0163, GRAFT-0179]
 ---
 
 # SPEC-0003: Agent loop
@@ -237,3 +237,35 @@ trips. Every step is an event on the protocol stream.
   subagent's worktree, gets no diagnostics after its edits and a `diagnostics`
   error, and starts no server and sends it no file, so a server is never
   rooted in a worktree that is later removed nor sent files outside its root.
+- **AC80** With `finish_checklist` on (GRAFT-0179, off by default), when the
+  model ends a turn with no tool calls in a run (one user turn) that changed
+  files, a user message with a short self-review checklist is appended and
+  the loop goes on; a `finish_checklist` event (`source`: `built_in` or
+  `file`) is emitted. Nothing earlier in the history is changed.
+- **AC81** The checklist is sent at most once per user turn: the model's next
+  answer ends the run (subject to the other finish checks) even if it changed
+  more files in between. A later user turn that changes files gets it again.
+- **AC82** A change is a call that succeeded and that the verify gate counts as
+  a change (`edit`, `write`, `apply_patch`, or a shell command, built-in or a
+  custom tool, not known to be read-only). Reads, read-only commands, failed
+  or refused calls and MCP calls are not; with no change, no checklist.
+- **AC83** It is never sent in plan mode, on the run's last turn (a finished
+  last turn stays done), or to subagents.
+- **AC84** It comes after the todo reminder and before the output schema,
+  `--until`, rubric and `stop` hook checks, so those judge the reviewed work;
+  each finish attempt gets at most one of these messages.
+- **AC85** When Oxgraft itself runs a check (`verify_command` or `--until`),
+  the built-in list names that command as running automatically instead of
+  asking the model to run the tests. A custom list is sent as written.
+  `verify_gate` does not change the list.
+- **AC86** `finish_checklist = "<path>"` sends that file's text as the list.
+  A relative path in the user config is relative to the config's directory;
+  one in a workspace config, to the workspace root.
+- **AC87** A workspace config's checklist file is used only in a trusted
+  workspace; otherwise it is not read, a warning names it, and the built-in
+  list is used. `finish_checklist = true` or `false` needs no trust.
+- **AC88** A checklist file over 4096 bytes, empty, not UTF-8 or unreadable
+  stops `run`/`chat` at start with an error naming the file (exit 2).
+- **AC89** `finish_checklist` is not set in `profiles/default.toml` or any
+  built-in default; `oxgraft config` shows it as `off`, `built-in` or the
+  file's path.

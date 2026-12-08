@@ -2460,3 +2460,81 @@ fn images_attach_resume_and_fail_closed() {
     assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(replies(&out).is_empty());
 }
+
+// SPEC-0003 AC80-AC89 via the CLI (GRAFT-0179): `finish_checklist` sends the
+// checklist once after a changing run, uses a trusted workspace's file, ignores
+// an untrusted one's with a warning, refuses an oversized file and stays quiet
+// in plan mode.
+#[test]
+fn finish_checklist_reviews_once_before_finishing() {
+    let ws = Ws::new("checklist");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    // A new file each run: rewriting one the model hasn't read is refused.
+    let runs = std::cell::Cell::new(0);
+    let script = || {
+        runs.set(runs.get() + 1);
+        ws.script(json!([
+            {"tool_calls": [{"name": "write", "input": {"path": format!("b{}.txt", runs.get()), "content": "b\n"}}]},
+            {"text": "Done."},
+            {"text": "Checked the list. Done."}
+        ]))
+    };
+    let checklist = |out: &Output| {
+        events(out)
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::FinishChecklist { source } => Some(source),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let replies = |out: &Output| {
+        events(out)
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Message { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Off by default: the first answer ends the run.
+    let model = script();
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "add b.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(checklist(&out).is_empty());
+
+    // Untrusted workspace naming a file: ignored with a warning, built-in list sent once.
+    std::fs::write(ws.0.join("CHECKLIST.md"), "- CHANGELOG.md has an entry\n").unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "finish_checklist = \"CHECKLIST.md\"\n").unwrap();
+    let model = script();
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "add b.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ignoring `finish_checklist"));
+    assert_eq!(checklist(&out), ["built_in"]);
+    assert_eq!(replies(&out).last().map(String::as_str), Some("Checked the list. Done."));
+
+    // Trusted: the workspace's own list is sent.
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("config.toml"), format!("trusted_workspaces = [{:?}]\n", ws.0.display().to_string()))
+        .unwrap();
+    let model = script();
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "add b.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(checklist(&out), ["file"]);
+    let config = String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
+    assert!(config.lines().any(|l| l.starts_with("finish_checklist") && l.ends_with("CHECKLIST.md")), "{config}");
+
+    // Plan mode never sends it (and changes nothing).
+    let model = script();
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--plan", "--model", &model, "add b.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(checklist(&out).is_empty());
+
+    // Over the size cap: a usage error before anything runs.
+    std::fs::write(ws.0.join("CHECKLIST.md"), "- check\n".repeat(1000)).unwrap();
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", "mock:none.json", "x"]);
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("at most 4096"), "{}", String::from_utf8_lossy(&out.stderr));
+}

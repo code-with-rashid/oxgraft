@@ -16,7 +16,7 @@ flowchart TD
     run --> results["Results go back<br/>to the model"]
     results --> snap[("Checkpoint<br/>after changing turns")]
     snap --> prompt
-    model -- "final answer" --> finish{"Finish checks<br/>--until, schema,<br/>stop hooks"}
+    model -- "final answer" --> finish{"Finish checks<br/>checklist, schema,<br/>--until, stop hooks"}
     finish -- "fail: feedback" --> prompt
     finish -- "pass" --> done(["Answer + change summary"])
 ```
@@ -72,6 +72,31 @@ sequenceDiagram
 7. **A final answer** must pass the finish checks: `--output-schema`,
    `--until "<command>"` and `stop` hooks. A failure goes back to the model
    as feedback, up to 3 times each.
+
+### Pre-finish checklist (trial)
+
+With `finish_checklist = true`, the first time the model says it is done in a
+run that changed files, Oxgraft sends it one short checklist before accepting
+the answer, and lets it carry on:
+
+- **Tests**: did you run the tests or build that cover the change? (When
+  `verify_command` or `--until` is set, the list says that command runs
+  automatically instead, so the model isn't asked twice.)
+- **Leftovers**: debug output, temporary files, commented-out code, new TODOs.
+- **Scope**: does the diff do what was asked, and only that?
+
+It is sent at most once per message you send, so the model's next answer is
+accepted as it is (after the `--output-schema`, `--until`, rubric and `stop`
+hook checks, which come after it). It is never sent when nothing changed
+(reads and read-only commands don't count), in plan mode, or on the last
+allowed turn. Each one is a `finish_checklist` event in `--json`.
+
+To use your own list, give a file instead: `finish_checklist =
+"checklist.md"` (at most 4 KiB, sent as written; relative to the config file's
+directory, or to the workspace root in `.oxgraft/config.toml`). A workspace
+config's file is read only when the workspace is trusted; otherwise Oxgraft
+warns and sends the built-in list. The idea comes from SWE-agent's review on
+submit (GRAFT-0179); it is off by default until an evaluation shows it helps.
 
 ## Guards that keep long runs sane
 

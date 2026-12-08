@@ -3548,3 +3548,194 @@ fn image_history_over_the_total_cap_fails_before_sending() {
     assert!(reason.contains("20 MiB") && reason.contains("/compact"), "{reason}");
     assert!(provider.seen.lock().unwrap().is_empty(), "nothing was sent");
 }
+
+/// Runs `tasks` one after another on one session with `configure`d settings;
+/// returns each run's status, all events and the session.
+fn run_checklist(
+    name: &str,
+    configure: &dyn Fn(&mut AgentConfig),
+    turns: serde_json::Value,
+    tasks: &[&str],
+) -> (Vec<Status>, Vec<Event>, Session) {
+    let ws = Ws::new(name);
+    std::fs::write(ws.0.join("a.txt"), "one\n").unwrap();
+    let script: Script = serde_json::from_value(json!({ "turns": turns })).unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    configure(&mut config);
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let statuses = tasks.iter().map(|t| agent.run(&mut session, t, &mut |e| events.push(e.clone())).status).collect();
+    (statuses, events, session)
+}
+
+fn checklists(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::FinishChecklist { source } => Some(source.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn checklist_on(c: &mut AgentConfig) {
+    c.finish_checklist = Some(oxgraft_core::finish_checklist::Checklist::BuiltIn);
+}
+
+// SPEC-0003 AC80, AC81, AC83 (GRAFT-0179): after a run that changed files, the
+// first finish gets the checklist once; the answer after it is accepted.
+#[test]
+fn finish_checklist_is_sent_once_after_changes() {
+    let (statuses, events, session) = run_checklist(
+        "checklist-once",
+        &checklist_on,
+        json!([
+            {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "two\n"}}]},
+            {"text": "Done."},
+            {"tool_calls": [{"name": "bash", "input": {"command": "echo fixed > c.txt"}}]},
+            {"text": "Checked: tests pass, nothing left over."}
+        ]),
+        &["add b.txt"],
+    );
+    assert_eq!(statuses, [Status::Done]);
+    assert_eq!(checklists(&events), ["built_in"]);
+    let history = serde_json::to_string(&session.messages).unwrap();
+    assert_eq!(history.matches("Before you finish, check your work").count(), 1, "{history}");
+    // Append-only: the reminder is a new user message after the first answer.
+    let reminder = session.messages.iter().position(|m| m.text().contains("Before you finish")).unwrap();
+    assert_eq!(session.messages[reminder - 1].text(), "Done.");
+    assert_eq!(session.messages.last().unwrap().text(), "Checked: tests pass, nothing left over.");
+}
+
+// SPEC-0003 AC82 (GRAFT-0179): nothing changed (reads, read-only shell
+// commands, failed changes), no checklist; and it is off by default.
+#[test]
+fn finish_checklist_needs_a_change() {
+    let (statuses, events, _) = run_checklist(
+        "checklist-nochange",
+        &checklist_on,
+        json!([
+            {"tool_calls": [
+                {"name": "read", "input": {"path": "a.txt"}},
+                {"name": "bash", "input": {"command": "ls"}},
+                {"name": "edit", "input": {"path": "missing.txt", "edit": "<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE"}}
+            ]},
+            {"text": "It says one."}
+        ]),
+        &["what does a.txt say?"],
+    );
+    assert_eq!(statuses, [Status::Done]);
+    assert!(checklists(&events).is_empty());
+
+    let (statuses, events, _) = run_checklist(
+        "checklist-off",
+        &|_| {},
+        json!([
+            {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "two\n"}}]},
+            {"text": "Done."}
+        ]),
+        &["add b.txt"],
+    );
+    assert_eq!(statuses, [Status::Done]);
+    assert!(checklists(&events).is_empty());
+}
+
+// SPEC-0003 AC81, AC84 (GRAFT-0179): at most once per user turn, even when the
+// model changes more after it; a new user turn that changes files gets it
+// again; never in plan mode or on the last turn.
+#[test]
+fn finish_checklist_fires_once_per_user_turn_and_not_in_plan_mode() {
+    let write = |f: &str| json!({"tool_calls": [{"name": "write", "input": {"path": f, "content": "x\n"}}]});
+    let (statuses, events, _) = run_checklist(
+        "checklist-turns",
+        &checklist_on,
+        json!([
+            write("b.txt"), {"text": "Done."},
+            write("c.txt"), {"text": "Removed a leftover. Done."},
+            write("d.txt"), {"text": "Done again."}, {"text": "Still done."}
+        ]),
+        &["first", "second"],
+    );
+    assert_eq!(statuses, [Status::Done, Status::Done]);
+    assert_eq!(checklists(&events).len(), 2, "one per user turn");
+
+    let (statuses, events, _) = run_checklist(
+        "checklist-plan",
+        &|c| {
+            checklist_on(c);
+            c.plan_mode = true;
+        },
+        json!([write("b.txt"), {"text": "1. Add b.txt."}]),
+        &["plan it"],
+    );
+    assert_eq!(statuses, [Status::Done]);
+    assert!(checklists(&events).is_empty());
+
+    let (statuses, events, _) = run_checklist(
+        "checklist-last",
+        &|c| {
+            checklist_on(c);
+            c.max_turns = 2;
+        },
+        json!([write("b.txt"), {"text": "Done."}]),
+        &["add b.txt"],
+    );
+    assert_eq!(statuses, [Status::Done], "a finished last turn stays done");
+    assert!(checklists(&events).is_empty());
+}
+
+// SPEC-0003 AC85 (GRAFT-0179): with an automatic check, the built-in list
+// doesn't ask for tests again, and the checklist and the `--until` check are
+// never sent in the same message: the checklist first, then the check judges
+// the reviewed work.
+#[test]
+fn finish_checklist_composes_with_automatic_checks() {
+    let check = if cfg!(windows) { "type done.txt" } else { "cat done.txt" };
+    let (statuses, events, session) = run_checklist(
+        "checklist-until",
+        &|c| {
+            checklist_on(c);
+            c.finish_check = Some(check.into());
+        },
+        json!([
+            {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "two\n"}}]},
+            {"text": "Done."},
+            {"text": "Reviewed; done."},
+            {"tool_calls": [{"name": "write", "input": {"path": "done.txt", "content": "yes\n"}}]},
+            {"text": "Now done."}
+        ]),
+        &["add b.txt"],
+    );
+    assert_eq!(statuses, [Status::Done]);
+    assert_eq!(checklists(&events).len(), 1);
+    let notes: Vec<String> = session.messages.iter().map(|m| m.text()).filter(|t| t.starts_with("[")).collect();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[0].contains("Before you finish") && !notes[0].contains("not done"), "{notes:?}");
+    assert!(notes[0].contains(&format!("`{check}` runs automatically")), "{notes:?}");
+    assert!(!notes[0].contains("did you run the tests"), "{notes:?}");
+    assert!(notes[1].contains("The task is not done") && !notes[1].contains("Before you finish"), "{notes:?}");
+}
+
+// SPEC-0003 AC86 (GRAFT-0179): a custom checklist is sent as written.
+#[test]
+fn finish_checklist_sends_a_custom_list() {
+    let (statuses, events, session) = run_checklist(
+        "checklist-custom",
+        &|c| c.finish_checklist = Some(oxgraft_core::finish_checklist::Checklist::Custom("- CHANGELOG updated".into())),
+        json!([
+            {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "two\n"}}]},
+            {"text": "Done."},
+            {"text": "CHANGELOG updated. Done."}
+        ]),
+        &["add b.txt"],
+    );
+    assert_eq!(statuses, [Status::Done]);
+    assert_eq!(checklists(&events), ["file"]);
+    let history = serde_json::to_string(&session.messages).unwrap();
+    assert!(history.contains("- CHANGELOG updated") && !history.contains("git diff"), "{history}");
+}

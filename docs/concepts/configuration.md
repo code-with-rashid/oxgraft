@@ -38,7 +38,7 @@ are ignored (with a one-line notice each):
 
 `model` · `profile` · `approval_mode` · `rules` · `hooks` · `tools` · `mcp_servers` ·
 `.mcp.json` · `verify_command` · `instructions` · `subagent_model` ·
-`sandbox_network` · `sandbox_expansion` · `profiles/*.toml` · named subagents.
+`sandbox_network` · `sandbox_expansion` · a `finish_checklist` file · `profiles/*.toml` · named subagents.
 
 ```toml
 # ~/.config/oxgraft/config.toml (user config)

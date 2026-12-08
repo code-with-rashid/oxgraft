@@ -6,6 +6,7 @@ pub mod archive;
 pub mod checkpoint;
 pub mod context;
 pub mod deferred;
+pub mod finish_checklist;
 pub mod git;
 pub mod hooks;
 pub mod image;

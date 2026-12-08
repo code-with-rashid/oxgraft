@@ -87,6 +87,11 @@ pub struct FileConfig {
     /// for the session; only a person at the prompt can approve (GRAFT-0178,
     /// trial; default false). User config or trusted workspaces only.
     pub sandbox_expansion: Option<bool>,
+    /// Before the model finishes a turn that changed files, send it a short
+    /// self-review checklist once (GRAFT-0179, trial; default false): `true`
+    /// for the built-in list, or the path of a checklist file (at most 4 KiB).
+    /// A workspace's path is used only when the workspace is trusted.
+    pub finish_checklist: Option<ChecklistSetting>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -106,6 +111,14 @@ pub struct FileConfig {
     /// command = "make migrate DB={db}"`, `[tools.params]`. Workspace entries need trust.
     #[serde(default)]
     pub tools: Vec<oxgraft_tools::custom::ToolDef>,
+}
+
+/// `finish_checklist = true | false | "path/to/checklist.md"` (GRAFT-0179).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum ChecklistSetting {
+    On(bool),
+    File(String),
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +162,10 @@ pub struct Config {
     pub writing_subagents: bool,
     /// GRAFT-0178: offer a one-command sandbox expansion on a denial.
     pub sandbox_expansion: bool,
+    /// GRAFT-0179: the pre-finish checklist, loaded (`None`: off).
+    pub finish_checklist: Option<oxgraft_core::finish_checklist::Checklist>,
+    /// Where a checklist file came from, for `oxgraft config`.
+    pub finish_checklist_file: Option<PathBuf>,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -230,6 +247,8 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         sandbox_network: Vec::new(),
         writing_subagents: false,
         sandbox_expansion: false,
+        finish_checklist: None,
+        finish_checklist_file: None,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -402,6 +421,18 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                 "ignoring `writing_subagents` in {}: workspace not trusted (set it in the user config)",
                 ws_path.display()
             ));
+        }
+        // GRAFT-0179: a checklist file is text sent to the model on the user's
+        // behalf, and a path could name any file the user can read, so a
+        // workspace names one only when trusted. `true`/`false` only add or drop
+        // the built-in reminder and need no trust.
+        if !is_trusted && let Some(ChecklistSetting::File(file)) = &c.finish_checklist {
+            cfg.warnings.push(format!(
+                "ignoring `finish_checklist = \"{file}\"` in {}: workspace not trusted (the built-in list is used; \
+                 set a file in the user config, or trust the workspace)",
+                ws_path.display()
+            ));
+            c.finish_checklist = Some(ChecklistSetting::On(true));
         }
         // GRAFT-0178: offering to widen the sandbox is the user's choice.
         if !is_trusted && c.sandbox_expansion.take().is_some() {
@@ -586,6 +617,26 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.sandbox_expansion {
             cfg.sandbox_expansion = v;
+            used = true;
+        }
+        if let Some(v) = layer.finish_checklist {
+            (cfg.finish_checklist, cfg.finish_checklist_file) = match v {
+                ChecklistSetting::On(false) => (None, None),
+                ChecklistSetting::On(true) => (Some(oxgraft_core::finish_checklist::Checklist::BuiltIn), None),
+                ChecklistSetting::File(file) => {
+                    // Relative to the file that names it: the user config's
+                    // directory, or the workspace root for its own config.
+                    let base = if source == ws_path.display().to_string() {
+                        workspace.to_path_buf()
+                    } else {
+                        Path::new(&source).parent().map(Path::to_path_buf).unwrap_or_default()
+                    };
+                    let path = base.join(&file);
+                    let list = oxgraft_core::finish_checklist::Checklist::from_file(&path)
+                        .map_err(|e| format!("{source}: {e}"))?;
+                    (Some(list), Some(path))
+                }
+            };
             used = true;
         }
         if let Some(v) = layer.bell {
@@ -813,6 +864,41 @@ mod tests {
         let cfg = resolve(&ws, &flags).unwrap();
         assert!(!cfg.trusted && !cfg.sandbox_expansion);
         assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `sandbox_expansion`")), "{:?}", cfg.warnings);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0003 AC87, AC88 (GRAFT-0179): off by default; an untrusted workspace
+    // may turn on the built-in list but its checklist file is ignored with a
+    // warning; an oversized file is an error.
+    #[test]
+    fn untrusted_workspaces_cannot_choose_the_finish_checklist_file() {
+        use oxgraft_core::finish_checklist::Checklist;
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-checklist-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        let _ = std::fs::remove_file(ws.join(".oxgraft/config.toml"));
+        assert_eq!(resolve(&ws, &flags).unwrap().finish_checklist, None);
+        std::fs::write(ws.join(".oxgraft/config.toml"), "finish_checklist = true\n").unwrap();
+        assert_eq!(resolve(&ws, &flags).unwrap().finish_checklist, Some(Checklist::BuiltIn));
+        std::fs::write(ws.join("CHECKLIST.md"), "- secret plan\n").unwrap();
+        std::fs::write(ws.join(".oxgraft/config.toml"), "finish_checklist = \"CHECKLIST.md\"\n").unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(!cfg.trusted);
+        assert_eq!(cfg.finish_checklist, Some(Checklist::BuiltIn));
+        assert_eq!(cfg.finish_checklist_file, None);
+        assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `finish_checklist")), "{:?}", cfg.warnings);
+        // Not read at all, so even an oversized file is no error here.
+        std::fs::write(ws.join("CHECKLIST.md"), "x".repeat(10_000)).unwrap();
+        assert!(resolve(&ws, &flags).is_ok());
+        std::fs::write(ws.join(".oxgraft/config.toml"), "finish_checklist = 3\n").unwrap();
+        assert!(resolve(&ws, &flags).is_err(), "only true, false or a path");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

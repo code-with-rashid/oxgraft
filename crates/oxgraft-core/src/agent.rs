@@ -174,6 +174,14 @@ pub struct AgentConfig {
     /// after Gemini CLI). Only a person can approve. `None`: off (the default;
     /// trial).
     pub sandbox_expansion: Option<crate::sandbox_expansion::Settings>,
+    /// Once per user turn, when the model tries to finish after changing
+    /// files, send it a short self-review checklist and let it continue
+    /// (GRAFT-0179, after SWE-agent's review on submit). `None`: off (the
+    /// default; trial).
+    pub finish_checklist: Option<crate::finish_checklist::Checklist>,
+    /// Plan mode is on (GRAFT-0070; set by the CLI). The pre-finish checklist
+    /// is not sent in plan mode.
+    pub plan_mode: bool,
 }
 
 impl AgentConfig {
@@ -211,6 +219,8 @@ impl AgentConfig {
             parallel_reads: false,
             writing_subagents: false,
             sandbox_expansion: None,
+            finish_checklist: None,
+            plan_mode: false,
         }
     }
 
@@ -1018,6 +1028,7 @@ impl<'a> Agent<'a> {
         config.pin_system_prompt = false;
         config.defer_mcp_tools = false;
         config.todo_reminder = false;
+        config.finish_checklist = None;
         let approver = WriterApprover { parent: self.approver };
         // Its own tool list stays empty, so the parent's tool notices (a
         // background command exiting) are not taken by the child.
@@ -1320,6 +1331,10 @@ impl<'a> Agent<'a> {
         let mut usage = Usage::default();
         let mut continuations = 0;
         let mut changed_files = false;
+        // GRAFT-0179: a call this run made that changed files (as the verify gate
+        // counts changes), and whether the pre-finish checklist was sent.
+        let mut run_changed = false;
+        let mut checklist_sent = false;
         let mut verify_failures = 0;
         let mut gate = crate::verify_gate::VerifyGate::new(self.config.verify_gate)
             .with_command(self.config.verify_command.as_deref().or(self.config.finish_check.as_deref()));
@@ -1621,6 +1636,24 @@ impl<'a> Agent<'a> {
                     self.save(session, emit);
                     continue;
                 }
+                // Pre-finish checklist (GRAFT-0179, after SWE-agent's review on
+                // submit): once per user turn, when this run changed files, ask the
+                // model to check its work before "done" is accepted. It comes before
+                // the schema, `--until`, rubric and stop-hook checks, so those judge
+                // the reviewed work; the answer after it is not sent the list again.
+                if let Some(checklist) = &self.config.finish_checklist
+                    && depth == 0
+                    && run_changed
+                    && !checklist_sent
+                    && !self.config.plan_mode
+                    && !last_turn
+                {
+                    checklist_sent = true;
+                    emit(&Event::FinishChecklist { source: checklist.source().into() });
+                    session.messages.push(Message::user(checklist.message(&checks)));
+                    self.save(session, emit);
+                    continue;
+                }
                 // Structured output (GRAFT-0101, after Codex's `exec --output-schema`):
                 // the final answer must be a JSON object matching the schema.
                 if let Some(schema) = &self.config.output_schema
@@ -1803,6 +1836,7 @@ impl<'a> Agent<'a> {
                 } else {
                     let output = self.execute(session, &mut state, &id, &name, &input, emit);
                     gate.record(kind, output.is_error, &output.content);
+                    run_changed |= kind == crate::verify_gate::Kind::Mutation && !output.is_error;
                     output
                 };
                 // Known secret values never enter the history or the event stream (GRAFT-0145).

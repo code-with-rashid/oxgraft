@@ -975,6 +975,8 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.verify_gate = cfg.verify_gate;
     config.stream = cfg.stream;
     config.todo_reminder = !common.plan;
+    config.plan_mode = common.plan;
+    config.finish_checklist = cfg.finish_checklist.clone();
     config.checkpoints = cfg.checkpoints;
     config.pin_system_prompt = cfg.pin_system_prompt;
     config.defer_mcp_tools = cfg.defer_mcp_tools;
@@ -1483,6 +1485,15 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "parallel_reads", cfg.parallel_reads),
         format!("{:<20} {}", "writing_subagents", cfg.writing_subagents),
         format!("{:<20} {}", "sandbox_expansion", cfg.sandbox_expansion),
+        format!(
+            "{:<20} {}",
+            "finish_checklist",
+            match (&cfg.finish_checklist, &cfg.finish_checklist_file) {
+                (None, _) => "off".to_string(),
+                (Some(_), Some(file)) => file.display().to_string(),
+                (Some(_), None) => "built-in".to_string(),
+            }
+        ),
         format!("{:<20} {}", "recall", cfg.recall),
         format!(
             "{:<20} {}",
@@ -2226,6 +2237,7 @@ fn set_plan(config: &mut AgentConfig, on: bool) {
         parts.push(PLAN_INSTRUCTIONS.into());
     }
     config.todo_reminder = !on;
+    config.plan_mode = on;
     config.append_system = if parts.is_empty() { None } else { Some(parts.join("\n\n")) };
 }
 
