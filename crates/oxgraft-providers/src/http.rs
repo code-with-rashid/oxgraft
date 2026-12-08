@@ -129,13 +129,24 @@ fn send(
     match request.send_json(body) {
         Ok(response) => Ok(response),
         Err(ureq::Error::Status(code, response)) => {
-            let retry_after_ms = response
-                .header("retry-after")
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .map(|secs| (secs.max(0.0) * 1000.0) as u64);
+            let retry_after_ms = response.header("retry-after").and_then(|v| retry_after_ms(v, now_secs()));
             let should_retry = response.header("x-should-retry").map(|v| v.trim().to_ascii_lowercase());
             let text = response.into_string().unwrap_or_default();
             let mut kind = classify(code);
+            // Out of quota or credit: waiting won't help (GRAFT-0156, after Codewhale).
+            if kind == ErrorKind::Transient && is_billing_error(provider, &text) {
+                return Err(ProviderError {
+                    provider: provider.into(),
+                    kind: ErrorKind::BadRequest,
+                    status: Some(code),
+                    message: format!(
+                        "HTTP {code}: out of quota or credit, not retried: {}. Check the plan and billing for this \
+                         API key.",
+                        error_message(&text)
+                    ),
+                    retry_after_ms: None,
+                });
+            }
             match should_retry.as_deref() {
                 Some("false") => {
                     if kind == ErrorKind::Transient {
@@ -157,6 +168,72 @@ fn send(
             Err(ProviderError::new(provider, ErrorKind::Transient, format!("network error calling {url}: {t}")))
         }
     }
+}
+
+/// A rate-limit response that is really about quota or billing. OpenAI marks it
+/// `insufficient_quota`; other providers (DashScope among the compatible ones) use
+/// that code for ordinary rate limits, so elsewhere only billing wording counts.
+pub(crate) fn is_billing_error(provider: &str, body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let code = serde_json::from_str::<Value>(body).ok().and_then(|v| {
+        ["/error/code", "/error/type", "/code", "/type"]
+            .iter()
+            .find_map(|p| v.pointer(p).and_then(Value::as_str).map(str::to_ascii_lowercase))
+    });
+    if provider == "openai" && code.as_deref() == Some("insufficient_quota") {
+        return true;
+    }
+    const BILLING: &[&str] = &[
+        "exceeded your current quota",
+        "check your plan and billing",
+        "billing details",
+        "insufficient balance",
+        "insufficient credit",
+        "credit balance is too low",
+        "payment required",
+        "out of credits",
+    ];
+    BILLING.iter().any(|p| lower.contains(p))
+}
+
+/// Seconds since the Unix epoch.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `Retry-After` as milliseconds: delay seconds (`120`, `1.5`) or an HTTP date
+/// (`Wed, 21 Oct 2015 07:28:00 GMT`, RFC 9110 IMF-fixdate) relative to `now`.
+pub(crate) fn retry_after_ms(value: &str, now: u64) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<f64>() {
+        return secs.is_finite().then(|| (secs.max(0.0) * 1000.0) as u64);
+    }
+    let at = http_date_secs(value)?;
+    Some(at.saturating_sub(now) * 1000)
+}
+
+/// Parse an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) to Unix seconds.
+fn http_date_secs(value: &str) -> Option<u64> {
+    let mut parts = value.split_whitespace();
+    let _weekday = parts.next()?;
+    let day: u64 = parts.next()?.parse().ok()?;
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let month_name = parts.next()?.to_ascii_lowercase();
+    let month = MONTHS.iter().position(|m| *m == month_name)? as u64 + 1;
+    let year: u64 = parts.next()?.parse().ok()?;
+    let mut hms = parts.next()?.split(':').map(|n| n.parse::<u64>().ok());
+    let (h, m, sec) = (hms.next()??, hms.next()??, hms.next()??);
+    if parts.next()? != "GMT" || !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 60 || year < 1970 {
+        return None;
+    }
+    // Days from civil date (Howard Hinnant's algorithm), year >= 1970.
+    let (y, mo) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * mo + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + m * 60 + sec)
 }
 
 pub(crate) fn classify(status: u16) -> ErrorKind {
@@ -247,5 +324,31 @@ mod tests {
         let past = std::time::Instant::now() - Duration::from_secs(1);
         let e = read_sse_until("t", "data: x\n\n".as_bytes(), past, &mut |_, _| Ok(())).unwrap_err();
         assert!(e.message.starts_with(STALLED), "{}", e.message);
+    }
+
+    // GRAFT-0156: Retry-After as seconds or an HTTP date.
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        assert_eq!(super::retry_after_ms("120", 0), Some(120_000));
+        assert_eq!(super::retry_after_ms(" 1.5 ", 0), Some(1_500));
+        assert_eq!(super::http_date_secs("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(super::retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_677), Some(100_000));
+        assert_eq!(super::retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_999), Some(0), "past dates wait 0");
+        assert_eq!(super::retry_after_ms("soon", 0), None);
+        assert_eq!(super::retry_after_ms("Sun, 06 Nov 1994 25:49:37 GMT", 0), None);
+    }
+
+    // GRAFT-0156: quota and billing errors are recognised; DashScope-style
+    // `insufficient_quota` from other providers is a rate limit.
+    #[test]
+    fn billing_errors_are_recognised() {
+        let quota = r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+        assert!(super::is_billing_error("openai", quota));
+        assert!(super::is_billing_error("compatible", quota), "the wording alone counts");
+        let dashscope = r#"{"code":"insufficient_quota","message":"Requests rate limit exceeded"}"#;
+        assert!(!super::is_billing_error("compatible", dashscope));
+        assert!(super::is_billing_error("openai", dashscope));
+        assert!(!super::is_billing_error("openai", r#"{"error":{"message":"Rate limit reached for requests"}}"#));
+        assert!(super::is_billing_error("openrouter", "Payment Required: out of credits"));
     }
 }

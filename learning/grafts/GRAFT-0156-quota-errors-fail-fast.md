@@ -1,0 +1,62 @@
+---
+id: GRAFT-0156
+title: Quota and billing errors fail fast; long server waits are reported
+kind: adopt
+status: trial
+seam: provider
+donor: codewhale
+donor_version: "v0.10.4"
+license: MIT
+origin: clean-room
+strategy: ""
+opened: 2026-12-08
+decided: ""
+---
+
+## Observation
+
+Codewhale gives rate-limit retries their own budget, reads `Retry-After` as
+seconds or an HTTP date, returns at once when the server asks for a longer
+wait than it would make, and never retries quota or billing errors, reading
+`insufficient_quota` per provider (billing on OpenAI, a rate limit on
+DashScope)
+([rate-limit-retries.md](https://github.com/codewhale-hq/Codewhale/blob/v0.10.4/docs/rate-limit-retries.md),
+[9d0ac42](https://github.com/codewhale-hq/Codewhale/commit/9d0ac42c569956b3cfd6feb994127b1e13063387),
+[159c25f](https://github.com/codewhale-hq/Codewhale/commit/159c25f3299b0ebf71e685e98470b3f41cc2b490)).
+Oxgraft treated every 429 as transient (an OpenAI account out of credit was
+retried 6 times over about 30 s), parsed only numeric `Retry-After`, and
+capped a server's wait at 60 s, retrying a 5-minute limit early.
+
+## Why it matters
+
+A run that can't succeed should end quickly with the real reason ("out of
+quota"), not after a minute of misleading `retrying` events; and retrying
+before the server's window ends wastes the attempts.
+
+## Hypothesis
+
+Quota errors end the run on the first response with a billing message; a long
+`Retry-After` ends it with the wait named; short hints and ordinary 429s are
+unchanged (verified by unit and fake-server tests).
+
+## Implementation
+
+- `oxgraft-providers/src/http.rs`: `is_billing_error` (OpenAI's
+  `insufficient_quota`; billing phrases for every provider) makes a transient
+  status `BadRequest` with "out of quota or credit, not retried";
+  `retry_after_ms` parses seconds or an IMF-fixdate.
+- `oxgraft-core/src/retry.rs`: a hint longer than `max_wait` returns the error
+  at once with "(the server asked to wait N s; not retried)".
+
+SPEC-0001 AC12. Tests: `retry_after_accepts_seconds_and_http_dates`,
+`billing_errors_are_recognised`,
+`long_server_waits_are_reported_not_retried_early`,
+`quota_errors_fail_fast_and_http_date_retry_after_is_read`.
+
+## Evaluation
+
+Behaviour on errors only; the tests are the evidence.
+
+## Decision
+
+Pending.

@@ -234,3 +234,23 @@ fn prompt_cache_key_and_cached_tokens_over_http() {
     let c = Anthropic::new("k", &url, None, false).complete(&with_id()).unwrap();
     assert_eq!((c.usage.input_tokens, c.usage.cached_input_tokens), (100, 70));
 }
+
+// GRAFT-0156: an OpenAI quota error is not retried; an HTTP-date Retry-After is read.
+#[test]
+fn quota_errors_fail_fast_and_http_date_retry_after_is_read() {
+    let (url, _rx) = serve_once(
+        429,
+        "",
+        r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}"#,
+    );
+    let preset = *PRESETS.iter().find(|p| p.id == "openai").unwrap();
+    let err = OpenAiCompatible::new(preset, &url, Some("k".into())).complete(&req("gpt-x")).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::BadRequest, "{err}");
+    assert!(err.message.contains("out of quota or credit, not retried"), "{err}");
+
+    let (url, _rx) =
+        serve_once(429, "retry-after: Fri, 01 Jan 2100 00:00:00 GMT\r\n", r#"{"error":{"message":"slow down"}}"#);
+    let err = OpenAiCompatible::new(preset, &url, Some("k".into())).complete(&req("gpt-x")).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Transient);
+    assert!(err.retry_after_ms.is_some_and(|ms| ms > 3_600_000), "{:?}", err.retry_after_ms);
+}

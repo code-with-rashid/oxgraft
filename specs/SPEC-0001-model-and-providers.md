@@ -2,7 +2,7 @@
 id: SPEC-0001
 title: Conversation model and providers
 status: implemented
-grafts: [GRAFT-0045, GRAFT-0146]
+grafts: [GRAFT-0045, GRAFT-0146, GRAFT-0156]
 ---
 
 # SPEC-0001: Conversation model and providers
@@ -67,3 +67,8 @@ provider-neutral conversation model and a small `Provider` trait.
   `Usage.cached_input_tokens` reports the cached part of `input_tokens`
   (OpenAI `prompt_tokens_details.cached_tokens`, Anthropic
   `cache_read_input_tokens`); `session_finished` carries it when non-zero.
+- **AC12** `Retry-After` is read as seconds or as an HTTP date. A rate-limit
+  response that is about quota or billing (OpenAI `insufficient_quota`, or
+  billing wording from any provider) is not retried and says so. When the
+  server asks to wait longer than the retry policy's longest wait, the error
+  is returned at once, naming the requested wait, instead of retrying early.

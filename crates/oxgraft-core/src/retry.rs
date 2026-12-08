@@ -76,6 +76,15 @@ fn with_retries(
             // holding back huge tool arguments): retry it once, not `max_attempts` times
             // of a long idle timeout each (GRAFT-0137, after Qwen Code).
             Err(e) if e.message.starts_with(STALLED) && stalls >= 1 => return Err(e),
+            // The server asked for a longer pause than we'd wait: retrying sooner only
+            // burns attempts against the same limit (GRAFT-0156, after Codewhale).
+            Err(mut e)
+                if e.retryable() && e.retry_after_ms.is_some_and(|ms| ms > policy.max_wait.as_millis() as u64) =>
+            {
+                let secs = e.retry_after_ms.unwrap_or(0).div_ceil(1000);
+                e.message = format!("{} (the server asked to wait {secs} s; not retried)", e.message);
+                return Err(e);
+            }
             Err(e) if e.retryable() && attempt < policy.max_attempts => {
                 if e.message.starts_with(STALLED) {
                     stalls += 1;
@@ -172,5 +181,36 @@ mod tests {
         assert_eq!(p.wait(1, Some(1500)), Duration::from_millis(1500));
         assert_eq!(p.wait(30, None), p.max_wait);
         assert_eq!(p.wait(1, Some(10_000_000)), p.max_wait);
+    }
+
+    // GRAFT-0156: a server wait longer than max_wait ends the retries at once.
+    #[test]
+    fn long_server_waits_are_reported_not_retried_early() {
+        struct Limited;
+        impl Provider for Limited {
+            fn id(&self) -> &str {
+                "limited"
+            }
+            fn complete(&self, _r: &CompletionRequest) -> Result<Completion, ProviderError> {
+                let mut e = ProviderError::new("limited", ErrorKind::Transient, "HTTP 429: slow down");
+                e.retry_after_ms = Some(300_000);
+                Err(e)
+            }
+        }
+        let mut retries = 0;
+        let slept = Mutex::new(Duration::ZERO);
+        let err = complete_with_retries(
+            &Limited,
+            &req(),
+            &RetryPolicy::default(),
+            &|d| *slept.lock().unwrap() += d,
+            &mut |_, _, _| retries += 1,
+        )
+        .unwrap_err();
+        assert_eq!(retries, 0);
+        assert_eq!(*slept.lock().unwrap(), Duration::ZERO);
+        assert!(err.message.contains("asked to wait 300 s"), "{}", err.message);
+        // A short hint is still honoured.
+        assert_eq!(RetryPolicy::default().wait(1, Some(5_000)), Duration::from_secs(5));
     }
 }
