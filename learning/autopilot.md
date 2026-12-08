@@ -67,6 +67,13 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [x] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys ask (env-var git config such as `GIT_SSH_COMMAND` still out of scope)
 - [x] (264) `approval_resolved` says `decided_by: "user"` when `--yes` answered: no change; docs/headless.md defines `user` as "the approver was asked (with `--yes`, the automatic yes)" and documented filters rely on it. A person-vs-automatic distinction would be a new optional field (protocol is append-only); left for the maintainer
+- [x] Independent review of iterations 322–334: 1 serious, 2 correctness, 2 minor findings (fixes in flight as iterations 335–339):
+  - [ ] (335) Vertex runs `gcloud` by bare name from PATH, unsandboxed, in the workspace: a sandboxed command can plant one (`.`, empty or workspace PATH entries)
+  - [ ] (336) after the finish checklist, a failing test run is hidden: the run ends Done with the earlier answer
+  - [ ] (337) images: no request-wide count (100) or pixel-size limits (8000 px; 2000 px past 20 images); 5 MB measured on decoded bytes
+  - [ ] (338) sandbox expansion: a repository whose `HEAD` is a symlink isn't recognised
+  - [ ] (339) sandbox expansion: an outside-home `XDG_CONFIG_HOME`/`XDG_DATA_HOME` is protected only at its `oxgraft` subfolder
+- [ ] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98
 - [x] Independent review of iterations 312–321: 1 serious, 5 correctness, 4 minor findings (all fixed: 325–334):
   - [x] (325) sandbox expansion: bare repositories (`proj.git`) aren't spotted by the protected-name walk
   - [x] (326) sandbox expansion: an "always" grant is kept when the re-run's sandbox can't be set up, breaking every later bash call
@@ -277,3 +284,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: review fixes 331–334 merged (checklist needs two turns left and never turns a finished answer into stopped; thinking line survives notices; missing AC tests added). In flight: 325–330.
 - 2026-12-08: review fixes 325–330 merged (git directories by content, grants only when the re-run ran, no nested expansion after an edit, persistence locations outside home refused by class, checklist file protected, grants re-checked before use). All 10 findings of the 312–321 review are fixed.
 - 2026-12-08: Bedrock and Vertex providers merged (GRAFT-0182/0183, iterations 323–324; no new dependencies, SHA-256/HMAC/CRC-32 written in-crate). All ROADMAP backlog and "still open" items are now done as trials.
+- 2026-12-08: review of 322–334 done (1 serious, 2 correctness, 2 minor; the hand-written crypto matched 274 vectors); fixes 335–339 started (R22). Watcher: 4 harnesses have new releases; triage started.
