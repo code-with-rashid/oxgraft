@@ -10,6 +10,8 @@
 # last_reviewed: the upstream release tag (or commit) whose changes are fully
 # reflected in learning/harnesses/<id>.md. Empty = never reviewed.
 # scripts/watch-harnesses.mjs compares this with upstream and reports drift.
+# tag_pattern: optional regex for repos that tag several products; the newest
+# matching tag (by version order) counts as the latest release.
 # Licenses verified via the GitHub API on 2026-11-24; re-check on each review.
 
 [[harness]]
@@ -20,6 +22,7 @@ license = "Apache-2.0"
 language = "Rust"
 policy = "adapt"
 last_reviewed = "rust-v0.172.0"
+tag_pattern = "^rust-v\\d+\\.\\d+\\.\\d+$"
 focus = ["sandbox", "approval", "edit_format"]
 
 [[harness]]
@@ -40,6 +43,7 @@ license = "MIT"
 language = "TypeScript"
 policy = "adapt"
 last_reviewed = "v1.19.6"
+tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["approval", "sessions", "server_api"]
 
 [[harness]]
@@ -81,6 +85,7 @@ license = "MIT"
 language = "TypeScript"
 policy = "adapt"
 last_reviewed = "dsh-v0.2.3-alpha.2"
+tag_pattern = "^dsh-v\\d+\\.\\d+\\.\\d+(-(alpha|beta|rc)\\.\\d+)?$"
 focus = ["plugins", "event_log", "profiles"]
 
 [[harness]]
@@ -134,6 +139,7 @@ license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
 last_reviewed = "v2.0.0-vscode"
+tag_pattern = "^v\\d+\\.\\d+\\.\\d+-vscode$"
 focus = ["ide", "checks"]
 
 [[harness]]
@@ -144,6 +150,7 @@ license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
 last_reviewed = "v0.28.4"
+tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["context", "tools"]
 
 [[harness]]

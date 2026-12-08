@@ -9,7 +9,7 @@
   "scripts": {
     "check": "pnpm check:rust && pnpm check:repo && pnpm site:build",
     "check:rust": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
-    "check:repo": "node scripts/check-layering.mjs && node scripts/sync-skills.mjs --check && node scripts/check-learning.mjs",
+    "check:repo": "node --test scripts/watch-harnesses.test.mjs && node scripts/check-layering.mjs && node scripts/sync-skills.mjs --check && node scripts/check-learning.mjs",
     "skills:sync": "node scripts/sync-skills.mjs",
     "watch": "node scripts/watch-harnesses.mjs",
     "site:dev": "pnpm --filter @oxgraft/site dev",
