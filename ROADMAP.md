@@ -61,7 +61,7 @@ Done: switching model or mode inside chat (`/model`, `/mode`).
 Done: image input (`run --image`, `@shot.png`; GRAFT-0177, ADR 0014).
 Done: a live "thinking" line in the terminal (GRAFT-0180; no token count yet).
 Done: images in tool results (trial `read_images`, GRAFT-0181, ADR 0016).
-Still open (new): Bedrock and Vertex.
+Done: Claude on Amazon Bedrock and Google Vertex AI (trials, GRAFT-0182/0183).
 
 ## Docs
 
@@ -85,4 +85,4 @@ Still open (new): Bedrock and Vertex.
 ## Later
 
 - TUI (ratatui), IDE extension, web console for session replays,
-  more providers (Bedrock, Vertex), Landlock-based sandbox without bubblewrap.
+  more providers, Landlock-based sandbox without bubblewrap.

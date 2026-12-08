@@ -164,8 +164,10 @@ renders them (`pnpm site:dev`) and so does GitHub.
    (GRAFT-0001/0015/0024/0038) and `fewer-prompts` vs default.
 3. ROADMAP backlog is done as trials. Image input (GRAFT-0177, ADR 0014)
    needs a real vision-model check; sandbox expansion on denial (GRAFT-0178,
-   ADR 0015) needs a hands-on check of the prompt. Next ideas: Bedrock/Vertex
-   providers; a reasoning-token count on the thinking line (needs a new ADR).
+   ADR 0015) needs a hands-on check of the prompt. Bedrock and Vertex
+   (GRAFT-0182/0183) need a check against real accounts. Next ideas: a
+   reasoning-token count on the thinking line (needs a new ADR); AWS profiles
+   and Google ADC for the platform providers.
 
 ## Known problems
 

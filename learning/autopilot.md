@@ -276,3 +276,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: review of 312–321 done (1 serious, 5 correctness, 4 minor); fixes 325–334 started (R20 sandbox expansion, R21 checklist and thinking line).
 - 2026-12-08: review fixes 331–334 merged (checklist needs two turns left and never turns a finished answer into stopped; thinking line survives notices; missing AC tests added). In flight: 325–330.
 - 2026-12-08: review fixes 325–330 merged (git directories by content, grants only when the re-run ran, no nested expansion after an edit, persistence locations outside home refused by class, checklist file protected, grants re-checked before use). All 10 findings of the 312–321 review are fixed.
+- 2026-12-08: Bedrock and Vertex providers merged (GRAFT-0182/0183, iterations 323–324; no new dependencies, SHA-256/HMAC/CRC-32 written in-crate). All ROADMAP backlog and "still open" items are now done as trials.
