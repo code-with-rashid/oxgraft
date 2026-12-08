@@ -811,6 +811,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.checkpoints = cfg.checkpoints;
     config.pin_system_prompt = cfg.pin_system_prompt;
     config.defer_mcp_tools = cfg.defer_mcp_tools;
+    config.compact_at = cfg.compact_at;
     let (program, args) = oxgraft_tools::shell_program();
     config.shell = oxgraft_core::hooks::Shell { program, args };
     config.hooks = cfg.hooks.clone();
@@ -1216,6 +1217,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "checkpoints", cfg.checkpoints),
         format!("{:<20} {}", "pin_system_prompt", cfg.pin_system_prompt),
         format!("{:<20} {}", "defer_mcp_tools", cfg.defer_mcp_tools),
+        format!("{:<20} {}", "compact_at", cfg.compact_at.map_or("off".to_string(), |v| v.to_string())),
         format!("{:<20} {}", "bell", cfg.bell),
         format!("{:<20} {}", "max_turns", cfg.max_turns),
         format!("{:<20} {}", "max_tokens", cfg.max_tokens),

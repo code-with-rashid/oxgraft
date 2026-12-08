@@ -89,7 +89,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0144, SPEC-0003 AC20) Subagents fail closed without an approver: spec + test before writing subagents (openhands)
 - [x] (GRAFT-0167) Deferred tool schemas behind `tool_search` (qwen-code, vtcode, hermes; MCP only, opt-in `defer_mcp_tools`)
 - [ ] Declarative shell-backed custom tools, trust-gated (crush)
-- [ ] Compaction threshold cap on 1M-token windows (claude-code; needs evaluation)
+- [x] (GRAFT-0168) Compaction threshold cap on 1M-token windows (claude-code; opt-in `compact_at`, needs evaluation)
 - [x] (GRAFT-0149) `--yes` must not auto-approve risk-rail commands; `--yes-risky` opt-out (kimi-code P5, warp) — security
 - [x] (GRAFT-0150) curl/wget/nc always ask, never covered by "always"; hint web_fetch (vtcode A) — security
 - [x] (GRAFT-0151) Loop guard catches repeating cycles of length 2–4 (forgecode P2)

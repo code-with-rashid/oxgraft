@@ -107,6 +107,7 @@ max_turns = 50
 max_tokens = 16000             # per response
 max_session_tokens = 2000000   # stop a run above this many tokens
 context_window = 200000        # compaction at 80%; 0 disables
+compact_at = 0                 # trial: also compact once a request reaches this many tokens (e.g. 400000 on 1M-token models); 0 = off
 instructions = "Use British English. Prefer small commits."   # added to the system prompt (also --append-system-prompt)
 verify_command = "auto"       # or a command; after edits, failures go back to the model (trusted workspaces)
 verify_gate = 3                # trial, off by default: after 3 file changes with no test or build run, refuse more until one runs

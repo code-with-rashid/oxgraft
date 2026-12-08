@@ -2224,3 +2224,28 @@ fn edited_commands_refused_by_a_hook_are_reported_as_not_run() {
     assert!(!r[0].0 && r[0].1.contains("was not run") && r[0].1.contains("pre_tool hook"), "{r:?}");
     assert!(!ws.0.join("out.txt").exists());
 }
+
+// SPEC-0006 AC20 (GRAFT-0168): `compact_at` compacts below 80% of a large window.
+#[test]
+fn compact_at_caps_the_compaction_point() {
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "ls", "input": {}}]},
+        {"text": "SUMMARY: listed the workspace"},
+        {"text": "all done"}
+    ]});
+    let ws = Ws::new("compact-at");
+    let (_, _, session) = run_with(&ws, script.clone(), |c| c.context_window = Some(1_000_000), None);
+    assert_eq!(session.compactions, 0, "80% of 1M is far away");
+    let ws = Ws::new("compact-at-cap");
+    let (status, _, session) = run_with(
+        &ws,
+        script,
+        |c| {
+            c.context_window = Some(1_000_000);
+            c.compact_at = Some(10);
+        },
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    assert_eq!(session.compactions, 1);
+}

@@ -99,3 +99,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   assistant message) is replaced by the trace of AC18, with a warning naming
   why the summary failed. Other context strategies keep the
   full history when the summary fails (ADR 0012).
+- **AC20** With `compact_at = N` (off by default), a request that used more
+  than N tokens triggers compaction even when 80% of the context window is
+  further away; the earlier of the two points wins, and the thrash breaker
+  and all other compaction behaviour are unchanged.

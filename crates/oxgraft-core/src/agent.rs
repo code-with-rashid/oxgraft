@@ -119,6 +119,10 @@ pub struct AgentConfig {
     /// Keep MCP tool schemas out of requests until `tool_search` finds them
     /// (GRAFT-0167, after Hermes Agent and VT Code). Off by default (trial).
     pub defer_mcp_tools: bool,
+    /// Compact once a request uses this many tokens, even when 80% of the
+    /// window is further away (GRAFT-0168, after Claude Code's ~400K point on
+    /// 1M-token models: compact for quality, not only to fit). `None`: 80% only.
+    pub compact_at: Option<u64>,
 }
 
 impl AgentConfig {
@@ -149,6 +153,7 @@ impl AgentConfig {
             secrets: crate::secrets::Secrets::default(),
             pin_system_prompt: false,
             defer_mcp_tools: false,
+            compact_at: None,
         }
     }
 
@@ -1277,7 +1282,7 @@ impl<'a> Agent<'a> {
 
             let context_used = completion.usage.input_tokens + completion.usage.output_tokens;
             if let Some(window) = self.config.context_window
-                && context_used > window * 8 / 10
+                && context_used > self.config.compact_at.map_or(window * 8 / 10, |cap| cap.min(window * 8 / 10))
             {
                 // Compaction thrash breaker (GRAFT-0119, after Claude Code): a context that
                 // is still full right after compacting, or compaction failing twice in a
