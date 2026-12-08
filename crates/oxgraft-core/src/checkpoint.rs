@@ -147,10 +147,10 @@ impl Checkpoints {
 
     fn git(&self, args: &[&str]) -> Result<String, String> {
         let hooks = self.git_dir.join("oxgraft-no-hooks");
-        let out = Command::new("git")
+        // The shared hardening (GRAFT-0125), with hooks pointed at our own empty dir.
+        let out = crate::git::harden(&mut Command::new("git"))
             .arg("-c")
             .arg(format!("core.hooksPath={}", hooks.display()))
-            .args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"])
             .arg("--git-dir")
             .arg(&self.git_dir)
             .arg("--work-tree")

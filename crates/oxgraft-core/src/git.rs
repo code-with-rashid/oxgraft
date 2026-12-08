@@ -7,6 +7,35 @@ use std::time::{Duration, Instant};
 /// How long a git command for the session-start context may take (GRAFT-0115).
 pub const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The null device, for config values that must point nowhere.
+pub const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// Make a git command safe to run in a repository Oxgraft didn't create
+/// (GRAFT-0125, after Crush e594ced): a repo's `.git/config` can name programs
+/// git runs on its own (fsmonitor, hooks, pager, external diff), so those are
+/// switched off on the command line, which beats any config file, and system
+/// config and credential prompts are ignored. Global config still applies (the
+/// user's identity for commits). Add the options before the subcommand; pass
+/// `--no-ext-diff` to `diff`/`log -p` yourself. Filter drivers (`filter.*.clean`)
+/// can't be switched off by name and remain a known gap.
+pub fn harden(cmd: &mut Command) -> &mut Command {
+    cmd.args(["-c", "core.fsmonitor=false"])
+        .arg("-c")
+        .arg(format!("core.hooksPath={NULL_DEVICE}"))
+        .args(["-c", "core.pager=cat", "-c", "diff.external=", "-c", "core.untrackedCache=false"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env_remove("GIT_EXTERNAL_DIFF")
+}
+
+/// `git -C <dir>` with [`harden`] applied: the way Oxgraft runs git in the user's repo.
+pub fn command(dir: &std::path::Path) -> Command {
+    let mut cmd = Command::new("git");
+    harden(&mut cmd).arg("-C").arg(dir);
+    cmd
+}
+
 /// Why [`output_with_timeout`] produced no output.
 #[derive(Debug)]
 pub enum RunError {

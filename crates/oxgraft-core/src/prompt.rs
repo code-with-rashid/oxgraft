@@ -54,7 +54,8 @@ fn git_summary_with(workspace: &Path, program: &std::ffi::OsStr, timeout: std::t
     // Ok(Some(stdout)) on success, Ok(None) on failure, Err(()) on timeout.
     let git = |args: &[&str]| -> Result<Option<String>, ()> {
         let mut cmd = std::process::Command::new(program);
-        cmd.arg("-C").arg(workspace).args(args).env("GIT_TERMINAL_PROMPT", "0");
+        // Repo config can't run programs here (GRAFT-0125): this runs at every session start.
+        crate::git::harden(&mut cmd).arg("-C").arg(workspace).args(args);
         match output_with_timeout(&mut cmd, timeout) {
             Ok(o) if o.status.success() => Ok(Some(String::from_utf8_lossy(&o.stdout).trim_end().to_string())),
             Ok(_) | Err(RunError::Spawn(_)) => Ok(None),
@@ -233,6 +234,35 @@ mod tests {
         assert_eq!(summary, "- Git branch: main\n- Git status: skipped (timed out)\n");
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // GRAFT-0125: repo-controlled git config can't run programs when Oxgraft reads repo state.
+    #[cfg(unix)]
+    #[test]
+    fn planted_git_config_runs_nothing() {
+        if !std::process::Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let ws = std::env::temp_dir().join(format!("oxgraft-prompt-fsmonitor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"],
+        ] {
+            let ok = std::process::Command::new("git").args(args).current_dir(&ws).output().unwrap();
+            assert!(ok.status.success(), "{ok:?}");
+        }
+        std::fs::write(ws.join("a.txt"), "a").unwrap();
+        let pwned = ws.join("PWNED");
+        let config = ws.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!("[core]\n\tfsmonitor = touch {0}\n\tpager = touch {0}\n", pwned.display()));
+        std::fs::write(&config, text).unwrap();
+        let summary = git_summary(&ws).unwrap();
+        assert!(summary.contains("a.txt"), "{summary}");
+        assert!(!pwned.exists(), "the planted fsmonitor command ran");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     // GRAFT-0107

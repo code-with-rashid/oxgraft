@@ -222,8 +222,7 @@ fn create_worktree(ws: &Path) -> Result<(PathBuf, String), String> {
     // Git for Windows mishandles `\\?\` paths from canonicalize (review fix).
     let ws = &oxgraft_core::checkpoint::plain_path(ws);
     let git = |args: &[&str]| -> Result<String, String> {
-        let out =
-            std::process::Command::new("git").arg("-C").arg(ws).args(args).output().map_err(|e| format!("git: {e}"))?;
+        let out = oxgraft_core::git::command(ws).args(args).output().map_err(|e| format!("git: {e}"))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         } else {
@@ -250,9 +249,7 @@ fn create_worktree(ws: &Path) -> Result<(PathBuf, String), String> {
 /// Commit everything in a worktree made by `run --worktree`. Ok(false) = nothing
 /// to commit. Uses the user's git identity, falling back to a neutral one.
 fn commit_worktree(path: &Path, title: &str) -> Result<bool, String> {
-    let git = |args: &[&str]| {
-        std::process::Command::new("git").arg("-C").arg(path).args(args).output().map_err(|e| format!("git: {e}"))
-    };
+    let git = |args: &[&str]| oxgraft_core::git::command(path).args(args).output().map_err(|e| format!("git: {e}"));
     git(&["add", "-A"])?;
     if git(&["diff", "--cached", "--quiet"])?.status.success() {
         return Ok(false);
@@ -1126,9 +1123,8 @@ fn commit_with_message(
     session_files: &[PathBuf],
 ) -> Result<String, String> {
     let git = |args: &[&str]| -> Result<std::process::Output, String> {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(oxgraft_core::checkpoint::plain_path(ws))
+        // Repo config can't run programs (GRAFT-0125); this also skips the repo's commit hooks.
+        oxgraft_core::git::command(&oxgraft_core::checkpoint::plain_path(ws))
             .args(args)
             .output()
             .map_err(|e| format!("git: {e}"))
