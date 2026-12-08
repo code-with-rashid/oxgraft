@@ -253,6 +253,19 @@ fn has_protected_name(path: &Path) -> Option<String> {
 /// The writable path an expansion for a refused `reported` path would add, or
 /// why none may be offered. `writable` are the sandbox's current extra
 /// writable roots.
+/// `/`, a top-level directory, or one reached through a macOS firmlink root
+/// (`/etc` resolves to `/private/etc`; `/System/Volumes/Data/Users`).
+fn is_top_level(path: &Path) -> bool {
+    let mut rest = path;
+    for prefix in ["/private", "/System/Volumes/Data"] {
+        if let Ok(r) = path.strip_prefix(prefix) {
+            rest = r;
+            break;
+        }
+    }
+    rest.components().filter(|c| matches!(c, Component::Normal(_))).count() < 2
+}
+
 pub fn check_path(reported: &str, workspace: &Path, writable: &[String], settings: &Settings) -> Result<Grant, String> {
     let given = Path::new(reported);
     if !given.is_absolute() {
@@ -273,8 +286,7 @@ pub fn check_path(reported: &str, workspace: &Path, writable: &[String], setting
     if let Some(name) = has_protected_name(&target) {
         return Err(format!("it resolves into `{name}`, a protected path (git internals, agent config or keys)"));
     }
-    let depth = target.components().filter(|c| matches!(c, Component::Normal(_))).count();
-    if depth < 2 {
+    if is_top_level(given) || is_top_level(&target) {
         return Err(format!("`{}` is the root or a top-level directory", target.display()));
     }
     if SYSTEM_DIRS.iter().any(|d| target.starts_with(d)) {
@@ -449,6 +461,10 @@ mod tests {
         refused(&t.p("home/.ssh/id_rsa"), &[], "protected");
         refused("/", &[], "top-level");
         refused("/etc", &[], "top-level");
+        // macOS: `/etc` resolves to `/private/etc`, still top-level.
+        assert!(is_top_level(Path::new("/private/etc")));
+        assert!(is_top_level(Path::new("/System/Volumes/Data/Users")));
+        assert!(!is_top_level(Path::new("/private/var/folders")));
         refused("/proc/self/x", &[], "kernel");
         refused(&t.p("home/proj/x"), &[], "inside the workspace");
         refused(&t.p("home"), &[], "holds the workspace");
