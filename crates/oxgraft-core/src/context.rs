@@ -15,8 +15,14 @@ use oxgraft_seams::{Block, ContextItem, ContextStrategy, Message, Role};
 
 /// Tool results in the last this-many user messages are always kept.
 pub const KEEP_RECENT_USER_MESSAGES: usize = 3;
-/// Tool results smaller than this (estimated tokens) are not worth a stub.
-pub const MIN_ELIDE_TOKENS: usize = 200;
+/// All results of the last this-many assistant turns that called tools are
+/// always kept, however many user messages followed them (GRAFT-0155, after
+/// VT Code): the model is usually still working with its latest batches.
+pub const KEEP_RECENT_TOOL_BATCHES: usize = 2;
+/// Tool results smaller than this (estimated tokens, so about 1 KiB) are not
+/// worth a stub: the saving is a few hundred bytes, but the request prefix
+/// changes and the model may re-run the tool (GRAFT-0155).
+pub const MIN_ELIDE_TOKENS: usize = 256;
 /// Prune when the view exceeds this share of the context window (percent).
 pub const PRUNE_TRIGGER: u64 = 60;
 /// ... and aim for this share once pruning (percent).
@@ -100,6 +106,7 @@ pub fn plan(
     let user_positions: Vec<usize> =
         messages.iter().enumerate().filter(|(_, m)| m.role == Role::User).map(|(i, _)| i).collect();
     let recent_from = user_positions.len().checked_sub(KEEP_RECENT_USER_MESSAGES).map_or(0, |k| user_positions[k]);
+    let latest_batches = recent_batch_ids(messages);
 
     let mut items = Vec::new();
     let mut candidates_tokens = 0;
@@ -113,7 +120,9 @@ pub fn plan(
                 items.push(ContextItem {
                     id: tool_use_id.clone(),
                     tokens,
-                    pinned: index >= recent_from || tokens < MIN_ELIDE_TOKENS,
+                    pinned: index >= recent_from
+                        || tokens < MIN_ELIDE_TOKENS
+                        || latest_batches.contains(tool_use_id.as_str()),
                 });
             }
         }
@@ -123,6 +132,22 @@ pub fn plan(
     let Some(keep) = strategy.keep_tool_outputs(&items, budget) else { return Vec::new() };
     let keep: BTreeSet<String> = keep.into_iter().collect();
     items.into_iter().filter(|i| !i.pinned && !keep.contains(&i.id)).map(|i| i.id).collect()
+}
+
+/// Tool-call ids of the last [`KEEP_RECENT_TOOL_BATCHES`] assistant messages
+/// that called tools.
+fn recent_batch_ids(messages: &[Message]) -> BTreeSet<&str> {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::Assistant && m.content.iter().any(|b| matches!(b, Block::ToolUse { .. })))
+        .take(KEEP_RECENT_TOOL_BATCHES)
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolUse { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether a provider error says the request is larger than the model's
@@ -318,5 +343,43 @@ mod tests {
     fn small_outputs_are_never_stubbed() {
         let messages = history(400, 400); // 100 tokens each, over the trigger in a 50k window
         assert!(plan(&InOrder, &messages, &BTreeSet::new(), 50_000).is_empty());
+        // GRAFT-0155: nothing under about 1 KiB is stubbed either.
+        let messages = history(200, 1_000); // 250 tokens each, over the trigger in a 50k window
+        assert!(plan(&InOrder, &messages, &BTreeSet::new(), 50_000).is_empty());
+        let messages = history(200, 1_100); // just over 1 KiB: these may go
+        assert!(!plan(&InOrder, &messages, &BTreeSet::new(), 50_000).is_empty());
+    }
+
+    // GRAFT-0155: the results of the last two tool-call batches survive pruning
+    // even when several user messages (nudges, chat turns) came after them.
+    #[test]
+    fn the_last_two_tool_batches_survive_pruning() {
+        let mut messages = vec![Message::user("task")];
+        for t in 0..10 {
+            messages.push(Message::assistant(vec![
+                Block::ToolUse { id: format!("t{t}a"), name: "read".into(), input: serde_json::json!({}) },
+                Block::ToolUse { id: format!("t{t}b"), name: "grep".into(), input: serde_json::json!({}) },
+            ]));
+            messages.push(Message {
+                role: Role::User,
+                content: ["a", "b"]
+                    .iter()
+                    .map(|s| Block::ToolResult {
+                        tool_use_id: format!("t{t}{s}"),
+                        content: "x".repeat(60_000),
+                        is_error: false,
+                    })
+                    .collect(),
+            });
+            messages.push(Message::assistant(vec![Block::text("thinking aloud")]));
+            messages.push(Message::user("[nudge]"));
+            messages.push(Message::assistant(vec![Block::text("ok")]));
+            messages.push(Message::user("and another note"));
+        }
+        let elided: BTreeSet<String> = plan(&InOrder, &messages, &BTreeSet::new(), 100_000).into_iter().collect();
+        assert!(elided.contains("t0a"), "old batches still go: {elided:?}");
+        for kept in ["t8a", "t8b", "t9a", "t9b"] {
+            assert!(!elided.contains(kept), "{kept} is in the last two batches: {elided:?}");
+        }
     }
 }

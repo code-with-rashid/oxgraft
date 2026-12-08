@@ -49,3 +49,10 @@ Two Oxgraft rules constrain how this can work:
 - A pruned result can be needed again; the stub tells the model to re-run the
   tool. Evaluation must show this costs less than it saves before
   `lean-context` can become the default.
+
+## Amendment (GRAFT-0155)
+
+Pinning also covers every result of the last two assistant messages that
+called tools (however many user messages followed them), and the size floor
+is 256 estimated tokens (~1 KiB) instead of 200. Compaction remains the
+backstop when pinned results keep the request above 80% of the window.

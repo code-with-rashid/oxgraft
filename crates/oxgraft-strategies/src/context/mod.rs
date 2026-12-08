@@ -16,7 +16,8 @@ static PRUNE: StrategyInfo = StrategyInfo {
         license: Some("MIT"),
         graft: Some("GRAFT-0111"),
         notes: "Idea from OpenCode's tool-output pruning and Claude Code's micro-compaction; own design (sticky, \
-                newest-first, history untouched).",
+                newest-first, history untouched). Core also pins the last two tool batches and results under \
+                ~1 KiB (GRAFT-0155, after VT Code).",
     },
 };
 

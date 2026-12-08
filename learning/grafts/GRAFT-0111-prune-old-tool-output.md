@@ -46,6 +46,12 @@ pinned), strategy `prune_old_tool_output` (newest-first within budget), trial
 profile `lean-context`. History is never edited; only `tool_result` content in
 the request is replaced by a stub.
 
+**Refinement (GRAFT-0155).** After VT Code: all results of the last two
+assistant tool-call batches are pinned too, and nothing under 256 estimated
+tokens (~1 KiB) is stubbed. See
+[GRAFT-0155](GRAFT-0155-prune-protects-latest-tool-batches.md), which also
+records Hermes' caution that pruning alone ratchets.
+
 ## Evaluation
 
 | Profile | Tasks | Pass rate | Tokens | Wall time | Notes |
