@@ -18,11 +18,21 @@ pub struct Rule {
     pub decision: Decision,
     /// Shown to the model when the rule denies, e.g. "use the read tool instead" (Codex execpolicy).
     pub justification: Option<String>,
+    /// Resources this rule does not cover even though `resource` matches them
+    /// (e.g. `.env.example` under a `.env.*` deny). Deny always wins, so a
+    /// later allow could not carve these out (GRAFT-0128).
+    pub unless: Vec<String>,
 }
 
 impl Rule {
     pub fn new(tool: &str, resource: &str, decision: Decision) -> Self {
-        Self { tool: tool.into(), resource: resource.into(), decision, justification: None }
+        Self { tool: tool.into(), resource: resource.into(), decision, justification: None, unless: Vec::new() }
+    }
+
+    /// Exclude resources matching any of `patterns` from this rule.
+    pub fn unless(mut self, patterns: &[&str]) -> Self {
+        self.unless.extend(patterns.iter().map(|p| p.to_string()));
+        self
     }
 
     pub fn because(mut self, why: &str) -> Self {
@@ -37,7 +47,9 @@ impl Rule {
     /// (GRAFT-0127). Shell commands stay case-sensitive.
     pub fn matches(&self, tool: &str, resource: &str) -> bool {
         let fold = CASE_INSENSITIVE_PATHS && tool != "bash";
-        wildcard(&self.tool, tool) && wildcard_case(&self.resource, resource, fold)
+        wildcard(&self.tool, tool)
+            && wildcard_case(&self.resource, resource, fold)
+            && !self.unless.iter().any(|u| wildcard_case(u, resource, fold))
     }
 }
 
@@ -225,6 +237,18 @@ pub fn split_command(command: &str) -> Vec<String> {
     parts
 }
 
+const ENV_WHY: &str = "files named .env usually hold secrets; ask the user for the values you need";
+
+/// `.env.local`, `config/.env.prod` … hold secrets too; the committed templates
+/// (`.env.example`, `.env.sample`, `.env.template`) don't (GRAFT-0128).
+fn env_variant_rules() -> Vec<Rule> {
+    const TEMPLATES: &[&str] = &["*.env.example", "*.env.sample", "*.env.template"];
+    [".env.*", "*/.env.*", "*\\.env.*"]
+        .iter()
+        .map(|p| Rule::new("*", p, Decision::Deny).unless(TEMPLATES).because(ENV_WHY))
+        .collect()
+}
+
 impl Default for OrderedRules {
     fn default() -> Self {
         Self::new(
@@ -240,9 +264,11 @@ impl Default for OrderedRules {
                 Rule::new("edit", "*", Decision::Ask),
                 Rule::new("write", "*", Decision::Ask),
                 Rule::new("bash", "*", Decision::Ask),
-                Rule::new("*", "*.env", Decision::Deny)
-                    .because("files named .env usually hold secrets; ask the user for the values you need"),
-            ],
+                Rule::new("*", "*.env", Decision::Deny).because(ENV_WHY),
+            ]
+            .into_iter()
+            .chain(env_variant_rules())
+            .collect(),
             Decision::Ask,
         )
     }
@@ -375,6 +401,33 @@ mod tests {
     fn linux_path_rules_stay_case_sensitive() {
         // GRAFT-0127: on Linux `.ENV` and `.env` are different files.
         assert_eq!(OrderedRules::default().decide(&act("read", ".ENV")), Decision::Allow);
+    }
+
+    #[test]
+    fn env_variants_are_denied_but_templates_are_not() {
+        // GRAFT-0128
+        let p = OrderedRules::default();
+        for path in [
+            ".env",
+            "config/.env",
+            ".env.local",
+            ".env.production",
+            "config/.env.prod",
+            "apps\\web\\.env.development.local",
+            ".env.example.local",
+        ] {
+            assert_eq!(p.decide(&act("read", path)), Decision::Deny, "{path}");
+            assert_eq!(p.decide(&act("write", path)), Decision::Deny, "{path}");
+        }
+        for path in [".env.example", "config/.env.sample", ".env.template", "src/env.rs", "vite-env.d.ts", "envs/x"] {
+            assert_eq!(p.decide(&act("read", path)), Decision::Allow, "{path}");
+        }
+        assert!(p.explain(&act("read", ".env.local")).is_some_and(|w| w.contains("secrets")));
+        // The exception is inside the rule: a user deny on templates still wins.
+        let strict = OrderedRules::with_extra(vec![Rule::new("read", "*.env.example", Decision::Deny)]);
+        assert_eq!(strict.decide(&act("read", ".env.example")), Decision::Deny);
+        let r = Rule::new("*", "*.key", Decision::Deny).unless(&["test/*"]);
+        assert!(r.matches("read", "a.key") && !r.matches("read", "test/a.key"));
     }
 
     #[test]

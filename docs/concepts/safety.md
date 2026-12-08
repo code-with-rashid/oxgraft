@@ -59,7 +59,9 @@ flowchart TD
 Two things to notice:
 
 - **A deny always wins.** No mode, flag or "always" answer turns a deny into
-  an allow. The built-in deny is reading or writing `*.env`.
+  an allow. The built-in deny is reading or writing `*.env` and `.env.*`
+  files (`.env.local`), except the `.env.example`, `.env.sample` and
+  `.env.template` templates; on macOS and Windows it ignores case (`.ENV`).
 - **Rules see through wrappers.** `timeout 60 git push`, `env X=1 git push`,
   `bash -c "git push"`, `xargs git push`, `eval`, `cmd /c` and
   `pwsh -Command` are checked as the wrapper and as the command they run, so

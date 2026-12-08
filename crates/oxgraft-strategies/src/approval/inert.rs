@@ -110,8 +110,13 @@ impl ApprovalPolicy for InertReads {
             // Arguments the rules would deny reading (e.g. `cat .env`) still ask.
             let words: Vec<&str> = action.resource.split_whitespace().skip(1).collect();
             let denied = words.iter().any(|w| {
-                let path = w.trim_matches(['"', '\'']);
-                self.rules.decide(&Action { tool: "read".into(), resource: path.into() }) == Decision::Deny
+                let word = w.trim_matches(['"', '\'']);
+                // Option values too: `--file=.env.local`, `-f.env.local` (GRAFT-0128).
+                let value = word.split_once('=').map(|(_, v)| v);
+                let attached = (word.starts_with('-') && !word.starts_with("--")).then(|| word.get(2..)).flatten();
+                [Some(word), value, attached].into_iter().flatten().filter(|p| !p.is_empty()).any(|path| {
+                    self.rules.decide(&Action { tool: "read".into(), resource: path.into() }) == Decision::Deny
+                })
             });
             if !denied {
                 return Decision::Allow;
@@ -195,6 +200,39 @@ mod tests {
         assert_ne!(p.decide(&bash("cat .env")), Decision::Allow, "paths the rules deny reading are not auto-allowed");
         assert_eq!(p.decide(&bash("cat .env README.md")), Decision::Ask);
         assert_eq!(p.decide(&Action { tool: "edit".into(), resource: "a.rs".into() }), Decision::Ask);
+    }
+
+    #[test]
+    fn env_readers_are_never_auto_allowed() {
+        // GRAFT-0128: commands that print secrets from .env files or the environment.
+        let p = InertReads::default();
+        for c in [
+            "cat .env.local",
+            "cat config/.env.production",
+            "head -n 5 .env.development",
+            "grep -r KEY .env.prod",
+            "grep -f.env.local x",
+            "diff .env.example .env.local",
+            "tail apps/web/.env.local",
+            "git show HEAD:.env",
+            "git show HEAD:config/.env.local",
+            "git diff -- .env",
+            "git log -p .env.local",
+            "printenv",
+            "printenv AWS_SECRET_ACCESS_KEY",
+            "env",
+            "env -0",
+            "set",
+            "export -p",
+            "declare -x",
+            "cat /proc/self/environ",
+        ] {
+            assert_ne!(p.decide(&bash(c)), Decision::Allow, "{c}");
+        }
+        // Templates stay readable without asking.
+        for c in ["cat .env.example", "head config/.env.sample", "grep KEY .env.template"] {
+            assert_eq!(p.decide(&bash(c)), Decision::Allow, "{c}");
+        }
     }
 
     #[test]

@@ -144,7 +144,7 @@ The full decision order, as a flowchart: [Safety model](concepts/safety.md).
 
 
 Rules are added after the built-in ones (read-only tools allowed; edit, write
-and bash ask; `*.env` denied). `*` matches any text. Any matching `deny` wins;
+and bash ask; `*.env` and `.env.*` denied except `.env.example`-style templates). `*` matches any text. Any matching `deny` wins;
 otherwise the last matching rule decides. Shell commands are checked part by
 part (`a && b`, `a | b`, `a; b`), so `cargo *` never approves `cargo test && rm -rf ~`.
 
