@@ -1,0 +1,41 @@
+# Services deployed by the platform team. Keep entries in this order.
+
+- name: auth
+  image: registry.local/app:1.4
+  replicas: 2
+  health: /healthz
+
+- name: search
+  image: registry.local/app:1.4
+  replicas: 2
+  health: /healthz
+
+- name: billing
+  image: registry.local/app:1.4
+  replicas: 2
+  health: /healthz
+
+- name: mailer
+  image: registry.local/app:1.4
+  replicas: 2
+  health: /healthz
+
+- name: reports
+  image: registry.local/app:1.4
+  replicas: 2
+  health: /healthz
+
+- name: billing-worker
+  image: registry.local/app:1.4
+  replicas: 2
+  health: /healthz
+
+- name: audit
+  image: registry.local/app:1.4
+  replicas: 2
+  health: /healthz
+
+- name: cache
+  image: registry.local/app:1.4
+  replicas: 2
+  health: /healthz

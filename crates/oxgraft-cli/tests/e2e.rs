@@ -2029,3 +2029,56 @@ fn parallel_reads_config_runs_reads_in_call_order() {
         "{results:?}"
     );
 }
+
+// SPEC-0002 AC56 (GRAFT-0172): the `hashline` profile wraps the real `read` and
+// `edit` tools: read shows the tag, a line edit applies, an older tag is
+// stale_file, an unread range is not_read; other profiles show no tag.
+#[test]
+fn hashline_profile_edits_by_line_number_and_tag() {
+    use oxgraft_strategies::edit::hashline::snapshot_tag;
+    let ws = Ws::new("hashline");
+    let text: String = (1..=30).map(|i| format!("item {i}\n")).collect();
+    std::fs::write(ws.0.join("list.txt"), &text).unwrap();
+    let tag = snapshot_tag(&text);
+    let after_first = text.replace("item 2\n", "ITEM 2\n");
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "read", "input": {"path": "list.txt", "limit": 5}}]},
+        {"tool_calls": [{"name": "edit", "input": {"path": "list.txt", "edit": format!("@{tag}\nreplace 2\n+ITEM 2")}}]},
+        {"tool_calls": [{"name": "edit", "input": {"path": "list.txt", "edit": format!("@{tag}\ndelete 3")}}]},
+        {"tool_calls": [{"name": "edit", "input": {"path": "list.txt",
+            "edit": format!("@{}\nreplace 20\n+ITEM 20", snapshot_tag(&after_first))}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--profile", "hashline", "--model", &model, "edit"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let results: Vec<(bool, String, Option<String>)> = events(&out)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { ok, output, error_kind, .. } => Some((ok, output, error_kind)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert!(results[0].1.starts_with(&format!("tag: @{tag}\n")), "{}", results[0].1);
+    assert!(
+        results[1].0 && results[1].1.contains(&format!("tag: @{}", snapshot_tag(&after_first))),
+        "{:?}",
+        results[1]
+    );
+    assert_eq!(results[2].2.as_deref(), Some("stale_file"), "{:?}", results[2]);
+    assert_eq!(results[3].2.as_deref(), Some("not_read"), "{:?}", results[3]);
+    assert!(results[3].1.contains("    20\titem 20"), "{}", results[3].1);
+    assert_eq!(ws.read("list.txt"), after_first);
+
+    // The default profile's read output carries no tag.
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "read", "input": {"path": "list.txt", "limit": 1}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "look"]);
+    let read = events(&out).into_iter().find_map(|e| match e {
+        Event::ToolResult { output, .. } => Some(output),
+        _ => None,
+    });
+    assert!(read.is_some_and(|r| r.contains("item 1") && !r.contains("tag: @")));
+}

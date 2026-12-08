@@ -98,7 +98,7 @@ How the layers combine and what an untrusted workspace may set:
 
 ```toml
 model = "anthropic/claude-opus-5-5"
-profile = "auto"               # auto (by model family), default, baseline, ci, tolerant, codex-like, sandboxed, fewer-prompts, lean-context, trace-compaction, summary-fallback, or a path
+profile = "auto"               # auto (by model family), default, baseline, ci, tolerant, codex-like, sandboxed, fewer-prompts, lean-context, trace-compaction, summary-fallback, hashline, or a path
 effort = "high"                # Anthropic effort: low, medium, high, xhigh, max, none
 thinking = true                # adaptive thinking on Anthropic models that support it
 bell = true                    # ring the terminal bell when a task of 30 s or more finishes
@@ -350,6 +350,7 @@ strategy and the harness it was learned from.
 | `default` | search_replace | none | everyday use |
 | `tolerant` | search_replace_tolerant | none | models that mangle whitespace |
 | `codex-like` | apply_patch | none | Codex-family models |
+| `hashline` | hashline | none | trial: edits name line numbers and the snapshot tag `read` shows (`@1a2b`, then `replace 12-14` / `insert after N` / `delete N-M` with `+` lines), so old text is never retyped; an older tag (`stale_file`) or lines never shown in full (`not_read`, the lines are shown) are refused |
 | `sandboxed` | search_replace | workspace_write | unattended runs on Linux/macOS |
 | `fewer-prompts` | search_replace | none | read-only shell commands (`ls`, `cat`, `grep`…) run without asking |
 | `lean-context` | search_replace | none | older tool output is sent as stubs once a long session nears the context window |

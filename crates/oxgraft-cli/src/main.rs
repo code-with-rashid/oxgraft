@@ -907,6 +907,11 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.subagent_types = agents::discover(&ws, cfg.trusted);
     config.secrets = secrets::source(&cfg.mcp_servers);
     let (mut tools, skills) = oxgraft_tools::for_workspace(&ws);
+    // GRAFT-0172: line-number edits need `read` to issue snapshot tags and
+    // `edit` to know which lines the model was shown; the seam carries neither.
+    if toolkit.edit_format.info().id == oxgraft_strategies::edit::hashline::ID {
+        oxgraft_strategies::edit::hashline::wrap_tools(&mut tools);
+    }
     // Custom shell tools (GRAFT-0166) go before MCP tools so their names win. A
     // tool the rules deny by name (`--deny-tool deploy`) is not offered at all:
     // its calls are judged as `bash`, so a name rule could not stop them later.

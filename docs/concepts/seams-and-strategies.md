@@ -16,7 +16,7 @@ flowchart LR
     end
     subgraph seams["Seams → strategies"]
         direction TB
-        ef["<b>edit_format</b><br/>whole_file · search_replace<br/>search_replace_tolerant · apply_patch"]
+        ef["<b>edit_format</b><br/>whole_file · search_replace<br/>search_replace_tolerant · apply_patch · hashline"]
         ap["<b>approval</b><br/>ordered_rules · inert_reads · allow_all"]
         sb["<b>sandbox</b><br/>none · workspace_write"]
         cx["<b>context</b><br/>pinned_then_in_order"]
@@ -41,6 +41,7 @@ license and graft record, and `oxgraft strategies` prints them.
 | edit_format | `search_replace` | Aider | GRAFT-0001 |
 | edit_format | `search_replace_tolerant` | Aider | GRAFT-0015 |
 | edit_format | `apply_patch` | Codex | GRAFT-0024 |
+| edit_format | `hashline` | oh-my-pi | GRAFT-0172 |
 | approval | `ordered_rules` | OpenCode | GRAFT-0002 |
 | approval | `inert_reads` | Crush | GRAFT-0047 |
 | approval | `allow_all` | Oxgraft | |
@@ -70,6 +71,7 @@ such a trace only when the summary fails.
 | `default` | search_replace | ordered_rules | none | everyday use |
 | `tolerant` | search_replace_tolerant | ordered_rules | none | models that mangle whitespace |
 | `codex-like` | apply_patch | ordered_rules | none | GPT-5 / Codex-family models |
+| `hashline` | hashline | ordered_rules | none | edits by line number and snapshot tag; never shown lines are refused (trial) |
 | `fewer-prompts` | search_replace | inert_reads | none | `ls`, `cat`, `grep`… run without asking |
 | `lean-context` | search_replace | ordered_rules | none | long sessions: old tool output pruned before compaction |
 | `trace-compaction` | search_replace | ordered_rules | none | long sessions: compaction without a model call (trial) |

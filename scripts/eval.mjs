@@ -35,7 +35,7 @@ const USAGE = `usage: node scripts/eval.mjs --profiles P1,P2 --model MODEL [opti
   --smoke             all tasks, --model mock, every profile in
                       SMOKE_PROFILES, --require-pass, plus runner assertions`;
 
-const SMOKE_PROFILES = ["default", "baseline", "tolerant"];
+const SMOKE_PROFILES = ["default", "baseline", "tolerant", "hashline"];
 
 // Providers that need a key, from crates/oxgraft-providers (anthropic.rs,
 // openai.rs PRESETS). ollama, lmstudio and compatible run without one.
@@ -112,6 +112,10 @@ function parseMeta(text, where) {
     if (!Number.isInteger(meta[key]) || meta[key] < 1) throw new UsageError(`${where}: ${key} must be a positive integer`);
   }
   if (!Array.isArray(meta.tags ?? [])) throw new UsageError(`${where}: tags must be a list`);
+  // A mock.json written in one edit format only fits the profiles using it.
+  if (meta.mock_profiles !== undefined && !(Array.isArray(meta.mock_profiles) && meta.mock_profiles.length)) {
+    throw new UsageError(`${where}: mock_profiles must be a non-empty list`);
+  }
   return meta;
 }
 
@@ -334,7 +338,8 @@ function markdown(report, opts) {
       s.timeouts ? `${s.timeouts} timeouts` : null,
       s.unfinished ? `${s.unfinished} runs not ok` : null,
     ].filter(Boolean).join(", ");
-    out.push(`| ${label(p, opts)} | ${tasks.length} × ${opts.repeat} | ${s.passes}/${s.runs} (${pct}%) | ${k(s.mean_tokens)} (in ${k(s.mean_input_tokens)} / out ${k(s.mean_output_tokens)}) | ${secs(s.mean_wall_ms)} | ${notes} |`);
+    const ran = new Set(runs.filter((r) => r.profile === p).map((r) => r.task)).size;
+    out.push(`| ${label(p, opts)} | ${ran} × ${opts.repeat} | ${s.passes}/${s.runs} (${pct}%) | ${k(s.mean_tokens)} (in ${k(s.mean_input_tokens)} / out ${k(s.mean_output_tokens)}) | ${secs(s.mean_wall_ms)} | ${notes} |`);
   }
   out.push("");
   out.push("Tokens and wall time are means per run. Per task (passes/runs · mean tokens · mean turns):");
@@ -417,7 +422,9 @@ function main() {
   });
   report.tasks = runnable.map((t) => t.id);
   const root = mkdtempSync(join(tmpdir(), "oxgraft-eval-"));
-  const total = runnable.length * profiles.length * opts.repeat;
+  const mockOnlyFor = (task, profile) =>
+    opts.model === "mock" && task.meta.mock_profiles && !task.meta.mock_profiles.includes(profile);
+  const total = runnable.reduce((a, t) => a + profiles.filter(([p]) => !mockOnlyFor(t, p)).length, 0) * opts.repeat;
   let n = 0;
   const assertions = [];
   for (const task of runnable) {
@@ -425,6 +432,10 @@ function main() {
       assertions.push(`${task.id}: check passes on the untouched setup, so it proves nothing`);
     }
     for (const [profile, path] of profiles) {
+      if (mockOnlyFor(task, profile)) {
+        report.skipped.push({ task: task.id, profile, reason: `mock.json is for ${task.meta.mock_profiles.join(", ")}` });
+        continue;
+      }
       for (let rep = 1; rep <= opts.repeat; rep++) {
         const run = runOne(task, profile, path, rep, opts, root);
         report.runs.push(run);
@@ -447,7 +458,10 @@ function main() {
   for (const [p] of profiles) report.summary[p] = summarise(report.runs.filter((r) => r.profile === p));
   writeJson();
   console.log(markdown(report, opts));
-  if (report.skipped.length) console.log(`\nSkipped: ${report.skipped.map((s) => `${s.task} (${s.reason})`).join(", ")}`);
+  if (report.skipped.length) {
+    const what = (s) => `${s.task}${s.profile ? ` / ${s.profile}` : ""} (${s.reason})`;
+    console.log(`\nSkipped: ${report.skipped.map(what).join(", ")}`);
+  }
   if (opts.keep) console.error(`eval: workspaces and logs kept in ${root}`);
   else rmSync(root, { recursive: true, force: true });
 

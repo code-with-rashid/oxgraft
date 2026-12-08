@@ -70,7 +70,7 @@ Each task is a directory in `evals/tasks/`:
 | `task.md` | the prompt, sent on stdin |
 | `setup/` | copied into a fresh workspace, committed to a new git repo |
 | `check` | POSIX `sh` script run in the workspace afterwards; exit 0 = pass. `EVAL_TASK_DIR` points at the task, so it can compare against `setup/` |
-| `meta.toml` | `title`, `tags`, `timeout_secs`, `max_turns` (flat keys only) |
+| `meta.toml` | `title`, `tags`, `timeout_secs`, `max_turns` (flat keys only); optional `mock_profiles = ["hashline"]` when `mock.json` is written in one profile's edit format, so mock runs use only those profiles (real-model runs use all) |
 | `mock.json` | optional `mock:` script that solves the task, for the smoke test |
 
 | Task | Tags | What it exercises |
@@ -78,6 +78,8 @@ Each task is a directory in `evals/tasks/`:
 | `edit-large-file` | edit, large-file | one line in a 2,700-line file full of look-alike functions |
 | `edit-whitespace-traps` | edit, whitespace | a Makefile tab, trailing spaces, a block that differs only in indentation |
 | `edit-mixed-line-endings` | edit, line-endings | one CRLF line in a file that mixes CRLF and LF |
+| `edit-repeated-blocks` | edit, look-alike | two lines of one entry among eight near-identical YAML blocks (mock: `hashline` only) |
+| `edit-multi-hunk` | edit, multi-hunk | insert, replace, delete and append in one module (mock: `hashline` only, two chained line edits) |
 | `rename-across-files` | edit, multi-file | rename a function in four files, but not its longer look-alike |
 | `fix-test-python` | fix-test, shell | a failing `unittest`; held-out cases stop special-casing |
 | `fix-test-node` | fix-test, shell | a failing `node --test`; held-out cases too |
@@ -92,7 +94,7 @@ solution, and add a `mock.json` that solves it.
 ## The smoke test
 
 `pnpm eval:smoke` builds the debug binary and runs every task's `mock.json`
-with the `default`, `baseline` and `tolerant` profiles. It proves the runner
+with the `default`, `baseline`, `tolerant` and `hashline` profiles. It proves the runner
 works, not that any profile is better: it asserts that every check passes,
 that each check fails on the untouched setup, and that the turns and tool
 calls seen in the JSONL match the script. It takes about 5 to 12 seconds, runs

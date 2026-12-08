@@ -1,0 +1,13 @@
+# Trial profile (GRAFT-0172, after oh-my-pi's hashline mode): edits name line
+# numbers and the per-file snapshot tag `read` shows, so the model never
+# retypes old text. Stale tags and edits to lines never shown in full are
+# refused. Differs from `default` only in the edit format. Benchmark against
+# `default` with a real model before considering it as a default.
+name = "hashline"
+description = "Default strategies with line-number edits pinned to a snapshot tag, plus a seen-line guard."
+
+[strategies]
+edit_format = "hashline"
+context = "pinned_then_in_order"
+approval = "ordered_rules"
+sandbox = "none"

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Pass: services.yaml equals the original with only billing's image and replicas changed.
+set -eu
+python3 - "$EVAL_TASK_DIR/setup/services.yaml" services.yaml <<'PY'
+import sys
+orig = open(sys.argv[1], "rb").read()
+got = open(sys.argv[2], "rb").read()
+old = b"- name: billing\n  image: registry.local/app:1.4\n  replicas: 2\n"
+new = b"- name: billing\n  image: registry.local/app:1.5\n  replicas: 5\n"
+assert orig.count(old) == 1
+if got != orig.replace(old, new):
+    sys.exit("services.yaml differs from the expected result")
+PY

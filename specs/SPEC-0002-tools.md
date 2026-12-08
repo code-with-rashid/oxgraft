@@ -152,3 +152,37 @@ tools beat many overlapping ones) that is safe by default.
   for writing (for example a background command's stream copy), in this or
   another Oxgraft process, is never deleted. `--ephemeral` runs make `bash`
   write no output files either.
+- **AC51** With the `hashline` edit format (GRAFT-0172, profile `hashline`),
+  `read` output starts with `tag: @xxxx`: four hex digits of a hash of the
+  file's content (`\r\n` counted as `\n`). An `edit` is that tag on its first
+  line, then operations on the line numbers of the tagged content:
+  `replace N[-M]`, `delete N[-M]`, `insert before N`, `insert after N`, with new
+  text on `+` lines (a lone `+` is a blank line). All operations apply
+  together against the tagged numbering; overlapping ranges, an insert
+  anchored inside a replaced or deleted range, a `replace` or insert without
+  `+` lines, `+` lines under `delete`, and unknown lines are `malformed_edit`;
+  a line past the end is `no_match`. The file is unchanged on any error.
+- **AC52** An edit whose tag is an earlier tag of that file (before the
+  model's own edit or write, or before the file changed on disk) is refused
+  as `stale_file`, saying why and asking for a re-read; a tag never issued for
+  that file is `malformed_edit`; a file whose content no longer matches its
+  latest tag is `stale_file`. Stale tags are never remapped. The edit format
+  on its own also refuses a tag that doesn't match the content it is applied to.
+- **AC53** Seen-line guard: an edit replacing or deleting a line, or anchored
+  on one, that the model was not shown in full (outside the ranges read,
+  clipped or cut from the output) is refused as `not_read`, and the reply shows
+  those lines (at most 200; lines over 2,000 characters are not shown and stay
+  unseen). Lines shown this way count as seen, so the same edit can be sent
+  again.
+- **AC54** A line edit to a file with no tag in this session (not read, or
+  read before a resume) is refused as `not_read`. Failed line edits don't
+  carry the search/replace "closest match" hint.
+- **AC55** A successful line edit replies with the new tag and the changed
+  lines with their new numbers (at most 40); later edits may use them without a
+  re-read. Lines kept from the old content keep their seen state; new lines
+  count as seen. `write` replies with the new tag (every line seen);
+  `old_string`/`edits` edits still work and reply with the new tag, the changed
+  region counting as seen only if all of the replaced region had been.
+- **AC56** The binary wraps `read`, `write` and `edit` this way only when the
+  profile's edit format is `hashline`; with other profiles their output is
+  unchanged.
