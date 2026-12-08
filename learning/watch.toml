@@ -150,7 +150,7 @@ repo = "QwenLM/qwen-code"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.29.6"
+last_reviewed = "v0.29.7"
 tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["context", "tools"]
 
@@ -161,7 +161,7 @@ repo = "OpenHands/OpenHands"
 license = "MIT"
 language = "Python"
 policy = "adapt"
-last_reviewed = "v1.50.0"
+last_reviewed = "v1.51.0"
 focus = ["sandbox", "remote_workspace", "events"]
 notes = "Agent core lives in OpenHands/software-agent-sdk (MIT, Python)."
 
@@ -241,7 +241,7 @@ license = "MIT OR Apache-2.0"
 spdx = "Apache-2.0"   # what the GitHub API reports for this dual license
 language = "Rust"
 policy = "adapt"
-last_reviewed = "0.188.5"
+last_reviewed = "0.189.0"
 tag_pattern = '^\d+\.\d+\.\d+$'
 focus = ["tool_surface", "context_pruning", "verification", "sandbox"]
 
@@ -262,7 +262,7 @@ repo = "letta-ai/letta-code"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.34.97"
+last_reviewed = "v0.34.98"
 focus = ["memory", "secrets", "compaction"]
 
 [[harness]]
