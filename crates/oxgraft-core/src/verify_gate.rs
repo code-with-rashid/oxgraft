@@ -45,10 +45,79 @@ pub(crate) fn classify(tool: &str, input: &Value, known: &[&str]) -> Kind {
     if command.is_empty() {
         return Kind::Neutral;
     }
-    if known.iter().any(|k| k.trim() == command) || segments(command).any(|s| is_check(&words(s))) {
+    if known.iter().any(|k| k.trim() == command) {
         return Kind::Verification;
     }
+    if let Some(kind) = check_kind(command) {
+        return kind;
+    }
     if read_only(command) { Kind::Neutral } else { Kind::Mutation }
+}
+
+/// For a command line that runs a check: `Verification` if the check is sure
+/// to be reached and nothing after it may change files, `Mutation` if
+/// something after it may (review fix 253). `None` when no reachable check runs.
+/// `false && cargo test`, `true || cargo test` and `exit; cargo test` never run
+/// the check; a `;` or newline starts a fresh chain (an `exit` doesn't).
+fn check_kind(command: &str) -> Option<Kind> {
+    let parts = segments_with_ops(command);
+    let (mut skipped, mut exited, mut last_check) = (false, false, None);
+    for (i, (op, s)) in parts.iter().enumerate() {
+        match *op {
+            ";" => skipped = false,
+            "||" => skipped = true,
+            _ => {}
+        }
+        let w = words(s);
+        let first = w.first().copied().unwrap_or("");
+        if matches!(first, "exit" | "return") {
+            exited = true;
+        }
+        if !skipped && !exited && is_check(&w) {
+            last_check = Some(i);
+        }
+        // `false && x`: what follows the `&&` is skipped.
+        if matches!(first, "false" | "!") && parts.get(i + 1).is_some_and(|(op, _)| *op == "&&") {
+            skipped = true;
+        }
+    }
+    let last = last_check?;
+    let after_is_read_only = parts[last + 1..].iter().all(|(_, s)| read_only(s));
+    Some(if after_is_read_only { Kind::Verification } else { Kind::Mutation })
+}
+
+/// Split a command line at `&&`, `||`, `;`, `|`, a lone `&` and newlines (not
+/// the `&` of `2>&1`, `<&3` or `&>f`), each part with the operator before it
+/// (`;` for the first part and after `;`, `&` or a newline).
+fn segments_with_ops(command: &str) -> Vec<(&'static str, &str)> {
+    let b = command.as_bytes();
+    let (mut out, mut start, mut op, mut i) = (Vec::new(), 0, ";", 0);
+    while i < b.len() {
+        let (next, width) = match b[i] {
+            b'&' if b.get(i + 1) == Some(&b'&') => ("&&", 2),
+            b'|' if b.get(i + 1) == Some(&b'|') => ("||", 2),
+            b'&' if (i > 0 && matches!(b[i - 1], b'>' | b'<')) || b.get(i + 1) == Some(&b'>') => ("", 0),
+            b';' | b'\n' | b'&' => (";", 1),
+            b'|' => ("|", 1),
+            _ => ("", 0),
+        };
+        if width > 0 {
+            let s = command[start..i].trim();
+            if !s.is_empty() {
+                out.push((op, s));
+            }
+            op = next;
+            i += width;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    let s = command[start..].trim();
+    if !s.is_empty() {
+        out.push((op, s));
+    }
+    out
 }
 
 /// Split a command line at `&&`, `||`, `;`, `|` and newlines.
@@ -56,9 +125,19 @@ fn segments(command: &str) -> impl Iterator<Item = &str> {
     command.split(['&', '|', ';', '\n']).map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// The words of one segment, without leading `VAR=value` assignments.
+/// The words of one segment, without leading `VAR=value` assignments or an
+/// `env` before them: `env rm -rf src` is `rm -rf src` (review fix 253).
 fn words(segment: &str) -> Vec<&str> {
-    segment.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-')).collect()
+    let mut w: Vec<&str> = segment.split_whitespace().collect();
+    loop {
+        let skip = w.iter().take_while(|t| t.contains('=') && !t.starts_with('-')).count();
+        w.drain(..skip);
+        if w.first().is_some_and(|t| *t == "env" || t.ends_with("/env")) {
+            w.remove(0);
+            continue;
+        }
+        return w;
+    }
 }
 
 /// Whether a segment runs tests, a build, or a type/lint check.
@@ -112,8 +191,8 @@ const TOOLS: &[&str] = &[
 /// Commands that only read. Anything else counts as a possible change.
 const READ_ONLY: &[&str] = &[
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "ag", "pwd", "echo", "printf", "tree", "file", "stat", "which",
-    "type", "du", "df", "sort", "uniq", "cut", "diff", "jq", "less", "more", "true", "cd", "env", "date", "whoami",
-    "uname", "basename", "dirname", "realpath", "readlink", "nl", "tr", "column", "fd", "find", "sed", "awk",
+    "type", "du", "df", "sort", "uniq", "cut", "diff", "jq", "less", "more", "true", "cd", "date", "whoami", "uname",
+    "basename", "dirname", "realpath", "readlink", "nl", "tr", "column", "fd", "find", "sed", "awk",
 ];
 
 const GIT_READ: &[&str] =
@@ -126,13 +205,27 @@ fn read_only(command: &str) -> bool {
     if cleaned.contains('>') {
         return false;
     }
+    // A command or process substitution runs a command of its own (review fix 253).
+    if cleaned.contains("$(") || cleaned.contains('`') || cleaned.contains("<(") {
+        return false;
+    }
     segments(&cleaned).all(|s| {
         let w = words(s);
         let Some(&first) = w.first() else { return true };
+        let short = |t: &str, letter: char| t.starts_with('-') && !t.starts_with("--") && t.contains(letter);
         match first {
             "git" => w.get(1).is_some_and(|sub| GIT_READ.contains(sub)),
             "sed" => !w.iter().any(|t| t.starts_with("-i") || *t == "--in-place"),
-            "find" => !w.iter().any(|t| matches!(*t, "-delete" | "-exec" | "-execdir" | "-ok" | "-fprint")),
+            "find" => !w.iter().any(|t| {
+                matches!(*t, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")
+                    || t.starts_with("-fprint")
+                    || *t == "-fls"
+            }),
+            // `sort -o f`, `tree -o f` write their output to a file.
+            "sort" => !w[1..].iter().any(|t| short(t, 'o') || t.starts_with("--output")),
+            "tree" => !w[1..].contains(&"-o"),
+            // `uniq in out` writes `out`.
+            "uniq" => w[1..].iter().filter(|t| !t.starts_with('-')).count() < 2,
             "awk" => !s.contains("system("),
             _ => READ_ONLY.contains(&first),
         }
@@ -260,6 +353,49 @@ mod tests {
             assert_eq!(bash(change), Kind::Mutation, "{change}");
         }
         assert_eq!(classify("bash", &json!({"command": "cargo test", "background": true}), &[]), Kind::Mutation);
+    }
+
+    // Review fix 253, SPEC-0003 AC35: wrappers, substitutions and output options
+    // don't pass for read-only; a check that can't run, or that is followed by a
+    // change, is not a verification.
+    #[test]
+    fn hidden_changes_and_checks_that_do_not_run() {
+        for change in [
+            "env rm -rf src",
+            "env X=1 python fix.py",
+            "echo $(rm x)",
+            "echo `rm x`",
+            "cat <(rm x)",
+            "sort -o f.txt f.txt",
+            "sort --output=f.txt f.txt",
+            "find . -fprint0 out",
+            "find . -fprintf out %p",
+            "find . -fls out",
+            "tree -o out.txt",
+            "uniq a.txt b.txt",
+            "cargo build && rm -rf src",
+            "cargo test; python fix.py",
+        ] {
+            assert_eq!(bash(change), Kind::Mutation, "{change}");
+        }
+        for not_a_check in
+            ["false && cargo test", "exit 0; cargo test", "true || cargo test", "ls && false && npm test"]
+        {
+            assert_ne!(bash(not_a_check), Kind::Verification, "{not_a_check}");
+        }
+        for check in [
+            "env RUST_LOG=1 cargo test",
+            "cargo test 2>&1 | tail -20",
+            "false; cargo test",
+            "a || b; cargo test",
+            "cargo test || true",
+            "cargo fmt && cargo test && git status",
+        ] {
+            assert_eq!(bash(check), Kind::Verification, "{check}");
+        }
+        for read in ["env", "env | grep PATH", "sort -u f.txt", "uniq f.txt", "find . -name x -print0"] {
+            assert_eq!(bash(read), Kind::Neutral, "{read}");
+        }
     }
 
     // SPEC-0003 AC24 (GRAFT-0162): nudge at the limit, refuse past it, clear on a check.

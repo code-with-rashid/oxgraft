@@ -79,3 +79,14 @@ compare turns, tokens and final test pass rate.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 253)
+
+The classifier let changes through: `env rm -rf src` (`env` was read-only),
+`echo $(rm x)`, `sort -o f`, `find -fprint0/-fprintf/-fls` were neutral, and
+`false && cargo test` or `cargo build && rm -rf src` counted as a verification
+because any check segment was enough. `env` is now skipped like an assignment
+(its command is judged), substitutions are never read-only, output-file options
+are changes, and a check counts only when it is reached (not after `false &&`,
+`||` or `exit`) and nothing after it may change files. SPEC-0003 AC35, test
+`hidden_changes_and_checks_that_do_not_run`.

@@ -155,3 +155,10 @@ trips. Every step is an event on the protocol stream.
   the other calls are unaffected. Calls of a batch that have not started when
   the user interrupts are not run and report `Not executed: the user
   interrupted the session.`
+- **AC35** For the verify gate (AC24), a `bash` command is read-only only if
+  nothing in it can write: `env CMD` is judged as `CMD`, a command or process
+  substitution (`$(…)`, backticks, `<(…)`) is a possible change, and so are
+  `sort -o`, `tree -o`, `uniq IN OUT` and `find -fprint*`/`-fls`. A check
+  counts as a verification only if it is sure to be reached (not after
+  `false &&`, `||` or `exit`) and nothing after it may change files
+  (`cargo build && rm -rf src` is a change).
