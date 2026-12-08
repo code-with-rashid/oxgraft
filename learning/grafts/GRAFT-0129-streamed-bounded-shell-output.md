@@ -60,6 +60,14 @@ and `huge_output_is_bounded_in_memory` (`yes | head -c 50000000`: 41,611,392
 bytes dropped from memory, the full 50,000,000 bytes on disk). A comparative
 evaluation against the `baseline` profile is pending (ROADMAP M4).
 
+Review fix (2026-12-08, iteration 208): the file copy was uncapped (`yes`
+wrote 4.88 GB in 3 s). It now stops at 256 MiB per stream; the stream is still
+drained and counted, and the tool output says the saved copy is truncated at N
+bytes with M later bytes dropped (`spill_file_is_capped`). A command moved to
+the background at its timeout (GRAFT-0141) keeps writing that copy, under the
+same cap; commands started with `background: true` never write to disk (their
+in-memory buffer was already capped at ~1.25 MB).
+
 ## Decision
 
 Pending maintainer review.

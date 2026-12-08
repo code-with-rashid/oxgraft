@@ -17,6 +17,9 @@ pub const MAX_TIMEOUT_SECS: u64 = 600;
 /// first half and the newest half; the middle is dropped and counted, and
 /// streamed to a file under `.oxgraft/outputs/` when that can be created.
 const STREAM_BUDGET: usize = 8 << 20;
+/// Most bytes of one stream saved to its file (review fix): `yes` would
+/// otherwise fill the disk. Past it the stream is still drained and counted.
+const SPILL_CAP: u64 = 256 << 20;
 /// How long to wait for the pipes once the shell has exited: a child it left
 /// running may hold them open.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
@@ -304,7 +307,7 @@ impl Bash {
         }
         let snapshot = |c: &Arc<Mutex<Capture>>| {
             let c = c.lock().unwrap_or_else(|e| e.into_inner());
-            (c.text(), c.spilled().map(str::to_string))
+            (c.text(), c.spilled().map(|rel| (rel.to_string(), c.spill_written, c.spill_dropped)))
         };
         let (stdout, stdout_file) = snapshot(&captures[0]);
         let (stderr, stderr_file) = snapshot(&captures[1]);
@@ -343,11 +346,22 @@ impl Bash {
             out
         };
         for (name, file) in [("stdout", stdout_file), ("stderr", stderr_file)] {
-            if let Some(rel) = file {
-                out.push_str(&format!("[full {name} saved to {rel}; use `read` or `grep` on it]\n"));
+            if let Some((rel, kept, dropped)) = file {
+                out.push_str(&saved_note(name, &rel, kept, dropped));
             }
         }
         if status.is_none() && moved.is_none() { ToolOutput::error(out) } else { ToolOutput::ok(out) }
+    }
+}
+
+/// Where a stream's copy was saved, and whether the copy stopped at the cap.
+fn saved_note(name: &str, rel: &str, kept: u64, dropped: u64) -> String {
+    if dropped == 0 {
+        format!("[full {name} saved to {rel}; use `read` or `grep` on it]\n")
+    } else {
+        format!(
+            "[{name} saved to {rel}, truncated at {kept} bytes ({dropped} later bytes dropped); use `read` or `grep` on it]\n"
+        )
     }
 }
 
@@ -397,7 +411,8 @@ fn new_output_file(workspace: &Path, suffix: &str) -> Option<(std::fs::File, Pat
 /// after goose's head-and-tail shell output buffer): the first half of the
 /// budget, then the newest bytes; what falls in between is counted. Once the
 /// stream outgrows the budget, everything (including what is still in memory)
-/// goes to a file as it arrives, so a full copy survives.
+/// goes to a file as it arrives, so a full copy survives, up to `spill_cap`
+/// bytes; beyond that the bytes are only counted.
 struct Capture {
     budget: usize,
     head: Vec<u8>,
@@ -407,6 +422,11 @@ struct Capture {
     /// Once the command moved to the background (GRAFT-0141), its output goes
     /// there (and still to the complete copy, if one is being written).
     forward: Option<Arc<Mutex<crate::background::Buffer>>>,
+    spill_cap: u64,
+    /// Bytes written to the spill file.
+    spill_written: u64,
+    /// Bytes not written to the spill file because it reached `spill_cap`.
+    spill_dropped: u64,
 }
 
 enum Spill {
@@ -417,13 +437,28 @@ enum Spill {
 
 impl Capture {
     fn new(budget: usize) -> Self {
-        Capture { budget, head: Vec::new(), tail: VecDeque::new(), dropped: 0, spill: Spill::None, forward: None }
+        Self::with_spill_cap(budget, SPILL_CAP)
+    }
+
+    fn with_spill_cap(budget: usize, spill_cap: u64) -> Self {
+        Capture {
+            budget,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            dropped: 0,
+            spill: Spill::None,
+            forward: None,
+            spill_cap,
+            spill_written: 0,
+            spill_dropped: 0,
+        }
     }
 
     fn push(&mut self, bytes: &[u8], open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
-        if let Some(buffer) = &self.forward {
-            if let Spill::File(file, ..) = &mut self.spill {
-                let _ = file.write_all(bytes);
+        if let Some(buffer) = self.forward.clone() {
+            // The copy being written keeps growing only up to the cap (review fix).
+            if matches!(self.spill, Spill::File(..)) {
+                self.spill_bytes(bytes, open);
             }
             buffer.lock().unwrap_or_else(|e| e.into_inner()).push(bytes);
             return;
@@ -450,9 +485,17 @@ impl Capture {
     }
 
     fn spill_bytes(&mut self, bytes: &[u8], open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
+        let (cap, written, dropped) = (self.spill_cap, &mut self.spill_written, &mut self.spill_dropped);
+        // Write what fits under the cap; count the rest.
+        let mut write = |file: &mut std::fs::File, part: &[u8]| {
+            let room = cap.saturating_sub(*written).min(part.len() as u64) as usize;
+            *dropped += (part.len() - room) as u64;
+            *written += room as u64;
+            room == 0 || file.write_all(&part[..room]).is_ok()
+        };
         let ok = match &mut self.spill {
             Spill::Failed => return,
-            Spill::File(file, ..) => file.write_all(bytes).is_ok(),
+            Spill::File(file, ..) => write(file, bytes),
             Spill::None => {
                 if self.head.len() + self.tail.len() + bytes.len() <= self.budget {
                     return;
@@ -463,7 +506,7 @@ impl Capture {
                     return;
                 };
                 let (a, b) = self.tail.as_slices();
-                let ok = [&self.head[..], a, b, bytes].iter().all(|part| file.write_all(part).is_ok());
+                let ok = [&self.head[..], a, b, bytes].iter().all(|part| write(&mut file, part));
                 self.spill = Spill::File(file, path, rel);
                 ok
             }
@@ -577,6 +620,43 @@ mod tests {
         let rel = c.spilled().unwrap().to_string();
         assert_eq!(std::fs::read_to_string(dir.join(rel)).unwrap(), "abcdefghij");
         assert_eq!(c.text(), "ab\n[… 6 bytes dropped]\nij");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // GRAFT-0129 review fix: the saved copy stops at the cap, while the stream
+    // keeps being drained and counted (`yes` can't fill the disk).
+    #[test]
+    fn spill_file_is_capped() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-spillcap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || new_output_file(&dir, "-stdout");
+        let mut c = Capture::with_spill_cap(8, 100);
+        // A generated stream of 10 000 bytes, in chunks of 7.
+        let stream: Vec<u8> = (0..10_000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        for chunk in stream.chunks(7) {
+            c.push(chunk, &open);
+        }
+        let rel = c.spilled().unwrap().to_string();
+        assert_eq!(std::fs::read(dir.join(&rel)).unwrap(), &stream[..100]);
+        assert_eq!((c.spill_written, c.spill_dropped), (100, 9_900));
+        // Moved to the background (GRAFT-0141): the copy stays capped.
+        c.forward = Some(Arc::default());
+        c.push(&stream[..50], &open);
+        assert_eq!(std::fs::metadata(dir.join(&rel)).unwrap().len(), 100);
+        assert_eq!(c.spill_dropped, 9_950);
+        // Memory still holds the head and the newest tail.
+        assert_eq!(c.text(), format!("abcd\n[… 9992 bytes dropped]\n{}", String::from_utf8_lossy(&stream[9_996..])));
+        // A first spill larger than the cap is cut too.
+        let mut c = Capture::with_spill_cap(4, 3);
+        c.push(b"abcdefgh", &open);
+        let rel = c.spilled().unwrap().to_string();
+        assert_eq!(std::fs::read(dir.join(rel)).unwrap(), b"abc");
+        assert_eq!(c.spill_dropped, 5);
+        assert_eq!(
+            saved_note("stdout", "x.log", 3, 5),
+            "[stdout saved to x.log, truncated at 3 bytes (5 later bytes dropped); use `read` or `grep` on it]\n"
+        );
+        assert!(saved_note("stdout", "x.log", 3, 0).starts_with("[full stdout saved to x.log;"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
