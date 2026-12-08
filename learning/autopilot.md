@@ -32,7 +32,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
       coding harnesses not in watch.toml), shown in the weekly issue
 - [x] Discovery pass: first reviews of hermes-agent, deepagents, oh-my-pi, vtcode,
       forgecode, letta-code, kimi-code, warp (added to watch.toml; warp `status = "manual"`)
-- [ ] First review of codewhale-hq/Codewhale
+- [x] First review of codewhale-hq/Codewhale (v0.10.4)
 
 ### Improve the harness
 - [ ] Implement the highest-value proposed grafts as trial strategies (implement-graft skill)
@@ -92,6 +92,10 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi A/B; benchmark first)
 - [ ] Bounded memory applied next session, user data dir only (hermes D, letta P4)
 - [ ] LSP diagnostics tool, user-config servers only (oh-my-pi C)
+- [ ] Quota/billing errors fail fast; HTTP-date Retry-After; a server wait longer than max_wait is reported, not retried early (codewhale 1)
+- [ ] Hidden Unicode in a shell command is a risk rail (codewhale 3; extends GRAFT-0130)
+- [ ] `decided_by` on approval_resolved, emitted for allows too; stats shows what ran unasked (codewhale 4)
+- [ ] Fixed system prompt in chat; AGENTS.md changes appended as a diff message (codewhale 2; evidence for the live-AGENTS.md item)
 
 ## Needs a maintainer
 

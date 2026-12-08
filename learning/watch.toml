@@ -288,6 +288,17 @@ last_reviewed = "master@fe7a4cc"
 status = "manual"  # releases untagged since 2026-06; reviewed at a master commit
 focus = ["approval_ux", "hosting_other_agents"]
 
+[[harness]]
+id = "codewhale"
+name = "Codewhale"
+repo = "codewhale-hq/Codewhale"
+license = "MIT"
+language = "Rust"
+policy = "adapt"
+last_reviewed = "v0.10.4"
+tag_pattern = '^v\d+\.\d+\.\d+$'
+focus = ["permission_dial", "prompt_cache_stability", "rate_limits", "receipts"]
+
 [discover]
 active_days = 60
 queries = [

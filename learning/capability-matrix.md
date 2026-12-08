@@ -20,7 +20,7 @@ updates a harness profile or adds or promotes a strategy.
 
 ## By harness
 
-All 17 originally watched harnesses were re-reviewed at their latest tags on 2026-12-08 (Roo Code is archived), and eight harnesses found by `pnpm watch --discover` got first reviews the same day. Per-seam detail, strengths and limitations with sources are in `learning/harnesses/<id>.md`; ideas not yet taken are in ROADMAP.md ("Backlog from reviews") and `learning/autopilot.md`. Grafts per donor (generated from the graft records' `donor` field):
+All 17 originally watched harnesses were re-reviewed at their latest tags on 2026-12-08 (Roo Code is archived), and nine harnesses found by `pnpm watch --discover` got first reviews the same day. Per-seam detail, strengths and limitations with sources are in `learning/harnesses/<id>.md`; ideas not yet taken are in ROADMAP.md ("Backlog from reviews") and `learning/autopilot.md`. Grafts per donor (generated from the graft records' `donor` field):
 
 | Harness | Reviewed at | Grafts taken into Oxgraft |
 |---|---|---|
@@ -49,3 +49,4 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | letta-code | v0.34.97 | — |
 | kimi-code | @moonshot-ai/kimi-code@2.9.1 | — |
 | warp | master@fe7a4cc (manual review, clean-room) | — |
+| codewhale | v0.10.4 | — |
