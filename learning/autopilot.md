@@ -67,12 +67,12 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [x] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys ask (env-var git config such as `GIT_SSH_COMMAND` still out of scope)
 - [x] (264) `approval_resolved` says `decided_by: "user"` when `--yes` answered: no change; docs/headless.md defines `user` as "the approver was asked (with `--yes`, the automatic yes)" and documented filters rely on it. A person-vs-automatic distinction would be a new optional field (protocol is append-only); left for the maintainer
-- [x] Independent review of iterations 322–334: 1 serious, 2 correctness, 2 minor findings (fixes in flight as iterations 335–339):
-  - [ ] (335) Vertex runs `gcloud` by bare name from PATH, unsandboxed, in the workspace: a sandboxed command can plant one (`.`, empty or workspace PATH entries)
-  - [ ] (336) after the finish checklist, a failing test run is hidden: the run ends Done with the earlier answer
-  - [ ] (337) images: no request-wide count (100) or pixel-size limits (8000 px; 2000 px past 20 images); 5 MB measured on decoded bytes
-  - [ ] (338) sandbox expansion: a repository whose `HEAD` is a symlink isn't recognised
-  - [ ] (339) sandbox expansion: an outside-home `XDG_CONFIG_HOME`/`XDG_DATA_HOME` is protected only at its `oxgraft` subfolder
+- [x] Independent review of iterations 322–334: 1 serious, 2 correctness, 2 minor findings (fixed as iterations 335–339):
+  - [x] (335) Vertex runs `gcloud` by bare name from PATH, unsandboxed, in the workspace: a sandboxed command can plant one (`.`, empty or workspace PATH entries)
+  - [x] (336) after the finish checklist, a failing test run is hidden: the run ends Done with the earlier answer
+  - [x] (337) images: no request-wide count (100) or pixel-size limits (8000 px; 2000 px past 20 images); 5 MB measured on decoded bytes
+  - [x] (338) sandbox expansion: a repository whose `HEAD` is a symlink isn't recognised
+  - [x] (339) sandbox expansion: an outside-home `XDG_CONFIG_HOME`/`XDG_DATA_HOME` is protected only at its `oxgraft` subfolder
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
   - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)

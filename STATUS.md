@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–279._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–343._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -172,6 +172,16 @@ renders them (`pnpm site:dev`) and so does GitHub.
    and Google ADC for the platform providers.
 
 ## Known problems
+
+- **Review of iterations 322–334** found 5 problems; all are fixed
+  (335–339). Behaviour changes: Vertex runs only a `gcloud` found in an
+  absolute PATH entry outside the workspace and not writable by others,
+  started in the home directory without provider secrets (none found:
+  refused). Images are capped at 3.75 MiB decoded each, 8000 px per side,
+  100 per request and 2000 px per side past 20 images. With
+  `finish_checklist`, any tool call after the checklist withdraws the
+  earlier answer. Sandbox expansion recognises symlinked git `HEAD`s and
+  protects outside-home XDG base directories whole.
 
 - **Review of GRAFT-0178 (sandbox expansion)** found 8 problems; all are
   fixed (313–320). Expansion now refuses any directory holding a protected
