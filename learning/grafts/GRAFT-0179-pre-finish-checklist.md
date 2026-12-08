@@ -96,3 +96,12 @@ profile (pass rate, leftover files, turns, tokens), with and without
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 331)
+
+The checklist was sent whenever the finish was not on the last turn, so with
+one turn left the model spent that turn on the checks it was asked for and
+the run ended "reached max turns" instead of done. It is now sent only when
+at least two turns remain after the finish (`MIN_TURNS_LEFT`: one to act on
+it, one to answer); otherwise the finish stands (SPEC-0003 AC90). Test:
+agent_loop `finish_checklist_needs_two_turns_left`.

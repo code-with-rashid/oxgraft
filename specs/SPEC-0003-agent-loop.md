@@ -269,3 +269,7 @@ trips. Every step is an event on the protocol stream.
 - **AC89** `finish_checklist` is not set in `profiles/default.toml` or any
   built-in default; `oxgraft config` shows it as `off`, `built-in` or the
   file's path.
+- **AC90** It is sent only when at least two turns remain after the turn
+  that finished (one to act on it, one to answer again); with fewer, the
+  finish is accepted as it is, so the checklist never turns a run that would
+  have ended done into "reached max turns" (review fix C3, iteration 331).

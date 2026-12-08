@@ -88,8 +88,9 @@ the answer, and lets it carry on:
 It is sent at most once per message you send, so the model's next answer is
 accepted as it is (after the `--output-schema`, `--until`, rubric and `stop`
 hook checks, which come after it). It is never sent when nothing changed
-(reads and read-only commands don't count), in plan mode, or on the last
-allowed turn. Each one is a `finish_checklist` event in `--json`.
+(reads and read-only commands don't count), in plan mode, or when fewer than
+two turns are left (one to check, one to answer): then the answer is accepted
+as it is. Each one is a `finish_checklist` event in `--json`.
 
 To use your own list, give a file instead: `finish_checklist =
 "checklist.md"` (at most 4 KiB, sent as written; relative to the config file's

@@ -14,6 +14,13 @@ use std::path::Path;
 /// conversation, so it must stay short.
 pub const MAX_BYTES: u64 = 4096;
 
+/// Turns that must remain after the finishing turn for the checklist to be
+/// sent: one to act on it (look at the diff, run the tests) and one to answer
+/// again. With fewer, the finish is accepted as it is, so the checklist never
+/// turns a finished run into "reached max turns" (SPEC-0003 AC90, review fix
+/// C3 of iteration 331).
+pub const MIN_TURNS_LEFT: u32 = 2;
+
 /// What the reminder asks the model to check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checklist {

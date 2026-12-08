@@ -1690,12 +1690,13 @@ impl<'a> Agent<'a> {
                 // model to check its work before "done" is accepted. It comes before
                 // the schema, `--until`, rubric and stop-hook checks, so those judge
                 // the reviewed work; the answer after it is not sent the list again.
+                // Only with room to act on it and answer (AC90).
                 if let Some(checklist) = &self.config.finish_checklist
                     && depth == 0
                     && run_changed
                     && !checklist_sent
                     && !self.config.plan_mode
-                    && !last_turn
+                    && self.config.max_turns.saturating_sub(turn) >= crate::finish_checklist::MIN_TURNS_LEFT
                 {
                     checklist_sent = true;
                     emit(&Event::FinishChecklist { source: checklist.source().into() });

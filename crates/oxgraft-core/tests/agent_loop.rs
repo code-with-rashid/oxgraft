@@ -3738,3 +3738,34 @@ fn finish_checklist_sends_a_custom_list() {
     let history = serde_json::to_string(&session.messages).unwrap();
     assert!(history.contains("- CHANGELOG updated") && !history.contains("git diff"), "{history}");
 }
+
+// SPEC-0003 AC90 (review fix C3, iteration 331): the checklist is sent only
+// when at least two turns remain after the finish (one to check, one to
+// answer). With one turn left the finish is accepted: a run that would have
+// ended done never ends "reached max turns" because of the checklist.
+#[test]
+fn finish_checklist_needs_two_turns_left() {
+    let write = json!({"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "two\n"}}]});
+    let script = json!([
+        write,
+        {"text": "Done."},
+        {"tool_calls": [{"name": "bash", "input": {"command": "cat b.txt"}}]},
+        {"text": "Checked."}
+    ]);
+    let max_turns = |n: u32| {
+        move |c: &mut AgentConfig| {
+            checklist_on(c);
+            c.max_turns = n;
+        }
+    };
+    let (statuses, events, session) = run_checklist("checklist-one-left", &max_turns(3), script.clone(), &["add b.txt"]);
+    assert_eq!(statuses, [Status::Done], "one turn left: the finish stands");
+    assert!(checklists(&events).is_empty());
+    assert_eq!(session.messages.last().unwrap().text(), "Done.");
+
+    // Two turns left: sent, and the model has room to check and answer.
+    let (statuses, events, session) = run_checklist("checklist-two-left", &max_turns(4), script, &["add b.txt"]);
+    assert_eq!(statuses, [Status::Done]);
+    assert_eq!(checklists(&events), ["built_in"]);
+    assert_eq!(session.messages.last().unwrap().text(), "Checked.");
+}
