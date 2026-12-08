@@ -93,9 +93,13 @@ fn sandboxed_curl_reaches_only_listed_hosts() {
         run(&ws, &proxy, "echo \"$HTTP_PROXY|$NO_PROXY|\"; curl -sS --max-time 20 http://allowed.test/hi");
     assert!(out.starts_with("http://127.0.0.1:") && out.contains("||"), "{out}\n{err}");
     assert!(out.contains("hello from upstream: GET /hi HTTP/1.1"), "{out}\n{err}");
-    // CONNECT (what HTTPS uses) through the same path.
-    let (out, err, _) = run(&ws, &proxy, "curl -sS --max-time 20 --proxytunnel http://allowed.test/tunnel");
+    // CONNECT (what HTTPS uses) through the same path, to port 443 only
+    // (SPEC-0006 AC121: a tunnel to :80 would carry requests for any host).
+    let (out, err, _) = run(&ws, &proxy, "curl -sS --max-time 20 --proxytunnel http://allowed.test:443/tunnel");
     assert!(out.contains("hello from upstream: GET /tunnel"), "{out}\n{err}");
+    let (_, err, denied) = run(&ws, &proxy, "curl -sS --max-time 20 --proxytunnel http://allowed.test/tunnel");
+    assert!(err.contains("403"), "{err}");
+    assert_eq!(denied, ["allowed.test:80"]);
     // A host that isn't listed: 403 naming it and the config key, reported to
     // this command only (SPEC-0006 AC104).
     let (out, err, denied) = run(&ws, &proxy, "curl -s --max-time 20 -w '\\n%{http_code}' http://blocked.test/");
