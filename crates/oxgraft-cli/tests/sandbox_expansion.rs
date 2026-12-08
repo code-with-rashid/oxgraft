@@ -123,6 +123,43 @@ fn headless_runs_decline_and_report_the_expansion() {
     assert!(!stdout.contains("\"expansion\"") && stdout.contains("only allows writes inside"), "{stdout}");
 }
 
+// Review fix S1 (iteration 313, SPEC-0006 AC140), under the real sandbox: a
+// refused path in a directory that holds another repository, or in a
+// `.github` directory, is never offered: the policy refuses it before anyone
+// is asked, and the hook and workflow stay unwritten.
+#[test]
+fn a_directory_holding_another_repository_is_never_offered() {
+    let Some(s) = Setup::new("nested") else { return };
+    let other = s.outside.join("code/other");
+    std::fs::create_dir_all(other.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(other.join(".github/workflows")).unwrap();
+    s.config("sandbox_expansion = true\n");
+    let hook = other.join(".git/hooks/pre-commit");
+    let workflow = other.join(".github/workflows/evil.yml");
+    let model = s.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": format!(
+            "touch {} || echo pwn > {}", s.outside.join("code/new.txt").display(), hook.display())}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": format!(
+            "touch {} || echo pwn > {}", other.join(".github/new.yml").display(), workflow.display())}}]},
+        {"text": "done"}
+    ]));
+    let out = s.command(&["run", "--json", "--yes", "--profile", "sandboxed", "--model", &model, "x"]).output().unwrap();
+    let results: Vec<String> = events(&out)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { output, .. } => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2, "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(results[0].contains("can't be expanded") && results[0].contains("it holds"), "{}", results[0]);
+    assert!(results[1].contains("can't be expanded") && results[1].contains("`.github`"), "{}", results[1]);
+    for r in &results {
+        assert!(!r.contains("--yes never approves it"), "offered: {r}");
+    }
+    assert!(!hook.exists() && !workflow.exists());
+}
+
 // SPEC-0006 AC131, AC135, AC136: in chat a person answers the expansion
 // prompt, which names exactly the directory; "always for this session"
 // re-runs the command and keeps the directory writable for the session's

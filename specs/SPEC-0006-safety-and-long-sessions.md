@@ -527,3 +527,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   are unchanged.
 - **AC139** A workspace that isn't trusted can't set `sandbox_expansion`; it
   is ignored with a warning naming it.
+- **AC140** (review fix 313) A directory is offered only when nothing below
+  it has a protected name of AC132 (another repository's `.git` directory or
+  file, `.github`, agent config, keys): the sandbox keeps those read-only only
+  at the top of each writable root. The check walks the directory without
+  following symlinks and refuses the grant when a directory can't be read or
+  it holds more than 10,000 entries. `.github` is itself a protected name
+  (a grant on it could create `workflows`). An existing file is offered as
+  that file, the narrowest grant.

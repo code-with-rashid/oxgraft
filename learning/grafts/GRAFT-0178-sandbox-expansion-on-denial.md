@@ -92,3 +92,14 @@ Not yet evaluated: needs interactive sessions with a real model in the
 ## Decision
 
 Pending (trial).
+
+## Review fix (iteration 313)
+
+The sandbox protects `.git` and the other protected names only at the top of
+each writable root, so a grant of `~/code` (holding `~/code/other/.git/hooks`)
+or of `<repo>/.github` made hooks and workflows writable. A directory is now
+offered only when a bounded walk below it (symlinks not followed, at most
+10,000 entries, unreadable directories refuse) finds no protected name, and
+`.github` is a protected name itself (SPEC-0006 AC140). Tests:
+`a_directory_holding_a_protected_name_is_never_offered`,
+`a_directory_holding_another_repository_is_never_offered` (real bubblewrap).

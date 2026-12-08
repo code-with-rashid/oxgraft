@@ -20,11 +20,14 @@ use oxgraft_seams::{Command, Confinement, Sandbox, SandboxDenial, Strategy, Stra
 /// stderr names, so a long list is noise or an attempt to flood the prompt).
 const MAX_CANDIDATES: usize = 4;
 
-/// Names never made writable, wherever they appear in a path: the sandbox's
-/// protected names (GRAFT-0133, `READ_ONLY_DIRS`/`READ_ONLY_FILES` in
-/// `oxgraft-tools`' sandbox.rs, and core's `protected_path`) plus key stores.
+/// Names never made writable, wherever they appear in a path or below a
+/// directory grant: the sandbox's protected names (GRAFT-0133,
+/// `READ_ONLY_DIRS`/`READ_ONLY_FILES` in `oxgraft-tools`' sandbox.rs, and
+/// core's `protected_path`) plus key stores and `.github` (a grant holding
+/// `.github` could create `.github/workflows`).
 const PROTECTED_NAMES: &[&str] = &[
     ".git",
+    ".github",
     ".oxgraft",
     ".agents",
     ".claude",
@@ -233,21 +236,52 @@ fn canonical_or_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Whether a path contains one of [`PROTECTED_NAMES`] as a component, or
-/// `.github/workflows`. Case-folded where file systems ignore case.
-fn has_protected_name(path: &Path) -> Option<String> {
+/// The entry of [`PROTECTED_NAMES`] a file name is, case-folded where file
+/// systems ignore case.
+fn protected_name(name: &std::ffi::OsStr) -> Option<&'static str> {
     let fold = cfg!(any(target_os = "macos", windows));
-    let norm = |s: &str| if fold { s.to_lowercase() } else { s.to_string() };
-    let parts: Vec<String> = path.components().map(|c| norm(&c.as_os_str().to_string_lossy())).collect();
-    for name in PROTECTED_NAMES {
-        if parts.iter().any(|p| *p == norm(name)) {
-            return Some((*name).to_string());
+    let name = name.to_string_lossy();
+    PROTECTED_NAMES.iter().copied().find(|p| if fold { name.eq_ignore_ascii_case(p) } else { name == *p })
+}
+
+/// Whether a path contains one of [`PROTECTED_NAMES`] as a component.
+fn has_protected_name(path: &Path) -> Option<String> {
+    path.components().find_map(|c| protected_name(c.as_os_str())).map(str::to_string)
+}
+
+/// Most entries looked at below a directory before it is granted.
+const SCAN_LIMIT: usize = 10_000;
+
+/// Review fix S1 (iteration 313): the sandbox keeps protected names read-only
+/// only at the top of each writable root, so a directory is granted only when
+/// nothing below it has a protected name (another repository's `.git`, a
+/// `.github`, agent config, keys). Symlinks aren't followed (a write through
+/// one lands where it leads, which the sandbox judges on its own). Fails
+/// closed: an unreadable directory or more than [`SCAN_LIMIT`] entries
+/// refuses the grant.
+fn scan_for_protected(dir: &Path) -> Result<(), String> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(d) = stack.pop() {
+        let unreadable = |e: std::io::Error| format!("`{}` can't be read to check what it holds ({e})", d.display());
+        for entry in std::fs::read_dir(&d).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            seen += 1;
+            if seen > SCAN_LIMIT {
+                return Err(format!("it holds more than {SCAN_LIMIT} entries, too many to check for protected paths"));
+            }
+            if let Some(name) = protected_name(&entry.file_name()) {
+                return Err(format!(
+                    "it holds `{}`, and `{name}` is a protected path (git internals, CI, agent config or keys)",
+                    entry.path().display()
+                ));
+            }
+            if entry.file_type().map_err(unreadable)?.is_dir() {
+                stack.push(entry.path());
+            }
         }
     }
-    if parts.windows(2).any(|w| w[0] == ".github" && w[1] == "workflows") {
-        return Some(".github/workflows".into());
-    }
-    None
+    Ok(())
 }
 
 /// The writable path an expansion for a refused `reported` path would add, or
@@ -316,6 +350,10 @@ pub fn check_path(reported: &str, workspace: &Path, writable: &[String], setting
     }
     if writable.iter().any(|w| target.starts_with(canonical_or_lexical(Path::new(w)))) {
         return Err("it is already writable in the sandbox, so the failure has another cause".into());
+    }
+    // `symlink_metadata`: `target` is canonical, so this is the directory itself.
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+        scan_for_protected(&target)?;
     }
     Ok(Grant::Write(target))
 }
@@ -432,12 +470,48 @@ mod tests {
         assert_eq!(check_path(&t.p("home/.cache/pip/new.whl"), &t.ws(), &[], &s), Ok(Grant::Write(cache.clone())));
         std::fs::write(cache.join("f"), "x").unwrap();
         assert_eq!(check_path(&t.p("home/.cache/pip/f"), &t.ws(), &[], &s), Ok(Grant::Write(cache.join("f"))));
-        assert_eq!(
-            check_path(&t.p("other"), &t.ws(), &[], &s),
-            Ok(Grant::Write(t.0.join("other"))),
-            "a directory holding another repository is allowed: its .git stays read-only (GRAFT-0133)"
-        );
         assert_eq!(Grant::Write(cache.clone()).describe(), format!("write {}", cache.display()));
+    }
+
+    // Review fix S1 (iteration 313, SPEC-0006 AC140): a directory is offered
+    // only when nothing below it has a protected name: the sandbox protects
+    // those only at the top of each writable root, so a grant holding another
+    // repository would make its hooks writable. `.github` itself is protected.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_holding_a_protected_name_is_never_offered() {
+        let t = Ws::new("nested");
+        let s = t.settings();
+        let code = t.0.join("home/code");
+        std::fs::create_dir_all(code.join("other/.git/hooks")).unwrap();
+        std::fs::create_dir_all(code.join("other/.github/workflows")).unwrap();
+        let why = check_path(&t.p("home/code/new.txt"), &t.ws(), &[], &s).unwrap_err();
+        assert!(why.contains("it holds") && why.contains("protected"), "{why}");
+        let why = check_path(&t.p("home/code/other/.github/new.yml"), &t.ws(), &[], &s).unwrap_err();
+        assert!(why.contains("`.github` is a protected path"), "{why}");
+        assert!(check_path(&t.p("other"), &t.ws(), &[], &s).unwrap_err().contains("it holds"));
+        // Deep down, and in any protected form (a `.git` file, agent config).
+        std::fs::remove_dir_all(code.join("other")).unwrap();
+        std::fs::create_dir_all(code.join("a/b/c")).unwrap();
+        std::fs::write(code.join("a/b/c/.git"), "gitdir: /x").unwrap();
+        assert!(check_path(&t.p("home/code/x"), &t.ws(), &[], &s).unwrap_err().contains(".git"));
+        std::fs::remove_file(code.join("a/b/c/.git")).unwrap();
+        std::fs::write(code.join("a/b/AGENTS.md"), "").unwrap();
+        assert!(check_path(&t.p("home/code/x"), &t.ws(), &[], &s).unwrap_err().contains("AGENTS.md"));
+        std::fs::remove_file(code.join("a/b/AGENTS.md")).unwrap();
+        assert_eq!(check_path(&t.p("home/code/x"), &t.ws(), &[], &s), Ok(Grant::Write(code.clone())));
+        // A symlink is not followed: its name is what counts.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(t.0.join("other"), code.join("link")).unwrap();
+            assert_eq!(check_path(&t.p("home/code/x"), &t.ws(), &[], &s), Ok(Grant::Write(code.clone())));
+            std::fs::remove_file(code.join("link")).unwrap();
+        }
+        // Fail closed: too many entries to check.
+        for i in 0..=SCAN_LIMIT {
+            std::fs::write(code.join(format!("f{i}")), "").unwrap();
+        }
+        assert!(check_path(&t.p("home/code/x"), &t.ws(), &[], &s).unwrap_err().contains("too many"));
     }
 
     // GRAFT-0178 (SPEC-0006 AC132): protected paths, `/`, top-level and
@@ -460,6 +534,7 @@ mod tests {
         refused(&t.p("other/.git"), &[], "protected");
         refused(&t.p("other/AGENTS.md"), &[], "protected");
         refused(&t.p("other/.github/workflows/ci.yml"), &[], "protected");
+        refused(&t.p("other/.github/x.yml"), &[], "protected");
         refused(&t.p("home/.ssh/id_rsa"), &[], "protected");
         refused("/", &[], "top-level");
         refused("/etc", &[], "top-level");
