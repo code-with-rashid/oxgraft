@@ -311,3 +311,18 @@ dynamic `read`/`mapfile`/`printf -v` operands. A bare `export VAR` after
 merely mentions a git variable before a git part (`unset GIT_PAGER; git
 log`) asks. SPEC-0006 AC112; tests `deny_rules_resist_known_shell_bypasses`,
 `more_wrappers_are_unwrapped`.
+
+## Review fix (iteration 300)
+
+Review 282 (C6) found that AC94's free-text options were global: `-e`, `-F`
+and `-c` skipped their value for every program, so
+`dotenv -e .env.local -- printenv` (which dumps the secrets) was Allow, and
+`curl -F f=@.env`, `curl -d@.env` were only Ask under the default `*.env`
+deny. Short text options are now per program (`-m` for git/hg/docker…, `-e`
+for grep/sed/perl/node…, `-c` for shells, python and git, `-F` for awk,
+`-S`/`-G` for git); long ones (`--message`, `--grep` …) stay global. This
+also fixes `grep -F KEY .env -c` (`-F` is a grep flag, so its "value" was the
+pattern and `.env` was skipped as the pattern) and `git commit -e .env -q`.
+A value attached to a short option (`-d@.env`, `-T.env`) and the file of a
+curl/httpie form argument (`@.env`, `f=@.env`, `f=<.env`, `f@.env`) are file
+arguments. SPEC-0006 AC113; test `deny_rules_resist_known_shell_bypasses`.

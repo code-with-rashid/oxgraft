@@ -1725,28 +1725,80 @@ pub(super) fn git_env_unknown(part: &str, known: &[String]) -> bool {
     }
 }
 
-/// Options whose value is free text (a message, a pattern), not a path.
+/// Long options whose value is free text (a message, a pattern), not a path.
 const TEXT_OPTIONS: &[&str] = &[
-    "-m",
     "--message",
     "--grep",
-    "-e",
     "--regexp",
     "--expression",
-    "-F",
     "--format",
     "--pretty",
-    "-S",
-    "-G",
     "--author",
     "--committer",
     "--title",
     "--body",
     "--subject",
     "--description",
-    "-c",
     "--command",
 ];
+
+/// Short options whose value is free text for the programs listed with them
+/// (review fix 300): for other programs the same letter may take a file
+/// (`dotenv -e .env.local`, `curl -F f=@.env`, `curl -c jar`), and for some it
+/// is a flag (`grep -F`, `git commit -e`).
+const SHORT_TEXT_OPTIONS: &[(&str, &[&str])] = &[
+    (
+        "-m",
+        &["git", "hg", "svn", "jj", "sl", "bzr", "fossil", "cvs", "docker", "podman", "buildah", "npm", "pnpm", "yarn"],
+    ),
+    (
+        "-e",
+        &[
+            "grep",
+            "egrep",
+            "fgrep",
+            "zgrep",
+            "rg",
+            "ag",
+            "ack",
+            "sed",
+            "gsed",
+            "perl",
+            "ruby",
+            "node",
+            "bun",
+            "deno",
+            "osascript",
+        ],
+    ),
+    (
+        "-c",
+        &[
+            "sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "busybox", "python", "python2", "python3", "pypy",
+            "pypy3", "git", "su", "runuser", "flock", "script",
+        ],
+    ),
+    ("-F", &["awk", "gawk", "mawk", "nawk"]),
+    ("-S", &["git"]),
+    ("-G", &["git"]),
+];
+
+/// Whether `option` (`--message`, `-m`) takes free text for `program`.
+fn text_option(program: &str, option: &str) -> bool {
+    TEXT_OPTIONS.contains(&option)
+        || SHORT_TEXT_OPTIONS.iter().any(|(o, programs)| {
+            *o == option && (programs.contains(&program) || (program.starts_with("python") && *o == "-c"))
+        })
+}
+
+/// The file a curl/httpie-style form argument reads (review fix 300):
+/// `@.env`, `f=@.env`, `f=<.env`, `f@.env`, `f:=@x.json` name `.env` and `x.json`.
+fn at_file(word: &str) -> Option<&str> {
+    let at = word.find(['@', '<'])?;
+    let name = word[..at].trim_end_matches('=').trim_end_matches(':');
+    let file = &word[at + 1..];
+    (!file.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.[]".contains(c))).then_some(file)
+}
 
 /// Programs whose arguments are text to print, not paths.
 const PRINTERS: &[&str] = &["echo", "printf", "print", "say", "write-host", "write-output", "banner", "figlet"];
@@ -1759,9 +1811,12 @@ const PATTERN_FIRST: &[&str] = &["grep", "egrep", "fgrep", "zgrep", "rg", "ag", 
 /// (review fix 284): the catch-all path rules (the default `*.env` deny) are
 /// matched against each, so `cat '.env'`, `cat ".env"` and `cat .e''nv` are
 /// denied like `cat .env`. Free text isn't a path: words with whitespace, a
-/// printer's arguments (`echo`, `printf`), glob patterns, the value of a text option (`-m`,
-/// `--message=`, `--grep=`, `-e`), the pattern of `grep`/`sed`/`rg`, and
-/// words with an expansion or glob (their text isn't known) are left out.
+/// printer's arguments (`echo`, `printf`), glob patterns, the value of a text
+/// option (`--message=`, `--grep=`, and per program `git -m`, `grep -e`,
+/// `sh -c`), the pattern of `grep`/`sed`/`rg`, and words with an expansion or
+/// glob (their text isn't known) are left out. The value attached to a short
+/// option (`-d@.env`) and the file of a form argument (`-F f=@.env`) are paths
+/// too (review fix 300).
 pub(super) fn path_words(part: &str) -> Vec<String> {
     let Some(toks) = tokens(part) else { return Vec::new() };
     let c = command_word(part, &toks);
@@ -1784,6 +1839,14 @@ pub(super) fn path_words(part: &str) -> Vec<String> {
     let text = |t: &Token, v: &str| {
         t.dynamic() || v.is_empty() || v.contains(char::is_whitespace) || v.contains(['*', '?', '['])
     };
+    // A word, and the file a form argument (`f=@.env`) reads.
+    let push = |out: &mut Vec<String>, t: &Token, v: &str| {
+        for w in std::iter::once(v).chain(at_file(v)) {
+            if !text(t, w) {
+                out.push(w.to_string());
+            }
+        }
+    };
     while let Some(t) = toks.get(i) {
         i += 1;
         let v = t.value.as_str();
@@ -1794,8 +1857,8 @@ pub(super) fn path_words(part: &str) -> Vec<String> {
             if op == v.len() {
                 i += 1;
             }
-            if let Some((_, target)) = target.filter(|(t, w)| !text(t, w)) {
-                out.push(target.to_string());
+            if let Some((t, target)) = target {
+                push(&mut out, t, target);
             }
             continue;
         }
@@ -1805,14 +1868,20 @@ pub(super) fn path_words(part: &str) -> Vec<String> {
                 continue;
             }
             if options && let Some((option, value)) = v.split_once('=').filter(|(o, _)| o.starts_with("--")) {
-                if !TEXT_OPTIONS.contains(&option) && !text(t, value) {
-                    out.push(value.to_string());
+                if !text_option(&name, option) {
+                    push(&mut out, t, value);
                 }
                 continue;
             }
             if options && v.starts_with('-') && v.len() > 1 {
-                if TEXT_OPTIONS.contains(&v) {
+                if text_option(&name, v) {
                     i += 1;
+                } else if !v.starts_with("--")
+                    && let Some(letter) = v.get(..2).filter(|l| !text_option(&name, l))
+                {
+                    // `-d@.env`, `-T.env`: a value attached to a short option
+                    // (or the rest of a cluster, which is never `.env`).
+                    push(&mut out, t, &v[letter.len()..]);
                 }
                 continue;
             }
@@ -1821,9 +1890,7 @@ pub(super) fn path_words(part: &str) -> Vec<String> {
                 continue;
             }
         }
-        if !text(t, v) {
-            out.push(v.to_string());
-        }
+        push(&mut out, t, v);
     }
     out
 }

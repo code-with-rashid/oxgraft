@@ -342,7 +342,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   expansions, the arguments of `echo`/`printf`, the value of a text option
   (`-m`, `--message`, `--grep`, `-e`, `--format` …) and the pattern operand of
   `grep`, `rg`, `sed`, `awk` and the like, so the commands of AC57 stay
-  allowed.
+  allowed. Which short options are text, and form arguments: AC113.
 - **AC110** (extends AC90) An unquoted redirection operator ends a word even
   with no space before it, and `>|` (noclobber) is a redirection, not a pipe:
   `git>out push`, `git<x push`, `git<<<x push`, `git&>out push` and
@@ -371,6 +371,15 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   expansion in `export`/`declare`/`typeset`/`local`/`readonly` (or any
   expansion in a nameref), and an expansion among the operands of `read`,
   `mapfile`/`readarray` or `printf -v`. `VAR=…; export VAR` keeps AC93.
+- **AC113** (extends AC94) Short text options are per program: `-m` for
+  version-control and container tools (`git`, `hg`, `docker` …), `-e` for
+  pattern and script tools (`grep`, `sed`, `perl`, `node` …), `-c` for shells,
+  `python` and `git`, `-F` for `awk`, `-S`/`-G` for `git`; for any other
+  program the value is a file argument, so `dotenv -e .env.local -- printenv`
+  and `grep -F KEY .env -c` meet the default `*.env` deny. A value attached
+  to a short option (`curl -d@.env`, `curl -T.env`) and the file of a form
+  argument (`@.env`, `f=@.env`, `f=<.env`, `f@.env`, as curl and httpie read
+  them) are file arguments too.
 - **AC100** A sandboxed command can't reach the host's unix sockets (D-Bus,
   docker.sock, ssh and gpg agents), with or without network. Linux: bubblewrap
   loads a seccomp filter (`--seccomp`) for the forwarder and the command that
