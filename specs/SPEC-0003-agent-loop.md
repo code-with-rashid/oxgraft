@@ -2,7 +2,7 @@
 id: SPEC-0003
 title: Agent loop, approvals, stability guards
 status: implemented
-grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144]
+grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0147]
 ---
 
 # SPEC-0003: Agent loop
@@ -80,8 +80,10 @@ trips. Every step is an event on the protocol stream.
   subagent set; an unknown name is an error listing the available agents.
 - **AC19** `AGENTS.local.md` and `CLAUDE.local.md` are read after the shared
   instruction files; instruction files resolving outside the workspace are skipped.
-
 - **AC20** A subagent fails closed: it is offered and may run only the
   read-only subagent tools, whatever its agent file lists, so it never asks
   for approval. A subagent that could write would have to use the parent's
   approver, with `ask` treated as `deny` when no one is watching.
+- **AC21** When the sandbox confines shell commands, the system prompt says
+  where they can write, that `.git` and agent config are read-only, and whether
+  network access is allowed; without a sandbox the prompt has no such note.

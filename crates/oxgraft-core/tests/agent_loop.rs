@@ -1211,3 +1211,33 @@ fn subagents_fail_closed_without_an_approver() {
         "no approval event leaks from the subagent"
     );
 }
+
+// GRAFT-0147 (SPEC-0003 AC21): the model is told what a sandbox allows, and
+// nothing changes when commands run unconfined.
+#[test]
+fn the_prompt_describes_the_sandbox_only_when_there_is_one() {
+    let ws = Ws::new("sandbox-note");
+    let profile = Profile::from_toml(
+        "name = \"t\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \"pinned_then_in_order\"\napproval = \"allow_all\"\nsandbox = \"workspace_write\"\n",
+    )
+    .unwrap();
+    let available = Available {
+        edit_formats: oxgraft_strategies::edit_formats(),
+        contexts: oxgraft_strategies::contexts(),
+        approvals: oxgraft_strategies::approvals(),
+        sandboxes: oxgraft_strategies::sandboxes(),
+    };
+    let confined = Toolkit::assemble(profile, available).unwrap();
+    let open = toolkit("allow_all");
+    let provider = Mock::new(serde_json::from_value(json!({"turns": []})).unwrap());
+    let approver = Fixed(Answer::Yes);
+    let prompt = |tk: &Toolkit| {
+        Agent::new(tk, &provider, oxgraft_tools::builtin(), &approver, AgentConfig::new("mock", ws.0.clone()))
+            .system_prompt()
+    };
+    let with = prompt(&confined);
+    assert!(with.contains("Sandbox: bash commands run in an OS sandbox"), "{with}");
+    assert!(with.contains("Network access is blocked"), "{with}");
+    assert!(with.contains("`git commit` from bash fails"), "{with}");
+    assert!(!prompt(&open).contains("Sandbox:"), "no note without a sandbox");
+}

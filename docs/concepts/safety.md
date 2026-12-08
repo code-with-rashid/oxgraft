@@ -145,6 +145,10 @@ workspace or in a user-writable directory on PATH); `oxgraft doctor` shows
 which one. On Windows there is no OS sandbox yet; use `read-only` or
 `suggest` there, or run inside a container with the `ci` profile.
 
+The model is told these limits in its system prompt (where it can write,
+that `.git` is read-only, that there is no network), so it reports a command
+that needs to run outside the sandbox instead of retrying it.
+
 ## Limits worth knowing
 
 - Checkpoints undo file changes, not side effects outside the workspace

@@ -382,6 +382,28 @@ struct RunState {
 const READ_ONLY_TOOLS: &[&str] =
     &["read", "ls", "glob", "grep", "map", "skill", "todo", "task", "web_fetch", "bash_output"];
 
+/// What the model is told about shell confinement (GRAFT-0147, after Codex): a
+/// sandboxed command that fails with "permission denied" or a network error is
+/// otherwise retried or worked around blindly. Nothing is added when commands run
+/// unconfined, so profiles without a sandbox keep their prompt unchanged.
+fn sandbox_note(sandbox: &dyn oxgraft_seams::Sandbox) -> Option<String> {
+    let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![String::new()] };
+    let oxgraft_seams::Confinement::Restricted { writable, network } = sandbox.confinement(&probe) else {
+        return None;
+    };
+    let mut places = vec!["the workspace".to_string(), "the temp directory".to_string()];
+    places.extend(writable.iter().map(|w| format!("`{w}`")));
+    let net = if network { "allowed" } else { "blocked (no downloads, package installs or git fetch/push)" };
+    Some(format!(
+        "\nSandbox: bash commands run in an OS sandbox. They can write only to {}; .git, agent config \
+         (.agents, .claude, .oxgraft, .github/workflows, AGENTS.md, .mcp.json …) and everything outside are \
+         read-only, so `git commit` from bash fails. Network access is {net}. If a command fails because of \
+         these limits, do not retry it or look for a way around them: finish what you can and say what needs \
+         to be run outside the sandbox.\n",
+        places.join(", ")
+    ))
+}
+
 /// Tools a subagent may use: read-only, so its work never needs undo.
 const SUBAGENT_TOOLS: &[&str] = &["read", "ls", "glob", "grep", "map", "skill"];
 
@@ -524,6 +546,9 @@ impl<'a> Agent<'a> {
                  this JSON schema:\n{}",
                 serde_json::to_string_pretty(schema).unwrap_or_default()
             ));
+        }
+        if let Some(note) = sandbox_note(self.toolkit.sandbox.as_ref()) {
+            p.push_str(&note);
         }
         if let Some(extra) = &self.config.append_system {
             p.push_str("\n\n");
