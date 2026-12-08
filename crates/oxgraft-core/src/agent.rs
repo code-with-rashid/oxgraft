@@ -2427,6 +2427,7 @@ impl<'a> Agent<'a> {
                     input
                 };
                 let expanding = self.expansion_applies(state, name);
+                let dropped = if expanding { self.recheck_grants(session, input, emit) } else { String::new() };
                 let env = self.tool_env(session);
                 let widened;
                 let env = if expanding && !session.sandbox_grants.is_empty() {
@@ -2438,12 +2439,53 @@ impl<'a> Agent<'a> {
                 let ran = run_tool(ready.tool, name, input, ready.file.as_deref(), &env);
                 let output = self.complete_call(session, state, name, ready, ran, emit);
                 // Never inside a re-run (review fix C2): one expansion per call.
-                if expanding && !state.in_rerun && output.sandbox_denial.as_ref().is_some_and(|d| !d.is_empty()) {
-                    return self.offer_expansion(session, state, id, name, input, output, emit);
-                }
+                let mut output =
+                    if expanding && !state.in_rerun && output.sandbox_denial.as_ref().is_some_and(|d| !d.is_empty()) {
+                        self.offer_expansion(session, state, id, name, input, output, emit)
+                    } else {
+                        output
+                    };
+                output.content.insert_str(0, &dropped);
                 output
             }
         }
+    }
+
+    /// Review fix M2 (iteration 330, SPEC-0006 AC155): a session grant was
+    /// checked when it was offered, but a repository (or another protected
+    /// name) can appear in it later. Before each use every writable grant is
+    /// checked again from the start; one that no longer passes, or now
+    /// resolves elsewhere, is dropped with a warning. Returns the notes for
+    /// the call's result.
+    fn recheck_grants(&self, session: &mut Session, input: &Value, emit: &mut dyn FnMut(&Event)) -> String {
+        use crate::sandbox_expansion::{Grant, check_path};
+        let Some(settings) = &self.config.sandbox_expansion else { return String::new() };
+        if session.sandbox_grants.writable.is_empty() {
+            return String::new();
+        }
+        let command = input.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
+        let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![command] };
+        let oxgraft_seams::Confinement::Restricted { writable: base, .. } = self.toolkit.sandbox.confinement(&probe)
+        else {
+            return String::new();
+        };
+        let mut notes = String::new();
+        session.sandbox_grants.writable.retain(|w| {
+            let why = match check_path(w, &self.config.workspace, &base, settings) {
+                Ok(Grant::Write(p)) if p.to_string_lossy() == *w => return true,
+                Ok(_) => "it no longer resolves to the same path".to_string(),
+                Err(why) => why,
+            };
+            emit(&Event::Warning {
+                message: format!("dropped the sandbox expansion `write {w}` kept for this session: {why}"),
+            });
+            notes.push_str(&format!(
+                "[note: the sandbox expansion `write {w}` the user allowed for this session was dropped before \
+                 this command ran: {why}. The command ran without it.]\n"
+            ));
+            false
+        });
+        notes
     }
 
     /// Whether sandbox expansion (GRAFT-0178) applies to this call: the trial
@@ -2523,6 +2565,31 @@ impl<'a> Agent<'a> {
             Expand::Once => ("for this command only", false),
             Expand::Session => ("for the rest of this session", true),
         };
+        // Review fix M2 (iteration 330, SPEC-0006 AC155): checked again once
+        // the prompt has closed: a repository moved in while it was open
+        // (or the path re-pointed) refuses the grant.
+        if let crate::sandbox_expansion::Grant::Write(_) = &grant {
+            let now = match base.confinement(&probe) {
+                oxgraft_seams::Confinement::Restricted { writable, .. } => {
+                    crate::sandbox_expansion::check_path(&denied, &self.config.workspace, &writable, settings)
+                }
+                oxgraft_seams::Confinement::None => Err("the sandbox is off".into()),
+            };
+            let why = match now {
+                Ok(g) if g == grant => None,
+                Ok(_) => Some("it no longer resolves to the same path".to_string()),
+                Err(why) => Some(why),
+            };
+            if let Some(why) = why {
+                emit(&resolved_expansion(&offer_id, "deny", "guard", &described));
+                first.content.push_str(&format!(
+                    "[note: the user allowed expanding the sandbox ({described}), but it changed while the prompt \
+                     was open and can't be expanded now: {why}. Nothing was re-run or kept. Don't retry; tell the \
+                     user what needs to run outside the sandbox.]\n"
+                ));
+                return first;
+            }
+        }
         emit(&resolved_expansion(&offer_id, "allow", "user", &described));
         let mut grants = session.sandbox_grants.clone();
         grants.add(&grant);

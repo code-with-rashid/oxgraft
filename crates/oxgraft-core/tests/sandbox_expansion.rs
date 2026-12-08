@@ -624,3 +624,82 @@ fn an_edit_at_the_reruns_prompt_opens_no_second_expansion() {
     let (_, requested) = resolutions(&r.events);
     assert!(!requested.iter().any(|i| i.contains(":rerun:")), "{requested:?}");
 }
+
+/// A person who answers "always" to an expansion, after its closure changed
+/// the file system while the prompt was open.
+#[cfg(unix)]
+struct Racer(Box<dyn Fn() + Send + Sync>);
+
+#[cfg(unix)]
+impl Approver for Racer {
+    fn is_person(&self) -> bool {
+        true
+    }
+    fn approve(&self, _: &str, _: &Action, _: &Value) -> Answer {
+        Answer::Yes
+    }
+    fn approve_expansion(&self, _: &Request) -> Expand {
+        (self.0)();
+        Expand::Session
+    }
+}
+
+// Review fix M2 (iteration 330, SPEC-0006 AC155): a grant is checked again
+// once the prompt has closed: a repository that appeared in the directory
+// while it was open refuses it, nothing is re-run or kept, and the decision
+// is the guard's.
+#[cfg(unix)]
+#[test]
+fn a_grant_is_checked_again_when_the_prompt_closes() {
+    let d = Dirs::new("recheck-prompt");
+    let git = d.outside().join("clone/.git");
+    let racer = Racer(Box::new(move || std::fs::create_dir_all(&git).unwrap()));
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let r = run(&d, "allow_all", &racer, true, &mut session, &[touch(&d.outside(), "a")]);
+    assert_eq!(r.writable.len(), 1, "not re-run: {:?}", r.writable);
+    assert!(session.sandbox_grants.is_empty(), "{:?}", session.sandbox_grants);
+    assert!(!d.outside().join("a").exists());
+    let out = &r.results[0].1;
+    assert!(out.contains("changed while the prompt was open") && out.contains("it holds"), "{out}");
+    let want = format!("write {}", d.outside().display());
+    assert_eq!(
+        expansion_events(&r.events),
+        vec![("requested".into(), String::new(), want.clone()), ("deny".into(), "guard".into(), want)]
+    );
+}
+
+// Review fix M2 (iteration 330, SPEC-0006 AC155): a session grant is checked
+// again before each later use: once a repository has appeared in it, the
+// grant is dropped with a warning and a note, and the command runs without it.
+#[cfg(unix)]
+#[test]
+fn a_session_grant_is_dropped_when_a_repository_appears_in_it() {
+    let d = Dirs::new("recheck-later");
+    let person = Person::new(vec![], vec![Expand::Session]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    run(&d, "allow_all", &person, true, &mut session, &[touch(&d.outside(), "a")]);
+    let dir = d.outside().display().to_string();
+    assert_eq!(session.sandbox_grants.writable, vec![dir.clone()]);
+    // A bare repository is moved in by someone outside the sandbox.
+    let bare = d.outside().join("proj.git");
+    for sub in ["objects", "refs", "hooks"] {
+        std::fs::create_dir_all(bare.join(sub)).unwrap();
+    }
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let r = run(&d, "allow_all", &person, true, &mut session, &[touch(&bare.join("hooks"), "post-receive")]);
+    assert!(session.sandbox_grants.is_empty(), "{:?}", session.sandbox_grants);
+    assert_eq!(r.writable, vec![Vec::<String>::new()], "ran without the grant");
+    assert!(!bare.join("hooks/post-receive").exists());
+    let out = &r.results[0].1;
+    assert!(out.contains(&format!("`write {dir}`")) && out.contains("was dropped"), "{out}");
+    assert!(out.contains("git repository's internals"), "{out}");
+    assert!(
+        r.events
+            .iter()
+            .any(|e| matches!(e, Event::Warning { message } if message.contains("dropped the sandbox expansion"))),
+        "{:?}",
+        r.events
+    );
+}

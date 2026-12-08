@@ -236,3 +236,17 @@ directory let a sandboxed command rewrite the checklist that every later
 session sends as a user message. The CLI now protects the file and its
 directory like the config directory (SPEC-0006 AC154). Test:
 `the_finish_checklist_file_and_its_directory_are_protected`.
+
+## Review fix (iteration 330)
+
+A session grant was walked for protected names only when offered, and the
+sandbox keeps protected names read-only only at the top of each writable
+root, so a repository cloned or moved into the granted directory later (or
+while the prompt was open) had writable hooks for the rest of the session.
+The grant is now checked again from the start when the prompt closes
+(refused by `guard` if it no longer passes) and before every later `bash`
+call (dropped with a warning and a note) (SPEC-0006 AC155). We kept the
+check in core rather than re-protecting nested names in the sandbox, as in
+ADR 0015's amendment; a change made while a command runs is still that
+command's to race. Tests: `a_grant_is_checked_again_when_the_prompt_closes`,
+`a_session_grant_is_dropped_when_a_repository_appears_in_it`.

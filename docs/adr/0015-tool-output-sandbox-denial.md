@@ -74,3 +74,7 @@ so core would be parsing model-controlled text to decide what to offer.
   `bash` fails with it when the OS sandbox can't be set up, so core knows the
   command never ran and keeps no expansion for it. A path the user can't
   write to outside the sandbox is not offered at all.
+- A grant is walked again when the expansion prompt closes and, for a
+  session grant, before every later `bash` call; one that no longer passes
+  is refused (`deny` by `guard`) or dropped with a warning. Git directories
+  are recognised by content, not only by the `.git` name.

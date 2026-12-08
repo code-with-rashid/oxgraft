@@ -613,3 +613,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   file (GRAFT-0179) and its directory are protected like the user config
   directory: never made writable, nor anything holding them (its directory
   is left out when it is the home directory, which is never granted).
+- **AC155** (review fix 330, amends AC136 and AC140) A path grant is checked
+  again, with every check of AC132-AC154 (the walk included), once the
+  expansion prompt has closed: if it no longer passes (a repository moved in
+  while the prompt was open) or resolves elsewhere, nothing is re-run or
+  kept, the result says so, and the expansion's `approval_resolved` is
+  `deny` by `guard`. A session grant is checked the same way before each
+  later `bash` call; one that no longer passes is dropped for the rest of
+  the session with a `warning` and a note in that call's result, and the
+  command runs without it.

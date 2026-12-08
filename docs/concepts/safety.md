@@ -262,6 +262,10 @@ question in an interactive session:
   expansion for the rest of the session (not saved: `/clear`, a new run or a
   resumed session starts without it), but only if the re-run actually runs;
   `n` leaves the failure as it was.
+- What you allowed is checked again when the prompt closes and, if kept for
+  the session, before every later command: if a repository (or another
+  protected path) has appeared in it, or it now resolves elsewhere, it is
+  dropped with a warning and the command runs without it.
 - The re-run goes through every check again (rules, hooks, risk rails, and
   the command's own approval prompt when its rule asks), except the loop
   guard, which already counted the call. If you edit the command at the
