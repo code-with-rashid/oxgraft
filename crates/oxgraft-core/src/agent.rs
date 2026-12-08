@@ -1605,7 +1605,12 @@ impl<'a> Agent<'a> {
             );
         }
         // Repeating cycles too (GRAFT-0151): [A, B] x 3 or [A, B, C] x 3.
-        if let Some(period) = repeating_cycle(&state.recent, &key) {
+        // Polling a background command (`sleep`, then `bash_output`) repeats by
+        // design while its output changes, so such cycles are not loops.
+        if let Some(period) = repeating_cycle(&state.recent, &key).filter(|&p| {
+            key.0 != "bash_output"
+                && !state.recent[state.recent.len() + 1 - p..].iter().any(|(tool, _)| tool == "bash_output")
+        }) {
             let start = state.recent.len() + 1 - period;
             let steps: Vec<String> =
                 state.recent[start..].iter().chain([&key]).map(|(tool, _)| format!("`{tool}`")).collect();
@@ -1779,13 +1784,24 @@ impl<'a> Agent<'a> {
                             );
                         };
                         emit(&resolved(id, "edited", "user"));
+                        // The model's own call never ran: only the edited one counts
+                        // for the loop guard.
+                        if state.recent.last() == Some(&(name.to_string(), input.clone())) {
+                            state.recent.pop();
+                        }
                         state.user_edited = Some(edited.clone());
                         let mut output = self.execute(session, state, id, name, &edited, emit);
                         state.user_edited = None;
-                        output.content = format!(
-                            "[The user edited your command before it ran. What ran instead:]\n{command}\n\n{}",
-                            output.content
+                        let ran = !matches!(
+                            output.error_kind,
+                            Some(ToolErrorKind::Denied | ToolErrorKind::LoopGuard | ToolErrorKind::StaleFile)
                         );
+                        let note = if ran {
+                            "[The user edited your command before it ran. What ran instead:]"
+                        } else {
+                            "[The user edited your command, but the edited command was not run:]"
+                        };
+                        output.content = format!("{note}\n{command}\n\n{}", output.content);
                         return output;
                     }
                     Answer::Always => {

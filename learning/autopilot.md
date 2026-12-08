@@ -63,8 +63,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [ ] (237) huge `Retry-After` year overflows
   - [ ] (238) offloaded web/MCP output loses its untrusted fence
   - [ ] (239) graft-results frontmatter cuts quoted `#`
-  - [ ] (240) cycle loop guard blocks `sleep` + `bash_output` polling
-  - [ ] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
+  - [x] (240) cycle loop guard blocks `sleep` + `bash_output` polling
+  - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [ ] Independent review of iterations 222+ once they land (fresh reviewer)
 
 ### Evidence (M4)

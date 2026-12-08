@@ -2176,3 +2176,51 @@ fn verify_gate_refuses_changes_until_a_check_runs() {
     assert!(!r[3].0 && r[3].1.starts_with("Not executed"), "{r:?}");
     assert!(!ws.0.join("d2").exists());
 }
+
+// SPEC-0003 AC2 (review of 200–221, C2): polling a background command with a
+// wait step and `bash_output` repeats by design and is not blocked as a cycle.
+#[test]
+fn polling_background_output_is_not_a_cycle() {
+    let ws = Ws::new("poll");
+    let mut turns = Vec::new();
+    for _ in 0..4 {
+        turns.push(json!({"tool_calls": [{"name": "bash", "input": {"command": "echo waiting"}}]}));
+        turns.push(json!({"tool_calls": [{"name": "bash_output", "input": {"id": "nope"}}]}));
+    }
+    turns.push(json!({"text": "ok"}));
+    let (_, events, _) = run_with(&ws, json!({ "turns": turns }), |_| {}, None);
+    let r = tool_results(&events);
+    assert!(r.iter().all(|(_, out)| !out.contains("same cycle")), "{r:?}");
+}
+
+// SPEC-0006 AC17 (review of 200–221, M1/M2): an edited command a hook refuses
+// is reported as not run, and the model's original call never reaches the loop guard.
+#[cfg(unix)]
+#[test]
+fn edited_commands_refused_by_a_hook_are_reported_as_not_run() {
+    let ws = Ws::new("edit-hook");
+    let hooks = vec![oxgraft_core::hooks::Hook {
+        event: oxgraft_core::hooks::HookEvent::PreTool,
+        tools: vec!["bash".into()],
+        command: "case \"$OXGRAFT_TOOL_INPUT\" in *forbidden*) echo nope 1>&2; exit 2;; esac".into(),
+        timeout_secs: 5,
+    }];
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo hi > out.txt"}}]},
+        {"text": "ok"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("ordered_rules");
+    let approver = Fixed(Answer::Edit("echo forbidden > out.txt".into()));
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.hooks = hooks;
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    let r = tool_results(&events);
+    assert!(!r[0].0 && r[0].1.contains("was not run") && r[0].1.contains("pre_tool hook"), "{r:?}");
+    assert!(!ws.0.join("out.txt").exists());
+}
