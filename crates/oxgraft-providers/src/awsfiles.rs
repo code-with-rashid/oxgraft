@@ -86,6 +86,16 @@ fn read(path: &Path) -> Result<Option<BTreeMap<String, Section>>, String> {
     }
 }
 
+/// A profile's static keys, all from one file.
+#[derive(Debug)]
+pub(crate) struct Keys<'a> {
+    pub id: Option<&'a str>,
+    pub secret: Option<&'a str>,
+    pub token: Option<&'a str>,
+    /// From the credentials file (else the config file).
+    pub from_credentials_file: bool,
+}
+
 /// The selected profile's sections from both files.
 #[derive(Debug, Default)]
 pub(crate) struct Profile {
@@ -148,6 +158,25 @@ impl Profile {
             .find_map(|s| s.get(key))
             .map(|v| v.as_str())
             .filter(|v| !v.is_empty())
+    }
+
+    /// The static keys the AWS tools would sign with (review fix 352): the
+    /// credentials file's `aws_access_key_id`, `aws_secret_access_key` and
+    /// `aws_session_token` when its section has a key, else the config
+    /// file's; the three never mix across files.
+    pub fn keys(&self) -> Keys<'_> {
+        fn value<'a>(s: &'a Option<Section>, key: &str) -> Option<&'a str> {
+            s.as_ref().and_then(|s| s.get(key)).map(|v| v.as_str()).filter(|v| !v.is_empty())
+        }
+        let in_credentials = value(&self.credentials, "aws_access_key_id").is_some()
+            || value(&self.credentials, "aws_secret_access_key").is_some();
+        let file = if in_credentials { &self.credentials } else { &self.config };
+        Keys {
+            id: value(file, "aws_access_key_id"),
+            secret: value(file, "aws_secret_access_key"),
+            token: value(file, "aws_session_token"),
+            from_credentials_file: in_credentials,
+        }
     }
 
     /// The profile's `region`, from the config file only (as the AWS CLI reads it).

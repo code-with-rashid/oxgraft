@@ -65,20 +65,26 @@ const EXPORT_HINT: &str = "SSO, `credential_process`, assumed roles and instance
                            credentials with `eval \"$(aws configure export-credentials --format env)\"`";
 
 /// Profile settings the AWS tools use instead of static keys in the same
-/// profile: such a profile is refused even when it has keys, so a request is
-/// never signed as another identity than the one the profile names.
-const ROLE_SETTINGS: &[(&str, &str)] =
-    &[("role_arn", "an assumed role"), ("web_identity_token_file", "web identity federation")];
-
-/// Profile settings the AWS tools use only when the profile has no static keys.
-const OTHER_SETTINGS: &[(&str, &str)] = &[
+/// profile (botocore's order within a profile: assumed role, web identity,
+/// SSO, then credentials-file keys): such a profile is refused even when it
+/// has keys, so a request is never signed as another identity than the one
+/// the profile names (review fix 352, SPEC-0001 AC97). `login_session` is
+/// refused here too: where the AWS tools put it among the keys is not
+/// documented, so it fails closed.
+const ROLE_SETTINGS: &[(&str, &str)] = &[
+    ("role_arn", "an assumed role"),
+    ("web_identity_token_file", "web identity federation"),
     ("sso_session", "IAM Identity Center (SSO)"),
     ("sso_start_url", "IAM Identity Center (SSO)"),
     ("sso_account_id", "IAM Identity Center (SSO)"),
     ("sso_role_name", "IAM Identity Center (SSO)"),
-    ("credential_process", "an external credential command, which is never run"),
+    ("sso_region", "IAM Identity Center (SSO)"),
     ("login_session", "an `aws login` session"),
 ];
+
+/// A setting the AWS tools use before keys from the config file but after
+/// keys from the credentials file.
+const PROCESS_SETTING: (&str, &str) = ("credential_process", "an external credential command, which is never run");
 
 /// Secrets read from the shared AWS files, so tool output can mask them like
 /// the same keys in the environment (GRAFT-0145, GRAFT-0186).
@@ -129,14 +135,20 @@ fn profile_credentials(profile: &Profile) -> Result<Credentials, ProviderError> 
         "set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY instead, e.g. with `eval \"$(aws configure \
          export-credentials {named}--format env)\"`"
     );
-    let unsupported =
-        |list: &[(&'static str, &'static str)]| list.iter().find(|(key, _)| profile.get(key).is_some()).copied();
-    if let Some((key, what)) = unsupported(ROLE_SETTINGS) {
-        return Err(config_error(format!("{who} uses `{key}` ({what}), which Oxgraft does not read; {hint}")));
+    let refuse = |(key, what): (&str, &str)| {
+        config_error(format!("{who} uses `{key}` ({what}), which Oxgraft does not read; {hint}"))
+    };
+    if let Some(&setting) = ROLE_SETTINGS.iter().find(|(key, _)| profile.get(key).is_some()) {
+        return Err(refuse(setting));
     }
-    match (profile.get("aws_access_key_id"), profile.get("aws_secret_access_key")) {
+    let keys = profile.keys();
+    // Only keys from the credentials file come before `credential_process`.
+    if !keys.from_credentials_file && profile.get(PROCESS_SETTING.0).is_some() {
+        return Err(refuse(PROCESS_SETTING));
+    }
+    match (keys.id, keys.secret) {
         (Some(id), Some(secret)) => {
-            let session_token = profile.get("aws_session_token").map(str::to_string);
+            let session_token = keys.token.map(str::to_string);
             remember_secret(secret);
             if let Some(token) = &session_token {
                 remember_secret(token);
@@ -145,16 +157,11 @@ fn profile_credentials(profile: &Profile) -> Result<Credentials, ProviderError> 
         }
         (Some(_), None) => Err(config_error(format!("{who} has aws_access_key_id but no aws_secret_access_key"))),
         (None, Some(_)) => Err(config_error(format!("{who} has aws_secret_access_key but no aws_access_key_id"))),
-        (None, None) => match unsupported(OTHER_SETTINGS) {
-            Some((key, what)) => {
-                Err(config_error(format!("{who} uses `{key}` ({what}), which Oxgraft does not read; {hint}")))
-            }
-            None if profile.named => Err(config_error(format!(
-                "{who} has no aws_access_key_id and aws_secret_access_key in {}; {hint}",
-                profile.places()
-            ))),
-            None => Err(no_credentials(profile)),
-        },
+        (None, None) if profile.named => Err(config_error(format!(
+            "{who} has no aws_access_key_id and aws_secret_access_key in {}; {hint}",
+            profile.places()
+        ))),
+        (None, None) => Err(no_credentials(profile)),
     }
 }
 
@@ -845,6 +852,51 @@ mod tests {
         );
         assert_eq!(home.keys().1, "keysFirstSecret");
         assert!(!marker.exists());
+    }
+
+    // Review fix 352, SPEC-0001 AC97 (amends AC89): the identity the AWS
+    // tools would use wins. SSO in the config file is refused even when the
+    // credentials file has keys for the profile; `credential_process` is
+    // refused when the keys come from the config file (the AWS tools run it
+    // first), and the access key id, secret and token come from one file.
+    #[test]
+    fn profiles_resolve_to_the_identity_the_aws_tools_use() {
+        let home = AwsHome::new(
+            "ssowithkeys",
+            Some("[work]\naws_access_key_id = AKIDSTATIC\naws_secret_access_key = staticBesideSso\n"),
+            Some("[profile work]\nregion = us-east-1\nsso_session = corp\nsso_account_id = 1\nsso_role_name = Dev\n"),
+        )
+        .set("AWS_PROFILE", "work");
+        let e = home.build().unwrap_err();
+        assert!(e.message.contains("AWS profile `work` uses `sso_session`"), "{}", e.message);
+        assert!(!e.message.contains("staticBesideSso"));
+        let home = AwsHome::new(
+            "processwithconfigkeys",
+            None,
+            Some(
+                "[profile p2]\nregion = us-east-1\ncredential_process = /bin/false\naws_access_key_id = AKIDCFG\n\
+                 aws_secret_access_key = configBesideProcess\n",
+            ),
+        )
+        .set("AWS_PROFILE", "p2");
+        let e = home.build().unwrap_err();
+        assert!(e.message.contains("AWS profile `p2` uses `credential_process`"), "{}", e.message);
+        // Keys split across the files: the triple is the credentials file's
+        // when it has an access key id, the config file's token is not mixed in.
+        let home = AwsHome::new(
+            "split",
+            Some("[default]\naws_access_key_id = AKIDCREDS\naws_secret_access_key = credsSplitSecret\n"),
+            Some("[default]\nregion = us-east-1\naws_session_token = configOnlyToken\n"),
+        );
+        assert_eq!(home.keys(), ("AKIDCREDS".into(), "credsSplitSecret".into(), None, "us-east-1".into()));
+        // A secret in one file and the id in the other is not a key pair.
+        let home = AwsHome::new(
+            "halves",
+            Some("[default]\naws_secret_access_key = credsHalfSecret\n"),
+            Some("[default]\nregion = us-east-1\naws_access_key_id = AKIDCFG\n"),
+        );
+        let e = home.build().unwrap_err();
+        assert!(e.message.contains("has aws_secret_access_key but no aws_access_key_id"), "{}", e.message);
     }
 
     // GRAFT-0186, SPEC-0001 AC88: comments and spacing are read as the AWS CLI

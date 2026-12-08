@@ -308,11 +308,12 @@ provider-neutral conversation model and a small `Provider` trait.
   before any section, a line without `=`, an unclosed or empty header or an
   unreadable file is a configuration error naming the file and line number,
   never the line's text. A missing file is no profile.
-- **AC89** A profile that sets `role_arn` or `web_identity_token_file`
-  (which the AWS tools use instead of static keys) is refused even with
-  keys; one that has no static keys and sets `sso_session`, `sso_start_url`,
-  `sso_account_id`, `sso_role_name`, `credential_process` or `login_session`
-  is refused too. The configuration error names the profile and the setting
+- **AC89** (amended by AC97) A profile that sets `role_arn`,
+  `web_identity_token_file`, `sso_session`, `sso_start_url`,
+  `sso_account_id`, `sso_role_name`, `sso_region` or `login_session` (which
+  the AWS tools use instead of static keys) is refused even with keys; one
+  that sets `credential_process` is refused unless its keys come from the
+  credentials file. The configuration error names the profile and the setting
   and says to export the credentials with
   `aws configure export-credentials --profile NAME --format env`.
   `credential_process` is never run.
@@ -359,3 +360,12 @@ provider-neutral conversation model and a small `Provider` trait.
 - **AC96** The credentials file's refresh token and client secret join the
   masked set when the file is read, and every access token fetched with them
   when fetched (as AC76). No error message or `Debug` output contains them.
+- **AC97** (review fix 352, amends AC87 and AC89) A profile resolves to the
+  identity the AWS tools would use, in botocore's order within a profile:
+  assumed role, web identity, SSO, keys from the credentials file,
+  `credential_process`, keys from the config file. So SSO settings in the
+  config file are refused even when the credentials file has keys for the
+  profile, and `credential_process` beside keys from the config file is
+  refused. The access key id, secret and session token come from one file:
+  the credentials file when its section has a key, else the config file;
+  they are never mixed across the files.

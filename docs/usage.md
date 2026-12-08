@@ -56,11 +56,14 @@ oxgraft run --model bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0 "…"
   `aws_secret_access_key`, `aws_session_token`) of profile `AWS_PROFILE` (or
   `default`) from `~/.aws/credentials` (`AWS_SHARED_CREDENTIALS_FILE`), then
   `~/.aws/config` (`AWS_CONFIG_FILE`, where the profile is
-  `[profile NAME]`); the credentials file wins for the same setting. Oxgraft
+  `[profile NAME]`); the keys all come from the credentials file when it has
+  them for the profile, else from the config file. Oxgraft
   signs requests itself (SigV4, no AWS SDK). SSO (`sso_*`),
   `credential_process`, assumed roles (`role_arn`), web identity and instance
-  roles are not read: a profile that uses them is an error naming the setting
-  (`credential_process` is never run). Export the current credentials first:
+  roles are not read: a profile that uses them is an error naming the setting,
+  even when it also has keys the AWS tools would not use (`credential_process`
+  is never run; beside keys in the credentials file it is ignored, as the AWS
+  tools do). Export the current credentials first:
   `eval "$(aws configure export-credentials --profile NAME --format env)"`.
   An `AWS_PROFILE` that is in neither file is an error.
 - The region is `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the profile's

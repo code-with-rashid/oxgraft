@@ -93,3 +93,16 @@ tests: `cargo test -p oxgraft-providers -- bedrock awsfiles`.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 352)
+
+A profile could sign as another identity than the AWS tools use: SSO in
+`[profile work]` of the config file beside static keys in `[work]` of the
+credentials file (the AWS CLI uses SSO), or `credential_process` beside keys
+in the config file (the CLI runs the process). Settings now follow botocore's
+order within a profile: `sso_*` (now also `sso_region`) and `login_session`
+are refused even with keys, like `role_arn`; `credential_process` is refused
+unless the keys come from the credentials file. The key id, secret and token
+come from one file (the credentials file when it has a key, else the config
+file), never mixed (SPEC-0001 AC97, amends AC89). Test:
+`profiles_resolve_to_the_identity_the_aws_tools_use`.
