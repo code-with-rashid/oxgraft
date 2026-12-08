@@ -2,7 +2,7 @@
 id: SPEC-0003
 title: Agent loop, approvals, stability guards
 status: implemented
-grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147, GRAFT-0160, GRAFT-0163, GRAFT-0179]
+grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147, GRAFT-0160, GRAFT-0163, GRAFT-0179, GRAFT-0185]
 ---
 
 # SPEC-0003: Agent loop
@@ -305,3 +305,16 @@ trips. Every step is an event on the protocol stream.
 - **AC96** A required argument sent as `null` whose schema rejects `null`
   counts as missing (AC8): the model is asked again with the field named
   `<field> (sent as null)` (GRAFT-0044, iteration 342).
+- **AC97** With `report_changed_files = true`, after a call that runs a
+  shell command (`bash`, a custom command tool) or that a `post_tool` hook
+  matches, the tool result ends with `[Files you read that were changed by
+  this command: <names> (read it/them again before editing).]` ("by a
+  post_tool hook" when only a hook ran) naming the files the model had read
+  (or written) whose modification time changed during the call, including the
+  call's own file when a hook rewrote it after the tool. Files already changed
+  before the call are not named, so each change is named once; at most 10
+  names are listed, then `and N more`. The stale-file guard still refuses an
+  edit to a named file until it is read again (GRAFT-0185, iteration 343).
+- **AC98** `report_changed_files` is off by default and in every built-in
+  profile; `oxgraft config` shows it. Off, tool results are unchanged
+  (GRAFT-0185, iteration 343).

@@ -176,6 +176,10 @@ pub struct AgentConfig {
     /// (GRAFT-0173, after Claude Code). Checks, results and events keep the
     /// model's call order. Off by default (trial).
     pub parallel_reads: bool,
+    /// After a `bash` command, a custom command tool or a `post_tool` hook,
+    /// name the files the model read that changed on disk in the tool result
+    /// (GRAFT-0185, after vtcode's "avoid" note). Off by default (trial).
+    pub report_changed_files: bool,
     /// Let `task` run a writing subagent in its own git worktree with
     /// `isolation: "worktree"` (GRAFT-0176, after Claude Code's worktree
     /// subagents). Its changes are kept there, never merged automatically.
@@ -231,6 +235,7 @@ impl AgentConfig {
             recall: false,
             memory: None,
             parallel_reads: false,
+            report_changed_files: false,
             writing_subagents: false,
             sandbox_expansion: None,
             finish_checklist: None,
@@ -612,6 +617,10 @@ struct Ready<'t> {
     tool: &'t dyn Tool,
     file: Option<PathBuf>,
     input_json: String,
+    /// With `report_changed_files`: what ran besides the tool's own write
+    /// ("this command", "a post_tool hook"), and the read files unchanged
+    /// just before it (GRAFT-0185).
+    watch: Option<(&'static str, crate::changed_reads::Fresh)>,
 }
 
 /// What [`run_tool`] needs; every part is `Sync`, so batches can share it.
@@ -2851,7 +2860,10 @@ impl<'a> Agent<'a> {
             ));
         }
         match self.guard_call(session, state, id, name, input, tool, emit) {
-            Ok((file, input_json)) => Prepared::Run(Ready { tool, file, input_json }),
+            Ok((file, input_json)) => {
+                let watch = self.watch_reads(state, name, input, tool);
+                Prepared::Run(Ready { tool, file, input_json, watch })
+            }
             Err(output) => Prepared::Done(output),
         }
     }
@@ -3174,8 +3186,9 @@ impl<'a> Agent<'a> {
         ran: Ran,
         emit: &mut dyn FnMut(&Event),
     ) -> ToolOutput {
-        let Ready { file, input_json, .. } = ready;
+        let Ready { file, input_json, watch, .. } = ready;
         let Ran { mut output, snapshots, mtime } = ran;
+        let own = file.as_ref().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
         for hook in self.config.hooks.iter().filter(|h| h.matches(HookEvent::PostTool, name)) {
             match hook.run(
                 &self.config.shell,
@@ -3204,6 +3217,15 @@ impl<'a> Agent<'a> {
                 output.content.push_str(&extra);
             }
             state.seen.insert(path, mtime);
+        }
+        if let Some((by, mut before)) = watch {
+            // The call's own file is judged against its mtime right after the tool
+            // ran, so only a hook's rewrite of it counts (GRAFT-0185).
+            before.retain(|(p, _)| Some(p) != own.as_ref());
+            let own = own.as_deref().filter(|_| !output.is_error).map(|p| (p, mtime));
+            if let Some(note) = crate::changed_reads::note(&before, own, &self.config.workspace, by) {
+                output.content.push_str(&note);
+            }
         }
         for snap in snapshots {
             if let Err(e) = session.record_original(&snap.path, snap.original.as_deref()) {
@@ -3245,6 +3267,30 @@ impl<'a> Agent<'a> {
             });
         }
         None
+    }
+
+    /// What [`Ready::watch`] holds for this call (GRAFT-0185): `None` unless
+    /// `report_changed_files` is on and the call runs a shell command (`bash`,
+    /// a custom command tool) or a `post_tool` hook matches it.
+    fn watch_reads(
+        &self,
+        state: &RunState,
+        name: &str,
+        input: &Value,
+        tool: &dyn Tool,
+    ) -> Option<(&'static str, crate::changed_reads::Fresh)> {
+        if !self.config.report_changed_files {
+            return None;
+        }
+        let shell = name == "bash" || tool.action(input).tool == "bash";
+        let hook = self.config.hooks.iter().any(|h| h.matches(HookEvent::PostTool, name));
+        let by = match (shell, hook) {
+            (true, true) => "this command or a post_tool hook",
+            (true, false) => "this command",
+            (false, true) => "a post_tool hook",
+            (false, false) => return None,
+        };
+        Some((by, crate::changed_reads::fresh(&state.seen)))
     }
 
     /// What a call means to the verify gate (GRAFT-0162), judged on what the

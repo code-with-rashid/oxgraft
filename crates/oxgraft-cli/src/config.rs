@@ -62,6 +62,9 @@ pub struct FileConfig {
     /// Run consecutive read-only tool calls of one reply concurrently when
     /// none needs an approval prompt (GRAFT-0173, trial; default false).
     pub parallel_reads: Option<bool>,
+    /// Name the read files a `bash` command or `post_tool` hook changed on
+    /// disk in its tool result (GRAFT-0185, trial; default false).
+    pub report_changed_files: Option<bool>,
     /// Archive compacted history and offer the `recall` tool (GRAFT-0169,
     /// trial; default false).
     pub recall: Option<bool>,
@@ -155,6 +158,7 @@ pub struct Config {
     pub compact_at: Option<u64>,
     pub verify_prompt: bool,
     pub parallel_reads: bool,
+    pub report_changed_files: bool,
     pub recall: bool,
     /// GRAFT-0170: the `remember` tool and saved notes.
     pub memory: bool,
@@ -248,6 +252,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         compact_at: None,
         verify_prompt: false,
         parallel_reads: false,
+        report_changed_files: false,
         recall: false,
         memory: false,
         memory_global: false,
@@ -589,6 +594,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.parallel_reads {
             cfg.parallel_reads = v;
+            used = true;
+        }
+        if let Some(v) = layer.report_changed_files {
+            cfg.report_changed_files = v;
             used = true;
         }
         if let Some(v) = layer.recall {

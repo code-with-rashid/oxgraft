@@ -987,6 +987,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.compact_at = cfg.compact_at;
     config.verify_prompt = cfg.verify_prompt;
     config.parallel_reads = cfg.parallel_reads;
+    config.report_changed_files = cfg.report_changed_files;
     config.writing_subagents = cfg.writing_subagents;
     if cfg.sandbox_expansion {
         let user_config_dir = config::user_config_path().and_then(|p| p.parent().map(Path::to_path_buf));
@@ -1496,6 +1497,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "compact_at", cfg.compact_at.map_or("off".to_string(), |v| v.to_string())),
         format!("{:<20} {}", "verify_prompt", cfg.verify_prompt),
         format!("{:<20} {}", "parallel_reads", cfg.parallel_reads),
+        format!("{:<20} {}", "report_changed_files", cfg.report_changed_files),
         format!("{:<20} {}", "writing_subagents", cfg.writing_subagents),
         format!("{:<20} {}", "sandbox_expansion", cfg.sandbox_expansion),
         format!(

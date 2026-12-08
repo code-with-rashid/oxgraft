@@ -583,6 +583,60 @@ fn hooks_block_and_give_feedback() {
     assert!(results[1].0 && results[1].1.contains("Feedback from a post_tool hook:\nformatted"), "{:?}", results[1]);
 }
 
+// SPEC-0003 AC97, AC98 (GRAFT-0185, iteration 343): with `report_changed_files`,
+// a command or post_tool hook that changes files the model read says so in the
+// tool result, once; the stale-file guard still applies. Off by default.
+#[test]
+fn files_changed_by_a_command_or_hook_are_named() {
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}, {"name": "read", "input": {"path": "b.txt"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo changed >> a.txt"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo nothing"}}]},
+        {"tool_calls": [{"name": "edit", "input": {"path": "a.txt", "old_string": "alpha", "new_string": "omega"}}]},
+        {"tool_calls": [{"name": "write", "input": {"path": "f.txt", "content": "x\n"}}]},
+        {"text": "ok"}
+    ]});
+    let hooks: Vec<oxgraft_core::hooks::Hook> =
+        toml::from_str::<std::collections::HashMap<String, Vec<oxgraft_core::hooks::Hook>>>(
+            "[[hooks]]\nevent = \"post_tool\"\ntools = [\"write\"]\ncommand = \"echo formatted >> f.txt\"\n",
+        )
+        .unwrap()
+        .remove("hooks")
+        .unwrap();
+    let setup = |name: &str| {
+        let ws = Ws::new(name);
+        std::fs::write(ws.0.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(ws.0.join("b.txt"), "beta\n").unwrap();
+        ws
+    };
+    let ws = setup("changed-reads");
+    let (status, events, _) = run_with(
+        &ws,
+        script.clone(),
+        |c| {
+            c.report_changed_files = true;
+            c.hooks = hooks.clone();
+        },
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    let results = tool_results(&events);
+    assert!(
+        results[2]
+            .1
+            .ends_with("[Files you read that were changed by this command: a.txt (read it again before editing).]"),
+        "{:?}",
+        results[2]
+    );
+    assert!(!results[3].1.contains("Files you read"), "reported once: {:?}", results[3]);
+    assert!(!results[4].0 && results[4].1.contains("changed on disk since you last read it"), "{:?}", results[4]);
+    assert!(results[5].1.contains("changed by a post_tool hook: f.txt (read it again"), "{:?}", results[5]);
+
+    let ws = setup("changed-reads-off");
+    let (_, events, _) = run_with(&ws, script, |c| c.hooks = hooks, None);
+    assert!(tool_results(&events).iter().all(|(_, out)| !out.contains("Files you read")));
+}
+
 #[test]
 fn resume_repairs_dangling_tool_calls() {
     let ws = Ws::new("repair");

@@ -2203,6 +2203,36 @@ fn memory_notes_are_approved_saved_and_shown_next_session() {
     assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+// SPEC-0003 AC98 (GRAFT-0185): `report_changed_files = true` is read from
+// config, shown by `oxgraft config` (off by default), and reaches the agent.
+#[test]
+fn report_changed_files_config_names_changed_reads() {
+    let ws = Ws::new("changed-reads");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join("a.txt"), "alpha\n").unwrap();
+    let shown = |out: &Output, value: &str| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.starts_with("report_changed_files ") && l.ends_with(value))
+    };
+    assert!(shown(&ws.oxgraft(&["config"]), "false"), "off by default");
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "report_changed_files = true\n").unwrap();
+    assert!(shown(&ws.oxgraft(&["config"]), "true"));
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo more >> a.txt"}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "change it"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        events(&out).into_iter().any(|e| matches!(e, Event::ToolResult { output, .. }
+            if output.contains("changed by this command: a.txt (read it again before editing)"))),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
 // SPEC-0003 AC28 (GRAFT-0173): `parallel_reads = true` is read from config,
 // shown by `oxgraft config`, and a reply with several reads gets every result
 // in call order.
