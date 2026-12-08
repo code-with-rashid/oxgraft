@@ -497,6 +497,9 @@ struct RunState {
     user_edited: Option<Value>,
     /// Deferred tools `tool_search` has found this run (GRAFT-0167).
     found_tools: HashSet<String>,
+    /// Loop-guard keys pushed to `recent` so far, evicted ones included, so a
+    /// batch can take back the keys of calls that never ran (review fix 279).
+    pushed: usize,
 }
 
 /// Tools that can't change the workspace, so a turn using only these needs no checkpoint.
@@ -576,6 +579,20 @@ fn run_tool(tool: &dyn Tool, name: &str, input: &Value, file: Option<&std::path:
 
 /// One call of a parallel batch: its tool, name, input and tracked file.
 type Job<'a> = (&'a dyn Tool, &'a str, &'a Value, Option<&'a std::path::Path>);
+
+/// Take back loop-guard keys from `recent` (review fix 279): `numbers` are
+/// their push numbers (0-based, in push order), `total` the pushes so far. A key
+/// already evicted from `recent` is left alone.
+fn forget_pushes(recent: &mut Vec<(String, Value)>, total: usize, numbers: &[usize]) {
+    let len = recent.len();
+    let mut at: Vec<usize> =
+        numbers.iter().filter(|&&n| n < total).filter_map(|&n| (len + n).checked_sub(total)).collect();
+    at.sort_unstable();
+    at.dedup();
+    for i in at.into_iter().rev() {
+        recent.remove(i);
+    }
+}
 
 /// Run `jobs` on up to [`MAX_PARALLEL`] threads (this one included) and return
 /// their results in job order (GRAFT-0173). A job not yet started when the user
@@ -964,6 +981,7 @@ impl<'a> Agent<'a> {
             tools,
             user_edited: None,
             found_tools: HashSet::new(),
+            pushed: 0,
         };
         // Attached files count as read, so the model can edit them straight away.
         for path in attached {
@@ -1937,6 +1955,8 @@ impl<'a> Agent<'a> {
     ) -> Vec<(Vec<Event>, ToolOutput)> {
         let mut events: Vec<Vec<Event>> = Vec::with_capacity(calls.len());
         let mut prepared = Vec::with_capacity(calls.len());
+        // Per prepared call, the loop-guard push number its key got.
+        let mut pushes = Vec::with_capacity(calls.len());
         for (id, name, input) in calls {
             let mut buffer = vec![Event::ToolCall { id: id.clone(), tool: name.clone(), input: input.clone() }];
             let kind = crate::verify_gate::classify(name, input, checks);
@@ -1946,6 +1966,7 @@ impl<'a> Agent<'a> {
             } else if let Some(why) = gate.refusal(kind, covered) {
                 Err(ToolOutput::error(why))
             } else {
+                pushes.push(state.pushed);
                 Ok(self.prepare_call(session, state, id, name, input, &mut |e| buffer.push(e.clone())))
             };
             events.push(buffer);
@@ -1961,7 +1982,10 @@ impl<'a> Agent<'a> {
             .collect();
         let mut ran = run_parallel(&jobs, &self.tool_env(session)).into_iter();
         let mut out = Vec::with_capacity(calls.len());
+        let mut never_ran = Vec::new();
+        let mut pushes = pushes.into_iter();
         for (((_, name, _), (kind, step)), mut buffer) in calls.iter().zip(prepared).zip(events) {
+            let push = if step.is_ok() { pushes.next() } else { None };
             let output = match step {
                 Err(output) => output,
                 Ok(Prepared::Done(output)) => {
@@ -1970,8 +1994,13 @@ impl<'a> Agent<'a> {
                     output
                 }
                 Ok(Prepared::Run(ready)) => match ran.next().flatten() {
-                    // Checked, but the user interrupted before it started.
-                    None => ToolOutput::error(INTERRUPTED),
+                    // Checked, but the user interrupted before it started: like
+                    // an interrupted sequential call, it doesn't count for the
+                    // loop guard (review fix 279).
+                    None => {
+                        never_ran.extend(push);
+                        ToolOutput::error(INTERRUPTED)
+                    }
                     Some(ran) => {
                         let output =
                             self.complete_call(session, state, name, ready, ran, &mut |e| buffer.push(e.clone()));
@@ -1983,6 +2012,7 @@ impl<'a> Agent<'a> {
             };
             out.push((buffer, output));
         }
+        forget_pushes(&mut state.recent, state.pushed, &never_ran);
         out
     }
 
@@ -2110,6 +2140,7 @@ impl<'a> Agent<'a> {
             ));
         }
         state.recent.push(key);
+        state.pushed += 1;
         if state.recent.len() > RECENT_CALLS {
             state.recent.remove(0);
         }
@@ -2521,12 +2552,26 @@ mod protected_path_tests {
 
 #[cfg(test)]
 mod loop_guard_tests {
-    use super::repeating_cycle;
+    use super::{forget_pushes, repeating_cycle};
+    use serde_json::Value;
 
     fn check(seq: &str) -> Option<usize> {
         let calls: Vec<char> = seq.chars().collect();
         let (next, recent) = calls.split_last().unwrap();
         repeating_cycle(recent, next)
+    }
+
+    // SPEC-0003 AC51 (review fix 279): the keys of batch calls that never ran
+    // are taken back; evicted ones are left alone.
+    #[test]
+    fn forgets_the_keys_of_calls_that_never_ran() {
+        let key = |i: u64| ("read".to_string(), serde_json::json!(i));
+        // Pushes 0..6, the window holds the last four (2, 3, 4, 5).
+        let mut recent: Vec<(String, Value)> = (2..6).map(key).collect();
+        forget_pushes(&mut recent, 6, &[5, 3, 1]);
+        assert_eq!(recent, vec![key(2), key(4)]);
+        forget_pushes(&mut recent, 6, &[]);
+        assert_eq!(recent.len(), 2);
     }
 
     // GRAFT-0151, SPEC-0003 AC2: cycles of 2-4 calls repeated three times.

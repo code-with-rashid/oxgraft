@@ -187,3 +187,6 @@ trips. Every step is an event on the protocol stream.
   write. So in a parallel batch (AC28), a file changed after its read (while
   the rest of the batch or earlier `post_tool` hooks run) makes a later edit
   of it fail as stale.
+- **AC51** A call of a parallel batch that passed its checks but never started
+  because the user interrupted (AC31) doesn't count for the loop guard (AC2),
+  as an interrupted call in a sequential run doesn't.

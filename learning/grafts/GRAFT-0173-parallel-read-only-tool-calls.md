@@ -105,3 +105,11 @@ now takes the modification time itself (before reading for `read`, after the
 write for `edit`/`write`) and completion records that. SPEC-0003 AC50; test
 `batch_reads_record_the_file_as_it_was_read` (a fake `read` that rewrites the
 file after reading it, in a batch).
+
+## Review fix (iteration 279)
+
+Calls of a batch that were checked but never started because the user
+interrupted had already pushed their loop-guard keys, unlike an interrupted
+sequential call. The batch now notes each call's push number and takes back the
+keys of the calls that never ran (keys already evicted from the window are left
+alone). SPEC-0003 AC51; test `forgets_the_keys_of_calls_that_never_ran`.
