@@ -2816,3 +2816,37 @@ mod parallel_reads {
         assert!(run.probe.max() >= 2, "{:?}", run.probe.log());
     }
 }
+
+// SPEC-0005 AC45 (C2 review fix): `/compact` keeps exactly one notes block,
+// however often it runs, and it is the block the session opened with: a note
+// saved during the session is not shown until the next one.
+#[test]
+fn manual_compaction_keeps_the_opening_notes_once() {
+    let ws = Ws::new("notes-manual-compact");
+    let store = ws.0.with_extension("memory.json");
+    let memory = oxgraft_core::memory::Memory::at(store.clone(), "global");
+    memory.add("user prefers tabs").unwrap();
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"text": "first answer"}, {"text": "SUMMARY one"}, {"text": "second answer"}, {"text": "SUMMARY two"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.memory = Some(memory.clone());
+    let agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    let mut session = Session::new("mock", "test", &ws.0);
+    agent.run(&mut session, "a question", &mut |_| {});
+    memory.add("saved mid-session").unwrap();
+    assert!(agent.compact_session(&mut session, &mut |_| {}));
+    let first = session.messages[0].text();
+    assert_eq!(first.matches("<user_notes").count(), 1, "{first}");
+    agent.run(&mut session, "next", &mut |_| {});
+    assert!(agent.compact_session(&mut session, &mut |_| {}));
+    let first = session.messages[0].text();
+    assert_eq!(first.matches("<user_notes").count(), 1, "{first}");
+    assert!(first.contains("user prefers tabs") && !first.contains("saved mid-session"), "{first}");
+    assert!(first.contains("a question"), "{first}");
+    let _ = std::fs::remove_file(&store);
+}

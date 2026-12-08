@@ -205,6 +205,15 @@ pub struct Outcome {
 }
 
 const MAX_CONTINUATIONS: u32 = 3;
+/// The `<user_notes>` block that opens the session (the first block of the
+/// first message), if any (GRAFT-0170).
+fn opening_notes(messages: &[Message]) -> Option<String> {
+    match messages.first()?.content.first()? {
+        Block::Text { text } if text.starts_with("<user_notes") => Some(text.clone()),
+        _ => None,
+    }
+}
+
 /// What an "always" answer approves (GRAFT-0069, after Claude Code's per-command
 /// "don't ask again"): the whole tool, except for `bash`, where it is the command
 /// prefix of each part (`cargo test`, `npm run build`), so approving `cargo test`
@@ -1572,7 +1581,25 @@ impl<'a> Agent<'a> {
         if session.messages.len() < 2 {
             return false;
         }
-        let task = session.messages.iter().find(|m| m.role == Role::User).map(Message::text).unwrap_or_default();
+        // The task without the session's opening notes block: compaction carries
+        // that block forward on its own (C2 review fix: it was duplicated).
+        let task = session
+            .messages
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| {
+                let skip = usize::from(opening_notes(std::slice::from_ref(m)).is_some());
+                m.content
+                    .iter()
+                    .skip(skip)
+                    .filter_map(|b| match b {
+                        Block::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
         let before = session.compactions;
         let mut usage = Usage::default();
         let tools = self.specs(0, None);
@@ -1697,6 +1724,10 @@ impl<'a> Agent<'a> {
                 }
             },
         };
+        // GRAFT-0170: the notes block the session opened with, carried forward
+        // verbatim (C2 review fix): re-reading the store here would show notes
+        // saved or forgotten during this session before the next one.
+        let notes = if depth == 0 && self.config.memory.is_some() { opening_notes(&session.messages) } else { None };
         let tokens_before = crate::context::view_tokens(&session.messages, &session.elided_outputs) as u64;
         // The whole history is replaced: a new first message, then the kept
         // messages exactly as they were (append-only; provider blocks round-trip).
@@ -1734,9 +1765,7 @@ impl<'a> Agent<'a> {
         };
         let mut first = Message::user(first);
         // GRAFT-0170: the notes opened the session; keep them past compaction.
-        if depth == 0
-            && let Some(notes) = self.memory_notes(emit)
-        {
+        if let Some(notes) = notes {
             first.content.insert(0, Block::text(notes));
         }
         session.messages.push(first);

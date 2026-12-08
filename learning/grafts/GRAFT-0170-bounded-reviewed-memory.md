@@ -105,3 +105,13 @@ per session. Not run.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 254)
+
+Review 222 (C2): `/compact` took the task from the first user message's text,
+which already held the notes block, and compaction then inserted the block
+again, so every manual compaction added another copy. Compaction also
+re-read the store, so notes saved or forgotten mid-session showed up early.
+Compaction now carries forward the session's opening block verbatim (the
+first block of the first message) and `/compact` strips it from the task
+text. SPEC-0005 AC45; test `manual_compaction_keeps_the_opening_notes_once`.

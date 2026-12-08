@@ -136,3 +136,7 @@ scripts) without letting a cloned repository run code unasked.
   quotes are quotes, `@"…"@` and `@'…'@` are here-strings) is refused at load,
   as is a placeholder after a here-document operator (`<<`, `<<-`; not the
   `<<<` here-string), whose body would expand `$(…)` in the value.
+- **AC45** Compaction, automatic or `/compact`, carries forward the
+  `<user_notes>` block the session opened with, verbatim and exactly once,
+  however often it runs; it does not re-read the store, so notes saved or
+  removed during the session appear only from the next one.
