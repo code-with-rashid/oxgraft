@@ -261,3 +261,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: live thinking status line merged (GRAFT-0180, iteration 321; on by default on a terminal only, replacing the static line of GRAFT-0080; output off a terminal and --json unchanged). CI green on 0ff30a8.
 - 2026-12-08: review fixes 313–320 for sandbox expansion merged; all 8 findings fixed.
 - 2026-12-08: images in tool results merged (GRAFT-0181, iteration 322, ADR 0016, trial `read_images`). CI green on f35016c.
+- 2026-12-08: started Bedrock and Vertex providers (GRAFT-0182/0183, iterations 323–324); independent review of 312–321 running.
