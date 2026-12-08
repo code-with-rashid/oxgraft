@@ -26,25 +26,44 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 
 ### Watch and learn
 - [x] Watcher: tag patterns, archived harnesses never stale, `--git` mode
-- [ ] Catch-up review of the 13 harnesses behind in issue #3 (watch-harnesses skill)
-- [ ] Graft proposals from that review (propose-graft skill)
+- [x] Catch-up review of the 13 harnesses behind in issue #3 (watch-harnesses skill)
+- [x] Graft proposals from that review: implemented directly where the gap was verified (GRAFT-0111..0136); the rest are listed under **Proposed, not started**
 - [x] Discovery: `--discover` in the watcher (new/fast-growing open source
       coding harnesses not in watch.toml), shown in the weekly issue
-- [ ] Discovery pass: research new harnesses; add worthwhile ones to watch.toml
-      with a first review
+- [ ] Discovery pass: first reviews of hermes-agent, deepagents, oh-my-pi, vtcode,
+      forgecode, letta-code, kimi-code, warp (in flight); then codewhale-hq/Codewhale
 
 ### Improve the harness
 - [ ] Implement the highest-value proposed grafts as trial strategies (implement-graft skill)
-- [ ] Known problem: the `context` seam is selected but never consulted by the loop
+- [x] Known problem: the `context` seam is selected but never consulted by the loop (ADR 0008, GRAFT-0111)
 - [ ] Backlog: parallel read-only tool calls
 - [ ] Backlog: sandbox network egress via an allowlisting proxy (needs graft + maybe ADR)
-- [ ] Independent review of iterations 156+ (fresh reviewer, no anchoring); fix findings
+- [x] Independent review of iterations 146–156: 2 serious, 2 correctness, 3 minor findings; fixes in flight (iterations 157–161)
+- [ ] Independent review of iterations 157+ once they land (fresh reviewer)
 
 ### Evidence (M4)
 - [ ] Offline evaluation runner: task suite + `oxgraft run --json` driver that
       records pass/fail, turns, tokens per profile; runs with any provider,
       smoke-tested with `mock:`
 - [ ] Results page on the docs site generated from graft records
+
+### Proposed, not started (from the 2026-12-08 reviews; details in the harness profiles)
+- [ ] Resumed sessions keep their restrictions (`--mode`, `--deny-tool`, `--plan`) (pi P3) — security
+- [ ] Windows Git Bash: pass long commands via an env var (pi P2)
+- [ ] Shell timeout moves the command to the background instead of killing it (opencode; update GRAFT-0104)
+- [ ] Tell the agent when a background command finishes (crush; update GRAFT-0104)
+- [ ] Bind write approvals to the file identity seen at approval time (kilocode)
+- [ ] Tell the model what the sandbox allows (codex C5)
+- [ ] Tell the model when the approval mode changes (qwen-code; update GRAFT-0077)
+- [ ] Live AGENTS.md changes appended as instruction updates (opencode; update GRAFT-0037)
+- [ ] Mask known secret values in tool output, streaming-safe (openhands)
+- [ ] Prompt-cache key for OpenAI/OpenRouter and cached-token accounting (openhands)
+- [ ] Stalled stream inside tool arguments retried only once, plus a lifetime cap (qwen-code)
+- [ ] Reasoning used the whole output budget: warn and retry with more (goose; update GRAFT-0090)
+- [ ] Subagents fail closed without an approver: spec + test before writing subagents (openhands)
+- [ ] Deferred tool schemas behind `tool_search` (qwen-code, vtcode)
+- [ ] Declarative shell-backed custom tools, trust-gated (crush)
+- [ ] Compaction threshold cap on 1M-token windows (claude-code; needs evaluation)
 
 ## Needs a maintainer
 
@@ -55,3 +74,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 
 - 2026-12-08: watcher fixed (qwen-code matched an SDK tag; archived harnesses
   counted as stale; no way to run without the GitHub API).
+- 2026-12-08: reviewed 13 harnesses (0 behind); discovery triaged; implemented
+  GRAFT-0111 (context seam prunes old tool output, ADR 0008), 0119 (reliable
+  compaction), 0131 (overflow → compact and retry), 0132 (OpenAI usage/error);
+  worktree agents implementing review fixes and GRAFT-0112..0136; eval runner in flight.
