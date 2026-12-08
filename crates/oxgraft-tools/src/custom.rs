@@ -821,8 +821,7 @@ mod tests {
             timeout_secs: None,
         };
         let names = ["recall", "remember", "diagnostics", "Recall", "tool_search", "mcp__gh__x", "MCP__a", "skill"];
-        let (tools, warnings) =
-            compile(names.iter().map(|n| ("ws".to_string(), mk(n))).collect(), &reserved_names());
+        let (tools, warnings) = compile(names.iter().map(|n| ("ws".to_string(), mk(n))).collect(), &reserved_names());
         assert!(tools.is_empty(), "{:?}", tools.iter().map(CustomTool::name).collect::<Vec<_>>());
         assert_eq!(warnings.len(), names.len(), "{warnings:?}");
         assert!(warnings[5].contains("MCP tools"), "{warnings:?}");
