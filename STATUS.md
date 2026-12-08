@@ -157,6 +157,15 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
+- **Review of iterations 246–263** found 3 serious deny-rule bypasses
+  (`git $'push'`, `git p${X}ush` and similar unmodelled shell forms;
+  `/usr/bin/git push`; a git alias whose value starts with global options),
+  two regressions from fix 251 (rules matching `.env` deny commands that only
+  mention it, such as a commit message about `.env`; `VAR="x" cmd` asks),
+  and other correctness and minor items. Fixes in flight as iterations
+  265–279 (`learning/autopilot.md`). Under allow-all, a model can still write
+  a script and run it; deny rules are a seatbelt, not a sandbox.
+
 - **Review of iterations 222–245** found 14 problems; all are fixed
   (248–261), including 2 serious ones (symlinked protected names in the
   sandbox; deny rules beaten by shell quoting). `approvals suggest` now counts
