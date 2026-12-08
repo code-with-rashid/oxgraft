@@ -162,6 +162,17 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
+- **Review of iterations 265–281** found 17 problems. Fixed so far: 283–285
+  and 294–295 (R14's sandbox and proxy fixes, 286–293, are in flight). Deny
+  rules now also see past redirections anywhere in a part (`git 2>&1 push`),
+  git-core programs (`git-push`), `find -exec`, `unshare`, `nsenter`,
+  `chroot`, `strace`, `runuser`, `firejail`, `parallel`, and `GIT_*`
+  variables exported earlier on the line. Behaviour changes: `export
+  GIT_PAGER=cat; git status` is asked; `cat .env README.md` is denied (was
+  asked); `chroot`/`unshare`/`nsenter` with no command is treated as an
+  opaque shell. Still not caught: `systemd-run`, `ltrace`, `valgrind`, and
+  the script-and-run class. `make -j$(nproc)` is still asked under allow-all.
+
 - **Review of iterations 246–263** found 15 problems; all are fixed
   (265–279), including 3 deny-rule bypasses (`git $'push'`, `git p${X}ush`,
   `/usr/bin/git push`, git aliases with global options) and two regressions
