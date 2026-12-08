@@ -166,7 +166,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
     // (a worktree is checked against the repository it came from).
     let is_trusted = match trusted_root {
         None => false,
-        Some(root) => check_fingerprint(trust::store_path().as_deref(), &root, &mut cfg.warnings),
+        Some(root) => check_fingerprint(trust::store_path().as_deref(), &root, workspace, &mut cfg.warnings),
     };
     cfg.trusted = is_trusted;
     let local_profiles = std::fs::read_dir(workspace.join("profiles"))
@@ -268,6 +268,14 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                 "ignoring `profile = \"{profile}\"` in {}: workspace not trusted (pass --profile to choose one)",
                 ws_path.display()
             ));
+        }
+        // A profile the workspace names by path is the workspace's file (the one its
+        // trust fingerprint covers), not one relative to wherever oxgraft started.
+        if let Some(p) = c.profile.as_mut()
+            && (p.ends_with(".toml") || Path::new(p.as_str()).components().count() > 1)
+            && Path::new(p.as_str()).is_relative()
+        {
+            *p = workspace.join(p.as_str()).display().to_string();
         }
         if !is_trusted && let Some(model) = c.model.take() {
             cfg.warnings.push(format!(
@@ -396,12 +404,15 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
 
 /// Whether a workspace trusted by path still has the fingerprint the user trusted;
 /// any problem fails closed with a warning saying why (GRAFT-0118).
-fn check_fingerprint(store: Option<&Path>, root: &Path, warnings: &mut Vec<String>) -> bool {
+/// `workspace` is `root` itself or a worktree inside it, checked against `root`.
+fn check_fingerprint(store: Option<&Path>, root: &Path, workspace: &Path, warnings: &mut Vec<String>) -> bool {
     let Some(store) = store else {
         warnings.push("workspace not trusted: no place to keep its trust fingerprint (set HOME)".into());
         return false;
     };
-    match trust::verify(store, root) {
+    let verdict =
+        if root == workspace { trust::verify(store, root) } else { trust::verify_worktree(store, root, workspace) };
+    match verdict {
         Ok(trust::Verdict::Unchanged | trust::Verdict::Recorded) => true,
         Ok(trust::Verdict::Changed(message)) => {
             warnings.push(message);

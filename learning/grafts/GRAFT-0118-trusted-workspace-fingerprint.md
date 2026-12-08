@@ -60,3 +60,14 @@ file list; `oxgraft trust` → trusted). A comparative evaluation is not applica
 ## Decision
 
 Pending maintainer review.
+
+## Review fixes (2026-12-08, iteration 212)
+
+An independent review found three gaps, now fixed: a profile the workspace config names by path
+(`profile = "conf/x.toml"`) is in the manifest and is loaded from the workspace, not the process
+cwd; `oxgraft trust` refuses to overwrite a trust store it can't parse (it used to replace it with
+only the current entry), and writes go through a lock file, a re-read just before writing and an
+atomic temp-file rename; a `run --worktree` worktree is trusted through its repository only when
+the files it loads itself equal the repository's fingerprinted ones. Tests:
+`a_profile_named_by_path_is_fingerprinted`, `record_fails_closed_on_a_corrupt_store_and_keeps_other_entries`,
+`a_worktree_must_load_the_config_its_repository_was_trusted_with`.
