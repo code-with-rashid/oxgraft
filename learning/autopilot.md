@@ -37,8 +37,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 ### Improve the harness
 - [ ] Implement the highest-value proposed grafts as trial strategies (implement-graft skill)
 - [x] Known problem: the `context` seam is selected but never consulted by the loop (ADR 0008, GRAFT-0111)
-- [ ] Backlog: parallel read-only tool calls
-- [ ] Backlog: sandbox network egress via an allowlisting proxy (needs graft + maybe ADR)
+- [x] Backlog: parallel read-only tool calls (trial: GRAFT-0173, `parallel_reads`)
+- [x] Backlog: sandbox network egress via an allowlisting proxy (trial: GRAFT-0174, ADR 0013)
 - [x] Independent review of iterations 146–156: 2 serious, 2 correctness, 3 minor findings; fixes in flight (iterations 157–161)
 - [x] Independent review of iterations 157–199: 4 serious, 3 correctness, 2 minor findings, all fixed (iterations 206–214):
   - [x] (206) shell piped/here-string into `sh`, lone `&`, busybox/script/flock/watch/coproc bypass bash deny rules
@@ -223,3 +223,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   fixes 283–295 for the 265–281 review (R13 shell rules, R14 sandbox/proxy,
   R15 diagnostics).
 - 2026-12-08: review fixes 283–285 merged (shell deny rules see past mid-command redirections, git-core programs, more launchers and exported GIT_* variables; `cat '.env'` denied again; verify gate ignores only `||`-guarded exits). In flight: R14 sandbox/proxy (286–293).
+- 2026-12-08: started image input (GRAFT-0177, iteration 296, ADR 0014 if a seam change is needed). PR #4 body updated through 295.
