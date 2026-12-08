@@ -159,6 +159,16 @@ impl OpenAiCompatible {
                 })
                 .collect();
         }
+        // Prompt-cache routing (GRAFT-0146, after OpenHands): OpenAI keys its cache by
+        // `prompt_cache_key`; OpenRouter keeps a `session_id` on one upstream. Other
+        // servers may reject unknown fields, so only these two presets get them.
+        if let Some(id) = req.session_id.as_deref().filter(|id| !id.is_empty()) {
+            match self.preset.id {
+                "openai" => body["prompt_cache_key"] = json!(id),
+                "openrouter" => body["session_id"] = json!(id),
+                _ => {}
+            }
+        }
         body
     }
 }
@@ -269,7 +279,10 @@ pub fn parse_response(provider: &str, v: &Value) -> Result<Completion, ProviderE
     } else {
         completion
     };
-    let usage = Usage { input_tokens: prompt, output_tokens: output };
+    // Cached prompt tokens are part of prompt_tokens (GRAFT-0146); some gateways
+    // report them at the top level instead.
+    let cached = n("/usage/prompt_tokens_details/cached_tokens").max(n("/usage/cached_tokens")).min(prompt);
+    let usage = Usage { input_tokens: prompt, output_tokens: output, cached_input_tokens: cached };
     Ok(Completion { content, stop, usage })
 }
 
@@ -457,6 +470,7 @@ mod tests {
             ],
             tools: vec![ToolSpec { name: "read".into(), description: "d".into(), input_schema: json!({}) }],
             max_tokens: 100,
+            session_id: None,
         };
         let body = provider("openrouter").request_body(&req);
         let msgs = body["messages"].as_array().unwrap();
@@ -517,7 +531,7 @@ mod tests {
         assert_eq!(text, "Hi there");
         let c = state.finish("openai").unwrap();
         assert_eq!(c.stop, StopReason::ToolUse);
-        assert_eq!(c.usage, Usage { input_tokens: 7, output_tokens: 5 });
+        assert_eq!(c.usage, Usage { input_tokens: 7, output_tokens: 5, cached_input_tokens: 0 });
         assert_eq!(c.content[0], Block::Text { text: "Hi there".into() });
         assert_eq!(c.content[1], Block::ToolUse { id: "c1".into(), name: "read".into(), input: json!({"path": "a"}) });
 

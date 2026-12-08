@@ -152,10 +152,12 @@ impl Human {
                 eprintln!("  … retry {attempt} in {:.1}s: {}", *wait_ms as f64 / 1000.0, one_line(message, 120))
             }
             Event::Warning { message } => eprintln!("  ! {message}"),
-            Event::SessionFinished { ok, reason, turns, input_tokens, output_tokens } => {
+            Event::SessionFinished { ok, reason, turns, input_tokens, output_tokens, cached_input_tokens } => {
                 let status =
                     if *ok { "done".to_string() } else { format!("stopped: {}", reason.as_deref().unwrap_or("?")) };
-                eprintln!("\n[{status} · {turns} turns · {input_tokens} in / {output_tokens} out tokens]");
+                let cached =
+                    if *cached_input_tokens > 0 { format!(" ({cached_input_tokens} cached)") } else { String::new() };
+                eprintln!("\n[{status} · {turns} turns · {input_tokens} in{cached} / {output_tokens} out tokens]");
                 if let Some(hint) = reason.as_deref().and_then(failure_hint) {
                     eprintln!("hint: {hint}");
                 }

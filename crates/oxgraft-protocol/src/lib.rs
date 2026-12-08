@@ -97,7 +97,15 @@ pub enum Event {
         input_tokens: u64,
         #[serde(default)]
         output_tokens: u64,
+        /// The part of `input_tokens` served from the provider's prompt cache
+        /// (GRAFT-0146). Omitted when zero.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        cached_input_tokens: u64,
     },
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Event {
@@ -112,7 +120,7 @@ impl Event {
     }
 
     pub fn finished(ok: bool) -> Self {
-        Event::SessionFinished { ok, reason: None, turns: 0, input_tokens: 0, output_tokens: 0 }
+        Event::SessionFinished { ok, reason: None, turns: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 }
     }
 }
 
@@ -145,7 +153,14 @@ mod tests {
             Event::TextDelta { text: "par".into() },
             Event::TurnStarted { turn: 1 },
             Event::FilesChanged { files: vec!["src/a.rs".into()] },
-            Event::SessionFinished { ok: true, reason: None, turns: 2, input_tokens: 5, output_tokens: 6 },
+            Event::SessionFinished {
+                ok: true,
+                reason: None,
+                turns: 2,
+                input_tokens: 5,
+                output_tokens: 6,
+                cached_input_tokens: 4,
+            },
         ];
         for event in events {
             let line = event.to_jsonl();

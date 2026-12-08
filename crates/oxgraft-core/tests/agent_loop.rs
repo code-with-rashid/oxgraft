@@ -1348,3 +1348,46 @@ fn known_secrets_are_masked_in_tool_output() {
         .collect();
     assert!(shown.contains("The key is <secret-hidden>") && !shown.contains(key), "{shown}");
 }
+
+struct CacheKeySpy {
+    inner: Mock,
+    ids: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+impl oxgraft_seams::Provider for CacheKeySpy {
+    fn id(&self) -> &str {
+        "mock"
+    }
+
+    fn complete(
+        &self,
+        req: &oxgraft_seams::CompletionRequest,
+    ) -> Result<oxgraft_seams::Completion, oxgraft_seams::ProviderError> {
+        self.ids.lock().unwrap().push(req.session_id.clone());
+        self.inner.complete(req)
+    }
+}
+
+// GRAFT-0146: every request of a session carries its id, so providers can keep
+// it on one prompt cache.
+#[test]
+fn requests_carry_the_session_id() {
+    let ws = Ws::new("cache-key");
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"tool_calls": [{"name": "ls", "input": {"path": "."}}]},
+        {"text": "done"}
+    ]}))
+    .unwrap();
+    let provider = CacheKeySpy { inner: Mock::new(script), ids: Default::default() };
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let config = AgentConfig::new("mock", ws.0.clone());
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let outcome = agent.run(&mut session, "task", &mut |_| {});
+    assert_eq!(outcome.status, Status::Done);
+    let ids = provider.ids.lock().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|id| id.as_deref() == Some(session.id.as_str())), "{ids:?}");
+}

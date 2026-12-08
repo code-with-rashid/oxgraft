@@ -726,6 +726,8 @@ impl<'a> Agent<'a> {
                 messages: crate::context::view(&session.messages, &session.elided_outputs),
                 tools: specs.clone(),
                 max_tokens,
+                // Keeps this session on one provider prompt cache (GRAFT-0146).
+                session_id: Some(session.id.clone()),
             };
             let completion = if self.config.stream {
                 // Both closures need `emit`; route retries through a cell (ADR 0007).
@@ -1230,6 +1232,8 @@ impl<'a> Agent<'a> {
                 messages,
                 tools: tools.to_vec(),
                 max_tokens: self.config.max_tokens,
+                // Same prefix as the turn requests, so the same cache key (GRAFT-0146).
+                session_id: Some(session.id.clone()),
             };
             match complete_with_retries(provider, &request, &self.config.retry, &|d| (self.sleep)(d), &mut |_, _, _| {})
             {
@@ -1523,6 +1527,7 @@ impl<'a> Agent<'a> {
             turns,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
         });
         Outcome { status, turns, usage, final_text }
     }

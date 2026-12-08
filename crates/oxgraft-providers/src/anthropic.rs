@@ -208,6 +208,8 @@ pub fn parse_response(v: &Value) -> Result<Completion, ProviderError> {
     let usage = Usage {
         input_tokens: n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens"),
         output_tokens: n("output_tokens"),
+        // Reported separately as well, so cache hits are visible (GRAFT-0146).
+        cached_input_tokens: n("cache_read_input_tokens"),
     };
     Ok(Completion { content, stop, usage })
 }
@@ -396,6 +398,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }],
             max_tokens: 16000,
+            session_id: None,
         };
         let body = provider().request_body(&req);
         assert_eq!(body["system"], "sys");
@@ -424,7 +427,7 @@ mod tests {
         let c = parse_response(&v).unwrap();
         assert_eq!(c.stop, StopReason::ToolUse);
         assert!(matches!(c.content[0], Block::Opaque { .. }));
-        assert_eq!(c.usage, Usage { input_tokens: 15, output_tokens: 3 });
+        assert_eq!(c.usage, Usage { input_tokens: 15, output_tokens: 3, cached_input_tokens: 5 });
         assert_eq!(
             parse_response(&json!({"content": [], "stop_reason": "refusal"})).unwrap().stop,
             StopReason::Refusal
@@ -440,6 +443,7 @@ mod tests {
             messages: vec![Message::user("x")],
             tools: vec![],
             max_tokens: 10,
+            session_id: None,
         };
         assert!(provider().request_body(&req).get("fallbacks").is_none());
         req.model = DEFAULT_MODEL.into();
@@ -468,6 +472,7 @@ mod tests {
             messages: vec![Message::user("x")],
             tools: vec![],
             max_tokens: 10,
+            session_id: None,
         };
         assert_eq!(provider().request_body(&req)["thinking"]["type"], "adaptive");
         assert!(provider().with_thinking(false).request_body(&req).get("thinking").is_none());
@@ -491,6 +496,7 @@ mod tests {
             ],
             tools: vec![],
             max_tokens: 10,
+            session_id: None,
         };
         let body = provider().request_body(&req);
         let input = &body["messages"][1]["content"][0]["input"];
@@ -528,7 +534,7 @@ mod tests {
         assert_eq!(text, vec!["Hel", "lo"]);
         let c = state.finish().unwrap();
         assert_eq!(c.stop, StopReason::ToolUse);
-        assert_eq!(c.usage, Usage { input_tokens: 14, output_tokens: 42 });
+        assert_eq!(c.usage, Usage { input_tokens: 14, output_tokens: 42, cached_input_tokens: 4 });
         match &c.content[0] {
             Block::Opaque { raw, .. } => {
                 assert_eq!(raw["thinking"], "plan it");

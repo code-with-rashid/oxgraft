@@ -487,6 +487,7 @@ fn dispatch(cli: Cli) -> CliResult {
                         "checkpoints": s.checkpoints.len(),
                         "input_tokens": s.usage.input_tokens,
                         "output_tokens": s.usage.output_tokens,
+                        "cached_input_tokens": s.usage.cached_input_tokens,
                         "forked_from": s.forked_from,
                     });
                     println!("{line}");
@@ -1220,6 +1221,7 @@ fn commit_staged(
         messages: vec![Message::user(diff)],
         tools: Vec::new(),
         max_tokens: 2048,
+        session_id: None,
     };
     let text = provider.complete(&request).map(|c| Message::assistant(c.content).text()).map_err(|e| e.to_string())?;
     let message: String = text
@@ -1759,6 +1761,7 @@ fn live_checks(provider: &dyn oxgraft_seams::Provider, model: &str) -> Vec<(bool
         messages: vec![Message::user("Reply with the word: ready")],
         tools: Vec::new(),
         max_tokens: 4096,
+        session_id: None,
     };
     let start = std::time::Instant::now();
     let mut deltas = 0usize;
@@ -1800,6 +1803,7 @@ fn live_checks(provider: &dyn oxgraft_seams::Provider, model: &str) -> Vec<(bool
             input_schema: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}),
         }],
         max_tokens: 4096,
+        session_id: None,
     };
     match provider.complete(&tools) {
         Ok(c) => {

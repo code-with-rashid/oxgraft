@@ -66,6 +66,7 @@ fn req(model: &str) -> CompletionRequest {
         messages: vec![Message::user("hi")],
         tools: vec![],
         max_tokens: 100,
+        session_id: None,
     }
 }
 
@@ -193,4 +194,43 @@ data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n
     let cap = rx.recv().unwrap();
     assert_eq!(cap.body["stream"], true);
     assert_eq!(cap.body["stream_options"]["include_usage"], true);
+}
+
+// GRAFT-0146: the session id goes out as the preset's cache key, and cached
+// prompt tokens come back as part of usage.
+#[test]
+fn prompt_cache_key_and_cached_tokens_over_http() {
+    let body = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":64}}}"#;
+    let with_id = || CompletionRequest { session_id: Some("sess-1".into()), ..req("m") };
+    let preset = |id: &str| *PRESETS.iter().find(|p| p.id == id).unwrap();
+
+    let (url, rx) = serve_once(200, "", body);
+    let c = OpenAiCompatible::new(preset("openai"), &url, Some("k".into())).complete(&with_id()).unwrap();
+    assert_eq!((c.usage.input_tokens, c.usage.cached_input_tokens), (100, 64));
+    let cap = rx.recv().unwrap();
+    assert_eq!(cap.body["prompt_cache_key"], "sess-1");
+    assert!(cap.body.get("session_id").is_none());
+
+    let (url, rx) = serve_once(200, "", body);
+    OpenAiCompatible::new(preset("openrouter"), &url, Some("k".into())).complete(&with_id()).unwrap();
+    let cap = rx.recv().unwrap();
+    assert_eq!(cap.body["session_id"], "sess-1");
+    assert!(cap.body.get("prompt_cache_key").is_none());
+
+    // Other presets never get fields their servers may reject.
+    for id in ["ollama", "deepseek"] {
+        let (url, rx) = serve_once(200, "", body);
+        OpenAiCompatible::new(preset(id), &url, Some("k".into())).complete(&with_id()).unwrap();
+        let cap = rx.recv().unwrap();
+        assert!(cap.body.get("session_id").is_none() && cap.body.get("prompt_cache_key").is_none(), "{id}");
+    }
+
+    // Anthropic: cache reads stay inside input_tokens and are also reported on their own.
+    let (url, _rx) = serve_once(
+        200,
+        "",
+        r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":70,"output_tokens":3}}"#,
+    );
+    let c = Anthropic::new("k", &url, None, false).complete(&with_id()).unwrap();
+    assert_eq!((c.usage.input_tokens, c.usage.cached_input_tokens), (100, 70));
 }

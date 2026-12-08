@@ -102,14 +102,20 @@ pub enum StopReason {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
+    /// All input tokens, cached or not.
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The part of `input_tokens` read from the provider's prompt cache
+    /// (ADR 0009, GRAFT-0146). Zero when the provider does not say.
+    #[serde(default)]
+    pub cached_input_tokens: u64,
 }
 
 impl Usage {
     pub fn add(&mut self, other: Usage) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
+        self.cached_input_tokens += other.cached_input_tokens;
     }
 }
 
@@ -120,6 +126,9 @@ pub struct CompletionRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
+    /// Stable id of the conversation (the session id), so providers that route
+    /// prompt caches by key keep one session on one cache (ADR 0009, GRAFT-0146).
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +213,17 @@ mod tests {
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), m);
         assert_eq!(m.text(), "hi");
         assert_eq!(m.tool_uses().len(), 1);
+    }
+
+    // ADR 0009 / GRAFT-0146: usage saved before cached tokens existed still loads,
+    // and cached tokens add up like the others.
+    #[test]
+    fn usage_without_cached_tokens_still_loads() {
+        let old: Usage = serde_json::from_str(r#"{"input_tokens":10,"output_tokens":2}"#).unwrap();
+        assert_eq!(old, Usage { input_tokens: 10, output_tokens: 2, cached_input_tokens: 0 });
+        let mut total = old;
+        total.add(Usage { input_tokens: 30, output_tokens: 1, cached_input_tokens: 25 });
+        assert_eq!(total, Usage { input_tokens: 40, output_tokens: 3, cached_input_tokens: 25 });
     }
 
     #[test]

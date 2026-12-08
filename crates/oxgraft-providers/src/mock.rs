@@ -114,7 +114,11 @@ impl Provider for Mock {
         };
         let input_chars: usize =
             req.messages.iter().map(|m| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0)).sum();
-        let usage = Usage { input_tokens: (input_chars / 4) as u64, output_tokens: (turn.text.len() / 4 + 1) as u64 };
+        let usage = Usage {
+            input_tokens: (input_chars / 4) as u64,
+            output_tokens: (turn.text.len() / 4 + 1) as u64,
+            cached_input_tokens: 0,
+        };
         Ok(Completion { content, stop, usage })
     }
 }
@@ -131,6 +135,7 @@ mod tests {
             messages: vec![Message::user("x")],
             tools: vec![],
             max_tokens: 1,
+            session_id: None,
         }
     }
 

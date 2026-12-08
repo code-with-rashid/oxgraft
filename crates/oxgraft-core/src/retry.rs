@@ -118,6 +118,7 @@ mod tests {
             messages: vec![Message::user("x")],
             tools: vec![],
             max_tokens: 1,
+            session_id: None,
         }
     }
 

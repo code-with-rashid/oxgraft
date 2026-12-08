@@ -55,7 +55,7 @@ sequenceDiagram
 | `retrying` | `attempt`, `wait_ms`, `message` | a provider error is being retried |
 | `warning` | `message` | anything worth knowing (ignored settings, compaction, repairs) |
 | `files_changed` | `files` | files the run changed, from its checkpoints |
-| `session_finished` | `ok`, `reason`, `turns`, `input_tokens`, `output_tokens` | always last |
+| `session_finished` | `ok`, `reason`, `turns`, `input_tokens`, `output_tokens`, `cached_input_tokens` (part of `input_tokens` read from the provider's prompt cache; omitted when 0) | always last |
 
 Protocol version 1. New event types and optional fields may be added;
 existing ones are never removed or renamed without bumping `protocol`.
