@@ -69,9 +69,9 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (248) symlinked protected names (`CLAUDE.md -> AGENTS.md`) can be replaced from inside the sandbox
   - [x] (249) placeholders leak when two Oxgraft processes overlap
   - [x] (250) a root-run sandboxed command can flock `placeholders.lock`
-  - [ ] (251) deny rules beaten by shell quoting (`"git" push`, `gi't' push`, `\git push`, `trap '…' EXIT`)
-  - [ ] (252) custom-tool templates: PowerShell expandable strings, unquoted heredoc placeholders
-  - [ ] (253) verify gate's read-only list misses `env rm`, `$(rm …)`; `false && cargo test` counts as verified
+  - [x] (251) deny rules beaten by shell quoting (`"git" push`, `gi't' push`, `\git push`, `trap '…' EXIT`)
+  - [x] (252) custom-tool templates: PowerShell expandable strings, unquoted heredoc placeholders
+  - [x] (253) verify gate's read-only list misses `env rm`, `$(rm …)`; `false && cargo test` counts as verified
   - [ ] (254) manual `/compact` duplicates `<user_notes>`; notes saved mid-session leak into the same session
   - [ ] (255) verify gate classifies by tool name (custom and MCP tools never count)
   - [ ] (256) `reserved_names` misses `recall`, `remember`, `diagnostics`
