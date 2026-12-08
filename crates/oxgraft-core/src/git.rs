@@ -79,12 +79,12 @@ pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Outpu
     Ok(Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
 }
 
-#[cfg(test)]
+// The tests run shell commands, so they are Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     // GRAFT-0115
-    #[cfg(unix)]
     #[test]
     fn slow_commands_are_killed_and_fast_ones_return_output() {
         let start = Instant::now();
