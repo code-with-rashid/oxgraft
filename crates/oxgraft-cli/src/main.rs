@@ -358,8 +358,29 @@ fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Cli, 
     Ok(cli)
 }
 
+/// SIGTERM and SIGHUP (review fix): stop background commands, whose process
+/// groups would otherwise outlive us, and exit at once with 128 + signal. They
+/// are not an interrupt like Ctrl-C (SIGINT, handled by `ctrlc`).
+#[cfg(unix)]
+fn stop_on_termination() {
+    use signal_hook::consts::{SIGHUP, SIGTERM};
+    match signal_hook::iterator::Signals::new([SIGTERM, SIGHUP]) {
+        Ok(mut signals) => {
+            std::thread::spawn(move || {
+                if let Some(signal) = signals.forever().next() {
+                    oxgraft_tools::background::kill_all();
+                    std::process::exit(128 + signal);
+                }
+            });
+        }
+        Err(e) => eprintln!("oxgraft: warning: cannot handle SIGTERM/SIGHUP: {e}"),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
+    #[cfg(unix)]
+    stop_on_termination();
     match dispatch(cli) {
         Ok(code) => ExitCode::from(code),
         Err((code, message)) => {

@@ -1179,3 +1179,70 @@ fn chat_commit_matches_session_files_by_exact_path() {
     assert_eq!(files, ["sub/notes.txt"], "{committed}");
     assert!(err.contains("not included") && err.contains("notes.txt"), "{err}");
 }
+
+/// Whether a process is gone; a zombie counts as gone (an orphan stays one
+/// where pid 1 doesn't reap, as in some containers).
+#[cfg(unix)]
+fn process_gone(pid: &str) -> bool {
+    if cfg!(target_os = "linux") {
+        return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat.rsplit_once(')').is_none_or(|(_, rest)| rest.trim_start().starts_with('Z')),
+        };
+    }
+    let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+}
+
+// Review fix: SIGTERM (and SIGHUP) stop background commands and exit promptly,
+// instead of leaving their process groups running.
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_background_commands() {
+    let ws = Ws::new("sigterm");
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo $$ > bg.pid; exec sleep 300", "background": true}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "sleep 20"}}]},
+        {"text": "done"}
+    ]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["run", "--yes", "--model", &model, "x"])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid_file = ws.0.join("bg.pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !pid_file.exists() || std::fs::read_to_string(&pid_file).unwrap().trim().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the background command never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Let the run move on to the foreground command.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let bg = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+    assert!(!process_gone(&bg));
+    Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("oxgraft did not exit promptly on SIGTERM");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let gone = process_gone(&bg);
+    if !gone {
+        let _ = Command::new("kill").args(["-KILL", &bg]).status();
+    }
+    assert!(gone, "background sleep {bg} outlived oxgraft");
+    assert_eq!(status.code(), Some(143));
+}
