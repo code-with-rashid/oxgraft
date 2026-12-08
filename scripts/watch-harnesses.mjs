@@ -13,12 +13,17 @@
 // matches it, by version order, counts as "latest". Without a pattern the API
 // mode uses the repo's latest release and git mode uses DEFAULT_TAG.
 // Harnesses with `status = "archived"` are listed but never counted as stale.
+//
+// --discover appends a list of candidate harnesses not yet watched: GitHub
+// repository searches from [discover] in watch.toml, minus watched repos and
+// `discover.ignore` (repos already triaged and declined). Needs the API.
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { parse } from "smol-toml";
 
 const json = process.argv.includes("--json");
+const discoverMode = process.argv.includes("--discover");
 const gitMode = process.argv.includes("--git");
 const DEFAULT_TAG = /^v?\d+\.\d+\.\d+$/;
 const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
@@ -60,6 +65,30 @@ export function compareTags(a, b) {
 
 export function newest(tags, pattern) {
   return tags.filter((t) => pattern.test(t)).sort(compareTags).at(-1);
+}
+
+// Repos from the [discover] searches that are not watched or ignored, most
+// stars first. Skips archived repos and ones not pushed in `active_days`.
+export function candidates(items, watched, ignore, { activeDays = 60, limit = 15, now = Date.now() } = {}) {
+  const skip = new Set([...watched, ...ignore].map((r) => r.toLowerCase()));
+  const seen = new Map();
+  for (const r of items) {
+    const name = r.full_name.toLowerCase();
+    if (skip.has(name) || seen.has(name) || r.archived || r.fork) continue;
+    if (now - Date.parse(r.pushed_at) > activeDays * 86_400_000) continue;
+    seen.set(name, r);
+  }
+  return [...seen.values()].sort((a, b) => b.stargazers_count - a.stargazers_count).slice(0, limit);
+}
+
+async function discover(watch) {
+  const cfg = watch.discover ?? {};
+  const items = [];
+  for (const q of cfg.queries ?? []) {
+    const res = await gh(`search/repositories?q=${encodeURIComponent(q)}&sort=stars&per_page=50`);
+    items.push(...(res?.items ?? []));
+  }
+  return candidates(items, watch.harness.map((h) => h.repo), cfg.ignore ?? [], { activeDays: cfg.active_days ?? 60 });
 }
 
 function patternOf(h) {
@@ -156,6 +185,27 @@ async function main() {
       console.log(`| ${mark}${r.id} | ${r.last_reviewed || "never"} | ${latest} | ${r.stars ?? "?"} | ${flags.join("; ")} |`);
     }
     console.log("\nTriage with the `watch-harnesses` skill (.agents/skills/watch-harnesses/SKILL.md).");
+  }
+
+  if (discoverMode) {
+    let found;
+    try {
+      found = await discover(watch);
+    } catch (err) {
+      found = [];
+      console.log(`\n⚠️ discovery failed: ${err.message}`);
+    }
+    if (json) {
+      console.log(JSON.stringify(found.map((r) => ({ repo: r.full_name, stars: r.stargazers_count, license: r.license?.spdx_id ?? "none" })), null, 2));
+    } else {
+      console.log("\n## Candidates not watched yet\n");
+      console.log("Triage each: add it to watch.toml with a first review, or add it to `discover.ignore` with a reason.\n");
+      console.log("| Repo | Stars | License | Pushed | Description |\n|---|---|---|---|---|");
+      for (const r of found) {
+        const desc = (r.description ?? "").replace(/\|/g, "/").slice(0, 100);
+        console.log(`| [${r.full_name}](${r.html_url}) | ${r.stargazers_count} | ${r.license?.spdx_id ?? "none"} | ${r.pushed_at.slice(0, 10)} | ${desc} |`);
+      }
+    }
   }
 
   if (results.some((r) => r.license_changed || r.moved || r.error)) process.exitCode = 2;

@@ -14,7 +14,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   status `trial`.
 - License policy in `learning/watch.toml` is binding. Upstream access from a
   sandboxed session: `git clone --filter=blob:none` and raw files work; the
-  GitHub API for other repos does not. Use `pnpm watch -- --git`.
+  GitHub API for other repos does not. Use `node scripts/watch-harnesses.mjs --git` (add `--discover` with `NODE_USE_ENV_PROXY=1`).
 - `pnpm check` (at least `pnpm check:rust && pnpm check:repo`) must pass before
   every push. If CI fails on the PR, fixing it is the first item.
 - Small commits, Conventional Commits, one iteration per feature in
@@ -28,7 +28,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Watcher: tag patterns, archived harnesses never stale, `--git` mode
 - [ ] Catch-up review of the 13 harnesses behind in issue #3 (watch-harnesses skill)
 - [ ] Graft proposals from that review (propose-graft skill)
-- [ ] Discovery: `--discover` in the watcher (new/fast-growing open source
+- [x] Discovery: `--discover` in the watcher (new/fast-growing open source
       coding harnesses not in watch.toml), shown in the weekly issue
 - [ ] Discovery pass: research new harnesses; add worthwhile ones to watch.toml
       with a first review

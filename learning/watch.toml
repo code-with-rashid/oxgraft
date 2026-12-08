@@ -195,3 +195,23 @@ policy = "clean-room"
 last_reviewed = "v0.102.0"
 focus = ["tui", "lsp"]
 notes = "FSL-1.1-MIT: source-available; Competing Use excluded, so clean-room only. Each version becomes MIT two years after release."
+
+# Discovery (`pnpm watch -- --discover`, run weekly by the harness-watch
+# workflow): GitHub searches for harnesses we don't watch yet. Triage each
+# candidate: add it above with a first review, or add it to `ignore` with a
+# reason so it stops being reported.
+[discover]
+active_days = 60
+queries = [
+  "topic:coding-agent stars:>2000",
+  "topic:ai-coding-agent stars:>2000",
+  "topic:coding-assistant stars:>5000",
+  "topic:swe-agent stars:>1000",
+  "\"coding agent\" in:description stars:>5000",
+]
+ignore = [
+  "hesreallyhim/awesome-claude-code",  # curated list, not a harness
+  "bojieli/ai-agent-book",             # book
+  "nocobase/nocobase",                 # low-code platform
+  "YaoApp/yao",                        # app engine
+]
