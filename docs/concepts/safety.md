@@ -16,7 +16,7 @@ flowchart TB
         rules["<b>Rules</b>: deny wins, else last match<br/>(built-ins → mode → your config → flags)"]
         rails["<b>Risk rails</b>: pipe-to-shell, rm -rf,<br/>raw disk, mkfs, sudo,<br/>curl/wget/nc → always ask"]
         protected["<b>Protected paths</b>: .git, CI, agent config → always ask"]
-        human["<b>You</b>: y / n / always / say what to do instead"]
+        human["<b>You</b>: y / n / always / edit the command / say what to do instead"]
     end
     subgraph atrun["While the tool runs"]
         confine["<b>Path confinement</b>: file tools stay in the workspace,<br/>symlinks included"]
@@ -54,6 +54,7 @@ flowchart TD
     decide -- "allow" --> allow(["Run it"])
     askq -- "y / always" --> allow
     askq -- "n / guidance" --> declined(["Declined: model told<br/>not to retry"])
+    askq -- "e: edited command" --> hook
 ```
 
 Two things to notice:

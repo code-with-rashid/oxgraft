@@ -76,3 +76,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   answer), `user` (the approver was asked), `hook` (a pre_tool hook) or
   `guard` (a safety check after the answer, such as the file changing while
   the prompt was open). A log reader can list everything that ran unasked.
+- **AC17** At the approval prompt the user can edit a shell command instead of
+  answering yes or no. The edited command runs in place of the model's and is
+  checked again from the start: hooks, deny rules and risk rails all apply, and
+  only a plain `ask` counts as already answered. The model's tool call stays in
+  the history as it wrote it, and the tool result begins by saying what ran
+  instead. `approval_resolved` reports `edited` for the original call. An edit
+  answer for a tool that has no command counts as a decline.

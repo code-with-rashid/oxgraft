@@ -292,6 +292,69 @@ fn approval_events_name_who_decided() {
     assert!(line.contains(r#""decided_by":"user""#), "{line}");
 }
 
+// SPEC-0006 AC17: a command edited at the prompt runs in place of the model's,
+// the model is told, and the edit goes through every check again.
+#[test]
+fn edited_commands_run_instead_and_are_rechecked() {
+    let ws = Ws::new("edit-cmd");
+    let (_, events, session) = run(
+        &ws,
+        "ordered_rules",
+        Answer::Edit("echo edited > out.txt".into()),
+        json!({"turns": [
+            {"tool_calls": [{"name": "bash", "input": {"command": "echo original > out.txt"}}]},
+            {"text": "ok"}
+        ]}),
+        5,
+    );
+    assert_eq!(std::fs::read_to_string(ws.0.join("out.txt")).unwrap().trim(), "edited");
+    let r = tool_results(&events);
+    assert!(r[0].0 && r[0].1.contains("The user edited your command") && r[0].1.contains("echo edited"), "{r:?}");
+    let resolved: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalResolved { decision, .. } => Some(decision.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resolved, ["edited", "allow"]);
+    // History is append-only: the model's own call is kept as it wrote it.
+    let history = serde_json::to_string(&session.messages).unwrap();
+    assert!(history.contains("echo original"), "{history}");
+
+    // An edited command that trips a risk rail is asked about again, never run unasked.
+    let ws = Ws::new("edit-risky");
+    let risky = "echo \u{202e}x > out.txt";
+    let (_, events, _) = run(
+        &ws,
+        "ordered_rules",
+        Answer::Edit(risky.into()),
+        json!({"turns": [
+            {"tool_calls": [{"name": "bash", "input": {"command": "echo hi > out.txt"}}]},
+            {"text": "ok"}
+        ]}),
+        5,
+    );
+    let asks = events.iter().filter(|e| matches!(e, Event::ApprovalRequested { .. })).count();
+    assert_eq!(asks, 2, "the edited risky command is asked about again");
+    assert!(!ws.0.join("out.txt").exists());
+
+    // Tools without a command can't be edited: the answer is a decline.
+    let ws = Ws::new("edit-write");
+    let (_, events, _) = run(
+        &ws,
+        "ordered_rules",
+        Answer::Edit("echo no".into()),
+        json!({"turns": [
+            {"tool_calls": [{"name": "write", "input": {"path": "w.txt", "content": "x"}}]},
+            {"text": "ok"}
+        ]}),
+        5,
+    );
+    assert!(tool_results(&events)[0].1.contains("user declined"));
+    assert!(!ws.0.join("w.txt").exists());
+}
+
 // SPEC-0003 AC8: malformed tool calls are re-asked privately and kept out of history.
 #[test]
 fn malformed_tool_calls_are_requeried_out_of_history() {

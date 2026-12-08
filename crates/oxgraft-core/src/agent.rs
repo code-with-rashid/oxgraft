@@ -29,6 +29,11 @@ pub enum Answer {
     Always,
     /// No, and here is what to do instead (GRAFT-0078).
     NoWith(String),
+    /// Run this command instead (GRAFT-0161, after Warp): only for calls whose
+    /// input has a `command` string. The edited call goes through every check
+    /// again (hooks, deny rules, risk rails); a plain `ask` for it counts as
+    /// answered, because the user wrote it.
+    Edit(String),
 }
 
 /// Asks the user about actions the approval policy marks `ask`.
@@ -411,6 +416,8 @@ struct RunState {
     todo_reminded: bool,
     /// Tools a named subagent is limited to (within `SUBAGENT_TOOLS`).
     tools: Option<Vec<String>>,
+    /// A call the user just rewrote at the approval prompt (GRAFT-0161).
+    user_edited: Option<Value>,
 }
 
 /// Tools that can't change the workspace, so a turn using only these needs no checkpoint.
@@ -698,6 +705,7 @@ impl<'a> Agent<'a> {
             todo: Vec::new(),
             todo_reminded: false,
             tools,
+            user_edited: None,
         };
         // Attached files count as read, so the model can edit them straight away.
         for path in attached {
@@ -1488,6 +1496,12 @@ impl<'a> Agent<'a> {
                     ),
                 );
             }
+            // The user wrote this command at the prompt (GRAFT-0161): a plain `ask`
+            // is already answered. Deny rules, hooks and risk rails still apply.
+            Decision::Ask if fresh.is_none() && state.user_edited.as_ref() == Some(input) => {
+                state.user_edited = None;
+                emit(&resolved(id, "allow", "user"));
+            }
             Decision::Ask => {
                 emit(&Event::ApprovalRequested {
                     id: id.into(),
@@ -1505,7 +1519,7 @@ impl<'a> Agent<'a> {
                 let before = target.as_deref().map(FileIdentity::of);
                 let answer = self.approver.approve(name, &action, input);
                 if let (Some(path), Some(before)) = (&target, &before)
-                    && !matches!(answer, Answer::No | Answer::NoWith(_))
+                    && !matches!(answer, Answer::No | Answer::NoWith(_) | Answer::Edit(_))
                     && FileIdentity::of(path) != *before
                 {
                     emit(&resolved(id, "deny", "guard"));
@@ -1534,6 +1548,33 @@ impl<'a> Agent<'a> {
                                 "The user declined this action and said: {feedback}\nFollow their guidance; do not retry the same action."
                             ),
                         );
+                    }
+                    Answer::Edit(command) => {
+                        let Some(edited) = input
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(|_| {
+                                let mut edited = input.clone();
+                                edited["command"] = Value::String(command.clone());
+                                edited
+                            })
+                            .filter(|e| e != input)
+                        else {
+                            emit(&resolved(id, "ask_declined", "user"));
+                            return ToolOutput::failed(
+                                ToolErrorKind::Denied,
+                                "The user declined this action. Do not retry it; choose another approach or explain what you need.",
+                            );
+                        };
+                        emit(&resolved(id, "edited", "user"));
+                        state.user_edited = Some(edited.clone());
+                        let mut output = self.execute(session, state, id, name, &edited, emit);
+                        state.user_edited = None;
+                        output.content = format!(
+                            "[The user edited your command before it ran. What ran instead:]\n{command}\n\n{}",
+                            output.content
+                        );
+                        return output;
                     }
                     Answer::Always => {
                         state.always.extend(always_keys(name, &action.resource));

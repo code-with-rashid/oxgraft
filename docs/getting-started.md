@@ -60,7 +60,10 @@ Oxgraft reads freely, but asks before every edit and command:
 ```
 
 Answer `y`, `n`, `a` (always, for this run), or type what it should do
-instead ("use argparse"); that text goes back to the model.
+instead ("use argparse"); that text goes back to the model. For a shell
+command, `e` lets you rewrite it: your version runs instead, goes through
+every check again (deny rules and risk rails still apply), and the model is
+told what actually ran.
 
 When it finishes you get a summary:
 

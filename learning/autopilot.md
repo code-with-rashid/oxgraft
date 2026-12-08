@@ -88,7 +88,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] `oxgraft approvals suggest` from approval history, rails excluded (hermes C)
 - [ ] Verify-from-clean-state prompt block when no verify_command (deepagents B; A/B first)
 - [ ] verify_gate after K unverified mutations (vtcode C)
-- [ ] Edit a shell command at the approval prompt, re-checked by the full chain (warp P6; core Answer variant)
+- [x] (GRAFT-0161) Edit a shell command at the approval prompt, re-checked by the full chain (warp P6; core Answer variant)
 - [ ] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi A/B; benchmark first)
 - [ ] Bounded memory applied next session, user data dir only (hermes D, letta P4)
 - [ ] LSP diagnostics tool, user-config servers only (oh-my-pi C)

@@ -1865,9 +1865,12 @@ impl Approver for TerminalApprover {
         if let Some(why) = risk {
             eprintln!("  ! risky: {why}. This is asked every time.");
         }
+        // Commands can be rewritten before they run (GRAFT-0161, after Warp).
+        let command = input.get("command").and_then(Value::as_str);
+        let edit = if command.is_some() { " / [e]dit" } else { "" };
         loop {
             if risk.is_some() {
-                eprint!("  allow {shown}: {detail}? [y]es / [n]o, or say what to do instead: ");
+                eprint!("  allow {shown}: {detail}? [y]es / [n]o{edit}, or say what to do instead: ");
             } else {
                 let scope = match tool {
                     "bash" => {
@@ -1888,7 +1891,9 @@ impl Approver for TerminalApprover {
                         }),
                     _ => format!("all {shown}"),
                 };
-                eprint!("  allow {shown}: {detail}? [y]es / [n]o / [a]lways for {scope}, or say what to do instead: ");
+                eprint!(
+                    "  allow {shown}: {detail}? [y]es / [n]o / [a]lways for {scope}{edit}, or say what to do instead: "
+                );
             }
             let _ = std::io::stderr().flush();
             let mut answer = String::new();
@@ -1899,6 +1904,19 @@ impl Approver for TerminalApprover {
                 "y" | "yes" => return Answer::Yes,
                 "n" | "no" | "" => return Answer::No,
                 "a" | "always" => return Answer::Always,
+                "e" | "edit" if command.is_some() => {
+                    eprintln!("    current: {}", printable(command.unwrap_or_default()));
+                    eprint!("    run instead (empty to go back): ");
+                    let _ = std::io::stderr().flush();
+                    let mut line = String::new();
+                    if std::io::stdin().lock().read_line(&mut line).unwrap_or(0) == 0 {
+                        return Answer::No;
+                    }
+                    match line.trim() {
+                        "" => continue,
+                        edited => return Answer::Edit(edited.to_string()),
+                    }
+                }
                 text => match classify_answer(text, answer.trim()) {
                     Some(a) => return a,
                     None => continue,
