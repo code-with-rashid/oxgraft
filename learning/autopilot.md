@@ -106,7 +106,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0161) Edit a shell command at the approval prompt, re-checked by the full chain (warp P6; core Answer variant)
 - [ ] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi A/B; benchmark first)
 - [ ] Bounded memory applied next session, user data dir only (hermes D, letta P4)
-- [ ] LSP diagnostics tool, user-config servers only (oh-my-pi C)
+- [x] (GRAFT-0165) LSP diagnostics tool, user-config servers only (oh-my-pi C)
 - [x] (GRAFT-0156) Quota/billing errors fail fast; HTTP-date Retry-After; a server wait longer than max_wait is reported, not retried early (codewhale 1)
 - [x] (GRAFT-0157) Hidden Unicode in a shell command is a risk rail (codewhale 3; extends GRAFT-0130)
 - [x] (GRAFT-0158) `decided_by` on approval_resolved, emitted for allows too (codewhale 4; `stats` cannot show it yet: sessions store messages, not events)
