@@ -637,6 +637,34 @@ fn files_changed_by_a_command_or_hook_are_named() {
     assert!(tool_results(&events).iter().all(|(_, out)| !out.contains("Files you read")));
 }
 
+// Review fix 347, SPEC-0003 AC100: a rewrite that keeps the modification time
+// (a coarse-timestamp filesystem, a same-second rewrite) is still a change,
+// for report_changed_files and for the stale-file guard.
+#[cfg(unix)]
+#[test]
+fn a_rewrite_that_keeps_the_mtime_is_still_a_change() {
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}, {"name": "read", "input": {"path": "b.txt"}}]},
+        // Same mtime, new size.
+        {"tool_calls": [{"name": "bash", "input": {"command": "touch -r a.txt .ref && echo more >> a.txt && touch -r .ref a.txt"}}]},
+        // Same mtime and size, new file (an atomic rename, as formatters do).
+        {"tool_calls": [{"name": "bash", "input": {"command": "printf 'BETA\\n' > .new && touch -r b.txt .new && mv .new b.txt"}}]},
+        {"tool_calls": [{"name": "edit", "input": {"path": "a.txt", "old_string": "alpha", "new_string": "omega"}}]},
+        {"tool_calls": [{"name": "edit", "input": {"path": "b.txt", "old_string": "BETA", "new_string": "gamma"}}]},
+        {"text": "ok"}
+    ]});
+    let ws = Ws::new("changed-reads-same-mtime");
+    std::fs::write(ws.0.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(ws.0.join("b.txt"), "beta\n").unwrap();
+    let (status, events, _) = run_with(&ws, script, |c| c.report_changed_files = true, None);
+    assert_eq!(status, Status::Done);
+    let results = tool_results(&events);
+    assert!(results[2].1.contains("changed by this command: a.txt (read it again"), "{:?}", results[2]);
+    assert!(results[3].1.contains("changed by this command: b.txt (read it again"), "{:?}", results[3]);
+    assert!(!results[4].0 && results[4].1.contains("changed on disk since you last read it"), "{:?}", results[4]);
+    assert!(!results[5].0 && results[5].1.contains("changed on disk since you last read it"), "{:?}", results[5]);
+}
+
 #[test]
 fn resume_repairs_dangling_tool_calls() {
     let ws = Ws::new("repair");

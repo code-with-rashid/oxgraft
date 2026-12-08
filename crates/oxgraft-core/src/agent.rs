@@ -560,8 +560,9 @@ struct RunState {
     always: HashSet<String>,
     recent: Vec<(String, Value)>,
     depth: u32,
-    /// Files the model has read (or written) this run, with the mtime it saw.
-    seen: HashMap<PathBuf, Option<std::time::SystemTime>>,
+    /// Files the model has read (or written) this run, with the stamp it saw
+    /// (mtime, size, inode: review fix 347).
+    seen: HashMap<PathBuf, Option<crate::changed_reads::Stamp>>,
     /// Subdirectory instruction files already shown this run.
     instructions: HashSet<PathBuf>,
     /// Checkpoint repo, when enabled and working.
@@ -639,7 +640,7 @@ struct ToolEnv<'a> {
 struct Ran {
     output: ToolOutput,
     snapshots: Vec<FileSnapshot>,
-    mtime: Option<std::time::SystemTime>,
+    mtime: Option<crate::changed_reads::Stamp>,
 }
 
 /// Run one tool. A panic becomes this call's error result.
@@ -651,7 +652,7 @@ struct Ran {
 /// taken just before the file is read, so a change during or after the read
 /// shows up as a stale file; for `edit` and `write`, right after their own write.
 fn run_tool(tool: &dyn Tool, name: &str, input: &Value, file: Option<&std::path::Path>, env: &ToolEnv<'_>) -> Ran {
-    let mtime_of = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mtime_of = crate::changed_reads::stamp;
     let before = if name == "read" { file.and_then(mtime_of) } else { None };
     let snapshots = Mutex::new(Vec::<FileSnapshot>::new());
     let ctx = ToolContext {
@@ -1423,7 +1424,7 @@ impl<'a> Agent<'a> {
         };
         // Attached files count as read, so the model can edit them straight away.
         for path in attached {
-            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let mtime = crate::changed_reads::stamp(&path);
             state.seen.insert(path, mtime);
         }
         if self.config.checkpoints && depth == 0 {
@@ -3014,7 +3015,7 @@ impl<'a> Agent<'a> {
             && matches!(name, "edit" | "write")
             && path.is_file()
         {
-            let current = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            let current = crate::changed_reads::stamp(path);
             match state.seen.get(path) {
                 None => {
                     return Err(ToolOutput::failed(

@@ -93,3 +93,13 @@ errors and turns.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 347)
+
+Changes were detected by mtime alone, so on a coarse-timestamp filesystem a
+command that rewrote a read file within the same tick went unreported, and
+the stale-file guard let an edit through on the old content. Both now compare
+a stamp of mtime, size and, on Unix, device and inode (an atomic
+write-and-rename gives a new inode), SPEC-0003 AC100. Tests:
+changed_reads `a_rewrite_keeping_the_mtime_still_counts`, agent_loop
+`a_rewrite_that_keeps_the_mtime_is_still_a_change`.

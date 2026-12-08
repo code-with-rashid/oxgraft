@@ -322,3 +322,9 @@ trips. Every step is an event on the protocol stream.
   change) withdraws the earlier answer: a run stopped after it ends stopped,
   never done with that answer, since the call may have shown it wrong
   (review fix C1, iteration 336).
+- **AC100** (review fix 347, amends AC97 and the stale-file guard) A file
+  counts as changed when its modification time, its size or (on Unix) its
+  device and inode differ from what the model saw, so a rewrite within one
+  tick of a coarse-timestamp filesystem, or a file renamed over it with the
+  same time and size, is still named by `report_changed_files` and still
+  refused by the stale-file guard until read again.

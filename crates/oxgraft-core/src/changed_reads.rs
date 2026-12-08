@@ -14,37 +14,55 @@ use std::time::SystemTime;
 /// Names listed before "and N more".
 pub(crate) const MAX_LISTED: usize = 10;
 
-/// What [`fresh`] returns: tracked files whose disk mtime matched what the
-/// model saw before the command, so a later difference is the command's doing.
-pub(crate) type Fresh = Vec<(PathBuf, Option<SystemTime>)>;
-
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// What the model saw of a file on disk: its modification time, size and, on
+/// Unix, device and inode. The mtime alone misses a rewrite within one tick
+/// of a coarse-timestamp filesystem (review fix 347, SPEC-0003 AC100); the size
+/// catches most of those and the inode an atomic replace (write and rename).
+/// Used by `report_changed_files` and by the stale-file guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    file: (u64, u64),
 }
 
-/// Tracked files (`seen`: path to the mtime the model saw) still unchanged on
+/// The file's [`Stamp`], `None` when it can't be read (missing).
+pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(Stamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        file: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        },
+    })
+}
+
+/// What [`fresh`] returns: tracked files whose disk stamp matched what the
+/// model saw before the command, so a later difference is the command's doing.
+pub(crate) type Fresh = Vec<(PathBuf, Option<Stamp>)>;
+
+/// Tracked files (`seen`: path to the stamp the model saw) still unchanged on
 /// disk. Files already stale are left out: this command did not change them,
 /// and the stale-file guard covers them.
-pub(crate) fn fresh(seen: &HashMap<PathBuf, Option<SystemTime>>) -> Fresh {
-    seen.iter().filter(|(path, saw)| mtime(path) == **saw).map(|(p, s)| (p.clone(), *s)).collect()
+pub(crate) fn fresh(seen: &HashMap<PathBuf, Option<Stamp>>) -> Fresh {
+    seen.iter().filter(|(path, saw)| stamp(path) == **saw).map(|(p, s)| (p.clone(), *s)).collect()
 }
 
 /// The note to append to the tool result, when any of `before` (taken just
 /// before the command) changed on disk since. `by` says what ran ("this
 /// command", "a post_tool hook"). `own` is the file the call itself wrote or
-/// read, with the mtime right after the tool ran: a hook that rewrote it
+/// read, with its stamp right after the tool ran: a hook that rewrote it
 /// (a formatter after `edit`) is reported too.
-pub(crate) fn note(
-    before: &Fresh,
-    own: Option<(&Path, Option<SystemTime>)>,
-    workspace: &Path,
-    by: &str,
-) -> Option<String> {
+pub(crate) fn note(before: &Fresh, own: Option<(&Path, Option<Stamp>)>, workspace: &Path, by: &str) -> Option<String> {
     let mut changed: Vec<String> = before
         .iter()
         .map(|(p, saw)| (p.as_path(), *saw))
         .chain(own)
-        .filter(|(path, saw)| mtime(path) != *saw)
+        .filter(|(path, saw)| stamp(path) != *saw)
         .map(|(path, _)| {
             let root = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
             path.strip_prefix(&root).unwrap_or(path).display().to_string()
@@ -78,7 +96,7 @@ mod tests {
     fn touch_later(path: &Path) {
         // A different mtime without sleeping: set it explicitly.
         let f = std::fs::File::options().write(true).open(path).unwrap();
-        let later = mtime(path).unwrap() + std::time::Duration::from_secs(5);
+        let later = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(5);
         f.set_modified(later).unwrap();
     }
 
@@ -89,7 +107,7 @@ mod tests {
         let mut seen = HashMap::new();
         for name in ["a.rs", "b.rs", "stale.rs"] {
             std::fs::write(dir.join(name), name).unwrap();
-            seen.insert(dir.join(name), mtime(&dir.join(name)));
+            seen.insert(dir.join(name), stamp(&dir.join(name)));
         }
         touch_later(&dir.join("stale.rs"));
         let before = fresh(&seen);
@@ -108,12 +126,42 @@ mod tests {
     }
 
     #[test]
+    fn a_rewrite_keeping_the_mtime_still_counts() {
+        // Review fix 347, SPEC-0003 AC100: coarse timestamps don't hide a change.
+        let dir = ws("same-mtime");
+        let file = dir.join("a.rs");
+        std::fs::write(&file, "one").unwrap();
+        let mut seen = HashMap::new();
+        seen.insert(file.clone(), stamp(&file));
+        let before = fresh(&seen);
+        let keep_mtime = |path: &Path, when: SystemTime| {
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+        };
+        let when = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, "three").unwrap();
+        keep_mtime(&file, when);
+        assert!(note(&before, None, &dir, "this command").is_some(), "a new size");
+        #[cfg(unix)]
+        {
+            // Same size and mtime, but another file renamed over it.
+            std::fs::write(&file, "one").unwrap();
+            keep_mtime(&file, when);
+            let before = fresh(&HashMap::from([(file.clone(), stamp(&file))]));
+            let other = dir.join(".new");
+            std::fs::write(&other, "two").unwrap();
+            keep_mtime(&other, when);
+            std::fs::rename(&other, &file).unwrap();
+            assert!(note(&before, None, &dir, "this command").is_some(), "a new inode");
+        }
+    }
+
+    #[test]
     fn the_calls_own_file_rewritten_by_a_hook_is_named() {
         // GRAFT-0185, SPEC-0003 AC97: a formatter hook after `edit`.
         let dir = ws("own");
         let file = dir.join("src.rs");
         std::fs::write(&file, "x").unwrap();
-        let after_edit = mtime(&file);
+        let after_edit = stamp(&file);
         assert_eq!(note(&Vec::new(), Some((&file, after_edit)), &dir, "a post_tool hook"), None);
         touch_later(&file);
         let n = note(&Vec::new(), Some((&file, after_edit)), &dir, "a post_tool hook").unwrap();
@@ -128,7 +176,7 @@ mod tests {
         for i in 0..13 {
             let p = dir.join(format!("f{i:02}.rs"));
             std::fs::write(&p, "x").unwrap();
-            seen.insert(p.clone(), mtime(&p));
+            seen.insert(p.clone(), stamp(&p));
         }
         let before = fresh(&seen);
         for (p, _) in &before {
