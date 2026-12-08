@@ -324,7 +324,7 @@ impl Tool for Edit {
         if updated == base {
             return ToolOutput::error(format!("edit made no change to `{path}`"));
         }
-        let updated = if crlf { updated.replace('\n', "\r\n") } else { updated };
+        let updated = if crlf { restore_line_endings(&original, &updated) } else { updated };
         ctx.snapshot(&full);
         match std::fs::write(&full, &updated) {
             Ok(()) => {
@@ -338,6 +338,99 @@ impl Tool for Edit {
             Err(e) => ToolOutput::error(format!("cannot write `{path}`: {e}")),
         }
     }
+}
+
+/// Put the original line endings back after an edit made on `\n`-normalised text
+/// (GRAFT-0112, avoiding Claude Code's pre-2.1.339 habit of rewriting every line
+/// ending of a mixed CRLF/LF file). Lines the edit didn't touch keep their own
+/// ending; new or changed lines take their neighbours' ending when both agree,
+/// otherwise the file's majority ending.
+fn restore_line_endings(original: &str, updated: &str) -> String {
+    // (content, ending) per original line; the ending is "\r\n", "\n" or "".
+    let orig: Vec<(&str, &str)> = original
+        .split_inclusive('\n')
+        .map(|l| match l.strip_suffix("\r\n") {
+            Some(c) => (c, "\r\n"),
+            None => l.strip_suffix('\n').map_or((l, ""), |c| (c, "\n")),
+        })
+        .collect();
+    let upd: Vec<(&str, bool)> =
+        updated.split_inclusive('\n').map(|l| l.strip_suffix('\n').map_or((l, false), |c| (c, true))).collect();
+    let crlf_lines = orig.iter().filter(|l| l.1 == "\r\n").count();
+    let lf_lines = orig.iter().filter(|l| l.1 == "\n").count();
+    let majority = if crlf_lines >= lf_lines { "\r\n" } else { "\n" };
+
+    // Match unchanged lines: common prefix and suffix, then an LCS over the
+    // (usually small) middle. A huge middle falls back to treating it as new.
+    let mut matched: Vec<Option<usize>> = vec![None; upd.len()];
+    let mut pre = 0;
+    while pre < orig.len() && pre < upd.len() && orig[pre].0 == upd[pre].0 {
+        matched[pre] = Some(pre);
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < orig.len() - pre && suf < upd.len() - pre && orig[orig.len() - 1 - suf].0 == upd[upd.len() - 1 - suf].0
+    {
+        matched[upd.len() - 1 - suf] = Some(orig.len() - 1 - suf);
+        suf += 1;
+    }
+    let (a, b) = (&orig[pre..orig.len() - suf], &upd[pre..upd.len() - suf]);
+    if !a.is_empty() && !b.is_empty() && a.len().saturating_mul(b.len()) <= 4_000_000 {
+        let w = b.len() + 1;
+        let mut t = vec![0u32; (a.len() + 1) * w];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                t[i * w + j] = if a[i].0 == b[j].0 {
+                    t[(i + 1) * w + j + 1] + 1
+                } else {
+                    t[(i + 1) * w + j].max(t[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i].0 == b[j].0 {
+                matched[pre + j] = Some(pre + i);
+                i += 1;
+                j += 1;
+            } else if t[(i + 1) * w + j] >= t[i * w + j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    // A matched line keeps its ending; others look at the nearest matched lines.
+    let ending_of = |k: Option<usize>| k.map(|k| orig[k].1).filter(|e| !e.is_empty());
+    let mut prev: Vec<Option<&str>> = vec![None; upd.len()];
+    let mut last = None;
+    for (k, m) in matched.iter().enumerate() {
+        prev[k] = last;
+        if m.is_some() {
+            last = ending_of(*m);
+        }
+    }
+    let mut endings: Vec<&str> = vec![""; upd.len()];
+    let mut next = None;
+    for k in (0..upd.len()).rev() {
+        endings[k] = match (ending_of(matched[k]), prev[k], next) {
+            (Some(e), _, _) => e,
+            (None, Some(p), Some(n)) if p == n => p,
+            _ => majority,
+        };
+        if matched[k].is_some() {
+            next = ending_of(matched[k]);
+        }
+    }
+    let mut out = String::with_capacity(updated.len() + updated.len() / 16);
+    for (k, (content, newline)) in upd.iter().enumerate() {
+        out.push_str(content);
+        if *newline {
+            out.push_str(endings[k]);
+        }
+    }
+    out
 }
 
 /// Fallback when `old_string` doesn't match exactly (GRAFT-0086, after OpenCode's
@@ -685,6 +778,29 @@ mod tests {
         let edit = "<<<<<<< SEARCH\nb\n=======\nc\n>>>>>>> REPLACE";
         assert!(!f.run(&Edit, json!({"path": "w.txt", "edit": edit})).is_error);
         assert_eq!(f.read("w.txt"), "a\r\nc\r\n");
+    }
+
+    // GRAFT-0112: a mixed CRLF/LF file keeps each untouched line's own ending.
+    #[test]
+    fn edit_keeps_each_lines_ending_in_mixed_files() {
+        let f = Fixture::new("mixed-eol");
+        f.file("m.txt", "a\r\nb\nc\r\nd\r\ne\n");
+        let edit = "<<<<<<< SEARCH\nc\n=======\nC\nC2\n>>>>>>> REPLACE";
+        assert!(!f.run(&Edit, json!({"path": "m.txt", "edit": edit})).is_error);
+        // The neighbours disagree (LF above, CRLF below): new lines take the majority, CRLF.
+        assert_eq!(f.read("m.txt"), "a\r\nb\nC\r\nC2\r\nd\r\ne\n");
+        // Inserted between two LF lines: LF. Edits far apart leave the lines between intact.
+        f.file("n.txt", "1\r\n2\n3\n4\r\n5\r\n6\n");
+        let edits = json!([
+            {"old_string": "2\n3", "new_string": "2\nnew\n3"},
+            {"old_string": "5", "new_string": "five"}
+        ]);
+        assert!(!f.run(&Edit, json!({"path": "n.txt", "edits": edits})).is_error);
+        assert_eq!(f.read("n.txt"), "1\r\n2\nnew\n3\n4\r\nfive\r\n6\n");
+        // A file without a final newline stays that way.
+        f.file("o.txt", "x\ny\r\nz");
+        assert!(!f.run(&Edit, json!({"path": "o.txt", "old_string": "z", "new_string": "zz"})).is_error);
+        assert_eq!(f.read("o.txt"), "x\ny\r\nzz");
     }
 
     #[test]
