@@ -818,7 +818,7 @@ impl<'a> Agent<'a> {
                         message: "the request is too large for the model's context window; compacting and retrying"
                             .into(),
                     });
-                    if self.compact(session, task, &system, &specs, &mut usage, emit, depth) {
+                    if self.compact(session, task, &system, &specs, &mut usage, emit, depth, "overflow") {
                         continue;
                     }
                     let reason = format!("{e} (and compacting the context failed)");
@@ -1148,7 +1148,7 @@ impl<'a> Agent<'a> {
                 // Compaction thrash breaker (GRAFT-0119, after Claude Code): a context that
                 // is still full right after compacting, or compaction failing twice in a
                 // row, would cost a model call every turn for nothing.
-                if self.compact(session, task, &system, &specs, &mut usage, emit, depth) {
+                if self.compact(session, task, &system, &specs, &mut usage, emit, depth, "threshold") {
                     failed_compactions = 0;
                     back_to_back = if last_compaction == Some(turn - 1) { back_to_back + 1 } else { 0 };
                     last_compaction = Some(turn);
@@ -1236,7 +1236,7 @@ impl<'a> Agent<'a> {
         let before = session.compactions;
         let mut usage = Usage::default();
         let tools = self.specs(0, None);
-        self.compact(session, &task, &self.system_prompt(), &tools, &mut usage, emit, 0);
+        self.compact(session, &task, &self.system_prompt(), &tools, &mut usage, emit, 0, "manual");
         session.compactions > before
     }
 
@@ -1259,6 +1259,7 @@ impl<'a> Agent<'a> {
         usage: &mut Usage,
         emit: &mut dyn FnMut(&Event),
         depth: u32,
+        reason: &str,
     ) -> bool {
         // Summarise with the model that produced this history (review fix).
         let (provider, model) = self.backend(depth);
@@ -1321,6 +1322,7 @@ impl<'a> Agent<'a> {
                 return false;
             }
         };
+        let tokens_before = crate::context::view_tokens(&session.messages, &session.elided_outputs) as u64;
         let old = std::mem::take(&mut session.messages);
         session.elided_outputs.clear();
         session.archived_messages += old.len();
@@ -1330,6 +1332,13 @@ impl<'a> Agent<'a> {
              Continue the task from where you left off."
         )));
         emit(&Event::Warning { message: format!("context compacted ({} messages summarised)", old.len()) });
+        // A typed event too, so clients and evals need not match the warning (GRAFT-0154).
+        emit(&Event::ContextCompacted {
+            reason: reason.to_string(),
+            messages: old.len() as u64,
+            tokens_before,
+            tokens_after: crate::context::view_tokens(&session.messages, &session.elided_outputs) as u64,
+        });
         self.save(session, emit);
         true
     }

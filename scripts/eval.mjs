@@ -186,6 +186,10 @@ function parseEvents(stdout) {
     warnings: 0, bad_lines: 0, tools: {},
   };
   const toolOf = new Map();
+  // Compactions come from `context_compacted` events (GRAFT-0154); binaries older
+  // than that only print the warning, so its text is the fallback.
+  let compactedEvents = 0;
+  let compactedWarnings = 0;
   for (const line of stdout.split("\n")) {
     if (!line.trim()) continue;
     let e;
@@ -215,7 +219,10 @@ function parseEvents(stdout) {
         break;
       case "warning":
         m.warnings++;
-        if (/^context compacted/.test(e.message ?? "")) m.compactions++;
+        if (/^context compacted/.test(e.message ?? "")) compactedWarnings++;
+        break;
+      case "context_compacted":
+        compactedEvents++;
         break;
       case "session_finished":
         Object.assign(m, {
@@ -225,6 +232,7 @@ function parseEvents(stdout) {
         break;
     }
   }
+  m.compactions = compactedEvents || compactedWarnings;
   return m;
 }
 

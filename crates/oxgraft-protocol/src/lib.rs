@@ -92,6 +92,20 @@ pub enum Event {
     FilesChanged {
         files: Vec<String>,
     },
+    /// The history was replaced by a handover summary (GRAFT-0154). `reason` is
+    /// `threshold` (the context passed 80% of the window), `overflow` (the
+    /// provider rejected the request as too large) or `manual` (`/compact`);
+    /// `messages` were summarised; token counts are estimates of the request's
+    /// history before and after. A `warning` is emitted as well.
+    ContextCompacted {
+        reason: String,
+        #[serde(default)]
+        messages: u64,
+        #[serde(default)]
+        tokens_before: u64,
+        #[serde(default)]
+        tokens_after: u64,
+    },
     SessionFinished {
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,6 +173,12 @@ mod tests {
             Event::TextDelta { text: "par".into() },
             Event::TurnStarted { turn: 1 },
             Event::FilesChanged { files: vec!["src/a.rs".into()] },
+            Event::ContextCompacted {
+                reason: "threshold".into(),
+                messages: 12,
+                tokens_before: 9000,
+                tokens_after: 400,
+            },
             Event::SessionFinished {
                 ok: true,
                 reason: None,

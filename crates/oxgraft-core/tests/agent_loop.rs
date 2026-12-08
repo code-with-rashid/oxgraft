@@ -479,6 +479,14 @@ fn compacts_context_and_continues() {
     assert!(session.messages[0].text().contains("SUMMARY: listed the workspace"));
     assert!(session.messages[0].text().starts_with("task"));
     assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("compacted"))));
+    // GRAFT-0154 (SPEC-0006 AC5): a typed event as well.
+    let compacted: Vec<_> = events.iter().filter(|e| matches!(e, Event::ContextCompacted { .. })).collect();
+    assert_eq!(compacted.len(), 1);
+    let Event::ContextCompacted { reason, messages, tokens_before, tokens_after } = compacted[0] else { panic!() };
+    assert_eq!(reason, "threshold");
+    assert!(*messages >= 3, "{messages}");
+    // Estimates; this history is tiny, so the summary message is larger than it.
+    assert!(*tokens_before > 0 && *tokens_after > 0, "{tokens_before} -> {tokens_after}");
 }
 
 #[test]
@@ -983,7 +991,10 @@ fn sessions_compact_on_request() {
     let mut session = Session::new("mock", "test", &ws.0);
     assert!(!agent.compact_session(&mut session, &mut |_| {}), "empty session: nothing to compact");
     agent.run(&mut session, "a question", &mut |_| {});
-    assert!(agent.compact_session(&mut session, &mut |_| {}));
+    let mut events = Vec::new();
+    assert!(agent.compact_session(&mut session, &mut |e| events.push(e.clone())));
+    // GRAFT-0154: the event names the reason.
+    assert!(events.iter().any(|e| matches!(e, Event::ContextCompacted { reason, .. } if reason == "manual")));
     assert_eq!(session.compactions, 1);
     assert_eq!(session.messages.len(), 1);
     assert!(session.messages[0].text().contains("Summary: the user asked"));
@@ -1159,6 +1170,7 @@ fn context_overflow_compacts_and_retries_once() {
     assert_eq!(status, Status::Done, "{events:?}");
     assert_eq!(session.compactions, 1);
     assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("too large"))));
+    assert!(events.iter().any(|e| matches!(e, Event::ContextCompacted { reason, .. } if reason == "overflow")));
 
     let ws = Ws::new("overflow-twice");
     let (status, _, _) = run_with(

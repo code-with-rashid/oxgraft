@@ -54,6 +54,7 @@ sequenceDiagram
 | `tool_result` | `id`, `ok`, `output`, `error_kind` | what the model will see; `error_kind` names why a failed call failed, when known: `no_match`, `ambiguous_match`, `malformed_edit`, `stale_file`, `not_read`, `non_utf8`, `no_change`, `denied`, `unknown_tool`, `loop_guard` (omitted otherwise; more kinds may be added) |
 | `retrying` | `attempt`, `wait_ms`, `message` | a provider error is being retried |
 | `warning` | `message` | anything worth knowing (ignored settings, compaction, repairs) |
+| `context_compacted` | `reason`, `messages`, `tokens_before`, `tokens_after` | the history was replaced by a handover summary; `reason` is `threshold` (context past 80% of the window), `overflow` (the provider said the request was too large) or `manual` (`/compact`); token counts are estimates of the history before and after. A `warning` is still emitted too |
 | `files_changed` | `files` | files the run changed, from its checkpoints |
 | `session_finished` | `ok`, `reason`, `turns`, `input_tokens`, `output_tokens`, `cached_input_tokens` (part of `input_tokens` read from the provider's prompt cache; omitted when 0) | always last |
 

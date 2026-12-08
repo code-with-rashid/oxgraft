@@ -20,7 +20,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   input + output tokens exceed it.
 - **AC5** When a turn's context exceeds 80% of `context_window`, the model writes
   a handover summary and the session continues from task + summary; history is
-  never edited in place.
+  never edited in place. Every successful compaction emits a
+  `context_compacted` event with its `reason` (`threshold`, `overflow` or
+  `manual`), the number of messages summarised and estimated history tokens
+  before and after, besides the `warning` (GRAFT-0154).
 - **AC6** Under `ordered_rules`, shell commands that download and execute code,
   delete recursively with force, write to raw disks, format filesystems, or use
   sudo are never auto-allowed by a rule or by an earlier "always" answer; each
