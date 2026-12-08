@@ -946,10 +946,20 @@ fn classify_answer(lower: &str, original: &str) -> Option<Answer> {
     (lower.chars().count() > 3).then(|| Answer::NoWith(original.to_string()))
 }
 
-/// Model-supplied text shown in a prompt: control characters (escape sequences,
-/// carriage returns) are made visible so they can't repaint the screen.
+/// One line of model-supplied text shown in a prompt or a diff: control, bidi
+/// and invisible characters are escaped (GRAFT-0130), so they can't repaint
+/// the screen or reorder what is shown; tabs become spaces.
 fn printable(line: &str) -> String {
-    line.chars().map(|c| if c.is_control() && c != '\t' { '?' } else { c }).collect()
+    render::escape_for_display(&line.replace('\t', "    "))
+}
+
+/// What an approval prompt names (GRAFT-0130): the resource, escaped.
+fn approval_detail(tool: &str, action: &Action, input: &Value) -> String {
+    let resource = render::escape_for_display(&action.resource);
+    match tool {
+        "write" => format!("{resource} ({} bytes)", input["content"].as_str().map_or(0, str::len)),
+        _ => resource,
+    }
 }
 
 /// Preview of an edit or write for the approval prompt: SEARCH/REPLACE or patch
@@ -1631,10 +1641,8 @@ struct TerminalApprover;
 
 impl Approver for TerminalApprover {
     fn approve(&self, tool: &str, action: &Action, input: &Value) -> Answer {
-        let detail = match tool {
-            "write" => format!("{} ({} bytes)", action.resource, input["content"].as_str().map_or(0, str::len)),
-            _ => action.resource.clone(),
-        };
+        let detail = approval_detail(tool, action, input);
+        let shown = render::escape_for_display(tool);
         // Show what will change before asking (GRAFT-0029, as Cline and Claude Code do).
         for line in preview_lines(tool, input, 40) {
             eprintln!("    │ {}", printable(&line));
@@ -1646,7 +1654,7 @@ impl Approver for TerminalApprover {
         }
         loop {
             if risk.is_some() {
-                eprint!("  allow {tool}: {detail}? [y]es / [n]o, or say what to do instead: ");
+                eprint!("  allow {shown}: {detail}? [y]es / [n]o, or say what to do instead: ");
             } else {
                 let scope = match tool {
                     "bash" => {
@@ -1655,17 +1663,19 @@ impl Approver for TerminalApprover {
                             "this exact command".to_string()
                         } else {
                             keys.iter()
-                                .map(|k| format!("`{}`", k.trim_start_matches("bash:")))
+                                .map(|k| format!("`{}`", render::escape_for_display(k.trim_start_matches("bash:"))))
                                 .collect::<Vec<_>>()
                                 .join(" + ")
                         }
                     }
                     "web_fetch" => oxgraft_core::agent::always_keys(tool, &action.resource)
                         .first()
-                        .map_or("this URL".to_string(), |k| k.trim_start_matches("web_fetch:").to_string()),
-                    _ => format!("all {tool}"),
+                        .map_or("this URL".to_string(), |k| {
+                            render::escape_for_display(k.trim_start_matches("web_fetch:"))
+                        }),
+                    _ => format!("all {shown}"),
                 };
-                eprint!("  allow {tool}: {detail}? [y]es / [n]o / [a]lways for {scope}, or say what to do instead: ");
+                eprint!("  allow {shown}: {detail}? [y]es / [n]o / [a]lways for {scope}, or say what to do instead: ");
             }
             let _ = std::io::stderr().flush();
             let mut answer = String::new();
@@ -1973,7 +1983,11 @@ mod input_tests {
         assert_eq!(a("nope"), Some(Answer::No));
         assert_eq!(a("use the read tool"), Some(Answer::NoWith("use the read tool".into())));
         assert_eq!(a("xy"), None);
-        assert_eq!(super::printable("a\x1b[2Jb\rc"), "a?[2Jb?c");
+        assert_eq!(super::printable("a\x1b[2Jb\rc\td"), r"a\x1b[2Jb\x0dc    d");
+        assert_eq!(super::printable("x\u{202e}y\u{200b}"), r"x\u{202e}y\u{200b}");
+        let action = super::Action { tool: "write".into(), resource: "a\u{202e}b.txt".into() };
+        let input = serde_json::json!({"content": "xyz"});
+        assert_eq!(super::approval_detail("write", &action, &input), r"a\u{202e}b.txt (3 bytes)");
     }
 
     #[test]

@@ -1246,3 +1246,36 @@ fn sigterm_stops_background_commands() {
     assert!(gone, "background sleep {bg} outlived oxgraft");
     assert_eq!(status.code(), Some(143));
 }
+
+// GRAFT-0130: the approval prompt shows control, bidi and invisible characters
+// escaped, so a command can't repaint or reorder what the user approves.
+#[test]
+fn approval_prompt_escapes_hidden_characters() {
+    use std::io::Write as _;
+    let ws = Ws::new("approval-escape");
+    let command = "echo safe\r\u{1b}[2Kecho \u{202e}live\u{200b}";
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": command}}]},
+        {"text": "done"}
+    ]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["chat", "--model", &model])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"go\nn\n/exit\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("allow bash:"), "{err}");
+    for raw in ["\r", "\u{1b}[2K", "\u{202e}", "\u{200b}"] {
+        assert!(!err.contains(raw), "{raw:?} reached the terminal:\n{err}");
+    }
+    assert!(err.contains(r"echo safe\x0d\x1b[2Kecho \u{202e}live\u{200b}"), "{err}");
+}

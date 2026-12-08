@@ -49,14 +49,48 @@ pub fn plain(text: &str) -> String {
             }
             '\n' | '\t' => out.push(c),
             c if c.is_control() => {}
+            // Bidi overrides could reorder what the reader sees (GRAFT-0130);
+            // zero-width joiners stay, as emoji sequences need them.
+            c if is_bidi_control(c) => out.push_str(&format!("\\u{{{:04x}}}", c as u32)),
             c => out.push(c),
         }
     }
     out
 }
 
+/// Whether `c` is a bidirectional control (embedding, override, isolate or
+/// mark), which can make text display in a different order than it runs.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}')
+}
+
+/// Whether `c` is invisible: zero-width and formatting characters, the soft
+/// hyphen, the byte order mark, and line/paragraph separators.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{ad}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Model-supplied text shown for the user to judge, e.g. a command in an
+/// approval prompt (GRAFT-0130, after Kilo Code's escaped approval display):
+/// C0 and C1 controls, DEL, bidi controls and invisible characters are shown
+/// escaped (`\x1b`, `\u{202e}`), so the text can't repaint the screen, hide
+/// part of itself or display in another order than it runs.
+pub fn escape_for_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.push_str(&format!("\\x{:02x}", c as u32));
+        } else if is_bidi_control(c) || is_invisible(c) {
+            out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn one_line(s: &str, max: usize) -> String {
-    let cleaned = plain(s);
+    let cleaned = escape_for_display(&plain(s).replace('\t', " "));
     let line = cleaned.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
     if line.chars().count() > max {
         format!("{}…", line.chars().take(max).collect::<String>())
@@ -106,7 +140,7 @@ impl Human {
                     .iter()
                     .find_map(|k| input.get(k).and_then(|v| v.as_str()))
                     .unwrap_or("");
-                eprintln!("  → {tool} {}", one_line(arg, 100));
+                eprintln!("  → {} {}", escape_for_display(tool), one_line(arg, 100));
                 self.tools.insert(id.clone(), tool.clone());
             }
             Event::ToolResult { ok, output, .. } => {
@@ -220,6 +254,31 @@ pub fn strategies(json: bool) -> Result<(), String> {
 mod tests {
     use super::failure_hint;
 
+    // GRAFT-0130
+    #[test]
+    fn hidden_characters_are_escaped_for_display() {
+        use super::escape_for_display as e;
+        let cases = [
+            ("ls -la", "ls -la"),
+            ("echo safe\r\u{1b}[2Kecho evil", r"echo safe\x0d\x1b[2Kecho evil"),
+            ("a\tb\nc\u{0}d\u{7f}", r"a\x09b\x0ac\x00d\x7f"),
+            ("c1\u{85}\u{9b}", r"c1\x85\x9b"),
+            ("rm \u{202e}fdp.exe", r"rm \u{202e}fdp.exe"),
+            ("\u{202a}\u{202b}\u{202c}\u{202d}", r"\u{202a}\u{202b}\u{202c}\u{202d}"),
+            ("\u{2066}\u{2067}\u{2068}\u{2069}", r"\u{2066}\u{2067}\u{2068}\u{2069}"),
+            ("\u{200e}\u{200f}\u{61c}", r"\u{200e}\u{200f}\u{061c}"),
+            ("z\u{200b}\u{200c}\u{200d}w", r"z\u{200b}\u{200c}\u{200d}w"),
+            ("\u{2060}\u{2061}\u{2062}\u{2063}\u{2064}", r"\u{2060}\u{2061}\u{2062}\u{2063}\u{2064}"),
+            ("\u{feff}soft\u{ad}hy", r"\u{feff}soft\u{00ad}hy"),
+            ("l\u{2028}p\u{2029}", r"l\u{2028}p\u{2029}"),
+            ("café 日本 ✓", "café 日本 ✓"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(e(input), want, "{input:?}");
+        }
+        assert_eq!(super::one_line("run \u{202e}x\u{1b}[31m", 100), r"run \u{202e}x");
+    }
+
     #[test]
     fn terminal_controls_are_stripped() {
         use super::plain;
@@ -228,6 +287,7 @@ mod tests {
         assert_eq!(plain("x\u{1b}]8;;http://e\u{1b}\\link\u{1b}]8;;\u{1b}\\y"), "xlinky");
         assert_eq!(plain("over\rwrite\u{8}\u{7}"), "overwrite");
         assert_eq!(plain("keep\n\tlines"), "keep\n\tlines");
+        assert_eq!(plain("a\u{202e}b\u{200d}c"), "a\\u{202e}b\u{200d}c");
     }
 
     #[test]
