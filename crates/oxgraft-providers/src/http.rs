@@ -129,12 +129,13 @@ fn send(
     match request.send_json(body) {
         Ok(response) => Ok(response),
         Err(ureq::Error::Status(code, response)) => {
-            let retry_after_ms = response.header("retry-after").and_then(|v| retry_after_ms(v, now_secs()));
+            let header_retry_ms = response.header("retry-after").and_then(|v| retry_after_ms(v, now_secs()));
             let should_retry = response.header("x-should-retry").map(|v| v.trim().to_ascii_lowercase());
             let text = response.into_string().unwrap_or_default();
+            let retry_after_ms = header_retry_ms.or_else(|| google_retry_delay_ms(&text));
             let mut kind = classify(code);
             // Out of quota or credit: waiting won't help (GRAFT-0156, after Codewhale).
-            if kind == ErrorKind::Transient && is_billing_error(provider, &text) {
+            if kind == ErrorKind::Transient && is_billing_error(provider, &text, retry_after_ms.is_some()) {
                 return Err(ProviderError {
                     provider: provider.into(),
                     kind: ErrorKind::BadRequest,
@@ -173,7 +174,11 @@ fn send(
 /// A rate-limit response that is really about quota or billing. OpenAI marks it
 /// `insufficient_quota`; other providers (DashScope among the compatible ones) use
 /// that code for ordinary rate limits, so elsewhere only billing wording counts.
-pub(crate) fn is_billing_error(provider: &str, body: &str) -> bool {
+/// A response that says when to retry (`Retry-After`, or Google's `RetryInfo`
+/// in the body: `retry_hint`) is a rate limit whatever its wording: Gemini's
+/// ordinary per-minute 429 says "exceeded your current quota … billing
+/// details" (C3 review fix), so for `gemini` those phrases don't count at all.
+pub(crate) fn is_billing_error(provider: &str, body: &str, retry_hint: bool) -> bool {
     let lower = body.to_ascii_lowercase();
     let code = serde_json::from_str::<Value>(body).ok().and_then(|v| {
         ["/error/code", "/error/type", "/code", "/type"]
@@ -183,17 +188,35 @@ pub(crate) fn is_billing_error(provider: &str, body: &str) -> bool {
     if provider == "openai" && code.as_deref() == Some("insufficient_quota") {
         return true;
     }
+    if retry_hint {
+        return false;
+    }
+    // Wording that Gemini also uses for plain rate limits.
+    const QUOTA: &[&str] = &["exceeded your current quota", "check your plan and billing", "billing details"];
     const BILLING: &[&str] = &[
-        "exceeded your current quota",
-        "check your plan and billing",
-        "billing details",
         "insufficient balance",
         "insufficient credit",
         "credit balance is too low",
         "payment required",
         "out of credits",
     ];
-    BILLING.iter().any(|p| lower.contains(p))
+    BILLING.iter().any(|p| lower.contains(p)) || (provider != "gemini" && QUOTA.iter().any(|p| lower.contains(p)))
+}
+
+/// The retry delay in a Google error body (`google.rpc.RetryInfo`, e.g.
+/// `"retryDelay": "36s"`), as milliseconds. The body may be an object or a
+/// one-element array; the field is looked for anywhere in it.
+pub(crate) fn google_retry_delay_ms(body: &str) -> Option<u64> {
+    fn find(v: &Value) -> Option<&str> {
+        match v {
+            Value::Object(map) => map.get("retryDelay").and_then(Value::as_str).or_else(|| map.values().find_map(find)),
+            Value::Array(items) => items.iter().find_map(find),
+            _ => None,
+        }
+    }
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    let secs: f64 = find(&value)?.trim().strip_suffix('s')?.parse().ok()?;
+    (secs.is_finite() && secs >= 0.0).then(|| (secs.min(1e9) * 1000.0) as u64)
 }
 
 /// Seconds since the Unix epoch.
@@ -343,12 +366,31 @@ mod tests {
     #[test]
     fn billing_errors_are_recognised() {
         let quota = r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#;
-        assert!(super::is_billing_error("openai", quota));
-        assert!(super::is_billing_error("compatible", quota), "the wording alone counts");
+        assert!(super::is_billing_error("openai", quota, false));
+        assert!(super::is_billing_error("openai", quota, true), "OpenAI's code fails fast even with a delay");
+        assert!(super::is_billing_error("compatible", quota, false), "the wording alone counts");
         let dashscope = r#"{"code":"insufficient_quota","message":"Requests rate limit exceeded"}"#;
-        assert!(!super::is_billing_error("compatible", dashscope));
-        assert!(super::is_billing_error("openai", dashscope));
-        assert!(!super::is_billing_error("openai", r#"{"error":{"message":"Rate limit reached for requests"}}"#));
-        assert!(super::is_billing_error("openrouter", "Payment Required: out of credits"));
+        assert!(!super::is_billing_error("compatible", dashscope, false));
+        assert!(super::is_billing_error("openai", dashscope, false));
+        let rate = r#"{"error":{"message":"Rate limit reached for requests"}}"#;
+        assert!(!super::is_billing_error("openai", rate, false));
+        assert!(super::is_billing_error("openrouter", "Payment Required: out of credits", false));
+    }
+
+    // C3 review fix (iteration 235): Gemini's ordinary per-minute 429 uses
+    // quota and billing wording but carries a retry delay; it is retried.
+    #[test]
+    fn gemini_rate_limits_with_quota_wording_are_retried() {
+        let gemini = r#"[{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"36s"}]}}]"#;
+        assert_eq!(super::google_retry_delay_ms(gemini), Some(36_000));
+        assert_eq!(super::google_retry_delay_ms(r#"{"error":{"details":[{"retryDelay":"1.5s"}]}}"#), Some(1_500));
+        assert_eq!(super::google_retry_delay_ms(r#"{"error":{"details":[{"retryDelay":"soon"}]}}"#), None);
+        assert_eq!(super::google_retry_delay_ms("not json"), None);
+        assert!(!super::is_billing_error("gemini", gemini, true));
+        assert!(!super::is_billing_error("compatible", gemini, true), "a retry delay means a rate limit");
+        // Without a delay, the quota wording alone no longer fails a Gemini call fast...
+        assert!(!super::is_billing_error("gemini", "You exceeded your current quota. See billing details.", false));
+        // ...but real billing wording still does.
+        assert!(super::is_billing_error("gemini", "Payment required: insufficient credit", false));
     }
 }

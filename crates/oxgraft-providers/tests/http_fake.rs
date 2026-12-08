@@ -254,3 +254,16 @@ fn quota_errors_fail_fast_and_http_date_retry_after_is_read() {
     assert_eq!(err.kind, ErrorKind::Transient);
     assert!(err.retry_after_ms.is_some_and(|ms| ms > 3_600_000), "{:?}", err.retry_after_ms);
 }
+
+// C3 review fix (iteration 235): Gemini's per-minute 429 ("exceeded your
+// current quota … billing details", with a RetryInfo delay) stays a retried
+// rate limit, and the delay from the body is used.
+#[test]
+fn gemini_rate_limits_are_retried_with_the_body_delay() {
+    let body = r#"[{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"36s"}]}}]"#;
+    let (url, _rx) = serve_once(429, "", body);
+    let preset = *PRESETS.iter().find(|p| p.id == "gemini").unwrap();
+    let err = OpenAiCompatible::new(preset, &url, Some("k".into())).complete(&req("gemini-x")).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Transient, "{err}");
+    assert_eq!(err.retry_after_ms, Some(36_000));
+}
