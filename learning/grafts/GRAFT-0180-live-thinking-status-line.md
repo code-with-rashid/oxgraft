@@ -103,3 +103,14 @@ call (or the run ends) and redraws the line after any other output printed
 meanwhile (SPEC-0004 AC44). In tests the shared line writes to a buffer
 instead of stderr (`indicator::testing`). Test: render
 `notices_before_the_reply_keep_the_thinking_line`.
+
+## Review fix (iteration 334)
+
+AC43 was tested only on the `Status` state machine, so dropping
+`indicator::prompt()` from the terminal approver would have gone unnoticed.
+The approver now reads answers through `read_answer`, which tests script;
+main `approval_prompts_hold_the_thinking_line` runs `TerminalApprover::approve`
+(with an edited command) and `approve_expansion` (with an invalid answer
+first) on a drawn line and checks that it is erased before the prompt, held
+off while every answer is read and released afterwards. Checked to fail with
+either `prompt()` call removed.

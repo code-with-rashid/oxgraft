@@ -209,6 +209,11 @@ pub mod testing {
     pub fn waiting() -> bool {
         super::STATUS.lock().unwrap_or_else(|e| e.into_inner()).since.is_some()
     }
+
+    /// Whether an approval prompt is holding the line off screen.
+    pub fn prompt_open() -> bool {
+        super::STATUS.lock().unwrap_or_else(|e| e.into_inner()).prompt_open
+    }
 }
 
 /// Show the line, counting from `since`. Callers check [`detect`] first.

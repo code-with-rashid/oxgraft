@@ -3914,3 +3914,65 @@ fn finish_checklist_answer_does_not_skip_later_finish_checks() {
     assert_eq!(run("checklist-out-of-turns", false), [Status::Done]);
     assert_eq!(run("checklist-stop-until", true), [Status::Stopped("reached max turns (4)".into())]);
 }
+
+/// Counts the requests whose history holds the pre-finish checklist.
+struct CountsChecklists {
+    inner: Mock,
+    with_checklist: std::sync::atomic::AtomicUsize,
+}
+
+impl oxgraft_seams::Provider for CountsChecklists {
+    fn id(&self) -> &str {
+        "mock"
+    }
+
+    fn complete(
+        &self,
+        req: &oxgraft_seams::CompletionRequest,
+    ) -> Result<oxgraft_seams::Completion, oxgraft_seams::ProviderError> {
+        if req.messages.iter().any(|m| m.text().contains("Before you finish")) {
+            self.with_checklist.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner.complete(req)
+    }
+}
+
+// SPEC-0003 AC83 (review fix M4, iteration 334): the checklist is never sent
+// to a subagent, even a writing one that changed files; the parent, which
+// changed files too, gets it once.
+#[test]
+fn finish_checklist_is_never_sent_to_subagents() {
+    let Some(ws) = git_ws("checklist-writer") else { return };
+    if let Err(e) = oxgraft_tools::sandbox_check(&ws.0) {
+        eprintln!("skipping: {e}");
+        return;
+    }
+    let script = json!({"turns": [
+        {"tool_calls": [
+            {"name": "write", "input": {"path": "p.txt", "content": "parent\n"}},
+            {"name": "task", "input": {"description": "add b", "prompt": "add b.txt", "isolation": "worktree"}}
+        ]},
+        {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "bee\n"}}]},
+        {"text": "REPORT: wrote b.txt"},
+        {"text": "Done."},
+        {"text": "Checked."}
+    ]});
+    let provider =
+        CountsChecklists { inner: Mock::new(serde_json::from_value(script).unwrap()), with_checklist: 0.into() };
+    let toolkit = toolkit_with("ordered_rules", "workspace_write");
+    let person = Person(Default::default());
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.writing_subagents = true;
+    checklist_on(&mut config);
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &person, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done, "{events:?}");
+    assert_eq!(outcome.final_text, "Checked.");
+    let report = tool_results(&events).into_iter().find(|(_, o)| o.contains("REPORT")).expect("report");
+    assert!(report.1.contains("b.txt"), "the subagent changed files: {}", report.1);
+    assert_eq!(checklists(&events), ["built_in"], "the parent's only");
+    assert_eq!(provider.with_checklist.into_inner(), 1, "only the parent's answer after it");
+}

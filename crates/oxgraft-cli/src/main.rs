@@ -2301,6 +2301,30 @@ impl Approver for Unattended {
 
 struct TerminalApprover;
 
+/// Read one answer to an approval prompt from stdin; 0 at end of input.
+#[cfg(not(test))]
+fn read_answer(line: &mut String) -> usize {
+    std::io::stdin().lock().read_line(line).unwrap_or(0)
+}
+
+// Tests answer from a script and record whether the "thinking" line was held
+// off screen while each answer was read (SPEC-0004 AC43).
+#[cfg(test)]
+thread_local! {
+    static ANSWERS: std::cell::RefCell<Vec<(&'static str, Option<bool>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn read_answer(line: &mut String) -> usize {
+    ANSWERS.with_borrow_mut(|answers| {
+        let Some(next) = answers.iter_mut().find(|(_, open)| open.is_none()) else { return 0 };
+        next.1 = Some(indicator::testing::prompt_open());
+        line.push_str(next.0);
+        line.push('\n');
+        line.len()
+    })
+}
+
 /// The sandbox expansion prompt (GRAFT-0178): what was refused, exactly what
 /// would be allowed (escaped like every prompt), and the scope.
 fn expansion_prompt(request: &oxgraft_core::sandbox_expansion::Request) -> (String, String) {
@@ -2341,7 +2365,7 @@ impl Approver for TerminalApprover {
             eprint!("  re-run it with {what}? [y]es, this command only / [a]lways for this session / [n]o: ");
             let _ = std::io::stderr().flush();
             let mut answer = String::new();
-            if std::io::stdin().lock().read_line(&mut answer).unwrap_or(0) == 0 {
+            if read_answer(&mut answer) == 0 {
                 return Expand::No;
             }
             match answer.trim().to_ascii_lowercase().as_str() {
@@ -2408,7 +2432,7 @@ impl Approver for TerminalApprover {
             }
             let _ = std::io::stderr().flush();
             let mut answer = String::new();
-            if std::io::stdin().lock().read_line(&mut answer).unwrap_or(0) == 0 {
+            if read_answer(&mut answer) == 0 {
                 return Answer::No;
             }
             match answer.trim().to_ascii_lowercase().as_str() {
@@ -2420,7 +2444,7 @@ impl Approver for TerminalApprover {
                     eprint!("    run instead (empty to go back): ");
                     let _ = std::io::stderr().flush();
                     let mut line = String::new();
-                    if std::io::stdin().lock().read_line(&mut line).unwrap_or(0) == 0 {
+                    if read_answer(&mut line) == 0 {
                         return Answer::No;
                     }
                     match line.trim() {
@@ -2825,5 +2849,53 @@ mod expansion_prompt_tests {
         let host = |h: &str| expansion_prompt(&Request { grant: Grant::Host(h.into()), ..request.clone() }).1;
         assert_eq!(host("registry.corp:8443"), "network access to registry.corp:8443 through the sandbox proxy");
         assert!(host("pypi.org").contains("pypi.org through the sandbox proxy (HTTPS on port 443"));
+    }
+}
+
+#[cfg(test)]
+mod approval_indicator_tests {
+    use super::*;
+    use oxgraft_core::sandbox_expansion::{Answer as Expand, Grant, Request};
+
+    fn answers(script: &[&'static str]) {
+        ANSWERS.with_borrow_mut(|a| *a = script.iter().map(|s| (*s, None)).collect());
+    }
+
+    /// Whether the line was held off screen while each answer was read.
+    fn held() -> Vec<bool> {
+        ANSWERS.with_borrow(|a| a.iter().filter_map(|(_, open)| *open).collect())
+    }
+
+    // SPEC-0004 AC43 (review fix M4, iteration 334): through the terminal
+    // approver itself: a line on screen is erased before the prompt is
+    // printed, stays off while each answer (an edited command included) is
+    // read, and the hold ends once the prompt is answered.
+    #[test]
+    fn approval_prompts_hold_the_thinking_line() {
+        let _serial = indicator::testing::serial();
+        let since = std::time::Instant::now();
+        indicator::start(indicator::Style::Plain, since);
+        assert!(indicator::testing::take().contains("thinking…"));
+
+        let action = Action { tool: "bash".into(), resource: "ls".into() };
+        answers(&["e", "ls -la"]);
+        let answer = TerminalApprover.approve("bash", &action, &serde_json::json!({"command": "ls"}));
+        assert_eq!(answer, Answer::Edit("ls -la".into()));
+        assert_eq!(held(), [true, true]);
+        let out = indicator::testing::take();
+        assert!(out.starts_with(indicator::ERASE) && !out.contains("thinking…"), "{out:?}");
+        assert!(!indicator::testing::prompt_open(), "released once answered");
+
+        indicator::start(indicator::Style::Plain, since);
+        indicator::testing::take();
+        let request =
+            Request { command: "touch /opt/x".into(), denied: "/opt/x".into(), grant: Grant::Write("/opt".into()) };
+        answers(&["maybe", "y"]);
+        assert_eq!(TerminalApprover.approve_expansion(&request), Expand::Once);
+        assert_eq!(held(), [true, true]);
+        let out = indicator::testing::take();
+        assert!(out.starts_with(indicator::ERASE) && !out.contains("thinking…"), "{out:?}");
+        assert!(!indicator::testing::prompt_open());
+        indicator::clear();
     }
 }

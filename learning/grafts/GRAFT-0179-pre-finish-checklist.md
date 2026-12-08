@@ -122,3 +122,11 @@ never judged by them, so the run stays stopped (AC92). Tests: agent_loop
 `finish_checklist_is_not_sent_past_the_token_budget`,
 `finish_checklist_never_turns_a_finished_answer_into_stopped`,
 `finish_checklist_answer_does_not_skip_later_finish_checks`.
+
+## Review fix (iteration 334)
+
+AC83's "never sent to subagents" had no test. Added agent_loop
+`finish_checklist_is_never_sent_to_subagents`: a writing subagent changes
+files in its worktree and finishes without the checklist, while the parent,
+which changed files too, gets it once (counted from the provider's
+requests). Checked to fail with the subagent guards removed.
