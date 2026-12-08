@@ -59,8 +59,8 @@ adaptive thinking, MCP over HTTP, web_fetch metadata guard.
 Opt-in trial: parallel read-only tool calls within a turn (`parallel_reads`, GRAFT-0173).
 Done: switching model or mode inside chat (`/model`, `/mode`).
 Done: image input (`run --image`, `@shot.png`; GRAFT-0177, ADR 0014).
-Still open (new): a live "thinking" indicator in the terminal; Bedrock and
-Vertex; images in tool results.
+Done: a live "thinking" line in the terminal (GRAFT-0180; no token count yet).
+Still open (new): Bedrock and Vertex; images in tool results.
 
 ## Docs
 
