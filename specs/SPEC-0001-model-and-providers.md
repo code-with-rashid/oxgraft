@@ -369,3 +369,8 @@ provider-neutral conversation model and a small `Provider` trait.
   refused. The access key id, secret and session token come from one file:
   the credentials file when its section has a key, else the config file;
   they are never mixed across the files.
+- **AC98** (review fix 353, amends AC87 and AC90) The profile is
+  `AWS_PROFILE`, else `AWS_DEFAULT_PROFILE`, else `default`. Both set to
+  different profiles is a configuration error naming both (the AWS tools
+  disagree on which wins). A named profile in neither file is AC90's error,
+  naming the variable that named it.

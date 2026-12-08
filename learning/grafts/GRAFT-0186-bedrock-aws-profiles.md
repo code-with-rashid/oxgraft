@@ -76,8 +76,8 @@ change, so no ADR.
 - `oxgraft models` footnote and docs/usage.md "Claude on Amazon Bedrock".
 
 Not supported (refused with the export hint): SSO, `credential_process`,
-assumed roles, web identity, instance and container roles. `AWS_DEFAULT_PROFILE`
-is not read.
+assumed roles, web identity, instance and container roles.
+`AWS_DEFAULT_PROFILE` is read since review fix 353.
 
 ## Evaluation
 
@@ -106,3 +106,12 @@ unless the keys come from the credentials file. The key id, secret and token
 come from one file (the credentials file when it has a key, else the config
 file), never mixed (SPEC-0001 AC97, amends AC89). Test:
 `profiles_resolve_to_the_identity_the_aws_tools_use`.
+
+## Review fix (iteration 353)
+
+`AWS_DEFAULT_PROFILE` was ignored: with `AWS_DEFAULT_PROFILE=prod` and a
+`[default]` profile, Oxgraft signed as `default` (possibly another account)
+where the AWS tools use `prod`. It now names the profile when `AWS_PROFILE` is
+unset; both set to different profiles is a configuration error naming both,
+since botocore and the CLI docs disagree on which wins (SPEC-0001 AC98). Test:
+`aws_default_profile_is_honoured`.

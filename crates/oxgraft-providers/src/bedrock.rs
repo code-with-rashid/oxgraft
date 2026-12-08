@@ -122,7 +122,8 @@ fn profile_credentials(profile: &Profile) -> Result<Credentials, ProviderError> 
     if !profile.exists() {
         if profile.named {
             return Err(config_error(format!(
-                "AWS_PROFILE is `{}`, but no such profile is in {}",
+                "{} is `{}`, but no such profile is in {}",
+                profile.variable,
                 profile.name,
                 profile.places()
             )));
@@ -168,8 +169,8 @@ fn profile_credentials(profile: &Profile) -> Result<Credentials, ProviderError> 
 impl Bedrock {
     /// Credentials: `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key) if set,
     /// else `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`),
-    /// else the static keys of profile `AWS_PROFILE` (or `default`) in the
-    /// shared files: `AWS_SHARED_CREDENTIALS_FILE` (`~/.aws/credentials`),
+    /// else the static keys of profile `AWS_PROFILE` (else
+    /// `AWS_DEFAULT_PROFILE`, else `default`) in the shared files: `AWS_SHARED_CREDENTIALS_FILE` (`~/.aws/credentials`),
     /// then `AWS_CONFIG_FILE` (`~/.aws/config`). SSO, `credential_process`
     /// and assumed roles are refused, never run. Region: `AWS_REGION`, else
     /// `AWS_DEFAULT_REGION`, else the profile's `region` in the config file.
@@ -897,6 +898,34 @@ mod tests {
         );
         let e = home.build().unwrap_err();
         assert!(e.message.contains("has aws_secret_access_key but no aws_access_key_id"), "{}", e.message);
+    }
+
+    // Review fix 353, SPEC-0001 AC98: AWS_DEFAULT_PROFILE names the profile
+    // when AWS_PROFILE is unset, as the AWS tools read it; both set to
+    // different profiles is ambiguous and refused.
+    #[test]
+    fn aws_default_profile_is_honoured() {
+        let home = AwsHome::new(
+            "defaultprofile",
+            Some(
+                "[default]\naws_access_key_id = AKIDDEFAULT\naws_secret_access_key = defaultAcctSecret\n\
+                 [prod]\naws_access_key_id = AKIDPROD\naws_secret_access_key = prodAcctSecret\n",
+            ),
+            Some("[default]\nregion = us-east-1\n[profile prod]\nregion = eu-west-1\n"),
+        )
+        .set("AWS_DEFAULT_PROFILE", "prod");
+        assert_eq!(home.keys(), ("AKIDPROD".into(), "prodAcctSecret".into(), None, "eu-west-1".into()));
+        let home = home.set("AWS_PROFILE", "prod");
+        assert_eq!(home.keys().0, "AKIDPROD", "the same profile in both is fine");
+        let home = home.set("AWS_PROFILE", "default");
+        let e = home.build().unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Config);
+        assert!(e.message.contains("AWS_PROFILE is `default` but AWS_DEFAULT_PROFILE is `prod`"), "{}", e.message);
+        // A missing profile names the variable that chose it.
+        let home = AwsHome::new("defaultmissing", Some("[default]\naws_access_key_id = A\n"), None)
+            .set("AWS_DEFAULT_PROFILE", "stage");
+        let e = home.build().unwrap_err();
+        assert!(e.message.contains("AWS_DEFAULT_PROFILE is `stage`, but no such profile"), "{}", e.message);
     }
 
     // GRAFT-0186, SPEC-0001 AC88: comments and spacing are read as the AWS CLI

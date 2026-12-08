@@ -297,8 +297,8 @@ pub fn models() {
     }
     println!(
         "\n(*) bedrock: AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (+ AWS_SESSION_TOKEN), or a Bedrock API key in \
-         AWS_BEARER_TOKEN_BEDROCK, else the static keys of profile AWS_PROFILE (or `default`) in ~/.aws/credentials \
-         or ~/.aws/config; region from AWS_REGION or the profile. SSO and assumed roles: export them first with \
+         AWS_BEARER_TOKEN_BEDROCK, else the static keys of profile AWS_PROFILE (or AWS_DEFAULT_PROFILE, else \
+         `default`) in ~/.aws/credentials or ~/.aws/config; region from AWS_REGION or the profile. SSO and assumed roles: export them first with \
          `eval \"$(aws configure export-credentials --format env)\"`."
     );
     println!(

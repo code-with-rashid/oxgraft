@@ -100,8 +100,10 @@ pub(crate) struct Keys<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct Profile {
     pub name: String,
-    /// Named by `AWS_PROFILE` (not the implicit `default`).
+    /// Named by `AWS_PROFILE` or `AWS_DEFAULT_PROFILE` (not the implicit `default`).
     pub named: bool,
+    /// The variable that names it (`AWS_PROFILE` when none does).
+    pub variable: &'static str,
     pub credentials_path: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
     credentials: Option<Section>,
@@ -111,18 +113,31 @@ pub(crate) struct Profile {
 impl Profile {
     /// Find the files and the profile through `lookup` (the environment):
     /// `AWS_SHARED_CREDENTIALS_FILE` else `~/.aws/credentials`, `AWS_CONFIG_FILE`
-    /// else `~/.aws/config`, profile `AWS_PROFILE` else `default`. The
-    /// credentials file is read only when `with_credentials` is set.
+    /// else `~/.aws/config`, profile `AWS_PROFILE`, else `AWS_DEFAULT_PROFILE`,
+    /// else `default`. The credentials file is read only when
+    /// `with_credentials` is set.
     pub fn load(lookup: &dyn Fn(&str) -> Option<String>, with_credentials: bool) -> Result<Self, String> {
         let home = if cfg!(windows) { lookup("USERPROFILE").or_else(|| lookup("HOME")) } else { lookup("HOME") };
         let file = |var: &str, default: &str| match lookup(var) {
             Some(p) => Some(expand_home(&p, home.as_deref())),
             None => home.as_ref().map(|h| Path::new(h).join(".aws").join(default)),
         };
-        let named = lookup("AWS_PROFILE");
+        // AWS_PROFILE, else AWS_DEFAULT_PROFILE (review fix 353); the AWS tools
+        // disagree on which wins when both are set, so differing ones are refused.
+        let named = match (lookup("AWS_PROFILE"), lookup("AWS_DEFAULT_PROFILE")) {
+            (Some(p), Some(d)) if p != d => {
+                return Err(format!(
+                    "AWS_PROFILE is `{p}` but AWS_DEFAULT_PROFILE is `{d}`: unset one, or set both to the same profile"
+                ));
+            }
+            (Some(p), _) => Some((p, "AWS_PROFILE")),
+            (None, Some(d)) => Some((d, "AWS_DEFAULT_PROFILE")),
+            (None, None) => None,
+        };
         let mut profile = Profile {
-            name: named.clone().unwrap_or_else(|| "default".into()),
+            name: named.as_ref().map_or_else(|| "default".into(), |(name, _)| name.clone()),
             named: named.is_some(),
+            variable: named.map_or("AWS_PROFILE", |(_, var)| var),
             credentials_path: file("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
             config_path: file("AWS_CONFIG_FILE", "config"),
             ..Profile::default()

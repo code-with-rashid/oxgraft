@@ -65,7 +65,9 @@ oxgraft run --model bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0 "…"
   is never run; beside keys in the credentials file it is ignored, as the AWS
   tools do). Export the current credentials first:
   `eval "$(aws configure export-credentials --profile NAME --format env)"`.
-  An `AWS_PROFILE` that is in neither file is an error.
+  `AWS_DEFAULT_PROFILE` names the profile when `AWS_PROFILE` is unset (both
+  set to different profiles is an error). A named profile that is in neither
+  file is an error.
 - The region is `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the profile's
   `region` in the config file. A gateway or VPC
   endpoint goes in `ANTHROPIC_BEDROCK_BASE_URL` (or
