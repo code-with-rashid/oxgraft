@@ -1021,7 +1021,7 @@ impl<'a> Agent<'a> {
         let mut failed_compactions = 0u32;
         let mut back_to_back = 0u32;
         let mut last_compaction: Option<u32> = None;
-        let compact_at = self.effective_compact_at(&system, &specs, depth, emit);
+        let mut compact_at_warned = false;
 
         for turn in 1..=self.config.max_turns {
             if self.config.cancelled() {
@@ -1538,6 +1538,9 @@ impl<'a> Agent<'a> {
             }
 
             let context_used = completion.usage.input_tokens + completion.usage.output_tokens;
+            // Judged against the tools this turn sent, which grow during a run
+            // (deferred tools found, `recall` after a compaction; review fix 278).
+            let compact_at = self.effective_compact_at(&system, &request.tools, depth, &mut compact_at_warned, emit);
             if let Some(window) = self.config.context_window
                 && context_used > compact_at.map_or(window * 8 / 10, |cap| cap.min(window * 8 / 10))
             {
@@ -2413,16 +2416,18 @@ impl<'a> Agent<'a> {
         output
     }
 
-    /// `compact_at` (GRAFT-0168) as this run uses it. A value no compaction can
+    /// `compact_at` (GRAFT-0168) as this turn uses it. A value no compaction can
     /// get under (the system prompt and tool definitions alone, plus
     /// [`COMPACT_AT_HEADROOM`]) would compact every turn until the thrash
     /// breaker stops the run (M6 review fix), so it is ignored with one
-    /// warning and the window rule applies.
+    /// warning per run (`warned`) and the window rule applies. `specs` are the
+    /// tools the turn sent, so the floor follows tools added during the run.
     fn effective_compact_at(
         &self,
         system: &str,
         specs: &[ToolSpec],
         depth: u32,
+        warned: &mut bool,
         emit: &mut dyn FnMut(&Event),
     ) -> Option<u64> {
         let cap = self.config.compact_at?;
@@ -2433,7 +2438,7 @@ impl<'a> Agent<'a> {
         if cap >= floor {
             return Some(cap);
         }
-        if depth == 0 {
+        if depth == 0 && !std::mem::replace(warned, true) {
             emit(&Event::Warning {
                 message: format!(
                     "compact_at = {cap} is ignored: the system prompt and tool definitions alone use ~{fixed} \

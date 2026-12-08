@@ -3046,6 +3046,68 @@ sub = { type = "string", description = "Subcommand" }"#,
     assert!(asked[0].starts_with("cargo check --help") && asked[1].starts_with("cargo clean --help"), "{asked:?}");
 }
 
+/// An MCP tool whose definition alone is about 50,000 tokens.
+struct BigMcp;
+
+impl oxgraft_seams::Tool for BigMcp {
+    fn spec(&self, _: &dyn oxgraft_seams::EditFormat) -> oxgraft_seams::ToolSpec {
+        oxgraft_seams::ToolSpec {
+            name: "mcp__big__lookup".into(),
+            description: format!("Look up big things. {}", "Detail. ".repeat(25_000)),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+    fn action(&self, _: &serde_json::Value) -> oxgraft_seams::Action {
+        oxgraft_seams::Action { tool: "mcp__big__lookup".into(), resource: "big".into() }
+    }
+    fn run(&self, _: &serde_json::Value, _: &oxgraft_seams::ToolContext<'_>) -> oxgraft_seams::ToolOutput {
+        oxgraft_seams::ToolOutput::ok("found")
+    }
+}
+
+// SPEC-0006 AC70 (review fix 278): the `compact_at` floor follows the tools each
+// turn sends. A deferred MCP tool doesn't count until `tool_search` finds it,
+// so the cap applies first; once the tool is listed, the cap is below the
+// prompt and is ignored, with one warning, from then on.
+#[test]
+fn compact_at_floor_follows_the_tools_sent() {
+    let ws = Ws::new("compact-at-tools");
+    let big = "x".repeat(200_000);
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"text": big, "tool_calls": [{"name": "ls", "input": {}}]},
+        {"text": "SUMMARY: listed the workspace"},
+        {"tool_calls": [{"name": "tool_search", "input": {"query": "big lookup"}}]},
+        {"text": big, "tool_calls": [{"name": "mcp__big__lookup", "input": {}}]},
+        {"text": "done"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.defer_mcp_tools = true;
+    config.context_window = Some(1_000_000);
+    config.compact_at = Some(30_000);
+    let mut tools = oxgraft_tools::builtin();
+    tools.push(Box::new(BigMcp));
+    let mut agent = Agent::new(&toolkit, &provider, tools, &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done);
+    assert_eq!(session.compactions, 1, "the cap applied while the big tool was deferred, then not");
+    let warnings: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e, Event::Warning { message } if message.contains("compact_at")).then_some(i))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{events:?}");
+    let found =
+        events.iter().position(|e| matches!(e, Event::ToolCall { tool, .. } if tool == "mcp__big__lookup")).unwrap();
+    assert!(warnings[0] > found, "warned once the big tool was listed");
+}
+
 // SPEC-0006 AC60 (M6 review fix): a `compact_at` below the fixed prompt (system
 // prompt and tool definitions) plus headroom is ignored with one warning, and
 // the window rule applies, instead of compacting every turn.

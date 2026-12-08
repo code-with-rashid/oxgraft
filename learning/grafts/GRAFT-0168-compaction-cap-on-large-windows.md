@@ -66,3 +66,13 @@ smallest useful value, and the 80%-of-window rule applies. SPEC-0006 AC60;
 test `compact_at_below_the_prompt_size_falls_back_to_the_window_rule`
 (`compact_at_caps_the_compaction_point` and `notes_survive_compaction` now use
 a realistic cap).
+
+## Review fix (iteration 278)
+
+The floor was computed once per run from the tools known at the start: all
+tools, deferred MCP tools included (too high while they are hidden), but not
+`recall`, which appears after the first compaction (too low). It is now
+recomputed at each turn's threshold check from the tool definitions the turn
+actually sent (a JSON size estimate, cheap next to a model call), with the
+warning still given once per run. SPEC-0006 AC70; test
+`compact_at_floor_follows_the_tools_sent`.

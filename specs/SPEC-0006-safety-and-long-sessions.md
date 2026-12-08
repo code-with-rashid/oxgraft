@@ -199,3 +199,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   that can't be read (`--config-env`, `--exec-path`, an expansion) is denied
   when any shell deny rule exists. A `git` call with global options gives no
   "always" key.
+- **AC70** The floor of AC60 is judged each turn against the tool
+  definitions that turn sent, so it follows tools added or revealed during the
+  run (deferred MCP tools found with `tool_search`, `recall` after a
+  compaction): a cap is used while it is above the floor and ignored once it
+  is below it. The warning is given at most once per run.
