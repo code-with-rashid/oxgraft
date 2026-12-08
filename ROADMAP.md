@@ -57,8 +57,8 @@ instructions, failure hints, per-command and per-host "always", `--plan`,
 adaptive thinking, MCP over HTTP, web_fetch metadata guard.
 
 Opt-in trial: parallel read-only tool calls within a turn (`parallel_reads`, GRAFT-0173).
-Still open (new): a live "thinking"
-indicator in the terminal; switching model or mode inside chat; Bedrock and
+Done: switching model or mode inside chat (`/model`, `/mode`).
+Still open (new): a live "thinking" indicator in the terminal; Bedrock and
 Vertex; image input.
 
 ## Docs
@@ -77,7 +77,7 @@ Vertex; image input.
       (needs an API key; `run-evals` skill)
 - [ ] agentic-arena adapter for oxgraft (headless JSONL)
 - [ ] Evaluate GRAFT-0001, 0015, 0024 (edit formats) against baseline; record results
-- [ ] Results page on the docs site generated from graft records
+- [x] Results page on the docs site generated from graft records (iteration 219, `/learning/results/`)
 - [ ] README benchmark table: Oxgraft profiles vs donor harnesses on shared tasks
 
 ## Later
