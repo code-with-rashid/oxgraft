@@ -63,10 +63,46 @@ pub fn shell_program() -> (std::path::PathBuf, Vec<String>) {
     }
 }
 
+/// Environment variable that carries the command line to a POSIX shell on
+/// Windows (GRAFT-0143, after Pi): Git Bash, MSYS2 and Cygwin cut `-c`
+/// arguments longer than about 8 KB, so the command travels in the
+/// environment and a fixed script runs it.
+pub const COMMAND_VAR: &str = "OXGRAFT_SHELL_COMMAND";
+
+/// Reads the command, removes it from the environment (so the commands it
+/// starts don't inherit it), and runs it. The leading space keeps `eval` from
+/// reading a command that starts with `-` as an option.
+const EVAL_SCRIPT: &str =
+    "__oxgraft_command=$OXGRAFT_SHELL_COMMAND; unset OXGRAFT_SHELL_COMMAND; eval \" $__oxgraft_command\"";
+
+/// How to run `command` in `kind`: program, arguments, and an environment
+/// variable to set. With `via_env` (Windows), a POSIX shell gets the command
+/// in `COMMAND_VAR` instead of as its `-c` argument.
+fn invocation(
+    kind: &ShellKind,
+    command: &str,
+    via_env: bool,
+) -> (PathBuf, Vec<String>, Option<(&'static str, String)>) {
+    match kind {
+        ShellKind::Posix(sh) if via_env => {
+            (sh.clone(), vec!["-c".into(), EVAL_SCRIPT.into()], Some((COMMAND_VAR, command.to_string())))
+        }
+        ShellKind::Posix(sh) => (sh.clone(), vec!["-c".into(), command.to_string()], None),
+        ShellKind::PowerShell => {
+            let (program, mut args) = shell_program();
+            args.push(command.to_string());
+            (program, args, None)
+        }
+    }
+}
+
 fn shell(command: &str) -> Command {
-    let (program, args) = shell_program();
+    let (program, args, env) = invocation(&shell_kind(), command, cfg!(windows));
     let mut c = Command::new(program);
-    c.args(args).arg(command);
+    c.args(args);
+    if let Some((name, value)) = env {
+        c.env(name, value);
+    }
     c
 }
 
@@ -730,6 +766,45 @@ mod tests {
         }
         assert!(seen.contains("\nafter") && !seen.contains("before"), "{seen}");
         f.run(&crate::background::BashOutput, json!({"id": id, "kill": true}));
+    }
+
+    // GRAFT-0143: on Windows a POSIX shell gets the command through the
+    // environment; elsewhere, as its `-c` argument.
+    #[test]
+    fn long_commands_go_through_the_environment_on_windows() {
+        let sh = ShellKind::Posix("sh".into());
+        let (program, args, env) = invocation(&sh, "echo hi", false);
+        assert_eq!((program, args, env), (PathBuf::from("sh"), vec!["-c".to_string(), "echo hi".into()], None));
+        let (program, args, env) = invocation(&sh, "echo hi", true);
+        assert_eq!(program, PathBuf::from("sh"));
+        assert_eq!(args, vec!["-c".to_string(), EVAL_SCRIPT.into()]);
+        assert_eq!(env, Some((COMMAND_VAR, "echo hi".to_string())));
+        let (_, args, env) = invocation(&ShellKind::PowerShell, "Get-Date", true);
+        assert_eq!((args.last().map(String::as_str), env), (Some("Get-Date"), None));
+
+        // The script itself runs any command line, and hides the variable.
+        if cfg!(unix) {
+            let body = "x".repeat(20_000);
+            let command = format!("-n 2>/dev/null; cat <<'EOF' | wc -c\n{body}\nEOF\necho \"[${COMMAND_VAR}]\"");
+            let (program, args, env) = invocation(&sh, &command, true);
+            let (name, value) = env.unwrap();
+            let out = Command::new(program).args(args).env(name, value).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(text.split_whitespace().collect::<Vec<_>>(), vec!["20001", "[]"], "{text}");
+        }
+    }
+
+    // GRAFT-0143: a 20 KB heredoc runs in Git Bash / MSYS2 / Cygwin.
+    #[cfg(windows)]
+    #[test]
+    fn long_commands_run_in_a_posix_shell_on_windows() {
+        if !matches!(shell_kind(), ShellKind::Posix(_)) {
+            return;
+        }
+        let f = Fixture::new("long-command");
+        let body = "x".repeat(20_000);
+        let out = f.run(&Bash, json!({"command": format!("cat <<'EOF' | wc -c\n{body}\nEOF")}));
+        assert!(out.content.contains("exit code: 0") && out.content.contains("20001"), "{}", out.content);
     }
 
     #[test]

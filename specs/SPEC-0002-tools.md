@@ -100,3 +100,7 @@ tools beat many overlapping ones) that is safe by default.
 - **AC24** When a background command exits, the next tool-results message
   carries one line "[background K exited with code C; last lines: …]", once
   per command; none if `bash_output` already showed its exit.
+- **AC25** On Windows with a POSIX shell (Git Bash, MSYS2, Cygwin), `bash`
+  passes the command in `OXGRAFT_SHELL_COMMAND` to a fixed `-c` script that
+  unsets it and evaluates it, so commands over 8 KB (a 20 KB heredoc) run
+  whole; elsewhere the command is the `-c` argument.
