@@ -1,6 +1,8 @@
-use std::io::Read as _;
+use std::collections::VecDeque;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use oxgraft_seams::{Action, Confinement, EditFormat, Tool, ToolContext, ToolOutput, ToolSpec};
@@ -11,6 +13,13 @@ use crate::util::{opt_u64, str_field, truncate};
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
+/// Output of one stream kept in memory while a command runs (GRAFT-0129): the
+/// first half and the newest half; the middle is dropped and counted, and
+/// streamed to a file under `.oxgraft/outputs/` when that can be created.
+const STREAM_BUDGET: usize = 8 << 20;
+/// How long to wait for the pipes once the shell has exited: a child it left
+/// running may hold them open.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Bash;
@@ -151,22 +160,42 @@ impl Tool for Bash {
             };
         }
 
-        // Read pipes on threads so a chatty process can't deadlock us.
-        let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
-        for (tag, pipe) in [
-            (1u8, child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)),
-            (2u8, child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)),
+        // Stream the pipes on threads (GRAFT-0129): a chatty process can't
+        // deadlock us or use unbounded memory, and a child that keeps a pipe open
+        // can't cost us the output that already arrived.
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let mut captures = Vec::new();
+        for (name, pipe) in [
+            ("stdout", child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)),
+            ("stderr", child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)),
         ] {
+            let capture = Arc::new(Mutex::new(Capture::new(STREAM_BUDGET)));
+            captures.push(capture.clone());
             if let Some(mut pipe) = pipe {
-                let tx = tx.clone();
+                let done = done_tx.clone();
+                let workspace = ctx.workspace.to_path_buf();
                 std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = pipe.read_to_end(&mut buf);
-                    let _ = tx.send((tag, buf));
+                    let spill = || new_output_file(&workspace, &format!("-{name}"));
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let n = match pipe.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        };
+                        match capture.lock() {
+                            Ok(mut c) => c.push(&buf[..n], &spill),
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = done.send(());
                 });
+            } else {
+                let _ = done_tx.send(());
             }
         }
-        drop(tx);
+        drop(done_tx);
 
         // Wait in short slices so a user interrupt (Ctrl-C) stops the command promptly.
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
@@ -187,17 +216,19 @@ impl Tool for Bash {
             }
         };
 
-        // Grandchildren may keep pipes open; don't wait on them forever.
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        // Grandchildren may keep pipes open; take what has arrived after a grace period.
+        let grace = std::time::Instant::now() + DRAIN_GRACE;
         for _ in 0..2 {
-            match rx.recv_timeout(Duration::from_secs(2)) {
-                Ok((1, b)) => stdout = b,
-                Ok((_, b)) => stderr = b,
-                Err(_) => break,
+            if done_rx.recv_timeout(grace.saturating_duration_since(std::time::Instant::now())).is_err() {
+                break;
             }
         }
-        let stdout = String::from_utf8_lossy(&stdout);
-        let stderr = String::from_utf8_lossy(&stderr);
+        let snapshot = |c: &Arc<Mutex<Capture>>| {
+            let c = c.lock().unwrap_or_else(|e| e.into_inner());
+            (c.text(), c.spilled().map(str::to_string))
+        };
+        let (stdout, stdout_file) = snapshot(&captures[0]);
+        let (stderr, stderr_file) = snapshot(&captures[1]);
         let mut out = String::new();
         match status {
             Some(s) => out.push_str(&format!("exit code: {}\n", s.code().map_or("signal".into(), |c| c.to_string()))),
@@ -217,7 +248,7 @@ impl Tool for Bash {
         {
             out.push_str(hint);
         }
-        let out = if out.chars().count() > ctx.max_output_chars {
+        let mut out = if out.chars().count() > ctx.max_output_chars {
             // Keep the whole output where the model can read or grep it (GRAFT-0060).
             let saved = save_full_output(ctx.workspace, &out);
             let mut short = truncate(&out, ctx.max_output_chars);
@@ -228,6 +259,11 @@ impl Tool for Bash {
         } else {
             out
         };
+        for (name, file) in [("stdout", stdout_file), ("stderr", stderr_file)] {
+            if let Some(rel) = file {
+                out.push_str(&format!("[full {name} saved to {rel}; use `read` or `grep` on it]\n"));
+            }
+        }
         if status.is_none() { ToolOutput::error(out) } else { ToolOutput::ok(out) }
     }
 }
@@ -253,9 +289,21 @@ fn is_secret_name(name: &str) -> bool {
     ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"].iter().any(|p| n.contains(p))
 }
 
-/// Write `text` to `.oxgraft/outputs/<n>.log` in the workspace, keeping the 20
-/// newest files. Returns the workspace-relative path.
-fn save_full_output(workspace: &std::path::Path, text: &str) -> Option<String> {
+/// Write `text` to `.oxgraft/outputs/bash-<stamp>.log` in the workspace.
+/// Returns the workspace-relative path.
+fn save_full_output(workspace: &Path, text: &str) -> Option<String> {
+    let (mut file, path, rel) = new_output_file(workspace, "")?;
+    if file.write_all(text.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    Some(rel)
+}
+
+/// Create `.oxgraft/outputs/bash-<stamp><suffix>.log` in the workspace, keeping
+/// the 20 newest such files. Returns the file, its path and its
+/// workspace-relative path.
+fn new_output_file(workspace: &Path, suffix: &str) -> Option<(std::fs::File, PathBuf, String)> {
     const KEEP: usize = 20;
     let dir = workspace.join(".oxgraft").join("outputs");
     // A repository could make these symlinks to elsewhere: refuse to follow them.
@@ -270,8 +318,9 @@ fn save_full_output(workspace: &std::path::Path, text: &str) -> Option<String> {
         return None;
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    let name = format!("bash-{stamp}.log");
-    std::fs::write(dir.join(&name), text).ok()?;
+    let name = format!("bash-{stamp}{suffix}.log");
+    let path = dir.join(&name);
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
     let mut logs: Vec<_> = std::fs::read_dir(&dir)
         .ok()?
         .flatten()
@@ -282,9 +331,103 @@ fn save_full_output(workspace: &std::path::Path, text: &str) -> Option<String> {
         .collect();
     logs.sort();
     for old in logs.iter().take(logs.len().saturating_sub(KEEP)) {
-        let _ = std::fs::remove_file(old);
+        if *old != path {
+            let _ = std::fs::remove_file(old);
+        }
     }
-    Some(format!(".oxgraft/outputs/{name}"))
+    Some((file, path, format!(".oxgraft/outputs/{name}")))
+}
+
+/// One output stream of a running command, bounded in memory (GRAFT-0129,
+/// after goose's head-and-tail shell output buffer): the first half of the
+/// budget, then the newest bytes; what falls in between is counted. Once the
+/// stream outgrows the budget, everything (including what is still in memory)
+/// goes to a file as it arrives, so a full copy survives.
+struct Capture {
+    budget: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    dropped: u64,
+    spill: Spill,
+}
+
+enum Spill {
+    None,
+    File(std::fs::File, PathBuf, String),
+    Failed,
+}
+
+impl Capture {
+    fn new(budget: usize) -> Self {
+        Capture { budget, head: Vec::new(), tail: VecDeque::new(), dropped: 0, spill: Spill::None }
+    }
+
+    fn push(&mut self, bytes: &[u8], open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
+        self.spill_bytes(bytes, open);
+        let half = self.budget / 2;
+        let mut rest = bytes;
+        if self.head.len() < half {
+            let n = (half - self.head.len()).min(rest.len());
+            self.head.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+        }
+        let cap = self.budget - half;
+        if rest.len() >= cap {
+            self.dropped += (self.tail.len() + rest.len() - cap) as u64;
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - cap..]);
+        } else {
+            let over = (self.tail.len() + rest.len()).saturating_sub(cap);
+            self.tail.drain(..over);
+            self.dropped += over as u64;
+            self.tail.extend(rest);
+        }
+    }
+
+    fn spill_bytes(&mut self, bytes: &[u8], open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
+        let ok = match &mut self.spill {
+            Spill::Failed => return,
+            Spill::File(file, ..) => file.write_all(bytes).is_ok(),
+            Spill::None => {
+                if self.head.len() + self.tail.len() + bytes.len() <= self.budget {
+                    return;
+                }
+                // Nothing has been dropped yet: start the file with all of it.
+                let Some((mut file, path, rel)) = open() else {
+                    self.spill = Spill::Failed;
+                    return;
+                };
+                let (a, b) = self.tail.as_slices();
+                let ok = [&self.head[..], a, b, bytes].iter().all(|part| file.write_all(part).is_ok());
+                self.spill = Spill::File(file, path, rel);
+                ok
+            }
+        };
+        if !ok {
+            // An incomplete copy would claim to be the full output: remove it.
+            if let Spill::File(_, path, _) = std::mem::replace(&mut self.spill, Spill::Failed) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Workspace-relative path of the complete copy, if one is being written.
+    fn spilled(&self) -> Option<&str> {
+        match &self.spill {
+            Spill::File(_, _, rel) => Some(rel),
+            _ => None,
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.head).into_owned();
+        if self.dropped > 0 {
+            text.push_str(&format!("\n[… {} bytes dropped]\n", self.dropped));
+        }
+        let (a, b) = self.tail.as_slices();
+        text.push_str(&String::from_utf8_lossy(&[a, b].concat()));
+        text
+    }
 }
 
 /// When a sandboxed command fails in a way the sandbox causes, say so, so the
@@ -322,6 +465,74 @@ pub fn sandbox_hint(stderr: &str, network: bool) -> Option<&'static str> {
 mod tests {
     use super::*;
     use crate::testing::Fixture;
+
+    // GRAFT-0129: a child left holding the pipes doesn't cost the output that
+    // already arrived.
+    #[test]
+    fn output_survives_a_child_holding_the_pipe() {
+        if !matches!(shell_kind(), ShellKind::Posix(_)) {
+            return;
+        }
+        let f = Fixture::new("pipe-held");
+        let started = std::time::Instant::now();
+        let out = f.run(&Bash, json!({"command": "echo visible-output; sleep 30 &"}));
+        assert!(started.elapsed() < Duration::from_secs(6), "{:?}", started.elapsed());
+        assert!(out.content.contains("visible-output"), "{}", out.content);
+    }
+
+    // GRAFT-0129: a stream keeps its head and newest tail within the budget,
+    // counts what it dropped, and streams everything to a file once it outgrows
+    // the budget.
+    #[test]
+    fn capture_keeps_head_and_tail_within_budget() {
+        let no_file = || None;
+        let mut c = Capture::new(10);
+        c.push(b"abc", &no_file);
+        assert_eq!(c.text(), "abc");
+        c.push(b"defgh", &no_file);
+        assert_eq!((c.text().as_str(), c.dropped), ("abcdefgh", 0));
+        c.push(b"ijklmnop", &no_file);
+        assert_eq!(c.head, b"abcde");
+        assert_eq!(c.tail.iter().copied().collect::<Vec<u8>>(), b"lmnop");
+        assert_eq!(c.dropped, 6);
+        assert_eq!(c.text(), "abcde\n[… 6 bytes dropped]\nlmnop");
+        c.push(b"0123456789", &no_file);
+        assert_eq!(c.dropped, 16);
+        assert_eq!(c.text(), "abcde\n[… 16 bytes dropped]\n56789");
+        assert!(c.spilled().is_none());
+
+        let dir = std::env::temp_dir().join(format!("oxgraft-capture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || new_output_file(&dir, "-stdout");
+        let mut c = Capture::new(4);
+        c.push(b"abc", &open);
+        assert!(c.spilled().is_none());
+        c.push(b"defg", &open);
+        c.push(b"hij", &open);
+        let rel = c.spilled().unwrap().to_string();
+        assert_eq!(std::fs::read_to_string(dir.join(rel)).unwrap(), "abcdefghij");
+        assert_eq!(c.text(), "ab\n[… 6 bytes dropped]\nij");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // GRAFT-0129: `yes` can't fill memory: at most the budget per stream is held,
+    // and the full stream is saved.
+    #[test]
+    fn huge_output_is_bounded_in_memory() {
+        if !matches!(shell_kind(), ShellKind::Posix(_)) {
+            return;
+        }
+        let f = Fixture::new("huge-output");
+        let out = f.run(&Bash, json!({"command": "yes | head -c 50000000"}));
+        assert!(!out.is_error, "{}", out.content);
+        let dropped = 50_000_000 - STREAM_BUDGET;
+        let saved = out.content.split("[full output saved to ").nth(1).unwrap().split(';').next().unwrap();
+        let shown = f.read(saved);
+        assert!(shown.contains(&format!("[… {dropped} bytes dropped]")), "{}", &shown[..200]);
+        assert!(shown.len() < STREAM_BUDGET + 1000, "{}", shown.len());
+        let full = out.content.split("[full stdout saved to ").nth(1).unwrap().split(';').next().unwrap();
+        assert_eq!(std::fs::metadata(f.dir.join(full)).unwrap().len(), 50_000_000);
+    }
 
     // SPEC-0002 AC13 (GRAFT-0060): long output is cut, and saved in full.
     #[test]
