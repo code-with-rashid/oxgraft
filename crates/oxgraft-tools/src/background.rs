@@ -297,6 +297,22 @@ mod tests {
         assert_eq!(b.dropped + b.data.len(), 300 * 8192);
     }
 
+    /// Whether a process is gone. A zombie counts as gone: an orphan stays one
+    /// where pid 1 doesn't reap (as in some containers).
+    #[cfg(unix)]
+    fn process_gone(pid: &str) -> bool {
+        if cfg!(target_os = "linux") {
+            // The state follows the parenthesised command name in /proc/<pid>/stat.
+            return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => true,
+                Ok(stat) => stat.rsplit_once(')').is_none_or(|(_, rest)| rest.trim_start().starts_with('Z')),
+            };
+        }
+        let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+    }
+
     // Review fix: a child the shell left running in the group is stopped too.
     #[cfg(unix)]
     #[test]
@@ -314,7 +330,6 @@ mod tests {
         let pid = std::fs::read_to_string(&marker).unwrap().trim().to_string();
         f.run(&BashOutput, json!({"id": id, "kill": true}));
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let alive = std::process::Command::new("kill").args(["-0", &pid]).status().unwrap().success();
-        assert!(!alive, "the backgrounded sleep {pid} was left running");
+        assert!(process_gone(&pid), "the backgrounded sleep {pid} was left running");
     }
 }
