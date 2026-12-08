@@ -31,9 +31,22 @@ impl Rule {
     }
 
     /// Whether this rule's patterns match `tool` on `resource` (decision ignored).
+    ///
+    /// On macOS and Windows, whose file systems ignore case, resources of tools other
+    /// than `bash` (paths) match case-insensitively, so `*.env` also denies `.ENV`
+    /// (GRAFT-0127). Shell commands stay case-sensitive.
     pub fn matches(&self, tool: &str, resource: &str) -> bool {
-        wildcard(&self.tool, tool) && wildcard(&self.resource, resource)
+        let fold = CASE_INSENSITIVE_PATHS && tool != "bash";
+        wildcard(&self.tool, tool) && wildcard_case(&self.resource, resource, fold)
     }
+}
+
+/// Whether paths on this platform are usually case-insensitive (APFS/HFS+ and NTFS defaults).
+pub const CASE_INSENSITIVE_PATHS: bool = cfg!(any(target_os = "macos", windows));
+
+/// [`wildcard`], optionally ignoring case (Unicode lowercase on both sides).
+fn wildcard_case(pattern: &str, text: &str, fold: bool) -> bool {
+    if fold { wildcard(&pattern.to_lowercase(), &text.to_lowercase()) } else { wildcard(pattern, text) }
 }
 
 /// Allow/ask/deny rules per tool and resource pattern.
@@ -321,6 +334,47 @@ mod tests {
         assert!(wildcard("a*b*c", "aXXbYc"));
         assert!(!wildcard("*.env", "env.rs"));
         assert!(!wildcard("git *", "rm -rf"));
+    }
+
+    #[test]
+    fn case_folding_matcher() {
+        // GRAFT-0127: runs on every platform.
+        assert!(wildcard_case("*.env", "config/.ENV", true));
+        assert!(wildcard_case("Secrets/*", "secrets/KEY.pem", true));
+        assert!(!wildcard_case("*.env", "config/.ENV", false));
+        assert!(!wildcard_case("*.env", "env.rs", true));
+    }
+
+    #[test]
+    fn path_rules_follow_the_platforms_case_sensitivity() {
+        // GRAFT-0127
+        let p = OrderedRules::default();
+        let bash = OrderedRules::with_extra(vec![Rule::new("bash", "git push*", Decision::Deny)]);
+        // Shell commands are case-sensitive everywhere.
+        assert_eq!(bash.decide(&act("bash", "GIT PUSH")), Decision::Ask);
+        if CASE_INSENSITIVE_PATHS {
+            assert_eq!(p.decide(&act("read", ".ENV")), Decision::Deny);
+            assert_eq!(p.decide(&act("write", "config/.Env")), Decision::Deny);
+        } else {
+            assert_eq!(p.decide(&act("read", ".ENV")), Decision::Allow, "Linux paths are case-sensitive");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn env_files_are_denied_whatever_their_case() {
+        // GRAFT-0127: `.ENV` is the same file as `.env` here.
+        let p = OrderedRules::default();
+        for path in [".ENV", "Config/.Env", "a/B.ENV"] {
+            assert_eq!(p.decide(&act("read", path)), Decision::Deny, "{path}");
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn linux_path_rules_stay_case_sensitive() {
+        // GRAFT-0127: on Linux `.ENV` and `.env` are different files.
+        assert_eq!(OrderedRules::default().decide(&act("read", ".ENV")), Decision::Allow);
     }
 
     #[test]

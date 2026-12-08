@@ -444,10 +444,22 @@ impl<'a> Agent<'a> {
     /// Self-modification and persistence paths (after Qwen Code's protected list).
     fn is_protected(&self, path: &std::path::Path) -> bool {
         let root = self.config.workspace.canonicalize().unwrap_or_else(|_| self.config.workspace.clone());
-        let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        // GRAFT-0127: macOS and Windows file systems ignore case, so `.GIT/config` is `.git/config`.
+        Self::protected_path(&root, path, cfg!(any(target_os = "macos", windows)))
+    }
+
+    fn protected_path(root: &std::path::Path, path: &std::path::Path, fold: bool) -> bool {
+        let norm = |p: &std::path::Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if fold { s.to_lowercase() } else { s }
+        };
+        let (root, path) = (norm(root), norm(path));
+        let rel = path.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).unwrap_or(&path);
         const DIRS: &[&str] = &[".oxgraft/", ".git/", ".github/workflows/", ".agents/", ".claude/", ".gemini/"];
         const FILES: &[&str] = &[".mcp.json", "AGENTS.md", "CLAUDE.md", "GEMINI.md"];
-        DIRS.iter().any(|d| rel.starts_with(d)) || FILES.iter().any(|f| rel == *f || rel.ends_with(&format!("/{f}")))
+        let files = FILES.iter().map(|f| if fold { f.to_lowercase() } else { f.to_string() });
+        DIRS.iter().any(|d| rel.starts_with(d))
+            || files.into_iter().any(|f| rel == f || rel.ends_with(&format!("/{f}")))
     }
 
     /// Run a read-only subagent (GRAFT-0026) and return its final report.
@@ -1418,5 +1430,28 @@ impl<'a> Agent<'a> {
             output_tokens: usage.output_tokens,
         });
         Outcome { status, turns, usage, final_text }
+    }
+}
+
+#[cfg(test)]
+mod protected_path_tests {
+    use super::Agent;
+    use std::path::Path;
+
+    // GRAFT-0127: protected paths ignore case where the file system does.
+    #[test]
+    fn protected_paths_fold_case_when_the_file_system_does() {
+        let root = Path::new("/w/Repo");
+        for p in
+            ["/w/Repo/.GIT/config", "/w/repo/.Github/Workflows/ci.yml", "/w/Repo/src/agents.md", "/w/Repo/.MCP.json"]
+        {
+            assert!(Agent::protected_path(root, Path::new(p), true), "{p}");
+            assert!(!Agent::protected_path(root, Path::new(p), false), "{p} is a different file on Linux");
+        }
+        assert!(Agent::protected_path(root, Path::new("/w/Repo/.git/config"), false));
+        assert!(Agent::protected_path(root, Path::new("/w/Repo/docs/AGENTS.md"), false));
+        assert!(!Agent::protected_path(root, Path::new("/w/Repo/src/main.rs"), true));
+        // Windows separators.
+        assert!(Agent::protected_path(Path::new("C:\\w\\Repo"), Path::new("C:\\w\\repo\\.Claude\\x.json"), true));
     }
 }
