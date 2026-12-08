@@ -166,6 +166,8 @@ struct Spec {
     long_flags: &'static [&'static str],
 }
 
+const NO_OPTIONS: Spec = Spec { value: "", optional: "", flags: "", long_value: &[], long_flags: &["help", "version"] };
+
 /// One option seen while skipping: its letter or long name, and its value if it took one.
 type Seen = (String, Option<String>);
 
@@ -236,87 +238,229 @@ fn saw(seen: &[Seen], names: &[&str]) -> bool {
     seen.iter().any(|(n, _)| names.contains(&n.as_str()))
 }
 
-/// Skip options from `i`: `--` ends them; words in `with_value` take the next word.
-fn skip_options(toks: &[Token], mut i: usize, with_value: &[&str]) -> usize {
-    while let Some(t) = toks.get(i) {
-        let v = t.value.as_str();
-        if v == "--" {
-            return i + 1;
-        }
-        if !v.starts_with('-') || v == "-" {
-            break;
-        }
-        i += if with_value.contains(&v) { 2 } else { 1 };
-    }
-    i
-}
-
 /// Prefix utilities that run the rest of their arguments as a command:
-/// (name, options that take a separate value, positional words before the command).
-const PREFIXES: &[(&str, &[&str], usize)] = &[
-    ("nice", &["-n", "--adjustment"], 0),
-    ("timeout", &["-s", "--signal", "-k", "--kill-after"], 1),
-    ("nohup", &[], 0),
-    ("setsid", &[], 0),
-    ("stdbuf", &["-i", "-o", "-e", "--input", "--output", "--error"], 0),
+/// (name, options, positional words before the command).
+const PREFIXES: &[(&str, Spec, usize)] = &[
+    (
+        "nice",
+        // `nice -10` is an old spelling of `-n 10`.
+        Spec {
+            value: "n",
+            optional: "",
+            flags: "0123456789",
+            long_value: &["adjustment"],
+            long_flags: &["help", "version"],
+        },
+        0,
+    ),
+    (
+        "timeout",
+        Spec {
+            value: "sk",
+            optional: "",
+            flags: "v",
+            long_value: &["signal", "kill-after"],
+            long_flags: &["foreground", "preserve-status", "verbose", "help", "version"],
+        },
+        1,
+    ),
+    ("nohup", NO_OPTIONS, 0),
+    (
+        "setsid",
+        Spec {
+            value: "",
+            optional: "",
+            flags: "cfw",
+            long_value: &[],
+            long_flags: &["ctty", "fork", "wait", "help", "version"],
+        },
+        0,
+    ),
+    (
+        "stdbuf",
+        Spec {
+            value: "ioe",
+            optional: "",
+            flags: "",
+            long_value: &["input", "output", "error"],
+            long_flags: &["help", "version"],
+        },
+        0,
+    ),
     (
         "xargs",
-        &[
-            "-a",
-            "--arg-file",
-            "-d",
-            "--delimiter",
-            "-E",
-            "-I",
-            "-L",
-            "-n",
-            "--max-args",
-            "-P",
-            "--max-procs",
-            "-s",
-            "--max-chars",
-            "--process-slot-var",
-        ],
+        Spec {
+            value: "adEILnPsJRS",
+            optional: "eil",
+            flags: "0oprtx",
+            long_value: &["arg-file", "delimiter", "max-args", "max-procs", "max-chars", "process-slot-var"],
+            long_flags: &[
+                "null",
+                "interactive",
+                "no-run-if-empty",
+                "open-tty",
+                "verbose",
+                "exit",
+                "show-limits",
+                "max-lines",
+                "replace",
+                "eof",
+                "help",
+                "version",
+            ],
+        },
         0,
     ),
-    ("time", &["-f", "--format", "-o", "--output"], 0),
-    ("command", &[], 0),
-    ("exec", &["-a"], 0),
-    ("builtin", &[], 0),
-    ("taskset", &[], 1),
-    ("chrt", &["-T", "--sched-runtime", "-P", "--sched-period", "-D", "--sched-deadline"], 1),
-    ("ionice", &["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"], 0),
+    (
+        "time",
+        Spec {
+            value: "fo",
+            optional: "",
+            flags: "pavq",
+            long_value: &["format", "output"],
+            long_flags: &["append", "verbose", "quiet", "portability", "help", "version"],
+        },
+        0,
+    ),
+    ("command", Spec { value: "", optional: "", flags: "pvV", long_value: &[], long_flags: &[] }, 0),
+    ("exec", Spec { value: "a", optional: "", flags: "cl", long_value: &[], long_flags: &[] }, 0),
+    ("builtin", Spec { value: "", optional: "", flags: "", long_value: &[], long_flags: &[] }, 0),
+    (
+        "taskset",
+        Spec {
+            value: "",
+            optional: "",
+            flags: "acp",
+            long_value: &[],
+            long_flags: &["all-tasks", "cpu-list", "pid", "help", "version"],
+        },
+        1,
+    ),
+    (
+        "chrt",
+        Spec {
+            value: "TPD",
+            optional: "",
+            flags: "abdfiormpRvhV",
+            long_value: &["sched-runtime", "sched-period", "sched-deadline"],
+            long_flags: &[
+                "all-tasks",
+                "batch",
+                "deadline",
+                "fifo",
+                "idle",
+                "other",
+                "rr",
+                "max",
+                "pid",
+                "reset-on-fork",
+                "verbose",
+                "help",
+                "version",
+            ],
+        },
+        1,
+    ),
+    (
+        "ionice",
+        Spec {
+            value: "cnpPu",
+            optional: "",
+            flags: "t",
+            long_value: &["class", "classdata", "pid", "pgid", "uid"],
+            long_flags: &["ignore", "help", "version"],
+        },
+        0,
+    ),
     (
         "sudo",
-        &[
-            "-u",
-            "--user",
-            "-g",
-            "--group",
-            "-C",
-            "--close-from",
-            "-D",
-            "--chdir",
-            "-p",
-            "--prompt",
-            "-r",
-            "--role",
-            "-t",
-            "--type",
-            "-U",
-            "--other-user",
-            "-T",
-            "--command-timeout",
-            "-R",
-            "--chroot",
-            "-h",
-            "--host",
-        ],
+        Spec {
+            value: "uagcCDprtUTR",
+            // `-h` alone is help; a host must be attached (`-hhost`, `--host=host`).
+            optional: "h",
+            flags: "AbBEeHiKklnNPSsvV",
+            long_value: &[
+                "user",
+                "auth-type",
+                "group",
+                "login-class",
+                "close-from",
+                "chdir",
+                "prompt",
+                "role",
+                "type",
+                "other-user",
+                "command-timeout",
+                "chroot",
+            ],
+            long_flags: &[
+                "host",
+                "askpass",
+                "background",
+                "bell",
+                "preserve-env",
+                "edit",
+                "set-home",
+                "login",
+                "remove-timestamp",
+                "reset-timestamp",
+                "list",
+                "non-interactive",
+                "preserve-groups",
+                "stdin",
+                "shell",
+                "validate",
+                "help",
+                "version",
+            ],
+        },
         0,
     ),
-    ("doas", &["-u", "-C"], 0),
-    ("watch", &["-n", "--interval", "-q", "--equexit", "-s", "--shotsfile"], 0),
+    ("doas", Spec { value: "uC", optional: "", flags: "nsL", long_value: &[], long_flags: &[] }, 0),
+    (
+        "watch",
+        Spec {
+            value: "nqs",
+            optional: "d",
+            flags: "gtbecCxpwrhv",
+            long_value: &["interval", "equexit", "shotsfile"],
+            long_flags: &[
+                "differences",
+                "chgexit",
+                "no-title",
+                "beep",
+                "errexit",
+                "color",
+                "no-color",
+                "exec",
+                "precise",
+                "no-wrap",
+                "no-rerun",
+                "help",
+                "version",
+            ],
+        },
+        0,
+    ),
 ];
+
+const ENV: Spec = Spec {
+    value: "uCSP",
+    optional: "",
+    flags: "i0v",
+    long_value: &["unset", "chdir", "split-string"],
+    long_flags: &[
+        "ignore-environment",
+        "null",
+        "debug",
+        "default-signal",
+        "ignore-signal",
+        "block-signal",
+        "list-signal-handling",
+        "help",
+        "version",
+    ],
+};
 
 const FLOCK: Spec = Spec {
     value: "wE",
@@ -366,14 +510,10 @@ pub fn unwrap(part: &str) -> Unwrapped {
         return Unwrapped::Payload(part[first.start + 1..].trim_end_matches([')', '}']).to_string());
     }
     let name = program(&first.value);
-    if let Some((_, with_value, positionals)) = PREFIXES.iter().find(|(n, _, _)| *n == name) {
-        let mut i = skip_options(&toks, 1, with_value);
-        let seen: Vec<Seen> = toks[1..i]
-            .iter()
-            .filter(|t| t.value.starts_with('-') && !t.value.starts_with("--"))
-            .flat_map(|t| t.value[1..].chars().map(|c| (c.to_string(), None)).collect::<Vec<_>>())
-            .chain(toks[1..i].iter().filter_map(|t| t.value.strip_prefix("--").map(|l| (l.to_string(), None))))
-            .collect();
+    if let Some((_, spec, positionals)) = PREFIXES.iter().find(|(n, _, _)| *n == name) {
+        let Some((mut i, seen)) = parse_options(&toks, 1, spec) else {
+            return Unwrapped::Opaque;
+        };
         for _ in 0..*positionals {
             // `chrt -m` has no priority: only skip a number there.
             if name == "chrt" && !toks.get(i).is_some_and(|t| t.value.parse::<i64>().is_ok()) {
@@ -426,31 +566,15 @@ fn script(u: Unwrapped) -> Unwrapped {
 }
 
 fn unwrap_env(part: &str, toks: &[Token]) -> Unwrapped {
-    let mut i = 1;
-    while let Some(t) = toks.get(i) {
-        let v = t.value.as_str();
-        if v == "--" {
-            i += 1;
-            break;
-        }
-        // `env -S 'git push'`: the string is itself a command line.
-        let split = match v {
-            "-S" | "--split-string" => Some(toks.get(i + 1).map(|t| (t.value.clone(), i + 2))),
-            _ if v.starts_with("--split-string=") => Some(Some((v["--split-string=".len()..].to_string(), i + 1))),
-            _ if v.starts_with("-S") => Some(Some((v[2..].to_string(), i + 1))),
-            _ => None,
+    let Some((mut i, seen)) = parse_options(toks, 1, &ENV) else {
+        return Unwrapped::Opaque;
+    };
+    // `env -S 'git push'`: the string is itself a command line.
+    if let Some((_, Some(cmd))) = seen.iter().find(|(n, _)| n == "S" || n == "split-string") {
+        return match rest(part, toks, i) {
+            Unwrapped::Payload(tail) => Unwrapped::Payload(format!("{cmd} {tail}")),
+            _ => Unwrapped::Payload(cmd.clone()),
         };
-        if let Some(found) = split {
-            let Some((cmd, next)) = found else { return Unwrapped::Opaque };
-            return match rest(part, toks, next) {
-                Unwrapped::Payload(tail) => Unwrapped::Payload(format!("{cmd} {tail}")),
-                _ => Unwrapped::Payload(cmd),
-            };
-        }
-        if !v.starts_with('-') || v == "-" {
-            break;
-        }
-        i += if matches!(v, "-u" | "--unset" | "-C" | "--chdir") { 2 } else { 1 };
     }
     if toks.get(i).is_some_and(|t| t.value == "-") {
         i += 1;
@@ -761,6 +885,35 @@ mod tests {
             ("fish -C 'git push' -c 'echo'", script("git push\necho")),
         ] {
             assert_eq!(unwrap(cmd), want, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn option_clusters_are_read_letter_by_letter() {
+        // Review fix 207 (GRAFT-0117)
+        for (cmd, want) in [
+            ("env -iu HOME git push", payload("git push")),
+            ("env -iS 'git push'", payload("git push")),
+            ("xargs -0n 1 git push", payload("git push")),
+            ("xargs -0n1 git push", payload("git push")),
+            ("xargs -i git push {}", payload("git push {}")),
+            ("sudo -nu root git push", payload("git push")),
+            ("sudo -nuroot git push", payload("git push")),
+            ("sudo -n git status", payload("git status")),
+            ("timeout -sKILL 5 git push", payload("git push")),
+            ("timeout -vk 1 5 git push", payload("git push")),
+            ("stdbuf -oL -eL git push", payload("git push")),
+            ("nice -n5 git push", payload("git push")),
+            ("ionice -c3 git push", payload("git push")),
+            ("env --chdir=/ git push", payload("git push")),
+            ("doas -nu root git push", payload("git push")),
+        ] {
+            assert_eq!(unwrap(cmd), want, "{cmd}");
+        }
+        // Unknown options: where the command starts is a guess, so don't guess.
+        for cmd in ["env -Z git push", "sudo -Q git push", "xargs -y git push", "timeout --bogus 5 git push", "nice -n"]
+        {
+            assert_eq!(unwrap(cmd), Unwrapped::Opaque, "{cmd}");
         }
     }
 

@@ -74,7 +74,7 @@ fn wildcard_case(pattern: &str, text: &str, fold: bool) -> bool {
 ///   wrapper *and* as the command they run, recursively; the most restrictive decision
 ///   wins and an inner check never turns anything into an allow. A payload that can't be
 ///   inspected (`-EncodedCommand`, a variable, a substitution, an open quote, a shell
-///   reading its script from stdin or a file) is denied
+///   reading its script from stdin or a file, an unknown wrapper option) is denied
 ///   when any shell deny rule exists, else at least asks. Nesting deeper than
 ///   `MAX_WRAP_DEPTH` is denied.
 #[derive(Debug, Clone)]
@@ -607,6 +607,37 @@ mod tests {
         assert_eq!(allow.decide(&act("bash", "echo ls | sh")), Decision::Ask);
         let echo = OrderedRules::with_extra(vec![Rule::new("bash", "echo *", Decision::Allow)]);
         assert_eq!(echo.decide(&act("bash", "echo a & rm -rf x")), Decision::Ask, "each background part is checked");
+    }
+
+    #[test]
+    fn option_clusters_do_not_hide_the_wrapped_command() {
+        // Review fix 207 (GRAFT-0117), SPEC-0006
+        let strict = strict_rules();
+        let deny_only = OrderedRules::with_extra(vec![Rule::new("bash", "git push*", Decision::Deny)]);
+        for cmd in [
+            "env -iu HOME git push",
+            "xargs -0n 1 git push",
+            "sudo -nu root git push",
+            "timeout -sKILL 5 git push",
+            "stdbuf -oL -eL git push",
+            "nice -n5 git push",
+            "ionice -c3 git push",
+            "env --chdir=/ git push",
+            "doas -nu root git push",
+            "env -Z git push",
+            "sudo --bogus git push",
+        ] {
+            assert_eq!(strict.decide(&act("bash", cmd)), Decision::Deny, "{cmd} (allow-all + deny)");
+            assert_eq!(deny_only.decide(&act("bash", cmd)), Decision::Deny, "{cmd} (default + deny)");
+        }
+        let allow = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        assert_eq!(allow.decide(&act("bash", "env -iu HOME cargo test")), Decision::Allow);
+        assert_eq!(allow.decide(&act("bash", "xargs -0n 1 echo")), Decision::Allow);
+        // `sudo` is a risk rail (asks, never denied by the wrapper reading).
+        assert_eq!(allow.decide(&act("bash", "sudo -n git status")), Decision::Ask);
+        assert_ne!(strict.decide(&act("bash", "sudo -n git status")), Decision::Deny);
+        // An unknown option asks rather than guessing where the command starts.
+        assert_eq!(allow.decide(&act("bash", "env -Z cargo test")), Decision::Ask);
     }
 
     #[test]

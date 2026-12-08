@@ -70,6 +70,13 @@ just written the file); `--version`/`--help` stay plain. `sudo -s`/`-i` and `doa
 `busybox`/`toybox <applet>`, `script -c CMD` (and BSD `script FILE CMD…`), `flock FILE CMD…` /
 `flock FILE -c CMD`, `watch CMD…` (as a script), `coproc [NAME] CMD`, `su -c CMD`, every `fish -c`/`-C`.
 
+Review fix (iteration 207): each prefix wrapper (`env`, `sudo`, `doas`, `xargs`, `nice`, `timeout`,
+`stdbuf`, `ionice`, `chrt`, `taskset`, `setsid`, `time`, `exec`, `watch`, `flock`, `script`) declares its
+short and long options; short clusters are read letter by letter (a value letter last in the cluster takes
+the next word, mid-cluster it takes the rest), so `env -iu HOME git push`, `xargs -0n 1 git push` and
+`sudo -nu root git push` reach the rules. An option the table doesn't know makes the part opaque rather
+than a guess at where the command starts.
+
 Not covered: running a script file directly (`./x.sh`, `python x.py`) is not inspected; `find -exec`, `python -c`, `node -e` and similar interpreters (their payload is not shell);
 `xargs` payloads are checked without the arguments it appends.
 
