@@ -32,7 +32,7 @@ pub struct Turn {
     #[serde(default)]
     pub stop: Option<String>,
     /// Simulate a provider error for this turn: "transient", "auth", "bad_request",
-    /// "context_overflow".
+    /// "context_overflow", "max_tokens_too_large".
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -84,6 +84,13 @@ impl Provider for Mock {
                     ID,
                     ErrorKind::BadRequest,
                     "scripted: prompt is too long for the context window",
+                ));
+            }
+            if kind == "max_tokens_too_large" {
+                return Err(ProviderError::new(
+                    ID,
+                    ErrorKind::BadRequest,
+                    format!("scripted: max_tokens {} is larger than the model allows", req.max_tokens),
                 ));
             }
             let kind = match kind.as_str() {

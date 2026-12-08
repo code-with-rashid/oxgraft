@@ -771,6 +771,18 @@ impl<'a> Agent<'a> {
             };
             let mut completion = match completion {
                 Ok(c) => c,
+                // GRAFT-0138 review fix: the raised limit may be more than the model
+                // allows ("max_tokens too large"). Go back to the configured limit,
+                // once; the raise never ends a run on its own.
+                Err(e) if e.kind == oxgraft_seams::ErrorKind::BadRequest && max_tokens != self.config.max_tokens => {
+                    max_tokens = self.config.max_tokens;
+                    emit(&Event::Warning {
+                        message: format!(
+                            "the raised output limit was rejected ({e}); retrying with max_tokens {max_tokens}"
+                        ),
+                    });
+                    continue;
+                }
                 // GRAFT-0131 (after pi, OpenCode, Qwen Code): the provider says the request
                 // is larger than the window, which the configured size can't always
                 // predict. Compact and try again, once per run.

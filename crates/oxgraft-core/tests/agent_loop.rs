@@ -1158,6 +1158,61 @@ fn reasoning_only_cutoffs_raise_the_output_limit_once() {
     );
 }
 
+/// Records the `max_tokens` of every request.
+struct Limits {
+    inner: Mock,
+    seen: std::sync::Mutex<Vec<u32>>,
+}
+
+impl oxgraft_seams::Provider for Limits {
+    fn id(&self) -> &str {
+        "mock"
+    }
+
+    fn complete(
+        &self,
+        req: &oxgraft_seams::CompletionRequest,
+    ) -> Result<oxgraft_seams::Completion, oxgraft_seams::ProviderError> {
+        self.seen.lock().unwrap().push(req.max_tokens);
+        self.inner.complete(req)
+    }
+}
+
+// GRAFT-0138 review fix (SPEC-0001): a provider that rejects the raised output
+// limit gets the request again at the configured limit, once, and the limit is not
+// raised again in that run; the raise alone never fails the run.
+#[test]
+fn a_rejected_raised_output_limit_falls_back_to_the_configured_one() {
+    let ws = Ws::new("budget-reject");
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"text": "", "stop": "max_tokens"},
+        {"error": "max_tokens_too_large"},
+        {"text": "", "stop": "max_tokens"},
+        {"text": "the answer"}
+    ]}))
+    .unwrap();
+    let provider = Limits { inner: Mock::new(script), seen: Default::default() };
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.max_tokens = 1_000;
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done, "{events:?}");
+    // Raised once, rejected, back to 1000, and the second cut-off is continued at
+    // 1000 instead of raised again.
+    assert_eq!(*provider.seen.lock().unwrap(), vec![1_000, 2_000, 1_000, 1_000]);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Warning { message } if message.contains("raised output limit was rejected"))),
+        "{events:?}"
+    );
+}
+
 /// Counts every approval request and refuses it.
 struct Counting(std::sync::atomic::AtomicUsize);
 

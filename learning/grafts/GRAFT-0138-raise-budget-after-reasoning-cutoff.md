@@ -51,3 +51,10 @@ Needs a real reasoning model to measure.
 ## Decision
 
 Pending.
+
+## Review fix (2026-12-08, iteration 213)
+
+A provider may reject the doubled limit ("max_tokens too large"), which ended the run Failed. A
+BadRequest on a request sent with the raised limit now retries once at the configured limit, and the
+limit is not raised again in that run. The mock provider scripts this with
+`{"error": "max_tokens_too_large"}`. Test: `a_rejected_raised_output_limit_falls_back_to_the_configured_one`.
