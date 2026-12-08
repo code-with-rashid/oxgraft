@@ -161,14 +161,9 @@ renders them (`pnpm site:dev`) and so does GitHub.
   (248–261), including 2 serious ones (symlinked protected names in the
   sandbox; deny rules beaten by shell quoting). `approvals suggest` now counts
   only answers given at an interactive prompt, recorded from this version on
-  (older sessions contribute nothing). Not yet covered (fix in flight, 263):
-  `git -c x=y push` and `git -C . push` don't match a `git push*` rule
-  (a rule-pattern limit).
-- **Review of iterations 200–221** found 15 problems; all are fixed
-  (228–241). Leftovers: `.oxgraft/placeholders.lock` stays in the workspace;
-  with overlapping sessions an empty placeholder can stay until removed by
-  hand; the saved-output budget is per process. The macOS Seatbelt fix for
-  `.github` is reasoned from the profile; check CI on the PR head.
+  (older sessions contribute nothing). Git global options (`git -c x=y push`,
+  `git -C . push`) no longer slip past a `git push*` deny rule (263); git
+  config from environment variables (`GIT_SSH_COMMAND`) is not inspected.
 
 - **Leftovers from the 157–199 review fixes** (all nine findings are fixed,
   iterations 206–214): on Linux, bubblewrap placeholders for missing protected

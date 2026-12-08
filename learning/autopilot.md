@@ -65,9 +65,9 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (239) graft-results frontmatter cuts quoted `#`
   - [x] (240) cycle loop guard blocks `sleep` + `bash_output` polling
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
-- [ ] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys (in flight)
+- [x] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys ask (env-var git config such as `GIT_SSH_COMMAND` still out of scope)
 - [x] (264) `approval_resolved` says `decided_by: "user"` when `--yes` answered: no change; docs/headless.md defines `user` as "the approver was asked (with `--yes`, the automatic yes)" and documented filters rely on it. A person-vs-automatic distinction would be a new optional field (protocol is append-only); left for the maintainer
-- [ ] Independent review of iterations 246–264 once they land (fresh reviewer)
+- [ ] Independent review of iterations 246–263 (fresh reviewer; in flight)
 - [x] Independent review of iterations 222–245: 2 serious, 6 correctness, 6 minor findings (all fixed, iterations 248–261):
   - [x] (248) symlinked protected names (`CLAUDE.md -> AGENTS.md`) can be replaced from inside the sandbox
   - [x] (249) placeholders leak when two Oxgraft processes overlap
