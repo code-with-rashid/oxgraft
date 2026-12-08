@@ -65,7 +65,21 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (239) graft-results frontmatter cuts quoted `#`
   - [x] (240) cycle loop guard blocks `sleep` + `bash_output` polling
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
-- [ ] Independent review of iterations 222–245 (fresh reviewer; in flight)
+- [x] Independent review of iterations 222–245: 2 serious, 6 correctness, 6 minor findings (fixes in flight as iterations 248–261):
+  - [ ] (248) symlinked protected names (`CLAUDE.md -> AGENTS.md`) can be replaced from inside the sandbox
+  - [ ] (249) placeholders leak when two Oxgraft processes overlap
+  - [ ] (250) a root-run sandboxed command can flock `placeholders.lock`
+  - [ ] (251) deny rules beaten by shell quoting (`"git" push`, `gi't' push`, `\git push`, `trap '…' EXIT`)
+  - [ ] (252) custom-tool templates: PowerShell expandable strings, unquoted heredoc placeholders
+  - [ ] (253) verify gate's read-only list misses `env rm`, `$(rm …)`; `false && cargo test` counts as verified
+  - [ ] (254) manual `/compact` duplicates `<user_notes>`; notes saved mid-session leak into the same session
+  - [ ] (255) verify gate classifies by tool name (custom and MCP tools never count)
+  - [ ] (256) `reserved_names` misses `recall`, `remember`, `diagnostics`
+  - [ ] (257) "always" on a custom tool keyed on the name, not the expanded command
+  - [ ] (258) `approvals suggest` counts unasked runs as "approved by hand" and reads untrusted session files
+  - [ ] (259) MCP error results are not fenced as untrusted
+  - [ ] (260) any retry hint disables billing detection for every provider
+  - [ ] (261) `compact_at` below the prompt size stops the run via the thrash breaker
 
 ### Evidence (M4)
 - [x] Offline evaluation runner: task suite + `oxgraft run --json` driver that
