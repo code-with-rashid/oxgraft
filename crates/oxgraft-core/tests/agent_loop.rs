@@ -128,6 +128,26 @@ fn blocks_repeated_identical_calls() {
     assert!(!results[3].0 && results[3].1.contains("Blocked"), "{:?}", results[3]);
 }
 
+// SPEC-0003 AC2 (GRAFT-0151): a repeating cycle of calls is blocked too.
+#[test]
+fn blocks_repeating_cycles_of_calls() {
+    let ws = Ws::new("cycle");
+    std::fs::write(ws.0.join("a.txt"), "a\n").unwrap();
+    let a = json!({"tool_calls": [{"name": "ls", "input": {}}]});
+    let b = json!({"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}]});
+    let (status, events, _) =
+        run(&ws, "allow_all", Answer::Yes, json!({"turns": [a, b, a, b, a, b, {"text": "ok"}]}), 10);
+    assert_eq!(status, Status::Done);
+    let results = tool_results(&events);
+    assert!(results[..5].iter().all(|(ok, _)| *ok), "{results:?}");
+    assert!(
+        !results[5].0 && results[5].1.contains("cycle") && results[5].1.contains("`ls` -> `read`"),
+        "{:?}",
+        results[5]
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("repeating cycle"))));
+}
+
 // SPEC-0003 AC3, SPEC-0002 AC1
 #[test]
 fn unknown_tools_and_bad_input_become_errors() {

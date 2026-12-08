@@ -32,7 +32,12 @@ trips. Every step is an event on the protocol stream.
 - **AC1** `max_turns` (default 50) ends the session with `ok: false` and reason.
 - **AC2** Loop detection: the same tool with the same input three times in a
   row gets a warning result instead of running a fourth time (GRAFT-0007,
-  addressing the repetition failure mode seen across harnesses).
+  addressing the repetition failure mode seen across harnesses). A repeating
+  cycle is caught too: when the last calls are a cycle of 2-4 (tool, input)
+  pairs, not all the same, run three times in a row (`A B A B A B`,
+  `A B C A B C A B C`), the call that would complete the third repeat is not
+  run; it gets an error result naming the tools in the cycle and asking for a
+  different approach, and a `warning` event is emitted (GRAFT-0151).
 - **AC3** Unknown tool names return an error result listing available tools.
 - **AC4** A tool panic is caught and returned as an error result; the session continues.
 - **AC5** `max_tokens` stop with no tool calls asks the model to continue

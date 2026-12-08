@@ -335,6 +335,32 @@ fn malformed_calls(reply: &Message, specs: &[ToolSpec]) -> Vec<(String, String)>
     out
 }
 const LOOP_LIMIT: usize = 3;
+/// Cycle lengths the loop guard looks for (GRAFT-0151), and how many times a cycle
+/// may run before the call completing its last repeat is blocked.
+const CYCLE_PERIODS: std::ops::RangeInclusive<usize> = 2..=4;
+const CYCLE_REPEATS: usize = 3;
+/// Recent (tool, input) pairs kept for the loop guards; enough for the longest cycle.
+const RECENT_CALLS: usize = 20;
+const _: () = assert!(RECENT_CALLS >= 4 * CYCLE_REPEATS);
+
+/// The period of a repeating cycle (2-4 calls, not all the same, repeated
+/// [`CYCLE_REPEATS`] times) that `next` would complete at the end of `recent`
+/// (GRAFT-0151, after Forge's doom-loop hook; behaviour only). A run of one
+/// identical call is left to the identical-call guard.
+fn repeating_cycle<T: PartialEq>(recent: &[T], next: &T) -> Option<usize> {
+    let at = |i: usize| if i == recent.len() { next } else { &recent[i] };
+    let n = recent.len() + 1;
+    CYCLE_PERIODS.into_iter().find(|&p| {
+        let len = p * CYCLE_REPEATS;
+        if n < len {
+            return false;
+        }
+        let start = n - len;
+        let periodic = (start + p..n).all(|i| at(i) == at(i - p));
+        let one_call = (start + 1..start + p).all(|i| at(i) == at(start));
+        periodic && !one_call
+    })
+}
 /// Tool calls executed per model turn; extra calls get an error result (stability).
 const MAX_CALLS_PER_TURN: usize = 32;
 /// Consecutive failing verify rounds before automatic checks pause (Aider uses 3).
@@ -1333,8 +1359,21 @@ impl<'a> Agent<'a> {
                  It will not change the result. Try a different approach."
             ));
         }
+        // Repeating cycles too (GRAFT-0151): [A, B] x 3 or [A, B, C] x 3.
+        if let Some(period) = repeating_cycle(&state.recent, &key) {
+            let start = state.recent.len() + 1 - period;
+            let steps: Vec<String> =
+                state.recent[start..].iter().chain([&key]).map(|(tool, _)| format!("`{tool}`")).collect();
+            let steps = steps.join(" -> ");
+            emit(&Event::Warning { message: format!("blocked a repeating cycle of calls ({steps}) (loop guard)") });
+            return ToolOutput::error(format!(
+                "Blocked: this call would complete the same cycle of calls ({steps}, with the same \
+                 inputs) {CYCLE_REPEATS} times in a row. Repeating it will not change the result. Step back \
+                 and try a different approach, or explain what is blocking you."
+            ));
+        }
         state.recent.push(key);
-        if state.recent.len() > 20 {
+        if state.recent.len() > RECENT_CALLS {
             state.recent.remove(0);
         }
 
@@ -1575,5 +1614,32 @@ mod protected_path_tests {
         assert!(!Agent::protected_path(root, Path::new("/w/Repo/src/main.rs"), true));
         // Windows separators.
         assert!(Agent::protected_path(Path::new("C:\\w\\Repo"), Path::new("C:\\w\\repo\\.Claude\\x.json"), true));
+    }
+}
+
+#[cfg(test)]
+mod loop_guard_tests {
+    use super::repeating_cycle;
+
+    fn check(seq: &str) -> Option<usize> {
+        let calls: Vec<char> = seq.chars().collect();
+        let (next, recent) = calls.split_last().unwrap();
+        repeating_cycle(recent, next)
+    }
+
+    // GRAFT-0151, SPEC-0003 AC2: cycles of 2-4 calls repeated three times.
+    #[test]
+    fn finds_repeating_cycles() {
+        assert_eq!(check("ababab"), Some(2));
+        assert_eq!(check("xyababab"), Some(2), "only the tail counts");
+        assert_eq!(check("abcabcabc"), Some(3));
+        assert_eq!(check("aabbaabbaabb"), Some(4));
+        assert_eq!(check("abcdabcdabcd"), Some(4));
+        assert_eq!(check("ababa"), None, "two and a half repeats");
+        assert_eq!(check("ababac"), None);
+        assert_eq!(check("abcabcabd"), None);
+        assert_eq!(check("aaaaaa"), None, "identical calls are the other guard's job");
+        assert_eq!(check("abcdeabcdeabcde"), None, "period 5 is not checked");
+        assert_eq!(check("a"), None);
     }
 }
