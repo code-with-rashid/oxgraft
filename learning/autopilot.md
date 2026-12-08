@@ -79,7 +79,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (346) hooks: a backgrounded child holding stdout/stderr blocks past the timeout
   - [x] (347) `report_changed_files` and the stale-file guard compare mtime only (coarse timestamps)
   - [x] (348) sandbox expansion: outside-home `XDG_CACHE_HOME` unprotected; Windows `gcloud` trust is location-only (document)
-- [ ] (349) `verify_command` / `--until` checks (`run_check`): bound the pipe reads by the timeout like hooks (346), so a backgrounded process holding output can't stall a run
+- [x] (349) `verify_command` / `--until` checks (`run_check`): bound the pipe reads by the timeout like hooks (346), so a backgrounded process holding output can't stall a run
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
   - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
@@ -299,5 +299,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: fixes 335–339 merged (one spec criterion renumbered to SPEC-0003 AC99); PR #4 body updated; independent review of 335–343 started.
 - 2026-12-08: review of 335–343 done (nothing serious; 2 correctness: hook deny fail-open on odd stdout, snap gcloud; 5 minor); fixes 344–348 started (R23).
 - 2026-12-08: fixes 344–348 merged.
+- 2026-12-08: fix 349 merged (checks no longer hang on a backgrounded process).
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).

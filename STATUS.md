@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–348._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–349._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -174,14 +174,14 @@ renders them (`pnpm site:dev`) and so does GitHub.
 ## Known problems
 
 - **Review of iterations 335–343** found nothing serious; all 5 fixes are
-  in (344–348). Behaviour changes: a pre_tool hook's stdout that looks like
+  in (344–348), and `verify_command`/`--until` checks got the same bounded
+  output reads (349: a check whose output is still held open fails). Behaviour changes: a pre_tool hook's stdout that looks like
   a decision but isn't exactly one JSON object now blocks the call, and the
   stricter of `decision` and `permissionDecision` wins; hook output is
   waited for only until the timeout (a pre_tool hook whose output is still
   held open blocks). The stale-file guard also compares size and inode.
   Open: on Windows the Vertex `gcloud` trust check is location-only;
-  `verify_command` checks can still hang on a backgrounded process holding
-  their output; back-to-back secret runs are held back until they end.
+  back-to-back secret runs are held back until they end.
 
 - **Review of iterations 322–334** found 5 problems; all are fixed
   (335–339). Behaviour changes: Vertex runs only a `gcloud` found in an
