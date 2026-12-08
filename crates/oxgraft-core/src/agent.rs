@@ -295,7 +295,13 @@ fn command_prefix(part: &str) -> Option<String> {
     }
     let name = first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
-    if WRAPPERS.contains(&name) {
+    // Shell keywords run whatever follows them (`then git push`, `function f if …`),
+    // so approving one would approve any command after it (review fix 232).
+    const KEYWORDS: &[&str] = &[
+        "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "select", "case", "esac", "in",
+        "function", "coproc", "!", "[[", "]]",
+    ];
+    if WRAPPERS.contains(&name) || KEYWORDS.contains(&name) {
         return None;
     }
     // Tools whose second word picks a subcommand: `git status` and `git push` differ.

@@ -68,7 +68,9 @@ fn wildcard_case(pattern: &str, text: &str, fold: bool) -> bool {
 /// - Otherwise the last matching rule wins (OpenCode's ordering), else `fallback`.
 /// - Shell commands are split on `&&`, `||`, `;`, `|`, a lone `&` and newlines; every part must
 ///   pass and the most restrictive decision applies, so `cargo *` cannot approve
-///   `cargo test && rm -rf ~`. Command substitution (`$(`, backticks) is at least `ask`.
+///   `cargo test && rm -rf ~`. Command and process substitution (`$(`, backticks, `<(`,
+///   `>(`) is at least `ask`; a deny rule also applies inside substitutions, groups,
+///   function bodies and `case` arms, and after leading redirections (review fix 232).
 /// - Wrappers are seen through (GRAFT-0117): `timeout 60 git push`, `env X=1 git push`,
 ///   `bash -c "git push"`, `cmd /c git push`, `pwsh -c "git push"` … are checked as the
 ///   wrapper *and* as the command they run, recursively; the most restrictive decision
@@ -141,6 +143,9 @@ impl OrderedRules {
         if whole.0 == Decision::Deny {
             return whole;
         }
+        if let Some(deny) = self.nested_deny(command, depth) {
+            return deny;
+        }
         let mut opaque = false;
         for part in split_quoted(command) {
             let (payload, code) = match unwrap(part) {
@@ -154,7 +159,7 @@ impl OrderedRules {
             };
             // A script with expansions, or a payload whose command is an
             // expansion, can't be known before it runs.
-            let dynamic = payload.contains("$(") || payload.contains('`');
+            let dynamic = has_substitution(&payload);
             if dynamic || payload.trim_start().starts_with('$') || (code && payload.contains('$')) {
                 opaque = true;
             }
@@ -174,6 +179,33 @@ impl OrderedRules {
         worst
     }
 
+    /// Deny rules inside command and process substitutions (`$(…)`, `<(…)`,
+    /// `>(…)`, backticks), groups, function bodies and `case` arms (review fix 232):
+    /// every `(`, `)`, backtick, `{` and `}` is read as a command separator, which
+    /// splits more eagerly than the shell does, so only a deny counts from this view.
+    fn nested_deny(&self, command: &str, depth: usize) -> Option<(Decision, Option<&Rule>)> {
+        let flat: String =
+            command.chars().map(|c| if matches!(c, '(' | ')' | '`' | '{' | '}') { ';' } else { c }).collect();
+        if flat == command {
+            return None;
+        }
+        for part in split_command(&flat) {
+            let d = self.decide_one("bash", &part);
+            if d.0 == Decision::Deny {
+                return Some(d);
+            }
+        }
+        for part in split_quoted(&flat) {
+            if let Unwrapped::Payload(p) | Unwrapped::Script(p) = unwrap(part) {
+                let inner = self.decide_command(&p, depth + 1);
+                if inner.0 == Decision::Deny {
+                    return Some(inner);
+                }
+            }
+        }
+        None
+    }
+
     fn decide_with_rule(&self, action: &Action) -> (Decision, Option<&Rule>) {
         if action.tool != "bash" {
             return self.decide_one(&action.tool, &action.resource);
@@ -182,7 +214,7 @@ impl OrderedRules {
         if worst.0 == Decision::Deny {
             return worst;
         }
-        if worst.0 == Decision::Allow && (action.resource.contains("$(") || action.resource.contains('`')) {
+        if worst.0 == Decision::Allow && has_substitution(&action.resource) {
             return (Decision::Ask, None);
         }
         // Risk rails (GRAFT-0042): fetch-to-exec, forced recursive deletes, raw disk
@@ -192,6 +224,12 @@ impl OrderedRules {
         }
         worst
     }
+}
+
+/// Command substitution (`$(…)`, backticks) or process substitution (`<(…)`,
+/// `>(…)`, review fix 232): a command whose output or name is only known when it runs.
+fn has_substitution(command: &str) -> bool {
+    command.contains("$(") || command.contains('`') || command.contains("<(") || command.contains(">(")
 }
 
 fn severity(d: Decision) -> u8 {
@@ -562,6 +600,56 @@ mod tests {
         assert_eq!(with_allow.explain(&act("bash", "timeout 60 git push")).as_deref(), Some("ask the user to push"));
         // Wrapped commands the rules allow stay allowed.
         for cmd in ["timeout 60 cargo test", "env RUST_LOG=1 cargo test", "bash -c 'git status'", "nice git pull"] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn deny_rules_see_substitutions_redirections_functions_and_case_arms() {
+        // Review fix 232, SPEC-0006 AC35: each of these was Allow under allow-all + deny,
+        // and Ask (so run under `--yes`) under default + deny.
+        let deny = Rule::new("bash", "git push*", Decision::Deny);
+        let with_allow = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow), deny.clone()]);
+        let deny_only = OrderedRules::with_extra(vec![deny]);
+        for cmd in [
+            "cat <(git push)",
+            "tee >(git push) < f",
+            "diff <(git status) <(git push origin)",
+            "echo $(git push)",
+            "echo `git push`",
+            "x=$(git push)",
+            "2>/dev/null git push",
+            ">/tmp/x git push",
+            "2> /dev/null git push",
+            "&>log git push",
+            "</dev/null git push",
+            "function f { git push; }; f",
+            "function f() { git push; }; f",
+            "f() { git push; }; f",
+            "f () { git push; }; f",
+            "f() { true; git push; }; f",
+            "case x in x) git push;; esac",
+            "case x in (x) git push;; esac",
+            "case x in a) true;; b|x) git push;; esac",
+            "case x in\nx)\ngit push\n;;\nesac",
+            "{ git push; }",
+            "if true; then 2>/dev/null git push; fi",
+        ] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (allow-all + deny)");
+            assert_eq!(deny_only.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (default + deny)");
+        }
+        // Process substitution is at least `ask`, like `$(`.
+        let allow_all = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in ["cat <(git status)", "tee >(wc -l) < f"] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Ask, "{cmd}");
+        }
+        // Allowed forms stay allowed.
+        for cmd in [
+            "2>/dev/null git status",
+            "f() { git status; }; f",
+            "case x in x) git status;; esac",
+            "git commit -m 'fix(core): x'",
+        ] {
             assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd}");
         }
     }

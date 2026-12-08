@@ -1160,6 +1160,17 @@ fn always_for_web_fetch_is_per_host() {
         "ls; python x.py",
         "git",
         "echo 'quoted'",
+        // Review fix 232: substitutions, leading redirections, function bodies,
+        // `case` arms and keywords never give a key.
+        "cat <(git push)",
+        "2>/dev/null git push",
+        ">/tmp/x git push",
+        "function f { git push; }; f",
+        "f() { git push; }; f",
+        "case x in x) git push;; esac",
+        "function f if true; then git push; fi; f",
+        "if true; then git push; fi",
+        "while true; do git push; done",
     ] {
         assert!(always_keys("bash", keyless).is_empty(), "{keyless}");
     }

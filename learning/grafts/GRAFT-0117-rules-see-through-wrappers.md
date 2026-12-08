@@ -90,3 +90,19 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 232)
+
+Review 200 (S4): with `bash * = allow` and `bash git push* = deny`,
+`cat <(git push)`, `2>/dev/null git push`, `>/tmp/x git push`,
+`function f { git push; }; f`, `f() { git push; }; f` and
+`case x in x) git push;; esac` were allowed (and only asked, so run under
+`--yes`, with the default rules). Now: the unwrapper skips leading redirections
+and reads function bodies and `case` arms as payloads (shared with the network
+rail, iteration 231); deny rules are also checked against a view of the line in
+which every `(`, `)`, backtick, `{` and `}` separates commands (deny-only, since
+that view over-splits); `<(`/`>(` are at least `ask`, like `$(`; and parts
+starting with a shell keyword (`then`, `do`, `function`, `case` …) give no
+"always" key. SPEC-0006 AC35, tests
+`deny_rules_see_substitutions_redirections_functions_and_case_arms`,
+`unwraps_payloads`, `always_for_bash_is_scoped_to_the_command`.

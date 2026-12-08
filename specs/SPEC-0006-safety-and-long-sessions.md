@@ -114,3 +114,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `&>f`, `2>&1`, `{fd}>f`, with the target attached or as the next word) and
   inside function bodies (`function f { curl …; }`, `f() { curl …; }`); the
   redirection target and the function name are not taken as the command.
+- **AC35** A shell deny rule also applies to the command inside a process
+  substitution (`cat <(git push)`, `tee >(git push)`) or command substitution,
+  after leading redirections (`2>/dev/null git push`, `>/tmp/x git push`), in a
+  function body (`function f { git push; }`, `f() { git push; }`) and in a
+  `case` arm (`case x in x) git push;; esac`), whatever allow rule matches the
+  line; process substitution, like `$(`, is at least `ask`. None of these
+  forms, nor a part starting with a shell keyword, gives an "always" key.

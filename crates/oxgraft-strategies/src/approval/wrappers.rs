@@ -528,6 +528,17 @@ pub fn unwrap(part: &str) -> Unwrapped {
     {
         return Unwrapped::Payload(part[first.start + 1..].trim_end_matches([')', '}']).to_string());
     }
+    // `case x in x) git push`: an arm's commands follow its pattern (review fix 232).
+    if first.value == "case" {
+        return match toks.iter().position(|t| t.value == "in").and_then(|k| toks.get(k + 1)) {
+            Some(t) => after_paren(part, t.start),
+            None => Unwrapped::Plain,
+        };
+    }
+    // A later arm (`b) git push` after `;;`, a newline or a `|` alternative).
+    if !first.value.starts_with(['(', '$']) && first.value.contains(')') {
+        return after_paren(part, first.start);
+    }
     let name = program(&first.value);
     if let Some((_, spec, positionals)) = PREFIXES.iter().find(|(n, _, _)| *n == name) {
         let Some((mut i, seen)) = parse_options(&toks, 1, spec) else {
@@ -593,6 +604,17 @@ fn function_body(part: &str, toks: &[Token], mut i: usize) -> Unwrapped {
         _ => {}
     }
     rest_source(part, toks, i)
+}
+
+/// What follows the first `)` at or after byte `from` (a `case` pattern's end).
+fn after_paren(part: &str, from: usize) -> Unwrapped {
+    match part[from..].find(')') {
+        Some(p) => {
+            let body = part[from + p + 1..].trim();
+            if body.is_empty() { Unwrapped::Plain } else { Unwrapped::Payload(body.to_string()) }
+        }
+        None => Unwrapped::Plain,
+    }
 }
 
 /// Length in bytes of the redirection operator `raw` starts with (`>`, `2>>`,
@@ -931,6 +953,12 @@ mod tests {
             ("function f() { git push", payload("{ git push")),
             ("f() { git push", payload("{ git push")),
             ("f ( ) { git push", payload("{ git push")),
+            // Review fix 232: `case` arms.
+            ("case x in x) git push", payload("git push")),
+            ("case \"$v\" in a|x) git push", payload("git push")),
+            ("b) git push", payload("git push")),
+            ("x)git push", payload("git push")),
+            ("case x in", Unwrapped::Plain),
         ] {
             assert_eq!(unwrap(cmd), want, "{cmd}");
         }
