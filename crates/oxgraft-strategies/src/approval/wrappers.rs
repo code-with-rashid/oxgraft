@@ -1607,13 +1607,108 @@ pub(super) fn respellings(part: &str) -> Vec<String> {
     let c = command_word(part, &toks);
     if let Some(t) = toks.get(c) {
         for name in command_names(part, &toks, c) {
-            if let Some(sub) = name.strip_prefix("git-").filter(|s| !s.is_empty()) {
+            if let Some(sub) = name.strip_prefix("git-").filter(|s| git_program(s)) {
                 out.push(format!("{}git {sub}{}", &part[..t.start], &part[t.end..]));
                 break;
             }
         }
     }
     out
+}
+
+/// git commands whose names have a dash, run as `git-NAME` from git's exec path.
+const GIT_DASHED: &[&str] = &[
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "check-ref-format",
+    "checkout-index",
+    "cherry-pick",
+    "commit-graph",
+    "commit-tree",
+    "count-objects",
+    "credential-cache",
+    "credential-store",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "fast-export",
+    "fast-import",
+    "fetch-pack",
+    "filter-branch",
+    "fmt-merge-msg",
+    "for-each-ref",
+    "for-each-repo",
+    "format-patch",
+    "fsck-objects",
+    "get-tar-commit-id",
+    "hash-object",
+    "http-backend",
+    "http-fetch",
+    "http-push",
+    "index-pack",
+    "init-db",
+    "interpret-trailers",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "merge-base",
+    "merge-file",
+    "merge-index",
+    "merge-octopus",
+    "merge-one-file",
+    "merge-ours",
+    "merge-recursive",
+    "merge-resolve",
+    "merge-subtree",
+    "merge-tree",
+    "multi-pack-index",
+    "name-rev",
+    "pack-objects",
+    "pack-redundant",
+    "pack-refs",
+    "patch-id",
+    "prune-packed",
+    "range-diff",
+    "read-tree",
+    "receive-pack",
+    "remote-ext",
+    "remote-fd",
+    "remote-ftp",
+    "remote-ftps",
+    "remote-http",
+    "remote-https",
+    "request-pull",
+    "rev-list",
+    "rev-parse",
+    "send-email",
+    "send-pack",
+    "sh-i18n",
+    "sh-setup",
+    "show-branch",
+    "show-index",
+    "show-ref",
+    "sparse-checkout",
+    "symbolic-ref",
+    "unpack-file",
+    "unpack-objects",
+    "update-index",
+    "update-ref",
+    "update-server-info",
+    "upload-archive",
+    "upload-pack",
+    "verify-commit",
+    "verify-pack",
+    "verify-tag",
+    "write-tree",
+];
+
+/// Whether `git-SUB` is read as `git SUB` (AC91): SUB is one word (`git-push`,
+/// `git-lfs`) or one of git's dashed commands (`git-cherry-pick`). A longer
+/// dashed name (`git-push-helper`) is a program of its own (review fix 301).
+fn git_program(sub: &str) -> bool {
+    !sub.is_empty() && (!sub.contains('-') || GIT_DASHED.contains(&sub))
 }
 
 /// Whether `name` is one of git's config or program variables, read like `-c`
@@ -1805,7 +1900,9 @@ const PRINTERS: &[&str] = &["echo", "printf", "print", "say", "write-host", "wri
 
 /// Programs whose first operand is a pattern or script (unless one is given by
 /// an option), not a path.
-const PATTERN_FIRST: &[&str] = &["grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "sed", "awk", "gawk", "perl"];
+/// `jq`, `yq` and the like take a filter (`jq '.env' config.json`, review fix 301).
+const PATTERN_FIRST: &[&str] =
+    &["grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "sed", "awk", "gawk", "perl", "jq", "yq", "gojq", "jaq"];
 
 /// The words of the simple command `part` that may name a file, quotes removed
 /// (review fix 284): the catch-all path rules (the default `*.env` deny) are
@@ -1826,12 +1923,15 @@ pub(super) fn path_words(part: &str) -> Vec<String> {
     }
     let pattern_first = PATTERN_FIRST.contains(&name.as_str())
         && !toks.iter().skip(c + 1).any(|t| {
-            matches!(t.value.as_str(), "-e" | "-f" | "--regexp" | "--file" | "--expression")
+            matches!(t.value.as_str(), "-e" | "-f" | "--regexp" | "--file" | "--expression" | "--from-file")
                 || t.value.starts_with("--regexp=")
                 || t.value.starts_with("--file=")
                 || t.value.starts_with("--expression=")
+                || t.value.starts_with("--from-file=")
         });
     let mut pattern_skipped = !pattern_first;
+    // `yq eval '.env' f`: yq 4's subcommand comes before the filter.
+    let mut subcommand = name == "yq";
     let mut out = Vec::new();
     let mut i = 0;
     let mut options = true;
@@ -1883,6 +1983,9 @@ pub(super) fn path_words(part: &str) -> Vec<String> {
                     // (or the rest of a cluster, which is never `.env`).
                     push(&mut out, t, &v[letter.len()..]);
                 }
+                continue;
+            }
+            if std::mem::take(&mut subcommand) && matches!(v, "e" | "eval" | "ea" | "eval-all") {
                 continue;
             }
             if !pattern_skipped {
@@ -2536,6 +2639,10 @@ mod tests {
         assert_eq!(respellings("git <<< x push"), ["git push"]);
         assert_eq!(respellings("X=1 /usr/lib/git-core/git-push o"), ["X=1 git push o"]);
         assert!(respellings("git push").is_empty());
+        // SPEC-0006 AC114 (review fix 301)
+        assert!(respellings("git-push-helper status").is_empty());
+        assert_eq!(respellings("git-cherry-pick x"), ["git cherry-pick x"]);
+        assert_eq!(respellings("git-lfs push"), ["git lfs push"]);
         assert_eq!(git_exports("export GIT_SSH_COMMAND='git push' PATH=x"), ["GIT_SSH_COMMAND='git push'"]);
         assert_eq!(git_exports("GIT_PAGER=less"), ["GIT_PAGER=less"]);
         assert_eq!(git_exports("declare -gx GIT_CONFIG_COUNT=1"), ["GIT_CONFIG_COUNT=1"]);

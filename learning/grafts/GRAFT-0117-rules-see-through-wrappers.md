@@ -326,3 +326,21 @@ pattern and `.env` was skipped as the pattern) and `git commit -e .env -q`.
 A value attached to a short option (`-d@.env`, `-T.env`) and the file of a
 curl/httpie form argument (`@.env`, `f=@.env`, `f=<.env`, `f@.env`) are file
 arguments. SPEC-0006 AC113; test `deny_rules_resist_known_shell_bypasses`.
+
+## Review fix (iteration 301)
+
+Review 282 (M1) found false denials from 283 and 284: `jq '.env' config.json`,
+`jq -r .env.API_URL settings.json` and `yq .env compose.yaml` were denied by
+the default `*.env` rule (a jq/yq filter read as a path), and
+`git-push-helper status` was denied by `git push*` (respelled as
+`git push-helper`). `jq`, `yq`, `gojq` and `jaq` now take a filter as their
+first operand (after yq 4's `e`/`eval`), like `grep` takes a pattern; a file
+operand (`jq . .env.local`) is still a path. Decision for `git-SUB`: it is
+read as `git SUB` only when SUB is one word (`git-push`, `git-lfs`, any
+external `git-foo`) or one of git's own dashed commands (an explicit list:
+`cherry-pick`, `upload-pack`, `receive-pack` …); a longer dashed name is a
+program of its own. A git subcommand missing from that list would lose the
+`git-SUB` respelling only for its dashed exec-path spelling. `git-pushy` is
+still denied by `git push*`, as `git pushy` is: that is the rule's own glob.
+SPEC-0006 AC114; tests `deny_rules_resist_known_shell_bypasses`,
+`more_wrappers_are_unwrapped`.

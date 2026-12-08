@@ -235,6 +235,18 @@ fn deny_rules_resist_known_shell_bypasses() {
             bad.push(format!("DENY? {cmd:<60} allow+rm_deny={a:?}"));
         }
     }
+    // SPEC-0006 AC91, AC114: git's dashed commands are still read as `git SUB`.
+    let pick_deny = OrderedRules::with_extra(vec![
+        Rule::new("bash", "*", Decision::Allow),
+        Rule::new("bash", "git cherry-pick*", Decision::Deny),
+        Rule::new("bash", "git lfs push*", Decision::Deny),
+    ]);
+    for cmd in ["git-cherry-pick x", "/usr/lib/git-core/git-cherry-pick x", "git-lfs push origin"] {
+        let a = pick_deny.decide(&act(cmd));
+        if a != Decision::Deny {
+            bad.push(format!("DENY? {cmd:<60} allow+pick_deny={a:?}"));
+        }
+    }
     let dflt = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
     for cmd in [
         "git commit -m \"document how to fill .env\"",
@@ -321,6 +333,15 @@ fn deny_rules_resist_known_shell_bypasses() {
         "cp .env.example .env.sample",
         "find . -name '*.env'",
         "echo \".env\" >> .gitignore",
+        // SPEC-0006 AC114 (review fix 301): jq/yq filters aren't paths, and
+        // a longer `git-*` program isn't a git subcommand.
+        "jq '.env' config.json",
+        "jq -r .env.API_URL settings.json",
+        "yq .env compose.yaml",
+        "yq e '.env' compose.yaml",
+        "yq eval -r .env.KEY compose.yaml",
+        "gojq .env x.json",
+        "git-push-helper status",
         // SPEC-0006 AC113: text options of the programs that take them.
         "grep -e .env src",
         "sed -e s/.env/x/ notes.txt",
@@ -409,6 +430,11 @@ fn deny_rules_resist_known_shell_bypasses() {
         "grep -F KEY .env -c",
         "awk -F : '{print}' .env other.txt",
         "git commit -e .env -q",
+        // SPEC-0006 AC114: a jq/yq file operand is still a file.
+        "jq . .env.local",
+        "jq -r .x .env -c",
+        "yq e . .env.local",
+        "jq --rawfile s .env -n '$s'",
     ] {
         let a = allow_all.decide(&act(cmd));
         let b = defaults.decide(&act(cmd));

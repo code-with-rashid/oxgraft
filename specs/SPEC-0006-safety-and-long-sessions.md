@@ -311,7 +311,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `>|`: AC110).
 - **AC91** A command word naming one of git's exec-path programs
   (`/usr/lib/git-core/git-push`, `…/libexec/git-core/git-push`, `git-push`
-  on `PATH`, `git-push.exe`) is also read as `git SUB` (`git push`).
+  on `PATH`, `git-push.exe`) is also read as `git SUB` (`git push`), for the
+  names of AC114.
 - **AC92** More launchers are read as wrappers (GRAFT-0117): `find … -exec`,
   `-execdir`, `-ok` and `-okdir` `CMD … ;|+` (each command; `-exec {} …` is
   uninspectable), `unshare`, `nsenter`, `chroot DIR CMD`, `strace`,
@@ -380,6 +381,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   to a short option (`curl -d@.env`, `curl -T.env`) and the file of a form
   argument (`@.env`, `f=@.env`, `f=<.env`, `f@.env`, as curl and httpie read
   them) are file arguments too.
+- **AC114** (amends AC91 and AC94) `git-SUB` is read as `git SUB` when SUB is
+  one word (`git-push`, `git-lfs`) or one of git's own dashed commands
+  (`git-cherry-pick`, `git-upload-pack` …); a longer dashed program
+  (`git-push-helper status`) is a program of its own and isn't denied by
+  `git push*`. The first operand of `jq`, `yq`, `gojq` and `jaq` is a filter,
+  not a path (after yq 4's `e`/`eval`/`ea`/`eval-all`), so
+  `jq '.env' config.json` and `yq .env compose.yaml` stay allowed while
+  `jq . .env.local` is denied.
 - **AC100** A sandboxed command can't reach the host's unix sockets (D-Bus,
   docker.sock, ssh and gpg agents), with or without network. Linux: bubblewrap
   loads a seccomp filter (`--seccomp`) for the forwarder and the command that
