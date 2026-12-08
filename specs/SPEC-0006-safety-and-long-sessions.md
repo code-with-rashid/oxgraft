@@ -128,6 +128,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   is a path between a writable root and a protected path), not only its own,
   so placeholders left while processes overlapped, or by a crash, don't stay.
   A file or directory Oxgraft did not create is never removed.
+- **AC46** Inside the bubblewrap sandbox `.oxgraft/placeholders.lock` is
+  replaced by `/dev/null`, so a sandboxed command, even one running as root,
+  can't take or hold the lock of AC31.
 - **AC34** The network rail of AC14 finds the fetcher after leading
   redirections (`2>/dev/null curl …`, `>/dev/null curl …`, `</dev/null wget …`,
   `&>f`, `2>&1`, `{fd}>f`, with the target attached or as the next word) and

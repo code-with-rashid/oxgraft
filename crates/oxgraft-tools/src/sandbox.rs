@@ -234,9 +234,10 @@ const PLACEHOLDER_RECORD: &str = "placeholders";
 
 /// Open `.oxgraft/placeholders.lock` in the workspace and take a shared lock on
 /// it, waiting up to `wait` while another process holds it exclusively (S2).
-/// The file is write-only (mode 0200): inside the sandbox `.oxgraft` is
-/// read-only, so a sandboxed command (not running as root) can open it neither
-/// for writing nor for reading, and can't hold the lock to stall Oxgraft.
+/// Inside the bubblewrap sandbox the file is replaced by `/dev/null`, so a
+/// sandboxed command can't hold the lock to stall Oxgraft, even as root
+/// (review M1); the file is also write-only (mode 0200) in the read-only
+/// `.oxgraft`, which alone stops a command that isn't root.
 #[cfg(unix)]
 fn placeholder_lock(ws: &Path, wait: std::time::Duration) -> Result<Option<std::fs::File>, String> {
     use rustix::fs::{FlockOperation, flock};
@@ -453,12 +454,14 @@ impl Drop for Placeholders {
 }
 
 /// bubblewrap arguments (everything after the program name). `ancestors` are the
-/// directories above a nested protected path ([`protected_ancestors`]).
+/// directories above a nested protected path ([`protected_ancestors`]); `hidden`
+/// are files replaced by `/dev/null` inside the sandbox (the placeholder lock).
 fn bwrap_args(
     ws: &Path,
     writable: &[String],
     read_only: &[PathBuf],
     ancestors: &[PathBuf],
+    hidden: &[PathBuf],
     network: bool,
     command: &str,
 ) -> Vec<String> {
@@ -486,6 +489,11 @@ fn bwrap_args(
     // vanished since makes bwrap fail rather than leave the path creatable.
     for p in read_only {
         a.extend(["--ro-bind".into(), s(p), s(p)]);
+    }
+    // Last: the command sees `/dev/null` there, not the real file, so it can't
+    // take Oxgraft's lock even as root (review M1 of iterations 222-245).
+    for p in hidden {
+        a.extend(["--ro-bind".into(), "/dev/null".into(), s(p)]);
     }
     if !network {
         a.push("--unshare-net".into());
@@ -584,8 +592,10 @@ pub fn confined(
         let exists = |p: &PathBuf| p.symlink_metadata().is_ok();
         let read_only: Vec<PathBuf> = read_only.into_iter().filter(exists).collect();
         let ancestors: Vec<PathBuf> = ancestors.into_iter().filter(exists).collect();
+        let lock = ws.join(".oxgraft").join("placeholders.lock");
+        let hidden: Vec<PathBuf> = [lock].into_iter().filter(|p| p.is_file()).collect();
         let mut c = Command::new(bwrap);
-        c.args(bwrap_args(&ws, writable, &read_only, &ancestors, network, command));
+        c.args(bwrap_args(&ws, writable, &read_only, &ancestors, &hidden, network, command));
         return Ok((c, placeholders));
     }
     if cfg!(target_os = "macos") {
@@ -643,7 +653,7 @@ mod tests {
             assert!(ro.contains(&ws.join(d)), "{d} must be read-only: {ro:?}");
         }
         assert!(!ro.iter().any(|p| p.ends_with("src")));
-        let args = bwrap_args(&ws, &[], &ro, &[], false, "true");
+        let args = bwrap_args(&ws, &[], &ro, &[], &[], false, "true");
         let w = ws.to_string_lossy().to_string();
         let git = ws.join(".git").to_string_lossy().to_string();
         let bind = pos(&args, &["--bind", &w, &w]);
@@ -669,7 +679,7 @@ mod tests {
             let m = std::fs::metadata(ws.join(f)).unwrap();
             assert!(m.is_file() && m.len() == 0, "{f}");
         }
-        let args = bwrap_args(&ws, &[], &ro, &[], false, "true");
+        let args = bwrap_args(&ws, &[], &ro, &[], &[], false, "true");
         assert!(!args.iter().any(|a| a == "--ro-bind-try"), "{args:?}");
         for name in [".claude", "AGENTS.md", ".github/workflows", ".git"] {
             let p = ws.join(name).to_string_lossy().to_string();
@@ -781,6 +791,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    // Review M1 of iterations 222-245, SPEC-0006 AC46: inside the sandbox the
+    // placeholder lock is not the real file, so a command (even as root, where the
+    // 0200 mode doesn't stop it) can't hold Oxgraft's lock. Real bwrap where it works.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandboxed_commands_cannot_reach_the_placeholder_lock_when_available() {
+        use std::os::unix::fs::MetadataExt;
+        let ws = temp_ws("ro-lock-hidden");
+        let cmd = "stat -L -c '%d:%i' .oxgraft/placeholders.lock; \
+                   flock -n -x .oxgraft/placeholders.lock -c 'echo GOT-EXCLUSIVE' 2>/dev/null; echo done";
+        let (mut c, held) = match confined(cmd, &ws, &[], false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping: {e}");
+                return;
+            }
+        };
+        let out = c.current_dir(&ws).output().unwrap();
+        let real = std::fs::metadata(ws.join(".oxgraft/placeholders.lock")).unwrap();
+        drop(held);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("done"), "{out:?}");
+        let seen = stdout.lines().next().unwrap_or_default();
+        assert_ne!(seen, format!("{}:{}", real.dev(), real.ino()), "the real lock file is reachable: {out:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     // GRAFT-0133: a symlinked protected dir is protected at its real location.
     #[cfg(unix)]
     #[test]
@@ -881,7 +918,7 @@ mod tests {
         let ro = read_only_paths(&roots);
         let anc = protected_ancestors(&ro, &roots);
         assert_eq!(anc, [ws.join(".github")]);
-        let args = bwrap_args(&ws, &[], &ro, &anc, false, "true");
+        let args = bwrap_args(&ws, &[], &ro, &anc, &[], false, "true");
         let (w, gh, wf) = (
             ws.to_string_lossy().to_string(),
             ws.join(".github").to_string_lossy().to_string(),

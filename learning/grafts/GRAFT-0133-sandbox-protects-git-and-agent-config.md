@@ -190,6 +190,19 @@ same moment (`AlreadyExists`) is now taken as existing instead of refusing the
 command. Leftovers from a crash are cleaned up the same way. SPEC-0006 AC45.
 Test: `placeholders_left_by_an_overlap_are_removed_later`.
 
+Review fix (iteration 250, review M1 of iterations 222-245): the 0200 mode of
+`.oxgraft/placeholders.lock` only stops a command that isn't root; run as root
+(containers, CI) a sandboxed command could open and `flock` it, stalling later
+sandboxed commands for 10 s each (refused, so a denial of service only) or
+keeping placeholders from being removed. bubblewrap now mounts `/dev/null` over
+the lock file, last, so inside the sandbox the path is not the real inode and
+no lock taken there reaches Oxgraft's. Cheaper than moving the lock to the user
+data dir, which would split the lock between processes with a different
+`OXGRAFT_DATA_DIR` and break the S2 guarantee. Left: the same file reached
+through another host mount of the workspace is not hidden. SPEC-0006 AC46.
+Test: `sandboxed_commands_cannot_reach_the_placeholder_lock_when_available`
+(checked failing first as root: the sandbox saw the real inode).
+
 ## Decision
 
 Pending maintainer review.
