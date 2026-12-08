@@ -56,6 +56,10 @@ pub fn stream_with_retries(
     with_retries(policy, sleep, on_retry, &mut || provider.stream(request, on_text))
 }
 
+/// Prefix of provider errors for streams that stopped making progress
+/// (kept equal to `oxgraft_providers::http::STALLED`; core can't depend on providers).
+pub const STALLED: &str = "stream stalled";
+
 fn with_retries(
     policy: &RetryPolicy,
     sleep: &dyn Fn(Duration),
@@ -63,11 +67,19 @@ fn with_retries(
     call: &mut dyn FnMut() -> Result<Completion, ProviderError>,
 ) -> Result<Completion, ProviderError> {
     let mut attempt = 0;
+    let mut stalls = 0;
     loop {
         attempt += 1;
         match call() {
             Ok(c) => return Ok(c),
+            // A stalled stream usually stalls again at the same point (e.g. a provider
+            // holding back huge tool arguments): retry it once, not `max_attempts` times
+            // of a long idle timeout each (GRAFT-0137, after Qwen Code).
+            Err(e) if e.message.starts_with(STALLED) && stalls >= 1 => return Err(e),
             Err(e) if e.retryable() && attempt < policy.max_attempts => {
+                if e.message.starts_with(STALLED) {
+                    stalls += 1;
+                }
                 let wait = policy.wait(attempt, e.retry_after_ms);
                 on_retry(attempt, wait, &e);
                 sleep(wait);
@@ -132,6 +144,24 @@ mod tests {
         let mut retries = 0;
         assert!(complete_with_retries(&p, &req(), &policy, &|_| {}, &mut |_, _, _| retries += 1).is_err());
         assert_eq!(retries, 2);
+    }
+
+    // GRAFT-0137: a stalled stream is retried once, not max_attempts times.
+    #[test]
+    fn stalled_streams_are_retried_only_once() {
+        struct Stalls;
+        impl Provider for Stalls {
+            fn id(&self) -> &str {
+                "stalls"
+            }
+            fn complete(&self, _r: &CompletionRequest) -> Result<Completion, ProviderError> {
+                Err(ProviderError::new("stalls", ErrorKind::Transient, format!("{STALLED}: no data for 180 s")))
+            }
+        }
+        let mut retries = 0;
+        let r = complete_with_retries(&Stalls, &req(), &RetryPolicy::default(), &|_| {}, &mut |_, _, _| retries += 1);
+        assert!(r.is_err());
+        assert_eq!(retries, 1);
     }
 
     #[test]

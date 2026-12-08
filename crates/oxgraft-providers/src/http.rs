@@ -7,6 +7,20 @@ use serde_json::Value;
 
 /// A stream with no bytes for this long is treated as dropped (transient).
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// A stream that keeps trickling bytes past this is cut off (GRAFT-0137);
+/// `OXGRAFT_STREAM_MAX_SECS` overrides it.
+const STREAM_MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+/// Errors for streams that stopped making progress start with this; core
+/// retries them only once (GRAFT-0137, after Qwen Code).
+pub(crate) const STALLED: &str = "stream stalled";
+
+fn stream_max_lifetime() -> Duration {
+    std::env::var("OXGRAFT_STREAM_MAX_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(STREAM_MAX_LIFETIME, Duration::from_secs)
+}
 
 pub(crate) fn post_json(
     provider: &str,
@@ -41,10 +55,35 @@ pub(crate) fn read_sse(
     reader: impl std::io::BufRead,
     on_event: &mut dyn FnMut(&str, &str) -> Result<(), ProviderError>,
 ) -> Result<(), ProviderError> {
+    read_sse_until(provider, reader, std::time::Instant::now() + stream_max_lifetime(), on_event)
+}
+
+fn read_sse_until(
+    provider: &str,
+    reader: impl std::io::BufRead,
+    deadline: std::time::Instant,
+    on_event: &mut dyn FnMut(&str, &str) -> Result<(), ProviderError>,
+) -> Result<(), ProviderError> {
     let (mut event, mut data) = (String::new(), String::new());
     for line in reader.lines() {
-        let line =
-            line.map_err(|e| ProviderError::new(provider, ErrorKind::Transient, format!("stream interrupted: {e}")))?;
+        let line = line.map_err(|e| {
+            let message = if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                format!("{STALLED}: no data for {} s", STREAM_IDLE_TIMEOUT.as_secs())
+            } else {
+                format!("stream interrupted: {e}")
+            };
+            ProviderError::new(provider, ErrorKind::Transient, message)
+        })?;
+        if std::time::Instant::now() > deadline {
+            return Err(ProviderError::new(
+                provider,
+                ErrorKind::Transient,
+                format!(
+                    "{STALLED}: still streaming after {} s (OXGRAFT_STREAM_MAX_SECS)",
+                    stream_max_lifetime().as_secs()
+                ),
+            ));
+        }
         let line = line.strip_suffix('\r').unwrap_or(&line);
         if line.is_empty() {
             if !data.is_empty() || !event.is_empty() {
@@ -186,5 +225,27 @@ mod tests {
         assert_eq!(error_message(r#"{"error":"nope"}"#), "nope");
         assert_eq!(error_message("  "), "(empty response body)");
         assert_eq!(error_message("plain"), "plain");
+    }
+
+    // GRAFT-0137: an idle read timeout is reported as a stalled stream.
+    #[test]
+    fn idle_timeouts_are_stalls() {
+        struct Stall;
+        impl std::io::Read for Stall {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"))
+            }
+        }
+        let e = read_sse("t", std::io::BufReader::new(Stall), &mut |_, _| Ok(())).unwrap_err();
+        assert!(e.message.starts_with(STALLED), "{}", e.message);
+        assert!(e.retryable());
+    }
+
+    // GRAFT-0137: a stream still running past its lifetime is cut off.
+    #[test]
+    fn streams_past_their_lifetime_are_cut_off() {
+        let past = std::time::Instant::now() - Duration::from_secs(1);
+        let e = read_sse_until("t", "data: x\n\n".as_bytes(), past, &mut |_, _| Ok(())).unwrap_err();
+        assert!(e.message.starts_with(STALLED), "{}", e.message);
     }
 }
