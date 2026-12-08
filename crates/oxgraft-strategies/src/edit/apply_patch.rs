@@ -53,7 +53,16 @@ fn parse(edit: &str) -> Result<Vec<Hunk>, EditError> {
                     "use the `write` tool to add files; only Update hunks apply here".into(),
                 ));
             }
-            continue; // Begin/End Patch, Update File, Move to, End of File
+            // A rename can't be done by editing one file's content; skipping the line
+            // would edit the file in place and report success (kilocode review).
+            if line.starts_with("*** Move to") {
+                return Err(EditError::Malformed(
+                    "`*** Move to:` is not supported; apply the hunks without it, then rename the file with bash \
+                     (e.g. `git mv` or `mv`)"
+                        .into(),
+                ));
+            }
+            continue; // Begin/End Patch, Update File, End of File
         }
         if let Some(rest) = line.strip_prefix("@@") {
             if let Some(h) = current.take()
@@ -172,5 +181,16 @@ mod tests {
         assert!(matches!(ApplyPatch.apply("a\n", "-zzz\n+y\n"), Err(EditError::NotFound(_))));
         assert!(matches!(ApplyPatch.apply("a\n", "*** Add File: n.rs\n+x\n"), Err(EditError::Malformed(_))));
         assert!(matches!(ApplyPatch.apply("a\n", "garbage line\n"), Err(EditError::Malformed(_))));
+    }
+
+    // A move is refused, not silently turned into an in-place edit (kilocode review).
+    #[test]
+    fn move_to_is_refused() {
+        let patch =
+            "*** Begin Patch\n*** Update File: x.rs\n*** Move to: y.rs\n@@ fn b() {\n-    1\n+    2\n*** End Patch";
+        match ApplyPatch.apply(FILE, patch) {
+            Err(EditError::Malformed(m)) => assert!(m.contains("Move to") && m.contains("not supported"), "{m}"),
+            other => panic!("expected Malformed, got {other:?}"),
+        }
     }
 }
