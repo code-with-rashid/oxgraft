@@ -76,13 +76,33 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Settings for the current user (`$HOME`, else `%USERPROFILE%`).
+    /// Settings for the current user (`$HOME`, else `%USERPROFILE%`), with
+    /// Oxgraft's own data and config directories protected.
     pub fn for_current_user() -> Self {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from);
-        Self { home, protected: Vec::new() }
+        Self::from_env(|k| std::env::var_os(k))
+    }
+
+    /// [`Self::for_current_user`] with the environment read through `var`.
+    /// Review fix S2 (iteration 314): every location Oxgraft keeps data in
+    /// (memory notes are injected into later sessions' prompts; checkpoints
+    /// are restored by `/undo`) or reads config from is protected, on every
+    /// platform and whatever variable overrides it now, so a grant can't
+    /// plant something a later session picks up.
+    pub fn from_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        let var = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let home = var("HOME").or_else(|| var("USERPROFILE"));
+        let mut protected: Vec<PathBuf> = Vec::new();
+        protected.extend(var("OXGRAFT_DATA_DIR"));
+        for base in [var("XDG_DATA_HOME"), var("XDG_CONFIG_HOME"), var("LOCALAPPDATA"), var("APPDATA")] {
+            protected.extend(base.map(|b| b.join("oxgraft")));
+        }
+        if let Some(home) = &home {
+            for rel in [".local/share/oxgraft", ".config/oxgraft", "Library/Application Support/oxgraft"] {
+                protected.push(home.join(rel));
+            }
+        }
+        protected.retain(|p| p.is_absolute());
+        Self { home, protected }
     }
 
     /// Every path never made writable nor held by an expansion.
@@ -560,6 +580,40 @@ mod tests {
             std::os::unix::fs::symlink(t.0.join("home/.ssh"), t.0.join("home/.cache/keys")).unwrap();
             refused(&t.p("home/.cache/keys"), &[], "protected");
         }
+    }
+
+    // Review fix S2 (iteration 314, SPEC-0006 AC141): Oxgraft's data
+    // directory (memory notes, checkpoints) and config directory, in every
+    // platform location and wherever a variable moves them, are never made
+    // writable, nor anything holding them.
+    #[cfg(unix)]
+    #[test]
+    fn oxgraft_data_and_config_directories_are_refused() {
+        let t = Ws::new("data");
+        std::fs::create_dir_all(t.0.join("home/.local/share/oxgraft/memory")).unwrap();
+        std::fs::create_dir_all(t.0.join("var/data/checkpoints")).unwrap();
+        std::fs::create_dir_all(t.0.join("var/xdg/oxgraft")).unwrap();
+        std::fs::create_dir_all(t.0.join("var/other")).unwrap();
+        let env: Vec<(&str, PathBuf)> = vec![
+            ("HOME", t.0.join("home")),
+            ("OXGRAFT_DATA_DIR", t.0.join("var/data")),
+            ("XDG_CONFIG_HOME", t.0.join("var/xdg")),
+            ("XDG_DATA_HOME", PathBuf::from("relative")),
+        ];
+        let s = Settings::from_env(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone().into_os_string()));
+        assert_eq!(s.home, Some(t.0.join("home")));
+        assert!(!s.protected.iter().any(|p| p.starts_with("relative")), "{:?}", s.protected);
+        let refused = |rel: &str| {
+            let why = check_path(&t.p(rel), &t.ws(), &[], &s).unwrap_err();
+            assert!(why.contains("protected"), "{rel}: {why}");
+        };
+        refused("home/.local/share/oxgraft/memory/global.json");
+        refused("home/.local/share/oxgraft");
+        refused("home/.local/share");
+        refused("var/data/checkpoints/x");
+        refused("var/xdg/oxgraft/config.toml");
+        refused("var/x");
+        assert_eq!(check_path(&t.p("var/other/x"), &t.ws(), &[], &s), Ok(Grant::Write(t.0.join("var/other"))));
     }
 
     // GRAFT-0178 (SPEC-0006 AC132): hosts are offered in entry form; IP

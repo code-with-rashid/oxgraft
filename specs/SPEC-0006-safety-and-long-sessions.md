@@ -535,3 +535,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   it holds more than 10,000 entries. `.github` is itself a protected name
   (a grant on it could create `workflows`). An existing file is offered as
   that file, the narrowest grant.
+- **AC141** (review fix 314) Oxgraft's data directory (memory notes,
+  checkpoints) and user config directory are never made writable, nor
+  anything holding them, in every location the CLI uses: `$OXGRAFT_DATA_DIR`,
+  `$XDG_DATA_HOME/oxgraft`, `$XDG_CONFIG_HOME/oxgraft`,
+  `%LOCALAPPDATA%\oxgraft`, `%APPDATA%\oxgraft`, `~/.local/share/oxgraft`,
+  `~/.config/oxgraft` and `~/Library/Application Support/oxgraft`.

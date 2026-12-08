@@ -103,3 +103,12 @@ offered only when a bounded walk below it (symlinks not followed, at most
 `.github` is a protected name itself (SPEC-0006 AC140). Tests:
 `a_directory_holding_a_protected_name_is_never_offered`,
 `a_directory_holding_another_repository_is_never_offered` (real bubblewrap).
+
+## Review fix (iteration 314)
+
+Only the user config directory was protected, so `~/.local/share/oxgraft/memory`
+(notes injected into every later session's prompt) and the checkpoint
+repositories `/undo` restores could be granted. `Settings::for_current_user`
+now protects Oxgraft's data and config directories in every platform location
+and under every overriding variable (SPEC-0006 AC141). Test:
+`oxgraft_data_and_config_directories_are_refused`.
