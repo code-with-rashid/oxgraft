@@ -175,9 +175,11 @@ fn send(
 /// `insufficient_quota`; other providers (DashScope among the compatible ones) use
 /// that code for ordinary rate limits, so elsewhere only billing wording counts.
 /// A response that says when to retry (`Retry-After`, or Google's `RetryInfo`
-/// in the body: `retry_hint`) is a rate limit whatever its wording: Gemini's
-/// ordinary per-minute 429 says "exceeded your current quota … billing
-/// details" (C3 review fix), so for `gemini` those phrases don't count at all.
+/// in the body: `retry_hint`) is a rate limit when only quota wording matches:
+/// Gemini's ordinary per-minute 429 says "exceeded your current quota …
+/// billing details" (C3 review fix), so for `gemini` those phrases don't count
+/// at all. Billing wording ("credit balance is too low") fails fast even with
+/// a hint (M5 review fix).
 pub(crate) fn is_billing_error(provider: &str, body: &str, retry_hint: bool) -> bool {
     let lower = body.to_ascii_lowercase();
     let code = serde_json::from_str::<Value>(body).ok().and_then(|v| {
@@ -188,11 +190,8 @@ pub(crate) fn is_billing_error(provider: &str, body: &str, retry_hint: bool) -> 
     if provider == "openai" && code.as_deref() == Some("insufficient_quota") {
         return true;
     }
-    if retry_hint {
-        return false;
-    }
-    // Wording that Gemini also uses for plain rate limits.
-    const QUOTA: &[&str] = &["exceeded your current quota", "check your plan and billing", "billing details"];
+    // Wording that only means billing: no wait helps, whatever retry hint came
+    // with it (M5 review fix: a hint used to switch every check off).
     const BILLING: &[&str] = &[
         "insufficient balance",
         "insufficient credit",
@@ -200,7 +199,13 @@ pub(crate) fn is_billing_error(provider: &str, body: &str, retry_hint: bool) -> 
         "payment required",
         "out of credits",
     ];
-    BILLING.iter().any(|p| lower.contains(p)) || (provider != "gemini" && QUOTA.iter().any(|p| lower.contains(p)))
+    if BILLING.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    // Wording that Gemini also uses for plain rate limits: a retry hint, or
+    // the `gemini` provider, makes it a rate limit.
+    const QUOTA: &[&str] = &["exceeded your current quota", "check your plan and billing", "billing details"];
+    !retry_hint && provider != "gemini" && QUOTA.iter().any(|p| lower.contains(p))
 }
 
 /// The retry delay in a Google error body (`google.rpc.RetryInfo`, e.g.
@@ -410,5 +415,19 @@ mod tests {
         assert!(!super::is_billing_error("gemini", "You exceeded your current quota. See billing details.", false));
         // ...but real billing wording still does.
         assert!(super::is_billing_error("gemini", "Payment required: insufficient credit", false));
+    }
+
+    // SPEC-0001 AC40 (M5 review fix): a retry hint only overrides the quota
+    // wording Gemini uses for rate limits; billing wording still fails fast,
+    // for every provider, and OpenAI's `insufficient_quota` too.
+    #[test]
+    fn retry_hints_do_not_hide_billing_errors() {
+        let anthropic = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#;
+        assert!(super::is_billing_error("anthropic", anthropic, true));
+        assert!(super::is_billing_error("openrouter", "Payment Required: out of credits", true));
+        assert!(super::is_billing_error("gemini", "Payment required: insufficient credit", true));
+        let quota = r#"{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}"#;
+        assert!(super::is_billing_error("openai", quota, true));
+        assert!(!super::is_billing_error("compatible", "You exceeded your current quota", true));
     }
 }

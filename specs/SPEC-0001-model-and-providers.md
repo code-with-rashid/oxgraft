@@ -72,3 +72,8 @@ provider-neutral conversation model and a small `Provider` trait.
   billing wording from any provider) is not retried and says so. When the
   server asks to wait longer than the retry policy's longest wait, the error
   is returned at once, naming the requested wait, instead of retrying early.
+- **AC40** A retry hint (`Retry-After`, or a `retryDelay` in the body) makes
+  only quota wording ("exceeded your current quota", "billing details") a
+  rate limit; billing wording ("credit balance is too low", "out of
+  credits", "payment required") and OpenAI's `insufficient_quota` are still
+  not retried, whatever hint comes with them.

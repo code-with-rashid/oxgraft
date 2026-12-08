@@ -74,3 +74,13 @@ delay) is treated as a rate limit, and the quota phrases don't count for the
 `Retry-After` with a year past 9999 overflowed (a panic in debug builds); such
 dates are rejected and the arithmetic is checked
 (`retry_after_with_a_huge_year_is_rejected`).
+
+## Review fix (iteration 260)
+
+Review 222 (M5): any retry hint (a `Retry-After` header, or a `retryDelay`
+anywhere in the body, now parsed for every provider) switched billing
+detection off entirely, so "credit balance is too low" or "out of credits"
+with a hint was retried until the retry budget ran out. The hint now
+overrides only the quota wording that Gemini also uses for rate limits;
+billing wording and OpenAI's `insufficient_quota` fail fast whatever the
+hint. SPEC-0001 AC40; test `retry_hints_do_not_hide_billing_errors`.
