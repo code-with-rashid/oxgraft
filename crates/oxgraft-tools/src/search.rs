@@ -25,14 +25,57 @@ fn walker(root: &Path) -> ignore::Walk {
     WalkBuilder::new(root).hidden(true).git_ignore(true).git_global(false).require_git(false).build()
 }
 
-fn glob_matcher(pattern: &str) -> Result<globset::GlobMatcher, String> {
-    // A bare pattern like `*.rs` should match at any depth.
-    let pattern = if pattern.contains('/') { pattern.to_string() } else { format!("**/{pattern}") };
-    GlobBuilder::new(&pattern)
+/// A parsed glob (GRAFT-0114, after Claude Code 2.1.334/2.1.336): a leading `./`
+/// anchors the pattern at the search root, a bare pattern like `*.rs` matches at
+/// any depth, and the literal directory prefix (`src` in `src/**/*.rs`) is where
+/// the walk starts, instead of walking the whole tree.
+struct GlobPattern {
+    matcher: globset::GlobMatcher,
+    /// True for a pattern with no `/` (and no `./`): also matched against file names.
+    bare: bool,
+    /// Literal leading directories, e.g. `src/tools` for `src/tools/*.rs`.
+    prefix: String,
+}
+
+fn glob_pattern(pattern: &str) -> Result<GlobPattern, String> {
+    let mut p = pattern.replace('\\', "/");
+    let anchored = p.starts_with("./");
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest.trim_start_matches('/').to_string();
+    }
+    if p.split('/').any(|c| c == "..") {
+        return Err(format!(
+            "glob `{pattern}` can't contain `..`; pass `path` to search another directory inside the workspace"
+        ));
+    }
+    if p.is_empty() {
+        return Err(format!("glob `{pattern}` matches no files; add a file pattern such as `./*.rs`"));
+    }
+    let bare = !anchored && !p.contains('/');
+    let full = if bare { format!("**/{p}") } else { p.clone() };
+    let matcher = GlobBuilder::new(&full)
         .literal_separator(true)
         .build()
         .map(|g| g.compile_matcher())
-        .map_err(|e| format!("invalid glob `{pattern}`: {e}"))
+        .map_err(|e| format!("invalid glob `{pattern}`: {e}"))?;
+    let parts: Vec<&str> = p.split('/').collect();
+    let literal = |c: &&&str| !c.is_empty() && !c.contains(['*', '?', '[', ']', '{', '}', '\\']);
+    let prefix = parts[..parts.len() - 1].iter().take_while(literal).copied().collect::<Vec<_>>().join("/");
+    Ok(GlobPattern { matcher, bare, prefix })
+}
+
+/// Where to walk for a glob: `base` joined with the pattern's literal prefix, when
+/// that is a plain directory inside the workspace (no symlinks on the way, so
+/// paths stay relative to `base`); otherwise `base` itself, as before.
+fn walk_root(workspace: &Path, base: &Path, glob: &GlobPattern) -> std::path::PathBuf {
+    if glob.prefix.is_empty() || !base.is_dir() {
+        return base.to_path_buf();
+    }
+    let narrowed = base.join(&glob.prefix);
+    match resolve(workspace, &narrowed.to_string_lossy()) {
+        Ok(real) if real == narrowed && real.is_dir() => real,
+        _ => base.to_path_buf(),
+    }
 }
 
 // ------------------------------------------------------------------- glob
@@ -44,7 +87,7 @@ impl Tool for Glob {
     fn spec(&self, _: &dyn EditFormat) -> ToolSpec {
         ToolSpec {
             name: "glob".into(),
-            description: "Find files by glob pattern (e.g. `**/*.rs`, `src/*.ts`). Respects .gitignore; \
+            description: "Find files by glob pattern (e.g. `**/*.rs`, `src/*.ts`; a bare `*.rs` matches at any depth, `./*.rs` only at the top). Respects .gitignore; \
                 skips hidden files. Returns workspace-relative paths, most recently modified first."
                 .into(),
             input_schema: json!({
@@ -65,10 +108,11 @@ impl Tool for Glob {
     fn run(&self, input: &Value, ctx: &ToolContext<'_>) -> ToolOutput {
         let pattern = try_tool!(str_field(input, "pattern"));
         let base = try_tool!(resolve(ctx.workspace, try_tool!(opt_str(input, "path")).unwrap_or(".")));
-        let matcher = try_tool!(glob_matcher(pattern));
+        let glob = try_tool!(glob_pattern(pattern));
+        let matcher = &glob.matcher;
         // Newest first (GRAFT-0096, as Claude Code's Glob): recently touched files are
         // usually the relevant ones. Ties (and unreadable times) sort by path.
-        let mut entries: Vec<(std::time::SystemTime, String)> = walker(&base)
+        let mut entries: Vec<(std::time::SystemTime, String)> = walker(&walk_root(ctx.workspace, &base, &glob))
             .filter_map(Result::ok)
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
             .filter_map(|e| {
@@ -129,20 +173,21 @@ impl Tool for Grep {
         let re = try_tool!(Regex::new(pattern).map_err(|e| format!("invalid regex: {e}")));
         let base = try_tool!(resolve(ctx.workspace, try_tool!(opt_str(input, "path")).unwrap_or(".")));
         let filter = match try_tool!(opt_str(input, "glob")) {
-            Some(g) => Some(try_tool!(glob_matcher(g))),
+            Some(g) => Some(try_tool!(glob_pattern(g))),
             None => None,
         };
         let context = input.get("context").and_then(Value::as_u64).unwrap_or(0).min(5) as usize;
         let mut matches = Vec::new();
         let mut total = 0usize;
-        for entry in walker(&base).filter_map(Result::ok) {
+        let root = filter.as_ref().map_or_else(|| base.clone(), |g| walk_root(ctx.workspace, &base, g));
+        for entry in walker(&root).filter_map(Result::ok) {
             if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 continue;
             }
             if let Some(f) = &filter {
                 let rel = entry.path().strip_prefix(&base).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
                 let name = entry.file_name().to_string_lossy();
-                if !f.is_match(&rel) && !f.is_match(name.as_ref()) {
+                if !f.matcher.is_match(&rel) && !(f.bare && f.matcher.is_match(name.as_ref())) {
                     continue;
                 }
             }
@@ -222,6 +267,43 @@ mod tests {
         let out = f.run(&Glob, json!({"pattern": "src/*.rs"}));
         assert_eq!(out.content, "src/a.rs");
         assert!(f.run(&Glob, json!({"pattern": "*.py"})).content.starts_with("no files"));
+    }
+
+    // GRAFT-0114: `./` anchors at the root; the literal prefix bounds the walk; `..` can't escape.
+    #[test]
+    fn glob_anchors_dot_slash_and_walks_only_the_prefix() {
+        let f = Fixture::new("globprefix");
+        f.file("top.rs", "fn needle() {}\n");
+        f.file("src/a.rs", "fn needle() {}\n");
+        f.file("src/deep/b.rs", "fn needle() {}\n");
+        f.file("other/c.rs", "fn needle() {}\n");
+        let sorted = |out: ToolOutput| {
+            let mut v: Vec<String> = out.content.lines().map(String::from).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(sorted(f.run(&Glob, json!({"pattern": "./*.rs"}))), vec!["top.rs"]);
+        assert_eq!(sorted(f.run(&Glob, json!({"pattern": "./src/**/*.rs"}))), vec!["src/a.rs", "src/deep/b.rs"]);
+        assert_eq!(sorted(f.run(&Glob, json!({"pattern": "src/**/*.rs"}))), vec!["src/a.rs", "src/deep/b.rs"]);
+        assert_eq!(sorted(f.run(&Glob, json!({"pattern": "./src/*.rs", "path": "."}))), vec!["src/a.rs"]);
+        let out = f.run(&Grep, json!({"pattern": "needle", "glob": "./*.rs"}));
+        assert_eq!(out.content, "top.rs:1: fn needle() {}");
+        let out = f.run(&Grep, json!({"pattern": "needle", "glob": "./src/deep/*.rs"}));
+        assert_eq!(out.content, "src/deep/b.rs:1: fn needle() {}");
+        // The walk starts at the literal prefix: an unreadable sibling is never visited.
+        assert_eq!(
+            walk_root(&f.dir, &f.dir.canonicalize().unwrap(), &glob_pattern("src/**/*.rs").unwrap()),
+            f.dir.canonicalize().unwrap().join("src")
+        );
+        assert_eq!(glob_pattern("./src/{a,b}/x/*.rs").unwrap().prefix, "src");
+        assert_eq!(glob_pattern("*.rs").unwrap().prefix, "");
+        // `..` never escapes the workspace.
+        for p in ["../*.rs", "./../x/*.rs", "src/../../*.rs"] {
+            let out = f.run(&Glob, json!({"pattern": p}));
+            assert!(out.is_error && out.content.contains("can't contain `..`"), "{p}: {}", out.content);
+            assert!(f.run(&Grep, json!({"pattern": "x", "glob": p})).is_error, "{p}");
+        }
+        assert!(f.run(&Glob, json!({"pattern": "./"})).is_error);
     }
 
     // GRAFT-0096
