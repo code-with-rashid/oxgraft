@@ -17,7 +17,9 @@ of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 the maintainer's real-model test is still the next step.
 
 **Needs the maintainer** (also in `learning/autopilot.md`): behaviour changes
-to review in PR #4: the live thinking line (0180) is on by default on a
+to review in PR #4: a pre_tool hook's stdout is now read: JSON with
+`decision: "deny"`/`"block"` or an unknown decision blocks the call, `"ask"`
+prompts a person (0184); the live thinking line (0180) is on by default on a
 terminal (`thinking_indicator = false` turns it off; nothing changes off a
 terminal or with `--json`); `/commit` no longer runs the repo's commit hooks (0125);
 MCP tools whose names needed sanitising get a hash suffix, so old rules for
@@ -33,7 +35,7 @@ file named `.git` (as in a git worktree) is now a protected path, so writing it
 asks first (0176).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
-`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013), `writing_subagents` (0176, `oxgraft worktree list|apply|discard`), `sandbox_expansion` (0178, ADR 0015), `finish_checklist` (0179), `read_images` (0181, ADR 0016),
+`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013), `writing_subagents` (0176, `oxgraft worktree list|apply|discard`), `sandbox_expansion` (0178, ADR 0015), `finish_checklist` (0179), `read_images` (0181, ADR 0016), `report_changed_files` (0185),
 `verify_gate` (0162), `run --rubric` (0163), profiles `trace-compaction` /
 `summary-fallback` (0159), `hashline` (0172), `lean-context` (0111/0155). Interactive additions:
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`

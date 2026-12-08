@@ -74,10 +74,10 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [ ] (338) sandbox expansion: a repository whose `HEAD` is a symlink isn't recognised
   - [ ] (339) sandbox expansion: an outside-home `XDG_CONFIG_HOME`/`XDG_DATA_HOME` is protected only at its `oxgraft` subfolder
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
-  - [ ] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
-  - [ ] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
-  - [ ] (342) drop null for optional tool arguments, treat a required null as missing (update GRAFT-0044; after vtcode)
-  - [ ] (343) tell the model which read files a command or post_tool hook changed (GRAFT-0185; after vtcode)
+  - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
+  - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
+  - [x] (342) drop null for optional tool arguments, treat a required null as missing (update GRAFT-0044; after vtcode)
+  - [x] (343) tell the model which read files a command or post_tool hook changed (GRAFT-0185; after vtcode)
 - [x] Independent review of iterations 312–321: 1 serious, 5 correctness, 4 minor findings (all fixed: 325–334):
   - [x] (325) sandbox expansion: bare repositories (`proj.git`) aren't spotted by the protected-name walk
   - [x] (326) sandbox expansion: an "always" grant is kept when the re-run's sandbox can't be set up, breaking every later bash call
@@ -290,3 +290,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: Bedrock and Vertex providers merged (GRAFT-0182/0183, iterations 323–324; no new dependencies, SHA-256/HMAC/CRC-32 written in-crate). All ROADMAP backlog and "still open" items are now done as trials.
 - 2026-12-08: review of 322–334 done (1 serious, 2 correctness, 2 minor; the hand-written crypto matched 274 vectors); fixes 335–339 started (R22). Watcher: 4 harnesses have new releases; triage started.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
+- 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
