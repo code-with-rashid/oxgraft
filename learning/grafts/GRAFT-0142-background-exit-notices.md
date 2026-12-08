@@ -70,3 +70,13 @@ lines: the shell's exit was seen before the reader threads had copied the
 pipes. An exit now counts once every output pipe reached end of file, or
 after a 500 ms grace period (a child the command left running can hold a pipe
 open). Test: `exit_waits_for_the_output_to_drain`.
+
+## Review fix (iteration 273)
+
+Fix 262 covered only commands started with `background: true`. A foreground
+command moved to the background at its timeout got a buffer with no open
+pipes, so its exit could still be reported before its last lines arrived. The
+move now counts the streams whose reader hasn't reached end of file (taken
+while holding the streams, so a pipe closing during the move is counted once),
+and each reader marks its pipe closed at end of file. Test:
+`moved_commands_report_their_exit_after_the_output` (SPEC-0002 AC65).

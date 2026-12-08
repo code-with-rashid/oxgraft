@@ -255,9 +255,18 @@ impl Bash {
                             Err(_) => break,
                         }
                     }
+                    // A command moved to the background counts this pipe as
+                    // open until here (review fix 273).
+                    let mut c = capture.lock().unwrap_or_else(|e| e.into_inner());
+                    c.ended = true;
+                    if let Some(buffer) = &c.forward {
+                        buffer.lock().unwrap_or_else(|e| e.into_inner()).pipe_closed();
+                    }
+                    drop(c);
                     let _ = done.send(());
                 });
             } else {
+                capture.lock().unwrap_or_else(|e| e.into_inner()).ended = true;
                 let _ = done_tx.send(());
             }
         }
@@ -276,10 +285,17 @@ impl Bash {
                         // Still running at its timeout: keep it running in the
                         // background when there is room (GRAFT-0141).
                         if !cancelled && promote {
-                            match crate::background::adopt(child, command, &mut placeholders) {
+                            // Hold the streams while the command moves, so a pipe
+                            // closing meanwhile is counted exactly once: the exit
+                            // is reported only after the pipes still open now
+                            // are drained (review fix 273, as for `start`).
+                            let mut streams: Vec<_> =
+                                captures.iter().map(|c| c.lock().unwrap_or_else(|e| e.into_inner())).collect();
+                            let open = streams.iter().filter(|c| !c.ended).count();
+                            match crate::background::adopt(child, command, &mut placeholders, open) {
                                 Ok((id, buffer)) => {
-                                    for c in &captures {
-                                        c.lock().unwrap_or_else(|e| e.into_inner()).forward = Some(buffer.clone());
+                                    for c in &mut streams {
+                                        c.forward = Some(buffer.clone());
                                     }
                                     moved = Some(id);
                                     break None;
@@ -434,6 +450,8 @@ struct Capture {
     /// Once the command moved to the background (GRAFT-0141), its output goes
     /// there (and still to the complete copy, if one is being written).
     forward: Option<Arc<Mutex<crate::background::Buffer>>>,
+    /// The stream's reader reached end of file (or there is no pipe).
+    ended: bool,
     spill_cap: u64,
     /// Bytes written to the spill file.
     spill_written: u64,
@@ -473,6 +491,7 @@ impl Capture {
             dropped: 0,
             spill: Spill::None,
             forward: None,
+            ended: false,
             spill_cap,
             spill_written: 0,
             spill_dropped: 0,
@@ -883,6 +902,31 @@ mod tests {
             seen.push_str(&f.run(&crate::background::BashOutput, json!({"id": id})).content);
         }
         assert!(seen.contains("\nafter") && !seen.contains("before"), "{seen}");
+        f.run(&crate::background::BashOutput, json!({"id": id, "kill": true}));
+    }
+
+    // SPEC-0002 AC65 (review fix 273): a command moved to the background at its
+    // timeout reports its exit only after its pipes are drained, like one
+    // started with `background: true`: here a child still writes after the
+    // shell has exited, and that line is there when the exit is.
+    #[test]
+    fn moved_commands_report_their_exit_after_the_output() {
+        if !matches!(shell_kind(), ShellKind::Posix(_)) {
+            return;
+        }
+        let f = Fixture::new("timeout-moves-drain");
+        let command = "sleep 1.5; (sleep 0.25; echo late) & exit 0";
+        let out = f.run(&Bash, json!({"command": command, "timeout_secs": 1}));
+        assert!(out.content.contains("moved to background id "), "{}", out.content);
+        let id: u64 = out.content.split("background id ").nth(1).unwrap().split(':').next().unwrap().parse().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut seen = String::new();
+        while !seen.contains("exited with 0") {
+            assert!(std::time::Instant::now() < deadline, "{seen}");
+            std::thread::sleep(Duration::from_millis(20));
+            seen.push_str(&f.run(&crate::background::BashOutput, json!({"id": id})).content);
+        }
+        assert!(seen.contains("late"), "exit reported before the output drained: {seen}");
         f.run(&crate::background::BashOutput, json!({"id": id, "kill": true}));
     }
 

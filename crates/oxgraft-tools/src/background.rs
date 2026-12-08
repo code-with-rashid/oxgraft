@@ -115,6 +115,11 @@ pub(crate) struct Buffer {
 const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Buffer {
+    /// One of the command's pipes reached end of file.
+    pub(crate) fn pipe_closed(&mut self) {
+        self.open_pipes = self.open_pipes.saturating_sub(1);
+    }
+
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
         // Trim in chunks, so the copy happens once per quarter-buffer of output.
@@ -172,7 +177,7 @@ pub fn start(
                 }
             }
             if let Ok(mut o) = out.lock() {
-                o.open_pipes = o.open_pipes.saturating_sub(1);
+                o.pipe_closed();
             }
         });
     }
@@ -204,13 +209,15 @@ pub(crate) fn adopt(
     child: Child,
     command: &str,
     placeholders: &mut Option<crate::sandbox::Placeholders>,
+    open_pipes: usize,
 ) -> Result<(u32, Arc<Mutex<Buffer>>), Child> {
     let Ok(mut reg) = registry().lock() else { return Err(child) };
     prune(&mut reg);
     if reg.values_mut().map(Process::running).filter(|r| *r).count() >= MAX_PROCESSES {
         return Err(child);
     }
-    let output = Arc::new(Mutex::new(Buffer::default()));
+    // The caller's readers call `pipe_closed` at end of file (review fix 273).
+    let output = Arc::new(Mutex::new(Buffer { open_pipes, ..Buffer::default() }));
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let process = Process {
         child,

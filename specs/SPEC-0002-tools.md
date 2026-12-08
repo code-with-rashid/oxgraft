@@ -189,3 +189,7 @@ tools beat many overlapping ones) that is safe by default.
 - **AC60** An MCP tool result that the server marks `isError` is fenced as
   untrusted data like a successful one (and saved fenced when oversized); an
   error with no text says so.
+- **AC65** A foreground command moved to the background at its timeout
+  (AC23) reports its exit (exit notice, `bash_output`) only once the pipes
+  still open when it moved reach end of file, or after the same grace period
+  as a command started with `background: true` (AC24).
