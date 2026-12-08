@@ -56,7 +56,8 @@ model context defaults, model aliases, session export and prune, standing
 instructions, failure hints, per-command and per-host "always", `--plan`,
 adaptive thinking, MCP over HTTP, web_fetch metadata guard.
 
-Still open (new): parallel read-only tool calls within a turn; a live "thinking"
+Opt-in trial: parallel read-only tool calls within a turn (`parallel_reads`, GRAFT-0173).
+Still open (new): a live "thinking"
 indicator in the terminal; switching model or mode inside chat; Bedrock and
 Vertex; image input.
 
