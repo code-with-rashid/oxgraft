@@ -1137,6 +1137,29 @@ fn truncated_summaries_are_rejected_and_thrashing_stops() {
     );
 }
 
+// GRAFT-0119 review fix (SPEC-0006): a compaction reply that calls a tool is a
+// failed compaction, even with summary-like text, and counts toward the breaker.
+#[test]
+fn compaction_replies_with_tool_calls_are_not_summaries() {
+    let ws = Ws::new("compact-tool");
+    let (status, events, session) = run_with(
+        &ws,
+        json!({"turns": [
+            {"tool_calls": [{"name": "ls", "input": {}}]},
+            {"text": "SUMMARY: let me check one more thing", "tool_calls": [{"name": "ls", "input": {}}]},
+            {"tool_calls": [{"name": "glob", "input": {"pattern": "*"}}]},
+            {"text": "SUMMARY: still checking", "tool_calls": [{"name": "glob", "input": {"pattern": "*"}}], "stop": "tool_use"},
+            {"text": "never reached"}
+        ]}),
+        |c| c.context_window = Some(10),
+        None,
+    );
+    assert_eq!(session.compactions, 0, "a tool-calling reply was not used as the summary");
+    assert!(!session.messages.iter().any(|m| m.text().contains("SUMMARY:")), "{:?}", session.messages);
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("called a tool"))));
+    assert!(matches!(status, Status::Stopped(ref m) if m.contains("compaction failed twice")), "{status:?}");
+}
+
 // GRAFT-0138: a reply cut off at max_tokens with nothing visible (reasoning used
 // the budget) is retried once with a larger limit, not "continued" at the same one.
 #[test]
@@ -1178,7 +1201,7 @@ impl oxgraft_seams::Provider for Limits {
     }
 }
 
-// GRAFT-0138 review fix (SPEC-0001): a provider that rejects the raised output
+// GRAFT-0138 review fix (SPEC-0003): a provider that rejects the raised output
 // limit gets the request again at the configured limit, once, and the limit is not
 // raised again in that run; the raise alone never fails the run.
 #[test]

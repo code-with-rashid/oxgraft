@@ -69,3 +69,10 @@ Behavioural fix; the cache claim needs a real-model run.
 ## Decision
 
 Pending.
+
+## Review fix (2026-12-08, iteration 214)
+
+A compaction reply that called a tool (stop reason `tool_use` or a tool-use block), with summary-like
+text beside the call, was accepted as the handover summary. It is now a failed compaction: the history
+is kept and the failure counts toward the thrash breaker. Test:
+`compaction_replies_with_tool_calls_are_not_summaries`.

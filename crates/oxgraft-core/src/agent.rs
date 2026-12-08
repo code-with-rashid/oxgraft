@@ -1257,9 +1257,14 @@ impl<'a> Agent<'a> {
                     usage.add(c.usage);
                     session.add_usage(model, c.usage);
                     let truncated = c.stop == StopReason::MaxTokens;
+                    // A tool call is not a summary, whatever text came with it (review fix).
+                    let called =
+                        c.stop == StopReason::ToolUse || c.content.iter().any(|b| matches!(b, Block::ToolUse { .. }));
                     let text = Message::assistant(c.content).text();
                     break if truncated {
                         Err("the summary was cut off at max_tokens".to_string())
+                    } else if called {
+                        Err("the model called a tool instead of writing the summary".to_string())
                     } else if text.trim().is_empty() {
                         Err("the summary was empty".to_string())
                     } else {
