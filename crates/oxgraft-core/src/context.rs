@@ -1,0 +1,241 @@
+//! Tool-output pruning through the context seam (ADR 0008).
+//!
+//! The stored history is append-only. What goes to the model is a *view* of it
+//! in which the content of some older tool results is replaced by a short stub.
+//! The context strategy decides which tool results stay; core only offers them
+//! newest first, with the recent ones pinned.
+//!
+//! Decisions are sticky (kept in `Session::elided_outputs`) and made only when
+//! the view grows past [`PRUNE_TRIGGER`], and then down to [`PRUNE_TARGET`], so
+//! the request prefix changes rarely and provider prompt caches stay warm.
+
+use std::collections::BTreeSet;
+
+use oxgraft_seams::{Block, ContextItem, ContextStrategy, Message, Role};
+
+/// Tool results in the last this-many user messages are always kept.
+pub const KEEP_RECENT_USER_MESSAGES: usize = 3;
+/// Tool results smaller than this (estimated tokens) are not worth a stub.
+pub const MIN_ELIDE_TOKENS: usize = 200;
+/// Prune when the view exceeds this share of the context window (percent).
+pub const PRUNE_TRIGGER: u64 = 60;
+/// ... and aim for this share once pruning (percent).
+pub const PRUNE_TARGET: u64 = 40;
+
+/// Rough token estimate: about four bytes per token.
+pub fn estimate_tokens(text: &str) -> usize {
+    text.len().div_ceil(4)
+}
+
+fn stub(tokens: usize) -> String {
+    format!("[Older tool output elided to save context (about {tokens} tokens). Run the tool again if you need it.]")
+}
+
+fn block_tokens(block: &Block) -> usize {
+    match block {
+        Block::Text { text } => estimate_tokens(text),
+        Block::ToolUse { name, input, .. } => estimate_tokens(name) + estimate_tokens(&input.to_string()),
+        Block::ToolResult { content, .. } => estimate_tokens(content),
+        Block::Opaque { raw, .. } => estimate_tokens(&raw.to_string()),
+    }
+}
+
+/// Estimated tokens of the view of `messages` with `elided` tool results stubbed.
+pub fn view_tokens(messages: &[Message], elided: &BTreeSet<String>) -> usize {
+    messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .map(|b| match b {
+            Block::ToolResult { tool_use_id, content, .. } if elided.contains(tool_use_id) => {
+                estimate_tokens(&stub(estimate_tokens(content)))
+            }
+            other => block_tokens(other),
+        })
+        .sum()
+}
+
+/// The messages to send: `messages` with the content of `elided` tool results
+/// replaced by a stub. Everything else, including opaque provider blocks, is
+/// passed through unchanged.
+pub fn view(messages: &[Message], elided: &BTreeSet<String>) -> Vec<Message> {
+    if elided.is_empty() {
+        return messages.to_vec();
+    }
+    messages
+        .iter()
+        .map(|m| Message {
+            role: m.role,
+            content: m
+                .content
+                .iter()
+                .map(|b| match b {
+                    Block::ToolResult { tool_use_id, content, is_error } if elided.contains(tool_use_id) => {
+                        Block::ToolResult {
+                            tool_use_id: tool_use_id.clone(),
+                            content: stub(estimate_tokens(content)),
+                            is_error: *is_error,
+                        }
+                    }
+                    other => other.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Tool results to elide now, if the view has grown past the trigger. Returns
+/// the newly elided ids (empty when nothing needs to change).
+pub fn plan(
+    strategy: &dyn ContextStrategy,
+    messages: &[Message],
+    elided: &BTreeSet<String>,
+    window: u64,
+) -> Vec<String> {
+    let window = usize::try_from(window).unwrap_or(usize::MAX);
+    let total = view_tokens(messages, elided);
+    if total <= window / 100 * PRUNE_TRIGGER as usize {
+        return Vec::new();
+    }
+    // Index of the first user message counted as recent.
+    let user_positions: Vec<usize> =
+        messages.iter().enumerate().filter(|(_, m)| m.role == Role::User).map(|(i, _)| i).collect();
+    let recent_from = user_positions.len().checked_sub(KEEP_RECENT_USER_MESSAGES).map_or(0, |k| user_positions[k]);
+
+    let mut items = Vec::new();
+    let mut candidates_tokens = 0;
+    for (index, message) in messages.iter().enumerate().rev() {
+        for block in message.content.iter().rev() {
+            if let Block::ToolResult { tool_use_id, content, .. } = block
+                && !elided.contains(tool_use_id)
+            {
+                let tokens = estimate_tokens(content);
+                candidates_tokens += tokens;
+                items.push(ContextItem {
+                    id: tool_use_id.clone(),
+                    tokens,
+                    pinned: index >= recent_from || tokens < MIN_ELIDE_TOKENS,
+                });
+            }
+        }
+    }
+    let others = total - candidates_tokens;
+    let budget = (window / 100 * PRUNE_TARGET as usize).saturating_sub(others);
+    let Some(keep) = strategy.keep_tool_outputs(&items, budget) else { return Vec::new() };
+    let keep: BTreeSet<String> = keep.into_iter().collect();
+    items.into_iter().filter(|i| !i.pinned && !keep.contains(&i.id)).map(|i| i.id).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxgraft_seams::{Provenance, Seam, Strategy, StrategyInfo};
+
+    /// Keeps pinned items, then the rest in the order offered while they fit.
+    struct InOrder;
+    static INFO: StrategyInfo =
+        StrategyInfo { id: "in_order", seam: Seam::Context, summary: "", provenance: Provenance::original("test") };
+    impl Strategy for InOrder {
+        fn info(&self) -> &StrategyInfo {
+            &INFO
+        }
+    }
+    impl ContextStrategy for InOrder {
+        fn select(&self, items: &[ContextItem], budget: usize) -> Vec<String> {
+            let mut used: usize = items.iter().filter(|i| i.pinned).map(|i| i.tokens).sum();
+            let mut out = Vec::new();
+            for i in items {
+                if i.pinned || used + i.tokens <= budget {
+                    used += if i.pinned { 0 } else { i.tokens };
+                    out.push(i.id.clone());
+                }
+            }
+            out
+        }
+        fn keep_tool_outputs(&self, items: &[ContextItem], budget: usize) -> Option<Vec<String>> {
+            Some(self.select(items, budget))
+        }
+    }
+
+    /// Declares no tool-output pruning (the trait default).
+    struct KeepAll;
+    impl Strategy for KeepAll {
+        fn info(&self) -> &StrategyInfo {
+            &INFO
+        }
+    }
+    impl ContextStrategy for KeepAll {
+        fn select(&self, items: &[ContextItem], _: usize) -> Vec<String> {
+            items.iter().map(|i| i.id.clone()).collect()
+        }
+    }
+
+    /// A history of `turns` tool calls, each returning `bytes` bytes.
+    fn history(turns: usize, bytes: usize) -> Vec<Message> {
+        let mut messages = vec![Message::user("task")];
+        for t in 0..turns {
+            messages.push(Message::assistant(vec![Block::ToolUse {
+                id: format!("t{t}"),
+                name: "read".into(),
+                input: serde_json::json!({ "path": "f" }),
+            }]));
+            messages.push(Message {
+                role: Role::User,
+                content: vec![Block::ToolResult {
+                    tool_use_id: format!("t{t}"),
+                    content: "x".repeat(bytes),
+                    is_error: false,
+                }],
+            });
+        }
+        messages
+    }
+
+    #[test]
+    fn nothing_changes_below_the_trigger() {
+        let messages = history(5, 4_000); // ~5k tokens
+        assert!(plan(&InOrder, &messages, &BTreeSet::new(), 100_000).is_empty());
+        assert_eq!(view(&messages, &BTreeSet::new()), messages);
+    }
+
+    #[test]
+    fn prunes_oldest_outputs_down_to_the_target_and_keeps_recent_ones() {
+        let messages = history(10, 40_000); // ~100k tokens of output in a 100k window
+        let elided: BTreeSet<String> = plan(&InOrder, &messages, &BTreeSet::new(), 100_000).into_iter().collect();
+        assert!(elided.contains("t0"), "oldest output goes first: {elided:?}");
+        for recent in ["t7", "t8", "t9"] {
+            assert!(!elided.contains(recent), "{recent} is in the last three user messages");
+        }
+        let after = view_tokens(&messages, &elided);
+        assert!(after <= 40_000, "view shrinks to the target: {after}");
+        // Sticky: the next plan with the same history changes nothing.
+        assert!(plan(&InOrder, &messages, &elided, 100_000).is_empty());
+    }
+
+    #[test]
+    fn view_only_rewrites_elided_tool_results() {
+        let mut messages = history(2, 2_000);
+        messages[1]
+            .content
+            .push(Block::Opaque { provider: "anthropic".into(), raw: serde_json::json!({"type": "thinking"}) });
+        let elided = BTreeSet::from(["t0".to_string()]);
+        let v = view(&messages, &elided);
+        assert_eq!(v.len(), messages.len());
+        assert_eq!(v[1], messages[1], "assistant blocks, opaque included, pass through unchanged");
+        assert_eq!(v[4], messages[4]);
+        let Block::ToolResult { content, tool_use_id, .. } = &v[2].content[0] else { panic!() };
+        assert_eq!(tool_use_id, "t0");
+        assert!(content.starts_with("[Older tool output elided"), "{content}");
+    }
+
+    #[test]
+    fn strategies_without_pruning_never_elide() {
+        let messages = history(10, 40_000);
+        assert!(plan(&KeepAll, &messages, &BTreeSet::new(), 100_000).is_empty());
+    }
+
+    #[test]
+    fn small_outputs_are_never_stubbed() {
+        let messages = history(400, 400); // 100 tokens each, over the trigger in a 50k window
+        assert!(plan(&InOrder, &messages, &BTreeSet::new(), 50_000).is_empty());
+    }
+}

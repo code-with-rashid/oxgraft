@@ -39,6 +39,10 @@ pub struct Session {
     pub compactions: u32,
     #[serde(default)]
     pub archived_messages: usize,
+    /// Tool results whose content is sent as a stub (ADR 0008, GRAFT-0111). The
+    /// history itself keeps them in full; cleared when the context is compacted.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub elided_outputs: std::collections::BTreeSet<String>,
     /// Workspace checkpoints taken during the session (GRAFT-0046), oldest first.
     #[serde(default)]
     pub checkpoints: Vec<CheckpointRecord>,
@@ -103,6 +107,7 @@ impl Session {
             changed_files: Vec::new(),
             compactions: 0,
             archived_messages: 0,
+            elided_outputs: Default::default(),
             checkpoints: Vec::new(),
             forked_from: None,
             run_start: None,

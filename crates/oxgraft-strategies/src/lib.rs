@@ -20,7 +20,7 @@ pub fn edit_formats() -> Vec<Box<dyn EditFormat>> {
 }
 
 pub fn contexts() -> Vec<Box<dyn ContextStrategy>> {
-    vec![Box::new(context::PinnedThenInOrder)]
+    vec![Box::new(context::PinnedThenInOrder), Box::new(context::PruneOldToolOutput)]
 }
 
 pub fn approvals() -> Vec<Box<dyn ApprovalPolicy>> {

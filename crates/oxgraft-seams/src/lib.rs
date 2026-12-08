@@ -133,6 +133,14 @@ pub struct ContextItem {
 pub trait ContextStrategy: Strategy {
     /// Return the ids to include, in order, within `budget` tokens where possible.
     fn select(&self, items: &[ContextItem], budget: usize) -> Vec<String>;
+
+    /// Which tool results to send in full once a request nears the context
+    /// window (ADR 0008). `items` come newest first; pinned ones must be kept.
+    /// The rest are sent as short stubs; the stored history is never changed.
+    /// `None` (the default) means this strategy does not prune tool output.
+    fn keep_tool_outputs(&self, _items: &[ContextItem], _budget: usize) -> Option<Vec<String>> {
+        None
+    }
 }
 
 // ------------------------------------------------------------------- approval

@@ -1011,3 +1011,67 @@ fn session_start_hooks_run_once_per_session() {
     assert!(texts[0].contains("ticket-42") && texts[0].contains("session_start"), "{texts:?}");
     assert!(!texts[1].contains("ticket-42"), "{texts:?}");
 }
+
+// GRAFT-0111 / ADR 0008: with a pruning context strategy, older large tool
+// outputs are sent as stubs while the stored history keeps them in full; the
+// default strategy never prunes.
+#[test]
+fn old_tool_output_is_pruned_from_requests_but_kept_in_history() {
+    let ws = Ws::new("prune");
+    let line = "x".repeat(79);
+    for i in 0..4 {
+        std::fs::write(ws.0.join(format!("f{i}.txt")), format!("{line}\n").repeat(100)).unwrap();
+    }
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "read", "input": {"path": "f0.txt"}}]},
+        {"tool_calls": [{"name": "read", "input": {"path": "f1.txt"}}]},
+        {"tool_calls": [{"name": "read", "input": {"path": "f2.txt"}}]},
+        {"tool_calls": [{"name": "read", "input": {"path": "f3.txt"}}]},
+        {"text": "done"}
+    ]});
+    let run_profile = |context: &str| {
+        let profile = Profile::from_toml(&format!(
+            "name = \"t\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \"{context}\"\napproval = \"allow_all\"\nsandbox = \"none\"\n"
+        ))
+        .unwrap();
+        let available = Available {
+            edit_formats: oxgraft_strategies::edit_formats(),
+            contexts: oxgraft_strategies::contexts(),
+            approvals: oxgraft_strategies::approvals(),
+            sandboxes: oxgraft_strategies::sandboxes(),
+        };
+        let toolkit = Toolkit::assemble(profile, available).unwrap();
+        let provider = Mock::new(serde_json::from_value(script.clone()).unwrap());
+        let approver = Fixed(Answer::Yes);
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.context_window = Some(10_000);
+        let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+        agent.sleep = |_| {};
+        let mut session = Session::new("mock", "t", &ws.0);
+        let mut events = Vec::new();
+        let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+        (outcome.status, events, session)
+    };
+
+    let (status, events, session) = run_profile("prune_old_tool_output");
+    assert_eq!(status, Status::Done);
+    assert_eq!(session.compactions, 0);
+    assert!(!session.elided_outputs.is_empty(), "the oldest read is elided");
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("elided"))));
+    let full: usize = session
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            oxgraft_seams::Block::ToolResult { content, .. } => Some(content.len()),
+            _ => None,
+        })
+        .filter(|len| *len > 8_000)
+        .count();
+    assert_eq!(full, 4, "the stored history keeps every output in full");
+
+    let (status, events, session) = run_profile("pinned_then_in_order");
+    assert_eq!(status, Status::Done);
+    assert!(session.elided_outputs.is_empty());
+    assert!(!events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("elided"))));
+}

@@ -47,9 +47,13 @@ license and graft record, and `oxgraft strategies` prints them.
 | sandbox | `none` | Oxgraft | |
 | sandbox | `workspace_write` | Codex | GRAFT-0025 |
 | context | `pinned_then_in_order` | Oxgraft | |
+| context | `prune_old_tool_output` | OpenCode | GRAFT-0111 |
 
-The `context` seam is selected but not yet consulted by the agent loop:
-context is currently managed by compaction alone.
+Before each request the agent loop asks the `context` strategy which older
+tool results to keep once the request nears the context window (ADR 0008).
+`pinned_then_in_order` keeps them all, so compaction is the only context
+management in the default profile; `prune_old_tool_output` sends the oldest
+large ones as short stubs first.
 
 ## Profiles
 
@@ -59,6 +63,7 @@ context is currently managed by compaction alone.
 | `tolerant` | search_replace_tolerant | ordered_rules | none | models that mangle whitespace |
 | `codex-like` | apply_patch | ordered_rules | none | GPT-5 / Codex-family models |
 | `fewer-prompts` | search_replace | inert_reads | none | `ls`, `cat`, `grep`… run without asking |
+| `lean-context` | search_replace | ordered_rules | none | long sessions: old tool output pruned before compaction |
 | `sandboxed` | search_replace | ordered_rules | workspace_write | unattended runs on Linux / macOS |
 | `ci` | search_replace | allow_all | none | inside a disposable container |
 | `baseline` | whole_file | ordered_rules | none | the floor every graft is measured against |

@@ -121,9 +121,6 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
-- The `context` seam (`pinned_then_in_order`) is selected by every profile but
-  never consulted by the agent loop; compaction is the only context management.
-
 - Checkpoints restore removes files that became tracked after `.gitignore`
   changed; the pre-restore checkpoint keeps them recoverable.
 

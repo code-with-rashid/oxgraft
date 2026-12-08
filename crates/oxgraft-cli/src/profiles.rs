@@ -8,6 +8,7 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("codex-like", include_str!("../profiles/codex-like.toml")),
     ("sandboxed", include_str!("../profiles/sandboxed.toml")),
     ("fewer-prompts", include_str!("../profiles/fewer-prompts.toml")),
+    ("lean-context", include_str!("../profiles/lean-context.toml")),
 ];
 
 /// Resolve a profile by path, by name in `<workspace>/profiles/`, or built-in (SPEC-0004 AC5).

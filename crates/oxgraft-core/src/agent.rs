@@ -641,10 +641,11 @@ impl<'a> Agent<'a> {
             if depth == 0 {
                 emit(&Event::TurnStarted { turn });
             }
+            self.prune_context(session, emit);
             let request = CompletionRequest {
                 model: self.backend(depth).1.to_string(),
                 system: system.clone(),
-                messages: session.messages.clone(),
+                messages: crate::context::view(&session.messages, &session.elided_outputs),
                 tools: specs.clone(),
                 max_tokens: self.config.max_tokens,
             };
@@ -716,7 +717,7 @@ impl<'a> Agent<'a> {
                     .collect();
                 trail.push(bad);
                 trail.push(Message { role: Role::User, content: results });
-                let mut messages = session.messages.clone();
+                let mut messages = request.messages.clone();
                 messages.extend(trail.iter().cloned());
                 let retry = CompletionRequest { messages, ..request.clone() };
                 match complete_with_retries(
@@ -990,6 +991,28 @@ impl<'a> Agent<'a> {
         }
     }
 
+    /// Ask the context strategy which older tool results to send as stubs
+    /// (ADR 0008, GRAFT-0111). Only acts once the request would pass
+    /// [`crate::context::PRUNE_TRIGGER`] percent of the context window.
+    fn prune_context(&self, session: &mut Session, emit: &mut dyn FnMut(&Event)) {
+        let Some(window) = self.config.context_window else { return };
+        let newly = crate::context::plan(&*self.toolkit.context, &session.messages, &session.elided_outputs, window);
+        if newly.is_empty() {
+            return;
+        }
+        let before = crate::context::view_tokens(&session.messages, &session.elided_outputs);
+        session.elided_outputs.extend(newly.iter().cloned());
+        let after = crate::context::view_tokens(&session.messages, &session.elided_outputs);
+        emit(&Event::Warning {
+            message: format!(
+                "elided {} older tool outputs from the request (~{} → ~{} tokens); the history keeps them",
+                newly.len(),
+                before,
+                after
+            ),
+        });
+    }
+
     /// Compact now, at the user's request (GRAFT-0076, after Claude Code's `/compact`).
     /// Returns false if there was nothing to compact or the summary failed.
     pub fn compact_session(&self, session: &mut Session, emit: &mut dyn FnMut(&Event)) -> bool {
@@ -1017,7 +1040,7 @@ impl<'a> Agent<'a> {
     ) {
         // Summarise with the model that produced this history (review fix).
         let (provider, model) = self.backend(depth);
-        let mut messages = session.messages.clone();
+        let mut messages = crate::context::view(&session.messages, &session.elided_outputs);
         messages.push(Message::user(
             "Context is nearly full. Write a handover summary for yourself so you can continue in a fresh context: \
              the task, what you have done (files changed and why), what you verified, the current state, open \
@@ -1046,6 +1069,7 @@ impl<'a> Agent<'a> {
             }
         };
         let old = std::mem::take(&mut session.messages);
+        session.elided_outputs.clear();
         session.archived_messages += old.len();
         session.compactions += 1;
         session.messages.push(Message::user(format!(

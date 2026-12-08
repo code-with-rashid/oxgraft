@@ -9,7 +9,7 @@ updates a harness profile or adds or promotes a strategy.
 | Seam / area | Default | Also available | Ideas still to evaluate (donor) |
 |---|---|---|---|
 | edit_format | **search_replace** (GRAFT-0001) | whole_file, search_replace_tolerant (GRAFT-0015), apply_patch (GRAFT-0024) | fuzzy diff (cline) |
-| context | **pinned_then_in_order** + compaction (GRAFT-0023) | `map` tool (0053) | ranked repo map with tree-sitter (aider), retrieval |
+| context | **pinned_then_in_order** + compaction (GRAFT-0023) | `map` tool (0053), prune_old_tool_output (0111, profile `lean-context`) | ranked repo map with tree-sitter (aider), retrieval |
 | approval | **ordered_rules** (GRAFT-0002) + risk rails (0042) | inert_reads (0047), allow_all; modes read-only/auto-edit/full-auto (0052) | per-tool modes in chat |
 | sandbox | **none** | workspace_write (GRAFT-0025) | Landlock without bwrap (codex), containers (openhands) |
 | provider | Anthropic native, 10 OpenAI-compatible presets (GRAFT-0009), streaming (GRAFT-0045) | mock | Bedrock/Vertex |
