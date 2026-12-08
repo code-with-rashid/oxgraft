@@ -71,6 +71,38 @@ boundary, short values ignored, values not in the source untouched, rotation
 read at use time), `known_secrets_are_masked_in_tool_output` in
 `oxgraft-core/tests/agent_loop.rs`, and `secrets::tests::*` in the CLI.
 
+## Update: overlapping secrets (iteration 340)
+
+OpenHands SDK v1.67.0 changed its masking to find every occurrence of every
+value first, overlapping ones included, and hide each overlapping run with
+one placeholder, because the sequential longest-first `replace` could consume
+characters another occurrence needed and leave the rest in cleartext
+([ef7303f](https://github.com/OpenHands/software-agent-sdk/commit/ef7303ff0f925f378d0a6c32a7a185f799fe5de0);
+reviewed in `learning/harnesses/openhands.md`). Oxgraft's `mask_with` had the
+same bug: with secrets `aaaaXXXXbbbb` and `bbbbYYYYcccc`, the text
+`aaaaXXXXbbbbYYYYcccc` was masked to `<secret-hidden>YYYYcccc`. Behaviour
+only; no code was copied (clean-room as before).
+
+Now `secret_runs` collects the byte span of every occurrence of every value
+(each search restarts one character after the last match, so overlaps are
+found), sorts them, and merges spans that overlap or touch; each merged run
+is replaced once. `StreamMasker::push` keeps the held-back tail **unmasked**
+(the old code kept masked text, which destroyed the start of an occurrence
+overlapping into the next chunk) and emits text only up to a cut that no
+current run crosses or touches: the cut is `len - (longest - 1)`, moved back
+to the start of a run that reaches it, since a later occurrence can still
+extend that run. Streamed output is therefore identical to masking the whole
+text at once. Cost: a long chain of overlapping secrets is held back until
+it ends (bounded by the text itself).
+
+Tests: `overlapping_secrets_are_masked_in_full` (the example above, a
+self-overlapping value, touching values, every chunk split) and
+`random_overlapping_secrets_never_leak` (400 seeds of a small xorshift PRNG:
+random secrets over 2–3 letters so they overlap often, texts built from
+pieces of them, masked at once and in random chunks; checked against a
+byte-coverage reference and for any value left in the output). Both fail on
+the old code. SPEC-0003 AC93, AC94.
+
 ## Evaluation
 
 A safety guard: the tests are the evidence. No profile changes.

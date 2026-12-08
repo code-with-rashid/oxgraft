@@ -40,8 +40,9 @@ impl Secrets {
         Self::new(move || values.clone())
     }
 
-    /// The values worth masking now: long enough, deduplicated, longest first so
-    /// a secret that contains another is masked whole.
+    /// The values worth masking now: long enough, deduplicated, longest first.
+    /// Every occurrence of every value is masked, overlapping ones included,
+    /// so the order does not change the result.
     pub fn values(&self) -> Vec<String> {
         let Some(source) = &self.0 else { return Vec::new() };
         let mut values: Vec<String> = source()
@@ -65,20 +66,59 @@ impl Secrets {
     }
 }
 
-fn mask_with(text: &str, values: &[String]) -> String {
-    let mut out = text.to_string();
+/// Byte spans of every occurrence of every value in `text`, overlapping ones
+/// included, merged where they overlap or touch, in order (GRAFT-0145,
+/// iteration 340). Replacing values one after another, longest first, lets one
+/// replacement consume characters another occurrence needs: with secrets
+/// `aaaaXXXXbbbb` and `bbbbYYYYcccc` in `aaaaXXXXbbbbYYYYcccc` the second
+/// value no longer matches and `YYYYcccc` stays in cleartext.
+fn secret_runs(text: &str, values: &[String]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
     for v in values {
-        if out.contains(v.as_str()) {
-            out = out.replace(v.as_str(), PLACEHOLDER);
+        let Some(first) = v.chars().next() else { continue };
+        let mut from = 0;
+        while let Some(i) = text[from..].find(v.as_str()) {
+            let start = from + i;
+            spans.push((start, start + v.len()));
+            // Next search starts one character later, so overlaps are found.
+            from = start + first.len_utf8();
         }
     }
+    spans.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        match runs.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => runs.push((s, e)),
+        }
+    }
+    runs
+}
+
+fn replace_runs(text: &str, runs: &[(usize, usize)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for &(s, e) in runs {
+        out.push_str(&text[at..s]);
+        out.push_str(PLACEHOLDER);
+        at = e;
+    }
+    out.push_str(&text[at..]);
     out
 }
 
+fn mask_with(text: &str, values: &[String]) -> String {
+    replace_runs(text, &secret_runs(text, values))
+}
+
 /// Masks a stream of chunks. A secret split across chunks is still masked:
-/// the last `longest - 1` bytes are held back until more text or [`finish`]
-/// arrives, because a secret starting before that point would already be
-/// complete in the buffer.
+/// the unmasked text keeps its last `longest - 1` bytes back until more text
+/// or [`finish`] arrives, because an occurrence starting before that point
+/// would already be complete in the buffer. A run of secrets that reaches
+/// into that tail is held back whole, since a later occurrence can still
+/// overlap or touch it, so the output is always the same as masking the whole
+/// text at once (iteration 340). The held text is kept unmasked: masking it
+/// early would destroy the start of an overlapping occurrence.
 ///
 /// [`finish`]: StreamMasker::finish
 #[derive(Debug)]
@@ -100,13 +140,19 @@ impl StreamMasker {
             return chunk.to_string();
         }
         self.pending.push_str(chunk);
-        let masked = mask_with(&self.pending, &self.values);
-        let mut cut = masked.len().saturating_sub(self.hold);
-        while !masked.is_char_boundary(cut) {
+        let runs = secret_runs(&self.pending, &self.values);
+        let mut cut = self.pending.len().saturating_sub(self.hold);
+        while !self.pending.is_char_boundary(cut) {
             cut -= 1;
         }
-        self.pending = masked[cut..].to_string();
-        masked[..cut].to_string()
+        // A run that crosses or touches the cut may still grow: keep it whole.
+        if let Some(&(s, _)) = runs.iter().find(|&&(s, e)| s < cut && e >= cut) {
+            cut = s;
+        }
+        let done: Vec<(usize, usize)> = runs.into_iter().filter(|&(_, e)| e < cut).collect();
+        let out = replace_runs(&self.pending[..cut], &done);
+        self.pending.drain(..cut);
+        out
     }
 
     /// The rest of the text, masked.
@@ -187,5 +233,113 @@ mod tests {
         }
         out.push_str(&m.finish());
         assert_eq!(out, "a long line of plain text, ünïcode too");
+    }
+
+    #[test]
+    fn overlapping_secrets_are_masked_in_full() {
+        // GRAFT-0145, SPEC-0003 AC93 (iteration 340, after OpenHands ef7303f):
+        // longest-first replacement left `YYYYcccc` in cleartext here.
+        let s = Secrets::fixed(vec!["aaaaXXXXbbbb".into(), "bbbbYYYYcccc".into()]);
+        assert_eq!(s.mask("> aaaaXXXXbbbbYYYYcccc <"), "> <secret-hidden> <");
+        // A value overlapping itself, and two that only touch, give one placeholder.
+        let s = Secrets::fixed(vec!["00000000".into()]);
+        assert_eq!(s.mask("x 0000000000 y"), "x <secret-hidden> y");
+        let s = Secrets::fixed(vec!["abcdefgh".into(), "ijklmnop".into()]);
+        assert_eq!(s.mask("abcdefghijklmnop abcdefgh"), "<secret-hidden> <secret-hidden>");
+        for split in 0.."aaaaXXXXbbbbYYYYcccc".len() {
+            let s = Secrets::fixed(vec!["aaaaXXXXbbbb".into(), "bbbbYYYYcccc".into()]);
+            let mut m = s.stream();
+            let text = "aaaaXXXXbbbbYYYYcccc!";
+            let mut out = m.push(&text[..split]);
+            out.push_str(&m.push(&text[split..]));
+            out.push_str(&m.finish());
+            assert_eq!(out, "<secret-hidden>!", "split at {split}");
+        }
+    }
+
+    /// A small deterministic PRNG (xorshift64*), so the property test needs no
+    /// new dependency and every failure is reproducible from its seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// The reference: a byte is hidden when any occurrence of any value covers
+    /// it; each maximal run of hidden bytes (touching occurrences included)
+    /// becomes one placeholder.
+    fn naive_mask(text: &str, values: &[String]) -> String {
+        let mut hidden = vec![false; text.len()];
+        for v in values {
+            for i in (0..text.len()).filter(|&i| text.is_char_boundary(i) && text[i..].starts_with(v.as_str())) {
+                hidden[i..i + v.len()].iter_mut().for_each(|h| *h = true);
+            }
+        }
+        let mut out = String::new();
+        for (i, c) in text.char_indices() {
+            if !hidden[i] {
+                out.push(c);
+            } else if i == 0 || !hidden[i - 1] {
+                out.push_str(PLACEHOLDER);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn random_overlapping_secrets_never_leak() {
+        // GRAFT-0145, SPEC-0003 AC93/AC94: random secrets over a small alphabet
+        // (so they overlap often), texts built from pieces of them, masked at
+        // once and streamed in random chunks. The alphabet shares no character
+        // with the placeholder, so any secret left in the output is a leak.
+        const ALPHABET: [char; 4] = ['x', 'y', 'z', 'é'];
+        for seed in 1..=400u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            // Two or three letters per seed: the fewer, the more overlaps.
+            let letters = 2 + rng.below(2);
+            let mut values = Vec::new();
+            for _ in 0..1 + rng.below(4) {
+                let len = 8 + rng.below(6);
+                values.push((0..len).map(|_| ALPHABET[rng.below(letters)]).collect::<String>());
+            }
+            let mut text = String::new();
+            for _ in 0..rng.below(12) {
+                let v: Vec<char> = values[rng.below(values.len())].chars().collect();
+                match rng.below(3) {
+                    0 => text.extend(&v),
+                    1 => text.extend(&v[rng.below(v.len())..]),
+                    _ => text.push(ALPHABET[rng.below(4)]),
+                }
+            }
+            let secrets = Secrets::fixed(values.clone());
+            let once = secrets.mask(&text);
+            for v in &values {
+                assert!(!once.contains(v.as_str()), "seed {seed}: {v:?} leaked from {text:?}: {once:?}");
+            }
+            assert_eq!(once, naive_mask(&text, &secrets.values()), "seed {seed}: {text:?}");
+            for _ in 0..4 {
+                let mut m = secrets.stream();
+                let mut streamed = String::new();
+                let mut rest = text.as_str();
+                while !rest.is_empty() {
+                    let mut n = rng.below(rest.len() + 1);
+                    while !rest.is_char_boundary(n) {
+                        n -= 1;
+                    }
+                    streamed.push_str(&m.push(&rest[..n]));
+                    rest = &rest[n..];
+                }
+                streamed.push_str(&m.finish());
+                assert_eq!(streamed, once, "seed {seed}: streamed {text:?}");
+            }
+        }
     }
 }

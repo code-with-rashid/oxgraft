@@ -286,3 +286,11 @@ trips. Every step is an event on the protocol stream.
   when an output schema, `--until`, a rubric or a `stop` hook is configured,
   since none of them judged that answer: the run stays stopped (review fix
   C4, iteration 332).
+- **AC93** Secret masking (AC22) hides every occurrence of every known
+  value, overlapping ones included: occurrences that overlap or touch become
+  one `<secret-hidden>`, so with secrets `aaaaXXXXbbbb` and `bbbbYYYYcccc`,
+  `aaaaXXXXbbbbYYYYcccc` is masked whole and no part of either value is
+  left (GRAFT-0145, iteration 340).
+- **AC94** Streamed text masks exactly as the whole text masked at once,
+  however it is split into chunks, overlapping secrets across a chunk
+  boundary included (GRAFT-0145, iteration 340).
