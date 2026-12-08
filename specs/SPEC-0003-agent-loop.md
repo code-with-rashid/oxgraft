@@ -181,3 +181,9 @@ trips. Every step is an event on the protocol stream.
   changes", explains that MCP calls count because their effects are unknown,
   and names the configured verify command (or finish check), if any, as the
   way to clear the count.
+- **AC50** Read-before-edit tracking (GRAFT-0028) records a file's
+  modification time when its tool runs, not when the call completes: for
+  `read`, just before the file is read; for `edit`/`write`, right after their
+  write. So in a parallel batch (AC28), a file changed after its read (while
+  the rest of the batch or earlier `post_tool` hooks run) makes a later edit
+  of it fail as stale.

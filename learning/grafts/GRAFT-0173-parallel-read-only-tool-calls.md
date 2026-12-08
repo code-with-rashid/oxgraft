@@ -94,3 +94,14 @@ run (`node scripts/eval.mjs --smoke`) passes.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 272)
+
+The mtime recorded for a `read` was taken when the call completed, which in a
+batch is after every tool of the batch and the earlier `post_tool` hooks. A
+file rewritten in that window (a background generator, say) counted as read,
+so an edit based on the old content passed the stale-file guard. `run_tool`
+now takes the modification time itself (before reading for `read`, after the
+write for `edit`/`write`) and completion records that. SPEC-0003 AC50; test
+`batch_reads_record_the_file_as_it_was_read` (a fake `read` that rewrites the
+file after reading it, in a batch).

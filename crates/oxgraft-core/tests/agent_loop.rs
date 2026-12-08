@@ -2798,6 +2798,71 @@ mod parallel_reads {
         assert_eq!(result_blocks(&run.session).len(), 10);
     }
 
+    /// A `read` that changes the file right after reading it (as a background
+    /// generator might while a batch is still running).
+    struct RewritingRead;
+
+    impl Tool for RewritingRead {
+        fn spec(&self, _: &dyn EditFormat) -> ToolSpec {
+            ToolSpec { name: "read".into(), description: "read".into(), input_schema: json!({"type": "object"}) }
+        }
+        fn action(&self, input: &serde_json::Value) -> Action {
+            Action { tool: "read".into(), resource: input["path"].as_str().unwrap_or("").into() }
+        }
+        fn run(&self, input: &serde_json::Value, ctx: &ToolContext<'_>) -> ToolOutput {
+            let path = ctx.workspace.join(input["path"].as_str().unwrap_or(""));
+            let Ok(text) = std::fs::read_to_string(&path) else { return ToolOutput::error("missing") };
+            if input["rewrite"].as_bool() == Some(true) {
+                std::fs::write(&path, "rewritten\n").unwrap();
+                let later = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+                std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+            }
+            ToolOutput::ok(text)
+        }
+    }
+
+    // SPEC-0003 AC50 (review fix 272): a read in a batch records the file as it
+    // was when the read ran, so a change made after it (here by the tool
+    // itself, before the batch completes) makes a later edit stale.
+    #[test]
+    fn batch_reads_record_the_file_as_it_was_read() {
+        let ws = Ws::new("parallel-stale");
+        std::fs::write(ws.0.join("a.txt"), "original\n").unwrap();
+        std::fs::write(ws.0.join("b.txt"), "other\n").unwrap();
+        let script: Script = serde_json::from_value(json!({"turns": [
+            {"tool_calls": [
+                {"name": "read", "input": {"path": "a.txt", "rewrite": true}},
+                {"name": "read", "input": {"path": "b.txt"}}
+            ]},
+            {"tool_calls": [
+                {"name": "write", "input": {"path": "a.txt", "content": "from stale content\n"}},
+                {"name": "write", "input": {"path": "b.txt", "content": "fresh\n"}}
+            ]},
+            {"text": "done"}
+        ]}))
+        .unwrap();
+        let provider = Mock::new(script);
+        let toolkit = toolkit("allow_all");
+        let approver = Fixed(Answer::Yes);
+        let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(RewritingRead)];
+        tools.extend(
+            oxgraft_tools::builtin().into_iter().filter(|t| t.spec(toolkit.edit_format.as_ref()).name == "write"),
+        );
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.parallel_reads = true;
+        let mut agent = Agent::new(&toolkit, &provider, tools, &approver, config);
+        agent.sleep = |_| {};
+        let mut session = Session::new("mock", "test", &ws.0);
+        let mut events = Vec::new();
+        let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+        assert_eq!(outcome.status, Status::Done);
+        let r = tool_results(&events);
+        assert!(r[0].0 && r[0].1.contains("original") && r[1].0, "{r:?}");
+        assert!(!r[2].0 && r[2].1.contains("changed on disk since you last read it"), "{r:?}");
+        assert!(r[3].0, "{r:?}");
+        assert_eq!(std::fs::read_to_string(ws.0.join("a.txt")).unwrap(), "rewritten\n");
+    }
+
     // SPEC-0003 AC29: pre_tool hooks run for every call of a batch, in call
     // order, before any of its tools; a hook's refusal blocks only its call.
     #[cfg(unix)]

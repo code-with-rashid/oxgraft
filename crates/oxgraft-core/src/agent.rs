@@ -538,11 +538,25 @@ struct ToolEnv<'a> {
     cancel: &'a AtomicBool,
 }
 
-/// A tool's output and the undo snapshots it took.
-type Ran = (ToolOutput, Vec<FileSnapshot>);
+/// A tool's output, the undo snapshots it took, and the modification time of
+/// the file it read or wrote, as read-before-edit tracking records it.
+struct Ran {
+    output: ToolOutput,
+    snapshots: Vec<FileSnapshot>,
+    mtime: Option<std::time::SystemTime>,
+}
 
 /// Run one tool. A panic becomes this call's error result.
-fn run_tool(tool: &dyn Tool, name: &str, input: &Value, env: &ToolEnv<'_>) -> Ran {
+///
+/// `file` is the path read-before-edit tracks for this call (GRAFT-0028). Its
+/// modification time is taken here, when the tool runs, not when the call is
+/// completed: in a parallel batch that happens only after every call of the
+/// batch and the earlier `post_tool` hooks (review fix 272). For `read` it is
+/// taken just before the file is read, so a change during or after the read
+/// shows up as a stale file; for `edit` and `write`, right after their own write.
+fn run_tool(tool: &dyn Tool, name: &str, input: &Value, file: Option<&std::path::Path>, env: &ToolEnv<'_>) -> Ran {
+    let mtime_of = |path: &std::path::Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let before = if name == "read" { file.and_then(mtime_of) } else { None };
     let snapshots = Mutex::new(Vec::<FileSnapshot>::new());
     let ctx = ToolContext {
         workspace: env.workspace,
@@ -556,23 +570,27 @@ fn run_tool(tool: &dyn Tool, name: &str, input: &Value, env: &ToolEnv<'_>) -> Ra
     let output = catch_unwind(AssertUnwindSafe(|| tool.run(input, &ctx))).unwrap_or_else(|_| {
         ToolOutput::error(format!("internal error: the `{name}` tool panicked; the session continues"))
     });
-    (output, snapshots.into_inner().unwrap_or_else(|e| e.into_inner()))
+    let mtime = if name == "read" { before } else { file.and_then(mtime_of) };
+    Ran { output, snapshots: snapshots.into_inner().unwrap_or_else(|e| e.into_inner()), mtime }
 }
+
+/// One call of a parallel batch: its tool, name, input and tracked file.
+type Job<'a> = (&'a dyn Tool, &'a str, &'a Value, Option<&'a std::path::Path>);
 
 /// Run `jobs` on up to [`MAX_PARALLEL`] threads (this one included) and return
 /// their results in job order (GRAFT-0173). A job not yet started when the user
 /// interrupts is not run (`None`).
-fn run_parallel(jobs: &[(&dyn Tool, &str, &Value)], env: &ToolEnv<'_>) -> Vec<Option<Ran>> {
+fn run_parallel(jobs: &[Job<'_>], env: &ToolEnv<'_>) -> Vec<Option<Ran>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Ran>>> = Mutex::new(std::iter::repeat_with(|| None).take(jobs.len()).collect());
     let work = || {
         loop {
             let i = next.fetch_add(1, Ordering::SeqCst);
-            let Some(&(tool, name, input)) = jobs.get(i) else { break };
+            let Some(&(tool, name, input, file)) = jobs.get(i) else { break };
             if env.cancel.load(Ordering::Relaxed) {
                 continue;
             }
-            let result = run_tool(tool, name, input, env);
+            let result = run_tool(tool, name, input, file, env);
             results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(result);
         }
     };
@@ -1895,8 +1913,8 @@ impl<'a> Agent<'a> {
         match self.prepare_call(session, state, id, name, input, emit) {
             Prepared::Done(output) => output,
             Prepared::Run(ready) => {
-                let (output, snapshots) = run_tool(ready.tool, name, input, &self.tool_env(session));
-                self.complete_call(session, state, name, ready, output, snapshots, emit)
+                let ran = run_tool(ready.tool, name, input, ready.file.as_deref(), &self.tool_env(session));
+                self.complete_call(session, state, name, ready, ran, emit)
             }
         }
     }
@@ -1933,11 +1951,11 @@ impl<'a> Agent<'a> {
             events.push(buffer);
             prepared.push((kind, step));
         }
-        let jobs: Vec<(&dyn Tool, &str, &Value)> = calls
+        let jobs: Vec<Job<'_>> = calls
             .iter()
             .zip(&prepared)
             .filter_map(|((_, name, input), (_, step))| match step {
-                Ok(Prepared::Run(ready)) => Some((ready.tool, name.as_str(), input)),
+                Ok(Prepared::Run(ready)) => Some((ready.tool, name.as_str(), input, ready.file.as_deref())),
                 _ => None,
             })
             .collect();
@@ -1954,10 +1972,9 @@ impl<'a> Agent<'a> {
                 Ok(Prepared::Run(ready)) => match ran.next().flatten() {
                     // Checked, but the user interrupted before it started.
                     None => ToolOutput::error(INTERRUPTED),
-                    Some((output, snapshots)) => {
-                        let output = self.complete_call(session, state, name, ready, output, snapshots, &mut |e| {
-                            buffer.push(e.clone())
-                        });
+                    Some(ran) => {
+                        let output =
+                            self.complete_call(session, state, name, ready, ran, &mut |e| buffer.push(e.clone()));
                         let output = self.annotate(name, output);
                         gate.record(kind, output.is_error, &output.content);
                         output
@@ -2323,11 +2340,11 @@ impl<'a> Agent<'a> {
         state: &mut RunState,
         name: &str,
         ready: Ready<'_>,
-        mut output: ToolOutput,
-        snapshots: Vec<FileSnapshot>,
+        ran: Ran,
         emit: &mut dyn FnMut(&Event),
     ) -> ToolOutput {
         let Ready { file, input_json, .. } = ready;
+        let Ran { mut output, snapshots, mtime } = ran;
         for hook in self.config.hooks.iter().filter(|h| h.matches(HookEvent::PostTool, name)) {
             match hook.run(
                 &self.config.shell,
@@ -2347,9 +2364,9 @@ impl<'a> Agent<'a> {
         if let Some(path) = file
             && !output.is_error
         {
-            // After a read, or after our own write, the model's view matches the disk.
+            // After a read, or after our own write, the model's view matches the
+            // disk as it was when the tool ran (review fix 272).
             let path = path.canonicalize().unwrap_or(path);
-            let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
             if let Some(extra) =
                 crate::prompt::nested_instructions(&self.config.workspace, &path, &mut state.instructions)
             {
