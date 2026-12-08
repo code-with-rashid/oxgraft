@@ -67,23 +67,12 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [x] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys ask (env-var git config such as `GIT_SSH_COMMAND` still out of scope)
 - [x] (264) `approval_resolved` says `decided_by: "user"` when `--yes` answered: no change; docs/headless.md defines `user` as "the approver was asked (with `--yes`, the automatic yes)" and documented filters rely on it. A person-vs-automatic distinction would be a new optional field (protocol is append-only); left for the maintainer
-- [x] Independent review of iterations 265–281: 2 serious, 7 correctness, 8 minor findings (fixes in flight as iterations 283–297):
+- [x] Independent review of iterations 265–281: 2 serious, 7 correctness, 8 minor findings (all fixed: 283–295):
   - [x] (283) deny-rule bypasses: redirection before the subcommand (`git 2>&1 push`), `/usr/lib/git-core/git-push`, `find -exec`, exported git config earlier on the line, `unshare -r`, `parallel`
   - [x] (284) regression from 268: `cat '.env'`, `cat .e''nv` beat the default `*.env` deny
   - [x] (285) verify gate: `test -d sub && exit 0; cargo test` counts as verification
-  - [ ] (286) the Linux sandbox can connect to host unix sockets (D-Bus, docker.sock, agents); macOS `(local unix)`
-  - [ ] (287) proxy: only the first plain-HTTP request on a connection is checked
-  - [ ] (288) host proxy settings (`npm_config_https_proxy`, `JAVA_TOOL_OPTIONS` …) leak into the sandbox and override Oxgraft's
-  - [ ] (289) proxy: unbounded threads, slowloris, a failed spawn kills the proxy
-  - [ ] (290) proxy refusal notes land on the wrong (next foreground) command
-  - [ ] (291) proxy socket directories are never removed
-  - [ ] (292) proxied commands fail after the binary is upgraded mid-session
-  - [ ] (293) NAT64 forms of metadata addresses; unclear error for non-ASCII host entries; path normalized and URL credentials dropped
   - [x] (294) diagnostics after edits ignores `ask` rules and `/mode` switches
   - [x] (295) language servers survive a second Ctrl-C or SIGTERM; a server that never initializes is respawned on every edit
-  - [ ] (283) deny-rule bypasses: redirection before the subcommand (`git 2>&1 push`), `/usr/lib/git-core/git-push`, `find -exec`, exported git config earlier on the line, `unshare -r`, `parallel`
-  - [ ] (284) regression from 268: `cat '.env'`, `cat .e''nv` beat the default `*.env` deny
-  - [ ] (285) verify gate: `test -d sub && exit 0; cargo test` counts as verification
   - [x] (286) the Linux sandbox can connect to host unix sockets (D-Bus, docker.sock, agents); macOS `(local unix)`
   - [x] (287) proxy: only the first plain-HTTP request on a connection is checked
   - [x] (288) host proxy settings (`npm_config_https_proxy`, `JAVA_TOOL_OPTIONS` …) leak into the sandbox and override Oxgraft's
@@ -92,8 +81,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (291) proxy socket directories are never removed
   - [x] (292) proxied commands fail after the binary is upgraded mid-session
   - [x] (293) NAT64 forms of metadata addresses; unclear error for non-ASCII host entries; path normalized and URL credentials dropped
-  - [ ] (294) diagnostics after edits ignores `ask` rules and `/mode` switches
-  - [ ] (295) language servers survive a second Ctrl-C or SIGTERM; a server that never initializes is respawned on every edit
 - [x] Independent review of iterations 246–263: 3 serious, 6 correctness, 6 minor findings (all fixed, iterations 265–279):
   - [x] (265) unmodelled shell forms beat deny rules: `$'…'`, `$"…"`, `${X}`, `${IFS}`, brace lists, globs in the command word
   - [x] (266) a path-qualified command word (`/usr/bin/git push`) skips deny rules
@@ -237,3 +224,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   R15 diagnostics).
 - 2026-12-08: review fixes 283–285 merged (shell deny rules see past mid-command redirections, git-core programs, more launchers and exported GIT_* variables; `cat '.env'` denied again; verify gate ignores only `||`-guarded exits). In flight: R14 sandbox/proxy (286–293).
 - 2026-12-08: started image input (GRAFT-0177, iteration 296, ADR 0014 if a seam change is needed). PR #4 body updated through 295.
+- 2026-12-08: image input (GRAFT-0177, iteration 296, ADR 0014) and sandbox/proxy review fixes 286–293 merged; all 17 findings of the 265–281 review are fixed.

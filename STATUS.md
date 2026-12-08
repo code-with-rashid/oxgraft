@@ -165,8 +165,10 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
-- **Review of iterations 265–281** found 17 problems. Fixed so far: 283–285
-  and 294–295 (R14's sandbox and proxy fixes, 286–293, are in flight). Deny
+- **Review of iterations 265–281** found 17 problems; all are fixed
+  (283–295). The sandbox now blocks host unix sockets (seccomp on Linux;
+  other Linux CPUs than x86_64/aarch64/riscv64 refuse the sandbox), and the
+  proxy is hardened (286–293). Deny
   rules now also see past redirections anywhere in a part (`git 2>&1 push`),
   git-core programs (`git-push`), `find -exec`, `unshare`, `nsenter`,
   `chroot`, `strace`, `runuser`, `firejail`, `parallel`, and `GIT_*`
