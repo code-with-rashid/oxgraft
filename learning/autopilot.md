@@ -57,12 +57,12 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (231) network rail misses fetchers after a leading redirect or inside a function body
   - [x] (232) deny rules bypassed by process substitution, leading redirects, functions and `case` arms
   - [x] (233) PowerShell network rail misses backslash paths
-  - [ ] (234) commit signing set in an included git config file is turned off
-  - [ ] (235) Gemini's ordinary 429 ("quota … billing") fails fast instead of retrying
-  - [ ] (236) trust-store stale-lock takeover race
-  - [ ] (237) huge `Retry-After` year overflows
-  - [ ] (238) offloaded web/MCP output loses its untrusted fence
-  - [ ] (239) graft-results frontmatter cuts quoted `#`
+  - [x] (234) commit signing set in an included git config file is turned off
+  - [x] (235) Gemini's ordinary 429 ("quota … billing") fails fast instead of retrying
+  - [x] (236) trust-store stale-lock takeover race
+  - [x] (237) huge `Retry-After` year overflows
+  - [x] (238) offloaded web/MCP output loses its untrusted fence
+  - [x] (239) graft-results frontmatter cuts quoted `#`
   - [x] (240) cycle loop guard blocks `sleep` + `bash_output` polling
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [ ] Independent review of iterations 222+ once they land (fresh reviewer)
