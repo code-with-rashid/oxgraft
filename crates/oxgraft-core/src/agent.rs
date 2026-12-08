@@ -1979,6 +1979,11 @@ impl<'a> Agent<'a> {
                         })
                         .collect();
                 }
+                // The model acted on the checklist: any call, even a check
+                // that only reads or fails, may have shown the earlier answer
+                // wrong, so it no longer stands if the run is stopped (review
+                // fix C1, iteration 336; SPEC-0003 AC92, AC99).
+                checklist_answer = None;
                 let output = if index >= MAX_CALLS_PER_TURN {
                     ToolOutput::error(format!(
                         "Not executed: at most {MAX_CALLS_PER_TURN} tool calls run per turn. Repeat the remaining calls in your next turn."
@@ -1996,11 +2001,6 @@ impl<'a> Agent<'a> {
                     let output = self.execute(session, &mut state, &id, &name, &input, emit);
                     gate.record(kind, output.is_error, &output.content);
                     run_changed |= kind == crate::verify_gate::Kind::Mutation && !output.is_error;
-                    // Something that may change files ran after the checklist:
-                    // the earlier answer no longer describes the work (AC92).
-                    if matches!(kind, crate::verify_gate::Kind::Mutation | crate::verify_gate::Kind::External) {
-                        checklist_answer = None;
-                    }
                     output
                 };
                 // Known secret values never enter the history or the event stream (GRAFT-0145).
@@ -2099,8 +2099,8 @@ impl<'a> Agent<'a> {
     }
 
     /// End a run stopped by Ctrl-C, the token budget or the turn limit. If the
-    /// pre-finish checklist was the last thing sent and nothing that may change
-    /// files ran since, the answer it was sent after stands: the run is done
+    /// pre-finish checklist was the last thing sent and the model made no tool
+    /// call since (AC99), the answer it was sent after stands: the run is done
     /// with that answer, and a warning says the checklist was not acted on
     /// (SPEC-0003 AC92). The checklist message stays in the history.
     #[allow(clippy::too_many_arguments)]
@@ -2117,7 +2117,7 @@ impl<'a> Agent<'a> {
         if let (Status::Stopped(reason), Some(answer)) = (&status, checklist_answer.take()) {
             emit(&Event::Warning {
                 message: format!(
-                    "{reason} before the model acted on the pre-finish checklist; nothing changed since its \
+                    "{reason} before the model acted on the pre-finish checklist; it made no tool call since its \
                      earlier answer, which stands"
                 ),
             });

@@ -3968,19 +3968,19 @@ fn finish_checklist_never_turns_a_finished_answer_into_stopped() {
         })
         .0
     };
-    // A read changes nothing: the answer still stands.
+    // SPEC-0003 AC99 (review fix C1, iteration 336): even a read is the model
+    // acting on the checklist, so the earlier answer no longer stands.
     let read =
         after_checklist("checklist-ctrlc-read", json!({"tool_calls": [{"name": "read", "input": {"path": "b.txt"}}]}));
-    assert_eq!((read.status, read.final_text.as_str()), (Status::Done, "Done."));
+    assert_eq!(read.status, Status::Stopped("interrupted by the user".into()));
     // A change since the checklist: the earlier answer no longer describes the work.
     let changed = after_checklist("checklist-ctrlc-change", write("c.txt"));
     assert_eq!(changed.status, Status::Stopped("interrupted by the user".into()));
 }
 
-// SPEC-0003 AC92 (review fix C4, iteration 332): out of turns after the
-// checklist with only reads since, the earlier answer stands; but with a
-// later finish check configured, which never judged that answer, the run
-// stays stopped.
+// SPEC-0003 AC92 (review fix C4, iteration 332), AC99 (review fix C1,
+// iteration 336): out of turns after the checklist with tool calls since,
+// the run stays stopped, with or without a later finish check.
 #[test]
 fn finish_checklist_answer_does_not_skip_later_finish_checks() {
     let check = if cfg!(windows) { "type b.txt" } else { "cat b.txt" };
@@ -4004,8 +4004,32 @@ fn finish_checklist_answer_does_not_skip_later_finish_checks() {
         );
         statuses
     };
-    assert_eq!(run("checklist-out-of-turns", false), [Status::Done]);
+    assert_eq!(run("checklist-out-of-turns", false), [Status::Stopped("reached max turns (4)".into())]);
     assert_eq!(run("checklist-stop-until", true), [Status::Stopped("reached max turns (4)".into())]);
+}
+
+// SPEC-0003 AC99 (review fix C1, iteration 336): a failing check run after
+// the checklist (bash reports a non-zero exit as a result, not an error)
+// keeps a run that then runs out of turns stopped, never done with the
+// earlier answer.
+#[test]
+fn a_failing_check_after_the_checklist_is_not_hidden() {
+    let failing = json!({"tool_calls": [{"name": "bash", "input": {"command": "exit 3"}}]});
+    let (statuses, _, _) = run_checklist(
+        "checklist-failing-check",
+        &|c| {
+            checklist_on(c);
+            c.max_turns = 4;
+        },
+        json!([
+            {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "two\n"}}]},
+            {"text": "Done."},
+            failing.clone(),
+            failing
+        ]),
+        &["add b.txt"],
+    );
+    assert_eq!(statuses, [Status::Stopped("reached max turns (4)".into())]);
 }
 
 /// Counts the requests whose history holds the pre-finish checklist.

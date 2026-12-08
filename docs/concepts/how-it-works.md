@@ -92,8 +92,9 @@ hook checks, which come after it). It is never sent when nothing changed
 two turns are left (one to check, one to answer), after Ctrl-C, or when the
 `max_session_tokens` budget can't cover another request: then the answer is
 accepted as it is. If you press Ctrl-C (or the budget or turn limit runs out)
-after the checklist was sent but before the model changed anything, the run
-still ends done with its earlier answer, unless `--output-schema`, `--until`,
+after the checklist was sent but before the model made any tool call (a
+check that only reads, or a failing test run, may show the answer wrong), the
+run still ends done with its earlier answer, unless `--output-schema`, `--until`,
 a rubric or a `stop` hook would have judged that answer. Each one is a
 `finish_checklist` event in `--json`.
 

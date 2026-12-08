@@ -279,8 +279,7 @@ trips. Every step is an event on the protocol stream.
   finish is accepted as it is (review fix C4, iteration 332).
 - **AC92** If the run is stopped by Ctrl-C, the token budget or the turn
   limit after the checklist was sent and before the model answered again,
-  and nothing that may change files (a change as in AC82, failed or not, or
-  an MCP call) ran since, the run ends done with the answer the checklist was
+  and the model made no tool call since (AC99), the run ends done with the answer the checklist was
   sent after, and a warning says the checklist was not acted on. The
   checklist message stays in the history (append-only). This does not apply
   when an output schema, `--until`, a rubric or a `stop` hook is configured,
@@ -318,3 +317,8 @@ trips. Every step is an event on the protocol stream.
 - **AC98** `report_changed_files` is off by default and in every built-in
   profile; `oxgraft config` shows it. Off, tool results are unchanged
   (GRAFT-0185, iteration 343).
+- **AC99** Any tool call the model makes after the checklist (a check that
+  only reads, a failing test run, a refused or interrupted call, as well as a
+  change) withdraws the earlier answer: a run stopped after it ends stopped,
+  never done with that answer, since the call may have shown it wrong
+  (review fix C1, iteration 336).

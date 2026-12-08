@@ -130,3 +130,14 @@ AC83's "never sent to subagents" had no test. Added agent_loop
 files in its worktree and finishes without the checklist, while the parent,
 which changed files too, gets it once (counted from the provider's
 requests). Checked to fail with the subagent guards removed.
+
+## Review fix (iteration 336)
+
+After the checklist, only a change or an MCP call withdrew the earlier
+answer, so a failing `cargo test` run on the checklist's prompting (a
+verification call, or a bash non-zero exit reported as a result) followed by
+the turn limit, the budget or Ctrl-C ended the run done with "Done." and a
+warning that nothing changed. Any tool call after the checklist now
+withdraws it: only a run stopped before the model did anything keeps the
+earlier answer (SPEC-0003 AC92 amended, AC99). Test:
+`a_failing_check_after_the_checklist_is_not_hidden`.
