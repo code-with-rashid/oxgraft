@@ -48,6 +48,19 @@ test("frontmatter quotes and comments are stripped", () => {
   assert.equal(r.slug, "graft-0004-x");
 });
 
+// M7 review fix (iteration 239): a `#` inside quotes, or inside a word, is not a comment.
+test("a # inside a quoted or unquoted value is kept", () => {
+  const r = parseRecord(
+    record({ id: "GRAFT-0005", title: '"C# support"   # a comment', donor: "'it''s #1'", strategy: "c#_tools # note" }),
+    "GRAFT-0005-x.md",
+  );
+  assert.equal(r.title, "C# support");
+  assert.equal(r.donor, "it's #1");
+  assert.equal(r.strategy, "c#_tools");
+  const esc = parseRecord(record({ id: "GRAFT-0006", title: String.raw`"say \"hi\" # not a comment"` }), "GRAFT-0006-x.md");
+  assert.equal(esc.title, 'say "hi" # not a comment');
+});
+
 test("the page groups by status in order and counts by status and donor", () => {
   const records = [
     parseRecord(record({ id: "GRAFT-0001", title: "A", status: "trial", donor: "aider", opened: "2026-11-24" }), "GRAFT-0001-a.md"),

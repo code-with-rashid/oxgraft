@@ -27,10 +27,20 @@ export function frontmatter(text) {
   if (!m) return {};
   const out = {};
   for (const line of m[1].split("\n")) {
-    const kv = line.match(/^([a-z_]+):\s*(.*?)\s*(#.*)?$/);
-    if (kv) out[kv[1]] = kv[2].replace(/^"(.*)"$/, "$1");
+    const kv = line.match(/^([a-z_]+):\s*(.*)$/);
+    if (kv) out[kv[1]] = scalar(kv[2]);
   }
   return out;
+}
+
+// A YAML scalar on one line: a quoted string keeps any `#` inside the quotes;
+// otherwise a comment starts at a `#` that begins the value or follows a space.
+function scalar(raw) {
+  const double = raw.match(/^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$/);
+  if (double) return double[1].replace(/\\(.)/g, "$1");
+  const single = raw.match(/^'((?:[^']|'')*)'\s*(?:#.*)?$/);
+  if (single) return single[1].replace(/''/g, "'");
+  return raw.replace(/(^|\s)#.*$/, "").trim();
 }
 
 // The body of the "## Evaluation" (or "## Evidence") section, up to the next "## ".
