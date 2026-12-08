@@ -65,7 +65,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (239) graft-results frontmatter cuts quoted `#`
   - [x] (240) cycle loop guard blocks `sleep` + `bash_output` polling
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
-- [ ] Independent review of iterations 222+ once they land (fresh reviewer)
+- [ ] Independent review of iterations 222–245 (fresh reviewer; in flight)
 
 ### Evidence (M4)
 - [x] Offline evaluation runner: task suite + `oxgraft run --json` driver that
@@ -104,7 +104,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0171) Verify-from-clean-state prompt block when no verify_command (deepagents B; opt-in `verify_prompt`, A/B still needed)
 - [x] (GRAFT-0162) verify_gate after K unverified mutations (vtcode C; opt-in `verify_gate = K`)
 - [x] (GRAFT-0161) Edit a shell command at the approval prompt, re-checked by the full chain (warp P6; core Answer variant)
-- [ ] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi A/B; benchmark first)
+- [ ] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi A/B; benchmark first; in flight as a trial profile, GRAFT-0172)
+- [ ] Parallel read-only tool calls within a turn (ROADMAP backlog; in flight as opt-in, GRAFT-0173)
 - [x] Bounded memory applied next session, user data dir only (hermes D, letta P4; done as opt-in trial, GRAFT-0170, iteration 244)
 - [x] (GRAFT-0165) LSP diagnostics tool, user-config servers only (oh-my-pi C)
 - [x] (GRAFT-0156) Quota/billing errors fail fast; HTTP-date Retry-After; a server wait longer than max_wait is reported, not retried early (codewhale 1)
@@ -119,8 +120,10 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - Sandbox (GRAFT-0133): `git commit` from sandboxed bash is now refused (`.git`
   read-only). An opt-out needs a writable-paths setting plumbed into the
   sandbox seam (`Confinement::Restricted { writable }` is always empty today).
-- Sandbox (GRAFT-0133): on Linux, protected paths that don't exist yet (e.g.
-  `.claude/`) can still be created inside the sandbox (`--ro-bind-try` skips them).
+- Sandbox (GRAFT-0133): on Linux, missing protected paths (e.g. `.claude/`)
+  are covered by empty read-only placeholders while a sandboxed command runs
+  (iterations 210, 229); with overlapping sessions an empty placeholder can
+  stay behind. On macOS a sandboxed command can't create a missing `.github`.
 - Sandbox (GRAFT-0134): bwrap must be root-owned; a user-installed bwrap
   (`~/.local/bin`, Linuxbrew) is refused. Confirm this is acceptable.
 
