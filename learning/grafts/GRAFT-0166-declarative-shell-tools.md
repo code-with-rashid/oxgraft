@@ -96,3 +96,14 @@ escape, typographic quotes, `@"…"@`/`@'…'@` here-strings) and refused if
 either finds a placeholder in quotes; a placeholder after `<<` (not `<<<`) is
 refused too. SPEC-0005 AC40, test
 `templates_unsafe_in_powershell_or_in_here_documents_are_refused`.
+## Review fix (iteration 256)
+
+Review 222 (C4): custom tools could take names core gives special meaning.
+`recall` was then sent twice once an archive existed (providers reject
+duplicate tool names) and intercepted by core; `remember` was silently
+dropped with memory on; with those features off, the shell tool counted as
+read-only (no checkpoint); `diagnostics` pushed out the LSP tool. Those names
+are now reserved, as is the `mcp__` prefix (core treats such calls as MCP
+calls), and a declaration using one is ignored with a warning. SPEC-0005
+AC46; tests `core_handled_names_are_refused`,
+`core_tool_names_are_reserved_for_custom_tools`.

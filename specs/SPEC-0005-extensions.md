@@ -140,3 +140,7 @@ scripts) without letting a cloned repository run code unasked.
   `<user_notes>` block the session opened with, verbatim and exactly once,
   however often it runs; it does not re-read the store, so notes saved or
   removed during the session appear only from the next one.
+- **AC46** Custom tools may also not take the names core handles itself or
+  adds (`recall`, `remember`, `diagnostics`, besides those in AC17), nor a
+  name starting with `mcp__`; such a declaration is ignored with a warning
+  at config load.

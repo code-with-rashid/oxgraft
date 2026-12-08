@@ -2907,3 +2907,20 @@ command = "cargo check --manifest-path missing/Cargo.toml""#,
     assert!(!r[6].0 && r[6].1.starts_with("Not executed"), "the MCP call was a change: {r:?}");
     assert!(!ws.0.join("b.txt").exists());
 }
+
+// SPEC-0005 AC46 (C4 review fix): every tool name core handles itself is
+// reserved, so a custom tool can't shadow or duplicate it.
+#[test]
+fn core_tool_names_are_reserved_for_custom_tools() {
+    let reserved = oxgraft_tools::custom::reserved_names();
+    for name in [
+        oxgraft_core::archive::RECALL,
+        oxgraft_core::memory::TOOL,
+        oxgraft_core::deferred::TOOL_SEARCH,
+        "task",
+        "skill",
+        "diagnostics",
+    ] {
+        assert!(reserved.iter().any(|r| r == name), "`{name}` is not reserved: {reserved:?}");
+    }
+}

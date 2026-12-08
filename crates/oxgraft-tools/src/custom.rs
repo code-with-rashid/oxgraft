@@ -109,12 +109,19 @@ pub struct CustomTool {
     template: Vec<Segment>,
 }
 
-/// Names a custom tool may not take: the built-in tools plus `skill`, and the tools core adds (`task`, `tool_search`).
+/// Names a custom tool may not take: the built-in tools plus `skill` and
+/// `diagnostics`, and the names core handles itself (`task`, `tool_search`,
+/// `recall`, `remember`; C4 review fix: a custom tool with one of those was
+/// sent twice, silently dropped, or treated as read-only).
 pub fn reserved_names() -> Vec<String> {
     let mut names: Vec<String> = crate::builtin().iter().map(|t| t.action(&json!({})).tool).collect();
-    names.extend(["skill", "task", "tool_search"].map(String::from));
+    names.extend(["skill", "diagnostics", "task", "tool_search", "recall", "remember"].map(String::from));
     names
 }
+
+/// The prefix of MCP tool names (`mcp__<server>__<tool>`). Core treats such
+/// calls as MCP calls, so a custom tool may not use it.
+const MCP_PREFIX: &str = "mcp__";
 
 fn is_ident(s: &str) -> bool {
     let mut chars = s.chars();
@@ -497,6 +504,10 @@ pub fn compile(defs: Vec<(String, ToolDef)>, reserved: &[String]) -> (Vec<Custom
             warnings.push(format!("ignoring custom tool `{name}` in {source}: a built-in tool has that name"));
             continue;
         }
+        if name.to_ascii_lowercase().starts_with(MCP_PREFIX) {
+            warnings.push(format!("ignoring custom tool `{name}` in {source}: `{MCP_PREFIX}` names are for MCP tools"));
+            continue;
+        }
         if !seen.insert(name.to_ascii_lowercase()) {
             warnings.push(format!("ignoring custom tool `{name}` in {source}: another custom tool has that name"));
             continue;
@@ -796,5 +807,24 @@ mod tests {
         assert!(warnings[0].contains("`bash`") && warnings[0].contains("built-in"));
         assert!(warnings[1].contains("`Deploy` in ws") && warnings[1].contains("another custom tool"));
         assert!(warnings[2].contains("bad name"));
+    }
+
+    // SPEC-0005 AC46 (C4 review fix): names core handles itself, the LSP tool's
+    // name and the MCP prefix are refused with a warning.
+    #[test]
+    fn core_handled_names_are_refused() {
+        let mk = |name: &str| ToolDef {
+            name: name.into(),
+            description: "d".into(),
+            command: "true".into(),
+            params: BTreeMap::new(),
+            timeout_secs: None,
+        };
+        let names = ["recall", "remember", "diagnostics", "Recall", "tool_search", "mcp__gh__x", "MCP__a", "skill"];
+        let (tools, warnings) =
+            compile(names.iter().map(|n| ("ws".to_string(), mk(n))).collect(), &reserved_names());
+        assert!(tools.is_empty(), "{:?}", tools.iter().map(CustomTool::name).collect::<Vec<_>>());
+        assert_eq!(warnings.len(), names.len(), "{warnings:?}");
+        assert!(warnings[5].contains("MCP tools"), "{warnings:?}");
     }
 }
