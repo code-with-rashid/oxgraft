@@ -148,7 +148,7 @@ impl Tool for Bash {
 impl Bash {
     /// `promote`: a command still running at its timeout may move to the
     /// background (GRAFT-0141) instead of being killed.
-    fn run_with(&self, input: &Value, ctx: &ToolContext<'_>, promote: bool) -> ToolOutput {
+    pub(crate) fn run_with(&self, input: &Value, ctx: &ToolContext<'_>, promote: bool) -> ToolOutput {
         let command = match str_field(input, "command") {
             Ok(c) if c.trim().is_empty() => return ToolOutput::error("`command` is empty"),
             Ok(c) => c,

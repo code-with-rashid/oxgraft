@@ -61,6 +61,10 @@ pub struct FileConfig {
     /// User config only: workspaces whose own hooks and MCP servers may run.
     #[serde(default)]
     pub trusted_workspaces: Vec<String>,
+    /// Declarative shell-backed tools (GRAFT-0166): `[[tools]] name, description,
+    /// command = "make migrate DB={db}"`, `[tools.params]`. Workspace entries need trust.
+    #[serde(default)]
+    pub tools: Vec<oxgraft_tools::custom::ToolDef>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +95,8 @@ pub struct Config {
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub rules: Vec<oxgraft_strategies::approval::Rule>,
+    /// Validated custom tools from the user config and a trusted workspace.
+    pub custom_tools: Vec<oxgraft_tools::custom::CustomTool>,
     pub warnings: Vec<String>,
     pub sources: Vec<String>,
     /// The workspace is listed in the user config's `trusted_workspaces`.
@@ -159,6 +165,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         rules: Vec::new(),
+        custom_tools: Vec::new(),
         warnings: Vec::new(),
         sources: Vec::new(),
         trusted: false,
@@ -166,6 +173,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
 
     let mut layers: Vec<(String, FileConfig)> = Vec::new();
     let mut trusted = Vec::new();
+    let mut tool_defs: Vec<(String, oxgraft_tools::custom::ToolDef)> = Vec::new();
     if let Some(p) = user_config_path()
         && let Some(c) = read(&p)?
     {
@@ -174,6 +182,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         cfg.mcp_servers.extend(c.mcp_servers.clone());
         check_examples(&c.rules).map_err(|e| format!("{}: {e}", p.display()))?;
         cfg.rules.extend(convert_rules(&c.rules, &mut cfg.warnings));
+        tool_defs.extend(c.tools.iter().map(|t| (p.display().to_string(), t.clone())));
         layers.push((p.display().to_string(), c));
     }
     // A worktree Oxgraft made inside a trusted repo (`run --worktree`) is trusted too.
@@ -250,6 +259,18 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                 cfg.warnings.push(format!(
                     "ignoring {} approval rule(s) in {}: workspace not trusted",
                     c.rules.len(),
+                    ws_path.display()
+                ));
+            }
+        }
+        // Custom tools run shell commands the repository wrote (GRAFT-0166).
+        if !c.tools.is_empty() {
+            if is_trusted {
+                tool_defs.extend(c.tools.iter().map(|t| (ws_path.display().to_string(), t.clone())));
+            } else {
+                cfg.warnings.push(format!(
+                    "ignoring {} custom tool(s) in {}: workspace not trusted",
+                    c.tools.len(),
                     ws_path.display()
                 ));
             }
@@ -421,6 +442,9 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
             cfg.sources.push(source);
         }
     }
+    let (tools, warnings) = oxgraft_tools::custom::compile(tool_defs, &oxgraft_tools::custom::reserved_names());
+    cfg.custom_tools = tools;
+    cfg.warnings.extend(warnings);
     // `verify_command = "auto"` (GRAFT-0079): detect the project's own check. These
     // commands run repository code (build scripts, npm scripts), so only in trusted
     // workspaces.

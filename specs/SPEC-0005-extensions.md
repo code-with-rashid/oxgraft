@@ -67,6 +67,33 @@ scripts) without letting a cloned repository run code unasked.
 - **AC13** `session_start` hooks run once, before the first task of a new
   session; their stdout is added to that task as context and exit 2 stops the
   run.
+- **AC14** `[[tools]]` entries (name, description, `command` template with
+  `{param}` placeholders, `[tools.params]` with `type` string, integer,
+  number or boolean, optional `enum`, `description` and `default`, optional
+  `timeout_secs`) become tools whose JSON schema lists the parameters,
+  requires those without a default and forbids additional properties.
+- **AC15** A call is validated against the declaration before anything runs:
+  wrong types, values outside `enum`, missing required and unknown parameters
+  are refused, as are free-text strings with control characters, over 4,096
+  characters or starting with `-`. Each value is shell-quoted into the
+  template so it is one literal word; templates with a placeholder inside
+  quotes or backticks, touching a quote or another placeholder, naming an
+  undeclared parameter, or not using a declared one are refused at load with
+  a warning.
+- **AC16** The approval action is `bash` on the expanded command, so `bash`
+  rules, deny rules, risk rails and the `--yes` limits judge what will run;
+  the approval request names the custom tool and shows the expanded command.
+  A tool whose name the rules deny (`--deny-tool NAME`) is not offered.
+- **AC17** A custom tool whose name is a built-in tool's (or `skill`, `task`, `tool_search`),
+  or that repeats an earlier custom tool's name (case-insensitively), is
+  ignored with a config warning naming the file.
+- **AC18** Custom tools from a workspace's `.oxgraft/config.toml` load only
+  when the workspace is trusted (otherwise a warning); files their commands
+  name are part of the trust fingerprint.
+- **AC19** A call runs with `bash` semantics: the same shell, sandbox,
+  timeout (killed at it, not moved to the background), output cap and
+  secret-free environment, and core masks secrets in its output. Custom
+  tools are not offered to the read-only `task` subagent.
 - **AC20** With `defer_mcp_tools = true` (off by default), MCP tool schemas are
   left out of model requests and a `tool_search` tool is offered instead; it
   matches query words against deferred tools' names and descriptions, and the

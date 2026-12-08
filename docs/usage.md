@@ -152,6 +152,52 @@ asking until you add it to `trusted_workspaces`. If those files change after
 you trusted the workspace (a `git pull` adds a hook), it is untrusted again
 until you review the change and run `oxgraft trust`.
 
+### Custom tools
+
+Give the model a named, typed shortcut for a command you run often. The model
+sees it as an ordinary tool with a JSON schema:
+
+```toml
+[[tools]]
+name = "run_migrations"
+description = "Apply database migrations"
+command = "make migrate DB={db} STEPS={steps}"
+timeout_secs = 300                 # optional; default and maximum as for bash (120 / 600)
+
+[tools.params]
+db = { type = "string", description = "Target database", enum = ["dev", "test"] }
+steps = { type = "integer", default = 1 }   # with a default the parameter is optional
+```
+
+- Types are `string` (the default), `integer`, `number` and `boolean`. A call
+  with a wrong type, a value outside `enum`, a missing parameter without a
+  default or an unknown parameter is refused before anything runs. Free-text
+  strings may not contain control characters or start with `-` (use an
+  `enum` for flags).
+- Each `{param}` is replaced by the value, shell-quoted (`'a b; c'`); plain
+  values like `dev` or `src/main.rs` are left bare. Values are data, never
+  code. Write placeholders unquoted, on their own: `"{x}"`, `'{x}'`,
+  `` `{x}` `` and `a'b'{x}` are refused when the config loads. Other braces
+  (`${HOME}`, `{}`, `'{a,b}'`) stay as they are.
+- A call runs exactly like a `bash` call: same shell, sandbox, timeout,
+  output cap and secret-free environment, and it is approved as **`bash` on
+  the expanded command** (`make migrate DB=dev STEPS=1`). Your `bash` rules,
+  `--deny-tool 'bash:make *'`, risk rails and `--yes` limits all see what will
+  actually run; the prompt says `allow run_migrations: make migrate …`.
+  "Always" for a custom tool covers that tool for the session (risky
+  expansions are still asked every time). `--deny-tool run_migrations` (or a
+  deny rule on the name) removes the tool.
+- A name that clashes with a built-in tool (`bash`, `read`, …) or another
+  custom tool is ignored with a warning; `oxgraft config` lists the tools
+  that loaded. Custom tools are not given to the read-only `task` subagent.
+- Tools in a workspace's `.oxgraft/config.toml` load only when the workspace
+  is trusted, and scripts they name (`sh ./scripts/migrate.sh {db}`) are part
+  of its trust fingerprint.
+
+Placeholders are quoted into the command rather than passed as environment
+variables so that the approval prompt, your rules and the risk rails judge the
+exact text the shell runs: with `$db` in the command they could not see the value.
+
 ### Approval rules
 
 The full decision order, as a flowchart: [Safety model](concepts/safety.md).

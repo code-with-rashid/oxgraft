@@ -23,7 +23,7 @@ something doesn't apply.
 |---|---|
 | Single values (`model`, `profile`, `max_turns`, …) | the highest layer that sets it wins |
 | `instructions` | added up across layers |
-| `[[rules]]`, `[[hooks]]`, `[mcp_servers]` | user's first, then the workspace's (if trusted); flags `--allow-tool` / `--deny-tool` come last |
+| `[[rules]]`, `[[hooks]]`, `[[tools]]`, `[mcp_servers]` | user's first, then the workspace's (if trusted); flags `--allow-tool` / `--deny-tool` come last |
 | `trusted_workspaces` | read from the user config only |
 
 Rules are not "last file wins": all of them apply, any matching deny wins,
@@ -36,7 +36,7 @@ somewhere, turn on `full-auto`, or register a hook that runs on every tool
 call. So until you list it in `trusted_workspaces`, these workspace settings
 are ignored (with a one-line notice each):
 
-`model` · `profile` · `approval_mode` · `rules` · `hooks` · `mcp_servers` ·
+`model` · `profile` · `approval_mode` · `rules` · `hooks` · `tools` · `mcp_servers` ·
 `.mcp.json` · `verify_command` · `instructions` · `subagent_model` ·
 `profiles/*.toml` · named subagents.
 

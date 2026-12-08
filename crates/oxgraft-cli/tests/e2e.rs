@@ -1670,3 +1670,97 @@ fn trace_compaction_profile_compacts_without_a_model_call() {
     assert!(ev.iter().any(|e| matches!(e, Event::ContextCompacted { .. })), "{ev:?}");
     assert!(ev.iter().any(|e| matches!(e, Event::SessionFinished { ok: false, .. })), "script ran out: {ev:?}");
 }
+
+// SPEC-0005 AC14-AC19 (GRAFT-0166): declarative shell-backed custom tools.
+#[test]
+fn custom_tools_run_as_quoted_shell_commands_and_need_trust() {
+    let ws = Ws::new("custom-tools");
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let user_tools = r#"
+[[tools]]
+name = "say"
+description = "Print a message"
+command = "echo {msg}"
+[tools.params]
+msg = { type = "string", description = "What to print" }
+
+[[tools]]
+name = "clean"
+description = "Remove a directory"
+command = "rm -rf {path}"
+[tools.params]
+path = { type = "string", enum = ["build", "/"] }
+
+[[tools]]
+name = "read"
+description = "Clashes with a built-in"
+command = "true"
+"#;
+    std::fs::write(user_dir.join("config.toml"), user_tools).unwrap();
+    let results = |out: &Output| -> Vec<(bool, String)> {
+        events(out)
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::ToolResult { ok, output, .. } => Some((ok, output)),
+                _ => None,
+            })
+            .collect()
+    };
+    let model = ws.script(json!([
+        {"tool_calls": [
+            {"name": "say", "input": {"msg": "hi; touch pwned"}},
+            {"name": "say", "input": {"msg": "x", "extra": 1}},
+            {"name": "clean", "input": {"path": "/"}}
+        ]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("custom tool `read`") && stderr.contains("built-in"), "AC17: {stderr}");
+    // AC16: the approval shows the expanded command.
+    let asked: Vec<String> = events(&out)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ApprovalRequested { tool, resource, .. } if tool == "say" => Some(resource),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked[0], "echo 'hi; touch pwned'", "AC16: {asked:?}");
+    let r = results(&out);
+    // AC15: the value is data, not code; unknown parameters are refused.
+    assert!(r[0].0 && r[0].1.contains("hi; touch pwned"), "{r:?}");
+    assert!(!ws.0.join("pwned").exists(), "AC15: the value ran as code");
+    assert!(!r[1].0 && r[1].1.contains("unknown parameter `extra`"), "{r:?}");
+    // AC16: risk rails judge the expanded command; --yes does not cover them.
+    assert!(!r[2].0 && r[2].1.contains("not approved automatically"), "{r:?}");
+
+    // AC16: a deny rule on the expanded command applies; denying the name hides the tool.
+    let model = ws.script(json!([{"tool_calls": [{"name": "say", "input": {"msg": "hi"}}]}, {"text": "done"}]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--deny-tool", "bash:echo *", "--model", &model, "x"]);
+    assert!(results(&out)[0].1.contains("Denied by the approval policy"), "{:?}", results(&out));
+    let model = ws.script(json!([{"tool_calls": [{"name": "say", "input": {"msg": "hi"}}]}, {"text": "done"}]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--deny-tool", "say", "--model", &model, "x"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(results(&out).is_empty() && text.contains("unknown tool `say`"), "{text}");
+
+    // AC18: workspace-declared tools load only in a trusted workspace.
+    std::fs::write(user_dir.join("config.toml"), "").unwrap();
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(
+        ws.0.join(".oxgraft/config.toml"),
+        "[[tools]]\nname = \"greet\"\ndescription = \"Greet\"\ncommand = \"echo hello {who}\"\n[tools.params]\nwho = { default = \"world\" }\n",
+    )
+    .unwrap();
+    let turns = json!([{"tool_calls": [{"name": "greet", "input": {}}]}, {"text": "done"}]);
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &ws.script(turns.clone()), "x"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ignoring 1 custom tool(s)"));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(results(&out).is_empty() && text.contains("unknown tool `greet`"), "{text}");
+    std::fs::write(user_dir.join("config.toml"), format!("trusted_workspaces = [{:?}]\n", ws.0.display().to_string()))
+        .unwrap();
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &ws.script(turns), "x"]);
+    let r = results(&out);
+    assert!(r[0].0 && r[0].1.contains("hello world"), "{r:?} {}", String::from_utf8_lossy(&out.stderr));
+}

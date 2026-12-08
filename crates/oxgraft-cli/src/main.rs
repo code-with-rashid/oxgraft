@@ -818,6 +818,16 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.subagent_types = agents::discover(&ws, cfg.trusted);
     config.secrets = secrets::source(&cfg.mcp_servers);
     let (mut tools, skills) = oxgraft_tools::for_workspace(&ws);
+    // Custom shell tools (GRAFT-0166) go before MCP tools so their names win. A
+    // tool the rules deny by name (`--deny-tool deploy`) is not offered at all:
+    // its calls are judged as `bash`, so a name rule could not stop them later.
+    for tool in &cfg.custom_tools {
+        let named = Action { tool: tool.name().to_string(), resource: String::new() };
+        if toolkit.approval.decide(&named) == oxgraft_seams::Decision::Deny {
+            continue;
+        }
+        tools.push(Box::new(tool.clone()));
+    }
     for (name, server) in &cfg.mcp_servers {
         match oxgraft_tools::mcp::connect(name, server, &ws) {
             Ok(found) => oxgraft_tools::mcp::register(&mut tools, found)
@@ -1242,6 +1252,15 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
             }
         ),
         format!("{:<20} {}", "rules", cfg.rules.len()),
+        format!(
+            "{:<20} {}",
+            "custom_tools",
+            if cfg.custom_tools.is_empty() {
+                "(none)".into()
+            } else {
+                cfg.custom_tools.iter().map(|t| t.name().to_string()).collect::<Vec<_>>().join(", ")
+            }
+        ),
         format!(
             "{:<20} {}",
             "sources",
@@ -1927,8 +1946,10 @@ struct Unattended {
 }
 
 impl Approver for Unattended {
-    fn approve(&self, tool: &str, action: &Action, _input: &Value) -> Answer {
-        let risk = if tool == "bash" { oxgraft_strategies::approval::shell_risk(&action.resource) } else { None };
+    fn approve(&self, _tool: &str, action: &Action, _input: &Value) -> Answer {
+        // `action.tool`, not the tool name: custom tools (GRAFT-0166) are judged as `bash`.
+        let risk =
+            if action.tool == "bash" { oxgraft_strategies::approval::shell_risk(&action.resource) } else { None };
         match risk {
             Some(why) if !self.risky => Answer::NoWith(format!(
                 "not approved automatically: {why}. --yes does not cover risky commands (the user can rerun \
@@ -1950,7 +1971,9 @@ impl Approver for TerminalApprover {
             eprintln!("    │ {}", printable(&line));
         }
         // Risk rails (GRAFT-0042): say why, and don't offer "always".
-        let risk = if tool == "bash" { oxgraft_strategies::approval::shell_risk(&action.resource) } else { None };
+        // `action.tool`, not the tool name: custom tools (GRAFT-0166) are judged as `bash`.
+        let risk =
+            if action.tool == "bash" { oxgraft_strategies::approval::shell_risk(&action.resource) } else { None };
         if let Some(why) = risk {
             eprintln!("  ! risky: {why}. This is asked every time.");
         }
