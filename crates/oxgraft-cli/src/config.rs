@@ -38,6 +38,10 @@ pub struct FileConfig {
     pub subagent_model: Option<String>,
     /// Snapshot the workspace after each changing turn (default true).
     pub checkpoints: Option<bool>,
+    /// Keep the system prompt byte-stable across a session's turns; changed
+    /// AGENTS.md and other instruction files arrive as a diff with the next
+    /// message (GRAFT-0160, trial; default false).
+    pub pin_system_prompt: Option<bool>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -71,6 +75,7 @@ pub struct Config {
     pub instructions: Vec<String>,
     pub subagent_model: Option<String>,
     pub checkpoints: bool,
+    pub pin_system_prompt: bool,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub rules: Vec<oxgraft_strategies::approval::Rule>,
@@ -135,6 +140,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         instructions: Vec::new(),
         subagent_model: None,
         checkpoints: true,
+        pin_system_prompt: false,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         rules: Vec::new(),
@@ -362,6 +368,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.checkpoints {
             cfg.checkpoints = v;
+            used = true;
+        }
+        if let Some(v) = layer.pin_system_prompt {
+            cfg.pin_system_prompt = v;
             used = true;
         }
         if let Some(v) = layer.bell {

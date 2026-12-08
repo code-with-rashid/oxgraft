@@ -110,6 +110,7 @@ verify_command = "auto"       # or a command; after edits, failures go back to t
 stream = true                  # show replies as they are written (OXGRAFT_STREAM=0 to turn off)
                                  # a stalled stream is retried once; OXGRAFT_STREAM_MAX_SECS (default 1800) caps a stream's total time
 checkpoints = true             # snapshot the workspace after changing turns (private git repo in your data dir; OXGRAFT_DATA_DIR overrides)
+pin_system_prompt = false      # trial: keep a session's system prompt byte-stable (prompt cache); AGENTS.md edits arrive as a diff with your next message
 
 # User config only: workspaces whose own hooks and MCP servers may run.
 trusted_workspaces = ["/home/me/code/my-repo"]

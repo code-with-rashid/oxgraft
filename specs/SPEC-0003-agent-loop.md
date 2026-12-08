@@ -2,7 +2,7 @@
 id: SPEC-0003
 title: Agent loop, approvals, stability guards
 status: implemented
-grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147]
+grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147, GRAFT-0160]
 ---
 
 # SPEC-0003: Agent loop
@@ -96,3 +96,12 @@ trips. Every step is an event on the protocol stream.
   are replaced with `<secret-hidden>` in tool results before they reach
   history or events, in check output fed back to the model, and in streamed
   text even when a value is split across chunks.
+- **AC23** With `pin_system_prompt = true` (off by default) the system prompt
+  of a session is built at its first user turn, saved with the session, and
+  sent byte for byte on every later turn, resumed runs included. If the
+  project instruction files changed since the model last saw them, the next
+  user message starts with one `<context_update>` block holding a `+`/`-` line
+  diff grouped by file (at most 200 lines and about 8,000 characters, long
+  lines cut), an `instructions_updated` event is emitted, and the same change
+  is not reported again. Earlier messages are never edited. After compaction
+  the next user turn pins a fresh prompt with the current instructions.

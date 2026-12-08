@@ -106,6 +106,11 @@ pub struct AgentConfig {
     /// Secret values masked out of tool results and streamed text (GRAFT-0145).
     /// Read each time output is masked, so rotated keys are covered.
     pub secrets: crate::secrets::Secrets,
+    /// Keep the system prompt byte-stable across the user turns of a session
+    /// (GRAFT-0160, after Codewhale's pinned prefix): it is built once and saved
+    /// in the session; changed project instructions arrive as a `<context_update>`
+    /// diff at the start of the next user turn. Off by default (trial).
+    pub pin_system_prompt: bool,
 }
 
 impl AgentConfig {
@@ -132,6 +137,7 @@ impl AgentConfig {
             output_schema: None,
             subagent_types: Vec::new(),
             secrets: crate::secrets::Secrets::default(),
+            pin_system_prompt: false,
         }
     }
 
@@ -610,7 +616,42 @@ impl<'a> Agent<'a> {
     /// The system prompt for a run at `depth`: the output-schema instruction is for
     /// the final answer only, so subagents don't get it.
     fn system_prompt_at(&self, depth: u32) -> String {
-        let mut p = crate::prompt::system_prompt(&self.config.workspace, &crate::prompt::today());
+        let base = crate::prompt::system_prompt(&self.config.workspace, &crate::prompt::today());
+        self.with_settings(base, depth)
+    }
+
+    /// The system prompt for a top-level turn of `session`: its pinned prompt
+    /// when `pin_system_prompt` is on and one is saved (GRAFT-0160), else a fresh one.
+    fn session_system_prompt(&self, session: &Session, depth: u32) -> String {
+        match session.pinned_prompt.clone().filter(|_| self.config.pin_system_prompt && depth == 0) {
+            Some(pinned) => self.with_settings(pinned, depth),
+            None => self.system_prompt_at(depth),
+        }
+    }
+
+    /// With `pin_system_prompt` (GRAFT-0160): pin the system prompt at the
+    /// session's first turn (or after a compaction), and on later turns return a
+    /// `<context_update>` diff of the project instructions if they changed since
+    /// the model last saw them. Each change is reported once (the snapshot moves).
+    fn instruction_update(&self, session: &mut Session, emit: &mut dyn FnMut(&Event)) -> Option<String> {
+        let workspace = &self.config.workspace;
+        let current = crate::prompt::project_instructions(workspace);
+        let (Some(_), Some(shown)) = (&session.pinned_prompt, &session.shown_instructions) else {
+            session.pinned_prompt =
+                Some(crate::prompt::system_prompt_with(workspace, &crate::prompt::today(), &current));
+            session.shown_instructions = Some(current);
+            return None;
+        };
+        let update = crate::prompt::instruction_update(shown, &current);
+        session.shown_instructions = Some(current);
+        let update = update?;
+        emit(&Event::InstructionsUpdated { files: update.files, added: update.added, removed: update.removed });
+        Some(update.text)
+    }
+
+    /// Append the per-run settings (output schema, sandbox note, configured
+    /// extra instructions) to a base system prompt.
+    fn with_settings(&self, mut p: String, depth: u32) -> String {
         if let Some(schema) = self.config.output_schema.as_ref().filter(|_| depth == 0) {
             p.push_str(&format!(
                 "\n\nOUTPUT FORMAT: when you finish, reply with only a JSON object (no prose, no code fence) matching \
@@ -690,10 +731,18 @@ impl<'a> Agent<'a> {
                 }
             }
         }
-        session.messages.push(Message::user(task_text));
+        // GRAFT-0160: with a pinned system prompt, changed instructions travel in
+        // this user turn (a block before the task), never by rewriting the prompt.
+        let update =
+            if depth == 0 && self.config.pin_system_prompt { self.instruction_update(session, emit) } else { None };
+        let mut user = Message::user(task_text);
+        if let Some(update) = update {
+            user.content.insert(0, Block::text(update));
+        }
+        session.messages.push(user);
         self.save(session, emit);
 
-        let system = self.system_prompt_at(depth);
+        let system = self.session_system_prompt(session, depth);
         let specs = self.specs(depth, tools.as_deref());
         let mut state = RunState {
             always: HashSet::new(),
@@ -1249,7 +1298,9 @@ impl<'a> Agent<'a> {
         let before = session.compactions;
         let mut usage = Usage::default();
         let tools = self.specs(0, None);
-        self.compact(session, &task, &self.system_prompt(), &tools, &mut usage, emit, 0, "manual");
+        // The prompt the turns used, pinned or not, so the cache still matches.
+        let system = self.session_system_prompt(session, 0);
+        self.compact(session, &task, &system, &tools, &mut usage, emit, 0, "manual");
         session.compactions > before
     }
 
@@ -1340,6 +1391,12 @@ impl<'a> Agent<'a> {
         session.elided_outputs.clear();
         session.archived_messages += old.len();
         session.compactions += 1;
+        // GRAFT-0160: instruction updates sent so far were summarised away, so the
+        // next user turn pins a fresh prompt holding the current instructions.
+        if depth == 0 {
+            session.pinned_prompt = None;
+            session.shown_instructions = None;
+        }
         session.messages.push(Message::user(format!(
             "{task}\n\n[Context was compacted. Your handover summary of the work so far:]\n{summary}\n\n\
              Continue the task from where you left off."

@@ -730,6 +730,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.stream = cfg.stream;
     config.todo_reminder = !common.plan;
     config.checkpoints = cfg.checkpoints;
+    config.pin_system_prompt = cfg.pin_system_prompt;
     let (program, args) = oxgraft_tools::shell_program();
     config.shell = oxgraft_core::hooks::Shell { program, args };
     config.hooks = cfg.hooks.clone();
@@ -1130,6 +1131,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "thinking", cfg.thinking),
         format!("{:<20} {}", "stream", cfg.stream),
         format!("{:<20} {}", "checkpoints", cfg.checkpoints),
+        format!("{:<20} {}", "pin_system_prompt", cfg.pin_system_prompt),
         format!("{:<20} {}", "bell", cfg.bell),
         format!("{:<20} {}", "max_turns", cfg.max_turns),
         format!("{:<20} {}", "max_tokens", cfg.max_tokens),

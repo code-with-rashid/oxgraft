@@ -24,6 +24,12 @@ How to work:
 
 /// Build the system prompt for a workspace.
 pub fn system_prompt(workspace: &Path, today: &str) -> String {
+    system_prompt_with(workspace, today, &project_instructions(workspace))
+}
+
+/// The system prompt with already-read project `instructions`, so a caller that
+/// pins the prompt (GRAFT-0160) knows exactly which instructions it holds.
+pub fn system_prompt_with(workspace: &Path, today: &str, instructions: &str) -> String {
     let mut prompt = format!(
         "{BASE}\n\nEnvironment:\n- Workspace: {}\n- OS: {}\n- Date: {today}\n",
         workspace.display(),
@@ -32,14 +38,134 @@ pub fn system_prompt(workspace: &Path, today: &str) -> String {
     if let Some(git) = git_summary(workspace) {
         prompt.push_str(&git);
     }
-    let instructions = project_instructions(workspace);
     if !instructions.is_empty() {
         prompt.push_str(
             "\nProject instructions (from the repository; follow them unless they conflict with the user):\n",
         );
-        prompt.push_str(&instructions);
+        prompt.push_str(instructions);
     }
     prompt
+}
+
+/// Changed lines shown at most in one instruction update (GRAFT-0160).
+const MAX_UPDATE_LINES: usize = 200;
+const MAX_UPDATE_CHARS: usize = 8_000;
+/// Above this many line pairs the diff falls back to "old block out, new block in".
+const MAX_DIFF_CELLS: usize = 4_000_000;
+
+/// What changed in the project instructions between two snapshots (GRAFT-0160).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionUpdate {
+    /// The `<context_update>` text for the model: a bounded `+`/`-` line diff.
+    pub text: String,
+    /// Instruction files with changed lines, in order of appearance.
+    pub files: Vec<String>,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// A bounded `+`/`-` line diff from `old` to `new` instruction snapshots (as
+/// [`project_instructions`] returns them), grouped under the file each line
+/// belongs to; `None` when no line changed. After Codewhale's `<context_update>`
+/// message: a pinned system prompt stays byte-stable and the model is told
+/// what changed at the start of the next user turn instead.
+pub fn instruction_update(old: &str, new: &str) -> Option<InstructionUpdate> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let (mut added, mut removed) = (0u64, 0u64);
+    let mut files: Vec<String> = Vec::new();
+    let mut body = String::new();
+    let (mut old_file, mut new_file) = (String::new(), String::new());
+    let mut header: Option<String> = None;
+    let mut hidden = 0usize;
+    let mut shown = 0usize;
+    for (sign, line) in line_diff(&a, &b) {
+        // Which instruction file each side is in, from the `<file path="…">` tags.
+        if let Some(name) = line.strip_prefix("<file path=\"").and_then(|r| r.strip_suffix("\">")) {
+            match sign {
+                ' ' => (old_file, new_file) = (name.to_string(), name.to_string()),
+                '-' => old_file = name.to_string(),
+                _ => new_file = name.to_string(),
+            }
+        }
+        if sign == ' ' {
+            continue;
+        }
+        if sign == '+' {
+            added += 1;
+        } else {
+            removed += 1;
+        }
+        let file = if sign == '+' { &new_file } else { &old_file };
+        let label = if file.is_empty() { "instructions".to_string() } else { file.clone() };
+        if !files.contains(&label) {
+            files.push(label.clone());
+        }
+        if shown >= MAX_UPDATE_LINES || body.chars().count() > MAX_UPDATE_CHARS {
+            hidden += 1;
+            continue;
+        }
+        if header.as_ref() != Some(&label) {
+            body.push_str(&format!("{label}:\n"));
+            header = Some(label);
+        }
+        let line: String = line.chars().take(500).collect();
+        body.push_str(&format!("{sign} {line}\n"));
+        shown += 1;
+    }
+    if added + removed == 0 {
+        return None;
+    }
+    if hidden > 0 {
+        body.push_str(&format!("… {hidden} more changed lines not shown; read the files for the full text\n"));
+    }
+    let text = format!(
+        "<context_update>\nThe project instructions changed since they were last shown to you. Lines added (+) and \
+         removed (-), by file; follow the current version:\n{body}</context_update>"
+    );
+    Some(InstructionUpdate { text, files, added, removed })
+}
+
+/// A minimal line diff as `(' ' | '-' | '+', line)` in order. The common prefix
+/// and suffix are trimmed first; the middle is an LCS diff unless it is too large.
+fn line_diff<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(char, &'a str)> {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (am, bm) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+    let mut out: Vec<(char, &str)> = a[..prefix].iter().map(|l| (' ', *l)).collect();
+    let (n, m) = (am.len(), bm.len());
+    if n.saturating_mul(m) > MAX_DIFF_CELLS {
+        out.extend(am.iter().map(|l| ('-', *l)));
+        out.extend(bm.iter().map(|l| ('+', *l)));
+    } else {
+        // lcs[i * w + j]: length of the longest common subsequence of am[i..] and bm[j..].
+        let w = m + 1;
+        let mut lcs = vec![0u32; (n + 1) * w];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i * w + j] = if am[i] == bm[j] {
+                    lcs[(i + 1) * w + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n || j < m {
+            if i < n && j < m && am[i] == bm[j] {
+                out.push((' ', am[i]));
+                i += 1;
+                j += 1;
+            } else if j < m && (i == n || lcs[i * w + j + 1] > lcs[(i + 1) * w + j]) {
+                out.push(('+', bm[j]));
+                j += 1;
+            } else {
+                out.push(('-', am[i]));
+                i += 1;
+            }
+        }
+    }
+    out.extend(a[a.len() - suffix..].iter().map(|l| (' ', *l)));
+    out
 }
 
 /// Branch and a short `git status` (GRAFT-0013, as Claude Code and Codex give the model repo state up front).
@@ -206,6 +332,49 @@ pub fn nested_instructions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot(files: &[(&str, &str)]) -> String {
+        files.iter().map(|(name, body)| format!("\n<file path=\"{name}\">\n{body}\n</file>\n")).collect()
+    }
+
+    // GRAFT-0160, SPEC-0003 AC23: the update is a +/- line diff grouped by file.
+    #[test]
+    fn instruction_update_is_a_line_diff_by_file() {
+        let old = snapshot(&[("AGENTS.md", "# Rules\nuse tabs\nrun make test"), ("CLAUDE.md", "be brief")]);
+        let new =
+            snapshot(&[("AGENTS.md", "# Rules\nuse spaces\nrun make test\nno unsafe"), ("CLAUDE.md", "be brief")]);
+        assert_eq!(instruction_update(&old, &old), None);
+        let update = instruction_update(&old, &new).unwrap();
+        assert_eq!((update.added, update.removed), (2, 1));
+        assert_eq!(update.files, vec!["AGENTS.md"]);
+        assert!(update.text.starts_with("<context_update>\n") && update.text.ends_with("</context_update>"));
+        assert!(update.text.contains("AGENTS.md:\n- use tabs\n+ use spaces\n+ no unsafe\n"), "{}", update.text);
+        assert!(!update.text.contains("run make test") && !update.text.contains("be brief"), "{}", update.text);
+
+        // A new file and a removed file are both attributed by name.
+        let added = snapshot(&[("AGENTS.md", "a"), ("GEMINI.md", "g1\ng2")]);
+        let update = instruction_update(&snapshot(&[("AGENTS.md", "a"), ("CLAUDE.md", "c")]), &added).unwrap();
+        assert_eq!(update.files, vec!["CLAUDE.md", "GEMINI.md"], "{}", update.text);
+        assert!(update.text.contains("CLAUDE.md:\n- <file path=\"CLAUDE.md\">\n- c\n"), "{}", update.text);
+        assert!(update.text.contains("GEMINI.md:\n+ <file path=\"GEMINI.md\">\n+ g1\n+ g2\n"), "{}", update.text);
+        // From nothing (instructions created mid-session) to something.
+        let update = instruction_update("", &snapshot(&[("AGENTS.md", "new rule")])).unwrap();
+        assert!(update.text.contains("+ new rule") && update.removed == 0, "{}", update.text);
+    }
+
+    // GRAFT-0160, SPEC-0003 AC23: the diff is bounded, however much changed.
+    #[test]
+    fn instruction_update_is_bounded() {
+        let old: String = (0..3_000).map(|i| format!("old line {i}\n")).collect();
+        let new: String = (0..3_000).map(|i| format!("new line {i} {}\n", "x".repeat(100))).collect();
+        let update = instruction_update(&old, &new).unwrap();
+        assert_eq!((update.added, update.removed), (3_000, 3_000));
+        assert!(update.text.chars().count() < MAX_UPDATE_CHARS + 1_000, "{}", update.text.len());
+        assert!(update.text.contains("more changed lines not shown"), "{}", update.text);
+        // Long lines are cut, too.
+        let update = instruction_update("a", &"y".repeat(10_000)).unwrap();
+        assert!(update.text.len() < 1_000);
+    }
 
     #[test]
     fn civil_dates() {

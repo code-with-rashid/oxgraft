@@ -152,6 +152,10 @@ impl Human {
                 eprintln!("  … retry {attempt} in {:.1}s: {}", *wait_ms as f64 / 1000.0, one_line(message, 120))
             }
             Event::Warning { message } => eprintln!("  ! {message}"),
+            Event::InstructionsUpdated { files, added, removed } => eprintln!(
+                "  · instructions changed ({}: +{added} -{removed}); the diff goes with this message",
+                escape_for_display(&files.join(", "))
+            ),
             Event::SessionFinished { ok, reason, turns, input_tokens, output_tokens, cached_input_tokens } => {
                 let status =
                     if *ok { "done".to_string() } else { format!("stopped: {}", reason.as_deref().unwrap_or("?")) };

@@ -1700,3 +1700,117 @@ fn tool_notices_join_the_next_results() {
     assert_eq!(results[0][1], Block::text("[background 7 exited with code 3; no output]"));
     assert_eq!(results[1].len(), 1, "reported once: {:?}", results[1]);
 }
+
+/// Records the system prompt and the last message's text of every request (GRAFT-0160).
+struct PromptSpy {
+    inner: Mock,
+    seen: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl oxgraft_seams::Provider for PromptSpy {
+    fn id(&self) -> &str {
+        "mock"
+    }
+
+    fn complete(
+        &self,
+        req: &oxgraft_seams::CompletionRequest,
+    ) -> Result<oxgraft_seams::Completion, oxgraft_seams::ProviderError> {
+        let last = req.messages.last().map(|m| m.text()).unwrap_or_default();
+        self.seen.lock().unwrap().push((req.system.clone(), last));
+        self.inner.complete(req)
+    }
+}
+
+/// Three user turns on one session, with AGENTS.md edited between the first two.
+fn three_turns(ws: &Ws, pin: bool) -> (Vec<(String, String)>, Vec<Event>, Session) {
+    std::fs::write(ws.0.join("AGENTS.md"), "# Rules\nrule one\nrule three\n").unwrap();
+    let script: Script =
+        serde_json::from_value(json!({"turns": [{"text": "a"}, {"text": "b"}, {"text": "c"}, {"text": "d"}]})).unwrap();
+    let provider = PromptSpy { inner: Mock::new(script), seen: Default::default() };
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.pin_system_prompt = pin;
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    agent.run(&mut session, "first", &mut |e| events.push(e.clone()));
+    let first_turn = session.messages.clone();
+    std::fs::write(ws.0.join("AGENTS.md"), "# Rules\nrule one\nrule two\n").unwrap();
+    agent.run(&mut session, "second", &mut |e| events.push(e.clone()));
+    agent.run(&mut session, "third", &mut |e| events.push(e.clone()));
+    assert_eq!(session.messages[..first_turn.len()], first_turn[..], "history is append-only");
+    let seen = provider.seen.lock().unwrap().clone();
+    (seen, events, session)
+}
+
+// GRAFT-0160, SPEC-0003 AC23: with `pin_system_prompt` the system prompt is
+// byte-stable across user turns; an AGENTS.md change arrives once, as a
+// `<context_update>` diff at the start of the next user message.
+#[test]
+fn pinned_prompt_stays_stable_and_instruction_changes_arrive_as_a_diff() {
+    let ws = Ws::new("pinned-prompt");
+    let (seen, events, session) = three_turns(&ws, true);
+    assert_eq!(seen.len(), 3);
+    assert!(seen[0].0.contains("rule three") && !seen[0].0.contains("rule two"));
+    assert!(seen.iter().all(|(system, _)| *system == seen[0].0), "the system prompt changed between turns");
+    let second = &seen[1].1;
+    assert!(second.starts_with("<context_update>"), "{second}");
+    assert!(second.contains("AGENTS.md:\n- rule three\n+ rule two\n"), "{second}");
+    assert!(second.ends_with("second"), "the task comes after the update: {second}");
+    assert!(!seen[0].1.contains("context_update") && !seen[2].1.contains("context_update"), "delivered once");
+    let updates: Vec<_> = events.iter().filter(|e| matches!(e, Event::InstructionsUpdated { .. })).collect();
+    assert_eq!(updates, vec![&Event::InstructionsUpdated { files: vec!["AGENTS.md".into()], added: 1, removed: 1 }]);
+    assert!(session.pinned_prompt.as_deref().is_some_and(|p| p.contains("rule three")));
+    assert!(session.shown_instructions.as_deref().is_some_and(|i| i.contains("rule two")));
+    // The pin is saved with the session, so a resumed chat keeps it.
+    let json = serde_json::to_string(&session).unwrap();
+    let back: Session = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.pinned_prompt, session.pinned_prompt);
+}
+
+// GRAFT-0160: off by default. Each user turn rebuilds the system prompt, so an
+// instruction change is seen but rewrites the cached prefix.
+#[test]
+fn unpinned_prompt_is_rebuilt_each_turn() {
+    let ws = Ws::new("unpinned-prompt");
+    assert!(!AgentConfig::new("m", ws.0.clone()).pin_system_prompt);
+    let (seen, events, session) = three_turns(&ws, false);
+    assert!(seen[1].0.contains("rule two") && seen[0].0 != seen[1].0);
+    assert!(seen.iter().all(|(_, last)| !last.contains("context_update")));
+    assert!(!events.iter().any(|e| matches!(e, Event::InstructionsUpdated { .. })));
+    assert!(session.pinned_prompt.is_none() && session.shown_instructions.is_none());
+}
+
+// GRAFT-0160: compaction summarises the updates away, so the next user turn
+// pins a fresh prompt with the current instructions and sends no diff.
+#[test]
+fn compaction_repins_the_prompt() {
+    let ws = Ws::new("pinned-compact");
+    std::fs::write(ws.0.join("AGENTS.md"), "rule one\n").unwrap();
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"text": "a"}, {"text": "b"}, {"text": "summary of the work"}, {"text": "c"}
+    ]}))
+    .unwrap();
+    let provider = PromptSpy { inner: Mock::new(script), seen: Default::default() };
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.pin_system_prompt = true;
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    agent.run(&mut session, "first", &mut |_| {});
+    std::fs::write(ws.0.join("AGENTS.md"), "rule two\n").unwrap();
+    agent.run(&mut session, "second", &mut |_| {});
+    assert!(agent.compact_session(&mut session, &mut |_| {}));
+    assert!(session.pinned_prompt.is_none());
+    agent.run(&mut session, "third", &mut |_| {});
+    let seen = provider.seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[2].0, seen[0].0, "the summary request reuses the pinned prompt");
+    assert!(seen[3].0.contains("rule two") && !seen[3].0.contains("rule one"), "{}", seen[3].0);
+    assert!(!seen[3].1.contains("context_update"), "{}", seen[3].1);
+}

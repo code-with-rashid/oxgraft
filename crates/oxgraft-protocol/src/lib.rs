@@ -112,6 +112,17 @@ pub enum Event {
         #[serde(default)]
         tokens_after: u64,
     },
+    /// Project instruction files changed since the model last saw them, and the
+    /// user turn about to be sent carries a `<context_update>` diff of the
+    /// change instead of a rebuilt system prompt (GRAFT-0160, `pin_system_prompt`).
+    /// `files` had changed lines; `added` and `removed` count them.
+    InstructionsUpdated {
+        files: Vec<String>,
+        #[serde(default)]
+        added: u64,
+        #[serde(default)]
+        removed: u64,
+    },
     SessionFinished {
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +196,7 @@ mod tests {
                 tokens_before: 9000,
                 tokens_after: 400,
             },
+            Event::InstructionsUpdated { files: vec!["AGENTS.md".into()], added: 2, removed: 1 },
             Event::SessionFinished {
                 ok: true,
                 reason: None,

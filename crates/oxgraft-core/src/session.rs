@@ -63,6 +63,15 @@ pub struct Session {
     /// Restrictions it was started with, kept on resume and fork (GRAFT-0139).
     #[serde(default, skip_serializing_if = "crate::Restrictions::is_empty")]
     pub restrictions: crate::Restrictions,
+    /// With `pin_system_prompt` (GRAFT-0160): the system prompt built at the
+    /// session's first turn, reused byte for byte so the prompt cache holds.
+    /// Cleared when the context is compacted, so the next turn pins afresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_prompt: Option<String>,
+    /// The project instructions as the model last saw them (pinned, plus
+    /// updates sent since); the next update is a diff against this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_instructions: Option<String>,
 }
 
 fn now_ms() -> u64 {
@@ -154,6 +163,8 @@ impl Session {
             forked_from: None,
             updated: 0,
             restrictions: Default::default(),
+            pinned_prompt: None,
+            shown_instructions: None,
             run_start: None,
             ephemeral: false,
         }

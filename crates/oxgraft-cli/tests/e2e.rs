@@ -1513,3 +1513,48 @@ fn yes_declines_network_fetchers_in_bash() {
     assert!(!ws.0.join("out.txt").exists(), "the fetch ran under --yes");
     assert!(stdout.contains("use the web_fetch tool"), "{stdout}");
 }
+
+// GRAFT-0160, SPEC-0003 AC23: with `pin_system_prompt = true` a resumed session
+// keeps its system prompt; an AGENTS.md edit between turns arrives once as a
+// `<context_update>` diff in the next user message.
+#[test]
+fn pinned_prompt_sends_instruction_changes_as_a_diff() {
+    let ws = Ws::new("pinned-prompt");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "pin_system_prompt = true\n").unwrap();
+    std::fs::write(ws.0.join("AGENTS.md"), "# Rules\nuse tabs\n").unwrap();
+    let saved = || {
+        let file = std::fs::read_dir(ws.0.join(".oxgraft/sessions"))
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(file.path()).unwrap()).unwrap()
+    };
+    let out = ws.oxgraft(&["run", "--json", "--model", &ws.script(json!([{"text": "one"}])), "first"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let pinned = saved()["pinned_prompt"].as_str().unwrap().to_string();
+    assert!(pinned.contains("use tabs"), "{pinned}");
+
+    std::fs::write(ws.0.join("AGENTS.md"), "# Rules\nuse spaces\n").unwrap();
+    for (task, reply) in [("second", "two"), ("third", "three")] {
+        let model = ws.script(json!([{ "text": reply }]));
+        let out = ws.oxgraft(&["run", "--json", "--resume", "last", "--model", &model, task]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let updated = events(&out).into_iter().any(|e| matches!(e, Event::InstructionsUpdated { .. }));
+        assert_eq!(updated, task == "second", "the change is reported once");
+    }
+    let saved = saved();
+    assert_eq!(saved["pinned_prompt"].as_str(), Some(pinned.as_str()), "the pinned prompt did not change");
+    let users: Vec<String> = saved["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| m["content"].to_string())
+        .collect();
+    assert_eq!(users.len(), 3, "{users:?}");
+    let diff = "- use tabs\\n+ use spaces";
+    assert!(users[1].contains("<context_update>") && users[1].contains(diff), "{}", users[1]);
+    assert!(!users[0].contains("context_update") && !users[2].contains("context_update"), "{users:?}");
+}
