@@ -81,7 +81,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (348) sandbox expansion: outside-home `XDG_CACHE_HOME` unprotected; Windows `gcloud` trust is location-only (document)
 - [x] (349) `verify_command` / `--until` checks (`run_check`): bound the pipe reads by the timeout like hooks (346), so a backgrounded process holding output can't stall a run
 - [x] (350) Bedrock: read AWS shared config/credentials profiles (`AWS_PROFILE`, static keys, region) when no environment credentials are set (GRAFT-0186)
-- [ ] (351) Vertex: Google application-default credentials (`authorized_user` refresh token) without `gcloud` (GRAFT-0187)
+- [x] (351) Vertex: Google application-default credentials (`authorized_user` refresh token) without `gcloud` (GRAFT-0187)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
   - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
@@ -303,5 +303,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: fixes 344–348 merged.
 - 2026-12-08: fix 349 merged (checks no longer hang on a backgrounded process).
 - 2026-12-08 21:25: macOS CI job never got a runner (GitHub capacity), re-run; watcher: no new releases; started provider credentials 350–351 (R25, R26).
+- 2026-12-08: 350 (AWS profiles) and 351 (Google ADC) merged; SPEC-0001 AC87–AC96.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
