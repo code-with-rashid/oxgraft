@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use oxgraft_core::{
-    Agent, AgentConfig, Answer, Approver, Available, Fixed, Profile, Restrictions, Session, Status, Toolkit,
+    Agent, AgentConfig, Answer, Approver, Available, Fixed, Profile, Restrictions, Rubric, Session, Status, Toolkit,
 };
 use oxgraft_protocol::Event;
 use oxgraft_seams::Action;
@@ -91,6 +91,11 @@ enum Command {
         /// failures go back to the model, up to 3 times.
         #[arg(long)]
         until: Option<String>,
+        /// Before accepting "done", a separate grader model call checks the diff and
+        /// final answer against these criteria (one per line); failures go back to
+        /// the model, up to 3 times.
+        #[arg(long, value_name = "FILE")]
+        rubric: Option<PathBuf>,
         /// Start a new session from a copy of another's history: `ID`, or `ID@N` to
         /// keep its first N messages (N must follow a finished reply).
         #[arg(long, conflicts_with = "resume")]
@@ -486,12 +491,21 @@ fn dispatch(cli: Cli) -> CliResult {
             resume,
             fork,
             until,
+            rubric,
             quiet,
             output_last_message,
             output_schema,
             worktree,
             ephemeral,
         }) => {
+            // GRAFT-0163: from the command line only, like --until; read before the run.
+            let rubric = match rubric {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
+                    Some(Rubric::parse(&text).map_err(|e| usage(format!("{}: {e}", path.display())))?)
+                }
+                None => None,
+            };
             let schema = match output_schema {
                 Some(path) => {
                     let text = std::fs::read_to_string(&path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
@@ -499,7 +513,7 @@ fn dispatch(cli: Cli) -> CliResult {
                 }
                 None => None,
             };
-            let output = RunOutput { json, quiet, last_message: output_last_message, schema, ephemeral };
+            let output = RunOutput { json, quiet, last_message: output_last_message, schema, ephemeral, rubric };
             if worktree {
                 let ws = workspace(&common)?;
                 let (path, branch) = create_worktree(&ws).map_err(|e| (EXIT_ERROR, e))?;
@@ -678,7 +692,8 @@ fn dispatch(cli: Cli) -> CliResult {
         Some(Command::Doctor { live }) => doctor(&common, live),
         // GRAFT-0032: Claude Code's and Codex's /init, as a preset task through the normal loop.
         Some(Command::Init { json }) => {
-            let output = RunOutput { json, quiet: false, last_message: None, schema: None, ephemeral: false };
+            let output =
+                RunOutput { json, quiet: false, last_message: None, schema: None, ephemeral: false, rubric: None };
             run(&common, vec![INIT_TASK.to_string()], output, None, None, None)
         }
         Some(Command::Models) => {
@@ -943,6 +958,8 @@ struct RunOutput {
     schema: Option<Value>,
     /// `--ephemeral` (GRAFT-0108).
     ephemeral: bool,
+    /// `--rubric` criteria for the finish-time grader (GRAFT-0163).
+    rubric: Option<Rubric>,
 }
 
 fn run(
@@ -997,6 +1014,7 @@ fn run(
     let mut s = setup(common)?;
     s.config.finish_check = until;
     s.config.output_schema = output.schema.clone();
+    s.config.rubric = output.rubric.clone();
     if output.ephemeral {
         s.config.checkpoints = false;
     }

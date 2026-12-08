@@ -534,6 +534,47 @@ fn run_until_a_check_passes() {
     assert!(ws.0.join("ok.txt").exists());
 }
 
+// SPEC-0004 AC35 + SPEC-0003 AC26 (GRAFT-0163): `run --rubric` grades the finish,
+// sends failed criteria back, and reports each verdict as `rubric_graded`.
+#[test]
+fn run_rubric_grades_the_finish() {
+    let ws = Ws::new("rubric");
+    std::fs::write(ws.0.join("rubric.md"), "# Done when\n- ok.txt exists and says ok\n").unwrap();
+    let verdict = |pass: bool| {
+        json!({"criteria": [{"id": 1, "pass": pass, "reason": if pass { "ok.txt added" } else { "no ok.txt in the diff" }}]})
+            .to_string()
+    };
+    let model = ws.script(json!([
+        {"text": "done already?"},
+        {"text": verdict(false)},
+        {"tool_calls": [{"name": "write", "input": {"path": "ok.txt", "content": "ok\n"}}]},
+        {"text": "now done"},
+        {"text": verdict(true)}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--rubric", "rubric.md", "--model", &model, "make ok.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let graded: Vec<(u32, bool, String)> = events(&out)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::RubricGraded { round, passed, criteria, .. } => Some((round, passed, criteria[0].reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(graded, [(1, false, "no ok.txt in the diff".into()), (2, true, "ok.txt added".into())]);
+
+    // A grader that never gives a verdict stops the run (exit 3), not "done".
+    let model = ws.script(json!([{"text": "done"}, {"text": "LGTM"}, {"text": "LGTM"}]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--rubric", "rubric.md", "--model", &model, "x"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // An empty or missing rubric is a usage error before anything runs.
+    std::fs::write(ws.0.join("empty.md"), "# nothing\n").unwrap();
+    for file in ["empty.md", "missing.md"] {
+        let out = ws.oxgraft(&["run", "--rubric", file, "--model", "mock:none.json", "x"]);
+        assert_eq!(out.status.code(), Some(2), "{file}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 // Chat: a task, then /checkpoints and /restore 0 roll the workspace back.
 #[test]
 fn chat_lists_and_restores_checkpoints() {

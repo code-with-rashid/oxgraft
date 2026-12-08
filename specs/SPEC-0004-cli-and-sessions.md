@@ -2,7 +2,7 @@
 id: SPEC-0004
 title: CLI, headless mode, config, sessions
 status: implemented
-grafts: [GRAFT-0005, GRAFT-0046, GRAFT-0048, GRAFT-0049, GRAFT-0052, GRAFT-0063, GRAFT-0075, GRAFT-0077, GRAFT-0082, GRAFT-0083, GRAFT-0088, GRAFT-0089, GRAFT-0097, GRAFT-0100, GRAFT-0101, GRAFT-0102, GRAFT-0103, GRAFT-0108, GRAFT-0103]
+grafts: [GRAFT-0005, GRAFT-0046, GRAFT-0048, GRAFT-0049, GRAFT-0052, GRAFT-0063, GRAFT-0075, GRAFT-0077, GRAFT-0082, GRAFT-0083, GRAFT-0088, GRAFT-0089, GRAFT-0097, GRAFT-0100, GRAFT-0101, GRAFT-0102, GRAFT-0103, GRAFT-0108, GRAFT-0103, GRAFT-0163]
 ---
 
 # SPEC-0004: CLI, headless mode, config, sessions
@@ -143,3 +143,8 @@ otherwise an error explaining how to choose one.
   command classes (deleting, moving, pushing, resetting, publishing, changing
   permissions, sudo) are never proposed, known secret values are masked in the
   examples, and nothing is written.
+- **AC35** `oxgraft run --rubric FILE` reads finish criteria, one per line
+  (list markers optional, indented lines continue a criterion, blank lines and
+  `#` headings ignored, at most 50); a missing file or one with no criteria is
+  a usage error (exit 2) before the run starts. Each verdict is a
+  `rubric_graded` event in `--json`; a run stopped by the grader exits 3.

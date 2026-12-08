@@ -11,6 +11,7 @@ pub mod lock;
 pub mod prompt;
 pub mod restrictions;
 pub mod retry;
+pub mod rubric;
 pub mod schema;
 pub mod secrets;
 pub mod session;
@@ -18,6 +19,7 @@ mod verify_gate;
 
 pub use agent::{Agent, AgentConfig, Answer, Approver, Fixed, Outcome, Status, SubagentType};
 pub use restrictions::Restrictions;
+pub use rubric::Rubric;
 pub use secrets::Secrets;
 pub use session::Session;
 

@@ -123,6 +123,18 @@ pub enum Event {
         #[serde(default)]
         removed: u64,
     },
+    /// A finish-time grader checked the work against `run --rubric` criteria
+    /// (GRAFT-0163). `round` counts from 1; `passed` is true only when every
+    /// criterion passed. `error` is set (and `criteria` is empty) when no valid
+    /// verdict was obtained, which stops the run.
+    RubricGraded {
+        round: u32,
+        passed: bool,
+        #[serde(default)]
+        criteria: Vec<RubricCriterion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     SessionFinished {
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +150,15 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "is_zero")]
         cached_input_tokens: u64,
     },
+}
+
+/// One criterion's result in a `rubric_graded` event (GRAFT-0163).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RubricCriterion {
+    pub criterion: String,
+    pub pass: bool,
+    #[serde(default)]
+    pub reason: String,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -197,6 +218,13 @@ mod tests {
                 tokens_after: 400,
             },
             Event::InstructionsUpdated { files: vec!["AGENTS.md".into()], added: 2, removed: 1 },
+            Event::RubricGraded {
+                round: 1,
+                passed: false,
+                criteria: vec![RubricCriterion { criterion: "tests pass".into(), pass: false, reason: "no".into() }],
+                error: None,
+            },
+            Event::RubricGraded { round: 2, passed: false, criteria: Vec::new(), error: Some("malformed".into()) },
             Event::SessionFinished {
                 ok: true,
                 reason: None,

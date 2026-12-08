@@ -904,6 +904,116 @@ fn finish_check_sends_failures_back_until_it_passes() {
     assert!(matches!(status, Status::Stopped(ref r) if r.contains("still failing")), "{status:?}");
 }
 
+/// Mock that records every request, so a test can see what the grader was sent.
+struct RecordAll(Mock, std::sync::Mutex<Vec<oxgraft_seams::CompletionRequest>>);
+
+impl oxgraft_seams::Provider for RecordAll {
+    fn id(&self) -> &str {
+        "mock"
+    }
+    fn complete(
+        &self,
+        req: &oxgraft_seams::CompletionRequest,
+    ) -> Result<oxgraft_seams::Completion, oxgraft_seams::ProviderError> {
+        self.1.lock().unwrap().push(req.clone());
+        self.0.complete(req)
+    }
+}
+
+// SPEC-0003 AC26 (GRAFT-0163): with a rubric, a grader call sees the diff and the
+// final answer; failed criteria go back to the model until they pass, a malformed
+// verdict is retried once and then stops the run, and failures are bounded.
+#[test]
+fn rubric_grader_sends_failed_criteria_back_until_they_pass() {
+    let ws = Ws::new("rubric");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&ws.0)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let has_git = git(&["init", "-q"]);
+    if has_git {
+        std::fs::write(ws.0.join("README.md"), "# demo\n").unwrap();
+        assert!(git(&["add", "."]) && git(&["commit", "-q", "-m", "init"]));
+    }
+    let rubric = oxgraft_core::Rubric::parse("- done.txt says yes\n- the answer mentions done.txt\n").unwrap();
+    let verdict = |a: bool, b: bool| {
+        json!({"criteria": [
+            {"id": 1, "pass": a, "reason": if a { "ok" } else { "done.txt is missing" }},
+            {"id": 2, "pass": b, "reason": "ok"}
+        ]})
+        .to_string()
+    };
+    let run_with = |turns: serde_json::Value| {
+        let script: Script = serde_json::from_value(json!({ "turns": turns })).unwrap();
+        let provider = RecordAll(Mock::new(script), Default::default());
+        let toolkit = toolkit("allow_all");
+        let approver = Fixed(Answer::Yes);
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.stream = false;
+        config.rubric = Some(rubric.clone());
+        let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+        agent.sleep = |_| {};
+        let mut session = Session::new("mock", "test", &ws.0);
+        let mut events = Vec::new();
+        let outcome = agent.run(&mut session, "make done.txt", &mut |e| events.push(e.clone()));
+        let requests = provider.1.lock().unwrap().clone();
+        (outcome.status, events, session, requests)
+    };
+    let graded = |events: &[Event]| -> Vec<(bool, bool)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::RubricGraded { passed, error, .. } => Some((*passed, error.is_some())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let (status, events, session, requests) = run_with(json!([
+        {"text": "I am done."},
+        {"text": verdict(false, true)},
+        {"tool_calls": [{"name": "write", "input": {"path": "done.txt", "content": "yes\n"}}]},
+        {"text": "Wrote done.txt."},
+        {"text": "not json at all"},
+        {"text": verdict(true, true)}
+    ]));
+    assert_eq!(status, Status::Done, "{events:?}");
+    assert_eq!(graded(&events), [(false, false), (true, false)]);
+    let history = serde_json::to_string(&session.messages).unwrap();
+    assert!(history.contains("these criteria failed") && history.contains("done.txt is missing"), "{history}");
+    // The grader gets no tools and a fresh context: the criteria, the diff and the answer.
+    let grader = &requests[4];
+    assert!(grader.tools.is_empty() && grader.messages.len() == 1);
+    let prompt = grader.messages[0].text();
+    assert!(prompt.contains("1. done.txt says yes") && prompt.contains("<final_answer>\nWrote done.txt."));
+    if has_git {
+        assert!(prompt.contains("New untracked files:\ndone.txt"), "{prompt}");
+    }
+    // The malformed verdict was retried once, in the same grader conversation.
+    assert_eq!(requests[5].messages.len(), 3);
+    std::fs::remove_file(ws.0.join("done.txt")).unwrap();
+
+    // Malformed twice: no verdict, so the run stops (fail closed).
+    let (status, events, ..) = run_with(json!([{"text": "done"}, {"text": "ok"}, {"text": "{}"}]));
+    assert!(matches!(status, Status::Stopped(ref r) if r.contains("no valid verdict")), "{status:?}");
+    assert_eq!(graded(&events), [(false, true)]);
+
+    // Still failing after 3 rounds of feedback: stopped.
+    let fail = verdict(false, true);
+    let mut turns = Vec::new();
+    for _ in 0..4 {
+        turns.push(json!({"text": "done"}));
+        turns.push(json!({"text": fail}));
+    }
+    let (status, events, ..) = run_with(json!(turns));
+    assert!(matches!(status, Status::Stopped(ref r) if r.contains("still failing")), "{status:?}");
+    assert_eq!(graded(&events).len(), 4);
+}
+
 // SPEC-0003 AC12 (GRAFT-0056): @mentioned files are attached and count as read.
 #[test]
 fn mentioned_files_are_attached_and_editable() {

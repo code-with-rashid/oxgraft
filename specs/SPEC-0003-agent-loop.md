@@ -2,7 +2,7 @@
 id: SPEC-0003
 title: Agent loop, approvals, stability guards
 status: implemented
-grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147, GRAFT-0160]
+grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147, GRAFT-0160, GRAFT-0163]
 ---
 
 # SPEC-0003: Agent loop
@@ -114,3 +114,15 @@ trips. Every step is an event on the protocol stream.
   exit code, pass or fail, or the automatic `verify_command` run. Changes the
   automatic `verify_command` will check at the end of the turn are not
   refused; reads and checks are never refused.
+- **AC26** With a rubric (`oxgraft run --rubric FILE`, GRAFT-0163), a reply
+  without tool calls ends the run only if a grader passes every criterion. The
+  grader is a separate request to the run's model with no tools and a fresh
+  context holding the numbered criteria, the task, the diff of what the run
+  changed and the final answer (treated as untrusted); it must reply with a
+  JSON object grading every criterion id exactly once (`pass`, `reason`).
+  Each grading emits `rubric_graded`. Failed criteria and their reasons go
+  back to the model as a user message, up to 3 times, after which the run
+  stops with `rubric criteria still failing`. A malformed or incomplete
+  verdict is asked for once more; if it is still invalid, or the grader
+  request fails, the run stops (it never finishes as done). The rubric comes
+  only from the command line, never from workspace config.

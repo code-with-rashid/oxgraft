@@ -36,6 +36,9 @@ sequenceDiagram
             O-->>S: tool_result {id, ok, output}
         end
     end
+    opt run --rubric, each time the model finishes
+        O-->>S: rubric_graded {round, passed, criteria}
+    end
     O-->>S: files_changed {files}
     O-->>S: session_finished {ok, reason?, turns, tokens}
     Note over S,O: retrying and warning can appear anywhere
@@ -56,6 +59,7 @@ sequenceDiagram
 | `warning` | `message` | anything worth knowing (ignored settings, compaction, repairs) |
 | `context_compacted` | `reason`, `messages`, `tokens_before`, `tokens_after` | the history was replaced by a handover summary; `reason` is `threshold` (context past 80% of the window), `overflow` (the provider said the request was too large) or `manual` (`/compact`); token counts are estimates of the history before and after. A `warning` is still emitted too |
 | `instructions_updated` | `files`, `added`, `removed` | with `pin_system_prompt = true`: project instruction files (`AGENTS.md`, `CLAUDE.md`, …) changed since the model last saw them, so the user message about to be sent starts with a `<context_update>` diff instead of the system prompt being rebuilt; `added` / `removed` count changed lines |
+| `rubric_graded` | `round`, `passed`, `criteria` (`criterion`, `pass`, `reason` each), `error` | with `--rubric`: the grader's verdict each time the model tried to finish; `passed` only when every criterion passed. `error` is set (and `criteria` empty) when no valid verdict came back, which stops the run |
 | `files_changed` | `files` | files the run changed, from its checkpoints |
 | `session_finished` | `ok`, `reason`, `turns`, `input_tokens`, `output_tokens`, `cached_input_tokens` (part of `input_tokens` read from the provider's prompt cache; omitted when 0) | always last |
 
@@ -80,6 +84,33 @@ Fail a CI job unless the tests pass at the end:
 ```sh
 oxgraft run --mode full-auto --until "cargo test" "fix the failing tests"
 ```
+
+Check the work against criteria that a command can't test (docs updated, no
+new dependency, the answer explains the change):
+
+```sh
+cat > done.md <<'EOF'
+- the new flag is documented in docs/usage.md
+- no new crate dependency is added
+- the final answer says how the flag was tested
+EOF
+oxgraft run --mode full-auto --until "cargo test" --rubric done.md "add a --verbose flag"
+```
+
+The rubric file has one criterion per line (`-`, `*`, `1.` or `[ ]` markers
+are optional; an indented line continues the one above; blank lines and `#`
+headings are ignored; at most 50). When the model says it is done, and after
+any `--until` check passes, a separate request to the same model, with no
+tools, gets the task, the diff of what the run changed (from its checkpoints;
+`git diff HEAD` plus new untracked files when checkpoints are off) and the
+final answer, and must reply with JSON: one `pass` and `reason` per criterion.
+Failed criteria go back to the model, up to 3 times; then the run stops (exit
+3). A verdict that is not valid JSON or skips a criterion is asked for once
+more; if it is still invalid, or the grader request fails, the run stops
+rather than reporting unconfirmed work as done. Grader tokens count toward the
+run's usage and the `max_session_tokens` budget. The grader sees only the diff and the
+answer, not command output, so pair it with `--until` for anything a test can
+check.
 
 Changed files, for a follow-up step:
 

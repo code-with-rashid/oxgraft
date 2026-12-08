@@ -156,6 +156,21 @@ impl Human {
                 "  · instructions changed ({}: +{added} -{removed}); the diff goes with this message",
                 escape_for_display(&files.join(", "))
             ),
+            // GRAFT-0163: one line per criterion, so a person sees why "done" was refused.
+            Event::RubricGraded { round, passed, criteria, error } => {
+                let met = criteria.iter().filter(|c| c.pass).count();
+                match error {
+                    Some(e) => eprintln!("  rubric round {round}: {}", one_line(e, 160)),
+                    None => eprintln!(
+                        "  rubric round {round}: {met}/{} criteria met{}",
+                        criteria.len(),
+                        if *passed { "" } else { "; sending failures back" }
+                    ),
+                }
+                for c in criteria.iter().filter(|c| !c.pass) {
+                    eprintln!("    ✗ {}: {}", one_line(&c.criterion, 80), one_line(&c.reason, 120));
+                }
+            }
             Event::SessionFinished { ok, reason, turns, input_tokens, output_tokens, cached_input_tokens } => {
                 let status =
                     if *ok { "done".to_string() } else { format!("stopped: {}", reason.as_deref().unwrap_or("?")) };

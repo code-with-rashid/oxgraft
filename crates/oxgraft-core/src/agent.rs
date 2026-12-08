@@ -100,6 +100,8 @@ pub struct AgentConfig {
     pub shell: crate::hooks::Shell,
     /// Command that must pass before the run may finish (`oxgraft run --until`).
     pub finish_check: Option<String>,
+    /// Criteria a grader model checks before the run may finish (`run --rubric`, GRAFT-0163).
+    pub rubric: Option<crate::rubric::Rubric>,
     /// Remind the model of unfinished todo items before finishing (off in plan mode).
     pub todo_reminder: bool,
     /// JSON schema the final answer must match (`run --output-schema`, GRAFT-0101).
@@ -140,6 +142,7 @@ impl AgentConfig {
             checkpoints: false,
             shell: crate::hooks::Shell::default(),
             finish_check: None,
+            rubric: None,
             todo_reminder: true,
             output_schema: None,
             subagent_types: Vec::new(),
@@ -795,6 +798,7 @@ impl<'a> Agent<'a> {
         let mut finish_failures = 0;
         let mut schema_failures = 0;
         let mut stop_rounds = 0;
+        let mut rubric_rounds = 0;
         let mut consecutive_errors = 0u32;
         let mut final_text = String::new();
         let mut overflow_retried = false;
@@ -1114,6 +1118,31 @@ impl<'a> Agent<'a> {
                         )));
                         self.save(session, emit);
                         continue;
+                    }
+                }
+                // Rubric grader (GRAFT-0163, after deepagents): see `crate::rubric`.
+                if self.config.rubric.is_some() && depth == 0 {
+                    self.checkpoint(session, &mut state, "rubric", emit);
+                    rubric_rounds += 1;
+                    let cp = state.checkpoints.as_ref();
+                    match self.rubric_round(session, cp, task, &final_text, rubric_rounds, &mut usage, emit) {
+                        crate::rubric::Round::Pass => {}
+                        crate::rubric::Round::Error(reason) => {
+                            return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+                        }
+                        crate::rubric::Round::Fail(feedback) => {
+                            if rubric_rounds > MAX_FINISH_ROUNDS || last_turn {
+                                let reason = if last_turn {
+                                    "rubric criteria failed and no turns are left".to_string()
+                                } else {
+                                    format!("rubric criteria still failing after {MAX_FINISH_ROUNDS} rounds")
+                                };
+                                return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+                            }
+                            session.messages.push(Message::user(feedback));
+                            self.save(session, emit);
+                            continue;
+                        }
                     }
                 }
                 // stop hooks (GRAFT-0062): exit 2 sends feedback and the run goes on.
