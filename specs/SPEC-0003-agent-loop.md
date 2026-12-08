@@ -190,3 +190,28 @@ trips. Every step is an event on the protocol stream.
 - **AC51** A call of a parallel batch that passed its checks but never started
   because the user interrupted (AC31) doesn't count for the loop guard (AC2),
   as an interrupted call in a sequential run doesn't.
+- **AC60** Writing subagents (GRAFT-0176) are off by default: `task` is
+  read-only and has no `isolation` input, and `isolation: "worktree"` is
+  refused without creating anything. `writing_subagents = true` (user config
+  or a trusted workspace) adds it.
+- **AC61** A writing subagent runs in a new git worktree,
+  `.oxgraft/worktrees/<id>` on branch `oxgraft/<id>`, made from HEAD plus the
+  workspace's uncommitted changes (tracked changes as a patch, untracked
+  files copied) and committed as its base, so its diff holds only its own
+  work. Outside a git repository, before the first commit, or when the
+  uncommitted changes can't be copied faithfully (an untracked symlink, more
+  than 2,000 untracked files or 64 MiB), it is refused and nothing runs.
+- **AC62** It may use `read`, `ls`, `glob`, `grep`, `map`, `skill`, `edit`,
+  `write` and `bash` (foreground only; within its agent file's list, if any),
+  never `task`, confined to its worktree (path confinement, protected paths
+  including a `.git` pointer file, shell working directory and sandbox root),
+  under the parent's approval policy, risk rails and hooks. Every prompt goes
+  to the parent's approver; when no person answers it (AC20) `ask` is
+  `deny`.
+- **AC63** When it finishes, its work is committed on its branch and the
+  `task` result adds the files changed with added/removed lines, the
+  worktree path, branch and id; nothing is applied to the workspace. A
+  worktree with no changes is removed. `oxgraft worktree list|apply|discard`
+  lists kept worktrees, applies one (`git apply` of base..branch, checked
+  first: all or nothing, the worktree is kept if it doesn't apply) or removes
+  one with its branch.

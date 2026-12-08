@@ -164,6 +164,12 @@ enum Command {
         #[command(subcommand)]
         action: MemoryAction,
     },
+    /// Worktrees kept by writing subagents (`writing_subagents = true`):
+    /// list them, apply one's changes to the workspace, or discard it.
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
     /// Delete old sessions in this workspace, keeping the newest ones.
     Prune {
         /// How many sessions to keep.
@@ -250,58 +256,13 @@ fn available() -> Available {
 /// A new git worktree for a run (GRAFT-0102, after Claude Code's `--worktree`):
 /// `.oxgraft/worktrees/<id>` on branch `oxgraft/<id>` from the current HEAD.
 fn create_worktree(ws: &Path) -> Result<(PathBuf, String), String> {
-    // Git for Windows mishandles `\\?\` paths from canonicalize (review fix).
-    let ws = &oxgraft_core::checkpoint::plain_path(ws);
-    let git = |args: &[&str]| -> Result<String, String> {
-        let out = oxgraft_core::git::command(ws).args(args).output().map_err(|e| format!("git: {e}"))?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-        }
-    };
-    git(&["rev-parse", "--verify", "HEAD"])
-        .map_err(|_| "--worktree needs a git repository with at least one commit".to_string())?;
-    let id = Session::new("", "", ws).id;
-    let branch = format!("oxgraft/{id}");
-    let path = ws.join(".oxgraft").join("worktrees").join(&id);
-    let path_text = path.to_string_lossy().into_owned();
-    // Keep the worktree out of the user's own `git status`.
-    let ignore = ws.join(".oxgraft").join(".gitignore");
-    if !ignore.exists() {
-        std::fs::create_dir_all(ws.join(".oxgraft")).map_err(|e| e.to_string())?;
-        std::fs::write(&ignore, "*\n").map_err(|e| e.to_string())?;
-    }
-    git(&["worktree", "add", "-q", "-b", &branch, &path_text, "HEAD"])
-        .map_err(|e| format!("git worktree add failed: {e}"))?;
-    Ok((path, branch))
+    oxgraft_core::worktree::add(ws, "--worktree").map(|(path, branch, _)| (path, branch))
 }
 
 /// Commit everything in a worktree made by `run --worktree`. Ok(false) = nothing
 /// to commit. Uses the user's git identity, falling back to a neutral one.
 fn commit_worktree(path: &Path, title: &str) -> Result<bool, String> {
-    let git = |args: &[&str]| oxgraft_core::git::command(path).args(args).output().map_err(|e| format!("git: {e}"));
-    git(&["add", "-A"])?;
-    if git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"])?.status.success() {
-        return Ok(false);
-    }
-    let message = format!("oxgraft: {}", if title.trim().is_empty() { "changes" } else { title.trim() });
-    let mut out = git(&["commit", "-q", "--no-verify", "-m", &message])?;
-    if !out.status.success() {
-        // No identity configured: commit as a neutral author rather than fail.
-        out = git(&[
-            "-c",
-            "user.name=oxgraft",
-            "-c",
-            "user.email=oxgraft@localhost",
-            "commit",
-            "-q",
-            "--no-verify",
-            "-m",
-            &message,
-        ])?;
-    }
-    if out.status.success() { Ok(true) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+    oxgraft_core::worktree::commit_all(path, title)
 }
 
 /// Rules from `--allow-tool` / `--deny-tool` (GRAFT-0097, after Claude Code's
@@ -354,6 +315,51 @@ enum MemoryAction {
     Forget { number: usize },
     /// Remove every note in this list.
     Clear,
+}
+
+/// `oxgraft worktree` (GRAFT-0176).
+#[derive(Subcommand, Debug)]
+enum WorktreeAction {
+    /// List the subagent worktrees kept in this workspace, with their changes.
+    List,
+    /// Apply a worktree's changes to the workspace (all or nothing), then remove it.
+    Apply { id: String },
+    /// Remove a worktree and its branch without applying anything.
+    Discard { id: String },
+}
+
+/// `oxgraft worktree list|apply|discard` (GRAFT-0176).
+fn worktree_command(common: &Common, action: WorktreeAction) -> CliResult {
+    let ws = workspace(common)?;
+    match action {
+        WorktreeAction::List => {
+            let all = oxgraft_core::worktree::list(&ws);
+            if all.is_empty() {
+                println!("no subagent worktrees");
+            }
+            for entry in all {
+                match entry {
+                    Ok(c) => {
+                        let label =
+                            if c.record.label.is_empty() { String::new() } else { format!(" {}", c.record.label) };
+                        println!("{} ({}){label}: {}", c.record.id, c.record.created, c.summary());
+                    }
+                    Err((id, e)) => println!("{id}: {e}"),
+                }
+            }
+            Ok(0)
+        }
+        WorktreeAction::Apply { id } => {
+            let changes = oxgraft_core::worktree::apply(&ws, &id).map_err(|e| (EXIT_ERROR, e))?;
+            println!("applied worktree {id} to the workspace and removed it: {}", changes.summary());
+            Ok(0)
+        }
+        WorktreeAction::Discard { id } => {
+            oxgraft_core::worktree::discard(&ws, &id).map_err(|e| (EXIT_ERROR, e))?;
+            println!("discarded worktree {id}");
+            Ok(0)
+        }
+    }
 }
 
 /// Strategies, with user-configured approval rules appended to the defaults.
@@ -748,6 +754,7 @@ fn dispatch(cli: Cli) -> CliResult {
         }
         Some(Command::Approvals { action: ApprovalsAction::Suggest { min } }) => approvals_suggest(&common, min),
         Some(Command::Memory { global, action }) => memory_command(&common, global, action),
+        Some(Command::Worktree { action }) => worktree_command(&common, action),
         Some(Command::Prune { keep, dry_run }) => {
             let ws = workspace(&common)?;
             let removed = Session::prune(&ws, keep, dry_run).map_err(|e| (EXIT_ERROR, e.to_string()))?;
@@ -921,6 +928,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.compact_at = cfg.compact_at;
     config.verify_prompt = cfg.verify_prompt;
     config.parallel_reads = cfg.parallel_reads;
+    config.writing_subagents = cfg.writing_subagents;
     config.recall = cfg.recall;
     if cfg.memory {
         match oxgraft_core::memory::Memory::for_workspace(&ws, cfg.memory_global) {
@@ -1391,6 +1399,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "compact_at", cfg.compact_at.map_or("off".to_string(), |v| v.to_string())),
         format!("{:<20} {}", "verify_prompt", cfg.verify_prompt),
         format!("{:<20} {}", "parallel_reads", cfg.parallel_reads),
+        format!("{:<20} {}", "writing_subagents", cfg.writing_subagents),
         format!("{:<20} {}", "recall", cfg.recall),
         format!(
             "{:<20} {}",

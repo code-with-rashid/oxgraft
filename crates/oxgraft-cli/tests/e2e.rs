@@ -2204,3 +2204,71 @@ fn hashline_profile_edits_by_line_number_and_tag() {
     });
     assert!(read.is_some_and(|r| r.contains("item 1") && !r.contains("tag: @")));
 }
+
+// GRAFT-0176 (SPEC-0003 AC60-AC63): writing subagents are opt-in from the user
+// config only; one works in its own worktree, and `oxgraft worktree` lists,
+// applies and discards what it left.
+#[test]
+fn writing_subagents_work_in_worktrees_until_applied() {
+    if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let ws = Ws::new("writing-sub");
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&ws.0)
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(ws.0.join("README.md"), "hi\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "init"]);
+    let turns = json!([
+        {"tool_calls": [{"name": "task", "input": {"description": "notes", "prompt": "write notes.txt", "isolation": "worktree"}}]},
+        {"tool_calls": [{"name": "write", "input": {"path": "notes.txt", "content": "from the subagent\n"}}]},
+        {"text": "REPORT: wrote notes.txt"},
+        {"text": "done"}
+    ]);
+    // An untrusted workspace can't turn it on.
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "writing_subagents = true\n").unwrap();
+    let refused = json!([turns[0].clone(), {"text": "done"}]);
+    let out = ws.oxgraft(&["run", "--json", "--mode", "auto-edit", "--model", &ws.script(refused), "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ignoring `writing_subagents`"));
+    let results = tool_results(&out);
+    assert!(!results[0].0 && results[0].1.contains("writing subagents are off"), "{results:?}");
+    std::fs::remove_file(ws.0.join(".oxgraft/config.toml")).unwrap();
+
+    // From the user config: the edit lands in a worktree, not the checkout.
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("config.toml"), "writing_subagents = true\n").unwrap();
+    let out = ws.oxgraft(&["run", "--json", "--mode", "auto-edit", "--model", &ws.script(turns), "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let results = tool_results(&out);
+    assert!(
+        results[0].0 && results[0].1.contains("notes.txt +1 -0"),
+        "{results:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!ws.0.join("notes.txt").exists(), "nothing merged automatically");
+    let listed = ws.oxgraft(&["worktree", "list"]);
+    let listed = String::from_utf8_lossy(&listed.stdout).to_string();
+    assert!(listed.contains("notes.txt +1 -0"), "{listed}");
+    let id = listed.split_whitespace().next().unwrap().to_string();
+    let status = Command::new("git").args(["status", "--porcelain"]).current_dir(&ws.0).output().unwrap();
+    assert!(!String::from_utf8_lossy(&status.stdout).contains(".oxgraft"), "worktrees stay out of git status");
+
+    let applied = ws.oxgraft(&["worktree", "apply", &id]);
+    assert_eq!(applied.status.code(), Some(0), "{}", String::from_utf8_lossy(&applied.stderr));
+    assert_eq!(ws.read("notes.txt"), "from the subagent\n");
+    assert!(String::from_utf8_lossy(&ws.oxgraft(&["worktree", "list"]).stdout).contains("no subagent worktrees"));
+    let gone = ws.oxgraft(&["worktree", "discard", &id]);
+    assert_eq!(gone.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&gone.stderr).contains("no subagent worktree"));
+}

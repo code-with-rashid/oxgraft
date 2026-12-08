@@ -18,6 +18,7 @@ pub mod schema;
 pub mod secrets;
 pub mod session;
 mod verify_gate;
+pub mod worktree;
 
 pub use agent::{Agent, AgentConfig, Answer, Approver, Fixed, Outcome, Status, SubagentType};
 pub use restrictions::Restrictions;

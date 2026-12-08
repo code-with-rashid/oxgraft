@@ -146,6 +146,11 @@ pub struct AgentConfig {
     /// (GRAFT-0173, after Claude Code). Checks, results and events keep the
     /// model's call order. Off by default (trial).
     pub parallel_reads: bool,
+    /// Let `task` run a writing subagent in its own git worktree with
+    /// `isolation: "worktree"` (GRAFT-0176, after Claude Code's worktree
+    /// subagents). Its changes are kept there, never merged automatically.
+    /// Off by default (trial).
+    pub writing_subagents: bool,
 }
 
 impl AgentConfig {
@@ -181,6 +186,7 @@ impl AgentConfig {
             recall: false,
             memory: None,
             parallel_reads: false,
+            writing_subagents: false,
         }
     }
 
@@ -476,6 +482,8 @@ pub struct Agent<'a> {
     /// Provider and model for the read-only `task` subagent (GRAFT-0081); the main
     /// ones when `None`.
     pub subagent: Option<(&'a dyn Provider, String)>,
+    /// A writing subagent's agent uses its parent's tools (GRAFT-0176).
+    lent: Option<&'a [Box<dyn Tool>]>,
 }
 
 impl std::fmt::Debug for Agent<'_> {
@@ -499,6 +507,8 @@ struct RunState {
     todo_reminded: bool,
     /// Tools a named subagent is limited to (within `SUBAGENT_TOOLS`).
     tools: Option<Vec<String>>,
+    /// A writing subagent in its own worktree (GRAFT-0176): `WRITER_TOOLS`.
+    writer: bool,
     /// A call the user just rewrote at the approval prompt (GRAFT-0161).
     user_edited: Option<Value>,
     /// Deferred tools `tool_search` has found this run (GRAFT-0167).
@@ -697,9 +707,40 @@ impl FileIdentity {
 /// Tools a subagent may use: read-only, so its work never needs undo.
 const SUBAGENT_TOOLS: &[&str] = &["read", "ls", "glob", "grep", "map", "skill"];
 
-/// Whether a subagent may use `name`: read-only, and in its agent's tool list if it has one.
-fn subagent_may_use(name: &str, allowed: Option<&[String]>) -> bool {
-    SUBAGENT_TOOLS.contains(&name) && allowed.is_none_or(|a| a.iter().any(|t| t == name))
+/// Tools a writing subagent may use, in its own worktree (GRAFT-0176): the
+/// read-only ones plus the file and shell tools. No `task` (no nesting), no
+/// background-command output, memory, MCP or custom tools.
+const WRITER_TOOLS: &[&str] = &["read", "ls", "glob", "grep", "map", "skill", "edit", "write", "bash"];
+
+/// Whether a subagent may use `name`: read-only (or, for a writer, a
+/// [`WRITER_TOOLS`] tool), and in its agent's tool list if it has one.
+fn subagent_may_use(name: &str, allowed: Option<&[String]>, writer: bool) -> bool {
+    let set = if writer { WRITER_TOOLS } else { SUBAGENT_TOOLS };
+    set.contains(&name) && allowed.is_none_or(|a| a.iter().any(|t| t == name))
+}
+
+/// The parent's approver as a writing subagent sees it (GRAFT-0176, SPEC-0003
+/// AC20): every prompt goes to the parent's approver, and when no person
+/// answers it (`--yes`, a fixed answer) an `ask` is a `deny`.
+struct WriterApprover<'p> {
+    parent: &'p dyn Approver,
+}
+
+impl Approver for WriterApprover<'_> {
+    fn approve(&self, tool: &str, action: &Action, input: &Value) -> Answer {
+        if self.parent.is_person() {
+            return self.parent.approve(tool, action, input);
+        }
+        Answer::NoWith(
+            "not approved: a writing subagent's actions need a person at the approval prompt, and no one is \
+             answering prompts in this session. Finish with what you could do and say what still needs approval."
+                .into(),
+        )
+    }
+
+    fn is_person(&self) -> bool {
+        self.parent.is_person()
+    }
 }
 
 impl<'a> Agent<'a> {
@@ -720,17 +761,22 @@ impl<'a> Agent<'a> {
                 secrets: config.secrets.clone(),
             }));
         }
-        Self { toolkit, provider, tools, approver, config, sleep: std::thread::sleep, subagent: None }
+        Self { toolkit, provider, tools, approver, config, sleep: std::thread::sleep, subagent: None, lent: None }
+    }
+
+    /// The tools this agent runs: its own, or its parent's for a writing subagent.
+    fn all_tools(&self) -> &[Box<dyn Tool>] {
+        self.lent.unwrap_or(&self.tools)
     }
 
     /// Tools visible at a nesting depth: everything at the top level (plus `task`
     /// when subagents are enabled); read-only tools inside a subagent.
-    fn specs(&self, depth: u32, allowed: Option<&[String]>) -> Vec<ToolSpec> {
+    fn specs(&self, depth: u32, allowed: Option<&[String]>, writer: bool) -> Vec<ToolSpec> {
         let mut specs: Vec<ToolSpec> = self
-            .tools
+            .all_tools()
             .iter()
             .map(|t| t.spec(self.toolkit.edit_format.as_ref()))
-            .filter(|s| depth == 0 || subagent_may_use(&s.name, allowed))
+            .filter(|s| depth == 0 || subagent_may_use(&s.name, allowed, writer))
             .collect();
         if depth == 0 && self.config.subagents {
             let mut description = "Delegate a self-contained exploration or research question to a subagent with a \
@@ -752,6 +798,19 @@ impl<'a> Agent<'a> {
                     "type": "string",
                     "enum": names,
                     "description": "Named agent to use (optional)"
+                });
+            }
+            if self.config.writing_subagents {
+                description.push_str(
+                    "\n\nWith `isolation: \"worktree\"` the subagent may also edit, write and run commands, in a \
+                     separate git worktree of the workspace (HEAD plus your uncommitted changes). Its changes stay \
+                     there: the result lists the files changed, and the user applies or discards them. Use it for a \
+                     self-contained change you want kept apart from the workspace.",
+                );
+                properties["isolation"] = serde_json::json!({
+                    "type": "string",
+                    "enum": ["worktree"],
+                    "description": "Run a writing subagent in its own git worktree (optional)"
                 });
             }
             specs.push(ToolSpec {
@@ -790,14 +849,16 @@ impl<'a> Agent<'a> {
         let (root, path) = (norm(root), norm(path));
         let rel = path.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).unwrap_or(&path);
         const DIRS: &[&str] = &[".oxgraft/", ".git/", ".github/workflows/", ".agents/", ".claude/", ".gemini/"];
-        const FILES: &[&str] = &[".mcp.json", "AGENTS.md", "CLAUDE.md", "GEMINI.md"];
+        // `.git` as a file too: a worktree's pointer to its git directory (GRAFT-0176).
+        const FILES: &[&str] = &[".git", ".mcp.json", "AGENTS.md", "CLAUDE.md", "GEMINI.md"];
         let files = FILES.iter().map(|f| if fold { f.to_lowercase() } else { f.to_string() });
         DIRS.iter().any(|d| rel.starts_with(d))
             || files.into_iter().any(|f| rel == f || rel.ends_with(&format!("/{f}")))
     }
 
-    /// Run a read-only subagent (GRAFT-0026) and return its final report.
-    fn subagent(&self, session: &mut Session, input: &Value) -> ToolOutput {
+    /// Run a read-only subagent (GRAFT-0026), or a writing one in its own
+    /// worktree (GRAFT-0176), and return its final report.
+    fn subagent(&self, session: &mut Session, input: &Value, emit: &mut dyn FnMut(&Event)) -> ToolOutput {
         let Some(prompt) = input.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty()) else {
             return ToolOutput::error("missing required field `prompt`");
         };
@@ -812,28 +873,137 @@ impl<'a> Agent<'a> {
                 }
             },
         };
+        let writer = match input.get("isolation") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(i)) if i == "worktree" && self.config.writing_subagents => true,
+            Some(Value::String(i)) if i == "worktree" => {
+                return ToolOutput::error(
+                    "writing subagents are off: subagents are read-only here (the user can enable them with \
+                     `writing_subagents = true`). Run the task without `isolation`, or make the change yourself.",
+                );
+            }
+            Some(other) => {
+                return ToolOutput::error(format!("unknown isolation {other}; the only one is \"worktree\""));
+            }
+        };
         let mut sub = Session::new(self.backend(1).1, "subagent", &self.config.workspace);
         sub.ephemeral = session.ephemeral;
         let label = input.get("description").and_then(Value::as_str).unwrap_or("subagent");
         sub.title = format!("[subagent] {label}");
         let role = kind.map(|t| format!("{}\n\nTask:\n", t.instructions.trim())).unwrap_or_default();
-        let task = format!(
-            "{role}{prompt}\n\nYou are a read-only subagent: investigate with the available tools, then reply with a \
-             concise, specific report (file paths, line numbers, findings). Do not ask questions."
-        );
         let allowed = kind.map(|t| t.tools.clone()).filter(|t| !t.is_empty());
-        let outcome = self.run_at(&mut sub, &task, &mut |_| {}, 1, allowed);
+        let (outcome, changes) = if writer {
+            match self.run_writer(&mut sub, &role, prompt, label, allowed, emit) {
+                Ok(done) => done,
+                Err(output) => return output,
+            }
+        } else {
+            let task = format!(
+                "{role}{prompt}\n\nYou are a read-only subagent: investigate with the available tools, then reply \
+                 with a concise, specific report (file paths, line numbers, findings). Do not ask questions."
+            );
+            (self.run_at(&mut sub, &task, &mut |_| {}, 1, allowed, false), String::new())
+        };
         // Book the subagent's tokens to the model(s) it actually used.
         for (model, usage) in &sub.usage_by_model {
             session.add_usage(model, *usage);
         }
         match outcome.status {
-            Status::Done if !outcome.final_text.trim().is_empty() => ToolOutput::ok(outcome.final_text),
-            Status::Done => ToolOutput::error("the subagent finished without a report"),
-            Status::Stopped(r) | Status::Failed(r) => {
-                ToolOutput::error(format!("the subagent stopped early ({r}). Partial report:\n{}", outcome.final_text))
+            Status::Done if !outcome.final_text.trim().is_empty() => {
+                ToolOutput::ok(format!("{}{changes}", outcome.final_text))
             }
+            Status::Done if !changes.is_empty() => ToolOutput::ok(format!("(no report){changes}")),
+            Status::Done => ToolOutput::error("the subagent finished without a report"),
+            Status::Stopped(r) | Status::Failed(r) => ToolOutput::error(format!(
+                "the subagent stopped early ({r}). Partial report:\n{}{changes}",
+                outcome.final_text
+            )),
         }
+    }
+
+    /// A writing subagent (GRAFT-0176): a fresh git worktree of the workspace,
+    /// an agent rooted there with the parent's toolkit (approval policy, risk
+    /// rails, sandbox), hooks and approver (`ask` is `deny` without a person),
+    /// lent the parent's [`WRITER_TOOLS`]. Returns its outcome and the note on
+    /// what it changed; nothing is merged into the workspace. `Err`: the
+    /// worktree could not be made (fail closed).
+    fn run_writer(
+        &self,
+        sub: &mut Session,
+        role: &str,
+        prompt: &str,
+        label: &str,
+        allowed: Option<Vec<String>>,
+        emit: &mut dyn FnMut(&Event),
+    ) -> Result<(Outcome, String), ToolOutput> {
+        let ws = &self.config.workspace;
+        let (path, record) = crate::worktree::create_for_subagent(ws, label).map_err(|e| {
+            ToolOutput::error(format!(
+                "could not start a writing subagent: {e}. Nothing was changed. Run it without `isolation` \
+                 (read-only), or make the change yourself."
+            ))
+        })?;
+        let plain = crate::checkpoint::plain_path(ws);
+        let shown = path.strip_prefix(&plain).unwrap_or(&path).display().to_string();
+        emit(&Event::Warning {
+            message: format!(
+                "writing subagent `{label}` works in worktree {shown} (branch {}); approval prompts until it \
+                 finishes are for files there",
+                record.branch
+            ),
+        });
+        let mut config = self.config.clone();
+        config.workspace = path.clone();
+        config.model = self.backend(1).1.to_string();
+        config.subagents = false;
+        config.writing_subagents = false;
+        config.subagent_types = Vec::new();
+        config.checkpoints = false;
+        config.finish_check = None;
+        config.rubric = None;
+        config.output_schema = None;
+        config.memory = None;
+        config.recall = false;
+        config.pin_system_prompt = false;
+        config.defer_mcp_tools = false;
+        config.todo_reminder = false;
+        let approver = WriterApprover { parent: self.approver };
+        // Its own tool list stays empty, so the parent's tool notices (a
+        // background command exiting) are not taken by the child.
+        let child = Agent {
+            toolkit: self.toolkit,
+            provider: self.backend(1).0,
+            tools: Vec::new(),
+            approver: &approver,
+            config,
+            sleep: self.sleep,
+            subagent: None,
+            lent: Some(self.all_tools()),
+        };
+        let task = format!(
+            "{role}{prompt}\n\nYou are a subagent working in your own git worktree, a copy of the user's workspace: \
+             you may edit, write and run commands there; nothing you change reaches the user's workspace until \
+             they apply it. Do the task, check your work, then reply with a concise report of what you changed and \
+             why. Do not ask questions."
+        );
+        let outcome = child.run_at(sub, &task, &mut |_| {}, 1, allowed, true);
+        let note = match crate::worktree::finish(ws, &path, &record) {
+            Ok(None) => "\n\n[Worktree: no files changed; it was removed.]".to_string(),
+            Ok(Some(changes)) => format!(
+                "\n\n[Worktree {shown} on branch {branch} (id {id}): {summary}\nNothing was applied to the \
+                 workspace. The user applies it with `oxgraft worktree apply {id}` or discards it with \
+                 `oxgraft worktree discard {id}`; you can read the changed files under {shown}.]",
+                branch = record.branch,
+                id = record.id,
+                summary = changes.summary()
+            ),
+            Err(e) => format!(
+                "\n\n[Worktree {shown} (id {id}): could not summarise its changes: {e}. It was kept; \
+                 `oxgraft worktree list` shows it.]",
+                id = record.id
+            ),
+        };
+        Ok((outcome, note))
     }
 
     /// Provider and model for a run at `depth` (subagents may use a cheaper model).
@@ -910,7 +1080,7 @@ impl<'a> Agent<'a> {
     /// Run one user task to completion. `emit` receives every protocol event;
     /// `session` is saved after every turn.
     pub fn run(&self, session: &mut Session, task: &str, emit: &mut dyn FnMut(&Event)) -> Outcome {
-        self.run_at(session, task, emit, 0, None)
+        self.run_at(session, task, emit, 0, None, false)
     }
 
     fn run_at(
@@ -920,6 +1090,7 @@ impl<'a> Agent<'a> {
         emit: &mut dyn FnMut(&Event),
         depth: u32,
         tools: Option<Vec<String>>,
+        writer: bool,
     ) -> Outcome {
         emit(&Event::SessionStarted {
             protocol: PROTOCOL_VERSION,
@@ -990,7 +1161,7 @@ impl<'a> Agent<'a> {
         self.save(session, emit);
 
         let system = self.session_system_prompt(session, depth);
-        let specs = self.specs(depth, tools.as_deref());
+        let specs = self.specs(depth, tools.as_deref(), writer);
         let mut state = RunState {
             always: HashSet::new(),
             recent: Vec::new(),
@@ -1001,6 +1172,7 @@ impl<'a> Agent<'a> {
             todo: Vec::new(),
             todo_reminded: false,
             tools,
+            writer,
             user_edited: None,
             found_tools: HashSet::new(),
             pushed: 0,
@@ -1674,7 +1846,7 @@ impl<'a> Agent<'a> {
             .unwrap_or_default();
         let before = session.compactions;
         let mut usage = Usage::default();
-        let tools = self.specs(0, None);
+        let tools = self.specs(0, None, false);
         // The prompt the turns used, pinned or not, so the cache still matches.
         let system = self.session_system_prompt(session, 0);
         self.compact(session, &task, &system, &tools, &mut usage, emit, 0, "manual");
@@ -2056,8 +2228,8 @@ impl<'a> Agent<'a> {
     /// The tool a call names, if it is visible at this depth.
     fn find_tool(&self, state: &RunState, name: &str) -> Option<&dyn Tool> {
         let edit = self.toolkit.edit_format.as_ref();
-        let visible = state.depth == 0 || subagent_may_use(name, state.tools.as_deref());
-        self.tools.iter().find(|t| visible && t.spec(edit).name == name).map(|t| t.as_ref())
+        let visible = state.depth == 0 || subagent_may_use(name, state.tools.as_deref(), state.writer);
+        self.all_tools().iter().find(|t| visible && t.spec(edit).name == name).map(|t| t.as_ref())
     }
 
     /// Whether a call may join a parallel batch (GRAFT-0173): a tool known to
@@ -2091,10 +2263,10 @@ impl<'a> Agent<'a> {
         emit: &mut dyn FnMut(&Event),
     ) -> Prepared<'t> {
         if name == "task" && state.depth == 0 && self.config.subagents {
-            return Prepared::Done(self.subagent(session, input));
+            return Prepared::Done(self.subagent(session, input, emit));
         }
         if name == crate::deferred::TOOL_SEARCH && state.depth == 0 && self.config.defer_mcp_tools {
-            let all = self.specs(0, None);
+            let all = self.specs(0, None, false);
             return Prepared::Done(ToolOutput::ok(crate::deferred::search(&all, input, &mut state.found_tools)));
         }
         if name == crate::archive::RECALL && self.recall_listed(session, state.depth) {
@@ -2105,12 +2277,19 @@ impl<'a> Agent<'a> {
         }
         let Some(tool) = self.find_tool(state, name) else {
             let names: Vec<String> =
-                self.specs(state.depth, state.tools.as_deref()).into_iter().map(|s| s.name).collect();
+                self.specs(state.depth, state.tools.as_deref(), state.writer).into_iter().map(|s| s.name).collect();
             return Prepared::Done(ToolOutput::failed(
                 ToolErrorKind::UnknownTool,
                 format!("unknown tool `{name}`; available tools: {}", names.join(", ")),
             ));
         };
+        // GRAFT-0176: a writing subagent has no `bash_output` to read a
+        // background command with, and the command would outlive it.
+        if state.writer && name == "bash" && input.get("background").and_then(Value::as_bool) == Some(true) {
+            return Prepared::Done(ToolOutput::error(
+                "a writing subagent can't start background commands; run the command in the foreground",
+            ));
+        }
         match self.guard_call(session, state, id, name, input, tool, emit) {
             Ok((file, input_json)) => Prepared::Run(Ready { tool, file, input_json }),
             Err(output) => Prepared::Done(output),
@@ -2483,7 +2662,7 @@ impl<'a> Agent<'a> {
         }
         if name != "bash" {
             let edit = self.toolkit.edit_format.as_ref();
-            if let Some(tool) = self.tools.iter().find(|t| t.spec(edit).name == name) {
+            if let Some(tool) = self.all_tools().iter().find(|t| t.spec(edit).name == name) {
                 let action = tool.action(input);
                 if action.tool == "bash" {
                     let command = serde_json::json!({ "command": action.resource });
@@ -2570,6 +2749,8 @@ mod protected_path_tests {
             assert!(!Agent::protected_path(root, Path::new(p), false), "{p} is a different file on Linux");
         }
         assert!(Agent::protected_path(root, Path::new("/w/Repo/.git/config"), false));
+        // GRAFT-0176: a worktree's `.git` pointer file.
+        assert!(Agent::protected_path(root, Path::new("/w/Repo/.git"), false));
         assert!(Agent::protected_path(root, Path::new("/w/Repo/docs/AGENTS.md"), false));
         assert!(!Agent::protected_path(root, Path::new("/w/Repo/src/main.rs"), true));
         // Windows separators.

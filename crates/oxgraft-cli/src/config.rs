@@ -78,6 +78,10 @@ pub struct FileConfig {
     /// network in the sandbox. User config, or a trusted workspace (which adds
     /// to the user's list); an untrusted workspace can't widen it.
     pub sandbox_network: Option<Vec<String>>,
+    /// Let the `task` tool start writing subagents in their own git worktree
+    /// (`isolation: "worktree"`, GRAFT-0176, trial; default false). User config
+    /// or trusted workspaces only.
+    pub writing_subagents: Option<bool>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -136,6 +140,8 @@ pub struct Config {
     pub diagnostics_after_edit_ms: u64,
     /// GRAFT-0174: normalized `sandbox_network` hosts from the user config and a trusted workspace.
     pub sandbox_network: Vec<String>,
+    /// GRAFT-0176: `task` may run writing subagents in worktrees.
+    pub writing_subagents: bool,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -215,6 +221,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         diagnostics_after_edit: false,
         diagnostics_after_edit_ms: oxgraft_tools::lsp::AFTER_EDIT_DEFAULT_MS,
         sandbox_network: Vec::new(),
+        writing_subagents: false,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -378,6 +385,13 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         if !is_trusted && c.sandbox_network.take().is_some_and(|v| !v.is_empty()) {
             cfg.warnings.push(format!(
                 "ignoring `sandbox_network` in {}: workspace not trusted (set it in the user config)",
+                ws_path.display()
+            ));
+        }
+        // GRAFT-0176: subagents that edit and run commands are the user's choice.
+        if !is_trusted && c.writing_subagents.take().is_some() {
+            cfg.warnings.push(format!(
+                "ignoring `writing_subagents` in {}: workspace not trusted (set it in the user config)",
                 ws_path.display()
             ));
         }
@@ -549,6 +563,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                     cfg.sandbox_network.push(host);
                 }
             }
+            used = true;
+        }
+        if let Some(v) = layer.writing_subagents {
+            cfg.writing_subagents = v;
             used = true;
         }
         if let Some(v) = layer.bell {

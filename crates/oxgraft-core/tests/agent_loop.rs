@@ -3174,3 +3174,181 @@ fn compact_at_below_the_prompt_size_falls_back_to_the_window_rule() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("is ignored") && warnings[0].contains("80%"), "{warnings:?}");
 }
+
+/// A person at the approval prompt who says yes and remembers what was asked.
+struct Person(std::sync::Mutex<Vec<(String, String)>>);
+
+impl oxgraft_core::Approver for Person {
+    fn approve(&self, tool: &str, action: &oxgraft_seams::Action, _input: &serde_json::Value) -> Answer {
+        self.0.lock().unwrap().push((tool.to_string(), action.resource.clone()));
+        Answer::Yes
+    }
+    fn is_person(&self) -> bool {
+        true
+    }
+}
+
+/// A git repository with `a.txt` committed; `None` when git is missing.
+fn git_ws(name: &str) -> Option<Ws> {
+    let ws = Ws::new(name);
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&ws.0)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !git(&["init", "-q"]) {
+        return None;
+    }
+    std::fs::write(ws.0.join("a.txt"), "one\n").unwrap();
+    assert!(git(&["add", "."]) && git(&["commit", "-q", "-m", "init"]));
+    Some(ws)
+}
+
+/// What the model saw per request: first message, tool names, `task` schema.
+type Seen = Vec<(String, Vec<String>, serde_json::Value)>;
+
+/// Run `script` with `writing_subagents` set as given.
+fn run_writer(
+    ws: &Ws,
+    writing: bool,
+    approver: &dyn oxgraft_core::Approver,
+    script: serde_json::Value,
+) -> (Vec<Event>, Seen) {
+    let provider = Recording { inner: Mock::new(serde_json::from_value(script).unwrap()), seen: Default::default() };
+    let toolkit = toolkit("ordered_rules");
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.writing_subagents = writing;
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done);
+    let seen = provider.seen.into_inner().unwrap();
+    (events, seen)
+}
+
+// SPEC-0003 AC60-AC62 (GRAFT-0176): a writing subagent edits its own worktree
+// (HEAD plus the parent's uncommitted changes), never the workspace; its
+// prompts go to the parent's approver; the result lists what changed.
+#[test]
+fn writing_subagent_edits_land_in_its_worktree() {
+    let Some(ws) = git_ws("writer") else { return };
+    std::fs::write(ws.0.join("a.txt"), "one\nuncommitted\n").unwrap();
+    let person = Person(Default::default());
+    let (events, seen) = run_writer(
+        &ws,
+        true,
+        &person,
+        json!({"turns": [
+            {"tool_calls": [{"name": "task", "input": {"description": "add b", "prompt": "add b.txt", "isolation": "worktree"}}]},
+            {"tool_calls": [
+                {"name": "write", "input": {"path": "b.txt", "content": "bee\n"}},
+                {"name": "write", "input": {"path": "../../../escape.txt", "content": "x"}},
+                {"name": "bash", "input": {"command": "echo see > c.txt"}}
+            ]},
+            // Not offered: the reply is malformed and asked again.
+            {"tool_calls": [{"name": "task", "input": {"prompt": "nested"}}]},
+            {"text": "REPORT: wrote b.txt"},
+            {"text": "done"}
+        ]}),
+    );
+    // The child is offered the writing tools, without `task`.
+    assert!(seen[1].1.contains(&"write".to_string()) && seen[1].1.contains(&"bash".to_string()));
+    assert!(!seen[1].1.contains(&"task".to_string()) && !seen[1].1.contains(&"web_fetch".to_string()));
+    assert!(seen[0].2["properties"]["isolation"].is_object(), "offered when enabled");
+    // Nothing reached the workspace or escaped the worktree.
+    assert!(!ws.0.join("b.txt").exists() && !ws.0.join("escape.txt").exists());
+    assert_eq!(std::fs::read_to_string(ws.0.join("a.txt")).unwrap(), "one\nuncommitted\n");
+    // Every prompt went to the parent's approver (the escape was asked about,
+    // then refused by the worktree's path confinement).
+    let asked: Vec<String> = person.0.lock().unwrap().iter().map(|(t, r)| format!("{t} {r}")).collect();
+    assert_eq!(asked, ["write b.txt", "write ../../../escape.txt", "bash echo see > c.txt"]);
+    let kept = oxgraft_core::worktree::list(&ws.0);
+    assert_eq!(kept.len(), 1);
+    let changes = kept[0].as_ref().unwrap();
+    let files: Vec<&str> = changes.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(files, ["b.txt", "c.txt"], "only the subagent's own work, shell included");
+    assert_eq!(std::fs::read_to_string(changes.path.join("b.txt")).unwrap(), "bee\n");
+    assert!(!ws.0.join("c.txt").exists(), "bash ran in the worktree");
+    assert_eq!(std::fs::read_to_string(changes.path.join("a.txt")).unwrap(), "one\nuncommitted\n");
+    let report = tool_results(&events).into_iter().find(|(_, o)| o.contains("REPORT")).expect("report");
+    assert!(report.0, "{}", report.1);
+    assert!(report.1.contains("b.txt +1 -0") && report.1.contains("oxgraft worktree apply"), "{}", report.1);
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("writing subagent"))));
+    // Applying it is all or nothing, then the worktree is gone.
+    oxgraft_core::worktree::apply(&ws.0, &changes.record.id).unwrap();
+    assert_eq!(std::fs::read_to_string(ws.0.join("b.txt")).unwrap(), "bee\n");
+    assert!(oxgraft_core::worktree::list(&ws.0).is_empty());
+}
+
+// SPEC-0003 AC60 (GRAFT-0176): off by default; `task` stays read-only and
+// `isolation` is refused without creating anything.
+#[test]
+fn writing_subagents_are_off_by_default() {
+    let Some(ws) = git_ws("writer-off") else { return };
+    let person = Person(Default::default());
+    let (events, seen) = run_writer(
+        &ws,
+        false,
+        &person,
+        json!({"turns": [
+            {"tool_calls": [{"name": "task", "input": {"prompt": "add b.txt", "isolation": "worktree"}}]},
+            {"text": "done"}
+        ]}),
+    );
+    assert!(seen[0].2["properties"].get("isolation").is_none());
+    let results = tool_results(&events);
+    assert!(!results[0].0 && results[0].1.contains("writing subagents are off"), "{:?}", results[0]);
+    assert!(!ws.0.join(".oxgraft/worktrees").exists());
+    assert!(person.0.lock().unwrap().is_empty());
+}
+
+// SPEC-0003 AC61 (GRAFT-0176): outside a git repository the writing subagent
+// is refused (fail closed) and nothing runs.
+#[test]
+fn writing_subagent_needs_a_git_repository() {
+    let ws = Ws::new("writer-nogit");
+    let person = Person(Default::default());
+    let (events, seen) = run_writer(
+        &ws,
+        true,
+        &person,
+        json!({"turns": [
+            {"tool_calls": [{"name": "task", "input": {"prompt": "add b.txt", "isolation": "worktree"}}]},
+            {"text": "done"}
+        ]}),
+    );
+    let results = tool_results(&events);
+    assert!(!results[0].0 && results[0].1.contains("needs a git repository"), "{:?}", results[0]);
+    assert_eq!(seen.len(), 2, "no subagent turn ran");
+    assert!(person.0.lock().unwrap().is_empty());
+}
+
+// SPEC-0003 AC20/AC62 (GRAFT-0176): with no person answering prompts, a
+// writing subagent's `ask` is a `deny`; a worktree it left unchanged is removed.
+#[test]
+fn writing_subagent_asks_are_denied_without_a_person() {
+    let Some(ws) = git_ws("writer-headless") else { return };
+    let counting = Counting(Default::default());
+    let (events, _) = run_writer(
+        &ws,
+        true,
+        &counting,
+        json!({"turns": [
+            {"tool_calls": [{"name": "task", "input": {"prompt": "add b.txt", "isolation": "worktree"}}]},
+            {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "bee\n"}}]},
+            {"text": "REPORT: could not write"},
+            {"text": "done"}
+        ]}),
+    );
+    assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 0, "never asked");
+    let results = tool_results(&events);
+    let report = results.iter().find(|(_, o)| o.contains("REPORT")).expect("report");
+    assert!(report.1.contains("no files changed; it was removed"), "{}", report.1);
+    assert!(oxgraft_core::worktree::list(&ws.0).is_empty());
+    assert!(!ws.0.join("b.txt").exists());
+}

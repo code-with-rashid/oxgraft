@@ -57,6 +57,9 @@ oxgraft run --fork last@4 "try it another way"  # new session from the first 4 m
 oxgraft run --until "cargo test" "fix the failing test"  # not done until the check passes
 oxgraft run --rubric done.md "add the --verbose flag"   # a grader model checks the diff and answer against done.md
 oxgraft run --worktree "try the refactor"   # on a new branch in .oxgraft/worktrees/, checkout untouched
+oxgraft worktree list                     # worktrees kept by writing subagents (writing_subagents = true), with their changes
+oxgraft worktree apply ID                 # apply one's changes to the workspace (all or nothing), then remove it
+oxgraft worktree discard ID               # remove one and its branch, unapplied
 oxgraft sessions                          # list saved sessions
 oxgraft export -o run.md                  # the latest session as a Markdown transcript
 oxgraft prune --keep 20                   # delete older sessions and their undo backups
@@ -127,6 +130,7 @@ sandbox_network = []           # hosts sandboxed commands may reach over HTTP(S)
                                # ["crates.io", "static.crates.io", "index.crates.io", "*.npmjs.org"]; exact names or
                                # "*." + name (subdomains only); empty = no network in the sandbox. User config, or a
                                # trusted workspace (adds to yours); see "The OS sandbox" in Safety
+writing_subagents = false      # trial: `task` may start subagents that edit and run commands in their own git worktree (see docs/concepts/subagents.md)
 
 # User config only: workspaces whose own hooks and MCP servers may run.
 trusted_workspaces = ["/home/me/code/my-repo"]

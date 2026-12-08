@@ -1,0 +1,490 @@
+//! Git worktrees Oxgraft makes for isolated work: `run --worktree` (GRAFT-0102)
+//! and writing subagents (GRAFT-0176, after Claude Code's `isolation: worktree`
+//! subagents).
+//!
+//! A writing subagent's worktree lives at `.oxgraft/worktrees/<id>` on branch
+//! `oxgraft/<id>`, made from the workspace's HEAD plus its uncommitted changes
+//! (tracked changes as a patch, untracked files copied), committed as the
+//! worktree's *base*. What the subagent changes is committed on top, so
+//! `base..HEAD` is exactly its work. Nothing is merged back automatically:
+//! [`apply`] applies that diff to the workspace (refusing if it doesn't apply
+//! cleanly), [`discard`] removes the worktree and its branch. A small record,
+//! `.oxgraft/worktrees/<id>.json`, remembers the base.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use serde::{Deserialize, Serialize};
+
+/// Untracked files copied into a new worktree, at most (fail closed above it).
+const MAX_UNTRACKED_FILES: usize = 2_000;
+/// Total size of the untracked files copied, at most.
+const MAX_UNTRACKED_BYTES: u64 = 64 * 1024 * 1024;
+/// Pathspec that keeps Oxgraft's own state out of a worktree's commits.
+const NOT_OXGRAFT: &str = ":(exclude).oxgraft";
+
+/// A worktree made for a writing subagent, as recorded next to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub id: String,
+    pub branch: String,
+    /// The commit the subagent started from (HEAD plus the workspace's
+    /// uncommitted changes); its work is `base..branch`.
+    pub base: String,
+    /// The `task` label, for listings.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub created: String,
+}
+
+/// A file a subagent changed, with added and removed lines (`None`: binary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+}
+
+/// What a finished subagent left in its worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changes {
+    pub record: Record,
+    pub path: PathBuf,
+    pub files: Vec<FileChange>,
+}
+
+impl Changes {
+    /// One line per file (`path +A -R`) and a total, for the parent model and listings.
+    pub fn summary(&self) -> String {
+        let (mut added, mut removed) = (0, 0);
+        let mut lines = Vec::new();
+        for f in &self.files {
+            added += f.added.unwrap_or(0);
+            removed += f.removed.unwrap_or(0);
+            lines.push(match (f.added, f.removed) {
+                (Some(a), Some(r)) => format!("  {} +{a} -{r}", f.path),
+                _ => format!("  {} (binary)", f.path),
+            });
+        }
+        format!("{} file(s) changed, +{added} -{removed}\n{}", self.files.len(), lines.join("\n"))
+    }
+}
+
+/// `.oxgraft/worktrees` under `ws`.
+pub fn root(ws: &Path) -> PathBuf {
+    ws.join(".oxgraft").join("worktrees")
+}
+
+/// Where the worktree `id` is checked out.
+pub fn path(ws: &Path, id: &str) -> PathBuf {
+    root(ws).join(id)
+}
+
+fn record_path(ws: &Path, id: &str) -> PathBuf {
+    root(ws).join(format!("{id}.json"))
+}
+
+/// Run git in `dir` (hardened, see [`crate::git::command`]); stdout on success.
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = crate::git::command(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// Run git in `dir` with `input` on stdin.
+fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
+    let mut child = crate::git::command(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input).map_err(|e| format!("git: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+}
+
+/// Raw stdout of a git command (patches are bytes, not text).
+fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = crate::git::command(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
+    if out.status.success() { Ok(out.stdout) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+}
+
+/// Make sure `.oxgraft/` is ignored by the user's own git (status, diff, add).
+fn ignore_state_dir(ws: &Path) -> Result<(), String> {
+    let ignore = ws.join(".oxgraft").join(".gitignore");
+    if !ignore.exists() {
+        std::fs::create_dir_all(ws.join(".oxgraft")).map_err(|e| e.to_string())?;
+        std::fs::write(&ignore, "*\n").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// A new worktree on branch `oxgraft/<id>` from HEAD, at `.oxgraft/worktrees/<id>`
+/// (GRAFT-0102). Needs a git repository with at least one commit; `what` names
+/// the feature in that error.
+pub fn add(ws: &Path, what: &str) -> Result<(PathBuf, String, String), String> {
+    // Git for Windows mishandles `\\?\` paths from canonicalize (review fix).
+    let ws = &crate::checkpoint::plain_path(ws);
+    git(ws, &["rev-parse", "--verify", "HEAD"])
+        .map_err(|_| format!("{what} needs a git repository with at least one commit"))?;
+    let id = crate::Session::new("", "", ws).id;
+    let branch = format!("oxgraft/{id}");
+    let path = path(ws, &id);
+    ignore_state_dir(ws)?;
+    git(ws, &["worktree", "add", "-q", "-b", &branch, &path.to_string_lossy(), "HEAD"])
+        .map_err(|e| format!("git worktree add failed: {e}"))?;
+    Ok((path, branch, id))
+}
+
+/// Commit everything in the worktree at `path` except `.oxgraft/` (Oxgraft's own
+/// sessions and outputs). Ok(false) = nothing to commit. Uses the user's git
+/// identity, falling back to a neutral one; repo hooks never run.
+pub fn commit_all(path: &Path, title: &str) -> Result<bool, String> {
+    git(path, &["add", "-A", "--", ".", NOT_OXGRAFT])?;
+    let staged = crate::git::command(path)
+        .args(["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"])
+        .status()
+        .map_err(|e| format!("git: {e}"))?;
+    if staged.success() {
+        return Ok(false);
+    }
+    let message = format!("oxgraft: {}", if title.trim().is_empty() { "changes" } else { title.trim() });
+    if git(path, &["commit", "-q", "--no-verify", "-m", &message]).is_err() {
+        // No identity configured: commit as a neutral author rather than fail.
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=oxgraft",
+                "-c",
+                "user.email=oxgraft@localhost",
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                &message,
+            ],
+        )?;
+    }
+    Ok(true)
+}
+
+/// Remove a worktree and its branch, ignoring what is already gone.
+fn remove(ws: &Path, path: &Path, branch: &str) {
+    let _ = git(ws, &["worktree", "remove", "--force", &path.to_string_lossy()]);
+    if path.exists() {
+        let _ = std::fs::remove_dir_all(path);
+        let _ = git(ws, &["worktree", "prune"]);
+    }
+    let _ = git(ws, &["branch", "-D", branch]);
+}
+
+/// Copy the workspace's uncommitted changes into the new worktree `wt`: tracked
+/// changes (staged or not) as a binary patch against HEAD, untracked files that
+/// aren't ignored as copies. Symlinks and oversized sets are refused.
+fn copy_uncommitted(ws: &Path, wt: &Path) -> Result<(), String> {
+    let patch = git_bytes(ws, &["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"])?;
+    if !patch.is_empty() {
+        git_stdin(wt, &["apply", "--binary", "--whitespace=nowarn", "-"], &patch)
+            .map_err(|e| format!("could not copy the workspace's uncommitted changes: {e}"))?;
+    }
+    let listing = git_bytes(ws, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let files: Vec<&[u8]> = listing.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
+    if files.len() > MAX_UNTRACKED_FILES {
+        return Err(format!(
+            "the workspace has {} untracked files (more than {MAX_UNTRACKED_FILES}); commit, ignore or remove some first",
+            files.len()
+        ));
+    }
+    let mut total = 0;
+    for rel in files {
+        let rel = String::from_utf8_lossy(rel).into_owned();
+        let from = ws.join(&rel);
+        let meta = std::fs::symlink_metadata(&from).map_err(|e| format!("{rel}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "untracked `{rel}` is not a regular file (a symlink?), so it can't be copied safely; commit or remove it first"
+            ));
+        }
+        total += meta.len();
+        if total > MAX_UNTRACKED_BYTES {
+            return Err("the workspace's untracked files are over 64 MiB; commit, ignore or remove some first".into());
+        }
+        let to = wt.join(&rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{rel}: {e}"))?;
+        }
+        std::fs::copy(&from, &to).map_err(|e| format!("{rel}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// A worktree for a writing subagent (GRAFT-0176): HEAD plus the workspace's
+/// uncommitted changes, committed as its base. Fails closed: not a git
+/// repository, no commit yet, or changes that can't be copied faithfully.
+pub fn create_for_subagent(ws: &Path, label: &str) -> Result<(PathBuf, Record), String> {
+    let ws = &crate::checkpoint::plain_path(ws);
+    let (path, branch, id) = add(ws, "a writing subagent (`isolation: \"worktree\"`)")?;
+    let made = (|| {
+        copy_uncommitted(ws, &path)?;
+        commit_all(&path, "uncommitted changes from the workspace")?;
+        let base = git(&path, &["rev-parse", "HEAD"])?;
+        let created = crate::prompt::civil_date(
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
+        );
+        let record = Record { id: id.clone(), branch: branch.clone(), base, label: label.to_string(), created };
+        let json = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())?;
+        std::fs::write(record_path(ws, &id), json).map_err(|e| e.to_string())?;
+        Ok(record)
+    })();
+    match made {
+        Ok(record) => Ok((path, record)),
+        Err(e) => {
+            remove(ws, &path, &branch);
+            Err(e)
+        }
+    }
+}
+
+/// Refuse to touch a worktree whose `.git` pointer no longer leads to its own
+/// branch: a command run in it could have redirected git elsewhere (the
+/// pointer is a protected path for the file tools, not for every shell).
+fn intact(path: &Path, record: &Record) -> Result<(), String> {
+    match git(path, &["symbolic-ref", "-q", "HEAD"]) {
+        Ok(head) if head == format!("refs/heads/{}", record.branch) => Ok(()),
+        _ => Err(format!(
+            "worktree `{}` is no longer on its branch {} (was its .git file changed?); left as it is",
+            record.id, record.branch
+        )),
+    }
+}
+
+/// The subagent's work in a worktree: `base..HEAD` after committing what is
+/// left uncommitted, as `--numstat`.
+fn changes_of(path: &Path, record: &Record) -> Result<Vec<FileChange>, String> {
+    let stat = git(path, &["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", &record.base, "HEAD"])?;
+    let mut files = Vec::new();
+    let mut parts = stat.split('\0').filter(|p| !p.is_empty());
+    while let Some(entry) = parts.next() {
+        let mut cols = entry.splitn(3, '\t');
+        let (added, removed, name) = (cols.next(), cols.next(), cols.next().unwrap_or(""));
+        // A rename has an empty name here, then the old and new paths.
+        let name = if name.is_empty() {
+            let _old = parts.next();
+            parts.next().unwrap_or("").to_string()
+        } else {
+            name.to_string()
+        };
+        files.push(FileChange {
+            path: name,
+            added: added.and_then(|a| a.parse().ok()),
+            removed: removed.and_then(|r| r.parse().ok()),
+        });
+    }
+    Ok(files)
+}
+
+/// After a writing subagent: commit its work in the worktree and summarise it.
+/// A worktree with no changes is removed (`Ok(None)`); one with changes is kept
+/// until [`apply`] or [`discard`].
+pub fn finish(ws: &Path, path: &Path, record: &Record) -> Result<Option<Changes>, String> {
+    let ws = &crate::checkpoint::plain_path(ws);
+    let title = if record.label.is_empty() { "subagent changes".to_string() } else { record.label.clone() };
+    intact(path, record)?;
+    commit_all(path, &title)?;
+    let files = changes_of(path, record)?;
+    if files.is_empty() {
+        remove(ws, path, &record.branch);
+        let _ = std::fs::remove_file(record_path(ws, &record.id));
+        return Ok(None);
+    }
+    Ok(Some(Changes { record: record.clone(), path: path.to_path_buf(), files }))
+}
+
+/// Ids are what [`crate::Session::new`] makes: digits, dashes and hex.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// The record of the writing-subagent worktree `id`.
+pub fn load(ws: &Path, id: &str) -> Result<Record, String> {
+    if !valid_id(id) {
+        return Err(format!("no subagent worktree `{id}`"));
+    }
+    let text = std::fs::read_to_string(record_path(ws, id)).map_err(|_| format!("no subagent worktree `{id}`"))?;
+    let record: Record = serde_json::from_str(&text).map_err(|e| format!("{id}: {e}"))?;
+    if record.id != id || !record.branch.starts_with("oxgraft/") {
+        return Err(format!("{id}: the worktree record does not match"));
+    }
+    Ok(record)
+}
+
+/// Writing-subagent worktrees kept in `ws`, oldest first, with their changes
+/// (anything the user changed in them since is committed first).
+pub fn list(ws: &Path) -> Vec<Result<Changes, (String, String)>> {
+    let ws = &crate::checkpoint::plain_path(ws);
+    let mut ids: Vec<String> = std::fs::read_dir(root(ws))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_string))
+        .collect();
+    ids.sort();
+    ids.into_iter()
+        .map(|id| {
+            let record = load(ws, &id).map_err(|e| (id.clone(), e))?;
+            let path = path(ws, &id);
+            if !path.is_dir() {
+                return Err((id, "its worktree directory is missing; `discard` it".into()));
+            }
+            intact(&path, &record).and_then(|_| commit_all(&path, "changes")).map_err(|e| (id.clone(), e))?;
+            let files = changes_of(&path, &record).map_err(|e| (id.clone(), e))?;
+            Ok(Changes { record, path, files })
+        })
+        .collect()
+}
+
+/// Apply the subagent's work in worktree `id` to the workspace (`git apply` of
+/// `base..HEAD`, checked first, so nothing is half-applied), then remove the
+/// worktree. If it doesn't apply cleanly the workspace and the worktree are
+/// left as they were. Returns the changes applied.
+pub fn apply(ws: &Path, id: &str) -> Result<Changes, String> {
+    let ws = &crate::checkpoint::plain_path(ws);
+    let record = load(ws, id)?;
+    let path = path(ws, id);
+    if !path.is_dir() {
+        return Err(format!("worktree `{id}` is missing; `oxgraft worktree discard {id}` removes its record"));
+    }
+    intact(&path, &record)?;
+    commit_all(&path, "changes")?;
+    let files = changes_of(&path, &record)?;
+    let patch = git_bytes(&path, &["diff", "--binary", "--no-ext-diff", "--no-textconv", &record.base, "HEAD"])?;
+    if !patch.is_empty() {
+        git_stdin(ws, &["apply", "--check", "--binary", "-"], &patch).map_err(|e| {
+            format!("the changes in worktree `{id}` don't apply cleanly to the workspace (nothing was changed): {e}")
+        })?;
+        git_stdin(ws, &["apply", "--binary", "-"], &patch).map_err(|e| format!("git apply failed: {e}"))?;
+    }
+    let changes = Changes { record: record.clone(), path: path.clone(), files };
+    remove(ws, &path, &record.branch);
+    let _ = std::fs::remove_file(record_path(ws, id));
+    Ok(changes)
+}
+
+/// Remove the subagent worktree `id`, its branch and its record, unapplied.
+pub fn discard(ws: &Path, id: &str) -> Result<(), String> {
+    let ws = &crate::checkpoint::plain_path(ws);
+    let record = load(ws, id)?;
+    remove(ws, &path(ws, id), &record.branch);
+    std::fs::remove_file(record_path(ws, id)).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plain git for test fixtures.
+    fn sh(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+    }
+
+    fn repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oxgraft-wt-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        sh(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        sh(&dir, &["add", "a.txt"]);
+        sh(&dir, &["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    // GRAFT-0176 (SPEC-0003 AC61): the worktree starts from HEAD plus the
+    // workspace's uncommitted changes, and its base excludes them from the diff.
+    #[test]
+    fn subagent_worktrees_carry_uncommitted_changes_and_diff_from_them() {
+        let ws = repo("carry");
+        std::fs::write(ws.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(ws.join("new.txt"), "fresh\n").unwrap();
+        let (path, record) = create_for_subagent(&ws, "carry").unwrap();
+        assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "one\ntwo\n");
+        assert_eq!(std::fs::read_to_string(path.join("new.txt")).unwrap(), "fresh\n");
+        assert!(ws.join(".oxgraft/.gitignore").exists(), "the worktree stays out of the user's status");
+        // No work yet: the worktree is removed.
+        assert_eq!(finish(&ws, &path, &record).unwrap(), None);
+        assert!(!path.exists() && load(&ws, &record.id).is_err());
+
+        let (path, record) = create_for_subagent(&ws, "work").unwrap();
+        std::fs::write(path.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::create_dir_all(path.join(".oxgraft/sessions")).unwrap();
+        std::fs::write(path.join(".oxgraft/sessions/x.json"), "{}").unwrap();
+        let changes = finish(&ws, &path, &record).unwrap().expect("changes kept");
+        assert_eq!(changes.files, vec![FileChange { path: "a.txt".into(), added: Some(1), removed: Some(0) }]);
+        assert!(changes.summary().starts_with("1 file(s) changed, +1 -0"));
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\ntwo\n", "nothing merged back");
+        assert_eq!(list(&ws).len(), 1);
+
+        let applied = apply(&ws, &record.id).unwrap();
+        assert_eq!(applied.files.len(), 1);
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+        assert!(!path.exists() && list(&ws).is_empty(), "applied worktrees are removed");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0176 (SPEC-0003 AC63): a patch that no longer applies changes
+    // nothing and keeps the worktree; discard removes it and its branch.
+    #[test]
+    fn conflicting_apply_changes_nothing_and_discard_cleans_up() {
+        let ws = repo("conflict");
+        let (path, record) = create_for_subagent(&ws, "c").unwrap();
+        std::fs::write(path.join("a.txt"), "sub\n").unwrap();
+        finish(&ws, &path, &record).unwrap().unwrap();
+        std::fs::write(ws.join("a.txt"), "user\n").unwrap();
+        let err = apply(&ws, &record.id).unwrap_err();
+        assert!(err.contains("don't apply cleanly"), "{err}");
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "user\n");
+        assert!(path.exists());
+        discard(&ws, &record.id).unwrap();
+        assert!(!path.exists());
+        assert!(git(&ws, &["rev-parse", "--verify", &record.branch]).is_err(), "branch deleted");
+        assert!(load(&ws, "../x").is_err() && discard(&ws, "nope").is_err());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0176 (SPEC-0003 AC61): fail closed when the workspace isn't a git
+    // repository or holds an untracked symlink.
+    #[test]
+    fn refuses_what_it_cannot_copy_faithfully() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-wt-nogit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = create_for_subagent(&dir, "x").unwrap_err();
+        assert!(err.contains("needs a git repository"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            let ws = repo("symlink");
+            std::os::unix::fs::symlink("/etc/passwd", ws.join("link")).unwrap();
+            let err = create_for_subagent(&ws, "x").unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+            assert!(list(&ws).is_empty() && !root(&ws).read_dir().unwrap().any(|_| true), "nothing left behind");
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+    }
+}
