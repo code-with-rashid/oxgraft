@@ -82,7 +82,13 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (349) `verify_command` / `--until` checks (`run_check`): bound the pipe reads by the timeout like hooks (346), so a backgrounded process holding output can't stall a run
 - [x] (350) Bedrock: read AWS shared config/credentials profiles (`AWS_PROFILE`, static keys, region) when no environment credentials are set (GRAFT-0186)
 - [x] (351) Vertex: Google application-default credentials (`authorized_user` refresh token) without `gcloud` (GRAFT-0187)
-- [ ] Independent review of iterations 349–351 (credential files, ADC refresh, bounded check reads)
+- [x] Independent review of iterations 349–351: nothing serious; 4 correctness, 4 minor (fixes in flight as 352–357):
+  - [ ] (352) Bedrock: SSO or `credential_process` beside static keys: AWS tools use SSO/the process, Oxgraft the keys (different identity)
+  - [ ] (353) Bedrock: `AWS_DEFAULT_PROFILE` ignored (signs as `default`)
+  - [ ] (354) Vertex: a huge `expires_in` panics the token cache
+  - [ ] (355) `run_check`: background processes a check starts outlive it (one orphan per verify iteration)
+  - [ ] (356) AWS file parser: duplicates merged, inline comments stripped, `[default]`+`[profile default]` merged, keys mixed across files
+  - [ ] (357) global masking-list test fragility; document that a well-known ADC file now wins over gcloud
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
   - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
@@ -306,5 +312,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08 21:25: macOS CI job never got a runner (GitHub capacity), re-run; watcher: no new releases; started provider credentials 350–351 (R25, R26).
 - 2026-12-08: 350 (AWS profiles) and 351 (Google ADC) merged; SPEC-0001 AC87–AC96.
 - 2026-12-08 23:25: worker restarted mid-tick; checks had passed, pushed 350–351 and updated PR #4; review of 349–351 started.
+- 2026-12-08 23:35: review of 349–351 done (nothing serious; two AWS identity mismatches); fixes 352–357 started (R27).
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
