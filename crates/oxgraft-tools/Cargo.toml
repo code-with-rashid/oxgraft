@@ -21,6 +21,11 @@ ureq = "2"
 url = "2"
 toml.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# waitid(WNOWAIT): see a background shell exit without reaping it, so its pid
+# (the process group id) can't be reused before the group is stopped.
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+
 [dev-dependencies]
 oxgraft-strategies.workspace = true
 

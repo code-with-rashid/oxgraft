@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 /// Output kept per process; older output is dropped.
 const MAX_BUFFER: usize = 1_000_000;
 const MAX_PROCESSES: usize = 8;
+/// Commands kept, running or finished; the oldest finished ones are stopped and
+/// forgotten beyond this (review fix), so their buffers don't pile up.
+const MAX_ENTRIES: usize = 32;
 
 struct Process {
     child: Child,
@@ -22,6 +25,59 @@ struct Process {
     /// Total bytes (including dropped ones) already shown to the model.
     shown: usize,
     command: String,
+    /// How the shell exited, once seen.
+    exit: Option<String>,
+    /// The shell has been reaped (review fix). Until then it stays a zombie, so
+    /// its pid (the process group id) can't be reused by an unrelated process;
+    /// after that its group is never signalled again.
+    reaped: bool,
+}
+
+impl Process {
+    /// How the shell exited, or None while it runs. Never reaps it on Unix.
+    fn exit(&mut self) -> Result<Option<String>, String> {
+        if self.exit.is_none() {
+            self.exit = peek_exit(&mut self.child)?;
+        }
+        Ok(self.exit.clone())
+    }
+
+    fn running(&mut self) -> bool {
+        matches!(self.exit(), Ok(None))
+    }
+}
+
+fn describe_exit(code: Option<i32>) -> String {
+    format!("exited with {}", code.map_or("a signal".into(), |c| c.to_string()))
+}
+
+/// Whether the shell exited, without reaping it (`waitid` with `WNOWAIT`).
+#[cfg(unix)]
+fn peek_exit(child: &mut Child) -> Result<Option<String>, String> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    match waitid(WaitId::Pid(Pid::from_child(child)), options) {
+        Ok(None) => Ok(None),
+        Ok(Some(s)) => Ok(Some(describe_exit(s.exit_status()))),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Windows keeps a process id reserved while its handle is open, so reaping
+/// is harmless there.
+#[cfg(not(unix))]
+fn peek_exit(child: &mut Child) -> Result<Option<String>, String> {
+    child.try_wait().map(|s| s.map(|s| describe_exit(s.code()))).map_err(|e| e.to_string())
+}
+
+/// Stop and forget the oldest finished commands while there are too many.
+fn prune(reg: &mut BTreeMap<u32, Process>) {
+    while reg.len() >= MAX_ENTRIES {
+        let Some(id) = reg.iter_mut().find_map(|(id, p)| (!p.running()).then_some(*id)) else { return };
+        if let Some(mut p) = reg.remove(&id) {
+            stop_all(&mut [&mut p]);
+        }
+    }
 }
 
 /// The newest output of a process. Trimmed by the reader threads as output
@@ -55,7 +111,8 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 /// Register a spawned child whose stdout/stderr are piped; returns its id.
 pub fn start(mut child: Child, command: &str) -> Result<u32, String> {
     let mut reg = registry().lock().map_err(|_| "background registry poisoned")?;
-    let running = reg.values_mut().filter_map(|p| p.child.try_wait().ok()).filter(Option::is_none).count();
+    prune(&mut reg);
+    let running = reg.values_mut().map(Process::running).filter(|r| *r).count();
     if running >= MAX_PROCESSES {
         let _ = child.kill();
         let _ = child.wait();
@@ -84,7 +141,7 @@ pub fn start(mut child: Child, command: &str) -> Result<u32, String> {
         });
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    reg.insert(id, Process { child, output, shown: 0, command: command.to_string() });
+    reg.insert(id, Process { child, output, shown: 0, command: command.to_string(), exit: None, reaped: false });
     Ok(id)
 }
 
@@ -102,35 +159,40 @@ fn signal_group(child: &Child, signal: &str) {
 
 /// Stop background processes and everything they started (review fix): on Unix
 /// the process group gets TERM, then KILL after a short grace period; on Windows
-/// the process tree is ended with `taskkill /T` while the shell still runs (once
-/// it has exited, its pid may belong to something else).
-fn stop_all(children: &mut [&mut Child]) {
+/// the process tree is ended with `taskkill /T` while the shell still runs.
+/// Shells are reaped only after their group was signalled, and a reaped one's
+/// group is never signalled (its pid may belong to something else by then).
+fn stop_all(procs: &mut [&mut Process]) {
+    let mut live: Vec<&mut Process> = procs.iter_mut().filter(|p| !p.reaped).map(|p| &mut **p).collect();
     #[cfg(unix)]
     {
-        for c in children.iter() {
-            signal_group(c, "TERM");
+        for p in live.iter() {
+            signal_group(&p.child, "TERM");
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        while std::time::Instant::now() < deadline && children.iter_mut().any(|c| matches!(c.try_wait(), Ok(None))) {
+        while std::time::Instant::now() < deadline && live.iter_mut().any(|p| p.running()) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        for c in children.iter() {
-            signal_group(c, "KILL");
+        for p in live.iter() {
+            signal_group(&p.child, "KILL");
         }
     }
     #[cfg(windows)]
-    for c in children.iter_mut() {
-        if matches!(c.try_wait(), Ok(None)) {
+    for p in live.iter_mut() {
+        if p.running() {
             let _ = std::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &c.id().to_string()])
+                .args(["/T", "/F", "/PID", &p.child.id().to_string()])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
         }
     }
-    for c in children.iter_mut() {
-        let _ = c.kill();
-        let _ = c.wait();
+    for p in live.iter_mut() {
+        let _ = p.child.kill();
+        if let Ok(status) = p.child.wait() {
+            p.exit.get_or_insert_with(|| describe_exit(status.code()));
+        }
+        p.reaped = true;
     }
 }
 
@@ -138,8 +200,8 @@ fn stop_all(children: &mut [&mut Child]) {
 pub fn kill_all() {
     // A poisoned lock still holds the children; stop them anyway.
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-    let mut children: Vec<&mut Child> = reg.values_mut().map(|p| &mut p.child).collect();
-    stop_all(&mut children);
+    let mut procs: Vec<&mut Process> = reg.values_mut().collect();
+    stop_all(&mut procs);
     reg.clear();
 }
 
@@ -194,17 +256,22 @@ impl Tool for BashOutput {
             if reg.is_empty() {
                 return ToolOutput::ok("no background commands");
             }
-            let lines: Vec<String> =
-                reg.iter_mut().map(|(id, p)| format!("{id}: {} ({})", p.command, status(&mut p.child))).collect();
+            let lines: Vec<String> = reg
+                .iter_mut()
+                .map(|(id, p)| {
+                    let state = status(p);
+                    format!("{id}: {} ({state})", p.command)
+                })
+                .collect();
             return ToolOutput::ok(lines.join("\n"));
         };
         let Some(p) = reg.get_mut(&(id as u32)) else {
             return ToolOutput::error(format!("no background command {id}"));
         };
         if input.get("kill").and_then(Value::as_bool).unwrap_or(false) {
-            stop_all(&mut [&mut p.child]);
+            stop_all(&mut [p]);
         }
-        let state = status(&mut p.child);
+        let state = status(p);
         let new = {
             let Ok(out) = p.output.lock() else { return ToolOutput::error("output buffer poisoned") };
             let skipped = out.dropped.saturating_sub(p.shown);
@@ -233,10 +300,10 @@ impl Tool for BashOutput {
     }
 }
 
-fn status(child: &mut Child) -> String {
-    match child.try_wait() {
+fn status(p: &mut Process) -> String {
+    match p.exit() {
         Ok(None) => "running".into(),
-        Ok(Some(s)) => format!("exited with {}", s.code().map_or("a signal".into(), |c| c.to_string())),
+        Ok(Some(s)) => s,
         Err(e) => format!("unknown ({e})"),
     }
 }
@@ -297,6 +364,17 @@ mod tests {
         assert_eq!(b.dropped + b.data.len(), 300 * 8192);
     }
 
+    #[cfg(unix)]
+    fn bg_id(out: &ToolOutput) -> u64 {
+        out.content.split_whitespace().nth(3).unwrap().trim_end_matches(';').parse().unwrap()
+    }
+
+    /// The process exists, possibly as a zombie.
+    #[cfg(unix)]
+    fn exists(pid: &str) -> bool {
+        std::process::Command::new("kill").args(["-0", pid]).status().unwrap().success()
+    }
+
     /// Whether a process is gone. A zombie counts as gone: an orphan stays one
     /// where pid 1 doesn't reap (as in some containers).
     #[cfg(unix)]
@@ -311,6 +389,59 @@ mod tests {
         let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
         let stat = String::from_utf8_lossy(&out.stdout);
         stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+    }
+
+    // Review fix: a finished shell stays unreaped (a zombie) until its group has
+    // been signalled, so its pid, the group id, can't be reused by an unrelated
+    // process group that would then be killed.
+    #[cfg(unix)]
+    #[test]
+    fn finished_shells_are_not_reaped_before_their_group_is_stopped() {
+        let f = Fixture::new("background-reap");
+        let id = bg_id(&f.run(&crate::Bash, json!({"command": "exit 3", "background": true})));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let got = f.run(&BashOutput, json!({"id": id}));
+            if got.content.contains("exited with 3") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{}", got.content);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(f.run(&BashOutput, json!({})).content.contains("exit 3 (exited with 3)"));
+        let pid = registry().lock().unwrap().get(&(id as u32)).unwrap().child.id().to_string();
+        assert!(exists(&pid), "the shell {pid} was reaped before its group was stopped");
+        let stopped = f.run(&BashOutput, json!({"id": id, "kill": true}));
+        assert!(stopped.content.contains("exited with 3"), "{}", stopped.content);
+        assert!(!exists(&pid));
+        assert!(registry().lock().unwrap().get(&(id as u32)).unwrap().reaped);
+    }
+
+    // Review fix: finished commands don't pile up; the oldest finished ones are
+    // stopped and forgotten, running ones are kept.
+    #[cfg(unix)]
+    #[test]
+    fn finished_commands_are_pruned() {
+        use std::os::unix::process::CommandExt as _;
+        let spawn = |script: &str| {
+            let child = std::process::Command::new("sh").args(["-c", script]).process_group(0).spawn().unwrap();
+            Process { child, output: Arc::default(), shown: 0, command: script.into(), exit: None, reaped: false }
+        };
+        let mut reg = BTreeMap::new();
+        reg.insert(0, spawn("sleep 30"));
+        for id in 1..MAX_ENTRIES as u32 {
+            reg.insert(id, spawn("exit 0"));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while reg.values_mut().filter(|p| p.command == "exit 0").any(Process::running) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        prune(&mut reg);
+        assert_eq!(reg.len(), MAX_ENTRIES - 1);
+        assert!(reg.contains_key(&0) && !reg.contains_key(&1));
+        let mut all: Vec<&mut Process> = reg.values_mut().collect();
+        stop_all(&mut all);
     }
 
     // Review fix: a child the shell left running in the group is stopped too.
