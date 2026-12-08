@@ -47,7 +47,7 @@ Tick items in the same change that completes them. Target for M1–M4: 2026-12-0
 9. ~~Fork a session~~ (`--fork ID@N`: GRAFT-0049; a browsable session tree is still open)
 10. ~~Batched multi-edits matched against the original file~~ (done: GRAFT-0050)
 11. ~~Repo map under a budget~~ (`map` tool: GRAFT-0053); LSP diagnostics after edits: opt-in trial `diagnostics_after_edit` (GRAFT-0175)
-12. ~~Worktree-isolated writing subagents~~ (trial: GRAFT-0176, `writing_subagents`); sandbox expansion on denial (gemini-cli; a denial hint is done, iteration 72)
+12. ~~Worktree-isolated writing subagents~~ (trial: GRAFT-0176, `writing_subagents`); sandbox expansion on denial: trial `sandbox_expansion` (GRAFT-0178, ADR 0015)
 
 Done on `next` (iterations 78–97, draft PR #1): `@file` mentions, custom
 commands, chat `!command`, todo reminder, full output for truncated shell
@@ -83,5 +83,5 @@ Vertex; images in tool results.
 
 ## Later
 
-- TUI (ratatui), IDE extension, web console for session replays, image input,
+- TUI (ratatui), IDE extension, web console for session replays,
   more providers (Bedrock, Vertex), Landlock-based sandbox without bubblewrap.
