@@ -69,6 +69,13 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 
 - Real-model smoke tests (needs API keys).
 - Promoting any graft to `adopted` / changing `profiles/default.toml`.
+- Sandbox (GRAFT-0133): `git commit` from sandboxed bash is now refused (`.git`
+  read-only). An opt-out needs a writable-paths setting plumbed into the
+  sandbox seam (`Confinement::Restricted { writable }` is always empty today).
+- Sandbox (GRAFT-0133): on Linux, protected paths that don't exist yet (e.g.
+  `.claude/`) can still be created inside the sandbox (`--ro-bind-try` skips them).
+- Sandbox (GRAFT-0134): bwrap must be root-owned; a user-installed bwrap
+  (`~/.local/bin`, Linuxbrew) is refused. Confirm this is acceptable.
 
 ## Log
 
