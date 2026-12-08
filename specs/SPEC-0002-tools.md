@@ -2,7 +2,7 @@
 id: SPEC-0002
 title: Built-in tools
 status: implemented
-grafts: [GRAFT-0003, GRAFT-0004, GRAFT-0005, GRAFT-0047, GRAFT-0050, GRAFT-0053, GRAFT-0055, GRAFT-0060, GRAFT-0061, GRAFT-0073, GRAFT-0086, GRAFT-0092, GRAFT-0104, GRAFT-0105, GRAFT-0104, GRAFT-0109, GRAFT-0110]
+grafts: [GRAFT-0003, GRAFT-0004, GRAFT-0005, GRAFT-0047, GRAFT-0050, GRAFT-0053, GRAFT-0055, GRAFT-0060, GRAFT-0061, GRAFT-0073, GRAFT-0086, GRAFT-0092, GRAFT-0104, GRAFT-0105, GRAFT-0109, GRAFT-0110, GRAFT-0112, GRAFT-0113, GRAFT-0114, GRAFT-0141, GRAFT-0142, GRAFT-0143, GRAFT-0152]
 ---
 
 # SPEC-0002: Built-in tools
@@ -104,3 +104,9 @@ tools beat many overlapping ones) that is safe by default.
   passes the command in `OXGRAFT_SHELL_COMMAND` to a fixed `-c` script that
   unsets it and evaluates it, so commands over 8 KB (a 20 KB heredoc) run
   whole; elsewhere the command is the `-c` argument.
+- **AC26** When a `grep`, `glob`, `web_fetch`, `bash_output` or MCP tool result
+  is longer than the output limit, the full text is written to
+  `.oxgraft/outputs/<stamp>-<tool>.txt` (the 20 newest are kept; a symlinked
+  `.oxgraft` or `outputs` is never followed) and the result is a head-and-tail
+  preview, lines over 1000 characters clipped, that names the file. `--ephemeral`
+  runs write nothing and just truncate.

@@ -6,7 +6,7 @@ use oxgraft_seams::{Action, EditFormat, Tool, ToolContext, ToolOutput, ToolSpec}
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::util::{display, looks_binary, opt_str, resolve, str_field, truncate};
+use crate::util::{display, looks_binary, opt_str, resolve, str_field};
 
 const MAX_GLOB: usize = 1_000;
 const MAX_MATCHES: usize = 500;
@@ -135,7 +135,7 @@ impl Tool for Glob {
         if total > MAX_GLOB {
             out.push_str(&format!("\n… {} more; narrow the pattern", total - MAX_GLOB));
         }
-        ToolOutput::ok(truncate(&out, ctx.max_output_chars))
+        ToolOutput::ok(crate::util::cap_output(ctx, "glob", &out))
     }
 }
 
@@ -243,7 +243,7 @@ impl Tool for Grep {
         if total > MAX_MATCHES {
             out.push_str(&format!("\n… {} more matches; narrow the pattern or path", total - MAX_MATCHES));
         }
-        ToolOutput::ok(truncate(&out, ctx.max_output_chars))
+        ToolOutput::ok(crate::util::cap_output(ctx, "grep", &out))
     }
 }
 

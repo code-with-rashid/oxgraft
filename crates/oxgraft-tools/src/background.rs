@@ -399,7 +399,7 @@ impl Tool for BashOutput {
         if skipped > 0 {
             body = format!("[… {skipped} earlier bytes dropped]\n{body}");
         }
-        ToolOutput::ok(crate::util::truncate(&format!("[{id}: {state}]\n{body}"), ctx.max_output_chars))
+        ToolOutput::ok(crate::util::cap_output(ctx, "bash_output", &format!("[{id}: {state}]\n{body}")))
     }
 }
 

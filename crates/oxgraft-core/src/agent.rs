@@ -1464,6 +1464,7 @@ impl<'a> Agent<'a> {
             sandbox: self.toolkit.sandbox.as_ref(),
             snapshots: &snapshots,
             max_output_chars: self.config.max_output_chars,
+            save_outputs: !session.ephemeral,
             cancel: &self.config.cancel,
         };
         let mut output = catch_unwind(AssertUnwindSafe(|| tool.run(input, &ctx))).unwrap_or_else(|_| {

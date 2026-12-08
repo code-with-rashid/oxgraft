@@ -387,38 +387,10 @@ fn save_full_output(workspace: &Path, text: &str) -> Option<String> {
 /// the 20 newest such files. Returns the file, its path and its
 /// workspace-relative path.
 fn new_output_file(workspace: &Path, suffix: &str) -> Option<(std::fs::File, PathBuf, String)> {
-    const KEEP: usize = 20;
-    let dir = workspace.join(".oxgraft").join("outputs");
-    // A repository could make these symlinks to elsewhere: refuse to follow them.
-    for p in [workspace.join(".oxgraft"), dir.clone()] {
-        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-            return None;
-        }
-    }
-    std::fs::create_dir_all(&dir).ok()?;
-    let real = dir.canonicalize().ok()?;
-    if !real.starts_with(workspace.canonicalize().ok()?) {
-        return None;
-    }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    let name = format!("bash-{stamp}{suffix}.log");
-    let path = dir.join(&name);
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
-    let mut logs: Vec<_> = std::fs::read_dir(&dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("bash-") && n.ends_with(".log"))
-        })
-        .collect();
-    logs.sort();
-    for old in logs.iter().take(logs.len().saturating_sub(KEEP)) {
-        if *old != path {
-            let _ = std::fs::remove_file(old);
-        }
-    }
-    Some((file, path, format!(".oxgraft/outputs/{name}")))
+    crate::util::new_output_file(workspace, &format!("bash-{stamp}{suffix}.log"), |n| {
+        n.starts_with("bash-") && n.ends_with(".log")
+    })
 }
 
 /// One output stream of a running command, bounded in memory (GRAFT-0129,

@@ -8,7 +8,7 @@ use std::time::Duration;
 use oxgraft_seams::{Action, EditFormat, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
-use crate::util::{str_field, truncate};
+use crate::util::str_field;
 
 const MAX_BYTES: u64 = 3 * 1024 * 1024;
 
@@ -95,7 +95,8 @@ impl Tool for WebFetch {
         }
         let body = String::from_utf8_lossy(&bytes);
         let text = if content_type.contains("html") { html_to_text(&body) } else { body.into_owned() };
-        ToolOutput::ok(crate::util::untrusted(url, &truncate(text.trim(), ctx.max_output_chars)))
+        let (preview, note) = crate::util::spill(ctx, "web_fetch", text.trim());
+        ToolOutput::ok(crate::util::untrusted(url, &preview) + &note)
     }
 }
 

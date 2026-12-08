@@ -103,6 +103,7 @@ pub(crate) mod testing {
                 sandbox: &NoSandbox,
                 snapshots: &self.snapshots,
                 max_output_chars: 2_000,
+                save_outputs: true,
                 cancel: &self.cancel,
             };
             tool.run(&input, &ctx)

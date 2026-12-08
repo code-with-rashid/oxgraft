@@ -788,6 +788,35 @@ fn ephemeral_runs_save_no_session() {
     assert!(leftovers.is_empty(), "nothing under .oxgraft/sessions: {leftovers:?}");
 }
 
+// SPEC-0002 AC26 (GRAFT-0152): an oversized non-bash result is saved in full, in the main
+// session and in subagents, except in `--ephemeral` runs.
+#[test]
+fn oversized_tool_results_are_saved_unless_ephemeral() {
+    for ephemeral in [false, true] {
+        let ws = Ws::new(if ephemeral { "spill-ephemeral" } else { "spill" });
+        let body: String = (0..400).map(|i| format!("needle {i} {}\n", "x".repeat(120))).collect();
+        std::fs::write(ws.0.join("big.txt"), body).unwrap();
+        let model = ws.script(json!([
+            {"tool_calls": [{"name": "grep", "input": {"pattern": "needle"}}]},
+            {"tool_calls": [{"name": "task", "input": {"prompt": "search"}}]},
+            {"tool_calls": [{"name": "grep", "input": {"pattern": "needle"}}]},
+            {"text": "REPORT: found"},
+            {"text": "done"}
+        ]));
+        let mut args = vec!["run", "--yes", "--model", &model, "x"];
+        if ephemeral {
+            args.insert(1, "--ephemeral");
+        }
+        let out = ws.oxgraft(&args);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let saved: Vec<_> = walk(&ws.0.join(".oxgraft/outputs"))
+            .into_iter()
+            .filter(|p| p.to_string_lossy().ends_with("-grep.txt"))
+            .collect();
+        assert_eq!(saved.len(), if ephemeral { 0 } else { 2 }, "ephemeral={ephemeral}: {saved:?}");
+    }
+}
+
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {

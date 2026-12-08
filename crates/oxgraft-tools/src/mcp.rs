@@ -496,14 +496,15 @@ impl Tool for McpTool {
                 {
                     text = s.to_string();
                 }
-                let text = crate::util::truncate(text.trim_end(), ctx.max_output_chars);
+                // Oversized results are saved in full, not just cut (GRAFT-0152).
+                let (text, note) = crate::util::spill(ctx, &self.spec.name, text.trim_end());
                 if result.get("isError").and_then(Value::as_bool).unwrap_or(false) {
-                    ToolOutput::error(text)
+                    ToolOutput::error(text + &note)
                 } else {
                     ToolOutput::ok(if text.is_empty() {
                         "(no output)".into()
                     } else {
-                        crate::util::untrusted(&format!("MCP tool {}", self.spec.name), &text)
+                        crate::util::untrusted(&format!("MCP tool {}", self.spec.name), &text) + &note
                     })
                 }
             }

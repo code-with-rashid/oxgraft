@@ -41,6 +41,10 @@ pub struct ToolContext<'a> {
     pub snapshots: &'a Mutex<Vec<FileSnapshot>>,
     /// Maximum characters of output returned to the model.
     pub max_output_chars: usize,
+    /// Whether tools may save output longer than `max_output_chars` in full
+    /// under `.oxgraft/outputs/` (ADR 0011, GRAFT-0152). False for
+    /// `--ephemeral` runs, which write nothing; tools then just truncate.
+    pub save_outputs: bool,
     /// Set when the user interrupts; long-running tools should stop promptly.
     pub cancel: &'a std::sync::atomic::AtomicBool,
 }

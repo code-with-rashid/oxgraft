@@ -123,6 +123,111 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
     format!("{head_part}\n\n... [{} characters truncated] ...\n\n{tail_part}", total - head - tail)
 }
 
+/// Lines longer than this are clipped in a preview of saved output (GRAFT-0152).
+const PREVIEW_LINE_CHARS: usize = 1_000;
+
+/// Fit a tool result into `ctx.max_output_chars` without losing it
+/// (GRAFT-0152, after deepagents' large-result eviction): when `text` is too
+/// long, save it in full under `.oxgraft/outputs/<stamp>-<tool>.txt` and return
+/// a head-and-tail preview (long lines clipped) plus a note naming the file.
+/// When saving is off (`--ephemeral`) or fails, the text is just truncated.
+/// Returns the preview and the note separately, so callers that wrap the
+/// preview as untrusted can keep the note outside the wrapper.
+pub fn spill(ctx: &oxgraft_seams::ToolContext<'_>, tool: &str, text: &str) -> (String, String) {
+    let total = text.chars().count();
+    if total <= ctx.max_output_chars {
+        return (text.to_string(), String::new());
+    }
+    let saved = if ctx.save_outputs { save_output(ctx.workspace, tool, text) } else { None };
+    let Some(rel) = saved else { return (truncate(text, ctx.max_output_chars), String::new()) };
+    let clipped: String = text
+        .split_inclusive('\n')
+        .map(|line| {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            if body.chars().count() > PREVIEW_LINE_CHARS {
+                let mut short: String = body.chars().take(PREVIEW_LINE_CHARS).collect();
+                short.push_str(" … [line clipped]");
+                if line.ends_with('\n') {
+                    short.push('\n');
+                }
+                short
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    let note = format!(
+        "\n[full output ({total} characters) saved to {rel}; read it with `read` (offset/limit) or search it with `grep`]"
+    );
+    (truncate(&clipped, ctx.max_output_chars), note)
+}
+
+/// [`spill`] with the note appended.
+pub fn cap_output(ctx: &oxgraft_seams::ToolContext<'_>, tool: &str, text: &str) -> String {
+    let (preview, note) = spill(ctx, tool, text);
+    preview + &note
+}
+
+/// Save `text` as `.oxgraft/outputs/<stamp>-<tool>.txt`, keeping the 20 newest
+/// such files. Returns the workspace-relative path.
+fn save_output(workspace: &Path, tool: &str, text: &str) -> Option<String> {
+    use std::io::Write as _;
+    let tool: String = tool
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
+        .collect();
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let (mut file, path, rel) = new_output_file(workspace, &format!("{stamp:020}-{tool}.txt"), |n| {
+        n.ends_with(".txt") && n.starts_with(|c: char| c.is_ascii_digit())
+    })?;
+    if file.write_all(text.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    Some(rel)
+}
+
+/// Create `.oxgraft/outputs/<name>` in the workspace, then delete all but the
+/// 20 newest files whose names pass `same_kind` (names sort by age). Refuses a
+/// planted `.oxgraft` or `outputs` symlink and anything resolving outside the
+/// workspace (GRAFT-0060). Returns the file, its path and its
+/// workspace-relative path.
+pub fn new_output_file(
+    workspace: &Path,
+    name: &str,
+    same_kind: impl Fn(&str) -> bool,
+) -> Option<(std::fs::File, PathBuf, String)> {
+    const KEEP: usize = 20;
+    let dir = workspace.join(".oxgraft").join("outputs");
+    // A repository could make these symlinks to elsewhere: refuse to follow them.
+    for p in [workspace.join(".oxgraft"), dir.clone()] {
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let real = dir.canonicalize().ok()?;
+    if !real.starts_with(workspace.canonicalize().ok()?) {
+        return None;
+    }
+    let path = dir.join(name);
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
+    let mut logs: Vec<_> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(&same_kind))
+        .collect();
+    logs.sort();
+    for old in logs.iter().take(logs.len().saturating_sub(KEEP)) {
+        if *old != path {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Some((file, path, format!(".oxgraft/outputs/{name}")))
+}
+
 pub fn object(input: &Value) -> Result<&serde_json::Map<String, Value>, String> {
     input
         .as_object()
@@ -197,5 +302,86 @@ mod tests {
         assert!(str_field(&v, "missing").unwrap_err().contains("missing"));
         assert_eq!(opt_u64(&v, "n").unwrap(), Some(7));
         assert!(object(&serde_json::json!("{bad")).unwrap_err().contains("JSON object"));
+    }
+
+    fn ctx<'a>(f: &'a crate::testing::Fixture, save_outputs: bool) -> oxgraft_seams::ToolContext<'a> {
+        oxgraft_seams::ToolContext {
+            workspace: &f.dir,
+            edit_format: &oxgraft_strategies::edit::SearchReplace,
+            sandbox: &oxgraft_strategies::sandbox::NoSandbox,
+            snapshots: &f.snapshots,
+            max_output_chars: 2_000,
+            save_outputs,
+            cancel: &f.cancel,
+        }
+    }
+
+    fn saved_path(out: &str) -> &str {
+        out.split("saved to ").nth(1).unwrap().split(';').next().unwrap()
+    }
+
+    // SPEC-0002 AC26 (GRAFT-0152): an oversized grep result is saved in full and previewed.
+    #[test]
+    fn oversized_grep_results_are_saved_and_previewed() {
+        let f = crate::testing::Fixture::new("spill-grep");
+        let body: String = (0..500).map(|i| format!("needle {i}\n")).collect();
+        f.file("big.txt", &body);
+        let out = f.run(&crate::search::Grep, serde_json::json!({"pattern": "needle"}));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("characters truncated"), "{}", out.content);
+        assert!(out.content.contains("read it with `read` (offset/limit) or search it with `grep`"));
+        let rel = saved_path(&out.content);
+        assert!(rel.starts_with(".oxgraft/outputs/") && rel.ends_with("-grep.txt"), "{rel}");
+        let full = f.read(rel);
+        assert!(full.contains("needle 0\n"));
+        assert!(full.contains("needle 250") && full.contains("needle 499"), "the middle survives on disk");
+        assert!(!out.content.contains("needle 250\n"), "the preview drops the middle");
+        // Small results are returned as before.
+        let small = f.run(&crate::search::Grep, serde_json::json!({"pattern": "needle 49$"}));
+        assert!(!small.content.contains("saved to"), "{}", small.content);
+    }
+
+    // GRAFT-0152: an MCP-like result is saved under a safe name; long lines
+    // are clipped in the preview but kept whole in the file.
+    #[test]
+    fn oversized_results_keep_a_clipped_preview_and_a_full_copy() {
+        let f = crate::testing::Fixture::new("spill-mcp");
+        let long_line = "x".repeat(5_000);
+        let text = format!("head\n{long_line}\nmiddle\n{}\ntail", "y\n".repeat(2_000));
+        let (preview, note) = spill(&ctx(&f, true), "mcp__srv/../tool", &text);
+        assert!(preview.contains("head") && preview.contains("tail"), "{preview}");
+        assert!(preview.contains("[line clipped]") && !preview.contains(&long_line), "{preview}");
+        assert!(preview.chars().count() <= 2_100, "{}", preview.chars().count());
+        let rel = saved_path(&note);
+        assert!(rel.ends_with("-mcp__srv____tool.txt"), "no path separators in the name: {rel}");
+        assert_eq!(f.read(rel), text);
+        // Under the cap: unchanged, no note, nothing written.
+        let (same, none) = spill(&ctx(&f, true), "grep", "short");
+        assert_eq!((same.as_str(), none.as_str()), ("short", ""));
+    }
+
+    // SPEC-0002 AC26 (GRAFT-0152): `--ephemeral` writes nothing; the result is just truncated.
+    #[test]
+    fn ephemeral_runs_write_nothing() {
+        let f = crate::testing::Fixture::new("spill-ephemeral");
+        let text = "z\n".repeat(5_000);
+        let out = cap_output(&ctx(&f, false), "web_fetch", &text);
+        assert!(out.contains("characters truncated") && !out.contains("saved to"), "{out}");
+        assert!(!f.dir.join(".oxgraft").exists());
+    }
+
+    // GRAFT-0152: a planted `.oxgraft/outputs` symlink is never followed.
+    #[cfg(unix)]
+    #[test]
+    fn planted_output_symlinks_are_not_followed() {
+        let f = crate::testing::Fixture::new("spill-planted");
+        let elsewhere = f.dir.with_extension("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(f.dir.join(".oxgraft")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, f.dir.join(".oxgraft/outputs")).unwrap();
+        let out = cap_output(&ctx(&f, true), "grep", &"z\n".repeat(5_000));
+        assert!(!out.contains("saved to"), "{out}");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 }
