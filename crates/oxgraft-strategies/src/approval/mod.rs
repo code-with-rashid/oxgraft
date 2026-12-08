@@ -874,6 +874,24 @@ mod tests {
         assert_eq!(allow_all.decide(&act("bash", "git --frobnicate status")), Decision::Allow, "no git deny rule");
     }
 
+    #[test]
+    fn quoted_assignments_do_not_make_the_command_word_quoted() {
+        // Review fix 269, SPEC-0006 AC58: these were Allow before fix 251 and Ask after it.
+        let allow_all = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in [
+            "RUSTFLAGS=\"-D warnings\" cargo build",
+            "CC='gcc -m32' make",
+            "A='x y' B=\"z\" cargo test",
+            "2>/dev/null CC='gcc -m32' make",
+        ] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
+        }
+        // The command word after the assignments is still read.
+        for cmd in ["X='1' \"git\" status", "CC='gcc' \\make"] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Ask, "{cmd:?}");
+        }
+    }
+
     fn strict_rules() -> OrderedRules {
         OrderedRules::with_extra(vec![
             Rule::new("bash", "*", Decision::Allow),

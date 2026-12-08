@@ -90,10 +90,13 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
 /// The simple command `part` as the shell reads it: its words with quotes and
 /// escapes removed, joined by single spaces (`"git" push`, `gi't' push`,
 /// `\git push`, `git pu\sh` → `git push`), and whether its command word needed
-/// quote removal (review fix 251). `None` when a quote is left open.
+/// quote removal (review fix 251). `None` when a quote is left open. The command
+/// word is the first word after leading assignments and redirections
+/// (`RUSTFLAGS="-D warnings" cargo build` has the plain command word `cargo`,
+/// review fix 269).
 pub(super) fn dequote(part: &str) -> Option<(String, bool)> {
     let toks = tokens(part)?;
-    let quoted = toks.first().is_some_and(|t| t.quoted);
+    let quoted = toks.get(command_word(part, &toks)).is_some_and(|t| t.quoted);
     Some((toks.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" "), quoted))
 }
 
@@ -350,6 +353,24 @@ fn is_assignment(word: &str) -> bool {
                 && !name.starts_with(|c: char| c.is_ascii_digit())
         }
         None => false,
+    }
+}
+
+/// Index of the command word of `part`: the first token after leading
+/// assignments (`X=1`, `CC='gcc -m32'`) and redirections (`2>/dev/null`).
+fn command_word(part: &str, toks: &[Token]) -> usize {
+    let mut i = 0;
+    loop {
+        if toks.get(i).is_some_and(|t| is_assignment(&t.value)) {
+            i += 1;
+            continue;
+        }
+        let rest = toks.get(i..).unwrap_or_default();
+        let n = leading_redirections(part, rest);
+        if n == 0 {
+            return i;
+        }
+        i += n;
     }
 }
 

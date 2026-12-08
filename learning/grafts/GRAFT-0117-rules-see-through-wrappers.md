@@ -136,3 +136,11 @@ script and an unreadable one is denied when shell deny rules exist. Git calls
 with global options give no "always" key. SPEC-0006 AC51-AC53, tests
 `deny_rules_see_past_git_global_options`, `git_calls_are_read_past_global_options`,
 `always_for_web_fetch_is_per_host`.
+
+## Review fix (iteration 269)
+
+Fix 251 took "the command word is quoted" from the first token, which can be an
+assignment: `RUSTFLAGS="-D warnings" cargo build` and `CC='gcc -m32' make`
+lost auto-allow under `bash *` allow. The command word is now the first word
+after leading assignments and redirections. SPEC-0006 AC58, test
+`quoted_assignments_do_not_make_the_command_word_quoted`.

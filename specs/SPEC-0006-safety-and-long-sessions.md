@@ -209,3 +209,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   user's own empty file or directory with a protected name, named by a
   tampered or committed record (another identity, or an entry without one), is
   never removed, and such entries are dropped from the record.
+- **AC58** The command word of a part is the first word after its leading
+  assignments and redirections: a quoted assignment value
+  (`RUSTFLAGS="-D warnings" cargo build`, `CC='gcc -m32' make`) does not make
+  the command word count as quoted.
