@@ -8,8 +8,67 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|p| p.join(name)).find(|p| p.is_file()))
+/// Where bubblewrap is looked for before PATH (GRAFT-0134).
+const SYSTEM_BWRAP: &[&str] = &["/usr/bin/bwrap", "/bin/bwrap"];
+
+/// `bwrap` candidates in order: the system locations, then each PATH entry.
+fn bwrap_candidates() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = SYSTEM_BWRAP.iter().map(PathBuf::from).collect();
+    if let Some(paths) = std::env::var_os("PATH") {
+        found.extend(std::env::split_paths(&paths).map(|p| p.join("bwrap")));
+    }
+    found
+}
+
+/// The canonical path of `path` if it is a `bwrap` we can trust (GRAFT-0134), or why
+/// not. Trusted means: an absolute path, not inside the workspace or any writable
+/// root (checked through symlinks), and the file and every directory above it owned
+/// by root and not group- or world-writable, so neither the sandboxed command nor
+/// the current user (unless root) can replace it.
+#[cfg(unix)]
+fn trusted_bwrap(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return Err("relative PATH entry".into());
+    }
+    let real = path.canonicalize().map_err(|e| format!("cannot be resolved: {e}"))?;
+    let alias = path.parent().and_then(|p| p.canonicalize().ok()).zip(path.file_name()).map(|(p, f)| p.join(f));
+    if roots.iter().any(|r| real.starts_with(r) || alias.as_ref().is_some_and(|a| a.starts_with(r))) {
+        return Err("inside the workspace or a writable path".into());
+    }
+    let replaceable = |p: &Path| std::fs::metadata(p).map_or(true, |m| m.uid() != 0 || m.mode() & 0o022 != 0);
+    if replaceable(&real) {
+        return Err("the file can be modified by a user other than root".into());
+    }
+    if let Some(dir) = real.ancestors().skip(1).find(|d| replaceable(d)) {
+        return Err(format!("{} can be modified by a user other than root", dir.display()));
+    }
+    Ok(real)
+}
+
+#[cfg(not(unix))]
+fn trusted_bwrap(_path: &Path, _roots: &[PathBuf]) -> Result<PathBuf, String> {
+    Err("bubblewrap is Linux only".into())
+}
+
+/// The first trustworthy `bwrap` among `candidates`; fails closed, like a missing
+/// bwrap, when every one found is untrusted (GRAFT-0134).
+fn pick_bwrap(candidates: impl IntoIterator<Item = PathBuf>, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let mut rejected: Vec<String> = Vec::new();
+    for c in candidates.into_iter().filter(|c| c.is_file()) {
+        match trusted_bwrap(&c, roots) {
+            Ok(real) => return Ok(real),
+            Err(why) => rejected.push(format!("{} ({why})", c.display())),
+        }
+    }
+    if rejected.is_empty() {
+        return Err("bubblewrap (`bwrap`) is not installed; install it or use sandbox = \"none\"".into());
+    }
+    Err(format!(
+        "bubblewrap (`bwrap`) was found only where it could be replaced, so it is not used: {}; \
+         install it system-wide (e.g. /usr/bin/bwrap) or use sandbox = \"none\"",
+        rejected.join("; ")
+    ))
 }
 
 /// Directories kept read-only under every writable root (GRAFT-0133). The same set
@@ -129,10 +188,11 @@ fn seatbelt_profile(ws: &Path, writable: &[String], read_only: &[PathBuf], netwo
 /// `writable`) and, unless `network`, no network access.
 pub fn confined(command: &str, workspace: &Path, writable: &[String], network: bool) -> Result<Command, String> {
     let ws = workspace.canonicalize().map_err(|e| format!("workspace: {e}"))?;
-    let read_only = read_only_paths(&writable_roots(&ws, writable));
+    let roots = writable_roots(&ws, writable);
+    let read_only = read_only_paths(&roots);
     if cfg!(target_os = "linux") {
-        let bwrap = find_in_path("bwrap")
-            .ok_or("bubblewrap (`bwrap`) is not installed; install it or use sandbox = \"none\"")?;
+        // Never a bwrap the sandboxed command (or the user) could swap out (GRAFT-0134).
+        let bwrap = pick_bwrap(bwrap_candidates(), &roots)?;
         // Probe once: user namespaces can be disabled (e.g. some CI kernels / AppArmor).
         let probe = Command::new(&bwrap)
             .args(["--ro-bind", "/", "/", "--dev", "/dev", "--die-with-parent", "true"])
@@ -161,11 +221,13 @@ pub fn confined(command: &str, workspace: &Path, writable: &[String], network: b
     Err("no OS sandbox is supported on this platform (Linux: bubblewrap, macOS: Seatbelt)".into())
 }
 
-/// Check that the OS sandbox can actually run a command here.
-pub fn check(workspace: &Path) -> Result<(), String> {
+/// Check that the OS sandbox can actually run a command here; returns the sandbox
+/// program it uses (shown by `doctor`).
+pub fn check(workspace: &Path) -> Result<String, String> {
     let mut c = confined("true", workspace, &[], false)?;
+    let program = c.get_program().to_string_lossy().to_string();
     let out = c.current_dir(workspace).output().map_err(|e| e.to_string())?;
-    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+    if out.status.success() { Ok(program) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 
 #[cfg(test)]
@@ -305,6 +367,79 @@ mod tests {
             let out = c.current_dir(&ws).output().unwrap();
             assert!(String::from_utf8_lossy(&out.stdout).contains("ok"), "git status must work: {out:?}");
         }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    fn fake_bwrap(dir: &Path, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join("bwrap");
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    }
+
+    // GRAFT-0134, SPEC-0006 AC11: a `bwrap` planted in the workspace and put on
+    // PATH is never used; with nothing else found, the sandbox fails closed.
+    #[cfg(unix)]
+    #[test]
+    fn bwrap_inside_the_workspace_is_rejected() {
+        let ws = temp_ws("bwrap-ws");
+        let fake = fake_bwrap(&ws.join("bin"), 0o755);
+        let roots = writable_roots(&ws, &[]);
+        let why = trusted_bwrap(&fake, &roots).unwrap_err();
+        assert!(why.contains("workspace"), "{why}");
+        let err = pick_bwrap(vec![fake.clone()], &roots).unwrap_err();
+        assert!(err.contains("not used") && err.contains(&fake.display().to_string()), "{err}");
+        // Through a symlinked PATH directory too.
+        let outside = temp_ws("bwrap-ws-link");
+        std::os::unix::fs::symlink(ws.join("bin"), outside.join("bin")).unwrap();
+        let why = trusted_bwrap(&outside.join("bin/bwrap"), &roots).unwrap_err();
+        assert!(why.contains("workspace"), "{why}");
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    // GRAFT-0134, SPEC-0006 AC11: a `bwrap` in a directory a non-root user can
+    // write, or that is itself writable, is rejected.
+    #[cfg(unix)]
+    #[test]
+    fn replaceable_bwrap_is_rejected() {
+        let ws = temp_ws("bwrap-root");
+        let roots = writable_roots(&ws, &[]);
+        let dir = temp_ws("bwrap-userdir");
+        let in_user_dir = fake_bwrap(&dir, 0o755);
+        let why = trusted_bwrap(&in_user_dir, &roots).unwrap_err();
+        assert!(why.contains("can be modified"), "{why}");
+        let writable_file = fake_bwrap(&dir.join("w"), 0o777);
+        let why = trusted_bwrap(&writable_file, &roots).unwrap_err();
+        assert!(why.contains("the file can be modified"), "{why}");
+        assert!(trusted_bwrap(Path::new("bin/bwrap"), &roots).is_err(), "relative PATH entries are skipped");
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // GRAFT-0134: a root-owned system binary is accepted and wins over an untrusted
+    // candidate listed before it; nothing found at all is "not installed".
+    #[cfg(unix)]
+    #[test]
+    fn root_owned_system_binary_is_trusted() {
+        use std::os::unix::fs::MetadataExt;
+        let ws = temp_ws("bwrap-sys");
+        let roots = writable_roots(&ws, &[]);
+        let missing = pick_bwrap(vec![ws.join("nope/bwrap")], &roots).unwrap_err();
+        assert!(missing.contains("not installed"), "{missing}");
+        let system = Path::new("/bin/sh").canonicalize().unwrap();
+        let root_owned =
+            system.ancestors().all(|p| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0));
+        if root_owned {
+            let fake = fake_bwrap(&ws.join("bin"), 0o755);
+            assert_eq!(pick_bwrap(vec![fake, PathBuf::from("/bin/sh")], &roots).unwrap(), system);
+        } else {
+            eprintln!("skipping the positive case: /bin/sh is not root-owned here");
+        }
+        assert_eq!(bwrap_candidates()[..2], [PathBuf::from("/usr/bin/bwrap"), PathBuf::from("/bin/bwrap")]);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

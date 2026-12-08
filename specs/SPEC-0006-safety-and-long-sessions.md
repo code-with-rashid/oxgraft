@@ -2,7 +2,7 @@
 id: SPEC-0006
 title: Sandbox, interrupts, budgets, compaction
 status: implemented
-grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133]
+grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134]
 ---
 
 # SPEC-0006: Safety and long sessions
@@ -43,3 +43,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   and `GEMINI.md`. Ordinary files stay writable and `git status`/`git diff`
   work; `git commit` from a sandboxed command fails. A path listed explicitly
   as writable stays writable. On Linux only paths that exist are protected.
+- **AC11** On Linux, `bwrap` is taken from `/usr/bin/bwrap`, `/bin/bwrap`, then
+  PATH, and a candidate is skipped when it is (through symlinks) inside the
+  workspace or a writable path, or when the file or any directory above it is
+  not owned by root or is group- or world-writable. If no trusted `bwrap` is
+  found, commands are refused as when it is missing, naming the skipped paths.
+  `doctor` shows the sandbox program in use.

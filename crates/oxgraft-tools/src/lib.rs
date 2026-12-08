@@ -20,8 +20,9 @@ pub use repomap::RepoMap;
 pub use search::{Glob, Grep};
 pub use web::WebFetch;
 
-/// Whether the OS sandbox used by `workspace_write` works in this workspace.
-pub fn sandbox_check(workspace: &std::path::Path) -> Result<(), String> {
+/// Whether the OS sandbox used by `workspace_write` works in this workspace; on
+/// success, the sandbox program it runs (for `doctor`).
+pub fn sandbox_check(workspace: &std::path::Path) -> Result<String, String> {
     sandbox::check(workspace)
 }
 

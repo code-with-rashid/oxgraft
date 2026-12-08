@@ -121,7 +121,10 @@ workspace. Inside the workspace, `.git` and per-project agent config
 so a sandboxed command can't plant a git hook or an agent hook that later runs
 outside the sandbox; `git status` and `git diff` work, `git commit` does not
 (commit outside the sandbox). If the sandbox tool is missing, the command is
-refused, not run unconfined. On Windows there is no OS sandbox yet; use `read-only` or
+refused, not run unconfined. On Linux Oxgraft only uses a `bwrap` that a
+non-root user can't replace (`/usr/bin/bwrap` first; never one inside the
+workspace or in a user-writable directory on PATH); `oxgraft doctor` shows
+which one. On Windows there is no OS sandbox yet; use `read-only` or
 `suggest` there, or run inside a container with the `ci` profile.
 
 ## Limits worth knowing

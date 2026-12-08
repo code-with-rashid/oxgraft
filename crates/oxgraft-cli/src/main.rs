@@ -1797,7 +1797,7 @@ fn doctor(common: &Common, live: bool) -> CliResult {
                 line(true, "profile", format!("{} ({src}), sandbox `{}`", tk.profile.name, tk.sandbox.info().id));
                 if tk.sandbox.info().id != "none" {
                     match oxgraft_tools::sandbox_check(&ws) {
-                        Ok(()) => line(true, "sandbox", "OS sandbox works here".into()),
+                        Ok(program) => line(true, "sandbox", format!("OS sandbox works here ({program})")),
                         Err(e) => line(false, "sandbox", format!("{e} (shell commands will be refused)")),
                     }
                 }
