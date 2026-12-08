@@ -344,3 +344,20 @@ fn off_by_default() {
     assert!(expansion_events(&r.events).is_empty());
     assert!(!r.results[0].1.contains("[note"), "{:?}", r.results);
 }
+
+// Review fix C3 (iteration 317, SPEC-0006 AC144): the re-run is the same call,
+// already counted by the loop guard, so it is neither counted nor blocked
+// again: after "no", "no", the third identical call's "yes" runs it.
+#[test]
+fn the_loop_guard_never_blocks_the_rerun() {
+    let d = Dirs::new("loop");
+    let person = Person::new(vec![], vec![Expand::No, Expand::No, Expand::Once]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let c = touch(&d.outside(), "a");
+    let r = run(&d, "allow_all", &person, true, &mut session, &[c.clone(), c.clone(), c]);
+    assert_eq!(person.asked.lock().unwrap().len(), 3);
+    assert!(d.outside().join("a").exists(), "{:?}", r.results[2]);
+    assert!(r.results[2].0 && !r.results[2].1.contains("Blocked"), "{:?}", r.results[2]);
+    assert!(r.results[2].1.contains("for this command only"), "{:?}", r.results[2]);
+}

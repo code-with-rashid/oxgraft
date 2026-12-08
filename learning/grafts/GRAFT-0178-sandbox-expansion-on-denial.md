@@ -134,3 +134,11 @@ firmlink prefixes, so `/System/Volumes/Data/Users/me` passed the home,
 workspace and protected checks (inferred, not run on macOS). Every comparison
 now folds both prefixes on all of its operands (SPEC-0006 AC143). Test:
 `macos_firmlink_forms_are_checked_like_the_plain_ones` (synthetic paths).
+
+## Review fix (iteration 317)
+
+The re-run went through the loop guard as a fourth identical call, so after
+"no", "no", a "yes" to the third attempt was blocked while the result said
+the user had allowed it. The re-run now skips the loop guard (it is the call
+just counted) and every other check still runs (SPEC-0006 AC144). Test:
+`the_loop_guard_never_blocks_the_rerun`.

@@ -557,3 +557,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   homes, protected and already-writable paths): `/System/Volumes/Data/x` and
   `/private/x` are checked as `/x`, so `/System/Volumes/Data/Users/me/.zshrc`
   is refused like `/Users/me/.zshrc`. The grant keeps the path as resolved.
+- **AC144** (review fix 317, amends AC134) The re-run is the call the loop
+  guard just counted, so the loop guard neither blocks it nor counts it
+  again; every other check of AC134 runs. After "no", "no", the third
+  identical call's "yes" runs the command.

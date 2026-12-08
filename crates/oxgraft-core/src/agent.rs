@@ -550,6 +550,9 @@ struct RunState {
     /// Loop-guard keys pushed to `recent` so far, evicted ones included, so a
     /// batch can take back the keys of calls that never ran (review fix 279).
     pushed: usize,
+    /// The next check is for a sandbox expansion's re-run (GRAFT-0178): the
+    /// same call, already counted, so the loop guard is skipped (review fix C3).
+    rerun: bool,
 }
 
 /// Tools that can't change the workspace, so a turn using only these needs no checkpoint.
@@ -1312,6 +1315,7 @@ impl<'a> Agent<'a> {
             user_edited: None,
             found_tools: HashSet::new(),
             pushed: 0,
+            rerun: false,
         };
         // Attached files count as read, so the model can edit them straight away.
         for path in attached {
@@ -2416,8 +2420,12 @@ impl<'a> Agent<'a> {
             "[The sandbox refused `{denied}`. The user allowed re-running the command with the sandbox expanded \
              ({described}) {scope}. Result of the re-run:]\n"
         );
-        // Every check again: loop guard, hooks, rules, risk rails, prompts.
-        let mut output = match self.prepare_call(session, state, id, name, input, emit) {
+        // Every check again (hooks, rules, risk rails, prompts) but the loop
+        // guard, which already counted this call (review fix C3).
+        state.rerun = true;
+        let prepared = self.prepare_call(session, state, id, name, input, emit);
+        state.rerun = false;
+        let mut output = match prepared {
             Prepared::Done(output) => output,
             Prepared::Run(ready) => {
                 let widened = Expanded::new(self.toolkit.sandbox.as_ref(), grants);
@@ -2608,9 +2616,12 @@ impl<'a> Agent<'a> {
         emit: &mut dyn FnMut(&Event),
     ) -> Result<(Option<PathBuf>, String), ToolOutput> {
         // Loop guard (SPEC-0003 AC2): block a 4th identical consecutive call.
+        // A sandbox expansion's re-run is the call just checked, so it is
+        // neither blocked nor counted again (review fix C3, SPEC-0006 AC144).
+        let rerun = std::mem::take(&mut state.rerun);
         let key = (name.to_string(), input.clone());
         let repeats = state.recent.iter().rev().take_while(|k| **k == key).count();
-        if repeats >= LOOP_LIMIT {
+        if !rerun && repeats >= LOOP_LIMIT {
             emit(&Event::Warning { message: format!("blocked repeated `{name}` call (loop guard)") });
             return Err(ToolOutput::failed(
                 ToolErrorKind::LoopGuard,
@@ -2624,7 +2635,8 @@ impl<'a> Agent<'a> {
         // Polling a background command (`sleep`, then `bash_output`) repeats by
         // design while its output changes, so such cycles are not loops.
         if let Some(period) = repeating_cycle(&state.recent, &key).filter(|&p| {
-            key.0 != "bash_output"
+            !rerun
+                && key.0 != "bash_output"
                 && !state.recent[state.recent.len() + 1 - p..].iter().any(|(tool, _)| tool == "bash_output")
         }) {
             let start = state.recent.len() + 1 - period;
@@ -2641,10 +2653,12 @@ impl<'a> Agent<'a> {
                 ),
             ));
         }
-        state.recent.push(key);
-        state.pushed += 1;
-        if state.recent.len() > RECENT_CALLS {
-            state.recent.remove(0);
+        if !rerun {
+            state.recent.push(key);
+            state.pushed += 1;
+            if state.recent.len() > RECENT_CALLS {
+                state.recent.remove(0);
+            }
         }
 
         let input_json = input.to_string();
@@ -2828,7 +2842,7 @@ impl<'a> Agent<'a> {
                         emit(&resolved(id, "edited", "user"));
                         // The model's own call never ran: only the edited one counts
                         // for the loop guard.
-                        if state.recent.last() == Some(&(name.to_string(), input.clone())) {
+                        if !rerun && state.recent.last() == Some(&(name.to_string(), input.clone())) {
                             state.recent.pop();
                         }
                         state.user_edited = Some(edited.clone());
