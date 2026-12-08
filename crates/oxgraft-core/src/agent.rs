@@ -296,6 +296,8 @@ fn command_prefix(part: &str) -> Option<String> {
 }
 
 /// Private re-asks for malformed tool calls per turn (GRAFT-0044).
+/// Ceiling when raising `max_tokens` after a reasoning-only reply (GRAFT-0138).
+const MAX_RAISED_TOKENS: u32 = 64_000;
 const MAX_REQUERIES: u32 = 2;
 
 /// Tool calls in `reply` that cannot run at all: unknown tool, input that is not a
@@ -621,6 +623,8 @@ impl<'a> Agent<'a> {
         let mut consecutive_errors = 0u32;
         let mut final_text = String::new();
         let mut overflow_retried = false;
+        let mut max_tokens = self.config.max_tokens;
+        let mut raised_budget = false;
         let mut failed_compactions = 0u32;
         let mut back_to_back = 0u32;
         let mut last_compaction: Option<u32> = None;
@@ -651,7 +655,7 @@ impl<'a> Agent<'a> {
                 system: system.clone(),
                 messages: crate::context::view(&session.messages, &session.elided_outputs),
                 tools: specs.clone(),
-                max_tokens: self.config.max_tokens,
+                max_tokens,
             };
             let completion = if self.config.stream {
                 // Both closures need `emit`; route retries through a cell (ADR 0007).
@@ -785,6 +789,25 @@ impl<'a> Agent<'a> {
             }
 
             if calls.is_empty() {
+                // Reasoning used the whole output budget and nothing visible came out
+                // (GRAFT-0138, after goose): continuing at the same limit hits the same
+                // wall, so raise the limit once (doubled, at most 64k tokens).
+                if completion.stop == StopReason::MaxTokens
+                    && !raised_budget
+                    && session.messages.last().is_some_and(|m| m.text().trim().is_empty())
+                {
+                    raised_budget = true;
+                    max_tokens = max_tokens.saturating_mul(2).min(MAX_RAISED_TOKENS).max(max_tokens);
+                    emit(&Event::Warning {
+                        message: format!(
+                            "the model used its whole output budget before answering; retrying with max_tokens {max_tokens}"
+                        ),
+                    });
+                    session.messages.push(Message::user(
+                        "Your previous reply used the whole output limit before any answer. Think more briefly and answer.",
+                    ));
+                    continue;
+                }
                 if completion.stop == StopReason::MaxTokens && continuations < MAX_CONTINUATIONS {
                     continuations += 1;
                     emit(&Event::Warning { message: "output hit max_tokens; asking the model to continue".into() });

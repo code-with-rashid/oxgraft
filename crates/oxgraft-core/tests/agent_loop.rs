@@ -1136,3 +1136,24 @@ fn truncated_summaries_are_rejected_and_thrashing_stops() {
         "{status:?}"
     );
 }
+
+// GRAFT-0138: a reply cut off at max_tokens with nothing visible (reasoning used
+// the budget) is retried once with a larger limit, not "continued" at the same one.
+#[test]
+fn reasoning_only_cutoffs_raise_the_output_limit_once() {
+    let ws = Ws::new("budget");
+    let (status, events, _) = run_with(
+        &ws,
+        json!({"turns": [
+            {"text": "", "stop": "max_tokens"},
+            {"text": "the answer"}
+        ]}),
+        |c| c.max_tokens = 1_000,
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("max_tokens 2000"))),
+        "{events:?}"
+    );
+}
