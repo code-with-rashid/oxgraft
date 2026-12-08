@@ -14,7 +14,13 @@ fn secret_name(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     ["_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_ACCESS_KEY", "_SECRET_KEY"].iter().any(|s| n.ends_with(s))
         || n == "API_KEY"
+        // Cloud credentials whose names don't end in a secret suffix (GRAFT-0182).
+        || CLOUD_SECRETS.contains(&n.as_str())
 }
+
+/// AWS's secret parts (the access key id is an identifier, not a secret) and
+/// the Bedrock API key, whose name ends in `_BEDROCK`.
+const CLOUD_SECRETS: &[&str] = &["AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK"];
 
 /// Secret values from `vars` (the process environment) and the MCP servers'
 /// configured environment and HTTP headers.
@@ -82,5 +88,22 @@ mod tests {
         assert!(found.contains(&"abcdefgh12345678".to_string()), "{found:?}");
         assert!(!found.contains(&"production".to_string()), "{found:?}");
         assert!(!found.contains(&"Bearer".to_string()), "{found:?}");
+    }
+
+    // GRAFT-0182, SPEC-0001 AC67: the AWS secret key, session token and
+    // Bedrock API key are masked; the access key id and region are not secrets.
+    #[test]
+    fn aws_credentials_are_secrets() {
+        let found = values(
+            vars(&[
+                ("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE"),
+                ("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+                ("AWS_SESSION_TOKEN", "FwoGZXIvYXdzEXAMPLE"),
+                ("AWS_BEARER_TOKEN_BEDROCK", "ABSKbedrockkey"),
+                ("AWS_REGION", "us-east-1"),
+            ]),
+            &BTreeMap::new(),
+        );
+        assert_eq!(found, ["wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "FwoGZXIvYXdzEXAMPLE", "ABSKbedrockkey"]);
     }
 }

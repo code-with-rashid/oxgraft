@@ -29,6 +29,18 @@ pub(crate) fn post_json(
     body: &Value,
     timeout: Duration,
 ) -> Result<Value, ProviderError> {
+    post_json_bytes(provider, url, headers, &serialize(body), timeout)
+}
+
+/// [`post_json`] with the body already serialized: signed requests (Bedrock,
+/// GRAFT-0182) must send exactly the bytes they signed.
+pub(crate) fn post_json_bytes(
+    provider: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Value, ProviderError> {
     send(provider, url, headers, body, timeout, false)?
         .into_json::<Value>()
         .map_err(|e| ProviderError::new(provider, ErrorKind::Protocol, format!("response was not valid JSON: {e}")))
@@ -44,8 +56,49 @@ pub(crate) fn post_sse(
     timeout: Duration,
     on_event: &mut dyn FnMut(&str, &str) -> Result<(), ProviderError>,
 ) -> Result<(), ProviderError> {
-    let response = send(provider, url, headers, body, timeout, true)?;
+    let response = send(provider, url, headers, &serialize(body), timeout, true)?;
     read_sse(provider, std::io::BufReader::new(response.into_reader()), on_event)
+}
+
+/// POST `body` and return the response body as a reader with the streaming
+/// (idle) timeouts, for binary streams such as AWS event-stream (GRAFT-0182).
+/// Errors before the body starts are classified as for every request.
+pub(crate) fn post_stream(
+    provider: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+) -> Result<Box<dyn std::io::Read + Send + Sync + 'static>, ProviderError> {
+    Ok(send(provider, url, headers, body, Duration::ZERO, true)?.into_reader())
+}
+
+fn serialize(body: &Value) -> Vec<u8> {
+    serde_json::to_vec(body).unwrap_or_default()
+}
+
+/// A read error on a stream, as the provider error core expects: a timeout is
+/// a stall (retried once, GRAFT-0137), anything else an interrupted stream.
+pub(crate) fn stream_io_error(provider: &str, e: &std::io::Error) -> ProviderError {
+    let message = if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+        format!("{STALLED}: no data for {} s", STREAM_IDLE_TIMEOUT.as_secs())
+    } else {
+        format!("stream interrupted: {e}")
+    };
+    ProviderError::new(provider, ErrorKind::Transient, message)
+}
+
+/// When a stream started now must end (`OXGRAFT_STREAM_MAX_SECS`, GRAFT-0137).
+pub(crate) fn stream_deadline() -> std::time::Instant {
+    std::time::Instant::now() + stream_max_lifetime()
+}
+
+/// The error for a stream still running past its deadline.
+pub(crate) fn stream_too_long(provider: &str) -> ProviderError {
+    ProviderError::new(
+        provider,
+        ErrorKind::Transient,
+        format!("{STALLED}: still streaming after {} s (OXGRAFT_STREAM_MAX_SECS)", stream_max_lifetime().as_secs()),
+    )
 }
 
 /// Parse server-sent events from `reader` (one `event:` and `data:` lines per event,
@@ -55,7 +108,7 @@ pub(crate) fn read_sse(
     reader: impl std::io::BufRead,
     on_event: &mut dyn FnMut(&str, &str) -> Result<(), ProviderError>,
 ) -> Result<(), ProviderError> {
-    read_sse_until(provider, reader, std::time::Instant::now() + stream_max_lifetime(), on_event)
+    read_sse_until(provider, reader, stream_deadline(), on_event)
 }
 
 fn read_sse_until(
@@ -66,23 +119,9 @@ fn read_sse_until(
 ) -> Result<(), ProviderError> {
     let (mut event, mut data) = (String::new(), String::new());
     for line in reader.lines() {
-        let line = line.map_err(|e| {
-            let message = if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
-                format!("{STALLED}: no data for {} s", STREAM_IDLE_TIMEOUT.as_secs())
-            } else {
-                format!("stream interrupted: {e}")
-            };
-            ProviderError::new(provider, ErrorKind::Transient, message)
-        })?;
+        let line = line.map_err(|e| stream_io_error(provider, &e))?;
         if std::time::Instant::now() > deadline {
-            return Err(ProviderError::new(
-                provider,
-                ErrorKind::Transient,
-                format!(
-                    "{STALLED}: still streaming after {} s (OXGRAFT_STREAM_MAX_SECS)",
-                    stream_max_lifetime().as_secs()
-                ),
-            ));
+            return Err(stream_too_long(provider));
         }
         let line = line.strip_suffix('\r').unwrap_or(&line);
         if line.is_empty() {
@@ -110,7 +149,7 @@ fn send(
     provider: &str,
     url: &str,
     headers: &[(&str, String)],
-    body: &Value,
+    body: &[u8],
     timeout: Duration,
     streaming: bool,
 ) -> Result<ureq::Response, ProviderError> {
@@ -126,7 +165,10 @@ fn send(
     for (name, value) in headers {
         request = request.set(name, value);
     }
-    match request.send_json(body) {
+    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+        request = request.set("content-type", "application/json");
+    }
+    match request.send_bytes(body) {
         Ok(response) => Ok(response),
         Err(ureq::Error::Status(code, response)) => {
             let header_retry_ms = response.header("retry-after").and_then(|v| retry_after_ms(v, now_secs()));
@@ -283,7 +325,7 @@ pub(crate) fn classify(status: u16) -> ErrorKind {
 /// Pull a human-readable message out of common error body shapes.
 pub(crate) fn error_message(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
-        for ptr in ["/error/message", "/message", "/error", "/detail"] {
+        for ptr in ["/error/message", "/message", "/Message", "/error", "/detail"] {
             if let Some(s) = v.pointer(ptr).and_then(Value::as_str) {
                 return s.to_string();
             }

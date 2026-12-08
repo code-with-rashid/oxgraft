@@ -278,9 +278,21 @@ pub fn models() {
         "ANTHROPIC_API_KEY",
         oxgraft_providers::anthropic::DEFAULT_MODEL
     );
+    println!(
+        "{:<12} {:<34} {:<26} {}",
+        "bedrock",
+        "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+        "AWS_ACCESS_KEY_ID (*)",
+        oxgraft_providers::bedrock::EXAMPLE
+    );
     for p in oxgraft_providers::openai::PRESETS {
         println!("{:<12} {:<34} {:<26} {}", p.id, p.base_env, p.key_env.unwrap_or("(none, local)"), p.example);
     }
+    println!(
+        "\n(*) bedrock: AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (+ AWS_SESSION_TOKEN), or a Bedrock API key in \
+         AWS_BEARER_TOKEN_BEDROCK; region from AWS_REGION. Profiles and SSO: export them first with \
+         `eval \"$(aws configure export-credentials --format env)\"`."
+    );
     println!("{:<12} {:<34} {:<26} mock:tests/fixtures/hello.json", "mock", "-", "-");
     println!("\nShort names:");
     for (alias, full) in oxgraft_providers::ALIASES {

@@ -80,7 +80,7 @@ impl Anthropic {
         let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
-            "messages": messages_json(req),
+            "messages": messages_json(req, ID),
             // Automatic prompt caching: the agent loop resends a growing, append-only
             // prefix every turn, which is exactly what caching rewards.
             "cache_control": {"type": "ephemeral"},
@@ -141,7 +141,95 @@ fn image_json(media_type: &str, data: &str) -> Value {
     json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
 }
 
-fn messages_json(req: &CompletionRequest) -> Vec<Value> {
+/// Claude on another platform (Bedrock, Vertex AI) takes the same Messages
+/// body with these differences (GRAFT-0182, GRAFT-0183): the model goes in the
+/// URL, not the body; `anthropic_version` names the platform's API version;
+/// and prompt caching uses explicit `cache_control` breakpoints (on the
+/// system prompt, or the last tool when there is none, and on the last
+/// message's last block) rather than the first-party top-level field. Server-side
+/// fallbacks are first-party only and never sent. Opaque blocks (thinking) are
+/// those tagged with `provider`, so they go back only to the platform that
+/// produced them.
+pub(crate) fn platform_body(
+    req: &CompletionRequest,
+    provider: &str,
+    anthropic_version: &str,
+    thinking: bool,
+    effort: Option<&str>,
+) -> Value {
+    let ephemeral = json!({"type": "ephemeral"});
+    let mut messages = messages_json(req, provider);
+    if let Some(block) = messages
+        .last_mut()
+        .and_then(|m| m["content"].as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+        .filter(|b| matches!(b["type"].as_str(), Some("text" | "image" | "tool_use" | "tool_result")))
+    {
+        block["cache_control"] = ephemeral.clone();
+    }
+    let mut body = json!({
+        "anthropic_version": anthropic_version,
+        "max_tokens": req.max_tokens,
+        "messages": messages,
+    });
+    if !req.system.is_empty() {
+        body["system"] = json!([{"type": "text", "text": req.system, "cache_control": ephemeral}]);
+    }
+    if !req.tools.is_empty() {
+        let mut tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.input_schema}))
+            .collect();
+        if req.system.is_empty()
+            && let Some(last) = tools.last_mut()
+        {
+            last["cache_control"] = ephemeral;
+        }
+        body["tools"] = Value::Array(tools);
+    }
+    if let Some(effort) = effort {
+        body["output_config"] = json!({ "effort": effort });
+    }
+    if thinking && supports_adaptive_thinking(&base_model_id(&req.model)) {
+        body["thinking"] = json!({"type": "adaptive"});
+    }
+    body
+}
+
+/// The Claude model name inside a platform model id, so model checks
+/// (adaptive thinking, images) work on it: Bedrock's
+/// `us.anthropic.claude-sonnet-4-5-20250929-v1:0` (and inference profile ARNs
+/// ending in such an id) and Vertex's `claude-sonnet-4-5@20250929` both give
+/// `claude-sonnet-4-5`. An id with no Claude name in it (an application
+/// inference profile ARN) comes back as it is.
+pub fn base_model_id(model: &str) -> String {
+    let mut id = model.rsplit('/').next().unwrap_or(model);
+    if let Some(at) = id.find("anthropic.") {
+        id = &id[at + "anthropic.".len()..];
+    }
+    id = id.split('@').next().unwrap_or(id);
+    if let Some((head, tail)) = id.rsplit_once(':')
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        id = head;
+    }
+    if let Some((head, tail)) = id.rsplit_once("-v")
+        && !tail.is_empty()
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        id = head;
+    }
+    if let Some((head, tail)) = id.rsplit_once('-')
+        && tail.len() == 8
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        id = head;
+    }
+    id.to_string()
+}
+
+fn messages_json(req: &CompletionRequest, provider: &str) -> Vec<Value> {
     req.messages
         .iter()
         .map(|m| {
@@ -179,7 +267,7 @@ fn messages_json(req: &CompletionRequest) -> Vec<Value> {
                     }
                     // Native image block with a base64 source (ADR 0014, GRAFT-0177).
                     Block::Image { media_type, data } => Some(image_json(media_type, data)),
-                    Block::Opaque { provider, raw } if provider == ID => Some(raw.clone()),
+                    Block::Opaque { provider: from, raw } if from == provider => Some(raw.clone()),
                     Block::Opaque { .. } => None,
                 })
                 .collect();
@@ -196,10 +284,16 @@ fn messages_json(req: &CompletionRequest) -> Vec<Value> {
 }
 
 pub fn parse_response(v: &Value) -> Result<Completion, ProviderError> {
+    parse_response_as(v, ID)
+}
+
+/// [`parse_response`] for a platform serving the same format (Bedrock,
+/// Vertex): errors name `provider` and opaque blocks are tagged with it.
+pub fn parse_response_as(v: &Value, provider: &str) -> Result<Completion, ProviderError> {
     let blocks = v
         .get("content")
         .and_then(Value::as_array)
-        .ok_or_else(|| ProviderError::new(ID, ErrorKind::Protocol, "response has no content array"))?;
+        .ok_or_else(|| ProviderError::new(provider, ErrorKind::Protocol, "response has no content array"))?;
     let mut content = Vec::with_capacity(blocks.len());
     for b in blocks {
         match b.get("type").and_then(Value::as_str) {
@@ -211,7 +305,7 @@ pub fn parse_response(v: &Value) -> Result<Completion, ProviderError> {
             }),
             // thinking, redacted_thinking, fallback, server tool blocks, future types:
             // keep verbatim so they can be sent back unchanged (append-only history).
-            _ => content.push(Block::Opaque { provider: ID.into(), raw: b.clone() }),
+            _ => content.push(Block::Opaque { provider: provider.into(), raw: b.clone() }),
         }
     }
     let stop = match v.get("stop_reason").and_then(Value::as_str) {
@@ -235,19 +329,32 @@ pub fn parse_response(v: &Value) -> Result<Completion, ProviderError> {
 
 /// Rebuilds a Messages API response from its stream events (ADR 0007), so the
 /// streaming path ends in the same `parse_response` as the blocking one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StreamState {
+    provider: &'static str,
     message: Value,
     blocks: Vec<Value>,
     partial_json: Vec<String>,
     done: bool,
 }
 
+impl Default for StreamState {
+    fn default() -> Self {
+        Self::for_provider(ID)
+    }
+}
+
 impl StreamState {
+    /// A stream from `provider` (a platform serving the Messages format):
+    /// errors name it and opaque blocks are tagged with it.
+    pub fn for_provider(provider: &'static str) -> Self {
+        Self { provider, message: Value::Null, blocks: Vec::new(), partial_json: Vec::new(), done: false }
+    }
+
     /// Apply one event's `data` JSON; `on_text` gets text deltas.
     pub fn apply(&mut self, data: &str, on_text: &mut dyn FnMut(&str)) -> Result<(), ProviderError> {
         let v: Value = serde_json::from_str(data)
-            .map_err(|e| ProviderError::new(ID, ErrorKind::Protocol, format!("bad stream event: {e}")))?;
+            .map_err(|e| ProviderError::new(self.provider, ErrorKind::Protocol, format!("bad stream event: {e}")))?;
         let index = v.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
         match v.get("type").and_then(Value::as_str) {
             Some("message_start") => self.message = v["message"].clone(),
@@ -260,7 +367,11 @@ impl StreamState {
             }
             Some("content_block_delta") => {
                 let Some(block) = self.blocks.get_mut(index) else {
-                    return Err(ProviderError::new(ID, ErrorKind::Protocol, "delta for a block that never started"));
+                    return Err(ProviderError::new(
+                        self.provider,
+                        ErrorKind::Protocol,
+                        "delta for a block that never started",
+                    ));
                 };
                 let delta = &v["delta"];
                 let append = |block: &mut Value, key: &str, piece: &str| {
@@ -322,7 +433,7 @@ impl StreamState {
                     _ => ErrorKind::BadRequest,
                 };
                 let message = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("stream error");
-                return Err(ProviderError::new(ID, kind, format!("stream error: {message}")));
+                return Err(ProviderError::new(self.provider, kind, format!("stream error: {message}")));
             }
             _ => {} // ping and future event types
         }
@@ -332,10 +443,10 @@ impl StreamState {
     /// The completed response, or a transient error if the stream ended early.
     pub fn finish(mut self) -> Result<Completion, ProviderError> {
         if !self.done {
-            return Err(ProviderError::new(ID, ErrorKind::Transient, "stream ended before message_stop"));
+            return Err(ProviderError::new(self.provider, ErrorKind::Transient, "stream ended before message_stop"));
         }
         self.message["content"] = Value::Array(self.blocks.into_iter().filter(|b| !b.is_null()).collect());
-        parse_response(&self.message)
+        parse_response_as(&self.message, self.provider)
     }
 }
 

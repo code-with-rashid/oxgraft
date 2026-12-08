@@ -1,11 +1,15 @@
 //! Model providers (SPEC-0001). Pick one with a model string:
 //! `anthropic/claude-opus-5-5`, `openai/<model>`, `ollama/<model>`,
-//! `openrouter/<vendor>/<model>`, `mock:<script.json>`, ...
+//! `openrouter/<vendor>/<model>`, `bedrock/<bedrock model id>`, `mock:<script.json>`, ...
 
 pub mod anthropic;
+pub mod bedrock;
+mod crypto;
+pub mod eventstream;
 mod http;
 pub mod mock;
 pub mod openai;
+pub mod sigv4;
 
 use oxgraft_seams::{ErrorKind, Provider, ProviderError};
 
@@ -32,6 +36,12 @@ pub fn parse_model(spec: &str) -> Result<ModelRef, ProviderError> {
     if let Some(path) = spec.strip_prefix("mock:") {
         return Ok(ModelRef { provider: mock::ID.into(), model: path.into() });
     }
+    // `bedrock:<id>` is accepted as well as `bedrock/<id>` (GRAFT-0182).
+    for platform in PLATFORMS {
+        if let Some(model) = spec.strip_prefix(platform).and_then(|rest| rest.strip_prefix(':')) {
+            return parse_model(&format!("{platform}/{model}"));
+        }
+    }
     if let Some((_, full)) = ALIASES.iter().find(|(alias, _)| alias.eq_ignore_ascii_case(spec)) {
         return parse_model(full);
     }
@@ -49,7 +59,8 @@ pub fn parse_model(spec: &str) -> Result<ModelRef, ProviderError> {
     if model.is_empty() {
         return Err(ProviderError::new("oxgraft", ErrorKind::Config, format!("model `{spec}` has no model name")));
     }
-    if provider != anthropic::ID && !openai::PRESETS.iter().any(|p| p.id == provider) {
+    if provider != anthropic::ID && !PLATFORMS.contains(&provider) && !openai::PRESETS.iter().any(|p| p.id == provider)
+    {
         return Err(ProviderError::new(
             "oxgraft",
             ErrorKind::Config,
@@ -59,8 +70,12 @@ pub fn parse_model(spec: &str) -> Result<ModelRef, ProviderError> {
     Ok(ModelRef { provider: provider.into(), model: model.into() })
 }
 
+/// Cloud platforms serving Claude in the Anthropic Messages format.
+const PLATFORMS: &[&str] = &[bedrock::ID];
+
 pub fn known_providers() -> Vec<&'static str> {
     let mut ids = vec![anthropic::ID];
+    ids.extend(PLATFORMS);
     ids.extend(openai::PRESETS.iter().map(|p| p.id));
     ids.push("mock:<script.json>");
     ids
@@ -84,6 +99,9 @@ pub fn build(model: &ModelRef, options: &Options) -> Result<Box<dyn Provider>, P
         return Ok(Box::new(
             anthropic::Anthropic::from_env(options.effort.clone())?.with_thinking(!options.no_thinking),
         ));
+    }
+    if model.provider == bedrock::ID {
+        return Ok(Box::new(bedrock::Bedrock::from_env(options.effort.clone())?.with_thinking(!options.no_thinking)));
     }
     let preset = openai::PRESETS.iter().find(|p| p.id == model.provider).copied().ok_or_else(|| {
         ProviderError::new("oxgraft", ErrorKind::Config, format!("unknown provider {}", model.provider))
@@ -114,5 +132,19 @@ mod tests {
         );
         assert_eq!(parse_model(" Opus ").unwrap().model, "claude-opus-5-5");
         assert!(parse_model("openai/").is_err());
+    }
+
+    // GRAFT-0182, SPEC-0001 AC60: Bedrock model strings, `/` or `:` form; the
+    // model id keeps its own `:` and `/` (inference profile ARNs).
+    #[test]
+    fn parses_bedrock_model_strings() {
+        let id = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+        for spec in [format!("bedrock/{id}"), format!("bedrock:{id}")] {
+            assert_eq!(parse_model(&spec).unwrap(), ModelRef { provider: "bedrock".into(), model: id.into() });
+        }
+        let arn = "arn:aws:bedrock:us-east-1:1:inference-profile/us.anthropic.claude-opus-4-6-v1";
+        assert_eq!(parse_model(&format!("bedrock/{arn}")).unwrap().model, arn);
+        assert!(parse_model("bedrock:").is_err());
+        assert!(known_providers().contains(&"bedrock"));
     }
 }

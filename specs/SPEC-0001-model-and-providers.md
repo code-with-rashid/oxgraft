@@ -2,7 +2,7 @@
 id: SPEC-0001
 title: Conversation model and providers
 status: implemented
-grafts: [GRAFT-0045, GRAFT-0146, GRAFT-0156, GRAFT-0177]
+grafts: [GRAFT-0045, GRAFT-0146, GRAFT-0156, GRAFT-0177, GRAFT-0182]
 ---
 
 # SPEC-0001: Conversation model and providers
@@ -28,6 +28,9 @@ provider-neutral conversation model and a small `Provider` trait.
   - `openai`-compatible Chat Completions, with presets for OpenAI,
     OpenRouter, DeepSeek, Groq, Gemini (OpenAI endpoint), xAI, Ollama,
     LM Studio, and any custom base URL.
+  - `bedrock`: Claude through Amazon Bedrock Runtime (`InvokeModel`,
+    `InvokeModelWithResponseStream`), the Anthropic body with
+    `anthropic_version: "bedrock-2023-05-31"`, SigV4-signed in-crate.
   - `mock`: scripted responses from a JSON file, for deterministic tests.
 - Model strings are `provider/model` (e.g. `anthropic/claude-opus-5-5`,
   `ollama/qwen3`), or `mock:<path>`.
@@ -145,3 +148,51 @@ provider-neutral conversation model and a small `Provider` trait.
 - **AC59** Sessions save a tool result's images (the field is left out when
   empty, so sessions saved earlier load unchanged), and a resumed session sends
   them again.
+- **AC60** `bedrock/<model id>` (or `bedrock:<model id>`) selects Claude on
+  Amazon Bedrock (GRAFT-0182); the id is a Bedrock model id
+  (`anthropic.claude-…-v1:0`), a cross-region inference profile
+  (`us.anthropic.…`, `global.anthropic.…`) or an inference profile ARN, and
+  goes in the URL path encoded once (`:` → `%3A`, `/` → `%2F`). Model checks
+  (adaptive thinking, images) use the Claude name inside the id
+  (`claude-sonnet-4-5`); an id without one (an application inference profile)
+  gets neither. Bedrock is never the default model.
+- **AC61** Requests are signed with AWS Signature Version 4 (service
+  `bedrock`) from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, if set,
+  `AWS_SESSION_TOKEN` (sent as `x-amz-security-token`), in the region from
+  `AWS_REGION`, else `AWS_DEFAULT_REGION`; the signature covers
+  `content-type`, `host`, `x-amz-date` (and the token) and the exact body
+  bytes sent, and the signer reproduces AWS's published examples.
+- **AC62** The body is the Anthropic Messages body without `model` or
+  `stream`, with `anthropic_version: "bedrock-2023-05-31"`; prompt caching
+  uses explicit `cache_control` breakpoints (system prompt, or the last tool
+  when there is none, and the last message's last block); adaptive thinking,
+  `effort` and images pass through as for Anthropic; server-side fallbacks are
+  never sent. Thinking blocks are tagged `bedrock` and go back only to Bedrock.
+- **AC63** Streaming reads AWS event-stream framing (prelude and message
+  CRC-32 checked, string headers parsed, others skipped); each `chunk` event's
+  base64 `bytes` is an Anthropic stream event, so the completion equals the
+  blocking one. A stream cut inside a frame, or ending before `message_stop`,
+  is a transient error; a CRC mismatch is a protocol error.
+- **AC64** Errors keep the shared mapping: 401/403 (bad signature, expired
+  token, no model access) are auth errors and not retried; 408, 429
+  (throttling) and 5xx are retried, honouring `Retry-After`; other 400s
+  (validation, service quota) fail fast. Exceptions inside the stream map the
+  same way (`throttlingException`, `modelStreamErrorException`,
+  `serviceUnavailableException`, `internalServerException`,
+  `modelTimeoutException` retried; `accessDeniedException` auth; others fail).
+- **AC65** `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key), when set, is used
+  instead of SigV4 and sent as `Authorization: Bearer`.
+- **AC66** Missing credentials or region are a configuration error naming the
+  variables; profiles, SSO and instance roles are not read, and the error says
+  to export them with `aws configure export-credentials --format env`. An auth
+  failure says what to check (keys, session token expiry, region, clock, model
+  access). No error message or `Debug` output contains a secret.
+- **AC67** Tool-output secret masking (GRAFT-0145) covers
+  `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_BEARER_TOKEN_BEDROCK`;
+  the access key id and region are not treated as secrets.
+- **AC68** `ANTHROPIC_BEDROCK_BASE_URL` or `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`
+  replaces the endpoint (`https://bedrock-runtime.<region>.amazonaws.com`);
+  it must be http(s), and a path prefix is kept and signed. A region that is
+  not a region name (letters, digits, `-`) is refused before any request.
+- **AC69** `oxgraft models` lists `bedrock` with its variables, and
+  `oxgraft doctor` checks its credentials like any provider's.

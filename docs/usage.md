@@ -22,6 +22,7 @@ Model strings are `provider/model`. Credentials come from environment variables.
 | Provider | Example | Key |
 |---|---|---|
 | Anthropic | `anthropic/claude-opus-5-5` (default when the key is set) | `ANTHROPIC_API_KEY` |
+| Claude on Amazon Bedrock | `bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0` | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`, or `AWS_BEARER_TOKEN_BEDROCK`; `AWS_REGION` |
 | OpenAI | `openai/<model>` | `OPENAI_API_KEY` |
 | OpenRouter | `openrouter/<vendor>/<model>` | `OPENROUTER_API_KEY` |
 | DeepSeek, Groq, Gemini, xAI, Mistral | `deepseek/<model>`, `groq/<model>`, … | `<PROVIDER>_API_KEY` |
@@ -32,6 +33,38 @@ Model strings are `provider/model`. Credentials come from environment variables.
 
 Short names work for Anthropic's current models: `--model opus`, `sonnet`,
 `haiku` or `fable` (see `oxgraft models`).
+
+### Claude on Amazon Bedrock
+
+`--model bedrock/<model id>` (or `bedrock:<model id>`) sends requests to
+Bedrock Runtime in your AWS account. The model id is whatever Bedrock calls
+the model: a model id such as `anthropic.claude-opus-4-6-v1`, a cross-region
+inference profile such as `us.anthropic.claude-sonnet-4-5-20250929-v1:0` or
+`global.anthropic.…`, or an inference profile ARN. Enable the model in the
+Bedrock console first.
+
+```sh
+export AWS_REGION=us-east-1
+export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…   # plus AWS_SESSION_TOKEN for temporary credentials
+oxgraft run --model bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0 "…"
+```
+
+- Credentials come only from the environment: the access key pair (and
+  session token), or a Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK`, which
+  wins when set. Oxgraft signs requests itself (SigV4, no AWS SDK) and does
+  not read `~/.aws/config` profiles, SSO or instance roles; with those, export
+  the current credentials first:
+  `eval "$(aws configure export-credentials --format env)"`.
+- The region is `AWS_REGION`, else `AWS_DEFAULT_REGION`. A gateway or VPC
+  endpoint goes in `ANTHROPIC_BEDROCK_BASE_URL` (or
+  `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`).
+- Streaming, tools, images, prompt caching and adaptive thinking work as with
+  `anthropic/`, for the models Bedrock offers them on. Thinking and effort
+  follow the Claude model named inside the id; an application inference
+  profile ARN hides the model, so neither is sent and images are refused.
+- Throttling (429) and service errors (5xx) are retried; a bad signature or
+  expired token (403) is not, and the error says what to check. The secret key,
+  session token and Bedrock API key are masked in tool output.
 
 ### Local models (Ollama, LM Studio)
 
