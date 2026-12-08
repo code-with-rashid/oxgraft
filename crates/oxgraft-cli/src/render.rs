@@ -9,7 +9,9 @@ pub struct Human {
     streaming: bool,
     /// Show the live "thinking" line, and how (GRAFT-0180); `None` off a terminal.
     indicator: Option<crate::indicator::Style>,
-    /// When the current model request started, so a retry keeps counting.
+    /// When the current model request started, while it has produced no text
+    /// or tool call yet: a notice printed meanwhile (a retry, a warning such as
+    /// elided tool outputs) restarts the line, still counting from here.
     turn_since: Option<std::time::Instant>,
 }
 
@@ -108,7 +110,6 @@ impl Human {
     }
 
     pub fn event(&mut self, event: &Event) {
-        use std::io::Write;
         // Erase the "thinking" line before anything else is printed (GRAFT-0080, GRAFT-0180).
         if self.indicator.is_some() {
             crate::indicator::clear();
@@ -121,6 +122,29 @@ impl Human {
             }
             return;
         }
+        // The model answered (or the run ended): no longer waiting.
+        if matches!(
+            event,
+            Event::TextDelta { .. }
+                | Event::Message { .. }
+                | Event::ToolCall { .. }
+                | Event::ToolResult { .. }
+                | Event::ApprovalRequested { .. }
+                | Event::SessionFinished { .. }
+        ) {
+            self.turn_since = None;
+        }
+        self.print(event);
+        // Anything else printed while the request is still waiting (a retry, a
+        // warning before the request) erased the line: draw it again, counting
+        // from the request's start (SPEC-0004 AC44).
+        if let (Some(style), Some(since)) = (self.indicator, self.turn_since) {
+            crate::indicator::start(style, since);
+        }
+    }
+
+    fn print(&mut self, event: &Event) {
+        use std::io::Write;
         if self.streaming && !matches!(event, Event::TextDelta { .. }) {
             // End the streamed line before anything else is printed.
             println!();
@@ -154,10 +178,6 @@ impl Human {
             }
             Event::Retrying { attempt, wait_ms, message } => {
                 eprintln!("  … retry {attempt} in {:.1}s: {}", *wait_ms as f64 / 1000.0, one_line(message, 120));
-                // Still waiting for the same turn: keep counting from its start.
-                if let (Some(style), Some(since)) = (self.indicator, self.turn_since) {
-                    crate::indicator::start(style, since);
-                }
             }
             Event::Warning { message } => eprintln!("  ! {message}"),
             // GRAFT-0179: say why the model keeps going after "done".
@@ -347,5 +367,30 @@ mod tests {
             assert!(failure_hint(reason).is_some_and(|h| h.contains(expect)), "{reason}");
         }
         assert!(failure_hint("reached max turns (50)").is_none());
+    }
+
+    // SPEC-0004 AC44 (review fix M3, iteration 333): a notice printed while a
+    // request is still waiting (the elided-outputs warning comes right after
+    // `TurnStarted`, a retry) erases the line and then draws it again; once
+    // the model answers, nothing redraws it until the next turn.
+    #[test]
+    fn notices_before_the_reply_keep_the_thinking_line() {
+        use crate::indicator::{Style, testing};
+        use oxgraft_protocol::{Event, Role};
+        let _serial = testing::serial();
+        let mut human = super::Human::with_indicator(Some(Style::Plain));
+        human.event(&Event::TurnStarted { turn: 1 });
+        assert!(testing::take().contains("thinking…"), "drawn at the start");
+        human.event(&Event::Warning { message: "elided 3 older tool outputs".into() });
+        let out = testing::take();
+        assert!(out.starts_with(crate::indicator::ERASE) && out.contains("thinking…"), "{out:?}");
+        assert!(testing::waiting(), "still waiting for the reply");
+        human.event(&Event::Retrying { attempt: 1, wait_ms: 10, message: "429".into() });
+        assert!(testing::take().contains("thinking…") && testing::waiting());
+        human.event(&Event::Message { role: Role::Assistant, text: "hi".into() });
+        human.event(&Event::Warning { message: "after the reply".into() });
+        assert!(!testing::waiting(), "the reply ended the wait");
+        assert!(!testing::take().contains("thinking…"));
+        drop(human);
     }
 }

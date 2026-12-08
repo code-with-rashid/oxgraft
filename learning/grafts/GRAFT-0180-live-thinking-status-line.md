@@ -91,3 +91,15 @@ premature interrupts) needs interactive sessions, not agentic-arena tasks.
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 333)
+
+Every event erased the line and stopped it; only a retry notice restarted
+it. With a context window set, the "elided N older tool outputs" warning
+comes right after `turn_started` on every turn once outputs are elided, so
+the line was gone for the whole request, when it matters most. The renderer
+now keeps the request's start time until the model produces text or a tool
+call (or the run ends) and redraws the line after any other output printed
+meanwhile (SPEC-0004 AC44). In tests the shared line writes to a buffer
+instead of stderr (`indicator::testing`). Test: render
+`notices_before_the_reply_keep_the_thinking_line`.

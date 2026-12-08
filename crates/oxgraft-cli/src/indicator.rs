@@ -168,10 +168,46 @@ static TICKER: OnceLock<()> = OnceLock::new();
 fn with(f: impl FnOnce(&mut Status, Instant) -> Option<String>) {
     let mut status = STATUS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(out) = f(&mut status, Instant::now()) {
-        use std::io::Write;
-        let mut err = std::io::stderr().lock();
-        let _ = err.write_all(out.as_bytes());
-        let _ = err.flush();
+        // Tests read what would be written instead of drawing on their terminal.
+        #[cfg(test)]
+        testing::OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).push_str(&out);
+        #[cfg(not(test))]
+        {
+            use std::io::Write;
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(out.as_bytes());
+            let _ = err.flush();
+        }
+    }
+}
+
+/// Test access to the process-wide line, for the renderer's and the
+/// approver's tests (SPEC-0004 AC43, AC44).
+#[cfg(test)]
+pub mod testing {
+    use std::sync::{Mutex, MutexGuard};
+
+    /// What would have been written to stderr.
+    pub(super) static OUTPUT: Mutex<String> = Mutex::new(String::new());
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Tests that use the shared line hold this, so they don't run at once.
+    /// The line starts erased and not waiting, and the output empty.
+    pub fn serial() -> MutexGuard<'static, ()> {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        super::clear();
+        take();
+        guard
+    }
+
+    /// The output so far, emptied.
+    pub fn take() -> String {
+        std::mem::take(&mut *OUTPUT.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Whether the line is waiting for the model (drawn, or held by a prompt).
+    pub fn waiting() -> bool {
+        super::STATUS.lock().unwrap_or_else(|e| e.into_inner()).since.is_some()
     }
 }
 

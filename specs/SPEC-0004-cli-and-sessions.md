@@ -165,3 +165,9 @@ otherwise an error explaining how to choose one.
   terminal, or with `--json`, output is the same as with it off.
 - **AC43** The line is never drawn while an approval prompt is open: it is
   erased before the prompt is printed and stays off until it is answered.
+- **AC44** Notices printed while a request still has produced no text or tool
+  call (a retry, or a warning between `turn_started` and the request such as
+  "elided N older tool outputs") erase the line, are printed, and the line is
+  drawn again, still counting from the request's start. Once the model has
+  produced text or a tool call, nothing redraws it until the next turn
+  (review fix M3, iteration 333).
