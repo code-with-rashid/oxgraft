@@ -124,6 +124,15 @@ impl Settings {
         for base in [var("XDG_DATA_HOME"), var("XDG_CONFIG_HOME"), var("LOCALAPPDATA"), var("APPDATA")] {
             protected.extend(base.map(|b| b.join("oxgraft")));
         }
+        // Review fix M2 (iteration 339): the XDG base directories themselves
+        // hold other programs' config and autostart entries (`git/config`,
+        // `systemd/user`, `autostart`) that run unconfined. By default they
+        // sit under hidden `~/.config` and `~/.local`, already refused; set
+        // elsewhere (outside home, or not hidden) the whole directory, and
+        // anything holding it, is protected.
+        for base in [var("XDG_CONFIG_HOME"), var("XDG_DATA_HOME"), var("XDG_STATE_HOME")] {
+            protected.extend(base);
+        }
         if let Some(home) = &home {
             for rel in [".local/share/oxgraft", ".config/oxgraft", "Library/Application Support/oxgraft"] {
                 protected.push(home.join(rel));
@@ -306,8 +315,10 @@ fn has_protected_name(path: &Path) -> Option<String> {
 /// Review fix S1 (iteration 325): such a directory holds hooks and a config
 /// (`core.hooksPath`, `core.fsmonitor`) that run code unconfined the next
 /// time git is used in it, and has no protected name to spot it by.
+/// Review fix M1 (iteration 338): a `HEAD` that is a symlink (the old
+/// symbolic-ref form git still accepts) counts too; links are never followed.
 fn is_git_dir(dir: &Path) -> bool {
-    let is_file = |n: &str| std::fs::symlink_metadata(dir.join(n)).is_ok_and(|m| m.is_file());
+    let is_file = |n: &str| std::fs::symlink_metadata(dir.join(n)).is_ok_and(|m| m.is_file() || m.is_symlink());
     let is_dir = |n: &str| std::fs::symlink_metadata(dir.join(n)).is_ok_and(|m| m.is_dir());
     is_file("HEAD")
         && (is_dir("objects") || is_dir("refs") || is_file("commondir") || is_file("gitdir") || is_file("config"))
@@ -803,6 +814,55 @@ mod tests {
         std::fs::remove_file(code.join("store/sep/commondir")).unwrap();
         // A lone `HEAD` file is not a git directory.
         assert_eq!(check_path(&t.p("home/code/x"), &t.ws(), &[], &s), Ok(Grant::Write(code.clone())));
+    }
+
+    // Review fix M1 (iteration 338, SPEC-0006 AC156): a git directory whose
+    // `HEAD` is a symlink (`HEAD -> refs/heads/main`, which git accepts) is
+    // still found; the link is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_directory_with_a_symlinked_head_is_refused() {
+        let t = Ws::new("head-link");
+        let s = t.settings();
+        let repo = t.0.join("home/mirrors/proj.git");
+        for d in ["hooks", "objects", "refs/heads"] {
+            std::fs::create_dir_all(repo.join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink("refs/heads/main", repo.join("HEAD")).unwrap();
+        for rel in ["home/mirrors/proj.git/hooks/x", "home/mirrors/proj.git/config", "home/mirrors/new.txt"] {
+            let why = check_path(&t.p(rel), &t.ws(), &[], &s).unwrap_err();
+            assert!(why.contains("git repository's internals"), "{rel}: {why}");
+        }
+        // A dangling link works too: it is never followed.
+        assert!(!repo.join("HEAD").exists());
+    }
+
+    // Review fix M2 (iteration 339, SPEC-0006 AC157): XDG base directories
+    // set outside home or to non-hidden paths are protected whole (their
+    // `git/config`, `systemd/user`, `autostart` run unconfined), with
+    // anything holding them; not only their `oxgraft` subdirectory.
+    #[cfg(unix)]
+    #[test]
+    fn xdg_base_directories_are_protected_whole() {
+        let t = Ws::new("xdg");
+        for d in ["srv/cfg/git", "srv/data/applications", "home/state"] {
+            std::fs::create_dir_all(t.0.join(d)).unwrap();
+        }
+        let env = [
+            ("HOME", t.p("home")),
+            ("XDG_CONFIG_HOME", t.p("srv/cfg")),
+            ("XDG_DATA_HOME", t.p("srv/data")),
+            ("XDG_STATE_HOME", t.p("home/state")),
+        ];
+        let s = Settings::from_env(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into()));
+        for rel in ["srv/cfg/git/config", "srv/cfg/new.txt", "srv/cfg", "srv/data/applications/x", "home/state/x"] {
+            let why = check_path(&t.p(rel), &t.ws(), &[], &s).unwrap_err();
+            assert!(why.contains("protected"), "{rel}: {why}");
+        }
+        // Holding one is refused too; a sibling is fine.
+        assert!(check_path(&t.p("srv"), &t.ws(), &[], &s).is_err());
+        std::fs::create_dir_all(t.0.join("srv/other")).unwrap();
+        assert_eq!(check_path(&t.p("srv/other/x"), &t.ws(), &[], &s), Ok(Grant::Write(t.0.join("srv/other"))));
     }
 
     // Review fix C1 (iteration 326, SPEC-0006 AC151): a directory or file

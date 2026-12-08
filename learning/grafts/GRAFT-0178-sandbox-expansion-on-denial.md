@@ -250,3 +250,21 @@ check in core rather than re-protecting nested names in the sandbox, as in
 ADR 0015's amendment; a change made while a command runs is still that
 command's to race. Tests: `a_grant_is_checked_again_when_the_prompt_closes`,
 `a_session_grant_is_dropped_when_a_repository_appears_in_it`.
+
+## Review fix (iteration 338)
+
+The git-directory test required `HEAD` to be a regular file, so a bare
+repository whose `HEAD` is a symlink (`HEAD -> refs/heads/main`, still
+accepted by git) was not recognised and a grant on its `hooks/` or `config`
+could be offered. A symlinked `HEAD` now counts, without following it
+(SPEC-0006 AC156). Test: `a_git_directory_with_a_symlinked_head_is_refused`.
+
+## Review fix (iteration 339)
+
+Only the `oxgraft` subdirectory of `$XDG_CONFIG_HOME` / `$XDG_DATA_HOME` was
+protected, so with them set outside home (or to non-hidden directories) a
+grant could make `git/config` (`core.fsmonitor`, `core.pager`),
+`systemd/user` units or `autostart` entries writable, which run unconfined.
+The XDG config, data and state directories are now protected whole, with
+anything holding them (SPEC-0006 AC157). Test:
+`xdg_base_directories_are_protected_whole`.

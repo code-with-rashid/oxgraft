@@ -622,3 +622,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   later `bash` call; one that no longer passes is dropped for the rest of
   the session with a `warning` and a note in that call's result, and the
   command runs without it.
+- **AC156** (review fix 338, amends AC150) A git directory's `HEAD` may be a
+  file or a symlink (`HEAD -> refs/heads/main`, a form git still accepts);
+  the link is never followed, so a dangling one counts too.
+- **AC157** (review fix 339, amends AC141) `$XDG_CONFIG_HOME`,
+  `$XDG_DATA_HOME` and `$XDG_STATE_HOME` are protected whole, not only their
+  `oxgraft` subdirectory: never made writable, nor anything inside them
+  (another program's `git/config`, `systemd/user`, `autostart`) or holding
+  them. With the default locations this changes nothing (they sit under
+  hidden `~/.config` and `~/.local`, already refused); it matters when they
+  are set outside home or to a non-hidden directory.
