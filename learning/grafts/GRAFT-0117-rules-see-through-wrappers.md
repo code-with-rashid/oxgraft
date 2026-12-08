@@ -256,3 +256,18 @@ glob characters, `echo`/`printf` arguments, values of `-m`/`--message`/
 `cat < '.env'` and `cat .env.local`, which matched no rule before.
 SPEC-0006 AC94; tests `deny_rules_resist_known_shell_bypasses`,
 `inert_commands_are_allowed_but_rules_still_win`.
+
+## Review fix (iteration 297)
+
+Review 282 (S1) found that AC90 missed a redirection written with no space
+after the command word (`git>out push`, `git<x push`, `git<<<x push`,
+`git&>out push`) and the noclobber operator (`git >|out push`, read as a
+pipe): all were Allow under `bash * allow` plus a `git push*` deny. An
+unquoted redirection operator now ends a word (process substitution `a<(…)`
+and words inside `$(…)` excepted), and `>|` is a redirection, not a pipe, in
+both command splitters. The splitters now also ignore a backslash-escaped `>`
+or `<`, so `echo \>&git push` (an older miss: the `&` was read as part of a
+`>&` redirection) and `echo \>|git push` are split into `echo \>` and
+`git push`. An attached redirection target (`cat<'.env.local'`) is a file
+argument for the path rules. SPEC-0006 AC110; test
+`deny_rules_resist_known_shell_bypasses`.

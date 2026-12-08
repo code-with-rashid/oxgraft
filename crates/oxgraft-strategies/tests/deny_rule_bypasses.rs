@@ -1,6 +1,6 @@
 // Regression suite for deny-rule bypasses found by the independent reviews of
-// iterations 222-245, 246-263 and 265-281 (SPEC-0006 AC50-AC59,
-// AC90-AC94, GRAFT-0117): every form
+// iterations 222-245, 246-263, 265-281 and 282-296 (SPEC-0006 AC50-AC59,
+// AC90-AC94, AC110-AC114, GRAFT-0117): every form
 // below must be denied by a `git push*` rule, with or without an allow-all
 // rule, while ordinary commands stay allowed.
 use oxgraft_seams::{Action, ApprovalPolicy, Decision};
@@ -99,6 +99,21 @@ fn deny_rules_resist_known_shell_bypasses() {
         "timeout 5 git 2>&1 push",
         "echo $(git 2>&1 push)",
         "bash -c 'git 2>&1 push'",
+        // SPEC-0006 AC110 (review fix 297): a redirection attached to the
+        // command word, and the noclobber `>|`.
+        "git>out push",
+        "git<x push",
+        "git<<<x push",
+        "git&>out push",
+        "git >|out push",
+        "git >| out push",
+        "git>|out push",
+        "git 2>|out push",
+        "timeout 5 git>out push",
+        "bash -c 'git>out push'",
+        "echo $(git>out push)",
+        "echo \\>&git push",
+        "echo \\>|git push",
         // SPEC-0006 AC91: git's exec-path programs.
         "/usr/lib/git-core/git-push",
         "/usr/lib/git-core/git-push origin",
@@ -169,7 +184,7 @@ fn deny_rules_resist_known_shell_bypasses() {
         Rule::new("bash", "*", Decision::Allow),
         Rule::new("bash", "rm -rf*", Decision::Deny),
     ]);
-    for cmd in ["rm 2>/dev/null -rf x", "rm >&2 -rf x", "sudo rm 2>&1 -rf x"] {
+    for cmd in ["rm 2>/dev/null -rf x", "rm >&2 -rf x", "sudo rm 2>&1 -rf x", "rm>/dev/null -rf x", "rm >|x -rf y"] {
         let a = rm_deny.decide(&act(cmd));
         if a != Decision::Deny {
             bad.push(format!("DENY? {cmd:<60} allow+rm_deny={a:?}"));
@@ -233,6 +248,12 @@ fn deny_rules_resist_known_shell_bypasses() {
         "git-lfs ls-files",
         "parallel -j4 gzip ::: a b",
         "unshare -r id",
+        // SPEC-0006 AC110: attached redirections stay ordinary.
+        "cargo test>out.txt",
+        "git status>/dev/null",
+        "git log 2>&1|head",
+        "node x.js>log 2>&1",
+        "ls >|out.txt",
         // SPEC-0006 AC94 (review fix 284): text that only mentions `.env` stays allowed.
         "git commit -m 'document how to fill .env' -- src/a.rs",
         "git commit --message='stop tracking .env'",
@@ -296,6 +317,10 @@ fn deny_rules_resist_known_shell_bypasses() {
         "grep KEY '.env'",
         "grep 'API KEY' '.env'",
         "grep -- KEY '.env'",
+        // SPEC-0006 AC110: an attached redirection target is a file too.
+        "cat<.env",
+        "cat<'.env.local'",
+        "cat x>.env.local",
     ] {
         let a = allow_all.decide(&act(cmd));
         let b = defaults.decide(&act(cmd));

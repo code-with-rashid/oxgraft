@@ -307,7 +307,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`[n]>`, `>>`, `<`, `<<<`, `&>`, `>&n`, `n<&m`, attached or not), so
   `git 2>&1 push`, `git -C . 2>/dev/null push`, `git <<<x push` and
   `rm 2>/dev/null -rf x` meet a deny on `git push*` or `rm -rf*`, directly,
-  behind wrappers, in `bash -c` and in substitutions.
+  behind wrappers, in `bash -c` and in substitutions (attached forms and
+  `>|`: AC110).
 - **AC91** A command word naming one of git's exec-path programs
   (`/usr/lib/git-core/git-push`, `…/libexec/git-core/git-push`, `git-push`
   on `PATH`, `git-push.exe`) is also read as `git SUB` (`git push`).
@@ -341,6 +342,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`-m`, `--message`, `--grep`, `-e`, `--format` …) and the pattern operand of
   `grep`, `rg`, `sed`, `awk` and the like, so the commands of AC57 stay
   allowed.
+- **AC110** (extends AC90) An unquoted redirection operator ends a word even
+  with no space before it, and `>|` (noclobber) is a redirection, not a pipe:
+  `git>out push`, `git<x push`, `git<<<x push`, `git&>out push` and
+  `git >|out push` meet a deny on `git push*` like `git push`, and an
+  attached target is a file argument for AC94 (`cat<'.env.local'`). A `>` or
+  `<` escaped with a backslash is a literal, so `echo \>&git push` and
+  `echo \>|git push` still run `git push` as a second command.
 - **AC100** A sandboxed command can't reach the host's unix sockets (D-Bus,
   docker.sock, ssh and gpg agents), with or without network. Linux: bubblewrap
   loads a seccomp filter (`--seccomp`) for the forwarder and the command that

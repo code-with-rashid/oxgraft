@@ -415,7 +415,12 @@ pub fn split_command(command: &str) -> Vec<String> {
     let mut current = String::new();
     let mut chars = command.chars().peekable();
     let mut prev = None;
+    // The previous character was a `>` or `<` not escaped by a backslash (review fix 297).
+    let mut redirect = false;
+    let mut escaped = false;
     while let Some(c) = chars.next() {
+        let after_redirect = std::mem::replace(&mut redirect, !escaped && matches!(c, '>' | '<'));
+        escaped = !escaped && c == '\\';
         let sep = match c {
             ';' | '\n' => true,
             '&' if chars.peek() == Some(&'&') => {
@@ -423,7 +428,9 @@ pub fn split_command(command: &str) -> Vec<String> {
                 true
             }
             // `2>&1`, `<&3` and `&> f` redirect; a lone `&` ends a background command.
-            '&' => !matches!(prev, Some('>' | '<')) && chars.peek() != Some(&'>'),
+            '&' => !after_redirect && chars.peek() != Some(&'>'),
+            // `>|f` is noclobber redirection, not a pipe (review fix 297).
+            '|' if after_redirect && prev == Some('>') => false,
             '|' => {
                 if chars.peek() == Some(&'|') {
                     chars.next();

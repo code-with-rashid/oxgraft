@@ -212,8 +212,25 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
         let mut value = String::new();
         let mut segs = Vec::new();
         let mut quoted = false;
-        while let Some(&(_, c)) = chars.peek() {
+        // A word that starts with a redirection operator (`>out`, `2>&1`,
+        // `<<<x`, `>|f`) keeps the operator whole.
+        for _ in 0..redirection_op(&s[start..]) {
+            if let Some((_, ch)) = chars.next() {
+                value.push(ch);
+                segs.push(Seg::Bare(ch));
+            }
+        }
+        // Unquoted parentheses open (`$(`, `$((`) so far.
+        let mut depth = 0usize;
+        while let Some(&(at, c)) = chars.peek() {
             if c.is_whitespace() {
+                break;
+            }
+            // An unquoted redirection operator ends a word: bash runs
+            // `git>out push` and `git<<<x push` as `git push` (review fix 297).
+            // (`a<(…)` is a process substitution inside the word; `git2>x`
+            // is the word `git2`.)
+            if !segs.is_empty() && depth == 0 && !matches!(c, '{' | '0'..='9') && redirection_op(&s[at..]) > 0 {
                 break;
             }
             chars.next();
@@ -270,6 +287,11 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
                     segs.push(Seg::Dynamic);
                 }
                 _ => {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
                     value.push(c);
                     segs.push(Seg::Bare(c));
                 }
@@ -789,12 +811,16 @@ pub fn split_quoted(command: &str) -> Vec<&str> {
     // Inside `$'…'`, where a backslash escapes `'` (review fix 265).
     let mut ansi = false;
     let mut dollar = false;
+    // The previous byte was an unquoted, unescaped `>` or `<` (review fix 297:
+    // `echo \>&git push` and `echo \>|git push` run `git push`).
+    let mut redirect = false;
     let mut start = 0;
     let bytes = command.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
         let after_dollar = std::mem::replace(&mut dollar, false);
+        let after_redirect = std::mem::replace(&mut redirect, false);
         if escaped {
             escaped = false;
         } else if b == b'\\' && (!single || ansi) {
@@ -806,13 +832,16 @@ pub fn split_quoted(command: &str) -> Vec<&str> {
             double = !double;
         } else if !single && !double {
             dollar = b == b'$';
+            redirect = matches!(b, b'>' | b'<');
             let width = match b {
                 b';' | b'\n' => 1,
                 b'&' if bytes.get(i + 1) == Some(&b'&') => 2,
                 // `2>&1`, `<&3`, `&> f` redirect; `a & b` runs `a` in the background.
-                b'&' if i > 0 && matches!(bytes[i - 1], b'>' | b'<') => 0,
+                b'&' if after_redirect => 0,
                 b'&' if bytes.get(i + 1) == Some(&b'>') => 0,
                 b'&' => 1,
+                // `>|f` is noclobber redirection, not a pipe (review fix 297).
+                b'|' if after_redirect && bytes[i - 1] == b'>' => 0,
                 b'|' if bytes.get(i + 1) == Some(&b'|') => 2,
                 b'|' => 1,
                 _ => 0,
@@ -1688,6 +1717,18 @@ pub(super) fn path_words(part: &str) -> Vec<String> {
     while let Some(t) = toks.get(i) {
         i += 1;
         let v = t.value.as_str();
+        // A redirection's target is a file (`cat<.env.local`, `cat x >'.env'`).
+        let op = redirection_op(&part[t.start..t.end]);
+        if op > 0 {
+            let target = if op < v.len() { Some((t, &v[op..])) } else { toks.get(i).map(|n| (n, n.value.as_str())) };
+            if op == v.len() {
+                i += 1;
+            }
+            if let Some((_, target)) = target.filter(|(t, w)| !text(t, w)) {
+                out.push(target.to_string());
+            }
+            continue;
+        }
         if i - 1 > c {
             if options && v == "--" {
                 options = false;
