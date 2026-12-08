@@ -465,3 +465,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   message naming the replaced binary and asking to restart Oxgraft or install
   a newer bubblewrap. While the binary at its path is unchanged, any
   bubblewrap works (it is bound read-only).
+- **AC124** The descriptors bubblewrap reads (the seccomp filter, the
+  forwarder's copy) are close-on-exec in the Oxgraft process for good: a
+  trusted `/bin/sh` opens them read-only from `/proc/<pid>/fd` at fixed
+  numbers and `exec`s bubblewrap, so a program another thread starts at the
+  same time (a language server, an MCP server, a hook, another sandboxed
+  command) never inherits them, and inside the sandbox only stdio is open.
+  When the shell isn't trusted (GRAFT-0134 rules) or `/proc/<pid>/fd` doesn't
+  lead to the descriptor, the sandbox is refused.

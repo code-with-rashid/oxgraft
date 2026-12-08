@@ -255,3 +255,17 @@ command's result gets a note naming the unix-socket refusal and pipes or the
 `own_unix_sockets_are_refused_with_a_clear_error_when_available` (failed
 first: errno 13), `sandbox_failures_get_a_hint`, the prompt assertion in
 `agent_loop.rs`.
+
+## Review fix (iteration 305)
+
+Review M4 of iterations 282-296: `PASS_LOCK` only serialized sandboxed
+spawns; while the seccomp memfd (and the forwarder's copy) had close-on-exec
+cleared, a language server, MCP server or hook started on another thread
+inherited them (a test that spawns `ls /proc/self/fd` in a loop beside 40
+sandboxed commands saw the memfd every run). Without `unsafe` (`pre_exec`)
+std can only hand a child its stdio, so the flag is never cleared any more:
+bubblewrap is started by a trusted `/bin/sh` that opens each descriptor
+read-only from `/proc/<pid>/fd` at a fixed number (3, 4) and `exec`s it;
+`PASS_LOCK` is gone, and each open has its own file offset, so nothing else
+can shift what bubblewrap reads. SPEC-0006 AC124; test
+`concurrent_spawns_inherit_no_sandbox_descriptors` (failed first).

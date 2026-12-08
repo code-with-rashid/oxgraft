@@ -224,36 +224,26 @@ pub struct Placeholders {
     /// The shared lock on `.oxgraft/placeholders.lock` (Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     lock: Option<std::fs::File>,
-    /// Descriptors bubblewrap reads (`--seccomp`, `--file`): close-on-exec
-    /// until [`Placeholders::spawn`] hands them to that one child.
-    #[cfg(unix)]
+    /// Descriptors bubblewrap reads (`--seccomp`, `--file`), close-on-exec for
+    /// good: the shell that starts bubblewrap opens them by path (review fix
+    /// M4 of iterations 282-296, [`Placeholders::launcher`]).
+    #[cfg(target_os = "linux")]
     pass: Vec<std::os::fd::OwnedFd>,
 }
 
-/// Serializes spawns that pass descriptors (review fix S2 of iterations 265-281):
-/// while one is made inheritable, no other sandboxed command is started, so
-/// only the bubblewrap meant to read it can.
-#[cfg(unix)]
-static PASS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The descriptor number bubblewrap gets the first passed one at.
+#[cfg(target_os = "linux")]
+const PASS_BASE: usize = 3;
+
+/// The shell that opens the passed descriptors and runs bubblewrap.
+#[cfg(target_os = "linux")]
+const LAUNCH_SHELL: &str = "/bin/sh";
 
 impl Placeholders {
-    /// Start a command [`confined`] built. Use this, not `Command::spawn`: the
-    /// descriptors bubblewrap reads are inherited by this child only (without
-    /// them bubblewrap fails, so a plain `spawn` fails closed).
+    /// Start a command [`confined`] built, and keep this until it has ended:
+    /// bubblewrap's descriptors are opened from this process's
+    /// `/proc/<pid>/fd` once it runs, so they must still be open then.
     pub fn spawn(&mut self, cmd: &mut Command) -> std::io::Result<std::process::Child> {
-        #[cfg(unix)]
-        {
-            let _one = PASS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let pass = std::mem::take(&mut self.pass);
-            for fd in &pass {
-                rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())?;
-            }
-            let child = cmd.spawn();
-            // Closed here before the lock is released: nothing started later inherits them.
-            drop(pass);
-            child
-        }
-        #[cfg(not(unix))]
         cmd.spawn()
     }
 
@@ -263,14 +253,70 @@ impl Placeholders {
         self.spawn(cmd)?.wait_with_output()
     }
 
-    /// Hand `fd` to the next [`Placeholders::spawn`]; returns its number.
+    /// Hand `fd` to bubblewrap; returns the number it has there. Its
+    /// close-on-exec flag is never cleared (review fix M4 of iterations
+    /// 282-296): clearing it, even for one spawn under a lock, let a program
+    /// another thread started meanwhile (a language server, an MCP server, a
+    /// hook) inherit it. Fails closed when the path the shell will open it at
+    /// doesn't lead to it.
     #[cfg(target_os = "linux")]
-    pub(crate) fn pass_fd(&mut self, fd: std::os::fd::OwnedFd) -> String {
+    pub(crate) fn pass_fd(&mut self, fd: std::os::fd::OwnedFd) -> Result<String, String> {
         use std::os::fd::AsRawFd;
-        let n = fd.as_raw_fd().to_string();
+        use std::os::unix::fs::MetadataExt;
+        if PASS_BASE + self.pass.len() > 9 {
+            return Err("too many descriptors for the sandbox".into());
+        }
+        let path = proc_fd(fd.as_raw_fd());
+        let held = fd
+            .try_clone()
+            .and_then(|f| std::fs::File::from(f).metadata())
+            .map_err(|e| format!("the sandbox's descriptors: {e}"))?;
+        let found = std::fs::metadata(&path)
+            .map_err(|e| format!("the sandbox's descriptors can't be opened at {path}: {e}"))?;
+        if (found.dev(), found.ino()) != (held.dev(), held.ino()) {
+            return Err(format!("{path} isn't this process's descriptor, so the sandbox can't be set up"));
+        }
         self.pass.push(fd);
-        n
+        Ok((PASS_BASE + self.pass.len() - 1).to_string())
     }
+
+    /// The command that runs `bwrap`: on Linux a trusted `/bin/sh` that opens
+    /// the passed descriptors at their numbers, read-only, from this process's
+    /// `/proc/<pid>/fd`, and `exec`s bubblewrap with them (review fix M4 of
+    /// iterations 282-296). std can only hand a child its stdio, and
+    /// `pre_exec` needs `unsafe`, so this is the way to give exactly one child
+    /// a descriptor; each open is also a fresh file offset, so nothing else
+    /// reading the same descriptor can shift what bubblewrap reads.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn launcher(&self, bwrap: &Path, roots: &[PathBuf]) -> Result<Command, String> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let sh = trusted_bwrap(Path::new(LAUNCH_SHELL), roots).map_err(|e| {
+                format!(
+                    "{LAUNCH_SHELL}, which starts bubblewrap with the sandbox's seccomp filter, is not used: {e}; \
+                     use sandbox = \"none\""
+                )
+            })?;
+            let opens: String = self
+                .pass
+                .iter()
+                .enumerate()
+                .map(|(i, fd)| format!(" {}<{}", PASS_BASE + i, proc_fd(fd.as_raw_fd())))
+                .collect();
+            let mut c = Command::new(sh);
+            c.arg("-c").arg(format!("exec \"$0\" \"$@\"{opens}")).arg(bwrap);
+            Ok(c)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(Command::new(bwrap))
+    }
+}
+
+/// Where another process opens this one's descriptor `fd`.
+#[cfg(target_os = "linux")]
+fn proc_fd(fd: i32) -> String {
+    format!("/proc/{}/fd/{fd}", std::process::id())
 }
 
 /// A classic-BPF seccomp program for bubblewrap's `--seccomp` (review fix S2 of
@@ -555,7 +601,7 @@ impl Placeholders {
             candidates: Vec::new(),
             record,
             lock,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             pass: Vec::new(),
         };
         for p in read_only {
@@ -842,33 +888,37 @@ pub(crate) fn confined_net(
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut args = bwrap_args(&ws, writable, &read_only, &ancestors, &hidden, network, command);
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut c = Command::new(&bwrap);
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut session = None;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut stdin: Option<std::process::Stdio> = None;
         #[cfg(target_os = "linux")]
         {
             // No unix sockets of the host (review fix S2): the filter applies to
             // the forwarder and the command alike.
-            let n = placeholders.pass_fd(seccomp_fd()?);
+            let n = placeholders.pass_fd(seccomp_fd()?)?;
             args.splice(0..0, ["--seccomp".to_string(), n]);
             if let Some(p) = proxy {
                 let route = crate::sandbox_net::bwrap_route(args, p.0, p.1, &bwrap)?;
                 args = route.args;
                 if let Some(fd) = route.pass {
-                    let n = placeholders.pass_fd(fd);
+                    let n = placeholders.pass_fd(fd)?;
                     for a in &mut args {
                         if a == crate::sandbox_net::PASS_FD {
                             *a = n.clone();
                         }
                     }
                 }
-                c.stdin(route.control);
+                stdin = Some(route.control);
                 session = Some(route.session);
             }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = proxy;
+        let mut c = placeholders.launcher(&bwrap, &roots)?;
         c.args(args);
+        if let Some(s) = stdin {
+            c.stdin(s);
+        }
         return Ok((c, placeholders, session));
     }
     if cfg!(target_os = "macos") {
@@ -897,7 +947,9 @@ pub(crate) fn confined_net(
 /// program it uses (shown by `doctor`).
 pub fn check(workspace: &Path) -> Result<String, String> {
     let (mut c, mut held) = confined("true", workspace, &[], false)?;
-    let program = c.get_program().to_string_lossy().to_string();
+    // On Linux bubblewrap is started by a shell (`Placeholders::launcher`).
+    let program = if cfg!(target_os = "linux") { c.get_args().nth(2) } else { Some(c.get_program()) };
+    let program = program.unwrap_or_default().to_string_lossy().to_string();
     let out = held.output(c.current_dir(workspace).stdin(std::process::Stdio::null())).map_err(|e| e.to_string())?;
     if out.status.success() { Ok(program) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
@@ -1627,6 +1679,43 @@ mod tests {
         assert!(!out.status.success() && stderr.contains("Address family not supported"), "{out:?}");
         let hint = crate::bash::sandbox_hint(&stderr, false).unwrap_or_default();
         assert!(hint.contains("unix sockets") && hint.contains("spawn"), "{hint}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC124 (review fix M4 of iterations 282-296): the descriptors
+    // bubblewrap reads are never inheritable in this process, so a program
+    // another thread starts meanwhile (a language server, an MCP server, a
+    // hook) doesn't get the seccomp filter; the sandbox still gets it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_spawns_inherit_no_sandbox_descriptors() {
+        let ws = temp_ws("fd-leak");
+        if let Err(e) = confined("true", &ws, &[], false) {
+            eprintln!("skipping: {e}");
+            return;
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let watcher = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let out = Command::new("ls").args(["-l", "/proc/self/fd/"]).output().unwrap();
+                let text = String::from_utf8_lossy(&out.stdout).to_string();
+                if text.contains("oxgraft-seccomp") {
+                    seen.push(text);
+                }
+            }
+            seen
+        });
+        for _ in 0..40 {
+            let (mut c, mut held) = confined("ls -l /proc/self/fd/", &ws, &[], false).unwrap();
+            let out = held.output(c.current_dir(&ws)).unwrap();
+            let inside = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && !inside.contains("memfd") && !inside.contains(" 4 -> "), "{out:?}");
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let seen = watcher.join().unwrap();
+        assert!(seen.is_empty(), "an unsandboxed spawn inherited the filter: {}", seen[0]);
         let _ = std::fs::remove_dir_all(&ws);
     }
 
