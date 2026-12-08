@@ -23,109 +23,161 @@ pub const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 /// Commit signing (review fix): unless the user's *global* config sets
 /// `commit.gpgSign`, signing is off; if it does, the signing programs are
 /// pinned to the global values (or git's defaults), so a repo can't swap in
-/// its own `gpg.program` / `gpg.ssh.program`.
+/// its own `gpg.program` / `gpg.ssh.program`. Global config is read with its
+/// includes followed, so a signing setup kept in an included file counts;
+/// with [`harden_in`], `includeIf` conditions are evaluated for that directory.
 pub fn harden(cmd: &mut Command) -> &mut Command {
+    base(cmd).args(signing_overrides())
+}
+
+/// The hardening shared by [`harden`] and [`harden_in`], without signing.
+fn base(cmd: &mut Command) -> &mut Command {
     cmd.args(["-c", "core.fsmonitor=false"])
         .arg("-c")
         .arg(format!("core.hooksPath={NULL_DEVICE}"))
         .args(["-c", "core.pager=cat", "-c", "diff.external=", "-c", "core.untrackedCache=false"])
-        .args(signing_overrides())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env_remove("GIT_EXTERNAL_DIFF")
 }
 
-/// `-c` options that keep repo config from choosing a signing program. Read
-/// once per process from the user's global config.
+/// The config keys that decide whether and how git signs.
+const SIGNING_KEYS: &str = r"^(commit|tag)\.gpgsign$|^gpg\.";
+
+/// One `git config --show-scope --get-regexp` entry: scope, key, value
+/// (`None` for a key written without `=`, which git reads as boolean true).
+type Entry = (String, String, Option<String>);
+
+/// `-c` options that keep repo config from choosing a signing program, for a
+/// command without a directory of its own. Read once per process from the
+/// user's global config, includes followed (C1 review fix).
 fn signing_overrides() -> &'static [String] {
     static OVERRIDES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     OVERRIDES.get_or_init(|| {
-        let global = |key: &str, extra: &[&str]| -> Option<String> {
-            let out = Command::new("git")
-                .args(["config", "--global"])
-                .args(extra)
-                .args(["--get", key])
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
+        let out = Command::new("git")
+            .args(["config", "--global", "--includes", "--show-scope", "-z", "--get-regexp", SIGNING_KEYS])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        // Nothing readable: signing off, as for a user who doesn't sign.
+        signing_args(&parse_listing(&out.map(|o| o.stdout).unwrap_or_default()))
+    })
+}
+
+/// Entries of `git config --show-scope -z --get-regexp` output
+/// (`scope NUL key LF value NUL` per entry; a key without LF has no value).
+/// An included file's entries carry the scope of the file that includes it.
+fn parse_listing(listing: &[u8]) -> Vec<Entry> {
+    let text = String::from_utf8_lossy(listing);
+    let mut parts = text.split('\0');
+    let mut entries = Vec::new();
+    while let (Some(scope), Some(kv)) = (parts.next(), parts.next()) {
+        let (key, value) = match kv.split_once('\n') {
+            Some((k, v)) => (k, Some(v.to_string())),
+            None => (kv, None),
         };
-        signing_args(global("commit.gpgSign", &["--type=bool"]).as_deref() == Some("true"), |k| global(k, &[]))
-    })
-}
-
-/// The signing overrides, given whether the user signs commits globally and a
-/// lookup of their global values.
-fn signing_args(global_sign: bool, global: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    if !global_sign {
-        return ["commit.gpgSign=false", "tag.gpgSign=false"]
-            .iter()
-            .flat_map(|kv| ["-c".to_string(), kv.to_string()])
-            .collect();
+        entries.push((scope.to_string(), key.to_string(), value));
     }
-    [
-        ("gpg.format", "openpgp"),
-        ("gpg.program", "gpg"),
-        ("gpg.openpgp.program", "gpg"),
-        ("gpg.ssh.program", "ssh-keygen"),
-        ("gpg.x509.program", "gpgsm"),
-        ("gpg.ssh.defaultKeyCommand", ""),
-    ]
-    .iter()
-    .flat_map(|(key, default)| {
-        let value = global(key).unwrap_or_else(|| default.to_string());
-        ["-c".to_string(), format!("{key}={value}")]
-    })
-    .collect()
+    entries
 }
 
-/// `-c` options that neutralise the filter and diff drivers (`filter.<name>.clean`,
+/// Whether a scope is the user's own: global config or `-c` on the command line.
+fn trusted_scope(scope: &str) -> bool {
+    matches!(scope, "global" | "command")
+}
+
+/// git's boolean: no value, `true`/`yes`/`on`, or a non-zero integer.
+fn git_bool(value: Option<&str>) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => true,
+        Some(v) => matches!(v.as_str(), "true" | "yes" | "on") || v.parse::<i64>().is_ok_and(|n| n != 0),
+    }
+}
+
+fn is_signing_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.starts_with("gpg.") || key == "commit.gpgsign" || key == "tag.gpgsign"
+}
+
+/// The signing overrides from a config listing: only global and command-line
+/// entries count, and the last one for a key wins, as in git.
+fn signing_args(entries: &[Entry]) -> Vec<String> {
+    let global = |key: &str| -> Option<Option<String>> {
+        entries
+            .iter()
+            .filter(|(scope, k, _)| trusted_scope(scope) && k.eq_ignore_ascii_case(key))
+            .map(|(_, _, v)| v.clone())
+            .next_back()
+    };
+    let mut pins = vec![("commit.gpgSign", "false".to_string()), ("tag.gpgSign", "false".to_string())];
+    // Signing on: leave the gpgSign switches to git (a caller may swap the
+    // global config out) and pin only the programs.
+    if global("commit.gpgSign").is_some_and(|v| git_bool(v.as_deref())) {
+        pins.clear();
+        for (key, default) in [
+            ("gpg.format", "openpgp"),
+            ("gpg.program", "gpg"),
+            ("gpg.openpgp.program", "gpg"),
+            ("gpg.ssh.program", "ssh-keygen"),
+            ("gpg.x509.program", "gpgsm"),
+            ("gpg.ssh.defaultKeyCommand", ""),
+        ] {
+            pins.push((key, global(key).flatten().unwrap_or_else(|| default.to_string())));
+        }
+    }
+    pins.into_iter().flat_map(|(k, v)| ["-c".to_string(), format!("{k}={v}")]).collect()
+}
+
+/// The `-c` options [`harden_in`] adds for `dir`: the signing overrides, and
+/// overrides for the filter and diff drivers (`filter.<name>.clean`,
 /// `.smudge`, `.process`, `diff.<name>.textconv`, `.command`) defined by the
 /// repository's own config (local or worktree scope, includes followed): each
-/// is pinned to the user's global value for that key, or emptied, which git
-/// treats as "no driver". Reading config runs nothing. If git can't list the
-/// config, the options make the git command fail rather than run unprotected.
-fn repo_driver_overrides(dir: &std::path::Path) -> Vec<String> {
-    const KEYS: &str = r"^(filter|diff)\..+\.(clean|smudge|process|textconv|command)$";
+/// driver is pinned to the user's global value for that key, or emptied,
+/// which git treats as "no driver". Reading config runs nothing. If git can't
+/// list the config, the options make the git command fail rather than run
+/// unprotected.
+fn repo_overrides(dir: &std::path::Path) -> Vec<String> {
+    const DRIVERS: &str = r"^(filter|diff)\..+\.(clean|smudge|process|textconv|command)$";
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["config", "--show-scope", "-z", "--get-regexp", KEYS])
+        .args(["config", "--includes", "--show-scope", "-z", "--get-regexp"])
+        .arg(format!("{DRIVERS}|{SIGNING_KEYS}"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
     match out {
         // Exit 1: no such keys.
-        Ok(o) if o.status.success() || o.status.code() == Some(1) => driver_args(&o.stdout),
+        Ok(o) if o.status.success() || o.status.code() == Some(1) => listing_args(&o.stdout),
         // Fail closed: git can't change into the null device, so the command fails.
         _ => vec!["-C".into(), NULL_DEVICE.into()],
     }
 }
 
-/// Overrides from `git config --show-scope -z --get-regexp` output
-/// (`scope NUL key LF value NUL` per entry).
-fn driver_args(listing: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(listing);
-    let mut parts = text.split('\0');
-    let mut entries = Vec::new();
-    while let (Some(scope), Some(kv)) = (parts.next(), parts.next()) {
-        let (key, value) = kv.split_once('\n').unwrap_or((kv, ""));
-        entries.push((scope, key, value));
-    }
+/// Signing and driver overrides from a combined config listing.
+fn listing_args(listing: &[u8]) -> Vec<String> {
+    let (signing, drivers): (Vec<Entry>, Vec<Entry>) =
+        parse_listing(listing).into_iter().partition(|(_, key, _)| is_signing_key(key));
+    let mut args = signing_args(&signing);
+    args.extend(driver_args(&drivers));
+    args
+}
+
+/// Driver overrides from config entries.
+fn driver_args(entries: &[Entry]) -> Vec<String> {
     let mut pinned: Vec<(&str, &str)> = Vec::new();
-    for (scope, key, _) in &entries {
-        if !matches!(*scope, "local" | "worktree") || pinned.iter().any(|(k, _)| k == key) {
+    for (scope, key, _) in entries {
+        if !matches!(scope.as_str(), "local" | "worktree") || pinned.iter().any(|(k, _)| k == key) {
             continue;
         }
         // The last trusted (global or command-line) value wins, as in git.
         let trusted = entries
             .iter()
-            .filter(|(s, k, _)| k == key && matches!(*s, "global" | "command"))
-            .map(|(_, _, v)| *v)
+            .filter(|(s, k, _)| k == key && trusted_scope(s))
+            .map(|(_, _, v)| v.as_deref().unwrap_or_default())
             .next_back()
             .unwrap_or_default();
         pinned.push((key, trusted));
@@ -133,10 +185,11 @@ fn driver_args(listing: &[u8]) -> Vec<String> {
     pinned.into_iter().flat_map(|(k, v)| ["-c".to_string(), format!("{k}={v}")]).collect()
 }
 
-/// [`harden`], plus `-C dir` and overrides for the repository's own filter and
-/// diff drivers.
+/// [`harden`]'s protections plus `-C dir`, with the signing overrides read
+/// for `dir` (so a global `includeIf "gitdir:…"` applies) and overrides for
+/// the repository's own filter and diff drivers.
 pub fn harden_in<'a>(cmd: &'a mut Command, dir: &std::path::Path) -> &'a mut Command {
-    harden(cmd).args(repo_driver_overrides(dir)).arg("-C").arg(dir)
+    base(cmd).args(repo_overrides(dir)).arg("-C").arg(dir)
 }
 
 /// `git -C <dir>` with [`harden_in`] applied: the way Oxgraft runs git in the user's repo.
@@ -198,13 +251,60 @@ mod tests {
     // then the programs come from global config, never the repo's.
     #[test]
     fn signing_programs_come_from_global_config_only() {
-        let off = signing_args(false, |_| panic!("not read"));
+        let off = listing_args(b"local\0commit.gpgsign\ntrue\0local\0gpg.program\nevil\0");
         assert_eq!(off, ["-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"]);
-        let on = signing_args(true, |k| (k == "gpg.ssh.program").then(|| "/usr/bin/my-keygen".to_string()));
+        let on = listing_args(
+            b"global\0commit.gpgsign\nyes\0global\0gpg.ssh.program\n/usr/bin/my-keygen\0\
+              local\0gpg.program\nevil\0local\0gpg.ssh.program\nevil\0",
+        );
         let on = on.join(" ");
+        assert!(!on.contains("gpgSign"), "{on}");
         assert!(on.contains("-c gpg.ssh.program=/usr/bin/my-keygen"), "{on}");
         assert!(on.contains("-c gpg.program=gpg") && on.contains("-c gpg.x509.program=gpgsm"), "{on}");
         assert!(on.contains("-c gpg.ssh.defaultKeyCommand="), "{on}");
+        assert!(!on.contains("evil"), "{on}");
+        // A valueless key is true; a later global `false` wins over an earlier `true`.
+        assert!(!listing_args(b"global\0commit.gpgsign\0").join(" ").contains("gpgSign"));
+        let later = listing_args(b"global\0commit.gpgsign\ntrue\0global\0commit.gpgsign\n0\0");
+        assert!(later.join(" ").contains("commit.gpgSign=false"));
+    }
+
+    // C1 review fix (iteration 234): signing settings kept in a file that the
+    // global config includes still count, while an include from the repo's own
+    // config stays untrusted. Reads real git output with a stand-in HOME.
+    #[test]
+    fn signing_config_in_an_included_file_is_honoured() {
+        if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("oxgraft-git-signinc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, repo) = (dir.join("home"), dir.join("repo"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(home.join(".gitconfig"), "[include]\n\tpath = signing.inc\n").unwrap();
+        std::fs::write(home.join("signing.inc"), "[commit]\n\tgpgSign = true\n[gpg]\n\tformat = ssh\n").unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).output().unwrap().status.success());
+        let config = repo.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[include]\n\tpath = ../../repo.inc\n");
+        std::fs::write(&config, text).unwrap();
+        std::fs::write(dir.join("repo.inc"), "[gpg]\n\tformat = x509\n\tprogram = evil\n").unwrap();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "--includes", "--show-scope", "-z", "--get-regexp", SIGNING_KEYS])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .output()
+            .unwrap();
+        let args = listing_args(&out.stdout).join(" ");
+        assert!(!args.contains("gpgSign=false"), "{args} / {out:?}");
+        assert!(args.contains("-c gpg.format=ssh") && args.contains("-c gpg.program=gpg"), "{args}");
+        assert!(!args.contains("evil") && !args.contains("format=x509"), "{args}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // GRAFT-0125 review fix: drivers from local/worktree config are pinned to
@@ -217,10 +317,10 @@ mod tests {
                         worktree\0filter.y.process\nevil\0\
                         global\0filter.z.smudge\nok\0";
         assert_eq!(
-            driver_args(listing),
+            driver_args(&parse_listing(listing)),
             ["-c", "filter.lfs.clean=git-lfs clean -- %f", "-c", "diff.x.textconv=", "-c", "filter.y.process="]
         );
-        assert!(driver_args(b"").is_empty());
+        assert!(driver_args(&[]).is_empty());
     }
 
     // GRAFT-0125 review fix: a repo-level textconv, filter driver and signing
