@@ -1075,3 +1075,64 @@ fn old_tool_output_is_pruned_from_requests_but_kept_in_history() {
     assert!(session.elided_outputs.is_empty());
     assert!(!events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("elided"))));
 }
+
+// GRAFT-0131: a context-overflow error compacts and retries once instead of
+// ending the run; a second overflow in the same run fails it.
+#[test]
+fn context_overflow_compacts_and_retries_once() {
+    let ws = Ws::new("overflow");
+    let (status, events, session) = run_with(
+        &ws,
+        json!({"turns": [
+            {"tool_calls": [{"name": "ls", "input": {}}]},
+            {"error": "context_overflow"},
+            {"text": "SUMMARY: listed files"},
+            {"text": "all done"}
+        ]}),
+        |_| {},
+        None,
+    );
+    assert_eq!(status, Status::Done, "{events:?}");
+    assert_eq!(session.compactions, 1);
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("too large"))));
+
+    let ws = Ws::new("overflow-twice");
+    let (status, _, _) = run_with(
+        &ws,
+        json!({"turns": [
+            {"tool_calls": [{"name": "ls", "input": {}}]},
+            {"error": "context_overflow"},
+            {"text": "SUMMARY: listed files"},
+            {"error": "context_overflow"}
+        ]}),
+        |_| {},
+        None,
+    );
+    assert!(matches!(status, Status::Failed(ref m) if m.contains("prompt is too long")), "{status:?}");
+}
+
+// GRAFT-0119: a summary cut off at max_tokens does not replace the history,
+// and compaction that keeps failing stops the run with a diagnosis instead of
+// paying for a summary attempt every turn.
+#[test]
+fn truncated_summaries_are_rejected_and_thrashing_stops() {
+    let ws = Ws::new("thrash");
+    let (status, events, session) = run_with(
+        &ws,
+        json!({"turns": [
+            {"tool_calls": [{"name": "ls", "input": {}}]},
+            {"text": "SUMMARY: partial", "stop": "max_tokens"},
+            {"tool_calls": [{"name": "glob", "input": {"pattern": "*"}}]},
+            {"text": "", "tool_calls": [{"name": "ls", "input": {}}]},
+            {"text": "never reached"}
+        ]}),
+        |c| c.context_window = Some(10),
+        None,
+    );
+    assert_eq!(session.compactions, 0, "the cut-off summary was not used");
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("cut off"))));
+    assert!(
+        matches!(status, Status::Stopped(ref m) if m.contains("compaction failed twice") && m.contains("system prompt")),
+        "{status:?}"
+    );
+}

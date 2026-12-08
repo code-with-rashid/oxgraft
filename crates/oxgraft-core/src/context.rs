@@ -125,6 +125,57 @@ pub fn plan(
     items.into_iter().filter(|i| !i.pinned && !keep.contains(&i.id)).map(|i| i.id).collect()
 }
 
+/// Whether a provider error says the request is larger than the model's
+/// context window (GRAFT-0131, after pi, OpenCode and Qwen Code). Rate-limit
+/// look-alikes ("too many tokens per minute") don't count.
+pub fn is_context_overflow(err: &oxgraft_seams::ProviderError) -> bool {
+    use oxgraft_seams::ErrorKind;
+    if !matches!(err.kind, ErrorKind::BadRequest | ErrorKind::Protocol) && err.status != Some(413) {
+        return false;
+    }
+    if err.status == Some(413) {
+        return true;
+    }
+    let m = err.message.to_lowercase();
+    if ["per minute", "per day", "rate limit", "rate_limit", "quota", "tpm"].iter().any(|p| m.contains(p)) {
+        return false;
+    }
+    [
+        "prompt is too long",
+        "context length",
+        "context_length",
+        "context window",
+        "maximum context",
+        "exceeds the context",
+        "exceed context",
+        "longer than the model",
+        "too many tokens",
+        "input is too long",
+        "request too large",
+        "reduce the length",
+        "token limit",
+        "maximum prompt length",
+        "num_ctx",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+}
+
+/// Ids of every tool result outside the last few user messages: what to stub
+/// when even the compaction request is too large.
+pub fn all_but_recent(messages: &[Message]) -> BTreeSet<String> {
+    let users: Vec<usize> = messages.iter().enumerate().filter(|(_, m)| m.role == Role::User).map(|(i, _)| i).collect();
+    let recent_from = users.len().checked_sub(KEEP_RECENT_USER_MESSAGES).map_or(0, |k| users[k]);
+    messages[..recent_from]
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +282,36 @@ mod tests {
     fn strategies_without_pruning_never_elide() {
         let messages = history(10, 40_000);
         assert!(plan(&KeepAll, &messages, &BTreeSet::new(), 100_000).is_empty());
+    }
+
+    // GRAFT-0131: overflow wording from several providers is recognised;
+    // rate limits and other bad requests are not.
+    #[test]
+    fn recognises_context_overflow_errors() {
+        use oxgraft_seams::{ErrorKind, ProviderError};
+        let bad = |m: &str| ProviderError::new("p", ErrorKind::BadRequest, m);
+        for m in [
+            "HTTP 400: prompt is too long: 210000 tokens > 200000 maximum",
+            "This model's maximum context length is 128000 tokens",
+            "Input is longer than the model's context length",
+            "the request exceeds the context window",
+        ] {
+            assert!(is_context_overflow(&bad(m)), "{m}");
+        }
+        for m in ["Too many tokens per minute", "invalid tool schema", "rate limit: too many tokens"] {
+            assert!(!is_context_overflow(&bad(m)), "{m}");
+        }
+        let mut too_large = ProviderError::new("p", ErrorKind::BadRequest, "Payload Too Large");
+        too_large.status = Some(413);
+        assert!(is_context_overflow(&too_large));
+        assert!(!is_context_overflow(&ProviderError::new("p", ErrorKind::Transient, "prompt is too long")));
+    }
+
+    #[test]
+    fn all_but_recent_leaves_the_last_three_user_messages() {
+        let messages = history(5, 10);
+        let ids = all_but_recent(&messages);
+        assert_eq!(ids, BTreeSet::from(["t0".to_string(), "t1".to_string()]));
     }
 
     #[test]

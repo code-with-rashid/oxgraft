@@ -31,7 +31,8 @@ pub struct Turn {
     /// Optional explicit stop reason: end_turn, tool_use, max_tokens, refusal.
     #[serde(default)]
     pub stop: Option<String>,
-    /// Simulate a provider error for this turn: "transient", "auth", "bad_request".
+    /// Simulate a provider error for this turn: "transient", "auth", "bad_request",
+    /// "context_overflow".
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -78,6 +79,13 @@ impl Provider for Mock {
         let mut served = self.served.lock().unwrap_or_else(|e| e.into_inner());
         *served += 1;
         if let Some(kind) = &turn.error {
+            if kind == "context_overflow" {
+                return Err(ProviderError::new(
+                    ID,
+                    ErrorKind::BadRequest,
+                    "scripted: prompt is too long for the context window",
+                ));
+            }
             let kind = match kind.as_str() {
                 "transient" => ErrorKind::Transient,
                 "auth" => ErrorKind::Auth,

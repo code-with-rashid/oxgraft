@@ -620,6 +620,10 @@ impl<'a> Agent<'a> {
         let mut stop_rounds = 0;
         let mut consecutive_errors = 0u32;
         let mut final_text = String::new();
+        let mut overflow_retried = false;
+        let mut failed_compactions = 0u32;
+        let mut back_to_back = 0u32;
+        let mut last_compaction: Option<u32> = None;
 
         for turn in 1..=self.config.max_turns {
             if self.config.cancelled() {
@@ -679,6 +683,21 @@ impl<'a> Agent<'a> {
             };
             let mut completion = match completion {
                 Ok(c) => c,
+                // GRAFT-0131 (after pi, OpenCode, Qwen Code): the provider says the request
+                // is larger than the window, which the configured size can't always
+                // predict. Compact and try again, once per run.
+                Err(e) if crate::context::is_context_overflow(&e) && !overflow_retried => {
+                    overflow_retried = true;
+                    emit(&Event::Warning {
+                        message: "the request is too large for the model's context window; compacting and retrying"
+                            .into(),
+                    });
+                    if self.compact(session, task, &system, &specs, &mut usage, emit, depth) {
+                        continue;
+                    }
+                    let reason = format!("{e} (and compacting the context failed)");
+                    return self.finish(session, emit, Status::Failed(reason), turn, usage, final_text);
+                }
                 Err(e) => return self.finish(session, emit, Status::Failed(e.to_string()), turn, usage, final_text),
             };
             usage.add(completion.usage);
@@ -967,7 +986,20 @@ impl<'a> Agent<'a> {
             if let Some(window) = self.config.context_window
                 && context_used > window * 8 / 10
             {
-                self.compact(session, task, &system, &mut usage, emit, depth);
+                // Compaction thrash breaker (GRAFT-0119, after Claude Code): a context that
+                // is still full right after compacting, or compaction failing twice in a
+                // row, would cost a model call every turn for nothing.
+                if self.compact(session, task, &system, &specs, &mut usage, emit, depth) {
+                    failed_compactions = 0;
+                    back_to_back = if last_compaction == Some(turn - 1) { back_to_back + 1 } else { 0 };
+                    last_compaction = Some(turn);
+                } else {
+                    failed_compactions += 1;
+                }
+                if failed_compactions >= 2 || back_to_back >= 2 {
+                    let reason = self.context_diagnosis(session, &system, window, failed_compactions >= 2);
+                    return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+                }
             }
         }
         let turns = self.config.max_turns;
@@ -1013,6 +1045,28 @@ impl<'a> Agent<'a> {
         });
     }
 
+    /// Why the context can't be kept under the window, naming the biggest parts.
+    fn context_diagnosis(&self, session: &Session, system: &str, window: u64, failing: bool) -> String {
+        let est = crate::context::estimate_tokens;
+        let largest = session
+            .messages
+            .iter()
+            .map(|m| m.content.iter().map(|b| est(&serde_json::to_string(b).unwrap_or_default())).sum::<usize>())
+            .max()
+            .unwrap_or(0);
+        let what = if failing {
+            "compaction failed twice in a row"
+        } else {
+            "the context is still full right after compacting"
+        };
+        format!(
+            "{what}: the window is {window} tokens, the system prompt and instructions are ~{} tokens and the \
+             largest message ~{largest}; shorten AGENTS.md or other instructions, or raise `context_window` if the \
+             model allows it",
+            est(system)
+        )
+    }
+
     /// Compact now, at the user's request (GRAFT-0076, after Claude Code's `/compact`).
     /// Returns false if there was nothing to compact or the summary failed.
     pub fn compact_session(&self, session: &mut Session, emit: &mut dyn FnMut(&Event)) -> bool {
@@ -1022,50 +1076,83 @@ impl<'a> Agent<'a> {
         let task = session.messages.iter().find(|m| m.role == Role::User).map(Message::text).unwrap_or_default();
         let before = session.compactions;
         let mut usage = Usage::default();
-        self.compact(session, &task, &self.system_prompt(), &mut usage, emit, 0);
+        let tools = self.specs(0, None);
+        self.compact(session, &task, &self.system_prompt(), &tools, &mut usage, emit, 0);
         session.compactions > before
     }
 
     /// Context compaction (GRAFT-0023, after Pi, OpenCode and Claude Code): ask the model
     /// for a handover summary, archive the old messages, and continue from the summary.
     /// The history is never edited in place, so provider-specific blocks stay valid.
+    ///
+    /// GRAFT-0119: the summary request reuses the run's system prompt and tools so
+    /// the provider's prompt cache still matches (after DeepSeek Harness); a summary
+    /// cut off at `max_tokens` or made of tool calls is a failure (after OpenHands);
+    /// if the summary request itself overflows, older tool output is stubbed and it
+    /// is tried once more (after Qwen Code). Returns whether the history was replaced.
+    #[allow(clippy::too_many_arguments)]
     fn compact(
         &self,
         session: &mut Session,
         task: &str,
         system: &str,
+        tools: &[ToolSpec],
         usage: &mut Usage,
         emit: &mut dyn FnMut(&Event),
         depth: u32,
-    ) {
+    ) -> bool {
         // Summarise with the model that produced this history (review fix).
         let (provider, model) = self.backend(depth);
-        let mut messages = crate::context::view(&session.messages, &session.elided_outputs);
-        messages.push(Message::user(
+        let instruction = Message::user(
             "Context is nearly full. Write a handover summary for yourself so you can continue in a fresh context: \
              the task, what you have done (files changed and why), what you verified, the current state, open \
-             problems, and the exact next steps. Do not call tools.",
-        ));
-        let request = CompletionRequest {
-            model: model.to_string(),
-            system: system.to_string(),
-            messages,
-            tools: Vec::new(),
-            max_tokens: self.config.max_tokens,
-        };
-        let summary =
-            complete_with_retries(provider, &request, &self.config.retry, &|d| (self.sleep)(d), &mut |_, _, _| {}).map(
-                |c| {
+             problems, and the exact next steps. Do not call tools; answer with the summary text only.",
+        );
+        let mut elided = session.elided_outputs.clone();
+        let mut attempt = 0;
+        let summary = loop {
+            attempt += 1;
+            let mut messages = crate::context::view(&session.messages, &elided);
+            messages.push(instruction.clone());
+            let request = CompletionRequest {
+                model: model.to_string(),
+                system: system.to_string(),
+                messages,
+                tools: tools.to_vec(),
+                max_tokens: self.config.max_tokens,
+            };
+            match complete_with_retries(provider, &request, &self.config.retry, &|d| (self.sleep)(d), &mut |_, _, _| {})
+            {
+                Ok(c) => {
                     usage.add(c.usage);
                     session.add_usage(model, c.usage);
-                    Message::assistant(c.content).text()
-                },
-            );
+                    let truncated = c.stop == StopReason::MaxTokens;
+                    let text = Message::assistant(c.content).text();
+                    break if truncated {
+                        Err("the summary was cut off at max_tokens".to_string())
+                    } else if text.trim().is_empty() {
+                        Err("the summary was empty".to_string())
+                    } else {
+                        Ok(text)
+                    };
+                }
+                Err(e) if attempt == 1 && crate::context::is_context_overflow(&e) => {
+                    let more = crate::context::all_but_recent(&session.messages);
+                    if more.is_subset(&elided) {
+                        break Err(e.to_string());
+                    }
+                    elided.extend(more);
+                }
+                Err(e) => break Err(e.to_string()),
+            }
+        };
         let summary = match summary {
-            Ok(s) if !s.trim().is_empty() => s,
-            Ok(_) | Err(_) => {
-                emit(&Event::Warning { message: "context compaction failed; continuing with the full history".into() });
-                return;
+            Ok(s) => s,
+            Err(why) => {
+                emit(&Event::Warning {
+                    message: format!("context compaction failed ({why}); continuing with the full history"),
+                });
+                return false;
             }
         };
         let old = std::mem::take(&mut session.messages);
@@ -1078,6 +1165,7 @@ impl<'a> Agent<'a> {
         )));
         emit(&Event::Warning { message: format!("context compacted ({} messages summarised)", old.len()) });
         self.save(session, emit);
+        true
     }
 
     fn execute(
