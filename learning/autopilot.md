@@ -75,14 +75,14 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [ ] (269) regression from 251: a leading quoted assignment (`RUSTFLAGS="-D warnings" cargo build`) asks
   - [ ] (270) git `-c` key list misses `init.templateDir` and over-matches harmless keys (`core.quotepath`, `diff.renames` …)
   - [ ] (271) "always" on `/usr/bin/git status` stores `bash:/usr/bin/git`, covering push
-  - [ ] (272) parallel reads record the mtime after the batch, so a file rewritten meanwhile counts as read
-  - [ ] (273) fix 262 misses commands moved to the background at their timeout
-  - [ ] (274) verify gate: `cd sub || exit 1; cargo test` counts as a change
-  - [ ] (275) a refused hashline edit can show ~400 KB, ignoring `max_output_chars`
-  - [ ] (276) with a gate limit, read-only MCP calls are refused with a misleading "file changes" message
-  - [ ] (277) a tampered `.oxgraft/placeholders` can delete a user's own empty protected-name file
-  - [ ] (278) the `compact_at` floor is computed once per run (tools added mid-run not counted)
-  - [ ] (279) calls interrupted before they start in a batch still push loop-guard keys
+  - [x] (272) parallel reads record the mtime after the batch, so a file rewritten meanwhile counts as read
+  - [x] (273) fix 262 misses commands moved to the background at their timeout
+  - [x] (274) verify gate: `cd sub || exit 1; cargo test` counts as a change
+  - [x] (275) a refused hashline edit can show ~400 KB, ignoring `max_output_chars`
+  - [x] (276) with a gate limit, read-only MCP calls are refused with a misleading "file changes" message
+  - [x] (277) a tampered `.oxgraft/placeholders` can delete a user's own empty protected-name file
+  - [x] (278) the `compact_at` floor is computed once per run (tools added mid-run not counted)
+  - [x] (279) calls interrupted before they start in a batch still push loop-guard keys
 - [x] Independent review of iterations 222–245: 2 serious, 6 correctness, 6 minor findings (all fixed, iterations 248–261):
   - [x] (248) symlinked protected names (`CLAUDE.md -> AGENTS.md`) can be replaced from inside the sandbox
   - [x] (249) placeholders leak when two Oxgraft processes overlap
@@ -194,3 +194,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   for output to drain). CI now uses Rust 1.100 (deprecated `fetch_update`).
 - 2026-12-08: review fixes 251–261 merged; every finding of the 222–245
   review is fixed. Open: 263 (git global options vs deny rules), 264.
+- 2026-12-08: review fixes 272–279 merged (parallel-read mtime, moved
+  commands drain, verify-gate conditional exit and MCP wording, hashline
+  reveal cap, placeholder dev/inode record, compact_at floor per turn).
+  In flight: shell-rule fixes 265–271, egress proxy (0174), diagnostics
+  after edits (0175).
