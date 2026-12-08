@@ -790,6 +790,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         config.context_window = Some(LOCAL_CONTEXT_WINDOW);
     }
     config.verify_command = cfg.verify_command.clone();
+    config.verify_gate = cfg.verify_gate;
     config.stream = cfg.stream;
     config.todo_reminder = !common.plan;
     config.checkpoints = cfg.checkpoints;
@@ -1208,6 +1209,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
             if cfg.context_window_default { " (default; 32768 for local models)" } else { "" }
         ),
         format!("{:<20} {}", "verify_command", or(cfg.verify_command.clone(), "(none)")),
+        format!("{:<20} {}", "verify_gate", cfg.verify_gate.map_or("off".into(), |v| v.to_string())),
         format!("{:<20} {}", "instructions", cfg.instructions.len()),
         format!("{:<20} {}", "hooks", cfg.hooks.len()),
         format!(

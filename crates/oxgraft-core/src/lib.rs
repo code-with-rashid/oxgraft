@@ -14,6 +14,7 @@ pub mod retry;
 pub mod schema;
 pub mod secrets;
 pub mod session;
+mod verify_gate;
 
 pub use agent::{Agent, AgentConfig, Answer, Approver, Fixed, Outcome, Status, SubagentType};
 pub use restrictions::Restrictions;

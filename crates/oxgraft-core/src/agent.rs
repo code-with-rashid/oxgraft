@@ -88,6 +88,9 @@ pub struct AgentConfig {
     pub subagents: bool,
     /// Command run after any turn that changed files; failures go back to the model.
     pub verify_command: Option<String>,
+    /// After this many file changes with no test or build run, nudge the model and
+    /// refuse further changes until it verifies (GRAFT-0162). `None`: off.
+    pub verify_gate: Option<u32>,
     /// Stream model output as `text_delta` events (ADR 0007).
     pub stream: bool,
     /// Snapshot the workspace into a private git repo after turns that may have
@@ -132,6 +135,7 @@ impl AgentConfig {
             context_window: Some(200_000),
             subagents: true,
             verify_command: None,
+            verify_gate: None,
             stream: true,
             checkpoints: false,
             shell: crate::hooks::Shell::default(),
@@ -782,6 +786,12 @@ impl<'a> Agent<'a> {
         let mut continuations = 0;
         let mut changed_files = false;
         let mut verify_failures = 0;
+        let mut gate = crate::verify_gate::VerifyGate::new(self.config.verify_gate);
+        let checks: Vec<&str> = [&self.config.verify_command, &self.config.finish_check]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
         let mut finish_failures = 0;
         let mut schema_failures = 0;
         let mut stop_rounds = 0;
@@ -1140,7 +1150,11 @@ impl<'a> Agent<'a> {
             let truncated = completion.stop == StopReason::MaxTokens;
             let may_change = calls.iter().any(|(_, name, _)| !READ_ONLY_TOOLS.contains(&name.as_str()));
             let mut results = Vec::with_capacity(calls.len());
+            let auto_check = self.config.verify_command.is_some() && verify_failures < MAX_VERIFY_ROUNDS;
             for (index, (id, name, input)) in calls.into_iter().enumerate() {
+                // GRAFT-0162: changes the automatic check will verify after this turn pass the gate.
+                let kind = crate::verify_gate::classify(&name, &input, &checks);
+                let covered = auto_check && (changed_files || matches!(name.as_str(), "edit" | "write"));
                 emit(&Event::ToolCall { id: id.clone(), tool: name.clone(), input: input.clone() });
                 if name == "todo"
                     && let Some(items) = input["items"].as_array()
@@ -1164,8 +1178,12 @@ impl<'a> Agent<'a> {
                         "Not executed: your response hit the output token limit, so this tool call may be incomplete. \
                          Retry with a smaller step (e.g. several smaller edits instead of one large write).",
                     )
+                } else if let Some(why) = gate.refusal(kind, covered) {
+                    ToolOutput::error(why)
                 } else {
-                    self.execute(session, &mut state, &id, &name, &input, emit)
+                    let output = self.execute(session, &mut state, &id, &name, &input, emit);
+                    gate.record(kind, output.is_error, &output.content);
+                    output
                 };
                 // Known secret values never enter the history or the event stream (GRAFT-0145).
                 let output = ToolOutput { content: self.config.secrets.mask(&output.content), ..output };
@@ -1187,6 +1205,7 @@ impl<'a> Agent<'a> {
                 && verify_failures < MAX_VERIFY_ROUNDS
             {
                 let (ok, out) = crate::hooks::run_check(&self.config.shell, command, &self.config.workspace, 300, true);
+                gate.verified();
                 if ok {
                     verify_failures = 0;
                 } else {
@@ -1199,6 +1218,11 @@ impl<'a> Agent<'a> {
                 }
             }
             changed_files = false;
+            // Verify gate (GRAFT-0162, after VT Code's anti-blind-editing).
+            if let Some(nudge) = gate.nudge() {
+                emit(&Event::Warning { message: "unverified file changes; asking the model to run checks".into() });
+                results.push(Block::text(nudge));
+            }
             // Consecutive-mistake breaker (GRAFT-0041, after Cline's mistake tracker):
             // nudge at 6 failed tool calls in a row, stop at 12.
             if consecutive_errors == MISTAKE_NUDGE {

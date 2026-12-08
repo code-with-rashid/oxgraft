@@ -2014,3 +2014,55 @@ fn deferred_mcp_tools_are_found_with_tool_search() {
     assert!(has(1, "mcp__gh__create_issue") && !has(1, "tool_search"));
     assert!(has(3, "mcp__gh__create_issue"));
 }
+
+// SPEC-0003 AC24 (GRAFT-0162): after `verify_gate` unverified changes the model is
+// told to verify and further changes are refused until a test or build runs.
+#[test]
+fn verify_gate_refuses_changes_until_a_check_runs() {
+    let ws = Ws::new("verify-gate");
+    let write = |p: &str| json!({"tool_calls": [{"name": "write", "input": {"path": p, "content": "x\n"}}]});
+    // Exits with an error at once on every platform, but it ran: that counts.
+    let check = json!({"tool_calls": [{"name": "bash", "input": {"command": "cargo check --manifest-path missing/Cargo.toml"}}]});
+    let (status, events, session) = run_with(
+        &ws,
+        json!({"turns": [write("a.txt"), write("b.txt"), write("c.txt"), check, write("c.txt"), {"text": "done"}]}),
+        |c| c.verify_gate = Some(2),
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    let r = tool_results(&events);
+    assert!(r[0].0 && r[1].0, "{r:?}");
+    assert!(!r[2].0 && r[2].1.starts_with("Not executed: 2 file changes"), "{r:?}");
+    assert!(r[3].1.contains("exit code:"), "{r:?}");
+    assert!(r[4].0, "a check clears the gate: {r:?}");
+    assert!(ws.0.join("c.txt").exists());
+    let texts: Vec<String> = session.messages.iter().map(|m| m.text()).collect();
+    assert!(texts[4].contains("Run the tests or build now"), "nudge after the second change: {texts:?}");
+    assert!(!texts[2].contains("Run the tests"), "{texts:?}");
+
+    // With `verify_command`, edits it will check pass the gate; shell-only changes don't.
+    let ws = Ws::new("verify-gate-auto");
+    let bash = |c: &str| json!({"tool_calls": [{"name": "bash", "input": {"command": c}}]});
+    let (status, events, _) = run_with(
+        &ws,
+        json!({"turns": [
+            {"tool_calls": [
+                {"name": "write", "input": {"path": "a.txt", "content": "a\n"}},
+                {"name": "write", "input": {"path": "b.txt", "content": "b\n"}}
+            ]},
+            bash("mkdir d1"),
+            bash("mkdir d2"),
+            {"text": "done"}
+        ]}),
+        |c| {
+            c.verify_gate = Some(1);
+            c.verify_command = Some("echo ok".into());
+        },
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    let r = tool_results(&events);
+    assert!(r[0].0 && r[1].0 && r[2].0, "{r:?}");
+    assert!(!r[3].0 && r[3].1.starts_with("Not executed"), "{r:?}");
+    assert!(!ws.0.join("d2").exists());
+}

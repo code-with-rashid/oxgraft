@@ -22,6 +22,8 @@ pub struct FileConfig {
     pub max_session_tokens: Option<u64>,
     /// Run after any turn that changed files (e.g. "cargo check"); failures go back to the model.
     pub verify_command: Option<String>,
+    /// After this many file changes with no test or build run, refuse more until the model verifies (0: off).
+    pub verify_gate: Option<u32>,
     /// Model context window in tokens (compaction at 80%); 0 disables compaction.
     pub context_window: Option<u64>,
     /// Stream model output as it is written (default true).
@@ -67,6 +69,8 @@ pub struct Config {
     pub max_tokens: u32,
     pub max_session_tokens: Option<u64>,
     pub verify_command: Option<String>,
+    /// GRAFT-0162: unverified file changes allowed before checks are required.
+    pub verify_gate: Option<u32>,
     pub context_window: Option<u64>,
     /// No layer set `context_window` (so a provider-specific default may apply).
     pub context_window_default: bool,
@@ -135,6 +139,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         max_tokens: 16_000,
         max_session_tokens: None,
         verify_command: None,
+        verify_gate: None,
         context_window: Some(200_000),
         context_window_default: true,
         stream: true,
@@ -364,6 +369,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.verify_command {
             cfg.verify_command = if v.trim().is_empty() { None } else { Some(v) };
+            used = true;
+        }
+        if let Some(v) = layer.verify_gate {
+            cfg.verify_gate = (v > 0).then_some(v);
             used = true;
         }
         if let Some(v) = layer.context_window {

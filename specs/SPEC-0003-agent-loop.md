@@ -105,3 +105,12 @@ trips. Every step is an event on the protocol stream.
   lines cut), an `instructions_updated` event is emitted, and the same change
   is not reported again. Earlier messages are never edited. After compaction
   the next user turn pins a fresh prompt with the current instructions.
+- **AC24** With `verify_gate = K` (off by default), after K successful file
+  changes (`edit`, `write`, or a `bash` command not known to be read-only)
+  with no verification in between, the model is told once to run the tests
+  or build, and further changes are refused (not executed) until one runs.
+  A verification is a `bash` command that runs a test, build, type or lint
+  check (or the configured verify command or finish check) and reports an
+  exit code, pass or fail, or the automatic `verify_command` run. Changes the
+  automatic `verify_command` will check at the end of the turn are not
+  refused; reads and checks are never refused.

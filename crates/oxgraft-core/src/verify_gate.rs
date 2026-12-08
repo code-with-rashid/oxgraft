@@ -1,0 +1,295 @@
+//! Verify gate (GRAFT-0162, after VT Code's anti-blind-editing): after `limit`
+//! file-changing tool calls with no test or build run in between, the model is
+//! told to verify, and further changes are refused until it does.
+//!
+//! A verification is a completed `bash` call that runs a test, build, type or
+//! lint check (or the configured `verify_command` / `finish_check`). Whether it
+//! passed does not matter: the point is fresh evidence after the edits, and a
+//! failing check must not stop the model from fixing what it found.
+//!
+//! `verify_command` already runs after every turn that edited or wrote a file,
+//! and that run counts as a verification. So the gate does not refuse a change
+//! the automatic check will cover at the end of the turn; it bites only where
+//! that check doesn't reach: when there is none, once it has given up after its
+//! failure rounds, and in turns whose only changes are shell commands.
+
+use serde_json::Value;
+
+/// What a tool call means to the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Changes files: `edit`, `write`, `apply_patch`, or a shell command not known to be read-only.
+    Mutation,
+    /// Runs tests, a build, or a type/lint check.
+    Verification,
+    /// Neither (reads, searches, read-only shell commands, other tools).
+    Neutral,
+}
+
+const FILE_TOOLS: &[&str] = &["edit", "write", "apply_patch", "multi_edit"];
+
+/// Classify a call. `known` are commands that count as verification when run
+/// verbatim (the configured verify command and finish check).
+pub(crate) fn classify(tool: &str, input: &Value, known: &[&str]) -> Kind {
+    if FILE_TOOLS.contains(&tool) {
+        return Kind::Mutation;
+    }
+    if tool != "bash" {
+        return Kind::Neutral;
+    }
+    if input["background"].as_bool() == Some(true) {
+        // A background command has no result yet, so it can't verify; judge it as a change only.
+        return if read_only(input["command"].as_str().unwrap_or("")) { Kind::Neutral } else { Kind::Mutation };
+    }
+    let command = input["command"].as_str().unwrap_or("").trim();
+    if command.is_empty() {
+        return Kind::Neutral;
+    }
+    if known.iter().any(|k| k.trim() == command) || segments(command).any(|s| is_check(&words(s))) {
+        return Kind::Verification;
+    }
+    if read_only(command) { Kind::Neutral } else { Kind::Mutation }
+}
+
+/// Split a command line at `&&`, `||`, `;`, `|` and newlines.
+fn segments(command: &str) -> impl Iterator<Item = &str> {
+    command.split(['&', '|', ';', '\n']).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// The words of one segment, without leading `VAR=value` assignments.
+fn words(segment: &str) -> Vec<&str> {
+    segment.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-')).collect()
+}
+
+/// Whether a segment runs tests, a build, or a type/lint check.
+fn is_check(w: &[&str]) -> bool {
+    let Some(&first) = w.first() else { return false };
+    let first = first.rsplit('/').next().unwrap_or(first);
+    let sub = w.get(1).copied().unwrap_or("");
+    let script = |i: usize| w.get(i).is_some_and(|s| CHECK_WORDS.iter().any(|c| s.starts_with(c)));
+    match first {
+        "cargo" => matches!(sub, "test" | "check" | "build" | "clippy" | "nextest" | "t" | "c" | "b"),
+        "npm" | "pnpm" | "yarn" | "bun" => script(1) || (matches!(sub, "run" | "run-script") && script(2)),
+        "npx" | "pnpx" | "bunx" => w.get(1).is_some_and(|t| TOOLS.contains(t)),
+        "go" => matches!(sub, "test" | "build" | "vet"),
+        "python" | "python3" | "uv" | "poetry" => {
+            w.windows(2).any(|p| p[0] == "-m" && matches!(p[1], "pytest" | "unittest" | "mypy" | "compileall"))
+                || w.iter().any(|t| TOOLS.contains(t))
+        }
+        "make" | "just" => sub.is_empty() || script(1) || sub.starts_with('-'),
+        "mvn" | "./mvnw" | "mvnw" => w[1..].iter().any(|t| matches!(*t, "test" | "verify" | "compile" | "package")),
+        "gradle" | "gradlew" => w[1..].iter().any(|t| matches!(*t, "test" | "build" | "check" | "assemble")),
+        "dotnet" | "swift" | "zig" | "deno" => matches!(sub, "test" | "build" | "check"),
+        "bundle" => w.contains(&"rspec") || w.contains(&"rake"),
+        "ruff" => sub == "check",
+        _ => TOOLS.contains(&first),
+    }
+}
+
+/// Script names that count as a check (`npm test`, `pnpm run typecheck`, `make check`).
+const CHECK_WORDS: &[&str] = &["test", "build", "check", "typecheck", "lint", "verify"];
+
+/// Commands that are checks on their own.
+const TOOLS: &[&str] = &[
+    "pytest",
+    "tsc",
+    "jest",
+    "vitest",
+    "mypy",
+    "pyright",
+    "eslint",
+    "ctest",
+    "rspec",
+    "phpunit",
+    "tox",
+    "nox",
+    "mocha",
+    "ava",
+    "playwright",
+    "rake",
+];
+
+/// Commands that only read. Anything else counts as a possible change.
+const READ_ONLY: &[&str] = &[
+    "ls", "cat", "head", "tail", "wc", "grep", "rg", "ag", "pwd", "echo", "printf", "tree", "file", "stat", "which",
+    "type", "du", "df", "sort", "uniq", "cut", "diff", "jq", "less", "more", "true", "cd", "env", "date", "whoami",
+    "uname", "basename", "dirname", "realpath", "readlink", "nl", "tr", "column", "fd", "find", "sed", "awk",
+];
+
+const GIT_READ: &[&str] =
+    &["status", "diff", "log", "show", "blame", "grep", "ls-files", "rev-parse", "branch", "describe", "shortlog"];
+
+/// Whether every segment of `command` is known not to change files.
+fn read_only(command: &str) -> bool {
+    // Output redirection writes a file (`2>&1` and `>/dev/null` don't).
+    let cleaned = command.replace("2>&1", "").replace(">/dev/null", "").replace("> /dev/null", "");
+    if cleaned.contains('>') {
+        return false;
+    }
+    segments(&cleaned).all(|s| {
+        let w = words(s);
+        let Some(&first) = w.first() else { return true };
+        match first {
+            "git" => w.get(1).is_some_and(|sub| GIT_READ.contains(sub)),
+            "sed" => !w.iter().any(|t| t.starts_with("-i") || *t == "--in-place"),
+            "find" => !w.iter().any(|t| matches!(*t, "-delete" | "-exec" | "-execdir" | "-ok" | "-fprint")),
+            "awk" => !s.contains("system("),
+            _ => READ_ONLY.contains(&first),
+        }
+    })
+}
+
+/// Counts unverified changes in one run.
+#[derive(Debug)]
+pub(crate) struct VerifyGate {
+    limit: Option<u32>,
+    unverified: u32,
+    nudged: bool,
+}
+
+impl VerifyGate {
+    pub(crate) fn new(limit: Option<u32>) -> Self {
+        Self { limit: limit.filter(|l| *l > 0), unverified: 0, nudged: false }
+    }
+
+    fn reached(&self) -> bool {
+        self.limit.is_some_and(|l| self.unverified >= l)
+    }
+
+    /// The refusal for a call, if the gate is closed. `covered`: the automatic
+    /// `verify_command` will run after this turn and check this change.
+    pub(crate) fn refusal(&self, kind: Kind, covered: bool) -> Option<String> {
+        (kind == Kind::Mutation && !covered && self.reached()).then(|| {
+            format!(
+                "Not executed: {} file changes since the last test or build run. Run the tests or build (with bash) \
+                 to check your changes, then continue editing.",
+                self.unverified
+            )
+        })
+    }
+
+    /// Record a call's result. Failed changes don't count; a verification that
+    /// ran to completion (pass or fail: `bash` reports an exit code) clears the
+    /// count. One moved to the background at its timeout has not finished.
+    pub(crate) fn record(&mut self, kind: Kind, is_error: bool, output: &str) {
+        match kind {
+            Kind::Mutation if !is_error && self.limit.is_some() => self.unverified += 1,
+            Kind::Verification if !is_error && output.contains("exit code:") => self.verified(),
+            _ => {}
+        }
+    }
+
+    /// The automatic `verify_command` ran.
+    pub(crate) fn verified(&mut self) {
+        self.unverified = 0;
+        self.nudged = false;
+    }
+
+    /// The note added to the tool results the first time the limit is reached
+    /// (after the automatic check, which clears the count when it runs).
+    pub(crate) fn nudge(&mut self) -> Option<String> {
+        if self.nudged || !self.reached() {
+            return None;
+        }
+        self.nudged = true;
+        Some(format!(
+            "[{} file changes since the last test or build run. Run the tests or build now (with bash); further \
+             changes are refused until you do.]",
+            self.unverified
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn bash(c: &str) -> Kind {
+        classify("bash", &json!({ "command": c }), &["./scripts/check.sh"])
+    }
+
+    // SPEC-0003 AC24 (GRAFT-0162): what counts as a change and as a verification.
+    #[test]
+    fn classifies_changes_and_checks() {
+        assert_eq!(classify("edit", &json!({}), &[]), Kind::Mutation);
+        assert_eq!(classify("write", &json!({}), &[]), Kind::Mutation);
+        assert_eq!(classify("apply_patch", &json!({}), &[]), Kind::Mutation);
+        assert_eq!(classify("read", &json!({}), &[]), Kind::Neutral);
+        assert_eq!(classify("mcp__x__y", &json!({}), &[]), Kind::Neutral);
+        for check in [
+            "cargo test --workspace",
+            "cd crates && cargo clippy -- -D warnings",
+            "RUST_LOG=1 cargo check",
+            "pnpm run typecheck",
+            "npm test",
+            "yarn build",
+            "npx tsc --noEmit",
+            "python -m pytest -q",
+            "pytest tests/",
+            "go test ./...",
+            "make",
+            "make check",
+            "./gradlew build",
+            "cargo fmt && cargo test 2>&1 | tail -20",
+            "./scripts/check.sh",
+        ] {
+            assert_eq!(bash(check), Kind::Verification, "{check}");
+        }
+        for read in [
+            "ls -la",
+            "git status && git diff",
+            "grep -rn foo src | head",
+            "cat a > /dev/null",
+            "cat a 2>&1 | head",
+            "find . -name x",
+        ] {
+            assert_eq!(bash(read), Kind::Neutral, "{read}");
+        }
+        for change in [
+            "sed -i s/a/b/ f.rs",
+            "echo hi > f.txt",
+            "rm -rf build",
+            "mv a b",
+            "git commit -am x",
+            "find . -name '*.o' -delete",
+            "python fix.py",
+            "npm install",
+            "npm ci",
+        ] {
+            assert_eq!(bash(change), Kind::Mutation, "{change}");
+        }
+        assert_eq!(classify("bash", &json!({"command": "cargo test", "background": true}), &[]), Kind::Mutation);
+    }
+
+    // SPEC-0003 AC24 (GRAFT-0162): nudge at the limit, refuse past it, clear on a check.
+    #[test]
+    fn gate_nudges_refuses_and_clears() {
+        let mut off = VerifyGate::new(None);
+        for _ in 0..10 {
+            off.record(Kind::Mutation, false, "");
+        }
+        assert!(off.refusal(Kind::Mutation, false).is_none() && off.nudge().is_none(), "off by default");
+
+        let mut gate = VerifyGate::new(Some(2));
+        gate.record(Kind::Mutation, false, "");
+        gate.record(Kind::Mutation, true, ""); // a failed change doesn't count
+        assert!(gate.refusal(Kind::Mutation, false).is_none());
+        gate.record(Kind::Mutation, false, "");
+        assert!(gate.nudge().unwrap().contains("2 file changes"));
+        assert!(gate.nudge().is_none(), "nudged once");
+        assert!(gate.refusal(Kind::Mutation, false).unwrap().starts_with("Not executed"));
+        assert!(gate.refusal(Kind::Neutral, false).is_none(), "reads still run");
+        assert!(gate.refusal(Kind::Verification, false).is_none(), "checks still run");
+        assert!(gate.refusal(Kind::Mutation, true).is_none(), "verify_command is active");
+        gate.record(Kind::Verification, true, ""); // refused or failed to start: not a verification
+        gate.record(Kind::Verification, false, "moved to the background"); // still running
+        assert!(gate.refusal(Kind::Mutation, false).is_some());
+        gate.record(Kind::Verification, false, "exit code: 101\nerror: could not compile");
+        assert!(gate.refusal(Kind::Mutation, false).is_none(), "a completed check clears the count");
+        gate.record(Kind::Mutation, false, "");
+        gate.record(Kind::Mutation, false, "");
+        gate.verified();
+        assert!(gate.refusal(Kind::Mutation, false).is_none(), "the automatic check counts too");
+    }
+}
