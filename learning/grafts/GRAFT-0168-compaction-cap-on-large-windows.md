@@ -54,3 +54,15 @@ Needed: long real-model sessions on a 1M-token model with and without
 ## Decision
 
 Pending.
+
+## Review fix (iteration 261)
+
+Review 222 (M6): `compact_at` had no lower bound. A value below the system
+prompt and tool schema size made every turn compact, and the thrash breaker
+then stopped the run with a context diagnosis that did not name the cause.
+Now a value under that fixed size plus 2,000 tokens of headroom
+(`COMPACT_AT_HEADROOM`) is ignored for the run with one warning that names the
+smallest useful value, and the 80%-of-window rule applies. SPEC-0006 AC60;
+test `compact_at_below_the_prompt_size_falls_back_to_the_window_rule`
+(`compact_at_caps_the_compaction_point` and `notes_survive_compaction` now use
+a realistic cap).

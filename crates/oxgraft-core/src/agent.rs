@@ -211,6 +211,9 @@ pub struct Outcome {
 }
 
 const MAX_CONTINUATIONS: u32 = 3;
+/// Room `compact_at` must leave above the fixed prompt (system prompt and tool
+/// definitions) for the summary and the task, in tokens (M6 review fix).
+pub const COMPACT_AT_HEADROOM: u64 = 2_000;
 /// The `<user_notes>` block that opens the session (the first block of the
 /// first message), if any (GRAFT-0170).
 fn opening_notes(messages: &[Message]) -> Option<String> {
@@ -981,6 +984,7 @@ impl<'a> Agent<'a> {
         let mut failed_compactions = 0u32;
         let mut back_to_back = 0u32;
         let mut last_compaction: Option<u32> = None;
+        let compact_at = self.effective_compact_at(&system, &specs, depth, emit);
 
         for turn in 1..=self.config.max_turns {
             if self.config.cancelled() {
@@ -1498,7 +1502,7 @@ impl<'a> Agent<'a> {
 
             let context_used = completion.usage.input_tokens + completion.usage.output_tokens;
             if let Some(window) = self.config.context_window
-                && context_used > self.config.compact_at.map_or(window * 8 / 10, |cap| cap.min(window * 8 / 10))
+                && context_used > compact_at.map_or(window * 8 / 10, |cap| cap.min(window * 8 / 10))
             {
                 // Compaction thrash breaker (GRAFT-0119, after Claude Code): a context that
                 // is still full right after compacting, or compaction failing twice in a
@@ -2358,6 +2362,38 @@ impl<'a> Agent<'a> {
             }
         }
         output
+    }
+
+    /// `compact_at` (GRAFT-0168) as this run uses it. A value no compaction can
+    /// get under (the system prompt and tool definitions alone, plus
+    /// [`COMPACT_AT_HEADROOM`]) would compact every turn until the thrash
+    /// breaker stops the run (M6 review fix), so it is ignored with one
+    /// warning and the window rule applies.
+    fn effective_compact_at(
+        &self,
+        system: &str,
+        specs: &[ToolSpec],
+        depth: u32,
+        emit: &mut dyn FnMut(&Event),
+    ) -> Option<u64> {
+        let cap = self.config.compact_at?;
+        self.config.context_window?;
+        let est = crate::context::estimate_tokens;
+        let fixed = (est(system) + est(&serde_json::to_string(specs).unwrap_or_default())) as u64;
+        let floor = fixed + COMPACT_AT_HEADROOM;
+        if cap >= floor {
+            return Some(cap);
+        }
+        if depth == 0 {
+            emit(&Event::Warning {
+                message: format!(
+                    "compact_at = {cap} is ignored: the system prompt and tool definitions alone use ~{fixed} \
+                     tokens, so every turn would compact; set it to at least {floor}. Compacting at 80% of the \
+                     context window instead"
+                ),
+            });
+        }
+        None
     }
 
     /// What a call means to the verify gate (GRAFT-0162), judged on what the

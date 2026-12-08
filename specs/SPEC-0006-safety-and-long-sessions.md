@@ -177,3 +177,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   word is quoted or escaped is at least `ask`. `trap ARG SIGNAL…` is read as
   code-evaluating, like `eval` (`trap 'git push' EXIT` is denied by a deny on
   `git push*`; an expansion in `ARG` is uninspectable), and gives no "always" key.
+- **AC60** A `compact_at` below the estimated size of the system prompt and
+  tool definitions plus 2,000 tokens of headroom is ignored for the run, with
+  one warning naming the smallest useful value, and compaction falls back to
+  80% of the context window instead of compacting every turn.

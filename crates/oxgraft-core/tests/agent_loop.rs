@@ -2242,7 +2242,7 @@ fn edited_commands_refused_by_a_hook_are_reported_as_not_run() {
 #[test]
 fn compact_at_caps_the_compaction_point() {
     let script = json!({"turns": [
-        {"tool_calls": [{"name": "ls", "input": {}}]},
+        {"text": "x".repeat(400_000), "tool_calls": [{"name": "ls", "input": {}}]},
         {"text": "SUMMARY: listed the workspace"},
         {"text": "all done"}
     ]});
@@ -2255,7 +2255,7 @@ fn compact_at_caps_the_compaction_point() {
         script,
         |c| {
             c.context_window = Some(1_000_000);
-            c.compact_at = Some(10);
+            c.compact_at = Some(60_000);
         },
         None,
     );
@@ -2523,7 +2523,7 @@ fn notes_survive_compaction() {
     let memory = oxgraft_core::memory::Memory::at(store.clone(), "global");
     memory.add("user prefers tabs").unwrap();
     let script = json!({"turns": [
-        {"tool_calls": [{"name": "ls", "input": {}}]},
+        {"text": "x".repeat(400_000), "tool_calls": [{"name": "ls", "input": {}}]},
         {"text": "SUMMARY: listed the workspace"},
         {"text": "all done"}
     ]});
@@ -2531,7 +2531,7 @@ fn notes_survive_compaction() {
         &ws,
         script,
         |c| {
-            c.compact_at = Some(10);
+            c.compact_at = Some(60_000);
             c.memory = Some(memory.clone());
         },
         None,
@@ -2971,4 +2971,30 @@ sub = { type = "string", description = "Subcommand" }"#,
         .collect();
     assert_eq!(asked.len(), 2, "{asked:?}");
     assert!(asked[0].starts_with("cargo check --help") && asked[1].starts_with("cargo clean --help"), "{asked:?}");
+}
+
+// SPEC-0006 AC60 (M6 review fix): a `compact_at` below the fixed prompt (system
+// prompt and tool definitions) plus headroom is ignored with one warning, and
+// the window rule applies, instead of compacting every turn.
+#[test]
+fn compact_at_below_the_prompt_size_falls_back_to_the_window_rule() {
+    let ws = Ws::new("compact-at-floor");
+    let ls = json!({"tool_calls": [{"name": "ls", "input": {}}]});
+    let (status, events, session) = run_with(
+        &ws,
+        json!({"turns": [ls.clone(), {"tool_calls": [{"name": "ls", "input": {"path": "."}}]}, {"text": "done"}]}),
+        |c| c.compact_at = Some(10),
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    assert_eq!(session.compactions, 0);
+    let warnings: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Warning { message } if message.contains("compact_at") => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("is ignored") && warnings[0].contains("80%"), "{warnings:?}");
 }
