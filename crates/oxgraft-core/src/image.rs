@@ -100,8 +100,18 @@ pub fn load(workspace: &Path, path: &str, may_read: &dyn Fn(&str) -> bool) -> Re
         return Err(unreadable("the path is empty".into()));
     }
     let root = workspace.canonicalize().map_err(|e| unreadable(format!("workspace not accessible: {e}")))?;
-    let joined = if Path::new(path).is_absolute() { PathBuf::from(path) } else { root.join(path) };
-    let normalized = normalize(&joined);
+    let normalized = if Path::new(path).is_absolute() {
+        // An absolute path may name the workspace as given rather than its
+        // canonical form (macOS `/var` vs `/private/var`): rebase it on `root`.
+        let given = normalize(Path::new(path));
+        let ws = std::path::absolute(workspace).map(|w| normalize(&w)).unwrap_or_else(|_| root.clone());
+        match given.strip_prefix(&ws) {
+            Ok(rest) if !given.starts_with(&root) => root.join(rest),
+            _ => given,
+        }
+    } else {
+        normalize(&root.join(path))
+    };
     // Refused by name before the file is touched, symlink or not.
     if !normalized.starts_with(&root) {
         return Err(ImageError::OutsideWorkspace(shown));
@@ -234,6 +244,18 @@ mod tests {
         assert_eq!(block, Block::Image { media_type: "image/png".into(), data: base64(PNG) });
         let abs = t.ws().join("shots/a.PNG").to_string_lossy().to_string();
         assert!(load(&t.ws(), &abs, &|_| true).is_ok(), "absolute paths inside the workspace work");
+        // The workspace named through a symlink (as macOS `/var` is), with an
+        // absolute path through the same link.
+        #[cfg(unix)]
+        {
+            let link = t.0.join("link");
+            std::os::unix::fs::symlink(t.ws(), &link).unwrap();
+            let abs = link.join("shots/a.PNG").to_string_lossy().to_string();
+            assert!(load(&link, &abs, &|_| true).is_ok(), "absolute path through a linked workspace");
+            let out = link.join("../out.png").to_string_lossy().to_string();
+            std::fs::write(t.0.join("out.png"), PNG).unwrap();
+            assert_eq!(load(&link, &out, &|_| true), Err(ImageError::OutsideWorkspace(out.clone())));
+        }
     }
 
     // SPEC-0001 AC42: one test per refusal.
