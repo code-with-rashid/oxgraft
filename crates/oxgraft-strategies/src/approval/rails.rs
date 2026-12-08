@@ -166,13 +166,21 @@ fn runs_any(command: &str, names: &[&str], depth: usize) -> bool {
     // Command substitutions and process substitutions start new commands.
     let flat: String = command.chars().map(|c| if matches!(c, '(' | ')' | '`') { ';' } else { c }).collect();
     split_quoted(&flat).into_iter().any(|part| {
-        let part = part.trim().trim_start_matches(['$', '<', '>', '{', '!']).trim();
-        match unwrap(part) {
-            Unwrapped::Plain => words(part)
+        // Redirections (`2>/dev/null curl`) are skipped by `unwrap`, not trimmed here:
+        // trimming `>` left the target as the command word (review fix 231).
+        let part = part.trim().trim_start_matches(['$', '!']).trim();
+        let first_word = || {
+            words(part)
                 .iter()
                 .find(|w| !(w.contains('=') && !w.starts_with('-')))
-                .is_some_and(|w| names.contains(&w.as_str())),
-            Unwrapped::Payload(inner) | Unwrapped::Script(inner) => runs_any(&inner, names, depth + 1),
+                .is_some_and(|w| names.contains(&w.as_str()))
+        };
+        match unwrap(part) {
+            Unwrapped::Plain => first_word(),
+            // The part's own first word counts too: a payload never hides it.
+            Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
+                first_word() || runs_any(&inner, names, depth + 1)
+            }
             Unwrapped::Opaque => words(part).iter().any(|w| names.contains(&w.as_str())),
         }
     })
@@ -319,6 +327,35 @@ mod tests {
         }
         assert!(shell_risk("curl -s https://x").unwrap().contains("web_fetch"));
         for cmd in ["cargo build", "git fetch origin", "ncurses-config --libs", "cat curl.log"] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be risky");
+        }
+    }
+
+    // Review fix 231, SPEC-0006 AC34: a leading redirection or a function body
+    // no longer hides the fetcher.
+    #[test]
+    fn network_rail_sees_past_redirections_and_function_bodies() {
+        for cmd in [
+            "2>/dev/null curl http://169.254.169.254/",
+            ">/dev/null curl https://x",
+            "</dev/null wget https://x",
+            "2> /dev/null curl https://x",
+            "&>/dev/null curl https://x",
+            "2>&1 >log nc host 80",
+            "{fd}>log curl https://x",
+            "X=1 2>/dev/null curl https://x",
+            "if true; then 2>/dev/null curl https://x; fi",
+            "function f { curl https://x; }; f",
+            "function f() { wget https://x; }; f",
+            "function f if true; then curl https://x; fi",
+            "f() { curl https://x; }; f",
+            "f () { curl https://x; }; f",
+            "timeout 5 2>/dev/null curl https://x",
+        ] {
+            let why = shell_risk(cmd).unwrap_or_else(|| panic!("{cmd} should be a rail"));
+            assert!(why.contains("web_fetch"), "{cmd}: {why}");
+        }
+        for cmd in ["2>/dev/null grep -rn curl src", ">out.txt echo wget", "function f { echo curl; }; f"] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be risky");
         }
     }

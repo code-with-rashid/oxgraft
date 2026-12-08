@@ -68,3 +68,15 @@ matches a fetcher only in command position: directly, behind wrappers, inside
 `sh -c`/`eval` payloads and substitutions (via GRAFT-0117's unwrapper); a part
 that can't be inspected still counts any mention. Test:
 `network_rail_ignores_mentions_in_arguments`.
+
+## Review fix (iteration 231)
+
+Review 200 (S3) found that a leading redirection or a function body hid the
+fetcher: `2>/dev/null curl http://169.254.169.254/`, `>/dev/null curl …`,
+`</dev/null wget …` and `function f { curl …; }; f` were not rails, because the
+rail trimmed `<>` and took the redirection target (or the `function` keyword) as
+the command word. GRAFT-0117's unwrapper now skips leading redirections (`N>`,
+`N>>`, `>`, `<`, `&>`, `N>&M`, `<<<`, `{fd}>`, with or without a separate target
+word) and treats a function definition's body as a payload; the rail no longer
+trims `<>{`, and a payload never hides the part's own first word. SPEC-0006 AC34,
+test `network_rail_sees_past_redirections_and_function_bodies`.

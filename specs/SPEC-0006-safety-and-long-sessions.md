@@ -109,3 +109,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   renamed, removed or replaced by a sandboxed command, so the protected path
   can't be carried away and re-created writable. Files inside it stay
   writable. On macOS a missing such directory can't be created either.
+- **AC34** The network rail of AC14 finds the fetcher after leading
+  redirections (`2>/dev/null curl …`, `>/dev/null curl …`, `</dev/null wget …`,
+  `&>f`, `2>&1`, `{fd}>f`, with the target attached or as the next word) and
+  inside function bodies (`function f { curl …; }`, `f() { curl …; }`); the
+  redirection target and the function name are not taken as the command.

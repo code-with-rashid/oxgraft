@@ -495,6 +495,25 @@ pub fn unwrap(part: &str) -> Unwrapped {
     let Some(first) = toks.first() else {
         return Unwrapped::Plain;
     };
+    // Leading redirections (`2>/dev/null git push`, `>f curl x`, `</dev/null wget x`)
+    // come before the command word: what follows is the command (review fix 231).
+    let redirections = leading_redirections(part, &toks);
+    if redirections > 0 {
+        return rest_source(part, &toks, redirections);
+    }
+    // Function definitions run their body when called (review fix 231):
+    // `function f { git push; }`, `function f() …`, `f() { git push; }`, `f () …`.
+    if first.value == "function" && !part[first.start..].starts_with(['\'', '"']) {
+        return function_body(part, &toks, 2);
+    }
+    if first.value.len() > 2 && first.value.ends_with("()") {
+        return rest_source(part, &toks, 1);
+    }
+    if toks.get(1).is_some_and(|t| t.value == "()")
+        || (toks.get(1).is_some_and(|t| t.value == "(") && toks.get(2).is_some_and(|t| t.value == ")"))
+    {
+        return function_body(part, &toks, 1);
+    }
     // `X=1 git push`
     let assignments = toks.iter().take_while(|t| is_assignment(&t.value)).count();
     if assignments > 0 {
@@ -555,6 +574,85 @@ pub fn unwrap(part: &str) -> Unwrapped {
         n if SHELLS.contains(&n) => script(unwrap_shell(&toks)),
         _ => Unwrapped::Plain,
     }
+}
+
+/// The source from token `i` on (quotes kept), or `Plain` when there is none.
+fn rest_source(part: &str, toks: &[Token], i: usize) -> Unwrapped {
+    match toks.get(i) {
+        Some(t) => Unwrapped::Payload(part[t.start..].to_string()),
+        None => Unwrapped::Plain,
+    }
+}
+
+/// The body of a function definition whose name ends before token `i`: an
+/// optional `()` (or `( )`) is skipped, the rest is the payload.
+fn function_body(part: &str, toks: &[Token], mut i: usize) -> Unwrapped {
+    match toks.get(i).map(|t| t.value.as_str()) {
+        Some("()") => i += 1,
+        Some("(") if toks.get(i + 1).is_some_and(|t| t.value == ")") => i += 2,
+        _ => {}
+    }
+    rest_source(part, toks, i)
+}
+
+/// Length in bytes of the redirection operator `raw` starts with (`>`, `2>>`,
+/// `&>`, `<&`, `>|`, `<<<`, `{fd}>` …), or 0. Process substitution (`<(`, `>(`)
+/// is not a redirection.
+fn redirection_op(raw: &str) -> usize {
+    let b = raw.as_bytes();
+    let mut i = 0;
+    if b.first() == Some(&b'{') {
+        // `{fd}>file`: bash allocates a descriptor named fd.
+        let Some(close) = raw.find('}') else { return 0 };
+        let name = &raw[1..close];
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return 0;
+        }
+        i = close + 1;
+    } else if b.first() == Some(&b'&') {
+        // `&>f`, `&>>f`
+        if b.get(1) != Some(&b'>') {
+            return 0;
+        }
+        i = if b.get(2) == Some(&b'>') { 3 } else { 2 };
+        return if b.get(i) == Some(&b'(') { 0 } else { i };
+    } else {
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    let Some(&op) = b.get(i).filter(|c| matches!(c, b'<' | b'>')) else {
+        return 0;
+    };
+    i += 1;
+    match (op, b.get(i)) {
+        (b'>', Some(b'>' | b'|' | b'&')) => i += 1,
+        (b'<', Some(b'<')) => {
+            i += 1;
+            if matches!(b.get(i), Some(b'<' | b'-')) {
+                i += 1;
+            }
+        }
+        (b'<', Some(b'&' | b'>')) => i += 1,
+        _ => {}
+    }
+    if b.get(i) == Some(&b'(') { 0 } else { i }
+}
+
+/// How many tokens at the start of `part` are redirections and their targets.
+fn leading_redirections(part: &str, toks: &[Token]) -> usize {
+    let mut i = 0;
+    while let Some(t) = toks.get(i) {
+        let raw = &part[t.start..];
+        let n = redirection_op(raw);
+        if n == 0 {
+            break;
+        }
+        // `2>/dev/null` carries its target; `2> /dev/null` takes the next word.
+        let attached = raw[n..].starts_with(|c: char| !c.is_whitespace());
+        i += if attached { 1 } else { 2 };
+    }
+    i.min(toks.len())
 }
 
 /// A code-evaluating wrapper's payload is a script.
@@ -821,6 +919,18 @@ mod tests {
             ("chrt -m", Unwrapped::Plain),
             ("then git push", payload("git push")),
             ("(git push)", payload("git push")),
+            // Review fix 231: leading redirections and function definitions.
+            ("2>/dev/null git push", payload("git push")),
+            (">/tmp/x git push", payload("git push")),
+            ("2> /dev/null git push", payload("git push")),
+            ("</dev/null 2>&1 git push", payload("git push")),
+            ("&>>log git push", payload("git push")),
+            ("<<<x git push", payload("git push")),
+            ("{fd}>log git push", payload("git push")),
+            ("function f { git push", payload("{ git push")),
+            ("function f() { git push", payload("{ git push")),
+            ("f() { git push", payload("{ git push")),
+            ("f ( ) { git push", payload("{ git push")),
         ] {
             assert_eq!(unwrap(cmd), want, "{cmd}");
         }
