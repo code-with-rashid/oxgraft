@@ -77,6 +77,10 @@ pub enum Event {
         /// be allowed, e.g. `write /srv/data` or `network pypi.org`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expansion: Option<String>,
+        /// `hook` when a pre_tool hook asked for this approval (GRAFT-0184):
+        /// only a person can allow it, whatever the mode, rules or `--yes`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<String>,
     },
     /// The approval decision for a tool call: `allow`, `deny`, or `ask_declined`.
     ApprovalResolved {
@@ -222,6 +226,7 @@ mod tests {
                 resource: "rm -rf target".into(),
                 risk: Some("r".into()),
                 expansion: None,
+                asked_by: Some("hook".into()),
             },
             Event::ApprovalResolved { id: "2".into(), decision: "deny".into(), decided_by: None, expansion: None },
             Event::ApprovalRequested {
@@ -230,6 +235,7 @@ mod tests {
                 resource: "pip install x".into(),
                 risk: None,
                 expansion: Some("write /home/me/.cache/pip".into()),
+                asked_by: None,
             },
             Event::ApprovalResolved {
                 id: "3".into(),

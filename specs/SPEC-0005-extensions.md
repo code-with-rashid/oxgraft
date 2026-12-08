@@ -144,3 +144,26 @@ scripts) without letting a cloned repository run code unasked.
   adds (`recall`, `remember`, `diagnostics`, besides those in AC17), nor a
   name starting with `mcp__`; such a declaration is ignored with a warning
   at config load.
+- **AC47** A `pre_tool` hook that exits 0 may print a decision on stdout as a
+  JSON object: `{"decision": "ask" | "deny" | "block" | "allow" | "approve",
+  "reason": "…"}`, or the Claude Code shape `{"hookSpecificOutput":
+  {"permissionDecision": …, "permissionDecisionReason": …}}`. `deny`/`block`
+  blocks like exit 2 (the reason is the feedback); `allow`/`approve` changes
+  nothing (the approval policy still decides); an unknown decision blocks
+  (fail closed). Stdout that is not a JSON object naming a decision is
+  ignored, as before; other hook events never read a decision (GRAFT-0184).
+- **AC48** `ask` sends the call to the interactive approval prompt in every
+  approval mode (`auto-edit` and `full-auto` included): allow rules, inert
+  auto-allow, an earlier "always" answer and the edited-command shortcut are
+  skipped. The prompt shows the hook's reason, escaped like every prompt, and
+  offers no "always"; an "always" answer counts as yes and is not remembered.
+  `approval_requested` carries `asked_by: "hook"`; the resolution is decided by
+  `user`. Several hooks asking are shown together.
+- **AC49** Only a person answers a hook's `ask`: headless runs, `--yes` and
+  `--yes-risky` deny it (`approval_resolved` `deny` by `policy`) with the
+  hook's reason in the tool result, and nothing runs. A writing subagent's
+  question goes to the person answering the parent's prompts (denied without
+  one); a read-only subagent, which never prompts, denies it. Custom and MCP
+  tools are treated the same way.
+- **AC50** A deny rule, and a later hook that blocks (exit 2, `deny`) or
+  fails, still win over an `ask`, without a prompt.

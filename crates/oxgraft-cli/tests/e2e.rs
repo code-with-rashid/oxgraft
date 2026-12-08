@@ -2641,3 +2641,58 @@ fn read_returns_images_when_configured() {
     assert!(*ok && output.contains("[image not attached (image/png, 20 bytes): mock/"), "{output}");
     assert!(output.contains("does not accept image input"), "{output}");
 }
+
+// GRAFT-0184 (SPEC-0005 AC48, AC49): a pre_tool hook that asks sends the call
+// to the person at the prompt even in full-auto; `--yes` and headless runs
+// deny it with the hook's reason.
+#[cfg(unix)]
+#[test]
+fn a_pre_tool_hook_can_ask_for_approval() {
+    use std::io::Write as _;
+    let ws = Ws::new("hook-ask");
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(
+        user_dir.join("config.toml"),
+        "[[hooks]]\nevent = \"pre_tool\"\ntools = [\"bash\"]\ncommand = '''case \"$OXGRAFT_TOOL_INPUT\" in \
+         *deploy*) echo '{\"decision\":\"ask\",\"reason\":\"deploys need a human\"}';; esac'''\n",
+    )
+    .unwrap();
+    let turns = json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo deploy > deployed.txt"}}]},
+        {"text": "done"}
+    ]);
+
+    // Headless, even with --yes-risky in full-auto: denied with the reason.
+    let model = ws.script(turns.clone());
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--yes-risky", "--mode", "full-auto", "--model", &model, "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let (ok, output) = &tool_results(&out)[0];
+    assert!(!ok && output.contains("deploys need a human") && output.contains("can't be asked"), "{output}");
+    assert!(!ws.0.join("deployed.txt").exists());
+    let evs = events(&out);
+    assert!(evs.iter().any(|e| matches!(e, Event::ApprovalRequested { asked_by: Some(b), .. } if b == "hook")));
+    assert!(evs.iter().any(|e| matches!(e, Event::ApprovalResolved { decision, decided_by: Some(by), .. }
+        if decision == "deny" && by == "policy")));
+
+    // Interactive, full-auto: the person is asked, sees the reason, says yes.
+    let model = ws.script(turns);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["chat", "--mode", "full-auto", "--model", &model])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"ship it\na\ny\n/exit\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("a pre_tool hook asks you to decide: deploys need a human"), "{err}");
+    assert!(!err.contains("[a]lways"), "no \"always\" for a hook's question: {err}");
+    assert_eq!(ws.read("deployed.txt"), "deploy\n");
+}

@@ -2327,6 +2327,16 @@ fn read_answer(line: &mut String) -> usize {
     })
 }
 
+/// Why a pre_tool hook asked (GRAFT-0184), line by line, escaped like every
+/// prompt so a hook (or a model-written file it quotes) can't repaint the screen.
+fn hook_reason_lines(reason: &str) -> Vec<String> {
+    let mut lines = reason.lines();
+    let mut out =
+        vec![format!("  ! a pre_tool hook asks you to decide: {}", printable(lines.next().unwrap_or_default()))];
+    out.extend(lines.map(|l| format!("    {}", printable(l))));
+    out
+}
+
 /// The sandbox expansion prompt (GRAFT-0178): what was refused, exactly what
 /// would be allowed (escaped like every prompt), and the scope.
 fn expansion_prompt(request: &oxgraft_core::sandbox_expansion::Request) -> (String, String) {
@@ -2380,6 +2390,19 @@ impl Approver for TerminalApprover {
     }
 
     fn approve(&self, tool: &str, action: &Action, input: &Value) -> Answer {
+        self.ask(tool, action, input, None)
+    }
+
+    // GRAFT-0184: the hook's reason, escaped, and no "always".
+    fn approve_hook(&self, tool: &str, action: &Action, input: &Value, reason: &str) -> Answer {
+        self.ask(tool, action, input, Some(reason))
+    }
+}
+
+impl TerminalApprover {
+    /// The approval prompt; `hook` is the reason a pre_tool hook asked for it
+    /// (GRAFT-0184), shown escaped, and such a call is never offered "always".
+    fn ask(&self, tool: &str, action: &Action, input: &Value, hook: Option<&str>) -> Answer {
         let detail = approval_detail(tool, action, input);
         let shown = render::escape_for_display(tool);
         // Never draw the "thinking" line over a prompt (GRAFT-0180).
@@ -2401,11 +2424,14 @@ impl Approver for TerminalApprover {
         if let Some(why) = risk {
             eprintln!("  ! risky: {why}. This is asked every time.");
         }
+        for line in hook.map(hook_reason_lines).unwrap_or_default() {
+            eprintln!("{line}");
+        }
         // Commands can be rewritten before they run (GRAFT-0161, after Warp).
         let command = input.get("command").and_then(Value::as_str);
         let edit = if command.is_some() { " / [e]dit" } else { "" };
         loop {
-            if risk.is_some() {
+            if risk.is_some() || hook.is_some() {
                 eprint!("  allow {shown}: {detail}? [y]es / [n]o{edit}, or say what to do instead: ");
             } else {
                 // Keyed on what runs (C5 review fix): a custom tool gets bash's prefixes.
@@ -2440,7 +2466,7 @@ impl Approver for TerminalApprover {
             match answer.trim().to_ascii_lowercase().as_str() {
                 "y" | "yes" => return Answer::Yes,
                 "n" | "no" | "" => return Answer::No,
-                "a" | "always" => return Answer::Always,
+                "a" | "always" if hook.is_none() => return Answer::Always,
                 "e" | "edit" if command.is_some() => {
                     eprintln!("    current: {}", printable(command.unwrap_or_default()));
                     eprint!("    run instead (empty to go back): ");
@@ -2955,6 +2981,25 @@ mod approval_indicator_tests {
         let out = indicator::testing::take();
         assert!(out.starts_with(indicator::ERASE) && !out.contains("thinking…"), "{out:?}");
         assert!(!indicator::testing::prompt_open());
+        indicator::clear();
+    }
+
+    // GRAFT-0184, SPEC-0005 AC48: a hook's question shows its reason escaped
+    // and offers no "always": `a` is asked again, `always` counts as yes.
+    #[test]
+    fn hook_questions_show_the_reason_and_offer_no_always() {
+        let _serial = indicator::testing::serial();
+        let lines = hook_reason_lines("deploys \u{1b}[2Jneed\na human\u{202e}");
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("hook asks you to decide: deploys \\x1b[2Jneed"), "{lines:?}");
+        assert!(!lines.concat().contains('\u{1b}') && !lines.concat().contains('\u{202e}'), "{lines:?}");
+        let action = Action { tool: "bash".into(), resource: "make deploy".into() };
+        let input = serde_json::json!({"command": "make deploy"});
+        answers(&["a", "y"]);
+        assert_eq!(TerminalApprover.approve_hook("bash", &action, &input, "why"), Answer::Yes);
+        assert_eq!(held().len(), 2, "`a` is not an answer here");
+        answers(&["a"]);
+        assert_eq!(TerminalApprover.approve("bash", &action, &input), Answer::Always, "plain prompts still offer it");
         indicator::clear();
     }
 }

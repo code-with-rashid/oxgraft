@@ -13,6 +13,15 @@
 //! stderr as the reason; a post_tool hook's stderr is appended to the tool result.
 //! Other failures (non-zero exit, timeout, cannot start) of a pre_tool hook block the
 //! call (fail closed, GRAFT-0033); for post_tool and session_end they are warnings.
+//!
+//! A pre_tool hook that exits 0 may print a decision as JSON on stdout
+//! (GRAFT-0184, after Qwen Code's PreToolUse `ask`): `{"decision": "ask",
+//! "reason": "…"}` sends the call to a person at the approval prompt whatever the
+//! mode or rules say (headless: denied); `"deny"`/`"block"` blocks it like exit 2;
+//! `"allow"`/`"approve"` changes nothing (the approval policy still decides). The
+//! Claude Code shape `{"hookSpecificOutput": {"permissionDecision": "ask",
+//! "permissionDecisionReason": "…"}}` is read too. Stdout that is not a JSON object
+//! with a decision is ignored, as before; an unknown decision blocks (fail closed).
 
 use std::io::Read as _;
 use std::path::Path;
@@ -90,6 +99,9 @@ pub enum HookResult {
     Feedback(String),
     /// Hook failed to run or exited non-zero (not 2).
     Failed(String),
+    /// `pre_tool` hooks only (GRAFT-0184): the hook asks a person to decide,
+    /// with this reason.
+    Ask(String),
 }
 
 impl Hook {
@@ -116,9 +128,10 @@ impl Hook {
             HookEvent::SessionStart => "session_start",
         };
         let capture = matches!(event, HookEvent::UserPrompt | HookEvent::SessionStart);
+        let decides = event == HookEvent::PreTool;
         cmd.current_dir(workspace)
             .stdin(Stdio::null())
-            .stdout(if capture { Stdio::piped() } else { Stdio::null() })
+            .stdout(if capture || decides { Stdio::piped() } else { Stdio::null() })
             .stderr(Stdio::piped())
             .env("OXGRAFT_HOOK_EVENT", event_name)
             .env("OXGRAFT_TOOL", tool);
@@ -163,14 +176,47 @@ impl Hook {
         // Hook output goes to the model: keep the end of very long output (GRAFT-0093,
         // after Claude Code 2.1.332 shortening hook text over ~50,000 characters).
         let err = keep_tail(reader.join().unwrap_or_default().trim(), MAX_HOOK_OUTPUT);
-        let out: String = out_reader.join().unwrap_or_default().trim().chars().take(20_000).collect();
+        let raw = out_reader.join().unwrap_or_default();
+        let out: String = raw.trim().chars().take(20_000).collect();
         match status.code() {
+            Some(0) if decides => self.decision(raw.trim()),
             Some(0) if capture && !out.is_empty() => HookResult::Context(out),
             Some(0) => HookResult::Ok,
             Some(2) => {
                 HookResult::Feedback(if err.is_empty() { format!("blocked by hook `{}`", self.command) } else { err })
             }
             code => HookResult::Failed(format!("hook `{}` exited with {code:?}: {err}", self.command)),
+        }
+    }
+}
+
+impl Hook {
+    /// A pre_tool hook's decision printed on stdout (GRAFT-0184, SPEC-0005
+    /// AC47). Anything that is not a JSON object naming a decision is `Ok`, as
+    /// before decisions existed.
+    fn decision(&self, stdout: &str) -> HookResult {
+        let Ok(serde_json::Value::Object(v)) = serde_json::from_str::<serde_json::Value>(stdout) else {
+            return HookResult::Ok;
+        };
+        let specific = v.get("hookSpecificOutput");
+        let (decision, reason) = match v.get("decision") {
+            Some(d) => (Some(d), v.get("reason")),
+            None => (
+                specific.and_then(|s| s.get("permissionDecision")),
+                specific.and_then(|s| s.get("permissionDecisionReason")),
+            ),
+        };
+        let Some(decision) = decision else { return HookResult::Ok };
+        let reason = reason.and_then(serde_json::Value::as_str).map(str::trim).filter(|r| !r.is_empty());
+        let reason = |fallback: String| reason.map_or(fallback, |r| keep_tail(r, MAX_HOOK_OUTPUT));
+        match decision.as_str() {
+            Some("ask") => HookResult::Ask(reason(format!("hook `{}` asks for your approval", self.command))),
+            Some("deny" | "block") => HookResult::Feedback(reason(format!("blocked by hook `{}`", self.command))),
+            Some("allow" | "approve") => HookResult::Ok,
+            _ => HookResult::Failed(format!(
+                "hook `{}` printed an unknown decision {decision} (expected ask, deny or allow)",
+                self.command
+            )),
         }
     }
 }
@@ -284,6 +330,43 @@ mod tests {
             hook("exit 1").run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None),
             HookResult::Failed(_)
         ));
+    }
+
+    // GRAFT-0184, SPEC-0005 AC47: a pre_tool hook's decision on stdout.
+    #[cfg(unix)]
+    #[test]
+    fn pre_tool_hooks_can_ask_on_stdout() {
+        let ws = std::env::temp_dir();
+        let run = |command: &str| hook(command).run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None);
+        assert_eq!(run(r#"echo '{"decision":"ask","reason":"touches prod"}'"#), HookResult::Ask("touches prod".into()));
+        assert_eq!(
+            run(r#"echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"why not"}}'"#),
+            HookResult::Ask("why not".into())
+        );
+        assert!(
+            matches!(run(r#"echo '{"decision":"ask"}'"#), HookResult::Ask(r) if r.contains("asks for your approval"))
+        );
+        assert_eq!(run(r#"echo '{"decision":"deny","reason":"no"}'"#), HookResult::Feedback("no".into()));
+        assert_eq!(run(r#"echo '{"decision":"allow"}'"#), HookResult::Ok);
+        // Backward compatible: stdout that names no decision changes nothing.
+        assert_eq!(run("echo checked"), HookResult::Ok);
+        assert_eq!(run(r#"echo '{"note":"hi"}'"#), HookResult::Ok);
+        // Fail closed on a decision we don't know.
+        assert!(
+            matches!(run(r#"echo '{"decision":"maybe"}'"#), HookResult::Failed(m) if m.contains("unknown decision"))
+        );
+        // A non-zero exit is judged by its code, whatever stdout says.
+        assert!(matches!(run(r#"echo '{"decision":"allow"}'; exit 1"#), HookResult::Failed(_)));
+        // Other events never ask.
+        let post = hook(r#"echo '{"decision":"ask"}'"#).run(
+            &Shell::default(),
+            &ws,
+            HookEvent::PostTool,
+            "bash",
+            "{}",
+            Some(""),
+        );
+        assert_eq!(post, HookResult::Ok);
     }
 
     #[test]

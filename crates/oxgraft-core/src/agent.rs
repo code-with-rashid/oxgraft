@@ -52,6 +52,14 @@ pub trait Approver {
     fn approve_expansion(&self, _request: &crate::sandbox_expansion::Request) -> crate::sandbox_expansion::Answer {
         crate::sandbox_expansion::Answer::No
     }
+    /// A call a pre_tool hook asked a person about, with the hook's `reason`
+    /// (GRAFT-0184). Only asked when [`Approver::is_person`] is true; the
+    /// additive default declines, so no fixed rule (`--yes`, `--yes-risky`)
+    /// ever approves it. An `Always` answer counts as `Yes`: nothing is
+    /// remembered for a hook's question.
+    fn approve_hook(&self, _tool: &str, _action: &Action, _input: &Value, _reason: &str) -> Answer {
+        Answer::No
+    }
 }
 
 /// An `approval_resolved` event naming who decided (GRAFT-0158).
@@ -813,6 +821,12 @@ impl Approver for WriterApprover<'_> {
     fn is_person(&self) -> bool {
         self.parent.is_person()
     }
+
+    // GRAFT-0184: a hook's question reaches the person too; without one the
+    // agent denies it before asking.
+    fn approve_hook(&self, tool: &str, action: &Action, input: &Value, reason: &str) -> Answer {
+        if self.parent.is_person() { self.parent.approve_hook(tool, action, input, reason) } else { Answer::No }
+    }
 }
 
 impl<'a> Agent<'a> {
@@ -1307,7 +1321,7 @@ impl<'a> Agent<'a> {
                 let event = hook.event;
                 let name = if event == HookEvent::SessionStart { "session_start" } else { "user_prompt" };
                 match hook.run(&self.config.shell, &self.config.workspace, event, "", task, None) {
-                    HookResult::Ok => {}
+                    HookResult::Ok | HookResult::Ask(_) => {}
                     HookResult::Context(extra) => {
                         task_text.push_str(&format!("\n\n[Context added by a {name} hook:]\n{extra}"));
                     }
@@ -1811,7 +1825,7 @@ impl<'a> Agent<'a> {
                         ) {
                             HookResult::Feedback(msg) => feedback.push(msg),
                             HookResult::Failed(msg) => emit(&Event::Warning { message: msg }),
-                            HookResult::Ok | HookResult::Context(_) => {}
+                            HookResult::Ok | HookResult::Context(_) | HookResult::Ask(_) => {}
                         }
                     }
                     if !feedback.is_empty() {
@@ -2551,6 +2565,7 @@ impl<'a> Agent<'a> {
             resource: command.clone(),
             risk: None,
             expansion: Some(described.clone()),
+            asked_by: None,
         });
         let request = Request { command, denied: denied.clone(), grant: grant.clone() };
         let (scope, keep) = match self.approver.approve_expansion(&request) {
@@ -2883,9 +2898,12 @@ impl<'a> Agent<'a> {
         }
 
         let input_json = input.to_string();
+        // GRAFT-0184: hooks that ask a person; a later hook's block still wins.
+        let mut hook_asks: Vec<String> = Vec::new();
         for hook in self.config.hooks.iter().filter(|h| h.matches(HookEvent::PreTool, name)) {
             match hook.run(&self.config.shell, &self.config.workspace, HookEvent::PreTool, name, &input_json, None) {
                 HookResult::Ok | HookResult::Context(_) => {}
+                HookResult::Ask(reason) => hook_asks.push(reason),
                 HookResult::Feedback(reason) => {
                     emit(&resolved(id, "deny", "hook"));
                     return Err(ToolOutput::failed(
@@ -2965,8 +2983,12 @@ impl<'a> Agent<'a> {
         } else {
             self.toolkit.approval.needs_fresh_yes(&action)
         };
+        let hook_ask = (!hook_asks.is_empty()).then(|| hook_asks.join("\n"));
         let mut by = "policy";
         let decision = match self.toolkit.approval.decide(&action) {
+            // A hook's ask (GRAFT-0184, SPEC-0005 AC48) goes to a person whatever
+            // the mode, allow rules or earlier "always" answers say; deny still wins.
+            Decision::Allow | Decision::Ask if hook_ask.is_some() => Decision::Ask,
             // Protected paths (GRAFT-0040) always need an explicit yes: no rule or
             // "always" answer can fast-path changes to agent config, CI or git internals.
             Decision::Allow | Decision::Ask if protected || memory_write => Decision::Ask,
@@ -2991,7 +3013,7 @@ impl<'a> Agent<'a> {
             }
             // The user wrote this command at the prompt (GRAFT-0161): a plain `ask`
             // is already answered. Deny rules, hooks and risk rails still apply.
-            Decision::Ask if fresh.is_none() && state.user_edited.as_ref() == Some(input) => {
+            Decision::Ask if hook_ask.is_none() && fresh.is_none() && state.user_edited.as_ref() == Some(input) => {
                 state.user_edited = None;
                 emit(&resolved(id, "allow", "user"));
             }
@@ -3002,7 +3024,24 @@ impl<'a> Agent<'a> {
                     resource: action.resource.clone(),
                     risk: fresh.clone(),
                     expansion: None,
+                    asked_by: hook_ask.as_ref().map(|_| "hook".into()),
                 });
+                // Only a person answers a hook's question (GRAFT-0184, SPEC-0005
+                // AC49): without one (headless, `--yes`, or a read-only subagent,
+                // which never prompts) it is denied, never approved automatically.
+                if let Some(reason) = &hook_ask
+                    && (!self.approver.is_person() || (state.depth > 0 && !state.writer))
+                {
+                    emit(&resolved(id, "deny", "policy"));
+                    return Err(ToolOutput::failed(
+                        ToolErrorKind::Denied,
+                        format!(
+                            "Not run: a pre_tool hook asked for the user's approval ({reason}), and the user can't \
+                             be asked here (no one is answering approval prompts, and --yes never approves this). \
+                             Don't retry; choose another approach, or finish and say what needs the user's approval."
+                        ),
+                    ));
+                }
                 // Bind the approval to what the user was shown (GRAFT-0148, after Kilo Code):
                 // a file that appears, disappears, is replaced or is re-pointed by a
                 // symlink while the prompt is open is not written.
@@ -3011,7 +3050,10 @@ impl<'a> Agent<'a> {
                     .filter(|_| matches!(name, "edit" | "write"))
                     .and_then(|_| input.get("path").and_then(Value::as_str).map(|p| self.config.workspace.join(p)));
                 let before = target.as_deref().map(FileIdentity::of);
-                let answer = self.approver.approve(name, &action, input);
+                let answer = match &hook_ask {
+                    Some(reason) => self.approver.approve_hook(name, &action, input, reason),
+                    None => self.approver.approve(name, &action, input),
+                };
                 if let (Some(path), Some(before)) = (&target, &before)
                     && !matches!(answer, Answer::No | Answer::NoWith(_) | Answer::Edit(_))
                     && FileIdentity::of(path) != *before
@@ -3081,9 +3123,11 @@ impl<'a> Agent<'a> {
                         output.content = format!("{note}\n{command}\n\n{}", output.content);
                         return Err(output);
                     }
-                    Answer::Always => {
+                    // A hook's question is asked every time (GRAFT-0184).
+                    Answer::Always if hook_ask.is_none() => {
                         state.always.extend(always_keys(always_tool, &action.resource));
                     }
+                    Answer::Always => {}
                     Answer::Yes => {}
                 }
                 emit(&resolved(id, "allow", "user"));
@@ -3123,7 +3167,7 @@ impl<'a> Agent<'a> {
                 &input_json,
                 Some(&output.content),
             ) {
-                HookResult::Ok | HookResult::Context(_) => {}
+                HookResult::Ok | HookResult::Context(_) | HookResult::Ask(_) => {}
                 HookResult::Feedback(feedback) => {
                     output.content.push_str(&format!("\n\nFeedback from a post_tool hook:\n{feedback}"));
                 }
@@ -3330,5 +3374,38 @@ mod loop_guard_tests {
         assert_eq!(check("aaaaaa"), None, "identical calls are the other guard's job");
         assert_eq!(check("abcdeabcdeabcde"), None, "period 5 is not checked");
         assert_eq!(check("a"), None);
+    }
+}
+
+#[cfg(test)]
+mod hook_ask_tests {
+    use super::*;
+
+    struct Person;
+
+    impl Approver for Person {
+        fn approve(&self, _: &str, _: &Action, _: &Value) -> Answer {
+            Answer::No
+        }
+        fn approve_hook(&self, _: &str, _: &Action, _: &Value, reason: &str) -> Answer {
+            if reason == "ok" { Answer::Yes } else { Answer::No }
+        }
+        fn is_person(&self) -> bool {
+            true
+        }
+    }
+
+    // GRAFT-0184, SPEC-0005 AC49: a writing subagent's hook questions go to the
+    // person answering the parent's prompts; no fixed rule approves them.
+    #[test]
+    fn writing_subagents_pass_a_hooks_question_to_the_person() {
+        let action = Action { tool: "bash".into(), resource: "deploy".into() };
+        let input = serde_json::json!({"command": "deploy"});
+        let writer = WriterApprover { parent: &Person };
+        assert_eq!(writer.approve_hook("bash", &action, &input, "ok"), Answer::Yes);
+        let unattended = Fixed(Answer::Yes);
+        let writer = WriterApprover { parent: &unattended };
+        assert_eq!(writer.approve_hook("bash", &action, &input, "ok"), Answer::No);
+        assert_eq!(Fixed(Answer::Yes).approve_hook("bash", &action, &input, "ok"), Answer::No);
     }
 }

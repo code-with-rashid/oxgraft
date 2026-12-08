@@ -32,7 +32,10 @@ flowchart TB
 ```mermaid
 flowchart TD
     start(["Model asks to run a tool"]) --> hook{"pre_tool hook?"}
-    hook -- "exit 2 or error" --> deny
+    hook -- "exit 2, deny or error" --> deny
+    hook -- "ask (unless a deny rule matches)" --> hookask(["Prompt you with the hook's reason<br/>(any mode, no 'always';<br/>headless and --yes: denied)"])
+    hookask -- "y" --> allow
+    hookask -- "n / guidance" --> declined
     hook -- "ok / none" --> stale{"edit/write on a file<br/>not read, or changed<br/>since?"}
     stale -- "yes" --> err(["Error back to model:<br/>read it first"])
     stale -- "no" --> anydeny{"Any matching<br/>deny rule?"}

@@ -271,7 +271,8 @@ trusted_workspaces = ["/home/me/code/my-repo"]
 event = "post_tool"            # pre_tool | post_tool | session_start | session_end | user_prompt | stop
 tools = ["edit", "write"]      # empty = all tools
 command = "cargo fmt --all"    # exit 2 = feedback (post_tool, stop) or block (pre_tool, user_prompt);
-                               # user_prompt stdout is added to the task
+                               # user_prompt stdout is added to the task; a pre_tool hook can
+                               # also ask you to approve the call (see "Hooks")
 
 [mcp_servers.github]
 command = "github-mcp-server"
@@ -298,6 +299,39 @@ cloned repository can't change which model you talk to or what runs without
 asking until you add it to `trusted_workspaces`. If those files change after
 you trusted the workspace (a `git pull` adds a hook), it is untrusted again
 until you review the change and run `oxgraft trust`.
+
+### Hooks
+
+A hook runs a command at a point in the session, in the workspace, with
+`OXGRAFT_HOOK_EVENT`, `OXGRAFT_TOOL` and `OXGRAFT_TOOL_INPUT` (the call as
+JSON) set; `post_tool` hooks also get `OXGRAFT_TOOL_OUTPUT`. A `pre_tool`
+hook decides whether a call goes ahead:
+
+| The hook… | The call |
+|---|---|
+| exits 0 (prints nothing, or no decision) | goes on to the approval rules as usual |
+| exits 2 | is blocked; stderr is the reason the model sees |
+| fails (other exit code, timeout, can't start) | is blocked (fail closed) |
+| exits 0 printing `{"decision": "ask", "reason": "…"}` | goes to you at the approval prompt |
+| exits 0 printing `{"decision": "deny", "reason": "…"}` | is blocked, like exit 2 |
+
+The JSON may also use the Claude Code shape, `{"hookSpecificOutput":
+{"permissionDecision": "ask", "permissionDecisionReason": "…"}}`; `allow`
+changes nothing, and an unknown decision blocks. An `ask` reaches the prompt
+in every mode, `auto-edit` and `full-auto` included, past allow rules and
+earlier "always" answers; the prompt shows the hook's reason and offers no
+"always". Only a person can approve it: `--yes`, `--yes-risky` and headless
+runs deny it with the reason (`approval_requested` carries `asked_by:
+"hook"`), as do read-only subagents; a writing subagent's question comes to
+you. A deny rule, or another hook that blocks, still wins.
+
+```sh
+#!/bin/sh
+# Ask before any command that mentions production.
+case "$OXGRAFT_TOOL_INPUT" in
+  *prod*) echo '{"decision":"ask","reason":"this command mentions prod"}' ;;
+esac
+```
 
 ### Custom tools
 
