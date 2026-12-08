@@ -458,6 +458,32 @@ fn lsp_diagnostics_after_edits_when_enabled() {
     let results = tool_results(&out);
     assert!(results[0].0 && !results[0].1.contains("diagnostics after edit"), "{results:?}");
 
+    // SPEC-0002 AC80: a rule that makes `diagnostics` ask (or deny) pauses it:
+    // edits never prompt, even under `--yes`, and start no server.
+    let turns = json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "src/d.rs", "content": broken}}]},
+        {"text": "done"}
+    ]);
+    // (rule, flags, whether the policy at start already pauses it)
+    for (extra, flags, paused) in [
+        ("[[rules]]\ntool = \"diagnostics\"\nresource = \"*\"\ndecision = \"ask\"\n", vec![], true),
+        ("[[rules]]\ntool = \"diagnostics\"\nresource = \"src/*\"\ndecision = \"ask\"\n", vec![], false),
+        ("", vec!["--deny-tool", "diagnostics"], true),
+    ] {
+        let _ = std::fs::remove_file(ws.0.join("src/d.rs"));
+        config(&format!("diagnostics_after_edit = true\ndiagnostics_after_edit_ms = 8000\n{extra}"));
+        let model = ws.script(turns.clone());
+        let mut args = vec!["run", "--json", "--yes", "--model", &model];
+        args.extend(flags.iter().copied());
+        args.push("write it");
+        let out = ws.oxgraft(&args);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let results = tool_results(&out);
+        assert!(results[0].0 && !results[0].1.contains("diagnostics after edit"), "{extra} {flags:?}: {results:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.contains("diagnostics_after_edit is paused"), paused, "{stderr}");
+    }
+
     // A workspace can't turn it on unless trusted.
     config("");
     std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
@@ -1536,6 +1562,70 @@ fn sigterm_stops_background_commands() {
     }
     assert!(gone, "background sleep {bg} outlived oxgraft");
     assert_eq!(status.code(), Some(143));
+}
+
+// SPEC-0002 AC81: a second Ctrl-C or SIGTERM stops language servers too
+// (`exit` runs no destructors), not only shell commands.
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_language_servers() {
+    let ws = Ws::new("sigterm-lsp");
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let pid_file = ws.0.join("ls.pid");
+    // A server that never answers `initialize`: kept while starting (AC73).
+    std::fs::write(
+        user_dir.join("config.toml"),
+        format!(
+            "diagnostics_after_edit = true\ndiagnostics_after_edit_ms = 200\n\
+             [lsp_servers.slow]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo $$ > '{}'; exec sleep 300\"]\n\
+             extensions = [\"rs\"]\ntimeout_secs = 60\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "a.rs", "content": "fn main() {}\n"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "sleep 20"}}]},
+        {"text": "done"}
+    ]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["run", "--yes", "--model", &model, "x"])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !pid_file.exists() || std::fs::read_to_string(&pid_file).unwrap().trim().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the language server never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let server = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+    assert!(!process_gone(&server));
+    Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("oxgraft did not exit promptly on SIGTERM");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !process_gone(&server) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let gone = process_gone(&server);
+    if !gone {
+        let _ = Command::new("kill").args(["-KILL", &server]).status();
+    }
+    assert!(gone, "language server {server} outlived oxgraft");
 }
 
 // GRAFT-0130: the approval prompt shows control, bidi and invisible characters

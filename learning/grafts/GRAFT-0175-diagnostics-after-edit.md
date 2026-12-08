@@ -104,3 +104,23 @@ eval environment (e.g. rust-analyzer for the Rust tasks).
 ## Decision
 
 Pending.
+
+## Review fix (iteration 294)
+
+The setup check only looked for a `Deny` on `diagnostics`, and only in the
+first toolkit, so `diagnostics = ask` (or a deny a `/resume` adds) still
+started language servers on every edit. Each wrapped edit now asks a gate
+before checking (SPEC-0002 AC80): the CLI keeps a toolkit built like the
+agent's current one (chat moves it with `/mode` and `/resume`) plus a
+lowest-precedence `diagnostics` allow, since turning the setting on is consent
+where no rule says otherwise. Only `Allow` runs; `Ask` or `Deny` skips
+silently (an edit never prompts), and a warning says it is paused when the
+starting policy doesn't allow it.
+
+## Review fix (iteration 295)
+
+Language servers are registered with the kill-all path shell commands use, so
+a second Ctrl-C, SIGTERM or SIGHUP stops their process groups too (`exit` runs
+no destructors; Unix, AC81). A server that fails to start or to answer
+`initialize` is no longer respawned by every later edit; a successful
+`diagnostics` call clears the mark (AC82).

@@ -201,8 +201,8 @@ tools beat many overlapping ones) that is safe by default.
   binary wrap `edit` and `write` (after the hashline wrappers, when those
   apply); off, their output is unchanged. It needs `[lsp_servers]`, uses the
   same servers as `diagnostics` (one per server entry, started on first use,
-  shared, same confinement and environment rules as AC42/AC44), and is off when
-  a rule denies `diagnostics` by name.
+  shared, same confinement and environment rules as AC42/AC44); approval
+  rules for `diagnostics` apply per edit (AC80).
 - **AC71** After a successful `edit` or `write` of a file whose extension a
   configured server handles, the file's text is sent to that server and its
   diagnostics are collected as in AC40, waiting at most
@@ -220,3 +220,16 @@ tools beat many overlapping ones) that is safe by default.
   passes, then stopped.
 - **AC74** `oxgraft config` shows `diagnostics_after_edit` as `off` or
   `on (wait N ms)`.
+- **AC80** Each wrapped edit first asks the approval policy in effect for
+  that call (in chat, the current `/mode`'s, including deny rules a `/resume`
+  adds) about `diagnostics` with the edited path. Turning the setting on counts
+  as consent where no rule names `diagnostics`; only `Allow` runs the check.
+  `Ask` (e.g. a rule `diagnostics = ask`) or `Deny` skips it silently: an edit
+  never prompts and never starts a server then. When the starting policy doesn't
+  allow it, a warning says the feature is paused.
+- **AC81** Language servers (for `diagnostics` and after edits) are stopped,
+  with everything they started, by the same kill-all path as shell commands: a
+  second Ctrl-C, SIGTERM or SIGHUP doesn't leave them running (Unix).
+- **AC82** A server that fails to start or to answer `initialize` (AC73) is not
+  started again by later edits in the session; a successful `diagnostics` call
+  for it clears that.

@@ -854,6 +854,9 @@ struct Setup {
     user_rules: Vec<oxgraft_strategies::approval::Rule>,
     /// GRAFT-0174: hosts reachable from the sandbox through the egress proxy.
     sandbox_network: Vec<String>,
+    /// GRAFT-0175: what diagnostics after edits asks; chat points it at the
+    /// current approval mode.
+    diagnostics_gate: Option<DiagnosticsGate>,
     mode: String,
     provider: Box<dyn oxgraft_seams::Provider>,
     model: String,
@@ -870,6 +873,44 @@ struct Setup {
     thinking: bool,
     /// Provider and model for the `task` subagent, when `subagent_model` is set.
     subagent: Option<(Box<dyn oxgraft_seams::Provider>, String)>,
+}
+
+/// What diagnostics after edits (GRAFT-0175) asks before each edit (SPEC-0002
+/// AC80): a toolkit built like the one the agent is using, with [`gate_rules`].
+/// Only `Allow` runs it; an edit never prompts. Chat points it at the toolkit of
+/// the current approval mode.
+#[derive(Clone)]
+struct DiagnosticsGate(std::sync::Arc<std::sync::RwLock<&'static Toolkit>>);
+
+impl DiagnosticsGate {
+    fn new(toolkit: &'static Toolkit) -> Self {
+        Self(std::sync::Arc::new(std::sync::RwLock::new(toolkit)))
+    }
+
+    fn set(&self, toolkit: &'static Toolkit) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = toolkit;
+    }
+
+    fn allows(&self, path: &str) -> bool {
+        let toolkit = *self.0.read().unwrap_or_else(|e| e.into_inner());
+        let action = Action { tool: "diagnostics".into(), resource: path.into() };
+        toolkit.approval.decide(&action) == oxgraft_seams::Decision::Allow
+    }
+
+    fn edit_gate(&self) -> oxgraft_tools::lsp::EditGate {
+        let gate = self.clone();
+        std::sync::Arc::new(move |path: &str| gate.allows(path))
+    }
+}
+
+/// The rules for [`DiagnosticsGate`]: turning `diagnostics_after_edit` on is
+/// the user's consent to `diagnostics` where no rule says otherwise, so an
+/// allow goes first, below every other rule (the last match wins, and a deny
+/// always does): `diagnostics = ask` or a deny still turns it off.
+fn gate_rules(rules: Vec<oxgraft_strategies::approval::Rule>) -> Vec<oxgraft_strategies::approval::Rule> {
+    let mut all = vec![oxgraft_strategies::approval::Rule::new("diagnostics", "*", oxgraft_seams::Decision::Allow)];
+    all.extend(rules);
+    all
 }
 
 fn setup(common: &Common) -> Result<Setup, (u8, String)> {
@@ -907,7 +948,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     let mut rules = mode_rules(&cfg.approval_mode).map_err(usage)?;
     rules.extend(cfg.rules.clone());
     rules.extend(flag_rules(&common.allow_tool, &common.deny_tool));
-    let toolkit = Toolkit::assemble(profile, available_with(rules, &cfg.sandbox_network)).map_err(usage)?;
+    let toolkit = Toolkit::assemble(profile, available_with(rules.clone(), &cfg.sandbox_network)).map_err(usage)?;
     let mut config = AgentConfig::new(&model_ref.model, ws.clone());
     config.max_turns = cfg.max_turns;
     config.max_tokens = cfg.max_tokens;
@@ -973,19 +1014,31 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         eprintln!("oxgraft: warning: {w}");
     }
     // GRAFT-0175: errors from the same servers after `edit`/`write`. Wrapped last,
-    // so it also wraps the hashline wrappers and appends after their output. A
-    // rule that denies `diagnostics` by name turns it off too.
+    // so it also wraps the hashline wrappers and appends after their output.
+    // Each edit asks the approval policy in effect for it (SPEC-0002 AC80).
+    let mut diagnostics_gate = None;
     if cfg.diagnostics_after_edit {
-        let denied = Action { tool: "diagnostics".into(), resource: String::new() };
         match lsp {
-            _ if toolkit.approval.decide(&denied) == oxgraft_seams::Decision::Deny => {
-                eprintln!("oxgraft: warning: diagnostics_after_edit is off: a rule denies `diagnostics`")
+            Some(lsp) => {
+                let profile = Profile::from_toml(&profile_text).map_err(usage)?;
+                let gate = DiagnosticsGate::new(Box::leak(Box::new(
+                    Toolkit::assemble(profile, available_with(gate_rules(rules), &cfg.sandbox_network))
+                        .map_err(usage)?,
+                )));
+                if !gate.allows("") {
+                    eprintln!(
+                        "oxgraft: warning: diagnostics_after_edit is paused: a rule makes `diagnostics` ask or deny, \
+                         and edits never prompt for it"
+                    );
+                }
+                oxgraft_tools::lsp::diagnose_edits(
+                    &mut tools,
+                    &lsp,
+                    std::time::Duration::from_millis(cfg.diagnostics_after_edit_ms),
+                    gate.edit_gate(),
+                );
+                diagnostics_gate = Some(gate);
             }
-            Some(lsp) => oxgraft_tools::lsp::diagnose_edits(
-                &mut tools,
-                &lsp,
-                std::time::Duration::from_millis(cfg.diagnostics_after_edit_ms),
-            ),
             None => eprintln!("oxgraft: warning: diagnostics_after_edit is on but no `[lsp_servers]` are configured"),
         }
     }
@@ -1039,6 +1092,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             r
         },
         sandbox_network: cfg.sandbox_network.clone(),
+        diagnostics_gate,
         mode: cfg.approval_mode.clone(),
         provider,
         model: model_spec,
@@ -1737,20 +1791,30 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
     // One toolkit per approval mode, so `/mode` can switch without restarting;
     // rebuilt with extra deny rules when `/resume` picks up a session's
     // (GRAFT-0139). They live until exit, like switched-to providers.
-    let build_toolkits = |deny: &[String]| -> Result<&'static [Toolkit], (u8, String)> {
+    // With diagnostics after edits, a second set for its gate (SPEC-0002 AC80).
+    let build_toolkits = |deny: &[String], gate: bool| -> Result<&'static [Toolkit], (u8, String)> {
         let toolkits = MODES
             .iter()
             .map(|m| {
                 let mut rules = mode_rules(m).map_err(usage)?;
                 rules.extend(s.user_rules.clone());
                 rules.extend(flag_rules(&[], deny));
+                let rules = if gate { gate_rules(rules) } else { rules };
                 let profile = Profile::from_toml(&s.profile_text).map_err(usage)?;
                 Toolkit::assemble(profile, available_with(rules, &s.sandbox_network)).map_err(usage)
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Box::leak(toolkits.into_boxed_slice()))
     };
-    let mut mode_toolkits = build_toolkits(&[])?;
+    let mut mode_toolkits = build_toolkits(&[], false)?;
+    let gate = s.diagnostics_gate.clone();
+    let mut gate_toolkits = if gate.is_some() { build_toolkits(&[], true)? } else { &[] };
+    // Point the gate at mode `i` whenever the agent's toolkit changes.
+    let sync_gate = |toolkits: &'static [Toolkit], i: usize| {
+        if let (Some(g), Some(t)) = (&gate, toolkits.get(i)) {
+            g.set(t);
+        }
+    };
     let (effort, thinking, bell) = (s.effort.clone(), s.thinking, s.bell);
     let (context_window, context_window_default) = (s.context_window, s.context_window_default);
     let mut current_spec = s.model.clone();
@@ -1857,7 +1921,10 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                         let toolkits = if merged.deny_tools != restrictions.deny_tools {
                             let extra: Vec<String> =
                                 merged.deny_tools.iter().filter(|d| !common.deny_tool.contains(d)).cloned().collect();
-                            match build_toolkits(&extra) {
+                            let built = build_toolkits(&extra, false).and_then(|t| {
+                                Ok((t, if gate.is_some() { build_toolkits(&extra, true)? } else { &[] }))
+                            });
+                            match built {
                                 Ok(t) => Some(t),
                                 Err((_, e)) => {
                                     eprintln!("resume: {e}");
@@ -1874,8 +1941,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                                 continue;
                             }
                         }
-                        if let Some(t) = toolkits {
+                        if let Some((t, g)) = toolkits {
                             mode_toolkits = t;
+                            gate_toolkits = g;
                         }
                         session = other;
                         if merged.plan && !restrictions.plan {
@@ -1887,6 +1955,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                         }
                         if let Some(i) = MODES.iter().position(|x| *x == mode) {
                             agent.toolkit = &mode_toolkits[i];
+                            sync_gate(gate_toolkits, i);
                         }
                         if merged != current {
                             eprintln!("kept the session's restrictions:{}", restrict::flags(&merged));
@@ -1998,6 +2067,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                     eprintln!("mode: {mode} (choose one of: {})", MODES.join(", "));
                 } else if let Some(i) = MODES.iter().position(|x| *x == wanted) {
                     agent.toolkit = &mode_toolkits[i];
+                    sync_gate(gate_toolkits, i);
                     mode = wanted.to_string();
                     // An explicit choice: the session keeps it (GRAFT-0139), and plan mode ends.
                     restrictions.mode = Some(mode.clone());
@@ -2597,5 +2667,35 @@ mod input_tests {
         assert_eq!(read_message(&mut input).unwrap().as_deref(), Some("block a\n\nblock b"));
         assert_eq!(read_message(&mut input).unwrap().as_deref(), Some("last"));
         assert_eq!(read_message(&mut input).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_gate_tests {
+    use super::*;
+    use oxgraft_seams::Decision;
+    use oxgraft_strategies::approval::Rule;
+
+    fn toolkit(rules: Vec<Rule>) -> &'static Toolkit {
+        let profile = Profile::from_toml(include_str!("../profiles/default.toml")).unwrap();
+        Box::leak(Box::new(Toolkit::assemble(profile, available_with(gate_rules(rules), &[])).unwrap()))
+    }
+
+    // SPEC-0002 AC80: the opt-in allows `diagnostics` where no rule names it;
+    // an ask or deny rule (by path too) pauses it; the gate follows the toolkit
+    // it is pointed at (chat moves it with `/mode` and `/resume`).
+    #[test]
+    fn gate_allows_only_what_the_current_policy_allows() {
+        let gate = DiagnosticsGate::new(toolkit(mode_rules("suggest").unwrap()));
+        let edit_gate = gate.edit_gate();
+        assert!(edit_gate("src/a.rs"));
+        gate.set(toolkit(vec![Rule::new("diagnostics", "*", Decision::Ask)]));
+        assert!(!edit_gate("src/a.rs"));
+        gate.set(toolkit(vec![Rule::new("diagnostics", "src/*", Decision::Ask)]));
+        assert!(!edit_gate("src/a.rs") && edit_gate("lib.rs"));
+        gate.set(toolkit(flag_rules(&[], &["diagnostics".to_string()])));
+        assert!(!edit_gate("src/a.rs"));
+        gate.set(toolkit(mode_rules("full-auto").unwrap()));
+        assert!(edit_gate("src/a.rs"));
     }
 }

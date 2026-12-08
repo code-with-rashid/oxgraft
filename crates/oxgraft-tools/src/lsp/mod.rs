@@ -23,6 +23,12 @@
 //! handles, the wrapper waits a bounded time for that server's errors and
 //! appends them to the result. It shares the `diagnostics` tool's servers
 //! ([`Lsp`]) and their confinement; any failure or timeout adds nothing.
+//! Each edit asks a gate (the live approval policy, from the CLI) first: only
+//! when `diagnostics` is allowed outright does it start or use a server
+//! (SPEC-0002 AC80). A server that fails to start or initialize is not
+//! retried by later edits (AC82). Servers lead their own process group and are
+//! registered with [`crate::background::kill_all`], so a second Ctrl-C or
+//! SIGTERM stops them too (AC81).
 
 mod fixture;
 pub mod framing;
@@ -216,6 +222,9 @@ impl Server {
             cmd.process_group(0);
         }
         let mut child = cmd.spawn().map_err(|e| format!("cannot start `{}`: {e}", program.display()))?;
+        // `kill_all` (second Ctrl-C, SIGTERM, SIGHUP) stops its group too: `exit`
+        // runs no destructors (SPEC-0002 AC81). Untracked again in `kill_tree`.
+        crate::background::track_foreground(child.id(), true);
         let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
             (Some(i), Some(o)) => (i, o),
             _ => {
@@ -466,6 +475,7 @@ impl Drop for Server {
 
 /// Stop a server and everything it started, then reap it (no zombies).
 fn kill_tree(child: &mut Child) {
+    crate::background::track_foreground(child.id(), false);
     // Unix: the child leads its own process group and is not reaped yet, so the
     // group id can't have been reused.
     #[cfg(unix)]
@@ -563,6 +573,9 @@ struct Configured {
 pub struct Lsp {
     servers: Vec<Configured>,
     running: Mutex<HashMap<usize, Server>>,
+    /// Servers that failed to start or initialize; edits don't retry them
+    /// (SPEC-0002 AC82). A successful `diagnostics` call clears the mark.
+    failed: Mutex<std::collections::HashSet<usize>>,
 }
 
 impl std::fmt::Debug for Lsp {
@@ -624,7 +637,29 @@ impl Lsp {
     /// `initialize`, waiting until `deadline`. `Ok(false)`: still starting.
     /// Unless `patient`, a server that hasn't answered by then is stopped (as
     /// is a patient one once its own `timeout_secs` has passed since it started).
+    /// A failure marks the server so edits stop retrying it; success clears that.
     fn ready(
+        &self,
+        running: &mut HashMap<usize, Server>,
+        t: &Target,
+        ctx: &ToolContext<'_>,
+        deadline: Instant,
+        patient: bool,
+    ) -> Result<bool, String> {
+        if running.get(&t.index).is_some_and(|s| s.dead || s.confinement != t.confinement) {
+            running.remove(&t.index); // dropping it stops it
+        }
+        let result = self.start_ready(running, t, ctx, deadline, patient);
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        match &result {
+            Ok(true) => drop(failed.remove(&t.index)),
+            Ok(false) => {}
+            Err(_) => drop(failed.insert(t.index)),
+        }
+        result
+    }
+
+    fn start_ready(
         &self,
         running: &mut HashMap<usize, Server>,
         t: &Target,
@@ -634,9 +669,6 @@ impl Lsp {
     ) -> Result<bool, String> {
         let server = &self.servers[t.index];
         let named = |e: String| format!("language server `{}`: {e}", server.name);
-        if running.get(&t.index).is_some_and(|s| s.dead || s.confinement != t.confinement) {
-            running.remove(&t.index); // dropping it stops it
-        }
         let s = match running.entry(t.index) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
@@ -700,6 +732,10 @@ impl Lsp {
         let deadline = Instant::now() + wait;
         let path = crate::util::resolve(ctx.workspace, rel).ok()?;
         let index = self.server_for(&extension(&path))?;
+        // A server that already failed is not respawned on every edit (AC82).
+        if self.failed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+            return None;
+        }
         let t = self.target(index, path, rel, ctx).ok()?;
         // Don't queue behind a slow `diagnostics` call past the bound.
         let mut running = loop {
@@ -847,7 +883,7 @@ pub fn register_shared(
         return (None, warnings);
     }
     let all: Vec<String> = configured.iter().flat_map(|c| c.extensions.clone()).collect();
-    let lsp = Arc::new(Lsp { servers: configured, running: Mutex::new(HashMap::new()) });
+    let lsp = Arc::new(Lsp { servers: configured, running: Mutex::new(HashMap::new()), failed: Mutex::default() });
     if !workspace_has(workspace, &all) {
         return (Some(lsp), warnings);
     }
@@ -863,13 +899,17 @@ pub fn register_shared(
 /// errors from its language server (GRAFT-0175, SPEC-0002 AC70-AC73), waiting
 /// at most `wait`. Wraps whatever tool has those names, so it composes with
 /// other wrappers (the hashline profile's): call it last to append after them.
-pub fn diagnose_edits(tools: &mut [Box<dyn Tool>], lsp: &Arc<Lsp>, wait: Duration) {
+///
+/// `gate` is asked before each edit's check, with the edited path: `true` only
+/// when the approval policy in effect for that call allows `diagnostics`
+/// outright (SPEC-0002 AC80). An edit never prompts, so anything else skips it.
+pub fn diagnose_edits(tools: &mut [Box<dyn Tool>], lsp: &Arc<Lsp>, wait: Duration, gate: EditGate) {
     for slot in tools.iter_mut() {
         if !matches!(slot.action(&json!({})).tool.as_str(), "edit" | "write") {
             continue;
         }
         let inner = std::mem::replace(slot, Box::new(Placeholder));
-        *slot = Box::new(AfterEdit { inner, lsp: lsp.clone(), wait });
+        *slot = Box::new(AfterEdit { inner, lsp: lsp.clone(), wait, gate: gate.clone() });
     }
 }
 
@@ -887,10 +927,14 @@ impl Tool for Placeholder {
     }
 }
 
+/// Whether diagnostics after an edit of this path may run now (see [`diagnose_edits`]).
+pub type EditGate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 struct AfterEdit {
     inner: Box<dyn Tool>,
     lsp: Arc<Lsp>,
     wait: Duration,
+    gate: EditGate,
 }
 
 impl Tool for AfterEdit {
@@ -912,6 +956,7 @@ impl Tool for AfterEdit {
             return out;
         }
         if let Some(path) = input.get("path").and_then(Value::as_str)
+            && (self.gate)(path)
             && let Some(note) = self.lsp.after_edit(path, ctx, self.wait)
         {
             out.content.push_str("\n\n");

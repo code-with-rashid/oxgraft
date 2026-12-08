@@ -245,7 +245,7 @@ fn lsp_with_fixture(f: &Fixture) -> Arc<Lsp> {
 
 fn wrapped(lsp: &Arc<Lsp>, wait: Duration) -> (Box<dyn Tool>, Box<dyn Tool>) {
     let mut tools = crate::builtin();
-    diagnose_edits(&mut tools, lsp, wait);
+    diagnose_edits(&mut tools, lsp, wait, Arc::new(|_: &str| true));
     let take = |name: &str, tools: &mut Vec<Box<dyn Tool>>| {
         let i = tools.iter().position(|t| t.action(&json!({})).tool == name).unwrap();
         tools.remove(i)
@@ -317,7 +317,7 @@ fn a_server_still_starting_is_kept_until_its_timeout() {
     };
     let mut tools = crate::builtin();
     let (lsp, _) = register_shared(&mut Vec::new(), &BTreeMap::from([("slow".to_string(), config)]), &f.dir);
-    diagnose_edits(&mut tools, &lsp.unwrap(), Duration::from_millis(300));
+    diagnose_edits(&mut tools, &lsp.unwrap(), Duration::from_millis(300), Arc::new(|_: &str| true));
     let write = tools.iter().find(|t| t.action(&json!({})).tool == "write").unwrap();
     for _ in 0..2 {
         let started = Instant::now();
@@ -328,7 +328,7 @@ fn a_server_still_starting_is_kept_until_its_timeout() {
     let pids = std::fs::read_to_string(&pidfile).unwrap();
     assert_eq!(pids.lines().count(), 1, "started once, kept while starting");
     std::thread::sleep(Duration::from_millis(800));
-    // Past its timeout: stopped (and a new one started for this edit).
+    // Past its timeout: stopped.
     f.run(write.as_ref(), json!({"path": "a.rs", "content": "ERROR: x\n"}));
     let first = pids.trim().to_string();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -336,6 +336,96 @@ fn a_server_still_starting_is_kept_until_its_timeout() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!alive(&first), "a server that never answered was kept past its timeout");
+    // SPEC-0002 AC82: once it failed, later edits don't start it again.
+    for _ in 0..3 {
+        f.run(write.as_ref(), json!({"path": "a.rs", "content": "ERROR: x\n"}));
+    }
+    assert_eq!(std::fs::read_to_string(&pidfile).unwrap().lines().count(), 1, "respawned by later edits");
+}
+
+// SPEC-0002 AC82: a server that can't start isn't retried on every edit; a
+// successful `diagnostics` call clears the mark.
+#[test]
+fn a_failed_server_is_not_retried_by_edits_until_diagnostics_succeeds() {
+    let f = Fixture::new("lsp-after-edit-failed");
+    #[cfg(unix)]
+    {
+        let pidfile = f.dir.join("pids");
+        let config = LspServerConfig {
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), format!("echo $$ >> '{}'; exec sleep 300", pidfile.display())],
+            extensions: vec!["rs".into()],
+            ..Default::default()
+        };
+        let (lsp, _) = register_shared(&mut Vec::new(), &BTreeMap::from([("slow".to_string(), config)]), &f.dir);
+        let lsp = lsp.unwrap();
+        lsp.failed.lock().unwrap().insert(0);
+        let (write, _) = wrapped(&lsp, Duration::from_millis(300));
+        let o = f.run(write.as_ref(), json!({"path": "a.rs", "content": "ERROR: x\n"}));
+        assert!(!o.content.contains("diagnostics after edit"), "{}", o.content);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!pidfile.exists(), "a failed server was started by an edit");
+    }
+    // A server that fails to start is marked.
+    let broken =
+        LspServerConfig { command: "/no/such/server".into(), extensions: vec!["rs".into()], ..Default::default() };
+    let (lsp, _) = register_shared(&mut Vec::new(), &BTreeMap::from([("bad".to_string(), broken)]), &f.dir);
+    let lsp = lsp.unwrap();
+    let (write, _) = wrapped(&lsp, Duration::from_millis(300));
+    f.run(write.as_ref(), json!({"path": "a.rs", "content": "ERROR: x\n"}));
+    assert!(lsp.failed.lock().unwrap().contains(&0));
+    // `diagnostics` still tries, and success clears the mark.
+    let lsp = lsp_with_fixture(&f);
+    lsp.failed.lock().unwrap().insert(0);
+    let o = f.run(&Diagnostics { lsp: lsp.clone() }, json!({"path": "a.rs"}));
+    assert!(!o.is_error, "{}", o.content);
+    assert!(lsp.failed.lock().unwrap().is_empty());
+    let (write, _) = wrapped(&lsp, Duration::from_secs(5));
+    let o = f.run(write.as_ref(), json!({"path": "a.rs", "content": "ERROR: x\n"}));
+    assert!(o.content.contains("[diagnostics after edit: 1 error]"), "{}", o.content);
+}
+
+// SPEC-0002 AC80: the gate is asked with the edited path before each check;
+// when it says no, nothing is sent and no server is started.
+#[cfg(unix)]
+#[test]
+fn edits_check_only_when_the_gate_allows() {
+    let f = Fixture::new("lsp-after-edit-gate");
+    let lsp = lsp_with_fixture(&f);
+    let open = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let gate: EditGate = {
+        let (open, asked) = (open.clone(), asked.clone());
+        Arc::new(move |path: &str| {
+            asked.lock().unwrap().push(path.to_string());
+            open.load(Ordering::SeqCst)
+        })
+    };
+    let mut tools = crate::builtin();
+    diagnose_edits(&mut tools, &lsp, Duration::from_secs(5), gate.clone());
+    let write = tools.iter().find(|t| t.action(&json!({})).tool == "write").unwrap();
+    let o = f.run(write.as_ref(), json!({"path": "a.rs", "content": "ERROR: x\n"}));
+    assert!(!o.is_error && !o.content.contains("diagnostics after edit"), "{}", o.content);
+    open.store(true, Ordering::SeqCst);
+    let o = f.run(write.as_ref(), json!({"path": "a.rs", "content": "ERROR: x\n"}));
+    assert!(o.content.ends_with("[diagnostics after edit: 1 error]\na.rs:1:1 error x [E1]"), "{}", o.content);
+    assert_eq!(*asked.lock().unwrap(), ["a.rs", "a.rs"]);
+
+    // A closed gate never starts a server.
+    let pidfile = f.dir.join("pids");
+    let config = LspServerConfig {
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("echo $$ >> '{}'; exec sleep 300", pidfile.display())],
+        extensions: vec!["rs".into()],
+        ..Default::default()
+    };
+    let (lsp, _) = register_shared(&mut Vec::new(), &BTreeMap::from([("slow".to_string(), config)]), &f.dir);
+    let mut tools = crate::builtin();
+    diagnose_edits(&mut tools, &lsp.unwrap(), Duration::from_millis(300), Arc::new(|_: &str| false));
+    let write = tools.iter().find(|t| t.action(&json!({})).tool == "write").unwrap();
+    f.run(write.as_ref(), json!({"path": "b.rs", "content": "ERROR: x\n"}));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!pidfile.exists(), "a server was started although the gate said no");
 }
 
 // SPEC-0002 AC72: errors only, capped in lines and characters.
