@@ -699,6 +699,7 @@ mod tests {
             snapshots: &f.snapshots,
             max_output_chars: 2_000,
             cancel: &f.cancel,
+            save_outputs: true,
         };
         Bash.run_with(&input, &ctx, false)
     }
