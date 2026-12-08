@@ -26,10 +26,12 @@ globs containing `..` are refused (0114); `--yes` declines risk-rail shell
 commands (`--yes-risky` opts in, 0149); `approval_resolved` is now emitted for
 calls allowed without asking, with `decided_by` (0158); on Linux the
 sandbox refuses commands when a protected name is a symlink (e.g.
-`CLAUDE.md -> AGENTS.md`; make it a file containing `@AGENTS.md`, 248).
+`CLAUDE.md -> AGENTS.md`; make it a file containing `@AGENTS.md`, 248); a
+file named `.git` (as in a git worktree) is now a protected path, so writing it
+asks first (0176).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
-`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013),
+`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013), `writing_subagents` (0176, `oxgraft worktree list|apply|discard`),
 `verify_gate` (0162), `run --rubric` (0163), profiles `trace-compaction` /
 `summary-fallback` (0159), `hashline` (0172), `lean-context` (0111/0155). Interactive additions:
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`
@@ -155,7 +157,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
 1. Real-model smoke tests (Anthropic, OpenAI-compatible, Ollama), streaming on and off.
 2. agentic-arena adapter for `oxgraft run --json`, then evaluate edit formats
    (GRAFT-0001/0015/0024/0038) and `fewer-prompts` vs default.
-3. Remaining backlog (ROADMAP): worktree-isolated writing subagents (in flight), sandbox expansion on denial, image
+3. Remaining backlog (ROADMAP): sandbox expansion on denial, image
    input.
 
 ## Known problems
