@@ -483,16 +483,35 @@ pub fn check_host(entry: &str, network: bool, allowed: &[String]) -> Result<Gran
     Ok(Grant::Host(entry.to_ascii_lowercase()))
 }
 
+/// A refused entry no expansion may be offered for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The path or host as the command reported it.
+    pub entry: String,
+    /// Why it may not be offered.
+    pub why: String,
+    is_path: bool,
+}
+
+impl Refusal {
+    /// The protocol form (`expansion` in approval events), like
+    /// [`Grant::describe`]: `write <entry>` or `network <entry>` (review fix
+    /// M2, SPEC-0006 AC146).
+    pub fn describe(&self) -> String {
+        let kind = if self.is_path { "write" } else { "network" };
+        format!("{kind} {}", self.entry)
+    }
+}
+
 /// The first refused path or host an expansion may be offered for (paths
-/// first), with the reasons the earlier ones were refused; or, when none may
-/// be, every refusal as `(entry, reason)`.
-#[allow(clippy::type_complexity)]
+/// first), with the earlier entries' refusals; or, when none may be, every
+/// refusal.
 pub fn pick(
     denial: &SandboxDenial,
     workspace: &Path,
     confinement: &Confinement,
     settings: &Settings,
-) -> (Option<(String, Grant)>, Vec<(String, String)>) {
+) -> (Option<(String, Grant)>, Vec<Refusal>) {
     let Confinement::Restricted { writable, network, allowed_hosts } = confinement else {
         return (None, Vec::new());
     };
@@ -507,7 +526,7 @@ pub fn pick(
         };
         match checked {
             Ok(grant) => return (Some((entry.clone(), grant)), refused),
-            Err(why) => refused.push((entry.clone(), why)),
+            Err(why) => refused.push(Refusal { entry: entry.clone(), why, is_path }),
         }
     }
     (None, refused)
@@ -820,10 +839,13 @@ mod tests {
         let (offer, refused) = pick(&denial, &t.ws(), &restricted, &t.settings());
         assert_eq!(offer.map(|o| o.1), Some(Grant::Write(t.0.join("home/cache/pip"))));
         assert_eq!(refused.len(), 1);
+        // Review fix M2 (SPEC-0006 AC146): refusals use the protocol form too.
+        assert_eq!(refused[0].describe(), format!("write {}", t.p("home/.ssh/x")));
         let hosts = SandboxDenial { paths: vec![], hosts: vec!["10.0.0.1".into(), "pypi.org".into()] };
         let (offer, refused) = pick(&hosts, &t.ws(), &restricted, &t.settings());
         assert_eq!(offer.map(|o| o.1), Some(Grant::Host("pypi.org".into())));
         assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].describe(), "network 10.0.0.1");
         assert_eq!(pick(&hosts, &t.ws(), &Confinement::None, &t.settings()), (None, Vec::new()));
     }
 

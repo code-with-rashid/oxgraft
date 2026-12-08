@@ -362,6 +362,58 @@ fn the_loop_guard_never_blocks_the_rerun() {
     assert!(r.results[2].1.contains("for this command only"), "{:?}", r.results[2]);
 }
 
+/// Every approval id with its `approval_resolved` count, and the
+/// `approval_requested` ids.
+fn resolutions(events: &[Event]) -> (std::collections::BTreeMap<String, usize>, Vec<String>) {
+    let mut resolved = std::collections::BTreeMap::new();
+    let mut requested = Vec::new();
+    for e in events {
+        match e {
+            Event::ApprovalResolved { id, .. } => *resolved.entry(id.clone()).or_insert(0) += 1,
+            Event::ApprovalRequested { id, .. } => requested.push(id.clone()),
+            _ => {}
+        }
+    }
+    (resolved, requested)
+}
+
+// Review fix M2 (iteration 319, SPEC-0006 AC146): a policy refusal names the
+// entry in the `write <path>` / `network <host>` form, and one approval id
+// gets exactly one `approval_resolved`: expansion decisions have ids of
+// their own (`<call id>:expansion-<n>`) and the re-run's checks
+// `<call id>:rerun`.
+#[cfg(unix)] // Unix paths; Windows has no OS sandbox to expand.
+#[test]
+fn one_approval_id_gets_one_resolution() {
+    let d = Dirs::new("ids");
+    std::fs::create_dir_all(d.outside().join(".git")).unwrap();
+    let person = Person::new(vec![], vec![]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let git = d.outside().join(".git/config");
+    let r = run(&d, "allow_all", &person, true, &mut session, &[format!("touch {}", git.display())]);
+    let want = format!("write {}", git.display());
+    assert_eq!(expansion_events(&r.events), vec![("deny".into(), "policy".into(), want)]);
+    let (resolved, _) = resolutions(&r.events);
+    assert!(resolved.values().all(|n| *n == 1), "{resolved:?}");
+    let call = resolved.keys().find(|k| !k.contains(':')).unwrap().clone();
+    assert!(resolved.contains_key(&format!("{call}:expansion-1")), "{resolved:?}");
+
+    // Asked about the call, the expansion and the re-run: three ids, one
+    // resolution each, and each request is answered under its own id.
+    std::fs::remove_dir_all(d.outside().join(".git")).unwrap();
+    let person = Person::new(vec![Answer::Yes, Answer::Yes], vec![Expand::Once]);
+    let r = run(&d, "ordered_rules", &person, true, &mut session, &[touch(&d.outside(), "a")]);
+    assert!(d.outside().join("a").exists(), "{:?}", r.results);
+    let (resolved, requested) = resolutions(&r.events);
+    assert_eq!(resolved.len(), 3, "{resolved:?}");
+    assert!(resolved.values().all(|n| *n == 1), "{resolved:?}");
+    let call = resolved.keys().find(|k| !k.contains(':')).unwrap().clone();
+    let ids = [call.clone(), format!("{call}:expansion-1"), format!("{call}:rerun")];
+    assert_eq!(requested, ids.to_vec());
+    assert!(ids.iter().all(|i| resolved.contains_key(i)), "{resolved:?}");
+}
+
 // Review fix M1 (iteration 318, SPEC-0006 AC145): "always for this session"
 // is kept only when the re-run runs: declined at its own approval prompt, it
 // leaves no grant, and the result says nothing was kept.

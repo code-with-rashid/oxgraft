@@ -151,3 +151,14 @@ blocking it) still left the grant for every later `bash` call. The grant is
 now kept only when the re-run runs, and a refused re-run's result says
 nothing was kept (SPEC-0006 AC145). Test:
 `a_session_grant_is_kept_only_when_the_rerun_runs`.
+
+## Review fix (iteration 319)
+
+Policy refusals put the bare reported path in `expansion`, and the call's id
+got its own `allow` and then an expansion `deny` (and the re-run's checks a
+third resolution), so consumers pairing events by id saw contradictory
+decisions. Refusals now use the `write <path>` / `network <host>` form;
+expansion decisions use `<call id>:expansion-<n>` and the re-run's checks
+`<call id>:rerun`, so one id gets one `approval_resolved` (SPEC-0006 AC146;
+protocol unchanged, documented in docs/headless.md). Test:
+`one_approval_id_gets_one_resolution`.

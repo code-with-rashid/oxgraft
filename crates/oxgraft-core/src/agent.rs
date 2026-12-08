@@ -2372,17 +2372,24 @@ impl<'a> Agent<'a> {
         let base = Expanded::new(self.toolkit.sandbox.as_ref(), session.sandbox_grants.clone());
         let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![command.clone()] };
         let (offer, refused) = pick(&denial, &self.config.workspace, &base.confinement(&probe), settings);
-        for (entry, why) in &refused {
-            emit(&resolved_expansion(id, "deny", "policy", entry));
+        // Review fix M2 (SPEC-0006 AC146): each expansion decision is an
+        // approval of its own, `<call id>:expansion-<n>` (n from 1, in the
+        // order the entries are looked at), so one approval id gets exactly
+        // one `approval_resolved`; the call's own id keeps its own.
+        let expansion_id = |n: usize| format!("{id}:expansion-{n}");
+        for (n, refusal) in refused.iter().enumerate() {
+            emit(&resolved_expansion(&expansion_id(n + 1), "deny", "policy", &refusal.describe()));
             first.content.push_str(&format!(
-                "[note: the sandbox can't be expanded for `{entry}`: {why}. Don't retry; tell the user what \
-                 needs to run outside the sandbox.]\n"
+                "[note: the sandbox can't be expanded for `{}`: {}. Don't retry; tell the user what needs to run \
+                 outside the sandbox.]\n",
+                refusal.entry, refusal.why
             ));
         }
         let Some((denied, grant)) = offer else { return first };
         let described = grant.describe();
+        let offer_id = expansion_id(refused.len() + 1);
         if !self.approver.is_person() {
-            emit(&resolved_expansion(id, "deny", "policy", &described));
+            emit(&resolved_expansion(&offer_id, "deny", "policy", &described));
             first.content.push_str(&format!(
                 "[note: re-running this command with the sandbox expanded ({described}) needs a person's yes at \
                  the approval prompt, and no one is answering prompts here (--yes never approves it). Don't retry; \
@@ -2391,7 +2398,7 @@ impl<'a> Agent<'a> {
             return first;
         }
         emit(&Event::ApprovalRequested {
-            id: id.into(),
+            id: offer_id.clone(),
             tool: name.into(),
             resource: command.clone(),
             risk: None,
@@ -2400,7 +2407,7 @@ impl<'a> Agent<'a> {
         let request = Request { command, denied: denied.clone(), grant: grant.clone() };
         let (scope, keep) = match self.approver.approve_expansion(&request) {
             Expand::No => {
-                emit(&resolved_expansion(id, "ask_declined", "user", &described));
+                emit(&resolved_expansion(&offer_id, "ask_declined", "user", &described));
                 first.content.push_str(&format!(
                     "[note: the user declined re-running this command with the sandbox expanded ({described}). \
                      Don't retry it; choose another approach or explain what you need.]\n"
@@ -2410,13 +2417,14 @@ impl<'a> Agent<'a> {
             Expand::Once => ("for this command only", false),
             Expand::Session => ("for the rest of this session", true),
         };
-        emit(&resolved_expansion(id, "allow", "user", &described));
+        emit(&resolved_expansion(&offer_id, "allow", "user", &described));
         let mut grants = session.sandbox_grants.clone();
         grants.add(&grant);
         // Every check again (hooks, rules, risk rails, prompts) but the loop
         // guard, which already counted this call (review fix C3).
+        // Its approval events carry `<call id>:rerun` (review fix M2).
         state.rerun = true;
-        let prepared = self.prepare_call(session, state, id, name, input, emit);
+        let prepared = self.prepare_call(session, state, &format!("{id}:rerun"), name, input, emit);
         state.rerun = false;
         let (ran, mut output) = match prepared {
             Prepared::Done(output) => (false, output),

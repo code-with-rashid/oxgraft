@@ -565,3 +565,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   the grant only when the re-run actually runs with it. When the re-run is
   refused (declined at its own approval prompt, a hook, a rule), no grant is
   kept and the result says the command did not run with the expansion.
+- **AC146** (review fix 319, amends AC132 and AC135) A policy refusal's
+  `expansion` names the entry as `write <path>` or `network <host[:port]>`,
+  like an offer. Expansion decisions follow the call's own resolution and
+  have ids of their own, `<call id>:expansion-<n>` (n from 1, in the order
+  the entries are looked at); the re-run's checks use `<call id>:rerun`. So
+  one approval id gets exactly one `approval_resolved` (an `edited` answer
+  still adds one for the rewritten command). No event or field is renamed.
