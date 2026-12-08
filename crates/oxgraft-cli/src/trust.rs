@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use oxgraft_core::lock::SessionLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -218,42 +219,36 @@ fn save(store: &Path, s: &Store) -> Result<(), String> {
     })
 }
 
-/// A held `trust.json.lock`; dropping it releases the lock.
-struct StoreLock(PathBuf);
-
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+/// Take the store's lock file (`trust.json.lock`), waiting a few seconds for
+/// another writer. It is a session lock ([`oxgraft_core::lock`]): it names its
+/// owner, so a lock left by a process that died is reclaimed at once, by one
+/// process at a time, and a live owner's lock is never taken over (M4 review
+/// fix: two processes that both saw an old lock could both remove it, the
+/// second removing the fresh lock the first had just taken).
+fn lock_store(store: &Path) -> Result<SessionLock, String> {
+    lock_store_within(store, std::time::Duration::from_secs(5))
 }
 
-/// Take the store's lock file, waiting a few seconds for another writer. A lock
-/// older than 30 s was left by a process that died mid-write and is removed.
-fn lock_store(store: &Path) -> Result<StoreLock, String> {
-    let path = store.with_extension("json.lock");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+fn lock_store_within(store: &Path, wait: std::time::Duration) -> Result<SessionLock, String> {
+    let dir = store.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = store.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "trust.json".into());
+    let deadline = std::time::Instant::now() + wait;
     loop {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok(StoreLock(path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let age = std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .unwrap_or_default();
-                if age > std::time::Duration::from_secs(30) {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
-                if std::time::Instant::now() > deadline {
-                    return Err(format!(
-                        "the trust store is locked by another oxgraft process (delete {} if none is running)",
-                        path.display()
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+        match oxgraft_core::lock::acquire(dir, &name) {
+            Ok(lock) => return Ok(lock),
+            Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => {
+                let path = dir.join(format!("{name}.lock"));
+                let by = match oxgraft_core::lock::holder(&path) {
+                    Some((pid, host)) if host == oxgraft_core::lock::hostname() => format!("oxgraft process {pid}"),
+                    Some((pid, host)) => format!("oxgraft process {pid} on {host}"),
+                    None => return Err(format!("cannot lock the trust store {}: {e}", store.display())),
+                };
+                return Err(format!(
+                    "the trust store is locked by {by} (delete {} if it is not running)",
+                    path.display()
+                ));
             }
-            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
     }
 }
@@ -488,6 +483,53 @@ mod tests {
         assert!(!store.with_extension("json.lock").exists(), "lock released");
         assert_eq!(verify(&store, &a).unwrap(), Verdict::Unchanged);
         assert_eq!(verify(&store, &b).unwrap(), Verdict::Unchanged);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // GRAFT-0118, M4 review fix (iteration 236): the store lock names its owner.
+    // A dead owner's lock is reclaimed at once; a live owner's lock is never
+    // taken over however old it is; a legacy empty lock is reclaimed once old.
+    #[test]
+    fn the_store_lock_is_taken_over_only_from_a_dead_owner() {
+        let base = temp("lock");
+        let store = base.join("trust.json");
+        let path = base.join("trust.json.lock");
+        let host = oxgraft_core::lock::hostname();
+        let short = std::time::Duration::from_millis(200);
+        let age = |p: &Path| {
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+        };
+        // A child that has exited and been reaped: its pid is gone.
+        let mut dead = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--list"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead_pid = dead.id();
+        dead.wait().unwrap();
+
+        std::fs::write(&path, format!("{dead_pid} {host} x\n")).unwrap();
+        let lock = lock_store_within(&store, short).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with(&format!("{} ", std::process::id())));
+        drop(lock);
+        assert!(!path.exists(), "released on drop");
+
+        // An hour-old lock whose owner still runs (this process, as another
+        // thread or process might hold it) is not stolen.
+        let live = format!("{} {host} other\n", std::process::id());
+        std::fs::write(&path, &live).unwrap();
+        age(&path);
+        let err = lock_store_within(&store, short).unwrap_err();
+        assert!(err.contains(&format!("locked by oxgraft process {}", std::process::id())), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), live, "left in place");
+        std::fs::remove_file(&path).unwrap();
+
+        // A lock from an older version (empty) is left alone while fresh, then reclaimed.
+        std::fs::write(&path, "").unwrap();
+        assert!(lock_store_within(&store, short).is_err());
+        age(&path);
+        drop(lock_store_within(&store, short).unwrap());
         let _ = std::fs::remove_dir_all(&base);
     }
 
