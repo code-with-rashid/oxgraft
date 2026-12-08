@@ -1444,6 +1444,22 @@ pub fn unwrap(part: &str) -> Unwrapped {
         if shell && run == Unwrapped::Plain {
             return Unwrapped::Opaque;
         }
+        // xargs adds words read from stdin, only known when it runs: any text,
+        // in place of `-I STR`/`-i` (`{}`) or appended (`echo push | xargs git`,
+        // review fix 298).
+        if name == "xargs"
+            && let Unwrapped::Payload(p) = run
+        {
+            let replace = seen.iter().rev().find_map(|(n, v)| match (n.as_str(), v) {
+                ("I", Some(v)) | ("i", Some(v)) => Some(v.as_str()),
+                ("i", None) => Some("{}"),
+                _ => None,
+            });
+            return Unwrapped::Payload(match replace {
+                Some(r) if !r.is_empty() => p.replace(r, &ANY.to_string()),
+                _ => format!("{p} {ANY}"),
+            });
+        }
         // `watch` hands its words to `sh -c`.
         return if name == "watch" { script(run) } else { run };
     }
@@ -1785,7 +1801,8 @@ fn is_wrapper(name: &str) -> bool {
 
 /// `find … -exec CMD … ;` (also `+`, `-execdir`, `-ok`, `-okdir`): each command
 /// runs once per file found (review fix 283). Every one is part of the payload,
-/// a line each; a command that is itself a found file (`-exec {} \;`) is opaque.
+/// a line each, with `{}` as any text (a found file or a starting point); a
+/// command that is itself a found file (`-exec {} \;`) is opaque.
 fn unwrap_find(part: &str, toks: &[Token]) -> Unwrapped {
     let mut lines = Vec::new();
     let mut i = 1;
@@ -1803,7 +1820,11 @@ fn unwrap_find(part: &str, toks: &[Token]) -> Unwrapped {
             return Unwrapped::Opaque;
         }
         let last = &toks[i - 1];
-        lines.push(if i - from == 1 { first.value.clone() } else { part[first.start..last.end].to_string() });
+        let line = if i - from == 1 { first.value.clone() } else { part[first.start..last.end].to_string() };
+        // `{}` is each file found, the starting points included
+        // (`find push -maxdepth 0 -exec git {} \;` runs `git push`): any text
+        // (review fix 298).
+        lines.push(line.replace("{}", &ANY.to_string()));
         i += 1;
     }
     if lines.is_empty() { Unwrapped::Plain } else { Unwrapped::Payload(lines.join("\n")) }
@@ -1813,7 +1834,8 @@ fn unwrap_find(part: &str, toks: &[Token]) -> Unwrapped {
 /// put in place of `{}`) and the line run by a shell; with no command, each
 /// argument is a command line (review fix 283). Arguments from files or stdin
 /// (`::::`, no `:::`) are only known when it runs: with no command that is
-/// opaque, otherwise the command alone is checked.
+/// opaque, otherwise each is any text; so is every replacement string other
+/// than a plain `{}` (`{1}`, `{.}` …), and `-I STR` is opaque (review fix 298).
 fn unwrap_parallel(toks: &[Token]) -> Unwrapped {
     const PARALLEL: Spec = Spec {
         value: "jdIaSnNEsLlx",
@@ -1868,17 +1890,30 @@ fn unwrap_parallel(toks: &[Token]) -> Unwrapped {
     let Some((i, seen)) = parse_options(toks, 1, &PARALLEL) else {
         return Unwrapped::Opaque;
     };
-    if saw(&seen, &["a", "arg-file"]) {
+    // `-I STR` names its own replacement string.
+    if saw(&seen, &["a", "arg-file", "I"]) {
         return Unwrapped::Opaque;
     }
     let words: Vec<&str> = toks[i..].iter().map(|t| t.value.as_str()).collect();
     let sep = words.iter().position(|w| w.starts_with(":::"));
     let command = words[..sep.unwrap_or(words.len())].join(" ");
-    let Some(sep) = sep else {
-        return if command.is_empty() { Unwrapped::Opaque } else { Unwrapped::Script(command) };
+    // Arguments from stdin or files are only known when it runs: each is any
+    // text, put in place of the replacement strings or appended
+    // (`echo push | parallel git`, review fix 298).
+    let unknown = || match replaced(&command) {
+        _ if command.is_empty() => Unwrapped::Opaque,
+        Some(line) => Unwrapped::Script(line),
+        None => Unwrapped::Script(format!("{command} {ANY}")),
     };
+    let Some(sep) = sep else { return unknown() };
     if words[sep..].iter().any(|w| w.starts_with("::::")) {
-        return if command.is_empty() { Unwrapped::Opaque } else { Unwrapped::Script(command) };
+        return unknown();
+    }
+    // `{1}`, `{.}`, `{/}` … stand for parts of an argument (`git p{.} ::: ush.x`
+    // is `git push`), so the command is checked with any text there and no
+    // argument appended (review fix 298).
+    if let Some(line) = replaced(&command).filter(|line| *line != command.replace("{}", &ANY.to_string())) {
+        return Unwrapped::Script(line);
     }
     let args: Vec<&str> = words[sep..].iter().copied().filter(|w| !w.starts_with(":::")).collect();
     let mut lines: Vec<String> = Vec::new();
@@ -1896,6 +1931,40 @@ fn unwrap_parallel(toks: &[Token]) -> Unwrapped {
         lines.push(format!("{command} {}", args.join(" ")));
     }
     if lines.is_empty() { Unwrapped::Opaque } else { Unwrapped::Script(lines.join("\n")) }
+}
+
+/// `command` with every GNU parallel replacement string (`{}`, `{1}`, `{.}`,
+/// `{/}`, `{//}`, `{/.}`, `{#}`, `{%}`, `{2.}`, `{-1}`, `{+/}`, `{=perl=}` …)
+/// read as any text ([`ANY`]), or `None` when it has none (review fix 298).
+fn replaced(command: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut found = false;
+    let mut rest = command;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let close = if let Some(perl) = after.strip_prefix('=') {
+            perl.find("=}").map(|e| e + 3)
+        } else {
+            after
+                .find('}')
+                .filter(|&e| after[..e].chars().all(|c| c.is_ascii_digit() || "./#%+-".contains(c)))
+                .map(|e| e + 1)
+        };
+        match close {
+            Some(len) => {
+                out.push(ANY);
+                found = true;
+                rest = &after[len..];
+            }
+            None => {
+                out.push('{');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    found.then_some(out)
 }
 
 /// `runuser -u USER CMD…` runs a command; otherwise it is `su`-like (`-c CMD`).
@@ -2216,7 +2285,7 @@ mod tests {
             ("nice -n 5 git push", payload("git push")),
             ("stdbuf -o L git push", payload("git push")),
             ("sudo -u bob git push", payload("git push")),
-            ("xargs -I {} git push {}", payload("git push {}")),
+            ("xargs -I {} git push {}", payload("git push \0")),
             ("bash -c \"git push\"", script("git push")),
             ("bash -lc 'a && b'", script("a && b")),
             ("eval git push", script("git push")),
@@ -2312,7 +2381,15 @@ mod tests {
             ("fish -C 'git push' -c 'echo'", script("git push\necho")),
             // SPEC-0006 AC92 (review fix 283)
             ("find . -exec git push \\;", payload("git push")),
-            ("find . -execdir wc -l {} + -ok git push ';'", payload("wc -l {}\ngit push")),
+            ("find . -execdir wc -l {} + -ok git push ';'", payload("wc -l \0\ngit push")),
+            // SPEC-0006 AC111 (review fix 298)
+            ("find push -exec git {} \\;", payload("git \0")),
+            ("parallel git {1} ::: push", script("git \0")),
+            ("parallel 'git p{.}' ::: ush.x", script("git p\0")),
+            ("parallel 'git {= s/x// =}' ::: pushx", script("git \0")),
+            ("parallel 'echo {a,b}' ::: x", script("echo {a,b} x")),
+            ("parallel git", script("git \0")),
+            ("parallel -I XX git XX ::: push", Unwrapped::Opaque),
             ("find . -exec {} \\;", Unwrapped::Opaque),
             ("find . -name x", Unwrapped::Plain),
             ("unshare -r git push", payload("git push")),
@@ -2354,9 +2431,9 @@ mod tests {
         for (cmd, want) in [
             ("env -iu HOME git push", payload("git push")),
             ("env -iS 'git push'", payload("git push")),
-            ("xargs -0n 1 git push", payload("git push")),
-            ("xargs -0n1 git push", payload("git push")),
-            ("xargs -i git push {}", payload("git push {}")),
+            ("xargs -0n 1 git push", payload("git push \0")),
+            ("xargs -0n1 git push", payload("git push \0")),
+            ("xargs -i git push {}", payload("git push \0")),
             ("sudo -nu root git push", payload("git push")),
             ("sudo -nuroot git push", payload("git push")),
             ("sudo -n git status", payload("git status")),

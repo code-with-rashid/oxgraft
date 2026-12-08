@@ -271,3 +271,22 @@ or `<`, so `echo \>&git push` (an older miss: the `&` was read as part of a
 `git push`. An attached redirection target (`cat<'.env.local'`) is a file
 argument for the path rules. SPEC-0006 AC110; test
 `deny_rules_resist_known_shell_bypasses`.
+
+## Review fix (iteration 298)
+
+Review 282 (S2) found that AC92's launchers still ran `git push` past a
+`git push*` deny: GNU parallel replacement strings other than `{}`
+(`parallel git {1} ::: push`, `parallel 'git p{.}' ::: ush.x`,
+`parallel git {1}{2} ::: pu ::: sh`) and a `find` starting point substituted
+for `{}` (`find push -maxdepth 0 -exec git {} \;`). Words a launcher adds
+when it runs are now any text, like an expansion (AC54): find's `{}`; every
+parallel replacement string (`{1}`, `{.}`, `{/}`, `{//}`, `{/.}`, `{#}`,
+`{%}`, `{-1}`, `{=perl=}` …, with no argument appended when one is present);
+arguments parallel reads from stdin or `::::` files, which were checked as
+the command alone (`echo push | parallel git`); and, the same class, the
+stdin arguments of `xargs` (`echo push | xargs git`, `xargs -I{} git {}`).
+`parallel -I STR` is opaque. Ordinary uses (`parallel gzip {.} ::: a.gz`,
+`ls | xargs wc -l`, `find . -exec gzip {} \;`) stay allowed under allow
+rules; a deny such as `rm -rf*` now also covers `… | xargs rm`, whose
+arguments may be `-rf x`. SPEC-0006 AC111; tests
+`deny_rules_resist_known_shell_bypasses`, `more_wrappers_are_unwrapped`.

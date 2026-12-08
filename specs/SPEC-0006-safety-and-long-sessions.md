@@ -322,7 +322,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   addition to `nice`, `ionice`, `chrt`, `taskset`, `setsid`, `stdbuf`,
   `flock`, `watch`, `script -c`, `su -c`, `sudo` and `doas`. Without a
   command, `chroot`, `unshare` and `nsenter` start a shell reading stdin and
-  are uninspectable.
+  are uninspectable. Arguments known only at run time: AC111.
 - **AC93** git's config and program variables of AC56 set by an earlier part
   of the same command line (`export`, `declare -x`, `typeset -x`,
   `local -x`, `readonly -x`, or a part of assignments only, as for
@@ -349,6 +349,16 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   attached target is a file argument for AC94 (`cat<'.env.local'`). A `>` or
   `<` escaped with a backslash is a literal, so `echo \>&git push` and
   `echo \>|git push` still run `git push` as a second command.
+- **AC111** (extends AC92) Words a launcher adds when it runs are any text
+  (like an expansion, AC54): `find`'s `{}` stands for every file found and
+  every starting point (`find push -maxdepth 0 -exec git {} \;`); in GNU
+  `parallel`, every replacement string other than a plain `{}` replaced by a
+  known argument (`{1}`, `{.}`, `{/}`, `{//}`, `{/.}`, `{#}`, `{%}`, `{-1}`,
+  `{2.}`, `{=perl=}` …) and every argument from stdin or a file
+  (`echo push | parallel git`, `parallel git :::: f`), with no argument
+  appended when a replacement string is present; and `xargs` arguments from
+  stdin, in place of `-I STR`/`-i` or appended (`echo push | xargs git`). All
+  of these meet a deny on `git push*`. `parallel -I STR` is uninspectable.
 - **AC100** A sandboxed command can't reach the host's unix sockets (D-Bus,
   docker.sock, ssh and gpg agents), with or without network. Linux: bubblewrap
   loads a seccomp filter (`--seccomp`) for the forwarder and the command that
