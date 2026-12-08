@@ -65,21 +65,24 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (239) graft-results frontmatter cuts quoted `#`
   - [x] (240) cycle loop guard blocks `sleep` + `bash_output` polling
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
-- [x] Independent review of iterations 222–245: 2 serious, 6 correctness, 6 minor findings (fixes in flight as iterations 248–261):
+- [ ] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys (in flight)
+- [ ] (264) `approval_resolved` says `decided_by: "user"` when `--yes` answered
+- [ ] Independent review of iterations 246–264 once they land (fresh reviewer)
+- [x] Independent review of iterations 222–245: 2 serious, 6 correctness, 6 minor findings (all fixed, iterations 248–261):
   - [x] (248) symlinked protected names (`CLAUDE.md -> AGENTS.md`) can be replaced from inside the sandbox
   - [x] (249) placeholders leak when two Oxgraft processes overlap
   - [x] (250) a root-run sandboxed command can flock `placeholders.lock`
   - [x] (251) deny rules beaten by shell quoting (`"git" push`, `gi't' push`, `\git push`, `trap '…' EXIT`)
   - [x] (252) custom-tool templates: PowerShell expandable strings, unquoted heredoc placeholders
   - [x] (253) verify gate's read-only list misses `env rm`, `$(rm …)`; `false && cargo test` counts as verified
-  - [ ] (254) manual `/compact` duplicates `<user_notes>`; notes saved mid-session leak into the same session
-  - [ ] (255) verify gate classifies by tool name (custom and MCP tools never count)
-  - [ ] (256) `reserved_names` misses `recall`, `remember`, `diagnostics`
-  - [ ] (257) "always" on a custom tool keyed on the name, not the expanded command
-  - [ ] (258) `approvals suggest` counts unasked runs as "approved by hand" and reads untrusted session files
-  - [ ] (259) MCP error results are not fenced as untrusted
-  - [ ] (260) any retry hint disables billing detection for every provider
-  - [ ] (261) `compact_at` below the prompt size stops the run via the thrash breaker
+  - [x] (254) manual `/compact` duplicates `<user_notes>`; notes saved mid-session leak into the same session
+  - [x] (255) verify gate classifies by tool name (custom and MCP tools never count)
+  - [x] (256) `reserved_names` misses `recall`, `remember`, `diagnostics`
+  - [x] (257) "always" on a custom tool keyed on the name, not the expanded command
+  - [x] (258) `approvals suggest` counts unasked runs as "approved by hand" and reads untrusted session files
+  - [x] (259) MCP error results are not fenced as untrusted
+  - [x] (260) any retry hint disables billing detection for every provider
+  - [x] (261) `compact_at` below the prompt size stops the run via the thrash breaker
 
 ### Evidence (M4)
 - [x] Offline evaluation runner: task suite + `oxgraft run --json` driver that
@@ -172,3 +175,5 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   (0173, 247); review fixes 248–250 (symlinked protected names, overlapping
   placeholders, lock hidden from the sandbox); CI flake fixed (262: exits wait
   for output to drain). CI now uses Rust 1.100 (deprecated `fetch_update`).
+- 2026-12-08: review fixes 251–261 merged; every finding of the 222–245
+  review is fixed. Open: 263 (git global options vs deny rules), 264.

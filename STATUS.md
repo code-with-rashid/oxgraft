@@ -3,14 +3,14 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–245._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–262._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
 all 17 watched harnesses re-reviewed at their latest tags, nine newly
 discovered harnesses reviewed and watched (26 in total), a quieter watcher
 with harness discovery, an offline eval runner, and ~80 grafts and fixes
-(iterations 157–244, two independent reviews with their fixes). Work
+(iterations 157–262, three independent reviews with their fixes). Work
 queue and log: `learning/autopilot.md`. A scheduled task runs a weekly triage
 of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 `profiles/default.toml`. None of it has been tried against a real model yet;
@@ -157,10 +157,11 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
-- **Review of iterations 222–245** found 2 serious problems, both fixed
-  (248: symlinked protected names in the sandbox; 251: deny rules beaten by
-  shell quoting) plus 6 correctness and 6 minor ones; 249–250 and 252–253
-  are fixed, 254–261 are in flight (`learning/autopilot.md`). Not covered:
+- **Review of iterations 222–245** found 14 problems; all are fixed
+  (248–261), including 2 serious ones (symlinked protected names in the
+  sandbox; deny rules beaten by shell quoting). `approvals suggest` now counts
+  only answers given at an interactive prompt, recorded from this version on
+  (older sessions contribute nothing). Not yet covered (fix in flight, 263):
   `git -c x=y push` and `git -C . push` don't match a `git push*` rule
   (a rule-pattern limit).
 - **Review of iterations 200–221** found 15 problems; all are fixed
