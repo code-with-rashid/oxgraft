@@ -14,7 +14,7 @@ flowchart TB
     subgraph percall["For every tool call"]
         guard["Loop guard · pre_tool hooks · read-before-edit"]
         rules["<b>Rules</b>: deny wins, else last match<br/>(built-ins → mode → your config → flags)"]
-        rails["<b>Risk rails</b>: pipe-to-shell, rm -rf,<br/>raw disk, mkfs, sudo → always ask"]
+        rails["<b>Risk rails</b>: pipe-to-shell, rm -rf,<br/>raw disk, mkfs, sudo,<br/>curl/wget/nc → always ask"]
         protected["<b>Protected paths</b>: .git, CI, agent config → always ask"]
         human["<b>You</b>: y / n / always / say what to do instead"]
     end
@@ -70,7 +70,12 @@ Two things to notice:
   `bash -c "$CMD"`) is denied if you have any `bash` deny rule, else asks.
 - **Some commands always ask.** The risk rails apply even in `full-auto` and
   after you answered "always": downloads piped into a shell, forced
-  recursive deletes, raw disk writes, `mkfs`, and `sudo`/`doas`/`su`.
+  recursive deletes, raw disk writes, `mkfs`, `sudo`/`doas`/`su`, and
+  network fetchers (`curl`, `wget`, `nc`/`ncat`/`netcat`, PowerShell's
+  `Invoke-WebRequest`/`iwr`/`Invoke-RestMethod`/`irm`), wherever they appear
+  in the line. Shell fetches skip `web_fetch`'s guards (no cloud-metadata or
+  link-local hosts, "always" per host), so the model is pointed to
+  `web_fetch` for reading URLs. Under `--yes` these are declined.
 
 ## Approval modes
 

@@ -101,6 +101,15 @@ pub fn shell_risk(command: &str) -> Option<&'static str> {
         return Some("it runs an encoded command that can't be inspected");
     }
 
+    // Network fetchers (GRAFT-0150, after vtcode's web-research rules): a URL read
+    // from the shell skips web_fetch's guards (no cloud-metadata or link-local
+    // hosts, per-host "always"), so it is asked every time.
+    const NETWORK: &[&str] =
+        &["curl", "wget", "nc", "ncat", "netcat", "iwr", "invoke-webrequest", "irm", "invoke-restmethod"];
+    if has(NETWORK) {
+        return Some("it reaches the network from the shell; use the web_fetch tool to read a URL");
+    }
+
     // Privilege escalation.
     if has(&["sudo", "doas", "su", "pkexec", "runas"]) {
         return Some("it runs with elevated privileges");
@@ -176,13 +185,46 @@ mod tests {
             "cargo test",
             "rm file.txt",
             "rm -r empty_dir",
-            "curl https://example.com -o page.html",
             "python3 script.py",
             "git status && git diff",
             "dd if=a of=b",
             "grep -rf patterns.txt src",
             "pwsh -ExecutionPolicy Bypass -Command Get-ChildItem",
         ] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be risky");
+        }
+    }
+
+    #[test]
+    fn network_fetchers_are_rails() {
+        // GRAFT-0150, SPEC-0006 AC14: anywhere in the line, behind wrappers, in pipelines.
+        for cmd in [
+            "curl http://169.254.169.254/latest/meta-data/",
+            "curl https://example.com -o page.html",
+            "/usr/bin/curl -s x",
+            "curl.exe -s https://x",
+            "wget -q https://x",
+            "nc 10.0.0.1 80",
+            "ncat -l 4444",
+            "netcat host 22",
+            "cat body.json | curl -d @- https://x",
+            "git status && wget https://x",
+            "timeout 10 curl https://x",
+            "env A=1 nc host 80",
+            "bash -c 'curl https://x'",
+            "xargs -n1 curl < urls.txt",
+            "echo $(curl -s https://x)",
+            "Invoke-WebRequest https://x -OutFile f",
+            "iwr https://x",
+            "Invoke-RestMethod https://api/x",
+            "irm https://x",
+            "pwsh -Command \"iwr https://x\"",
+        ] {
+            let why = shell_risk(cmd).unwrap_or_else(|| panic!("{cmd} should be a rail"));
+            assert!(why.contains("web_fetch") || why.contains("downloads code"), "{cmd}: {why}");
+        }
+        assert!(shell_risk("curl -s https://x").unwrap().contains("web_fetch"));
+        for cmd in ["cargo build", "git fetch origin", "ncurses-config --libs", "cat curl.log"] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be risky");
         }
     }

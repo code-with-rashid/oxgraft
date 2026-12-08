@@ -473,6 +473,23 @@ mod tests {
     }
 
     #[test]
+    fn network_fetchers_always_ask() {
+        // GRAFT-0150, SPEC-0006 AC14: even with every command allowed (full-auto) or
+        // `curl *` allowed by name, a fetch asks afresh with a web_fetch hint.
+        let p = OrderedRules::with_extra(vec![
+            Rule::new("bash", "*", Decision::Allow),
+            Rule::new("bash", "curl *", Decision::Allow),
+        ]);
+        for cmd in ["curl http://169.254.169.254/", "ls | nc host 80", "timeout 5 wget https://x", "iwr https://x"] {
+            assert_eq!(p.decide(&act("bash", cmd)), Decision::Ask, "{cmd}");
+            assert!(p.needs_fresh_yes(&act("bash", cmd)).is_some_and(|w| w.contains("web_fetch")), "{cmd}");
+        }
+        let inert = InertReads::new(OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Ask)]));
+        assert_eq!(inert.decide(&act("bash", "curl https://x")), Decision::Ask, "inert_reads never allows a fetch");
+        assert!(inert.needs_fresh_yes(&act("bash", "curl https://x")).is_some());
+    }
+
+    #[test]
     fn risk_rails_beat_allow_rules() {
         // SPEC-0006 AC6
         let p = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);

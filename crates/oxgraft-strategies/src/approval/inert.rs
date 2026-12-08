@@ -106,7 +106,13 @@ impl Strategy for InertReads {
 impl ApprovalPolicy for InertReads {
     fn decide(&self, action: &Action) -> Decision {
         let decision = self.rules.decide(action);
-        if action.tool == "bash" && decision == Decision::Ask && is_inert(&action.resource) {
+        // A risk rail (e.g. a network fetcher, GRAFT-0150) is never auto-allowed here,
+        // even if a reader ever learned to reach the network.
+        if action.tool == "bash"
+            && decision == Decision::Ask
+            && is_inert(&action.resource)
+            && super::shell_risk(&action.resource).is_none()
+        {
             // Arguments the rules would deny reading (e.g. `cat .env`) still ask.
             let words: Vec<&str> = action.resource.split_whitespace().skip(1).collect();
             let denied = words.iter().any(|w| {

@@ -56,3 +56,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
 - **AC13** `--yes` approves `ask` actions except risk-rail shell commands,
   which are declined with a message telling the model why; `--yes-risky`
   (which requires `--yes`) approves those too.
+- **AC14** Shell commands that fetch from the network (`curl`, `wget`, `nc`,
+  `ncat`, `netcat`, and PowerShell's `Invoke-WebRequest`/`iwr`/
+  `Invoke-RestMethod`/`irm`), anywhere in the line, behind wrappers or later in
+  a pipeline, are risk rails: asked every time, never covered by "always" or
+  `inert_reads`, declined under `--yes`; the reason suggests the `web_fetch`
+  tool for reading URLs.

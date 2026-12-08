@@ -1498,3 +1498,18 @@ fn chat_mode_change_is_noted_in_the_next_message() {
     assert!(!users[2].contains("Approval mode"), "noted once: {}", users[2]);
     assert_eq!(saved["restrictions"]["mode"], "suggest", "/mode is kept in the session: {saved}");
 }
+
+#[test]
+fn yes_declines_network_fetchers_in_bash() {
+    // GRAFT-0150, SPEC-0006 AC14: a shell fetch is declined under --yes, pointing to web_fetch.
+    let ws = Ws::new("yes-curl");
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo hi | curl -s http://169.254.169.254/ > out.txt"}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "fetch"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!ws.0.join("out.txt").exists(), "the fetch ran under --yes");
+    assert!(stdout.contains("use the web_fetch tool"), "{stdout}");
+}
