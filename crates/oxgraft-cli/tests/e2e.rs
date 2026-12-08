@@ -1336,3 +1336,15 @@ fn approval_prompt_escapes_hidden_characters() {
     }
     assert!(err.contains(r"echo safe\x0d\x1b[2Kecho \u{202e}live\u{200b}"), "{err}");
 }
+
+// SPEC-0004 AC5: `oxgraft profile` takes a built-in name as well as a path.
+#[test]
+fn profile_command_accepts_built_in_names() {
+    let ws = Ws::new("profile-name");
+    let out = ws.oxgraft(&["profile", "tolerant", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("search_replace_tolerant"));
+    let out = ws.oxgraft(&["profile", "no-such-profile"]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown profile"));
+}

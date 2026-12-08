@@ -180,7 +180,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Validate a profile and print the session preamble it would produce.
+    /// Validate a profile (a .toml path or a built-in name) and print the session preamble it would produce.
     Profile {
         path: PathBuf,
         #[arg(long)]
@@ -618,8 +618,15 @@ fn dispatch(cli: Cli) -> CliResult {
             Ok(0)
         }
         Some(Command::Profile { path, json }) => {
-            let text = std::fs::read_to_string(&path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
-            let profile = Profile::from_toml(&text).map_err(|e| usage(format!("{}: {e}", path.display())))?;
+            // A path, or a built-in name like `--profile` takes (workspace profiles by path,
+            // since this command doesn't check workspace trust).
+            let (source, text) = if path.is_file() {
+                let text = std::fs::read_to_string(&path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
+                (path.display().to_string(), text)
+            } else {
+                profiles::load(std::path::Path::new("."), &path.to_string_lossy(), false).map_err(usage)?
+            };
+            let profile = Profile::from_toml(&text).map_err(|e| usage(format!("{source}: {e}")))?;
             let toolkit = Toolkit::assemble(profile, available()).map_err(usage)?;
             if json {
                 for event in toolkit.session_preamble() {
