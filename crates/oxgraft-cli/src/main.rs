@@ -1098,7 +1098,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             eprintln!("\noxgraft: exiting");
             // `exit` runs no destructors: stop background commands first (review fix).
             oxgraft_tools::background::kill_all();
-            // Checks run in their own process group (review fix 355).
+            // Checks and hooks run in their own process group (review fixes 355, 358).
             oxgraft_core::hooks::stop_running_checks();
             std::process::exit(130);
         }

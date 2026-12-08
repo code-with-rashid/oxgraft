@@ -367,6 +367,14 @@ runs deny it with the reason (`approval_requested` carries `asked_by:
 "hook"`), as do read-only subagents; a writing subagent's question comes to
 you. A deny rule, or another hook that blocks, still wins.
 
+On Linux and macOS a hook runs in its own process group: when it times out,
+when you press Ctrl-C while it runs, or when a process it started still holds
+its output open past its timeout, the hook and everything it started are
+stopped. A background command whose output the hook redirected
+(`my-server >/dev/null 2>&1 &`) keeps running after the hook exits on time,
+so a `session_start` hook can start a service. On Windows the process tree is
+ended only at a timeout or Ctrl-C.
+
 ```sh
 #!/bin/sh
 # Ask before any command that mentions production.

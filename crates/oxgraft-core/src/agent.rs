@@ -1368,7 +1368,7 @@ impl<'a> Agent<'a> {
             for hook in self.config.hooks.iter().filter(|h| events.contains(&h.event)) {
                 let event = hook.event;
                 let name = if event == HookEvent::SessionStart { "session_start" } else { "user_prompt" };
-                match hook.run(&self.config.shell, &self.config.workspace, event, "", task, None) {
+                match hook.run(&self.config.shell, &self.config.workspace, event, "", task, None, &self.config.cancel) {
                     HookResult::Ok | HookResult::Ask(_) => {}
                     HookResult::Context(extra) => {
                         task_text.push_str(&format!("\n\n[Context added by a {name} hook:]\n{extra}"));
@@ -1905,6 +1905,7 @@ impl<'a> Agent<'a> {
                             "",
                             &final_text,
                             None,
+                            &self.config.cancel,
                         ) {
                             HookResult::Feedback(msg) => feedback.push(msg),
                             HookResult::Failed(msg) => emit(&Event::Warning { message: msg }),
@@ -2994,7 +2995,15 @@ impl<'a> Agent<'a> {
         // GRAFT-0184: hooks that ask a person; a later hook's block still wins.
         let mut hook_asks: Vec<String> = Vec::new();
         for hook in self.config.hooks.iter().filter(|h| h.matches(HookEvent::PreTool, name)) {
-            match hook.run(&self.config.shell, &self.config.workspace, HookEvent::PreTool, name, &input_json, None) {
+            match hook.run(
+                &self.config.shell,
+                &self.config.workspace,
+                HookEvent::PreTool,
+                name,
+                &input_json,
+                None,
+                &self.config.cancel,
+            ) {
                 HookResult::Ok | HookResult::Context(_) => {}
                 HookResult::Ask(reason) => hook_asks.push(reason),
                 HookResult::Feedback(reason) => {
@@ -3260,6 +3269,7 @@ impl<'a> Agent<'a> {
                 name,
                 &input_json,
                 Some(&output.content),
+                &self.config.cancel,
             ) {
                 HookResult::Ok | HookResult::Context(_) | HookResult::Ask(_) => {}
                 HookResult::Feedback(feedback) => {
@@ -3407,9 +3417,15 @@ impl<'a> Agent<'a> {
     ) -> Outcome {
         self.save(session, emit);
         for hook in self.config.hooks.iter().filter(|h| h.event == HookEvent::SessionEnd) {
-            if let HookResult::Failed(msg) =
-                hook.run(&self.config.shell, &self.config.workspace, HookEvent::SessionEnd, "", "{}", None)
-            {
+            if let HookResult::Failed(msg) = hook.run(
+                &self.config.shell,
+                &self.config.workspace,
+                HookEvent::SessionEnd,
+                "",
+                "{}",
+                None,
+                &self.config.cancel,
+            ) {
                 emit(&Event::Warning { message: msg });
             }
         }

@@ -184,3 +184,19 @@ scripts) without letting a cloned repository run code unasked.
   the run. A pre_tool hook whose output was still held open blocks the call
   (fail closed), saying to redirect the background command's output; other
   events go on with what was read.
+- **AC54** (review fix 358, after SPEC-0003 AC102-AC103) On Unix a hook runs
+  in its own process group. The whole group is killed when the hook times
+  out, when it is interrupted, and after it exits if a process it left
+  behind still held its stdout or stderr open when AC53's wait ran out (that
+  process has overstayed the hook's timeout). A background command whose
+  output the hook redirected (`daemon >/dev/null 2>&1 &`, as AC53's message
+  advises) is the hook's to keep and is not stopped after an on-time exit:
+  unlike a check, which only verifies, a hook (e.g. `session_start`) may
+  start a service on purpose. As the group no longer gets the terminal's
+  Ctrl-C, the run's interrupt flag is polled: an interrupt that comes while a
+  hook runs stops it and its group, and the hook fails as interrupted (a
+  `pre_tool` hook thereby blocks its call); a hook started after the
+  interrupt (a `session_end` hook as the interrupted run ends) runs normally.
+  A second Ctrl-C, which exits Oxgraft, stops running hooks' groups as it
+  does checks'. On Windows the tree is ended with `taskkill /T` at a timeout
+  or interrupt, while the shell still runs.

@@ -125,3 +125,19 @@ read, and are waited for only until the timeout runs out; a pre_tool hook
 whose output is still held open blocks the call, other events go on with what
 was read (SPEC-0005 AC53). Test: hooks
 `a_background_process_holding_output_cannot_stall_a_hook`.
+
+## Review fix (iteration 358)
+
+A hook that timed out had only its shell killed, so what it started (and
+what held its pipes, iteration 346) kept running. Hooks now share
+`run_check`'s process-tree handling (iteration 355, `spawn_tracked`,
+`wait_tracked`, `end_tracked`): on Unix a hook runs in its own process group,
+killed at a timeout, on an interrupt that comes while it runs, and after it
+exits if something it left still held its output open past the timeout. A
+redirected background command (`daemon >/dev/null 2>&1 &`) survives an
+on-time exit: unlike a check, a hook may start a service on purpose, and the
+346 message tells users to do exactly that. A hook started after an interrupt
+(`session_end`) is not cut short; a second Ctrl-C stops running hooks with the
+checks. Windows ends the tree with `taskkill /T` at a timeout or interrupt
+(SPEC-0005 AC54). Tests: hooks `a_hook_that_overstays_leaves_nothing_running`,
+`an_interrupt_stops_a_running_hook`.

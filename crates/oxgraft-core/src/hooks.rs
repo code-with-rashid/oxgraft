@@ -111,6 +111,9 @@ impl Hook {
         self.event == event && (self.tools.is_empty() || self.tools.iter().any(|t| t == tool))
     }
 
+    /// Run the hook. `cancel` is the run's interrupt flag: one set while the
+    /// hook runs stops it and what it started (review fix 358, SPEC-0005 AC54).
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
         shell: &Shell,
@@ -119,6 +122,7 @@ impl Hook {
         tool: &str,
         input: &str,
         output: Option<&str>,
+        cancel: &AtomicBool,
     ) -> HookResult {
         let mut cmd = shell.command(&self.command);
         let event_name = match event {
@@ -146,7 +150,10 @@ impl Hook {
         if let Some(out) = output {
             cmd.env("OXGRAFT_TOOL_OUTPUT", out.chars().take(100_000).collect::<String>());
         }
-        let mut child = match cmd.spawn() {
+        // Its own process group, stopped at a timeout or interrupt, and after
+        // exit only if something it left behind still held its output open
+        // (review fix 358, SPEC-0005 AC54).
+        let (mut child, pid) = match spawn_tracked(&mut cmd) {
             Ok(c) => c,
             Err(e) => return HookResult::Failed(format!("hook `{}` could not start: {e}", self.command)),
         };
@@ -154,14 +161,16 @@ impl Hook {
         let err_pipe = PipeReader::spawn(child.stderr.take());
         let out_pipe = PipeReader::spawn(child.stdout.take());
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
-        let status = match child.wait_timeout(timeout) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+        // Only an interrupt that comes while the hook runs stops it: a
+        // session_end hook that runs after Ctrl-C ended the turn still runs.
+        let cancel = (!cancel.load(Ordering::SeqCst)).then_some(cancel);
+        let status = match wait_tracked(&mut child, pid, started, timeout, cancel) {
+            Ok(s) => s,
+            Err(Stopped::TimedOut) => {
                 return HookResult::Failed(format!("hook `{}` timed out after {}s", self.command, self.timeout_secs));
             }
-            Err(e) => return HookResult::Failed(format!("hook `{}`: {e}", self.command)),
+            Err(Stopped::Interrupted) => return HookResult::Failed(format!("hook `{}` was interrupted", self.command)),
+            Err(Stopped::Error(e)) => return HookResult::Failed(format!("hook `{}`: {e}", self.command)),
         };
         // A process the hook left in the background may still hold its stdout or
         // stderr open: wait for the pipes only until the hook's timeout runs out
@@ -170,6 +179,11 @@ impl Hook {
         let deadline = (started + timeout).max(Instant::now() + PIPE_GRACE);
         let (err_bytes, err_done) = err_pipe.finish(deadline);
         let (out_bytes, out_done) = out_pipe.finish(deadline);
+        // What still held the output open has overstayed the hook's timeout and
+        // is stopped with its group; a background command whose output was
+        // redirected (`daemon >/dev/null 2>&1 &`, as the message below advises)
+        // is the hook's to keep, and keeps running (review fix 358, SPEC-0005 AC54).
+        end_tracked(pid, !(err_done && out_done));
         if decides && !(err_done && out_done) {
             return HookResult::Failed(format!(
                 "hook `{}` exited, but a process it started still held its output open after {}s \
@@ -362,47 +376,20 @@ pub fn run_check(
         }
     }
     cmd.current_dir(workspace).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = match cmd.spawn() {
+    let (mut child, pid) = match spawn_tracked(&mut cmd) {
         Ok(c) => c,
         Err(e) => return (false, format!("could not start `{command}`: {e}")),
     };
-    let pid = child.id();
-    track_check(pid, true);
     let started = Instant::now();
     let out_pipe = PipeReader::spawn(child.stdout.take());
     let err_pipe = PipeReader::spawn(child.stderr.take());
     let timeout = Duration::from_secs(timeout_secs.max(1));
-    // Wait in short slices so an interrupt stops the check promptly.
-    let waited = loop {
-        match child.wait_timeout(CANCEL_POLL) {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if cancel.load(Ordering::SeqCst) => break Err(format!("`{command}` was interrupted")),
-            Ok(None) if started.elapsed() >= timeout => {
-                break Err(format!("`{command}` timed out after {timeout_secs}s"));
-            }
-            Ok(None) => {}
-            Err(e) => break Err(e.to_string()),
-        }
-    };
-    let ok = match waited {
+    let ok = match wait_tracked(&mut child, pid, started, timeout, Some(cancel)) {
         Ok(status) => status.success(),
-        Err(message) => {
-            // The whole tree, while the shell still runs (its pid can't be reused yet).
-            stop_check_tree(pid);
-            let _ = child.kill();
-            let _ = child.wait();
-            track_check(pid, false);
-            return (false, message);
-        }
+        Err(Stopped::Interrupted) => return (false, format!("`{command}` was interrupted")),
+        Err(Stopped::TimedOut) => return (false, format!("`{command}` timed out after {timeout_secs}s")),
+        Err(Stopped::Error(e)) => return (false, e),
     };
-    // On Windows the shell's pid may be reused once it was reaped: forget it now.
-    #[cfg(not(unix))]
-    track_check(pid, false);
     // A process the check left in the background may still hold its stdout or
     // stderr open: wait for the pipes only until the check's timeout runs out
     // (at least PIPE_GRACE after exit), then go on with what was read. A check
@@ -410,14 +397,8 @@ pub fn run_check(
     let deadline = (started + timeout).max(Instant::now() + PIPE_GRACE);
     let (out_bytes, out_done) = out_pipe.finish(deadline);
     let (err_bytes, err_done) = err_pipe.finish(deadline);
-    // Then whatever it left running is stopped. The group can't have been
-    // reused: its id stays taken while any member lives (as the bash tool's
-    // foreground-only commands, SPEC-0003 AC71).
-    #[cfg(unix)]
-    {
-        stop_check_tree(pid);
-        track_check(pid, false);
-    }
+    // Then whatever it left running is stopped (SPEC-0003 AC102).
+    end_tracked(pid, true);
     let mut text = String::from_utf8_lossy(&out_bytes).into_owned();
     text.push_str(&String::from_utf8_lossy(&err_bytes));
     let cut_off = !(out_done && err_done);
@@ -436,11 +417,88 @@ pub fn run_check(
     (ok, tail)
 }
 
-/// How often a running check looks at its cancel flag.
+/// Why a tracked command was stopped before it exited.
+enum Stopped {
+    TimedOut,
+    Interrupted,
+    Error(String),
+}
+
+/// Start `cmd` in its own process group (Unix) and list it in
+/// `RUNNING_CHECKS`, so it and whatever it starts can be stopped together
+/// (review fix 355; hooks too since review fix 358).
+fn spawn_tracked(cmd: &mut Command) -> std::io::Result<(std::process::Child, u32)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn()?;
+    let pid = child.id();
+    track_check(pid, true);
+    Ok((child, pid))
+}
+
+/// Wait for a command started with `spawn_tracked` to exit, in short slices
+/// so an interrupt (`cancel`) stops it promptly. At `timeout` (from
+/// `started`), an interrupt or a wait error, its whole tree is stopped while
+/// the shell still runs (its pid can't be reused yet), then the shell is
+/// reaped and forgotten. After an exit, call `end_tracked`.
+fn wait_tracked(
+    child: &mut std::process::Child,
+    pid: u32,
+    started: Instant,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<std::process::ExitStatus, Stopped> {
+    let waited = loop {
+        match child.wait_timeout(CANCEL_POLL) {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) => break Err(Stopped::Interrupted),
+            Ok(None) if started.elapsed() >= timeout => break Err(Stopped::TimedOut),
+            Ok(None) => {}
+            Err(e) => break Err(Stopped::Error(e.to_string())),
+        }
+    };
+    match waited {
+        Ok(status) => {
+            // On Windows the shell's pid may be reused once it was reaped: forget it now.
+            #[cfg(not(unix))]
+            track_check(pid, false);
+            Ok(status)
+        }
+        Err(why) => {
+            stop_check_tree(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            track_check(pid, false);
+            Err(why)
+        }
+    }
+}
+
+/// After a tracked command exited (and its output was read): on Unix stop
+/// what is left in its process group if `stop_group`, and forget it. The group
+/// can't have been reused: its id stays taken while any member lives (as the
+/// bash tool's foreground-only commands, SPEC-0003 AC71). On Windows the tree
+/// can't be found once the shell is gone (SPEC-0003 AC102).
+fn end_tracked(pid: u32, stop_group: bool) {
+    #[cfg(unix)]
+    {
+        if stop_group {
+            stop_check_tree(pid);
+        }
+        track_check(pid, false);
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, stop_group);
+}
+
+/// How often a running check or hook looks at its cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
-/// Checks running now: their process groups (Unix) or shell pids (Windows,
-/// only while the shell runs), so an exit can stop them first.
+/// Checks and hooks running now: their process groups (Unix) or shell pids
+/// (Windows, only while the shell runs), so an exit can stop them first.
 static RUNNING_CHECKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 fn track_check(pid: u32, running: bool) {
@@ -451,9 +509,9 @@ fn track_check(pid: u32, running: bool) {
     }
 }
 
-/// Stop every check running now and whatever it started. Call it before the
-/// process exits without unwinding (a second Ctrl-C), as the checks no longer
-/// share the terminal's process group.
+/// Stop every check and hook running now and whatever it started. Call it
+/// before the process exits without unwinding (a second Ctrl-C), as they no
+/// longer share the terminal's process group.
 pub fn stop_running_checks() {
     let checks = RUNNING_CHECKS.lock().map(|c| c.clone()).unwrap_or_default();
     for pid in checks {
@@ -484,7 +542,6 @@ fn stop_check_tree(pid: u32) {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     static NEVER: AtomicBool = AtomicBool::new(false);
 
     fn hook(command: &str) -> Hook {
@@ -497,7 +554,10 @@ mod tests {
         assert!(hook("x").matches(HookEvent::PreTool, "bash"));
         assert!(!hook("x").matches(HookEvent::PreTool, "read"));
         assert!(!hook("x").matches(HookEvent::PostTool, "bash"));
-        assert_eq!(hook("exit 0").run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None), HookResult::Ok);
+        assert_eq!(
+            hook("exit 0").run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER),
+            HookResult::Ok
+        );
         let blocked = hook("echo no rm please 1>&2 && exit 2").run(
             &Shell::default(),
             &ws,
@@ -505,10 +565,11 @@ mod tests {
             "bash",
             "{}",
             None,
+            &NEVER,
         );
         assert_eq!(blocked, HookResult::Feedback("no rm please".into()));
         assert!(matches!(
-            hook("exit 1").run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None),
+            hook("exit 1").run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER),
             HookResult::Failed(_)
         ));
     }
@@ -518,7 +579,8 @@ mod tests {
     #[test]
     fn pre_tool_hooks_can_ask_on_stdout() {
         let ws = std::env::temp_dir();
-        let run = |command: &str| hook(command).run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None);
+        let run =
+            |command: &str| hook(command).run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
         assert_eq!(run(r#"echo '{"decision":"ask","reason":"touches prod"}'"#), HookResult::Ask("touches prod".into()));
         assert_eq!(
             run(r#"echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"why not"}}'"#),
@@ -546,6 +608,7 @@ mod tests {
             "bash",
             "{}",
             Some(""),
+            &NEVER,
         );
         assert_eq!(post, HookResult::Ok);
     }
@@ -555,7 +618,8 @@ mod tests {
     #[test]
     fn a_hooks_deny_is_never_ignored() {
         let ws = std::env::temp_dir();
-        let run = |command: &str| hook(command).run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None);
+        let run =
+            |command: &str| hook(command).run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
         // SPEC-0005 AC51: stdout that is not UTF-8 is still read.
         assert!(
             matches!(run(r#"printf '{"decision":"deny","reason":"caf\351"}'"#), HookResult::Feedback(r) if r.starts_with("caf")),
@@ -592,7 +656,7 @@ mod tests {
         let mut h = hook(r#"sleep 30 & echo '{"decision":"allow"}'"#);
         h.timeout_secs = 1;
         let started = Instant::now();
-        let result = h.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None);
+        let result = h.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
         assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
         assert!(matches!(result, HookResult::Failed(m) if m.contains("still held its output open")));
         // Other events go on with what was read.
@@ -600,13 +664,13 @@ mod tests {
         h.timeout_secs = 1;
         h.event = HookEvent::UserPrompt;
         let started = Instant::now();
-        let result = h.run(&Shell::default(), &ws, HookEvent::UserPrompt, "", "task", None);
+        let result = h.run(&Shell::default(), &ws, HookEvent::UserPrompt, "", "task", None, &NEVER);
         assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
         assert_eq!(result, HookResult::Context("context".into()));
         // A redirected background command is fine.
-        let mut h = hook("sleep 30 >/dev/null 2>&1 & exit 0");
+        let mut h = hook("sleep 2 >/dev/null 2>&1 & exit 0");
         h.timeout_secs = 1;
-        assert_eq!(h.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None), HookResult::Ok);
+        assert_eq!(h.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER), HookResult::Ok);
     }
 
     // Review fix 349, SPEC-0003 AC101: a background process holding a check's
@@ -696,6 +760,82 @@ mod tests {
         let leaked = still_running(&pid);
         let _ = Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
         assert!(!leaked, "the background process {pid} outlived the interrupted check");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // Review fix 358, SPEC-0005 AC54: a hook that overstays its timeout, or
+    // leaves a process holding its output open past it, is stopped with
+    // everything it started; a background command whose output it redirected
+    // before exiting on time is its to keep.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_overstays_leaves_nothing_running() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-hook-group-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let pid_of = |ws: &Path| std::fs::read_to_string(ws.join("bg.pid")).unwrap().trim().to_string();
+        let stopped = [
+            ("timeout", HookEvent::PreTool, "sleep 5 >/dev/null 2>&1 & echo $! > bg.pid; sleep 5", "timed out"),
+            ("held pre_tool", HookEvent::PreTool, "sleep 5 & echo $! > bg.pid; exit 0", "still held its output open"),
+            ("held post_tool", HookEvent::PostTool, "sleep 5 & echo $! > bg.pid; exit 0", ""),
+            ("held user_prompt", HookEvent::UserPrompt, "sleep 5 & echo $! > bg.pid; echo hi", ""),
+        ];
+        for (name, event, command, message) in stopped {
+            let mut h = hook(command);
+            h.event = event;
+            h.timeout_secs = 1;
+            let started = Instant::now();
+            let result = h.run(&Shell::default(), &ws, event, "bash", "{}", Some(""), &NEVER);
+            assert!(started.elapsed() < Duration::from_secs(4), "{name} took {:?}", started.elapsed());
+            match &result {
+                HookResult::Failed(m) => assert!(!message.is_empty() && m.contains(message), "{name}: {m}"),
+                other => assert!(message.is_empty(), "{name}: {other:?}"),
+            }
+            let pid = pid_of(&ws);
+            let leaked = still_running(&pid);
+            let _ = Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
+            assert!(!leaked, "{name}: the background process {pid} outlived the hook");
+        }
+        // Detached with its output redirected, by a hook that exits on time: kept.
+        let mut h = hook("sleep 5 >/dev/null 2>&1 & echo $! > bg.pid; exit 0");
+        h.event = HookEvent::SessionStart;
+        assert_eq!(h.run(&Shell::default(), &ws, HookEvent::SessionStart, "", "", None, &NEVER), HookResult::Ok);
+        let pid = pid_of(&ws);
+        let kept = still_running(&pid);
+        let _ = Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
+        assert!(kept, "a detached, redirected background process {pid} was stopped after an on-time exit");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // Review fix 358, SPEC-0005 AC54: in its own process group a hook no
+    // longer gets the terminal's Ctrl-C, so an interrupt while it runs stops it
+    // and its group; a hook started after the interrupt (session_end) runs.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_stops_a_running_hook() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-hook-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let mut h = hook("sleep 5 >/dev/null 2>&1 & echo $! > bg.pid; sleep 5");
+        h.timeout_secs = 30;
+        let started = Instant::now();
+        let result = h.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &cancel);
+        setter.join().unwrap();
+        assert!(matches!(&result, HookResult::Failed(m) if m.contains("was interrupted")), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        let pid = std::fs::read_to_string(ws.join("bg.pid")).unwrap().trim().to_string();
+        let leaked = still_running(&pid);
+        let _ = Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
+        assert!(!leaked, "the background process {pid} outlived the interrupted hook");
+        // The flag is still set: a session_end hook run now isn't cut short.
+        let mut h = hook("sleep 0.5; echo cleaned up 1>&2; exit 2");
+        h.event = HookEvent::SessionEnd;
+        let result = h.run(&Shell::default(), &ws, HookEvent::SessionEnd, "", "{}", None, &cancel);
+        assert_eq!(result, HookResult::Feedback("cleaned up".into()));
         let _ = std::fs::remove_dir_all(&ws);
     }
 
