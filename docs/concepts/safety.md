@@ -60,6 +60,12 @@ Two things to notice:
 
 - **A deny always wins.** No mode, flag or "always" answer turns a deny into
   an allow. The built-in deny is reading or writing `*.env`.
+- **Rules see through wrappers.** `timeout 60 git push`, `env X=1 git push`,
+  `bash -c "git push"`, `xargs git push`, `eval`, `cmd /c` and
+  `pwsh -Command` are checked as the wrapper and as the command they run, so
+  a deny on `git push*` covers them all, and allowing `timeout *` doesn't
+  allow what it runs. A payload that can't be read (`-EncodedCommand`,
+  `bash -c "$CMD"`) is denied if you have any `bash` deny rule, else asks.
 - **Some commands always ask.** The risk rails apply even in `full-auto` and
   after you answered "always": downloads piped into a shell, forced
   recursive deletes, raw disk writes, `mkfs`, and `sudo`/`doas`/`su`.

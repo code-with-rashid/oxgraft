@@ -1,0 +1,74 @@
+---
+id: GRAFT-0117
+title: Approval rules see through shell wrappers
+kind: adopt
+status: trial
+seam: approval
+donor: gemini-cli
+donor_version: "v0.72.1"
+license: Apache-2.0
+origin: clean-room
+strategy: "ordered_rules"
+opened: 2026-12-08
+decided: ""
+---
+
+## Observation
+
+gemini-cli (v0.72.1) unwraps the commands that shell wrappers run before matching its policy rules, so a
+rule about `git push` also applies to `bash -c "git push"` and to prefix utilities such as `env` or
+`timeout` ([shell-utils.ts](https://github.com/google-gemini/gemini-cli/blob/v0.72.1/packages/core/src/utils/shell-utils.ts),
+[policy-engine.ts](https://github.com/google-gemini/gemini-cli/blob/v0.72.1/packages/core/src/policy/policy-engine.ts),
+commit [0469ffb](https://github.com/google-gemini/gemini-cli/commit/0469ffba560b1e429cdb2f5686d7b911672064ca)).
+
+Two other harnesses confirm the idea:
+
+- Crush: commit [230171d](https://github.com/charmbracelet/crush/commit/230171d4f97d9f050ad376ed8034f889fbaf5fc0)
+  "judge the command behind env and other wrappers in the block list" (subject only; Crush is clean-room).
+- OpenCode (v2.4.6): its command scanner refuses a command it cannot analyse (eval, dynamic execution,
+  malformed syntax) whenever any shell deny rule exists, and otherwise asks without offering "always"
+  ([permissions.ts](https://github.com/anomalyco/opencode/blob/v2.4.6/packages/core/src/shell/permissions.ts),
+  [docs](https://github.com/anomalyco/opencode/blob/v2.4.6/services/site/src/docs/content/permissions.mdx#scanner)).
+
+## Why it matters
+
+GRAFT-0036 split compound commands and matched each part whole, so a deny on `git push*` was bypassed by
+`timeout 60 git push`, `env X=1 git push`, `nice -n 5 git push`, `bash -c "git push"`, `xargs git push`,
+`eval "git push"`, `cmd /c git push` or `pwsh -Command "git push"`. A deny rule that a model can step
+around by prefixing a word is not a safety control. Likewise an allow on a wrapper (`timeout *`) approved
+whatever the wrapper ran.
+
+## Hypothesis
+
+No command denied by a rule runs because it was put behind a wrapper; no command is auto-allowed because
+only its wrapper matched an allow rule. Cost: at most one extra question for wrapped commands that were
+previously allowed through a wrapper rule.
+
+## Implementation
+
+Extends GRAFT-0036 inside `ordered_rules` (so `inert_reads` inherits it). Our own Rust, written from the
+behaviour described above (no upstream code copied): `crates/oxgraft-strategies/src/approval/wrappers.rs`
+tokenises each quote-aware part and `unwrap` returns its payload for prefix utilities with their value
+flags (`env` incl. `-u`/`-S`/`VAR=val`, `nice`, `timeout`, `nohup`, `setsid`, `stdbuf`, `xargs`, `time`,
+`command`, `exec`, `builtin`, `taskset`, `chrt`, `ionice`, `sudo`, `doas`, leading `VAR=val`, shell
+keywords like `then`/`{`/`(`), and scripts for `sh/bash/zsh/dash/ksh/fish -c`, `eval`, `cmd /c|/k|/r` and
+`powershell/pwsh -Command` (script blocks `{…}` opened up). Each payload is split and decided recursively;
+the most restrictive decision wins and an inner check never upgrades to allow. Uninspectable payloads
+(`-EncodedCommand`, `$var`/`$(…)`/backticks inside a script, a payload that starts with an expansion, an
+open quote) are denied when any shell deny rule exists (OpenCode's scanner rule) and otherwise turn allow
+into ask. Nesting 5 or more wrappers deep is denied. The risk rails also flag encoded PowerShell, and tests
+show they and `inert_reads` already looked through wrappers.
+
+Not covered: `find -exec`, `python -c`, `node -e` and similar interpreters (their payload is not shell);
+`xargs` payloads are checked without the arguments it appends.
+
+## Evaluation
+
+Unit tests: oxgraft-strategies `rules_see_through_wrappers` (45 wrapped forms against allow-all + deny
+and default + deny), `inner_checks_never_upgrade_and_uninspectable_payloads_fail_closed`,
+`unwraps_payloads`, `wrapped_commands_are_never_inert`, `rails_flag_dangerous_commands`. A comparative
+evaluation against the `baseline` profile on agentic-arena tasks is pending (ROADMAP M4).
+
+## Decision
+
+Pending maintainer review.

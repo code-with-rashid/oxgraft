@@ -94,6 +94,13 @@ pub fn shell_risk(command: &str) -> Option<&'static str> {
         return Some("it writes to disks or partitions directly");
     }
 
+    // Encoded PowerShell can't be read by a person or by the rules (GRAFT-0117).
+    if has(&["pwsh", "powershell"])
+        && flags.iter().any(|f| matches!(*f, "-e" | "-ec") || (f.len() >= 4 && "-encodedcommand".starts_with(f)))
+    {
+        return Some("it runs an encoded command that can't be inspected");
+    }
+
     // Privilege escalation.
     if has(&["sudo", "doas", "su", "pkexec", "runas"]) {
         return Some("it runs with elevated privileges");
@@ -152,6 +159,16 @@ mod tests {
             "ri -r C:\\x",
             "Remove-Item -Recurse -Fo C:\\x",
             "echo x >/dev/nvme0n1",
+            // GRAFT-0117: behind wrappers, and encoded PowerShell.
+            "env X=1 rm -rf x",
+            "timeout 5 sh -c 'rm -rf x'",
+            "nice -n 5 bash -c \"sudo make install\"",
+            "cmd /c rd /s /q build",
+            "pwsh -Command \"Remove-Item -Recurse -Force x\"",
+            "stdbuf -oL xargs rm -rf",
+            "pwsh -EncodedCommand ZwBpAHQA",
+            "powershell -enc ZwBpAHQA",
+            "pwsh -e ZwBpAHQA",
         ] {
             assert!(shell_risk(cmd).is_some(), "{cmd} should be risky");
         }
@@ -164,6 +181,7 @@ mod tests {
             "git status && git diff",
             "dd if=a of=b",
             "grep -rf patterns.txt src",
+            "pwsh -ExecutionPolicy Bypass -Command Get-ChildItem",
         ] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be risky");
         }

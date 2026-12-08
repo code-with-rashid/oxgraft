@@ -1,7 +1,12 @@
 mod inert;
 mod rails;
+mod wrappers;
 pub use inert::{InertReads, is_inert};
 pub use rails::shell_risk;
+pub use wrappers::{Unwrapped, split_quoted, unwrap};
+
+/// Wrappers nested this deep (`nice nice nice nice nice …`) are denied outright.
+const MAX_WRAP_DEPTH: usize = 5;
 
 use oxgraft_seams::{Action, ApprovalPolicy, Decision, Origin, Provenance, Seam, Strategy, StrategyInfo};
 
@@ -39,6 +44,13 @@ impl Rule {
 /// - Shell commands are split on `&&`, `||`, `;`, `|` and newlines; every part must
 ///   pass and the most restrictive decision applies, so `cargo *` cannot approve
 ///   `cargo test && rm -rf ~`. Command substitution (`$(`, backticks) is at least `ask`.
+/// - Wrappers are seen through (GRAFT-0117): `timeout 60 git push`, `env X=1 git push`,
+///   `bash -c "git push"`, `cmd /c git push`, `pwsh -c "git push"` … are checked as the
+///   wrapper *and* as the command they run, recursively; the most restrictive decision
+///   wins and an inner check never turns anything into an allow. A payload that can't be
+///   inspected (`-EncodedCommand`, a variable, a substitution, an open quote) is denied
+///   when any shell deny rule exists, else at least asks. Nesting deeper than
+///   `MAX_WRAP_DEPTH` is denied.
 #[derive(Debug, Clone)]
 pub struct OrderedRules {
     rules: Vec<Rule>,
@@ -54,7 +66,7 @@ static ORDERED_RULES: StrategyInfo = StrategyInfo {
         harness: Some("opencode"),
         license: Some("MIT"),
         graft: Some("GRAFT-0002"),
-        notes: "Idea from OpenCode's per-action, per-resource permission rules; re-implemented from its docs.",
+        notes: "Idea from OpenCode's per-action, per-resource permission rules; re-implemented from its docs. Wrappers seen through per GRAFT-0117 (gemini-cli, clean-room).",
     },
 };
 
@@ -80,22 +92,69 @@ impl OrderedRules {
         }
     }
 
-    fn decide_with_rule(&self, action: &Action) -> (Decision, Option<&Rule>) {
-        if action.tool != "bash" {
-            return self.decide_one(&action.tool, &action.resource);
+    /// Whether any deny rule names the shell tool (not the catch-all `*` tool).
+    fn has_shell_deny(&self) -> bool {
+        self.rules.iter().any(|r| r.decision == Decision::Deny && r.tool != "*" && wildcard(&r.tool, "bash"))
+    }
+
+    /// Decide one shell command line, seeing through wrappers (GRAFT-0117).
+    fn decide_command(&self, command: &str, depth: usize) -> (Decision, Option<&Rule>) {
+        if depth >= MAX_WRAP_DEPTH {
+            return (Decision::Deny, None);
         }
-        let parts = split_command(&action.resource);
+        let parts = split_command(command);
         let mut worst = (Decision::Allow, None);
-        for part in if parts.is_empty() { vec![action.resource.trim().to_string()] } else { parts } {
+        for part in if parts.is_empty() { vec![command.trim().to_string()] } else { parts } {
             let d = self.decide_one("bash", &part);
             if severity(d.0) > severity(worst.0) {
                 worst = d;
             }
         }
         // Whole-command rules (e.g. deny `*rm -rf*`) apply too.
-        let whole = self.decide_one("bash", action.resource.trim());
+        let whole = self.decide_one("bash", command.trim());
         if whole.0 == Decision::Deny {
             return whole;
+        }
+        let mut opaque = false;
+        for part in split_quoted(command) {
+            let (payload, code) = match unwrap(part) {
+                Unwrapped::Plain => continue,
+                Unwrapped::Opaque => {
+                    opaque = true;
+                    continue;
+                }
+                Unwrapped::Payload(p) => (p, false),
+                Unwrapped::Script(p) => (p, true),
+            };
+            // A script with expansions, or a payload whose command is an
+            // expansion, can't be known before it runs.
+            let dynamic = payload.contains("$(") || payload.contains('`');
+            if dynamic || payload.trim_start().starts_with('$') || (code && payload.contains('$')) {
+                opaque = true;
+            }
+            let inner = self.decide_command(&payload, depth + 1);
+            if severity(inner.0) > severity(worst.0) {
+                worst = inner;
+            }
+        }
+        if opaque && worst.0 != Decision::Deny {
+            if self.has_shell_deny() {
+                return (Decision::Deny, None);
+            }
+            if worst.0 == Decision::Allow {
+                return (Decision::Ask, None);
+            }
+        }
+        worst
+    }
+
+    fn decide_with_rule(&self, action: &Action) -> (Decision, Option<&Rule>) {
+        if action.tool != "bash" {
+            return self.decide_one(&action.tool, &action.resource);
+        }
+        let worst = self.decide_command(&action.resource, 0);
+        if worst.0 == Decision::Deny {
+            return worst;
         }
         if worst.0 == Decision::Allow && (action.resource.contains("$(") || action.resource.contains('`')) {
             return (Decision::Ask, None);
@@ -313,5 +372,105 @@ mod tests {
         // A deny still wins over a rail.
         let d = OrderedRules::with_extra(vec![Rule::new("bash", "rm *", Decision::Deny)]);
         assert_eq!(d.decide(&act("bash", "rm -rf target")), Decision::Deny);
+    }
+
+    #[test]
+    fn rules_see_through_wrappers() {
+        // GRAFT-0117: a deny on the command also covers it behind a wrapper.
+        let deny = Rule::new("bash", "git push*", Decision::Deny).because("ask the user to push");
+        let with_allow = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow), deny.clone()]);
+        let deny_only = OrderedRules::with_extra(vec![deny]);
+        for cmd in [
+            "timeout 60 git push",
+            "timeout -s KILL 60 git push",
+            "timeout --kill-after=5 60 git push origin main",
+            "env X=1 git push",
+            "env -i -u HOME X=1 git push",
+            "/usr/bin/env git push",
+            "env -S 'git push'",
+            "X=1 git push",
+            "nice -n 5 git push",
+            "nice -10 git push",
+            "nohup git push",
+            "setsid -f git push",
+            "stdbuf -o L git push",
+            "stdbuf -oL git push",
+            "time -p git push",
+            "command git push",
+            "exec git push",
+            "taskset 0x3 git push",
+            "taskset -c 0-3 git push",
+            "chrt -r 10 git push",
+            "ionice -c 3 git push",
+            "sudo -u bob git push",
+            "doas git push",
+            "xargs git push",
+            "xargs -n 1 -I {} git push {}",
+            "ls | xargs -0 git push",
+            "bash -c \"git push\"",
+            "sh -c 'git push'",
+            "bash -lc 'git status && git push'",
+            "bash -c \"git status; git push\"",
+            "zsh -c 'cd x; git push origin'",
+            "dash -e -c 'git push'",
+            "eval \"git push\"",
+            "eval git push",
+            "cmd /c git push",
+            "cmd.exe /C \"git push\"",
+            "cmd /s /k git push",
+            "pwsh -Command \"git push\"",
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command git push",
+            "pwsh -c \"& { git push }\"",
+            "sudo timeout 5 bash -c 'nice git push'",
+            "sh -c \"sh -c 'git push'\"",
+            "if true; then git push; fi",
+            "(git push)",
+            "cargo test && timeout 9 git push",
+        ] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Deny, "{cmd} (allow-all + deny)");
+            assert_eq!(deny_only.decide(&act("bash", cmd)), Decision::Deny, "{cmd} (default + deny)");
+        }
+        assert_eq!(with_allow.explain(&act("bash", "timeout 60 git push")).as_deref(), Some("ask the user to push"));
+        // Wrapped commands the rules allow stay allowed.
+        for cmd in ["timeout 60 cargo test", "env RUST_LOG=1 cargo test", "bash -c 'git status'", "nice git pull"] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn inner_checks_never_upgrade_and_uninspectable_payloads_fail_closed() {
+        // GRAFT-0117: an inner allow can't upgrade the wrapper's ask.
+        let p = OrderedRules::with_extra(vec![Rule::new("bash", "git status", Decision::Allow)]);
+        assert_eq!(p.decide(&act("bash", "git status")), Decision::Allow);
+        assert_eq!(p.decide(&act("bash", "timeout 5 git status")), Decision::Ask);
+        // Allowing the wrapper doesn't allow what it runs.
+        let p = OrderedRules::with_extra(vec![Rule::new("bash", "timeout *", Decision::Allow)]);
+        assert_eq!(p.decide(&act("bash", "timeout 5 ls")), Decision::Ask);
+        // Uninspectable payloads: allow becomes ask without shell deny rules…
+        let allow = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        let uninspectable = [
+            "pwsh -EncodedCommand ZwBpAHQAIABwAHUAcwBoAA==",
+            "powershell -enc ZwBpAHQA",
+            "eval \"$CMD\"",
+            "bash -c \"$CMD\"",
+            "sh -c \"$(cat cmd.txt)\"",
+            "timeout 5 $CMD",
+            "sh -c 'unterminated",
+        ];
+        for cmd in uninspectable {
+            assert_eq!(allow.decide(&act("bash", cmd)), Decision::Ask, "{cmd}");
+        }
+        // …and are denied when any shell deny rule exists (OpenCode's scanner).
+        let strict = OrderedRules::with_extra(vec![
+            Rule::new("bash", "*", Decision::Allow),
+            Rule::new("bash", "git push*", Decision::Deny),
+        ]);
+        for cmd in uninspectable {
+            assert_eq!(strict.decide(&act("bash", cmd)), Decision::Deny, "{cmd}");
+        }
+        assert_eq!(strict.decide(&act("bash", "echo $HOME")), Decision::Allow, "plain expansions are not wrappers");
+        // Nesting too deep is denied.
+        assert_eq!(allow.decide(&act("bash", "nice nice nice nice nice ls")), Decision::Deny);
+        assert_eq!(allow.decide(&act("bash", "nice nice nice nice ls")), Decision::Allow);
     }
 }

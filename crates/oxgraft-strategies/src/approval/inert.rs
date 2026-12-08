@@ -196,4 +196,32 @@ mod tests {
         assert_eq!(p.decide(&bash("cat .env README.md")), Decision::Ask);
         assert_eq!(p.decide(&Action { tool: "edit".into(), resource: "a.rs".into() }), Decision::Ask);
     }
+
+    #[test]
+    fn wrapped_commands_are_never_inert() {
+        // GRAFT-0117: a wrapper in front of a reader (or of anything) is not auto-allowed.
+        let p = InertReads::default();
+        for c in [
+            "env rm -rf x",
+            "env cat README.md",
+            "timeout 5 sh -c 'rm x'",
+            "timeout 5 cat README.md",
+            "nice cat README.md",
+            "command cat README.md",
+            "xargs cat",
+            "sh -c 'ls'",
+            "bash -c ls",
+            "eval ls",
+            "cmd /c dir",
+            "pwsh -c ls",
+            "sudo ls",
+            "X=1 ls",
+        ] {
+            assert!(!is_inert(c), "{c} should not be inert");
+            assert_ne!(p.decide(&bash(c)), Decision::Allow, "{c}");
+        }
+        // A deny behind a wrapper still wins under inert_reads.
+        let p = InertReads::new(OrderedRules::with_extra(vec![Rule::new("bash", "cat secret*", Decision::Deny)]));
+        assert_eq!(p.decide(&bash("timeout 5 cat secret.txt")), Decision::Deny);
+    }
 }
