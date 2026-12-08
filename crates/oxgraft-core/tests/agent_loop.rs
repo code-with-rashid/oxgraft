@@ -1310,6 +1310,7 @@ fn unchanged_files_are_written_after_approval() {
     let outcome = agent.run(&mut session, "task", &mut |_| {});
     assert_eq!(outcome.status, Status::Done);
     assert_eq!(std::fs::read_to_string(ws.0.join("a.txt")).unwrap(), "mine\n");
+}
 
 // GRAFT-0145: a known secret printed by a tool is masked in the history, the
 // tool_result event and the echoed reply; short values are left alone.

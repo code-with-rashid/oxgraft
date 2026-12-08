@@ -2,7 +2,7 @@
 id: SPEC-0003
 title: Agent loop, approvals, stability guards
 status: implemented
-grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0147]
+grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147]
 ---
 
 # SPEC-0003: Agent loop
@@ -87,3 +87,7 @@ trips. Every step is an event on the protocol stream.
 - **AC21** When the sandbox confines shell commands, the system prompt says
   where they can write, that `.git` and agent config are read-only, and whether
   network access is allowed; without a sandbox the prompt has no such note.
+- **AC22** Known secret values (at least 8 characters, read when masking)
+  are replaced with `<secret-hidden>` in tool results before they reach
+  history or events, in check output fed back to the model, and in streamed
+  text even when a value is split across chunks.

@@ -2,7 +2,7 @@
 id: SPEC-0001
 title: Conversation model and providers
 status: implemented
-grafts: [GRAFT-0045]
+grafts: [GRAFT-0045, GRAFT-0146]
 ---
 
 # SPEC-0001: Conversation model and providers
@@ -62,3 +62,8 @@ provider-neutral conversation model and a small `Provider` trait.
 - **AC10** Requests to Anthropic Opus/Sonnet 4.6+ and Fable models include
   `thinking: {type: "adaptive"}` unless `thinking = false`; other models get no
   `thinking` field.
+- **AC11** Requests carry the session id: the OpenAI preset sends it as
+  `prompt_cache_key`, OpenRouter as `session_id`, other presets not at all.
+  `Usage.cached_input_tokens` reports the cached part of `input_tokens`
+  (OpenAI `prompt_tokens_details.cached_tokens`, Anthropic
+  `cache_read_input_tokens`); `session_finished` carries it when non-zero.
