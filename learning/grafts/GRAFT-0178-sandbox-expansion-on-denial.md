@@ -142,3 +142,12 @@ The re-run went through the loop guard as a fourth identical call, so after
 the user had allowed it. The re-run now skips the loop guard (it is the call
 just counted) and every other check still runs (SPEC-0006 AC144). Test:
 `the_loop_guard_never_blocks_the_rerun`.
+
+## Review fix (iteration 318)
+
+An "always for this session" answer was stored before the re-run's own
+checks, so declining the command at its approval prompt (or a hook or rule
+blocking it) still left the grant for every later `bash` call. The grant is
+now kept only when the re-run runs, and a refused re-run's result says
+nothing was kept (SPEC-0006 AC145). Test:
+`a_session_grant_is_kept_only_when_the_rerun_runs`.

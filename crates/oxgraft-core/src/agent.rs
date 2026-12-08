@@ -2398,7 +2398,7 @@ impl<'a> Agent<'a> {
             expansion: Some(described.clone()),
         });
         let request = Request { command, denied: denied.clone(), grant: grant.clone() };
-        let scope = match self.approver.approve_expansion(&request) {
+        let (scope, keep) = match self.approver.approve_expansion(&request) {
             Expand::No => {
                 emit(&resolved_expansion(id, "ask_declined", "user", &described));
                 first.content.push_str(&format!(
@@ -2407,32 +2407,41 @@ impl<'a> Agent<'a> {
                 ));
                 return first;
             }
-            Expand::Once => "for this command only",
-            Expand::Session => {
-                session.sandbox_grants.add(&grant);
-                "for the rest of this session"
-            }
+            Expand::Once => ("for this command only", false),
+            Expand::Session => ("for the rest of this session", true),
         };
         emit(&resolved_expansion(id, "allow", "user", &described));
         let mut grants = session.sandbox_grants.clone();
         grants.add(&grant);
-        let note = format!(
-            "[The sandbox refused `{denied}`. The user allowed re-running the command with the sandbox expanded \
-             ({described}) {scope}. Result of the re-run:]\n"
-        );
         // Every check again (hooks, rules, risk rails, prompts) but the loop
         // guard, which already counted this call (review fix C3).
         state.rerun = true;
         let prepared = self.prepare_call(session, state, id, name, input, emit);
         state.rerun = false;
-        let mut output = match prepared {
-            Prepared::Done(output) => output,
+        let (ran, mut output) = match prepared {
+            Prepared::Done(output) => (false, output),
             Prepared::Run(ready) => {
                 let widened = Expanded::new(self.toolkit.sandbox.as_ref(), grants);
                 let env = ToolEnv { sandbox: &widened, ..self.tool_env(session) };
                 let ran = run_tool(ready.tool, name, input, ready.file.as_deref(), &env);
-                self.complete_call(session, state, name, ready, ran, emit)
+                (true, self.complete_call(session, state, name, ready, ran, emit))
             }
+        };
+        // Review fix M1 (SPEC-0006 AC145): "always for this session" is kept
+        // only when the re-run actually ran with it.
+        let note = if ran {
+            if keep {
+                session.sandbox_grants.add(&grant);
+            }
+            format!(
+                "[The sandbox refused `{denied}`. The user allowed re-running the command with the sandbox \
+                 expanded ({described}) {scope}. Result of the re-run:]\n"
+            )
+        } else {
+            format!(
+                "[The sandbox refused `{denied}`. The user allowed expanding the sandbox ({described}), but the \
+                 re-run was refused, so it did not run with the expansion and nothing was kept:]\n"
+            )
         };
         // One expansion per call: a second refusal is reported, not offered.
         output.sandbox_denial = None;

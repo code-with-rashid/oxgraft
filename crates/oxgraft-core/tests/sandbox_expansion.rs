@@ -361,3 +361,23 @@ fn the_loop_guard_never_blocks_the_rerun() {
     assert!(r.results[2].0 && !r.results[2].1.contains("Blocked"), "{:?}", r.results[2]);
     assert!(r.results[2].1.contains("for this command only"), "{:?}", r.results[2]);
 }
+
+// Review fix M1 (iteration 318, SPEC-0006 AC145): "always for this session"
+// is kept only when the re-run runs: declined at its own approval prompt, it
+// leaves no grant, and the result says nothing was kept.
+#[test]
+fn a_session_grant_is_kept_only_when_the_rerun_runs() {
+    let d = Dirs::new("keep");
+    let person = Person::new(vec![Answer::Yes, Answer::No], vec![Expand::Session]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let r = run(&d, "ordered_rules", &person, true, &mut session, &[touch(&d.outside(), "a")]);
+    assert!(session.sandbox_grants.is_empty(), "{:?}", session.sandbox_grants);
+    assert!(r.results[0].1.contains("nothing was kept"), "{:?}", r.results[0]);
+    assert!(!r.results[0].1.contains("for the rest of this session"), "{:?}", r.results[0]);
+
+    // Allowed, it runs and the grant stays.
+    let person = Person::new(vec![Answer::Yes, Answer::Yes], vec![Expand::Session]);
+    run(&d, "ordered_rules", &person, true, &mut session, &[touch(&d.outside(), "b")]);
+    assert_eq!(session.sandbox_grants.writable, vec![d.outside().display().to_string()]);
+}

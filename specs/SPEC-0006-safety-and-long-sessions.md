@@ -561,3 +561,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   guard just counted, so the loop guard neither blocks it nor counts it
   again; every other check of AC134 runs. After "no", "no", the third
   identical call's "yes" runs the command.
+- **AC145** (review fix 318, amends AC136) "Always for this session" keeps
+  the grant only when the re-run actually runs with it. When the re-run is
+  refused (declined at its own approval prompt, a hook, a rule), no grant is
+  kept and the result says the command did not run with the expansion.
