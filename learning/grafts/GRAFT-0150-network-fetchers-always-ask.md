@@ -80,3 +80,13 @@ the command word. GRAFT-0117's unwrapper now skips leading redirections (`N>`,
 word) and treats a function definition's body as a payload; the rail no longer
 trims `<>{`, and a payload never hides the part's own first word. SPEC-0006 AC34,
 test `network_rail_sees_past_redirections_and_function_bodies`.
+
+## Review fix (iteration 233)
+
+Review 200 (M3): on PowerShell the rail missed `C:\Windows\System32\curl.exe …`,
+`& 'C:\…\curl.exe' …` and `Microsoft.PowerShell.Utility\Invoke-WebRequest …`,
+because the rail's word splitter drops backslashes. The command word is now also
+read literally (quotes removed, backslashes kept) and passed through GRAFT-0117's
+`program()`, which splits on `\`; the unwrapper does the same for wrapper names,
+so `C:\Windows\System32\cmd.exe /c curl …` is seen through. SPEC-0006 AC36,
+test `network_rail_reads_windows_paths`.

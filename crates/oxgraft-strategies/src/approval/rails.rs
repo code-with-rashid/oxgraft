@@ -159,7 +159,7 @@ fn has_hidden_chars(text: &str) -> bool {
 /// in arguments (`grep curl src`, `git commit -m "use wget"`), but a part that
 /// can't be inspected still counts any mention (fail-safe).
 fn runs_any(command: &str, names: &[&str], depth: usize) -> bool {
-    use super::wrappers::{Unwrapped, split_quoted, unwrap};
+    use super::wrappers::{Unwrapped, literal_first, program, split_quoted, unwrap};
     if depth > 5 {
         return words(command).iter().any(|w| names.contains(&w.as_str()));
     }
@@ -174,14 +174,15 @@ fn runs_any(command: &str, names: &[&str], depth: usize) -> bool {
                 .iter()
                 .find(|w| !(w.contains('=') && !w.starts_with('-')))
                 .is_some_and(|w| names.contains(&w.as_str()))
+                // `C:\x\curl.exe`, `Microsoft.PowerShell.Utility\Invoke-WebRequest`: `words`
+                // drops backslashes, so also read the literal word as a path (review fix 233).
+                || names.contains(&program(&literal_first(part)).as_str())
         };
         match unwrap(part) {
             Unwrapped::Plain => first_word(),
             // The part's own first word counts too: a payload never hides it.
-            Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
-                first_word() || runs_any(&inner, names, depth + 1)
-            }
-            Unwrapped::Opaque => words(part).iter().any(|w| names.contains(&w.as_str())),
+            Unwrapped::Payload(inner) | Unwrapped::Script(inner) => first_word() || runs_any(&inner, names, depth + 1),
+            Unwrapped::Opaque => first_word() || words(part).iter().any(|w| names.contains(&w.as_str())),
         }
     })
 }
@@ -356,6 +357,31 @@ mod tests {
             assert!(why.contains("web_fetch"), "{cmd}: {why}");
         }
         for cmd in ["2>/dev/null grep -rn curl src", ">out.txt echo wget", "function f { echo curl; }; f"] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be risky");
+        }
+    }
+
+    // Review fix 233, SPEC-0006 AC36: Windows backslash paths and module-qualified
+    // cmdlets are read as the program they name.
+    #[test]
+    fn network_rail_reads_windows_paths() {
+        for cmd in [
+            "C:\\Windows\\System32\\curl.exe https://x",
+            "& 'C:\\Windows\\System32\\curl.exe' https://x",
+            "& \"C:\\Program Files\\Git\\mingw64\\bin\\curl.exe\" https://x",
+            "Microsoft.PowerShell.Utility\\Invoke-WebRequest https://x",
+            "Microsoft.PowerShell.Utility\\Invoke-RestMethod https://x",
+            ".\\tools\\wget.exe https://x",
+            "C:\\Windows\\System32\\cmd.exe /c curl https://x",
+            "C:\\Windows\\System32\\cmd.exe /c C:\\Windows\\System32\\curl.exe https://x",
+            "pwsh -c \"& 'C:\\Windows\\System32\\curl.exe' https://x\"",
+            "pwsh -c \"Microsoft.PowerShell.Utility\\Invoke-WebRequest https://x\"",
+            "'C:\\Program Files\\PowerShell\\7\\pwsh.exe' -c \"iwr https://x\"",
+        ] {
+            let why = shell_risk(cmd).unwrap_or_else(|| panic!("{cmd} should be a rail"));
+            assert!(why.contains("web_fetch"), "{cmd}: {why}");
+        }
+        for cmd in ["C:\\tools\\rg.exe curl src", "Get-Content C:\\x\\curl.log", "& 'C:\\x\\git.exe' status"] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be risky");
         }
     }

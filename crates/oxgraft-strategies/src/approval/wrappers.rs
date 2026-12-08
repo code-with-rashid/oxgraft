@@ -125,8 +125,27 @@ pub fn split_quoted(command: &str) -> Vec<&str> {
     parts
 }
 
-/// `/usr/bin/env` → `env`; `CMD.EXE` → `cmd`; `C:\x\pwsh.exe` → `pwsh`.
-fn program(word: &str) -> String {
+/// The first word of `s` with quotes removed but backslashes kept, the way
+/// PowerShell and cmd read a path (`'C:\Program Files\curl\curl.exe'`), unlike
+/// [`tokens`], which reads `\` as a POSIX escape (review fix 233).
+pub(super) fn literal_first(s: &str) -> String {
+    let mut out = String::new();
+    let mut quote = None;
+    for c in s.trim_start().chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => out.push(c),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c.is_whitespace() => break,
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// `/usr/bin/env` → `env`; `CMD.EXE` → `cmd`; `C:\x\pwsh.exe` → `pwsh`;
+/// `Microsoft.PowerShell.Utility\Invoke-WebRequest` → `invoke-webrequest`.
+pub(super) fn program(word: &str) -> String {
     let base = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
     base.strip_suffix(".exe").map(str::to_string).unwrap_or(base)
 }
@@ -539,7 +558,13 @@ pub fn unwrap(part: &str) -> Unwrapped {
     if !first.value.starts_with(['(', '$']) && first.value.contains(')') {
         return after_paren(part, first.start);
     }
-    let name = program(&first.value);
+    // `C:\Windows\System32\cmd.exe /c …`: `tokens` reads `\` as an escape, which
+    // hides a Windows path's program name; take it from the literal word when that
+    // names a wrapper (review fix 233).
+    let name = match program(&first.value) {
+        n if is_wrapper(&n) => n,
+        n => Some(program(&literal_first(&part[first.start..]))).filter(|l| is_wrapper(l)).unwrap_or(n),
+    };
     if let Some((_, spec, positionals)) = PREFIXES.iter().find(|(n, _, _)| *n == name) {
         let Some((mut i, seen)) = parse_options(&toks, 1, spec) else {
             return Unwrapped::Opaque;
@@ -675,6 +700,14 @@ fn leading_redirections(part: &str, toks: &[Token]) -> usize {
         i += if attached { 1 } else { 2 };
     }
     i.min(toks.len())
+}
+
+/// Whether [`unwrap`] reads `name` as a command that runs another command.
+fn is_wrapper(name: &str) -> bool {
+    PREFIXES.iter().any(|(n, _, _)| *n == name)
+        || SHELLS.contains(&name)
+        || ["env", "eval", "busybox", "toybox", "coproc", "flock", "script", "su", "cmd", "pwsh", "powershell"]
+            .contains(&name)
 }
 
 /// A code-evaluating wrapper's payload is a script.
@@ -959,6 +992,8 @@ mod tests {
             ("b) git push", payload("git push")),
             ("x)git push", payload("git push")),
             ("case x in", Unwrapped::Plain),
+            // Review fix 233: a Windows path to the wrapper.
+            ("C:\\Windows\\System32\\cmd.exe /c git push", script("git push")),
         ] {
             assert_eq!(unwrap(cmd), want, "{cmd}");
         }

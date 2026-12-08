@@ -121,3 +121,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `case` arm (`case x in x) git push;; esac`), whatever allow rule matches the
   line; process substitution, like `$(`, is at least `ask`. None of these
   forms, nor a part starting with a shell keyword, gives an "always" key.
+- **AC36** The network rail of AC14 reads Windows paths and module-qualified
+  cmdlets as the program they name: `C:\Windows\System32\curl.exe …`,
+  `& 'C:\…\curl.exe' …`, `Microsoft.PowerShell.Utility\Invoke-WebRequest …`,
+  and wrappers given by a Windows path (`C:\Windows\System32\cmd.exe /c curl …`).
