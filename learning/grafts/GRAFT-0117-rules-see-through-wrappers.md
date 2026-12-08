@@ -199,3 +199,24 @@ subcommand tool's subcommand, that isn't literal is at least `ask`; expansions
 in ordinary arguments don't ask. SPEC-0006 AC54, tests
 `deny_rules_see_through_ansi_c_quoting_expansions_globs_and_braces`,
 `overlapping_patterns`, `words_decode_ansi_c_quoting_and_mark_what_is_not_literal`.
+
+## Review fix (iteration 267)
+
+Alias views were matched literally, so an alias whose value starts with global
+options escaped AC53: `git -c alias.p='-C . push' p`,
+`git -c alias.p='--no-pager push' p` and `git -c alias.p='-c x=y push' p` were
+Ask under both allow-all + deny and default + deny (so ran under `--yes`).
+Each non-`!` alias expansion is now checked as a full git call
+(`git VALUE ARGS…`), following alias chains up to 8 deep. git's config and
+program variables on a git part (leading assignments or `env`):
+`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` are read like `-c`,
+`GIT_PAGER`, `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`,
+`GIT_ASKPASS`, `GIT_EXTERNAL_DIFF`, `GIT_PROXY_COMMAND` are checked as scripts,
+and `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG_PARAMETERS` are unreadable
+(denied under shell deny rules); all are at least `ask` and give no "always"
+key, and an alias defined through the environment is denied when a git deny
+rule exists. Not covered: persistent config written first
+(`git config alias.p push && git p`), the same class as "write a script, then
+run it". SPEC-0006 AC56, tests
+`git_aliases_and_config_from_the_environment_are_read_as_git_calls`,
+`always_for_web_fetch_is_per_host`.

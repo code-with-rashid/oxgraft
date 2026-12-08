@@ -279,6 +279,17 @@ impl OrderedRules {
                 return Some(d);
             }
         }
+        // An alias's expansion is a full git call of its own, options and all
+        // (`-c alias.p='-C . push'`, review fix 267).
+        for expansion in &call.aliases {
+            let inner = self.decide_command(expansion, depth + 1);
+            if inner.0 == Decision::Deny {
+                return Some(inner);
+            }
+        }
+        if call.env_alias && self.has_git_deny() {
+            return Some((Decision::Deny, None));
+        }
         let mut worst: Option<(Decision, Option<&Rule>)> = None;
         if !call.unknown.is_empty() && self.has_git_deny() {
             worst = Some((Decision::Ask, None));
@@ -1016,6 +1027,60 @@ mod tests {
         for (rule, view) in [("git push*", "echo #"), ("git push*", "git commit -m #"), ("git push", "git push*")] {
             assert!(!overlaps(rule, &any(view)), "{rule:?} / {view:?}");
         }
+    }
+
+    #[test]
+    fn git_aliases_and_config_from_the_environment_are_read_as_git_calls() {
+        // Review fix 267, SPEC-0006 AC56: each was Ask (or Allow) under allow-all +
+        // deny and Ask (so run under `--yes`) under default + deny.
+        let deny = Rule::new("bash", "git push*", Decision::Deny);
+        let with_allow = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow), deny.clone()]);
+        let deny_only = OrderedRules::with_extra(vec![deny]);
+        for cmd in [
+            "git -c alias.p='-C . push' p",
+            "git -c alias.p='--no-pager push' p",
+            "git -c alias.p='-c x=y push' p",
+            "git -c alias.p='--frob push' p",
+            "git -c alias.a='-C . b' -c alias.b=push a",
+            "git -c alias.c='-C . p' -c alias.p='--no-pager push' c",
+            "git -c alias.p='-C .' p push",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+            "env -u X GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+            "GIT_CONFIG_PARAMETERS=\"'alias.p=push'\" git p",
+            "GIT_PAGER='git push' git log",
+            "env GIT_PAGER='git push' git log",
+            "GIT_SSH_COMMAND='git push' git fetch",
+            "GIT_EXTERNAL_DIFF='git push' git diff",
+            "GIT_EXEC_PATH=/tmp/x git status",
+            "GIT_TEMPLATE_DIR=t git init",
+            "GIT_PAGER=\"$P\" git log",
+            "timeout 5 env GIT_PAGER='git push' git log",
+        ] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (allow-all + deny)");
+            assert_eq!(deny_only.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (default + deny)");
+        }
+        // Program variables are never auto-allowed, even when their value is harmless.
+        let allow_all = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in [
+            "GIT_PAGER=cat git log",
+            "env GIT_EDITOR=true git commit",
+            "GIT_SSH=ssh git fetch",
+            "GIT_ASKPASS=x git fetch",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git log",
+            "git -c alias.st=status st",
+        ] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Ask, "{cmd:?}");
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Ask, "{cmd:?}");
+        }
+        // Other variables and aliases that don't reach a denied command stay as they were.
+        for cmd in [
+            "GIT_DIR=.git git status",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=x git commit -m y",
+            "GIT_AUTHOR_NAME=x git commit -m 'push it'",
+        ] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
+        }
+        assert_eq!(with_allow.decide(&act("bash", "git -c alias.l='-C . log' l --oneline")), Decision::Ask);
     }
 
     #[test]

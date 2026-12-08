@@ -229,6 +229,20 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   and `trap`. A path-qualified, `.exe`, differently cased or glob command word
   of a tool whose subcommand matters (`/usr/bin/git status`) gives no "always"
   key.
+- **AC56** A non-`!` alias's expansion is checked as a full git call of its
+  own, global options included, followed along a chain of aliases (at most 8)
+  with the call's arguments: `git -c alias.p='-C . push' p`,
+  `git -c alias.p='--no-pager push' p` and
+  `git -c alias.a='-C . b' -c alias.b=push a` are denied by a deny on
+  `git push*`. git's config and program variables set as leading assignments
+  or through `env` on a git part (`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/
+  `GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`, `GIT_SSH_COMMAND`, `GIT_SSH`,
+  `GIT_PAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_ASKPASS`,
+  `GIT_EXTERNAL_DIFF`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`,
+  `GIT_TEMPLATE_DIR`) are read like `-c` config (AC53): at least `ask`, never
+  an "always" key, a program value checked as a script and an unreadable one
+  denied when any shell deny rule exists; an alias defined through the
+  environment is denied when any shell deny rule starts with `git`.
 - **AC57** Views derived from a shell part (quotes removed, git options
   removed, the command word's base name, expansions as wildcards) are matched
   only against rules whose tool names `bash`, not against the catch-all `*`

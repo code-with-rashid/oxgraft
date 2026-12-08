@@ -449,11 +449,36 @@ pub(super) struct GitCall {
     /// Program-running config (`-c core.pager=…`, `-c alias.x=…`): its value as a
     /// shell script, or `None` when it can't be read (`--config-env`, no value).
     pub programs: Vec<Option<String>>,
-    /// `-c alias.x=push`: a non-`!` alias runs `git VALUE`.
+    /// What non-`!` aliases run, as full git calls (review fix 267): `git VALUE`
+    /// for every alias defined with `-c alias.x=VALUE`, and `git VALUE ARGS…` along
+    /// the chain of aliases the subcommand names (`git -c alias.p='-C . push' p`
+    /// runs `git -C . push`). Each is checked as a command line of its own.
     pub aliases: Vec<String>,
     /// The index of the subcommand word, when the options were all known.
     pub sub: Option<usize>,
+    /// An alias defined through the environment (`GIT_CONFIG_KEY_n=alias.x`,
+    /// `GIT_CONFIG_PARAMETERS`), whose expansion isn't read.
+    pub env_alias: bool,
 }
+
+/// How many aliases deep a chain is followed (git refuses loops itself).
+const MAX_ALIAS_CHAIN: usize = 8;
+
+/// Environment variables that make git run a program (review fix 267): the value
+/// is a command or program, checked as a script.
+const GIT_PROGRAM_ENV: &[&str] = &[
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_ASKPASS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PROXY_COMMAND",
+];
+/// Environment variables that point git at code that can't be read from the
+/// command line (a directory of programs or hooks, or config in git's own quoting).
+const GIT_OPAQUE_ENV: &[&str] = &["GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_CONFIG_PARAMETERS"];
 
 /// Global options that take a value (`-C dir`, `--git-dir=d`, `--git-dir d`).
 const GIT_VALUE_OPTIONS: &[&str] = &[
@@ -571,10 +596,74 @@ pub(super) fn git_key_runs_programs(key: &str, value: Option<&str>) -> bool {
 
 /// Read `part` as a `git` call past its global options (`git -c k=v -C dir
 /// --no-pager push`): `None` when its command word isn't `git` or the quotes don't
-/// close. Leading assignments, redirections and wrappers are seen through by the
-/// caller ([`unwrap`]), which re-reads their payload.
+/// close. Wrappers are seen through by the caller ([`unwrap`]), which re-reads
+/// their payload; leading assignments and `env` are read here too, for git's
+/// config and program variables (`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/
+/// `GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`, `GIT_PAGER`,
+/// `GIT_SSH_COMMAND`, `GIT_EXEC_PATH` …, review fix 267).
 pub(super) fn git_call(part: &str) -> Option<GitCall> {
-    git_call_toks(part, &tokens(part)?)
+    let toks = tokens(part)?;
+    let mut env = Vec::new();
+    let mut i = 0;
+    loop {
+        while let Some(t) = toks.get(i).filter(|t| is_assignment(&t.value)) {
+            env.push(t.value.clone());
+            i += 1;
+        }
+        let redirections = leading_redirections(part, toks.get(i..).unwrap_or_default());
+        if redirections > 0 {
+            i += redirections;
+            continue;
+        }
+        if toks.get(i).is_some_and(|t| program(&t.value) == "env") {
+            i = parse_options(&toks, i + 1, &ENV)?.0;
+            if toks.get(i).is_some_and(|t| t.value == "-") {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let mut call = git_call_toks(part, toks.get(i..)?)?;
+    git_env(&mut call, &env);
+    Some(call)
+}
+
+/// Fold git's config and program variables set for the call into `call`.
+fn git_env(call: &mut GitCall, env: &[String]) {
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
+    for assignment in env {
+        let (name, value) = assignment.split_once('=').unwrap_or((assignment, ""));
+        if let Some(n) = name.strip_prefix("GIT_CONFIG_KEY_") {
+            keys.push((n, value));
+        } else if let Some(n) = name.strip_prefix("GIT_CONFIG_VALUE_") {
+            values.push((n, value));
+        } else if GIT_PROGRAM_ENV.contains(&name) {
+            call.programs.push(Some(value.to_string()));
+        } else if GIT_OPAQUE_ENV.contains(&name) {
+            call.programs.push(None);
+            call.env_alias |= name == "GIT_CONFIG_PARAMETERS" && value.to_ascii_lowercase().contains("alias.");
+        }
+    }
+    for (n, key) in keys {
+        let value = values.iter().find(|(m, _)| *m == n).map(|(_, v)| *v);
+        if !git_key_runs_programs(key, value) {
+            continue;
+        }
+        call.env_alias |= key.to_ascii_lowercase().starts_with("alias.");
+        call.programs.push(value.map(|v| v.strip_prefix('!').unwrap_or(v).to_string()));
+    }
+}
+
+/// `arg` quoted for the shell when it needs it, so an alias expansion's
+/// arguments read back as the same words.
+fn shell_word(arg: &str) -> String {
+    if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || "_./=:,@%+-".contains(c)) {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
 }
 
 /// [`git_call`] on the words `toks` of `part`, the first being the command word.
@@ -584,7 +673,9 @@ fn git_call_toks(part: &str, toks: &[Token]) -> Option<GitCall> {
     }
     let words: Vec<&str> = toks.iter().map(|t| t.value.as_str()).collect();
     let mut call = GitCall::default();
-    let config = |key_value: &str, from_env: bool, call: &mut GitCall| {
+    // Non-`!` aliases: (name, value).
+    let mut defs: Vec<(String, String)> = Vec::new();
+    let mut config = |key_value: &str, from_env: bool, call: &mut GitCall| {
         let (key, value) = match key_value.split_once('=') {
             Some((k, v)) => (k, Some(v)),
             None => (key_value, None),
@@ -593,11 +684,12 @@ fn git_call_toks(part: &str, toks: &[Token]) -> Option<GitCall> {
         if !git_key_runs_programs(key, value) {
             return;
         }
-        if key.to_ascii_lowercase().starts_with("alias.")
+        if let Some(name) = key.to_ascii_lowercase().strip_prefix("alias.")
             && let Some(v) = value
             && !v.starts_with('!')
         {
             call.aliases.push(format!("git {v}"));
+            defs.push((name.to_string(), v.to_string()));
         }
         // A hooks or template directory, or an included config file, brings code
         // that can't be read from the command line (review fix 270).
@@ -658,6 +750,26 @@ fn git_call_toks(part: &str, toks: &[Token]) -> Option<GitCall> {
     }
     if call.unknown.is_empty() && i < words.len() {
         call.sub = Some(i);
+    }
+    // Follow the subcommand through aliases: git reads each expansion as a full
+    // call, global options included (review fix 267).
+    let mut sub = call
+        .sub
+        .map(|s| (words[s].to_ascii_lowercase(), words[s + 1..].iter().map(|a| shell_word(a)).collect::<Vec<_>>()));
+    for _ in 0..MAX_ALIAS_CHAIN {
+        let Some((name, args)) = sub.take() else { break };
+        let Some((_, value)) = defs.iter().find(|(n, _)| *n == name) else { break };
+        let expansion = std::iter::once(format!("git {value}")).chain(args).collect::<Vec<_>>().join(" ");
+        if let Some(next) = tokens(&expansion).and_then(|toks| {
+            let inner = git_call_toks(&expansion, &toks)?;
+            let s = inner.sub?;
+            Some((toks[s].value.to_ascii_lowercase(), toks[s + 1..].iter().map(|t| shell_word(&t.value)).collect()))
+        }) {
+            sub = Some(next);
+        }
+        if !call.aliases.contains(&expansion) {
+            call.aliases.push(expansion);
+        }
     }
     Some(call)
 }

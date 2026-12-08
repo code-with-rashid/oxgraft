@@ -1185,6 +1185,10 @@ fn always_for_web_fetch_is_per_host() {
         "git.exe status",
         "Git status",
         "gi[t] status",
+        // Review fix 267 (SPEC-0006 AC56): git's config and program variables.
+        "GIT_PAGER=cat git log",
+        "env GIT_SSH_COMMAND=ssh git fetch",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
     ] {
         assert!(always_keys("bash", keyless).is_empty(), "{keyless}");
     }
