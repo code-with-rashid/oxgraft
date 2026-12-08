@@ -268,3 +268,11 @@ grant could make `git/config` (`core.fsmonitor`, `core.pager`),
 The XDG config, data and state directories are now protected whole, with
 anything holding them (SPEC-0006 AC157). Test:
 `xdg_base_directories_are_protected_whole`.
+
+## Review fix (iteration 348)
+
+`$XDG_CACHE_HOME` set outside home was not protected, though other programs
+run code kept there unconfined (pre-commit's hook environments under
+`$XDG_CACHE_HOME/pre-commit`). It is now protected whole like the config,
+data and state directories, with anything holding it (SPEC-0006 AC158).
+Test: `an_outside_home_cache_directory_is_protected_whole`.

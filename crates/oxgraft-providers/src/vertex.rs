@@ -134,7 +134,8 @@ fn owned_safely(path: &Path) -> bool {
 }
 
 /// Windows has no owner and mode bits to read without new dependencies: only
-/// the location checks apply there.
+/// the location checks apply there (SPEC-0001 AC86, review note 348): a
+/// gcloud in a directory other users can write to is not refused.
 #[cfg(not(unix))]
 fn owned_safely(path: &Path) -> bool {
     path.exists()

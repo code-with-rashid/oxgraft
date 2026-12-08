@@ -129,8 +129,9 @@ impl Settings {
         // `systemd/user`, `autostart`) that run unconfined. By default they
         // sit under hidden `~/.config` and `~/.local`, already refused; set
         // elsewhere (outside home, or not hidden) the whole directory, and
-        // anything holding it, is protected.
-        for base in [var("XDG_CONFIG_HOME"), var("XDG_DATA_HOME"), var("XDG_STATE_HOME")] {
+        // anything holding it, is protected. The cache directory too (review
+        // fix 348): pre-commit runs hook code from `$XDG_CACHE_HOME/pre-commit`.
+        for base in [var("XDG_CONFIG_HOME"), var("XDG_DATA_HOME"), var("XDG_STATE_HOME"), var("XDG_CACHE_HOME")] {
             protected.extend(base);
         }
         if let Some(home) = &home {
@@ -861,6 +862,25 @@ mod tests {
         }
         // Holding one is refused too; a sibling is fine.
         assert!(check_path(&t.p("srv"), &t.ws(), &[], &s).is_err());
+        std::fs::create_dir_all(t.0.join("srv/other")).unwrap();
+        assert_eq!(check_path(&t.p("srv/other/x"), &t.ws(), &[], &s), Ok(Grant::Write(t.0.join("srv/other"))));
+    }
+
+    // Review fix 348, SPEC-0006 AC158: `$XDG_CACHE_HOME` holds code other
+    // programs run unconfined (pre-commit's hook environments), so set
+    // outside home it is protected whole too.
+    #[cfg(unix)]
+    #[test]
+    fn an_outside_home_cache_directory_is_protected_whole() {
+        let t = Ws::new("xdg-cache");
+        for d in ["srv/cache/pre-commit/repo1", "home"] {
+            std::fs::create_dir_all(t.0.join(d)).unwrap();
+        }
+        let env = [("HOME", t.p("home")), ("XDG_CACHE_HOME", t.p("srv/cache"))];
+        let s = Settings::from_env(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into()));
+        for rel in ["srv/cache/pre-commit/repo1/hook.py", "srv/cache/new", "srv/cache", "srv"] {
+            assert!(check_path(&t.p(rel), &t.ws(), &[], &s).is_err(), "{rel}");
+        }
         std::fs::create_dir_all(t.0.join("srv/other")).unwrap();
         assert_eq!(check_path(&t.p("srv/other/x"), &t.ws(), &[], &s), Ok(Grant::Write(t.0.join("srv/other"))));
     }

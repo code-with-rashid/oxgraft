@@ -118,3 +118,12 @@ lookup now keeps the path as found; each run re-checks it, runs the checked
 canonical file, and on Unix passes the found path as `argv[0]`
 (`CommandExt::arg0`) (SPEC-0001 AC85). Test: vertex
 `a_linked_gcloud_runs_under_its_own_name`.
+
+## Review note (iteration 348)
+
+On Windows the trusted-gcloud check is location-only: owner and permission
+bits are not read without new dependencies, so `owned_safely` only checks
+that the path exists. A `gcloud.cmd` outside the workspace in a directory
+other users can write to is not refused there; `GOOGLE_OAUTH_ACCESS_TOKEN`
+avoids running it. Documented as SPEC-0001 AC86; reading Windows ACLs is
+left for later.

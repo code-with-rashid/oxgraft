@@ -284,3 +284,8 @@ provider-neutral conversation model and a small `Provider` trait.
   was found by (`argv[0]`): snap's `/snap/bin/gcloud` links to
   `/usr/bin/snap`, which picks the app to run from its name. The check is
   repeated on the found path before every run.
+- **AC86** (review fix 348, documents a limit of AC80) On Windows only the
+  location checks of AC80 apply (absolute path, outside the workspace and
+  the current directory, through links): owner and permission bits aren't
+  read there, so a `gcloud.cmd` in a directory other users can write to is
+  not refused. Set `GOOGLE_OAUTH_ACCESS_TOKEN` where that matters.

@@ -632,3 +632,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   them. With the default locations this changes nothing (they sit under
   hidden `~/.config` and `~/.local`, already refused); it matters when they
   are set outside home or to a non-hidden directory.
+- **AC158** (review fix 348, amends AC157) `$XDG_CACHE_HOME` is protected
+  whole the same way: other programs run code kept there unconfined
+  (pre-commit's hook environments under `$XDG_CACHE_HOME/pre-commit`). The
+  default `~/.cache` is hidden and already refused.
