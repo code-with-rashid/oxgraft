@@ -242,3 +242,17 @@ SPEC-0006 AC90-AC93; tests `deny_rules_resist_known_shell_bypasses`,
 `more_wrappers_are_unwrapped`. Still not covered: launchers not in the table
 (`systemd-run`, `ltrace`, `valgrind` …) and the "write a script, then run it"
 class.
+
+## Review fix (iteration 284)
+
+Regression from 268 (review 265, C5): with derived views kept off the
+catch-all `*` path rules, `cat '.env'`, `cat ".env"` and `cat .e''nv` got past
+the default `*.env` deny. The path rules now also meet each dequoted word of a
+part that may name a file; free text is excluded (words with whitespace or
+glob characters, `echo`/`printf` arguments, values of `-m`/`--message`/
+`--grep`/`-e`-style options, the pattern operand of `grep`/`rg`/`sed`), so
+`git commit -m "… .env"`, `echo 'cp .env.example .env'` and
+`git log --grep='.env'` stay allowed. This also catches `cat '.env' > x`,
+`cat < '.env'` and `cat .env.local`, which matched no rule before.
+SPEC-0006 AC94; tests `deny_rules_resist_known_shell_bypasses`,
+`inert_commands_are_allowed_but_rules_still_win`.

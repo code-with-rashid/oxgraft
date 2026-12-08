@@ -204,7 +204,8 @@ mod tests {
         assert_eq!(p.decide(&bash("cargo test")), Decision::Ask);
         assert_eq!(p.decide(&bash("cat secret.txt")), Decision::Deny, "a deny rule beats inert auto-allow");
         assert_ne!(p.decide(&bash("cat .env")), Decision::Allow, "paths the rules deny reading are not auto-allowed");
-        assert_eq!(p.decide(&bash("cat .env README.md")), Decision::Ask);
+        // SPEC-0006 AC94: `.env` is a file argument here, so the `*.env` deny applies.
+        assert_eq!(p.decide(&bash("cat .env README.md")), Decision::Deny);
         assert_eq!(p.decide(&Action { tool: "edit".into(), resource: "a.rs".into() }), Decision::Ask);
     }
 

@@ -248,7 +248,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   only against rules whose tool names `bash`, not against the catch-all `*`
   path rules: `git commit -m "document how to fill .env"`,
   `echo 'cp .env.example .env'` and `git log --grep='.env'` are not denied by
-  the default `*.env` rule. The raw text of each part still meets every rule.
+  the default `*.env` rule. The raw text of each part still meets every rule,
+  and the part's file arguments meet the path rules as words (AC94).
 - **AC58** The command word of a part is the first word after its leading
   assignments and redirections: a quoted assignment value
   (`RUSTFLAGS="-D warnings" cargo build`, `CC='gcc -m32' make`) does not make
@@ -330,3 +331,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `export GIT_PAGER=cat; git status` is at least `ask`, like
   `GIT_PAGER=cat git status`. Variables set as assignments on a wrapper
   (`GIT_SSH_COMMAND=… timeout 5 git fetch`) reach the command it runs.
+- **AC94** The catch-all `*` path rules (the default `*.env` deny) are also
+  matched against each word of a shell part that may name a file, with quotes
+  removed: `cat '.env'`, `cat ".env"`, `cat .e''nv`, `cat < '.env'` and
+  `docker run --env-file='.env' x` are denied like `cat .env`. Words that are
+  free text are not paths: words with whitespace, glob characters or
+  expansions, the arguments of `echo`/`printf`, the value of a text option
+  (`-m`, `--message`, `--grep`, `-e`, `--format` …) and the pattern operand of
+  `grep`, `rg`, `sed`, `awk` and the like, so the commands of AC57 stay
+  allowed.

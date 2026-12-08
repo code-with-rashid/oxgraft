@@ -123,7 +123,8 @@ impl OrderedRules {
     /// A deny for a derived view of a shell part (dequoted, git options removed …).
     /// Only rules naming the shell tool apply: the catch-all `*` path rules (the
     /// default `*.env` deny) are for paths, and a quoted argument such as
-    /// `git commit -m "fill .env"` must not read as one (review fix 268).
+    /// `git commit -m "fill .env"` must not read as one (review fix 268); file
+    /// arguments meet them through [`Self::path_deny`] (review fix 284).
     ///
     /// A view with [`wrappers::ANY`] in it (an expansion, glob or brace list) is
     /// denied when some text it can become matches the rule (review fix 265).
@@ -140,6 +141,19 @@ impl OrderedRules {
                         r.matches("bash", view)
                     }
             })
+            .map(|r| (Decision::Deny, Some(r)))
+    }
+
+    /// A deny from the catch-all `*` path rules (the default `*.env` deny) for a
+    /// word of the shell part that may name a file, quotes removed (review fix
+    /// 284): `cat '.env'` is denied like `cat .env`, while free text
+    /// (`git commit -m "fill .env"`, `echo 'cp .env.example .env'`,
+    /// `git log --grep='.env'`) is not a path ([`wrappers::path_words`]).
+    fn path_deny(&self, part: &str) -> Option<(Decision, Option<&Rule>)> {
+        let words = wrappers::path_words(part);
+        self.rules
+            .iter()
+            .find(|r| r.decision == Decision::Deny && r.tool == "*" && words.iter().any(|w| r.matches("*", w)))
             .map(|r| (Decision::Deny, Some(r)))
     }
 
@@ -181,6 +195,10 @@ impl OrderedRules {
                     return d;
                 }
                 quoted_word |= v.not_literal;
+            }
+            // `cat '.env'` names the file `.env` (review fix 284).
+            if let Some(d) = self.path_deny(part) {
+                return d;
             }
             // `git 2>&1 push`, `/usr/lib/git-core/git-push` (review fix 283).
             for respelled in wrappers::respellings(part) {
@@ -263,6 +281,9 @@ impl OrderedRules {
             if let Some(d) =
                 wrappers::part_views(part).and_then(|v| v.views.iter().find_map(|view| self.view_deny(view)))
             {
+                return Some(d);
+            }
+            if let Some(d) = self.path_deny(part) {
                 return Some(d);
             }
             for respelled in wrappers::respellings(part) {

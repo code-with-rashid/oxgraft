@@ -1626,6 +1626,97 @@ pub(super) fn git_assignments(part: &str) -> Vec<String> {
         .collect()
 }
 
+/// Options whose value is free text (a message, a pattern), not a path.
+const TEXT_OPTIONS: &[&str] = &[
+    "-m",
+    "--message",
+    "--grep",
+    "-e",
+    "--regexp",
+    "--expression",
+    "-F",
+    "--format",
+    "--pretty",
+    "-S",
+    "-G",
+    "--author",
+    "--committer",
+    "--title",
+    "--body",
+    "--subject",
+    "--description",
+    "-c",
+    "--command",
+];
+
+/// Programs whose arguments are text to print, not paths.
+const PRINTERS: &[&str] = &["echo", "printf", "print", "say", "write-host", "write-output", "banner", "figlet"];
+
+/// Programs whose first operand is a pattern or script (unless one is given by
+/// an option), not a path.
+const PATTERN_FIRST: &[&str] = &["grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "sed", "awk", "gawk", "perl"];
+
+/// The words of the simple command `part` that may name a file, quotes removed
+/// (review fix 284): the catch-all path rules (the default `*.env` deny) are
+/// matched against each, so `cat '.env'`, `cat ".env"` and `cat .e''nv` are
+/// denied like `cat .env`. Free text isn't a path: words with whitespace, a
+/// printer's arguments (`echo`, `printf`), glob patterns, the value of a text option (`-m`,
+/// `--message=`, `--grep=`, `-e`), the pattern of `grep`/`sed`/`rg`, and
+/// words with an expansion or glob (their text isn't known) are left out.
+pub(super) fn path_words(part: &str) -> Vec<String> {
+    let Some(toks) = tokens(part) else { return Vec::new() };
+    let c = command_word(part, &toks);
+    let name = toks.get(c).map(|t| program(&t.value)).unwrap_or_default();
+    if PRINTERS.contains(&name.as_str()) {
+        return Vec::new();
+    }
+    let pattern_first = PATTERN_FIRST.contains(&name.as_str())
+        && !toks.iter().skip(c + 1).any(|t| {
+            matches!(t.value.as_str(), "-e" | "-f" | "--regexp" | "--file" | "--expression")
+                || t.value.starts_with("--regexp=")
+                || t.value.starts_with("--file=")
+                || t.value.starts_with("--expression=")
+        });
+    let mut pattern_skipped = !pattern_first;
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut options = true;
+    // A quoted glob (`find . -name '*.env'`) is a pattern, not a file name.
+    let text = |t: &Token, v: &str| {
+        t.dynamic() || v.is_empty() || v.contains(char::is_whitespace) || v.contains(['*', '?', '['])
+    };
+    while let Some(t) = toks.get(i) {
+        i += 1;
+        let v = t.value.as_str();
+        if i - 1 > c {
+            if options && v == "--" {
+                options = false;
+                continue;
+            }
+            if options && let Some((option, value)) = v.split_once('=').filter(|(o, _)| o.starts_with("--")) {
+                if !TEXT_OPTIONS.contains(&option) && !text(t, value) {
+                    out.push(value.to_string());
+                }
+                continue;
+            }
+            if options && v.starts_with('-') && v.len() > 1 {
+                if TEXT_OPTIONS.contains(&v) {
+                    i += 1;
+                }
+                continue;
+            }
+            if !pattern_skipped {
+                pattern_skipped = true;
+                continue;
+            }
+        }
+        if !text(t, v) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
 /// Whether [`unwrap`] reads `name` as a command that runs another command.
 fn is_wrapper(name: &str) -> bool {
     PREFIXES.iter().any(|(n, _, _)| *n == name)
@@ -2201,7 +2292,7 @@ mod tests {
         ] {
             assert_eq!(unwrap(cmd), want, "{cmd}");
         }
-        // SPEC-0006 AC90, AC91, AC93 (review fix 283)
+        // SPEC-0006 AC90, AC91, AC93, AC94 (review fixes 283, 284)
         assert_eq!(respellings("git -C . 2>/dev/null push"), ["git -C . push"]);
         assert_eq!(respellings("git <<< x push"), ["git push"]);
         assert_eq!(respellings("X=1 /usr/lib/git-core/git-push o"), ["X=1 git push o"]);
@@ -2210,6 +2301,10 @@ mod tests {
         assert_eq!(git_exports("GIT_PAGER=less"), ["GIT_PAGER=less"]);
         assert_eq!(git_exports("declare -gx GIT_CONFIG_COUNT=1"), ["GIT_CONFIG_COUNT=1"]);
         assert!(git_exports("declare GIT_PAGER=x").is_empty() && git_exports("GIT_PAGER=x git log").is_empty());
+        assert_eq!(path_words("cat -n '.env' --file=a.txt"), ["cat", ".env", "a.txt"]);
+        assert_eq!(path_words("git commit -m 'x .env' --grep=.env -- .env"), ["git", "commit", ".env"]);
+        assert_eq!(path_words("grep -r '.env' src"), ["grep", "src"]);
+        assert!(path_words("echo .env").is_empty());
     }
 
     #[test]

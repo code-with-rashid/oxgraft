@@ -1,6 +1,6 @@
 // Regression suite for deny-rule bypasses found by the independent reviews of
 // iterations 222-245, 246-263 and 265-281 (SPEC-0006 AC50-AC59,
-// AC90-AC93, GRAFT-0117): every form
+// AC90-AC94, GRAFT-0117): every form
 // below must be denied by a `git push*` rule, with or without an allow-all
 // rule, while ordinary commands stay allowed.
 use oxgraft_seams::{Action, ApprovalPolicy, Decision};
@@ -233,6 +233,15 @@ fn deny_rules_resist_known_shell_bypasses() {
         "git-lfs ls-files",
         "parallel -j4 gzip ::: a b",
         "unshare -r id",
+        // SPEC-0006 AC94 (review fix 284): text that only mentions `.env` stays allowed.
+        "git commit -m 'document how to fill .env' -- src/a.rs",
+        "git commit --message='stop tracking .env'",
+        "grep -rn '.env' src",
+        "rg '\\.env' docs",
+        "cat .env.example",
+        "cp .env.example .env.sample",
+        "find . -name '*.env'",
+        "echo \".env\" >> .gitignore",
     ] {
         let a = dflt.decide(&act(cmd));
         let b = with_allow.decide(&act(cmd));
@@ -262,6 +271,36 @@ fn deny_rules_resist_known_shell_bypasses() {
         let a = allow_all.decide(&act(cmd));
         if a == Decision::Allow {
             bad.push(format!("ASK? {cmd:<60} allow_all={a:?}"));
+        }
+    }
+    // SPEC-0006 AC94 (review fix 284): quoting a path doesn't get past the
+    // default `*.env` deny (under allow-all and with the defaults).
+    let defaults = OrderedRules::default();
+    for cmd in [
+        "cat .env",
+        "cat '.env'",
+        "cat \".env\"",
+        "cat .e''nv",
+        "cat ./'.env'",
+        "cat \"config/.env\"",
+        "cat '.env.local'",
+        "cat .env.local",
+        "cat -- '.env'",
+        "less '.env' | head",
+        "cat < '.env'",
+        "echo $(cat '.env')",
+        "bash -c \"cat '.env'\"",
+        "docker run --env-file='.env' x",
+        "cat '.env' > /tmp/x",
+        "grep -e x '.env'",
+        "grep KEY '.env'",
+        "grep 'API KEY' '.env'",
+        "grep -- KEY '.env'",
+    ] {
+        let a = allow_all.decide(&act(cmd));
+        let b = defaults.decide(&act(cmd));
+        if a != Decision::Deny || b != Decision::Deny {
+            bad.push(format!("ENV DENY? {cmd:<60} allow_all={a:?} default={b:?}"));
         }
     }
     for cmd in [
