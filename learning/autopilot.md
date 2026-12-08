@@ -85,7 +85,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] `recall` tool over pre-compaction history + anchor index in summaries (hermes A; needs evaluation)
 - [ ] Deterministic trace compaction as a profile and as fallback when the summary fails (forgecode P1)
 - [ ] `run --rubric FILE` finish-time grader (deepagents A; the open "model-based verifier")
-- [ ] `oxgraft approvals suggest` from approval history, rails excluded (hermes C)
+- [x] (GRAFT-0164) `oxgraft approvals suggest` from approval history, rails excluded (hermes C)
 - [ ] Verify-from-clean-state prompt block when no verify_command (deepagents B; A/B first)
 - [ ] verify_gate after K unverified mutations (vtcode C)
 - [x] (GRAFT-0161) Edit a shell command at the approval prompt, re-checked by the full chain (warp P6; core Answer variant)

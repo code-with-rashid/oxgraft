@@ -135,3 +135,11 @@ otherwise an error explaining how to choose one.
   run repeats the restriction flags.
 - **AC32** In chat, after `/mode X` changes the approval mode, the next user
   message carries one note saying the new mode and what it refuses or allows.
+- **AC33** `oxgraft approvals suggest [--min N]` reads this workspace's saved
+  sessions and prints, as TOML `[[rules]]` to paste into the config, an
+  allow rule for each shell-command prefix the user approved by hand at least
+  N times (default 3) that the current rules still ask about. Calls that were
+  declined, denied or edited don't count. Risk-rail commands and destructive
+  command classes (deleting, moving, pushing, resetting, publishing, changing
+  permissions, sudo) are never proposed, known secret values are masked in the
+  examples, and nothing is written.

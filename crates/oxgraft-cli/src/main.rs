@@ -7,6 +7,7 @@ mod profiles;
 mod render;
 mod restrict;
 mod secrets;
+mod suggest;
 mod trust;
 
 use std::io::{BufRead, IsTerminal, Write as _};
@@ -143,6 +144,11 @@ enum Command {
     Stats {
         #[arg(long)]
         json: bool,
+    },
+    /// Approval history tools.
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalsAction,
     },
     /// Delete old sessions in this workspace, keeping the newest ones.
     Prune {
@@ -323,6 +329,62 @@ fn mode_rules(mode: &str) -> Result<Vec<oxgraft_strategies::approval::Rule>, Str
 }
 
 /// Strategies, with user-configured approval rules appended to the defaults.
+#[derive(Subcommand, Debug)]
+enum ApprovalsAction {
+    /// Propose allow rules for shell commands you approved by hand most often in
+    /// this workspace's sessions (GRAFT-0164). Prints TOML; changes nothing.
+    Suggest {
+        /// Only propose prefixes approved at least this many times.
+        #[arg(long, default_value_t = 3)]
+        min: usize,
+    },
+}
+
+/// `oxgraft approvals suggest`: what the current rules would still ask about,
+/// mined from saved sessions; risk rails and destructive commands excluded.
+fn approvals_suggest(common: &Common, min: usize) -> CliResult {
+    let ws = workspace(common)?;
+    let flags = config::Flags {
+        model: common.model.as_deref(),
+        profile: common.profile.as_deref(),
+        effort: common.effort.as_deref(),
+        max_turns: common.max_turns,
+        approval_mode: if common.plan { Some("read-only") } else { common.mode.as_deref() },
+        instructions: common.append_system_prompt.as_deref(),
+    };
+    let cfg = config::resolve(&ws, &flags).map_err(usage)?;
+    let model = cfg.model.as_deref().map(|m| m.rsplit('/').next().unwrap_or(m).to_string()).unwrap_or_default();
+    let (_, profile_text) =
+        profiles::load(&ws, &profiles::resolve_auto(&cfg.profile, &model), cfg.trusted).map_err(usage)?;
+    let profile = Profile::from_toml(&profile_text).map_err(usage)?;
+    let mut rules = mode_rules(&cfg.approval_mode).map_err(usage)?;
+    rules.extend(cfg.rules.clone());
+    let toolkit = Toolkit::assemble(profile, available_with(rules)).map_err(usage)?;
+    let commands: Vec<String> = Session::list(&ws).iter().flat_map(|s| suggest::ran_commands(&s.messages)).collect();
+    let secrets = oxgraft_core::Secrets::fixed(secrets::values(std::env::vars(), &cfg.mcp_servers));
+    let found = suggest::suggest(
+        &commands,
+        min,
+        |c| {
+            toolkit.approval.decide(&Action { tool: "bash".into(), resource: c.into() }) == oxgraft_seams::Decision::Ask
+        },
+        |c| oxgraft_strategies::approval::shell_risk(c).is_some(),
+        |c| secrets.mask(c),
+    );
+    if found.is_empty() {
+        eprintln!(
+            "no suggestions: no shell command prefix was approved by hand at least {min} time(s) in {} \
+             saved session(s) that the current rules still ask about",
+            Session::list(&ws).len()
+        );
+        return Ok(0);
+    }
+    eprintln!("# Paste what you want into .oxgraft/config.toml (nothing was changed). Risk-rail commands are");
+    eprintln!("# still asked about every time; deleting, pushing and permission commands are never proposed.");
+    print!("{}", suggest::render_toml(&found));
+    Ok(0)
+}
+
 fn available_with(rules: Vec<oxgraft_strategies::approval::Rule>) -> Available {
     Available {
         edit_formats: oxgraft_strategies::edit_formats(),
@@ -570,6 +632,7 @@ fn dispatch(cli: Cli) -> CliResult {
             }
             Ok(0)
         }
+        Some(Command::Approvals { action: ApprovalsAction::Suggest { min } }) => approvals_suggest(&common, min),
         Some(Command::Prune { keep, dry_run }) => {
             let ws = workspace(&common)?;
             let removed = Session::prune(&ws, keep, dry_run).map_err(|e| (EXIT_ERROR, e.to_string()))?;

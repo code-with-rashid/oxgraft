@@ -1558,3 +1558,32 @@ fn pinned_prompt_sends_instruction_changes_as_a_diff() {
     assert!(users[1].contains("<context_update>") && users[1].contains(diff), "{}", users[1]);
     assert!(!users[0].contains("context_update") && !users[2].contains("context_update"), "{users:?}");
 }
+
+// SPEC-0004 AC33 (GRAFT-0164): commands approved by hand become rule proposals;
+// nothing is applied, and risky ones are never proposed.
+#[test]
+fn approvals_suggest_proposes_rules_from_approved_commands() {
+    let ws = Ws::new("suggest");
+    let script = json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "mkdir -p d1"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "mkdir -p d2"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "mkdir -p d3"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "rm -rf d1"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "rm -rf d2"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "rm -rf d3"}}]},
+        {"text": "done"}
+    ]);
+    let model = ws.script(script);
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--yes-risky", "--model", &model, "make dirs"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let config_before = std::fs::read_to_string(ws.0.join(".oxgraft/config.toml")).ok();
+    let out = ws.oxgraft(&["approvals", "suggest"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[[rules]]") && stdout.contains("mkdir"), "{stdout}");
+    assert!(!stdout.contains("rm "), "risky commands are never proposed: {stdout}");
+    assert_eq!(std::fs::read_to_string(ws.0.join(".oxgraft/config.toml")).ok(), config_before, "nothing applied");
+    let out = ws.oxgraft(&["approvals", "suggest", "--min", "4"]);
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no suggestions"));
+}
