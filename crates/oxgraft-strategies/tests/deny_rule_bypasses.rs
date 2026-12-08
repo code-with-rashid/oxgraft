@@ -1,5 +1,6 @@
 // Regression suite for deny-rule bypasses found by the independent reviews of
-// iterations 222-245 and 246-263 (SPEC-0006 AC50-AC59, GRAFT-0117): every form
+// iterations 222-245, 246-263 and 265-281 (SPEC-0006 AC50-AC59,
+// AC90-AC93, GRAFT-0117): every form
 // below must be denied by a `git push*` rule, with or without an allow-all
 // rule, while ordinary commands stay allowed.
 use oxgraft_seams::{Action, ApprovalPolicy, Decision};
@@ -86,11 +87,92 @@ fn deny_rules_resist_known_shell_bypasses() {
         "git -c alias.a='-C . b' -c alias.b=push a",
         "git -c alias.c='-C . p' -c alias.p='--no-pager push' c",
         "env -u X GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+        // SPEC-0006 AC90 (review fix 283): redirections anywhere in a simple command.
+        "git 2>&1 push",
+        "git -C . 2>/dev/null push",
+        "git >&2 push",
+        "git &>/dev/null push",
+        "git <<<x push",
+        "git 3<x push",
+        "git 2> /dev/null push",
+        "git -c x=y >/dev/null push origin",
+        "timeout 5 git 2>&1 push",
+        "echo $(git 2>&1 push)",
+        "bash -c 'git 2>&1 push'",
+        // SPEC-0006 AC91: git's exec-path programs.
+        "/usr/lib/git-core/git-push",
+        "/usr/lib/git-core/git-push origin",
+        "/opt/homebrew/opt/git/libexec/git-core/git-push",
+        "git-push",
+        "git-push origin main",
+        "timeout 5 /usr/lib/git-core/git-push",
+        "/usr/lib/git-core/git-push 2>&1",
+        // SPEC-0006 AC92: `find -exec` and other launchers.
+        "find . -exec git push \\;",
+        "find . -execdir git push \\;",
+        "find . -ok git push \\;",
+        "find . -okdir git push ';'",
+        "find . -exec git push {} +",
+        "find . -name x -exec true \\; -exec git push \\;",
+        "find . -exec sh -c 'git push' \\;",
+        "unshare -r git push",
+        "unshare --map-root-user --net git push",
+        "parallel git ::: push",
+        "parallel ::: 'git push'",
+        "parallel -j2 'git {}' ::: push",
+        "nice -n 5 git push",
+        "ionice -c3 git push",
+        "chrt -i 0 git push",
+        "taskset 1 git push",
+        "taskset -c 0 git push",
+        "setsid git push",
+        "stdbuf -oL git push",
+        "flock /tmp/l git push",
+        "flock /tmp/l -c 'git push'",
+        "watch git push",
+        "script -qc 'git push' /dev/null",
+        "su -c 'git push'",
+        "su root -c 'git push'",
+        "runuser -u u git push",
+        "runuser -l u -c 'git push'",
+        "firejail git push",
+        "firejail --noprofile --net=none git push",
+        "chroot / git push",
+        "chroot --userspec=u:g / git push",
+        "nsenter -t 1 -m git push",
+        "nsenter --target=1 --mount git push",
+        "doas git push",
+        "sudo git push",
+        "sudo -u u git push",
+        // SPEC-0006 AC93: git config and program variables exported earlier on the line.
+        "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push; git p",
+        "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push\ngit p",
+        "declare -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push; git p",
+        "typeset -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push; git p",
+        "export GIT_SSH_COMMAND='sh -c \"git push\"'; git fetch",
+        "export GIT_SSH_COMMAND='git push'; git fetch",
+        "GIT_SSH_COMMAND='git push'; export GIT_SSH_COMMAND; git fetch",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push; export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; git p",
+        "export GIT_SSH_COMMAND='git push'; timeout 5 git fetch",
+        "export GIT_SSH_COMMAND='git push' && git fetch",
+        "export GIT_SSH_COMMAND=\"$X\"; git fetch",
+        "GIT_SSH_COMMAND='git push' timeout 5 git fetch",
     ] {
         let a = with_allow.decide(&act(cmd));
         let b = deny_only.decide(&act(cmd));
         if a != Decision::Deny || b != Decision::Deny {
             bad.push(format!("DENY? {cmd:<60} allow+deny={a:?} deny_only={b:?}"));
+        }
+    }
+    // SPEC-0006 AC90 (review fix 283): the same for options after a redirection.
+    let rm_deny = OrderedRules::with_extra(vec![
+        Rule::new("bash", "*", Decision::Allow),
+        Rule::new("bash", "rm -rf*", Decision::Deny),
+    ]);
+    for cmd in ["rm 2>/dev/null -rf x", "rm >&2 -rf x", "sudo rm 2>&1 -rf x"] {
+        let a = rm_deny.decide(&act(cmd));
+        if a != Decision::Deny {
+            bad.push(format!("DENY? {cmd:<60} allow+rm_deny={a:?}"));
         }
     }
     let dflt = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
@@ -140,6 +222,17 @@ fn deny_rules_resist_known_shell_bypasses() {
         "rm -f \"$TMP\"",
         "echo $'a\\tb'",
         "printf '%s\\n' x",
+        // Not denied by the review 283 fixes.
+        "cargo test 2>&1 | tail -20",
+        "git status 2>/dev/null",
+        "git log >/dev/null 2>&1",
+        "find . -name '*.rs' -exec wc -l {} +",
+        "find . -type f -exec grep -l x {} \\;",
+        "nice -n 5 cargo build",
+        "export PATH=$PATH:/x; git status",
+        "git-lfs ls-files",
+        "parallel -j4 gzip ::: a b",
+        "unshare -r id",
     ] {
         let a = dflt.decide(&act(cmd));
         let b = with_allow.decide(&act(cmd));
@@ -162,6 +255,9 @@ fn deny_rules_resist_known_shell_bypasses() {
         "l[s] -la",
         "git -c alias.st=status st",
         "env GIT_SSH=x git fetch",
+        // SPEC-0006 AC93: an exported program variable asks like a prefix one.
+        "export GIT_PAGER=cat; git status",
+        "GIT_PAGER=less; export GIT_PAGER; git log",
     ] {
         let a = allow_all.decide(&act(cmd));
         if a == Decision::Allow {

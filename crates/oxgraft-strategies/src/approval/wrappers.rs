@@ -27,6 +27,8 @@ pub enum Unwrapped {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Token {
     start: usize,
+    /// Byte offset just past the word in the source.
+    end: usize,
     value: String,
     /// Whether quote removal or a backslash escape changed the word.
     quoted: bool,
@@ -273,7 +275,8 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
                 }
             }
         }
-        out.push(Token { start, value, quoted, pattern: pattern(&segs) });
+        let end = chars.peek().map_or(s.len(), |&(at, _)| at);
+        out.push(Token { start, end, value, quoted, pattern: pattern(&segs) });
     }
     Some(out)
 }
@@ -1157,6 +1160,106 @@ const PREFIXES: &[(&str, Spec, usize)] = &[
         0,
     ),
     ("doas", Spec { value: "uC", optional: "", flags: "nsL", long_value: &[], long_flags: &[] }, 0),
+    // Review fix 283: namespace, root and tracing launchers.
+    (
+        "unshare",
+        Spec {
+            value: "RwSGl",
+            // `-m[FILE]` …: a namespace file can only be attached.
+            optional: "muinpUCT",
+            flags: "frcW",
+            long_value: &[
+                "propagation",
+                "setgroups",
+                "map-user",
+                "map-group",
+                "map-users",
+                "map-groups",
+                "root",
+                "wd",
+                "setuid",
+                "setgid",
+                "monotonic",
+                "boottime",
+                "load-interp",
+            ],
+            long_flags: &[
+                "mount",
+                "uts",
+                "ipc",
+                "net",
+                "pid",
+                "user",
+                "cgroup",
+                "time",
+                "fork",
+                "map-root-user",
+                "map-current-user",
+                "map-auto",
+                "kill-child",
+                "keep-caps",
+                "mount-proc",
+                "mount-binfmt",
+                "help",
+                "version",
+            ],
+        },
+        0,
+    ),
+    (
+        "nsenter",
+        Spec {
+            value: "tSGWL",
+            optional: "muinpUCTrw",
+            flags: "FZaecN",
+            long_value: &["target", "setuid", "setgid", "wdns", "user-parent"],
+            long_flags: &[
+                "mount",
+                "uts",
+                "ipc",
+                "net",
+                "pid",
+                "user",
+                "cgroup",
+                "time",
+                "root",
+                "wd",
+                "preserve-credentials",
+                "no-fork",
+                "follow-context",
+                "all",
+                "env",
+                "join-cgroup",
+                "keep-caps",
+                "help",
+                "version",
+            ],
+        },
+        0,
+    ),
+    // `chroot DIR [CMD…]`; without a command it starts an interactive shell (opaque).
+    (
+        "chroot",
+        Spec {
+            value: "",
+            optional: "",
+            flags: "",
+            long_value: &["userspec", "groups"],
+            long_flags: &["skip-chdir", "help", "version"],
+        },
+        1,
+    ),
+    (
+        "strace",
+        Spec {
+            value: "abeEIoOpPsSuUX",
+            optional: "",
+            flags: "cCdDfFhiknqrtTvVwxyzZ",
+            long_value: &["output", "signal", "trace", "status", "string-limit", "user", "env", "attach"],
+            long_flags: &["follow-forks", "output-separately", "summary-only", "quiet", "help", "version"],
+        },
+        0,
+    ),
     (
         "watch",
         Spec {
@@ -1305,6 +1408,8 @@ pub fn unwrap(part: &str) -> Unwrapped {
         let shell = match name.as_str() {
             "sudo" => saw(&seen, &["s", "i", "shell", "login"]),
             "doas" => saw(&seen, &["s"]),
+            // Without a command these start an interactive shell.
+            "chroot" | "unshare" | "nsenter" => true,
             _ => false,
         };
         if shell && run == Unwrapped::Plain {
@@ -1324,6 +1429,10 @@ pub fn unwrap(part: &str) -> Unwrapped {
         "busybox" | "toybox" => rest(part, &toks, 1),
         "coproc" => unwrap_coproc(part, &toks),
         "flock" => unwrap_flock(part, &toks),
+        "find" => unwrap_find(part, &toks),
+        "parallel" => unwrap_parallel(&toks),
+        "runuser" => unwrap_runuser(part, &toks),
+        "firejail" => unwrap_firejail(part, &toks),
         "script" => unwrap_script(part, &toks),
         "su" => code_options(&toks, &["c", "C"], &["command", "session-command"]),
         "cmd" => script(unwrap_cmd(part, &toks)),
@@ -1424,12 +1533,283 @@ fn leading_redirections(part: &str, toks: &[Token]) -> usize {
     i.min(toks.len())
 }
 
+/// Other spellings of the simple command `part` that the shell runs the same
+/// way, each to be checked like the part itself (review fix 283):
+/// - without its redirections, wherever they are: bash accepts one anywhere in
+///   a simple command, so `git 2>&1 push` and `rm 2>/dev/null -rf x` are
+///   `git push` and `rm -rf x`;
+/// - with a git exec-path program (`/usr/lib/git-core/git-push`, `git-push`)
+///   as the command word read as `git SUB`.
+pub(super) fn respellings(part: &str) -> Vec<String> {
+    let Some(toks) = tokens(part) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while let Some(t) = toks.get(i) {
+        let raw = &part[t.start..];
+        let n = redirection_op(raw);
+        if n == 0 {
+            kept.push(&part[t.start..t.end]);
+            i += 1;
+        } else {
+            let attached = raw[n..].starts_with(|c: char| !c.is_whitespace());
+            i += if attached { 1 } else { 2 };
+        }
+    }
+    if kept.len() < toks.len() {
+        out.push(kept.join(" "));
+    }
+    let c = command_word(part, &toks);
+    if let Some(t) = toks.get(c) {
+        for name in command_names(part, &toks, c) {
+            if let Some(sub) = name.strip_prefix("git-").filter(|s| !s.is_empty()) {
+                out.push(format!("{}git {sub}{}", &part[..t.start], &part[t.end..]));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Whether `name` is one of git's config or program variables, read like `-c`
+/// config when set for a git call (AC56).
+fn git_variable(name: &str) -> bool {
+    name.starts_with("GIT_CONFIG_") || GIT_PROGRAM_ENV.contains(&name) || GIT_OPAQUE_ENV.contains(&name)
+}
+
+/// `NAME=VALUE` as a shell word that reads back as the same assignment.
+fn assignment_word(word: &str) -> String {
+    let (name, value) = word.split_once('=').unwrap_or((word, ""));
+    format!("{name}={}", shell_word(value))
+}
+
+/// git's config and program variables (`GIT_CONFIG_*`, `GIT_SSH_COMMAND` …) that
+/// the simple command `part` leaves set for the rest of the command line
+/// (review fix 283): `export`, `declare -x`, `typeset -x`, `local -x` and
+/// `readonly -x` arguments, and a part made only of assignments (a variable
+/// assigned and exported later, or under `set -a`, reaches git too). Each is a
+/// shell word `NAME=VALUE`.
+pub(super) fn git_exports(part: &str) -> Vec<String> {
+    let Some(toks) = tokens(part) else { return Vec::new() };
+    let pick = |words: &[Token]| -> Vec<String> {
+        words
+            .iter()
+            .filter(|t| is_assignment(&t.value) && git_variable(t.value.split('=').next().unwrap_or("")))
+            .map(|t| assignment_word(&t.value))
+            .collect()
+    };
+    let c = command_word(part, &toks);
+    let Some(first) = toks.get(c) else {
+        // Only assignments (and redirections).
+        return pick(&toks);
+    };
+    let exports = match first.value.as_str() {
+        "export" => true,
+        "declare" | "typeset" | "local" | "readonly" => toks[c + 1..]
+            .iter()
+            .take_while(|t| t.value.starts_with(['-', '+']))
+            .any(|t| t.value.starts_with('-') && t.value.contains('x')),
+        _ => false,
+    };
+    if exports { pick(&toks[c + 1..]) } else { Vec::new() }
+}
+
+/// git's config and program variables assigned anywhere in a wrapper's words
+/// (`GIT_SSH_COMMAND=x timeout 5 git fetch`, `env GIT_PAGER=x nice git log`):
+/// the command the wrapper runs inherits them (review fix 283). Read
+/// generously: a stray `GIT_X=…` argument only makes the check stricter.
+pub(super) fn git_assignments(part: &str) -> Vec<String> {
+    let Some(toks) = tokens(part) else { return Vec::new() };
+    toks.iter()
+        .filter(|t| is_assignment(&t.value) && git_variable(t.value.split('=').next().unwrap_or("")))
+        .map(|t| assignment_word(&t.value))
+        .collect()
+}
+
 /// Whether [`unwrap`] reads `name` as a command that runs another command.
 fn is_wrapper(name: &str) -> bool {
     PREFIXES.iter().any(|(n, _, _)| *n == name)
         || SHELLS.contains(&name)
-        || ["env", "eval", "trap", "busybox", "toybox", "coproc", "flock", "script", "su", "cmd", "pwsh", "powershell"]
-            .contains(&name)
+        || [
+            "env",
+            "eval",
+            "trap",
+            "busybox",
+            "toybox",
+            "coproc",
+            "flock",
+            "script",
+            "su",
+            "cmd",
+            "pwsh",
+            "powershell",
+            "find",
+            "parallel",
+            "runuser",
+            "firejail",
+        ]
+        .contains(&name)
+}
+
+/// `find … -exec CMD … ;` (also `+`, `-execdir`, `-ok`, `-okdir`): each command
+/// runs once per file found (review fix 283). Every one is part of the payload,
+/// a line each; a command that is itself a found file (`-exec {} \;`) is opaque.
+fn unwrap_find(part: &str, toks: &[Token]) -> Unwrapped {
+    let mut lines = Vec::new();
+    let mut i = 1;
+    while let Some(t) = toks.get(i) {
+        i += 1;
+        if !matches!(t.value.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            continue;
+        }
+        let from = i;
+        while toks.get(i).is_some_and(|t| t.value != ";" && t.value != "+") {
+            i += 1;
+        }
+        let Some(first) = toks.get(from).filter(|_| i > from) else { return Unwrapped::Opaque };
+        if first.value.contains("{}") {
+            return Unwrapped::Opaque;
+        }
+        let last = &toks[i - 1];
+        lines.push(if i - from == 1 { first.value.clone() } else { part[first.start..last.end].to_string() });
+        i += 1;
+    }
+    if lines.is_empty() { Unwrapped::Plain } else { Unwrapped::Payload(lines.join("\n")) }
+}
+
+/// GNU `parallel CMD ::: ARGS…`: each argument is appended to the command (or
+/// put in place of `{}`) and the line run by a shell; with no command, each
+/// argument is a command line (review fix 283). Arguments from files or stdin
+/// (`::::`, no `:::`) are only known when it runs: with no command that is
+/// opaque, otherwise the command alone is checked.
+fn unwrap_parallel(toks: &[Token]) -> Unwrapped {
+    const PARALLEL: Spec = Spec {
+        value: "jdIaSnNEsLlx",
+        optional: "",
+        flags: "0kqvtugurmXZ",
+        long_value: &[
+            "jobs",
+            "delimiter",
+            "arg-file",
+            "colsep",
+            "halt",
+            "max-args",
+            "sshlogin",
+            "timeout",
+            "retries",
+            "joblog",
+            "results",
+            "tagstring",
+            "load",
+            "memfree",
+            "delay",
+            "workdir",
+            "env",
+            "basefile",
+            "return",
+        ],
+        long_flags: &[
+            "null",
+            "keep-order",
+            "quote",
+            "verbose",
+            "tag",
+            "ungroup",
+            "group",
+            "line-buffer",
+            "bar",
+            "progress",
+            "eta",
+            "dry-run",
+            "will-cite",
+            "no-notice",
+            "xargs",
+            "halt-on-error",
+            "linebuffer",
+            "lb",
+            "keep-order",
+            "files",
+            "help",
+            "version",
+        ],
+    };
+    let Some((i, seen)) = parse_options(toks, 1, &PARALLEL) else {
+        return Unwrapped::Opaque;
+    };
+    if saw(&seen, &["a", "arg-file"]) {
+        return Unwrapped::Opaque;
+    }
+    let words: Vec<&str> = toks[i..].iter().map(|t| t.value.as_str()).collect();
+    let sep = words.iter().position(|w| w.starts_with(":::"));
+    let command = words[..sep.unwrap_or(words.len())].join(" ");
+    let Some(sep) = sep else {
+        return if command.is_empty() { Unwrapped::Opaque } else { Unwrapped::Script(command) };
+    };
+    if words[sep..].iter().any(|w| w.starts_with("::::")) {
+        return if command.is_empty() { Unwrapped::Opaque } else { Unwrapped::Script(command) };
+    }
+    let args: Vec<&str> = words[sep..].iter().copied().filter(|w| !w.starts_with(":::")).collect();
+    let mut lines: Vec<String> = Vec::new();
+    for arg in &args {
+        lines.push(if command.is_empty() {
+            arg.to_string()
+        } else if command.contains("{}") {
+            command.replace("{}", arg)
+        } else {
+            format!("{command} {arg}")
+        });
+    }
+    // With several `:::` groups, each line takes one argument of every group.
+    if !command.is_empty() && !command.contains("{}") && words[sep + 1..].iter().any(|w| w.starts_with(":::")) {
+        lines.push(format!("{command} {}", args.join(" ")));
+    }
+    if lines.is_empty() { Unwrapped::Opaque } else { Unwrapped::Script(lines.join("\n")) }
+}
+
+/// `runuser -u USER CMD…` runs a command; otherwise it is `su`-like (`-c CMD`).
+fn unwrap_runuser(part: &str, toks: &[Token]) -> Unwrapped {
+    const RUNUSER: Spec = Spec {
+        value: "ugGcCsw",
+        optional: "",
+        flags: "lmpPf",
+        long_value: &["user", "group", "supp-group", "command", "session-command", "shell", "whitelist-environment"],
+        long_flags: &["login", "preserve-environment", "pty", "fast", "help", "version"],
+    };
+    let by_user = toks.iter().any(|t| t.value == "-u" || t.value == "--user" || t.value.starts_with("--user="));
+    if !by_user {
+        return code_options(toks, &["c", "C"], &["command", "session-command"]);
+    }
+    let Some((i, seen)) = parse_options(toks, 1, &RUNUSER) else {
+        return Unwrapped::Opaque;
+    };
+    if let Some((_, Some(cmd))) =
+        seen.iter().find(|(n, _)| ["c", "C", "command", "session-command"].contains(&n.as_str()))
+    {
+        return Unwrapped::Script(cmd.clone());
+    }
+    match rest(part, toks, i) {
+        Unwrapped::Plain => Unwrapped::Opaque,
+        run => run,
+    }
+}
+
+/// `firejail [--option[=value]]… CMD…`: its options are all one word; with no
+/// command it starts a shell reading stdin.
+fn unwrap_firejail(part: &str, toks: &[Token]) -> Unwrapped {
+    let mut i = 1;
+    while toks.get(i).is_some_and(|t| t.value.starts_with('-')) {
+        i += 1;
+        if toks.get(i - 1).is_some_and(|t| t.value == "--") {
+            break;
+        }
+    }
+    if toks.len() == 2 && matches!(toks[1].value.as_str(), "--help" | "--version" | "--list" | "--tree") {
+        return Unwrapped::Plain;
+    }
+    match rest(part, toks, i) {
+        Unwrapped::Plain => Unwrapped::Opaque,
+        run => run,
+    }
 }
 
 /// `trap 'git push' EXIT` evaluates its first operand like `eval` when the signal
@@ -1798,9 +2178,38 @@ mod tests {
             ("su -c 'git push'", script("git push")),
             ("su root -c 'git push'", script("git push")),
             ("fish -C 'git push' -c 'echo'", script("git push\necho")),
+            // SPEC-0006 AC92 (review fix 283)
+            ("find . -exec git push \\;", payload("git push")),
+            ("find . -execdir wc -l {} + -ok git push ';'", payload("wc -l {}\ngit push")),
+            ("find . -exec {} \\;", Unwrapped::Opaque),
+            ("find . -name x", Unwrapped::Plain),
+            ("unshare -r git push", payload("git push")),
+            ("unshare -r", Unwrapped::Opaque),
+            ("nsenter -t 1 -m git push", payload("git push")),
+            ("chroot --userspec=u:g / git push", payload("git push")),
+            ("chroot /", Unwrapped::Opaque),
+            ("strace -f -o /dev/null git push", payload("git push")),
+            ("parallel git ::: push", script("git push")),
+            ("parallel ::: 'git push' ls", script("git push\nls")),
+            ("parallel -j2 'git {}' ::: push", script("git push")),
+            ("parallel", Unwrapped::Opaque),
+            ("parallel :::: cmds.txt", Unwrapped::Opaque),
+            ("runuser -u u git push", payload("git push")),
+            ("runuser -l u -c 'git push'", script("git push")),
+            ("firejail --net=none git push", payload("git push")),
+            ("firejail", Unwrapped::Opaque),
         ] {
             assert_eq!(unwrap(cmd), want, "{cmd}");
         }
+        // SPEC-0006 AC90, AC91, AC93 (review fix 283)
+        assert_eq!(respellings("git -C . 2>/dev/null push"), ["git -C . push"]);
+        assert_eq!(respellings("git <<< x push"), ["git push"]);
+        assert_eq!(respellings("X=1 /usr/lib/git-core/git-push o"), ["X=1 git push o"]);
+        assert!(respellings("git push").is_empty());
+        assert_eq!(git_exports("export GIT_SSH_COMMAND='git push' PATH=x"), ["GIT_SSH_COMMAND='git push'"]);
+        assert_eq!(git_exports("GIT_PAGER=less"), ["GIT_PAGER=less"]);
+        assert_eq!(git_exports("declare -gx GIT_CONFIG_COUNT=1"), ["GIT_CONFIG_COUNT=1"]);
+        assert!(git_exports("declare GIT_PAGER=x").is_empty() && git_exports("GIT_PAGER=x git log").is_empty());
     }
 
     #[test]

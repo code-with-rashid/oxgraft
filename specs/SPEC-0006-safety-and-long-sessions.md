@@ -300,3 +300,33 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   through the proxy instead of saying network is blocked.
 - **AC87** When the proxy can't start (e.g. an invalid allowlist) or no
   forwarder is available, sandboxed commands are refused and not run.
+- **AC90** A redirection may stand anywhere in a simple command: shell rules
+  also match each part with every redirection and its target removed
+  (`[n]>`, `>>`, `<`, `<<<`, `&>`, `>&n`, `n<&m`, attached or not), so
+  `git 2>&1 push`, `git -C . 2>/dev/null push`, `git <<<x push` and
+  `rm 2>/dev/null -rf x` meet a deny on `git push*` or `rm -rf*`, directly,
+  behind wrappers, in `bash -c` and in substitutions.
+- **AC91** A command word naming one of git's exec-path programs
+  (`/usr/lib/git-core/git-push`, `…/libexec/git-core/git-push`, `git-push`
+  on `PATH`, `git-push.exe`) is also read as `git SUB` (`git push`).
+- **AC92** More launchers are read as wrappers (GRAFT-0117): `find … -exec`,
+  `-execdir`, `-ok` and `-okdir` `CMD … ;|+` (each command; `-exec {} …` is
+  uninspectable), `unshare`, `nsenter`, `chroot DIR CMD`, `strace`,
+  `runuser -u USER CMD` (else `-c CMD` like `su`), `firejail`, and GNU
+  `parallel CMD ::: ARGS` (each argument appended to the command or put in
+  place of `{}`, run as a script; with no command, each argument is a command
+  line; arguments from files or stdin with no command are uninspectable), in
+  addition to `nice`, `ionice`, `chrt`, `taskset`, `setsid`, `stdbuf`,
+  `flock`, `watch`, `script -c`, `su -c`, `sudo` and `doas`. Without a
+  command, `chroot`, `unshare` and `nsenter` start a shell reading stdin and
+  are uninspectable.
+- **AC93** git's config and program variables of AC56 set by an earlier part
+  of the same command line (`export`, `declare -x`, `typeset -x`,
+  `local -x`, `readonly -x`, or a part of assignments only, as for
+  `VAR=…; export VAR` or `set -a`) apply to every later git part, also behind
+  wrappers: `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p
+  GIT_CONFIG_VALUE_0=push; git p` and `export GIT_SSH_COMMAND='git push';
+  git fetch` are denied by a deny on `git push*`, and
+  `export GIT_PAGER=cat; git status` is at least `ask`, like
+  `GIT_PAGER=cat git status`. Variables set as assignments on a wrapper
+  (`GIT_SSH_COMMAND=… timeout 5 git fetch`) reach the command it runs.

@@ -171,6 +171,8 @@ impl OrderedRules {
         }
         let mut opaque = false;
         let mut quoted_word = false;
+        // git's config and program variables exported by earlier parts (review fix 283).
+        let mut exported: Vec<String> = Vec::new();
         for part in split_quoted(command) {
             // Rules match the part as the shell reads it too (review fix 251).
             // `"git" push`, `/usr/bin/git push`, `git p${X}ush` (review fixes 251, 265, 266).
@@ -180,8 +182,9 @@ impl OrderedRules {
                 }
                 quoted_word |= v.not_literal;
             }
-            // `git -c k=v -C dir push` is `git push` to the rules (review fix 263).
-            if let Some(d) = self.decide_git(part, depth) {
+            // `git 2>&1 push`, `/usr/lib/git-core/git-push` (review fix 283).
+            for respelled in wrappers::respellings(part) {
+                let d = self.decide_command(&with_exports(&exported, &respelled), depth);
                 if d.0 == Decision::Deny {
                     return d;
                 }
@@ -189,6 +192,18 @@ impl OrderedRules {
                     worst = d;
                 }
             }
+            // `git -c k=v -C dir push` is `git push` to the rules (review fix 263),
+            // with what earlier parts exported (review fix 283).
+            if let Some(d) = self.decide_git(&with_assignments(&exported, part), depth) {
+                if d.0 == Decision::Deny {
+                    return d;
+                }
+                if severity(d.0) > severity(worst.0) {
+                    worst = d;
+                }
+            }
+            let env: Vec<String> = exported.iter().cloned().chain(wrappers::git_assignments(part)).collect();
+            exported.extend(wrappers::git_exports(part));
             let (payload, code) = match unwrap(part) {
                 Unwrapped::Plain => continue,
                 Unwrapped::Opaque => {
@@ -204,7 +219,9 @@ impl OrderedRules {
             if dynamic || payload.trim_start().starts_with('$') || (code && payload.contains('$')) {
                 opaque = true;
             }
-            let inner = self.decide_command(&payload, depth + 1);
+            // The command a wrapper runs inherits git variables set for it or
+            // exported before it (`GIT_SSH_COMMAND=x timeout 5 git fetch`).
+            let inner = self.decide_command(&with_exports(&env, &payload), depth + 1);
             if severity(inner.0) > severity(worst.0) {
                 worst = inner;
             }
@@ -241,17 +258,25 @@ impl OrderedRules {
                 return Some(d);
             }
         }
+        let mut exported: Vec<String> = Vec::new();
         for part in split_quoted(&flat) {
             if let Some(d) =
                 wrappers::part_views(part).and_then(|v| v.views.iter().find_map(|view| self.view_deny(view)))
             {
                 return Some(d);
             }
-            if let Some(d) = self.decide_git(part, depth)
+            for respelled in wrappers::respellings(part) {
+                let d = self.decide_command(&with_exports(&exported, &respelled), depth);
+                if d.0 == Decision::Deny {
+                    return Some(d);
+                }
+            }
+            if let Some(d) = self.decide_git(&with_assignments(&exported, part), depth)
                 && d.0 == Decision::Deny
             {
                 return Some(d);
             }
+            exported.extend(wrappers::git_exports(part));
             if let Unwrapped::Payload(p) | Unwrapped::Script(p) = unwrap(part) {
                 let inner = self.decide_command(&p, depth + 1);
                 if inner.0 == Decision::Deny {
@@ -335,6 +360,17 @@ impl OrderedRules {
         }
         worst
     }
+}
+
+/// `part` with git variables exported earlier on the line set for it as
+/// leading assignments (review fix 283).
+fn with_assignments(exported: &[String], part: &str) -> String {
+    if exported.is_empty() { part.to_string() } else { format!("{} {part}", exported.join(" ")) }
+}
+
+/// `line` after an `export` of git variables set before it (review fix 283).
+fn with_exports(exported: &[String], line: &str) -> String {
+    if exported.is_empty() { line.to_string() } else { format!("export {}\n{line}", exported.join(" ")) }
 }
 
 /// Command substitution (`$(…)`, backticks) or process substitution (`<(…)`,

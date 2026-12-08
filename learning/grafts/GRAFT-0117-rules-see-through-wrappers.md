@@ -220,3 +220,25 @@ rule exists. Not covered: persistent config written first
 run it". SPEC-0006 AC56, tests
 `git_aliases_and_config_from_the_environment_are_read_as_git_calls`,
 `always_for_web_fetch_is_per_host`.
+
+## Review fix (iteration 283)
+
+Review 265 (S1) found single-line spellings of `git push` that a `git push*`
+deny missed (Allow under allow-all, Ask under the defaults): a redirection
+between the command word and its subcommand (`git 2>&1 push`,
+`git -C . 2>/dev/null push`; also `rm 2>/dev/null -rf x` against `rm -rf*`),
+git's exec-path programs (`/usr/lib/git-core/git-push`, `git-push`),
+`find -exec/-execdir/-ok/-okdir`, `unshare` and `parallel`, and git variables
+exported by an earlier part of the line
+(`export GIT_CONFIG_COUNT=1 … ; git p`, `export GIT_SSH_COMMAND=…; git fetch`).
+Each part is now also checked with every redirection removed and with a
+`git-SUB` command word read as `git SUB`; `find`, `unshare`, `nsenter`,
+`chroot`, `strace`, `runuser`, `firejail` and `parallel` are wrappers (the
+existing `nice`, `ionice`, `chrt`, `taskset`, `setsid`, `stdbuf`, `flock`,
+`watch`, `script`, `su`, `sudo`, `doas` were checked and already covered); and
+git variables from `export`/`declare -x`/assignment-only parts are carried to
+later git parts and into wrapper payloads, as are assignments on a wrapper.
+SPEC-0006 AC90-AC93; tests `deny_rules_resist_known_shell_bypasses`,
+`more_wrappers_are_unwrapped`. Still not covered: launchers not in the table
+(`systemd-run`, `ltrace`, `valgrind` …) and the "write a script, then run it"
+class.
