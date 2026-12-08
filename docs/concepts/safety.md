@@ -72,10 +72,14 @@ Two things to notice:
   after you answered "always": downloads piped into a shell, forced
   recursive deletes, raw disk writes, `mkfs`, `sudo`/`doas`/`su`, and
   network fetchers (`curl`, `wget`, `nc`/`ncat`/`netcat`, PowerShell's
-  `Invoke-WebRequest`/`iwr`/`Invoke-RestMethod`/`irm`), wherever they appear
-  in the line. Shell fetches skip `web_fetch`'s guards (no cloud-metadata or
-  link-local hosts, "always" per host), so the model is pointed to
-  `web_fetch` for reading URLs. Under `--yes` these are declined.
+  `Invoke-WebRequest`/`iwr`/`Invoke-RestMethod`/`irm`) when they run as a
+  command (also behind wrappers and inside `sh -c` or `$(…)`; a mention such
+  as `grep curl` doesn't count), and any command containing hidden
+  characters (bidi controls, zero-width characters, terminal escapes), which
+  could make it run differently from how it reads. Shell fetches skip
+  `web_fetch`'s guards (no cloud-metadata or link-local hosts, "always" per
+  host), so the model is pointed to `web_fetch` for reading URLs. Under
+  `--yes` these are declined.
 
 ## Approval modes
 

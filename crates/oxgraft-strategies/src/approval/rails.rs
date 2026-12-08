@@ -22,6 +22,12 @@ fn words(command: &str) -> Vec<String> {
 
 /// Why `command` is risky enough to need a fresh yes, or `None`.
 pub fn shell_risk(command: &str) -> Option<&'static str> {
+    // Hidden characters (GRAFT-0157, after Codewhale's sanitize floor; extends the
+    // display escaping of GRAFT-0130): what runs differs from what a rule or a
+    // reader sees, so the command always needs a fresh, escaped yes.
+    if has_hidden_chars(command) {
+        return Some("it contains hidden or direction-changing characters (shown escaped)");
+    }
     let words = words(command);
     let has = |names: &[&str]| words.iter().any(|w| names.contains(&w.as_str()));
     let flags: Vec<&str> = words.iter().map(String::as_str).filter(|w| w.starts_with('-')).collect();
@@ -120,6 +126,33 @@ pub fn shell_risk(command: &str) -> Option<&'static str> {
     None
 }
 
+/// Whether `text` holds characters that change what it looks like without
+/// showing: controls other than tab/newline/CR, bidi controls, zero-width and
+/// other invisible formatting characters, Unicode tags (U+E0000 block) and
+/// supplementary variation selectors. A zero-width joiner or a variation selector
+/// right after a non-ASCII character (emoji sequences) is allowed.
+fn has_hidden_chars(text: &str) -> bool {
+    let mut prev: Option<char> = None;
+    for c in text.chars() {
+        let after_non_ascii = prev.is_some_and(|p| !p.is_ascii());
+        let hidden = match c {
+            '\t' | '\n' | '\r' => false,
+            c if c.is_control() => true,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}' => true,
+            '\u{200b}' | '\u{200c}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{ad}' | '\u{2028}' | '\u{2029}' => true,
+            '\u{180e}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' => true,
+            '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' => true,
+            '\u{200d}' | '\u{fe00}'..='\u{fe0f}' => !after_non_ascii,
+            _ => false,
+        };
+        if hidden {
+            return true;
+        }
+        prev = Some(c);
+    }
+    false
+}
+
 /// Whether `command` runs one of `names` as a command: the first word of a simple
 /// command, behind wrappers (`timeout 5 curl`, `xargs curl`), inside `sh -c`/`eval`
 /// payloads and command substitutions. Unlike the word rails this ignores mentions
@@ -156,6 +189,25 @@ fn command_name(word: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // GRAFT-0157: hidden characters are a rail; emoji sequences are not.
+    #[test]
+    fn hidden_characters_are_rails() {
+        for cmd in [
+            "echo \u{202e}hello",
+            "ls\u{200b} -la",
+            "git\u{e0041} status",
+            "echo a\u{1b}[2Jb",
+            "echo \u{2066}x\u{2069}",
+            "ls \u{200d}x",
+        ] {
+            assert!(shell_risk(cmd).is_some_and(|w| w.contains("hidden")), "{cmd:?}");
+        }
+        for cmd in ["echo 'family: 👨\u{200d}👩\u{200d}👧'", "echo ❤\u{fe0f}", "echo café", "printf 'a\tb\n'"]
+        {
+            assert_eq!(shell_risk(cmd), None, "{cmd:?}");
+        }
+    }
 
     // GRAFT-0150: mentions in arguments are not fetches.
     #[test]

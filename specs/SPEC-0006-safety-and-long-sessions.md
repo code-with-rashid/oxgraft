@@ -2,7 +2,7 @@
 id: SPEC-0006
 title: Sandbox, interrupts, budgets, compaction
 status: implemented
-grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148, GRAFT-0149]
+grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148, GRAFT-0149, GRAFT-0157]
 ---
 
 # SPEC-0006: Safety and long sessions
@@ -65,3 +65,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   a pipeline, are risk rails: asked every time, never covered by "always" or
   `inert_reads`, declined under `--yes`; the reason suggests the `web_fetch`
   tool for reading URLs.
+- **AC15** A shell command containing hidden characters (controls other than
+  tab/newline/CR, bidi controls, zero-width and invisible formatting
+  characters, Unicode tags) is a risk rail: asked every time with the text
+  escaped, never covered by "always", declined under `--yes`. Zero-width
+  joiners and variation selectors inside emoji sequences are allowed.

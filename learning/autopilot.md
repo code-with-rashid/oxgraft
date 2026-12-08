@@ -93,7 +93,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Bounded memory applied next session, user data dir only (hermes D, letta P4)
 - [ ] LSP diagnostics tool, user-config servers only (oh-my-pi C)
 - [ ] Quota/billing errors fail fast; HTTP-date Retry-After; a server wait longer than max_wait is reported, not retried early (codewhale 1)
-- [ ] Hidden Unicode in a shell command is a risk rail (codewhale 3; extends GRAFT-0130)
+- [x] (GRAFT-0157) Hidden Unicode in a shell command is a risk rail (codewhale 3; extends GRAFT-0130)
 - [ ] `decided_by` on approval_resolved, emitted for allows too; stats shows what ran unasked (codewhale 4)
 - [ ] Fixed system prompt in chat; AGENTS.md changes appended as a diff message (codewhale 2; evidence for the live-AGENTS.md item)
 
