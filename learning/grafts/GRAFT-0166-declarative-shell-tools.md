@@ -84,3 +84,15 @@ need a project-specific command, with and without a declared tool.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 252)
+
+The template parser knew only POSIX rules. In PowerShell `\` is literal, so
+`echo \" {x} \"` put `{x}` inside an expandable string where a value `$(calc)`
+(quoted as `'$(calc)'`, the quotes literal there) runs; and a placeholder in an
+unquoted here-document body (`cat <<EOF\n{x}\nEOF`) expands `$(…)` in POSIX
+shells. Templates are now parsed under both POSIX and PowerShell rules (backtick
+escape, typographic quotes, `@"…"@`/`@'…'@` here-strings) and refused if
+either finds a placeholder in quotes; a placeholder after `<<` (not `<<<`) is
+refused too. SPEC-0005 AC40, test
+`templates_unsafe_in_powershell_or_in_here_documents_are_refused`.

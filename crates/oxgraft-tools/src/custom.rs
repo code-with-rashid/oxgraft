@@ -24,7 +24,8 @@
 //! `make migrate DB="$db"` and no rule or risk rail could see the value; with
 //! quoting it is byte for byte what the shell runs. Quoting is only sound for a
 //! placeholder in an unquoted position, so templates with a placeholder inside
-//! quotes, backticks or next to a quote are refused when the config loads.
+//! quotes, backticks or next to a quote (under POSIX or PowerShell rules), or
+//! after a here-document, are refused when the config loads.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -127,24 +128,59 @@ fn valid_name(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Split a template into text and placeholders, refusing placeholders the
-/// shell could read as anything but one quoted word (inside quotes or
-/// backticks, or touching a quote or another placeholder).
+/// Split a template into text and placeholders, refusing placeholders either
+/// shell could read as anything but one quoted word. Which shell runs a tool is
+/// only known at run time (on Windows it depends on whether `sh.exe` is found),
+/// so the template must be sound under POSIX and PowerShell rules alike
+/// (review fix 252).
 fn parse_template(command: &str, params: &BTreeMap<String, ParamDef>) -> Result<Vec<Segment>, String> {
+    let segments = parse_template_as(command, params, false)?;
+    parse_template_as(command, params, true).map_err(|e| format!("under PowerShell: {e}"))?;
+    Ok(segments)
+}
+
+/// [`parse_template`] under one shell's rules. POSIX: `\` escapes, `'…'`, `"…"`
+/// and backticks quote, and a here-document (`<<`, not `<<<`) body is expanded,
+/// so no placeholder may follow one. PowerShell: `` ` `` escapes, `\` is
+/// literal, typographic quotes are quotes and `@"…"@`/`@'…'@` are here-strings.
+fn parse_template_as(
+    command: &str,
+    params: &BTreeMap<String, ParamDef>,
+    powershell: bool,
+) -> Result<Vec<Segment>, String> {
     #[derive(PartialEq, Clone, Copy)]
     enum State {
         Plain,
         Single,
         Double,
         Backtick,
+        HereString,
     }
+    let single = |c: char| c == '\'' || (powershell && matches!(c, '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}'));
+    let double = |c: char| c == '"' || (powershell && matches!(c, '\u{201c}' | '\u{201d}' | '\u{201e}'));
+    let escape = if powershell { '`' } else { '\\' };
+    let mut here_doc = false;
     let chars: Vec<char> = command.chars().collect();
     let mut out = Vec::new();
     let mut text = String::new();
     let mut state = State::Plain;
     let mut i = 0;
-    let quote =
-        |c: Option<&char>| matches!(c, Some('\'' | '"' | '`' | '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}'));
+    let quote = |c: Option<&char>| {
+        matches!(
+            c,
+            Some(
+                '\'' | '"'
+                    | '`'
+                    | '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201a}'
+                    | '\u{201b}'
+                    | '\u{201c}'
+                    | '\u{201d}'
+                    | '\u{201e}'
+            )
+        )
+    };
     while i < chars.len() {
         let c = chars[i];
         // `{name}` at this position?
@@ -155,6 +191,11 @@ fn parse_template(command: &str, params: &BTreeMap<String, ParamDef>) -> Result<
                 if is_ident(&name) {
                     let declared = params.contains_key(&name);
                     match state {
+                        State::Plain if declared && here_doc => {
+                            return Err(format!(
+                                "placeholder {{{name}}} follows a here-document (`<<`), whose body can expand `$(…)` in the value; pass it as an argument instead"
+                            ));
+                        }
                         State::Plain if declared => {
                             let before = if i == 0 { None } else { chars.get(i - 1) };
                             let after = chars.get(end + 1);
@@ -186,20 +227,46 @@ fn parse_template(command: &str, params: &BTreeMap<String, ParamDef>) -> Result<
                 }
             }
         }
-        match (state, c) {
-            (State::Plain, '\\') | (State::Double, '\\') => {
-                text.push(c);
-                if let Some(&n) = chars.get(i + 1) {
-                    text.push(n);
-                    i += 1;
-                }
+        if matches!(state, State::Plain | State::Double) && c == escape {
+            text.push(c);
+            if let Some(&n) = chars.get(i + 1) {
+                text.push(n);
                 i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        let next = chars.get(i + 1).copied();
+        match state {
+            State::Plain if powershell && c == '@' && next.is_some_and(|n| n == '"' || n == '\'') => {
+                state = State::HereString;
+                text.push(c);
+                text.extend(next);
+                i += 2;
                 continue;
             }
-            (State::Plain, '\'') => state = State::Single,
-            (State::Plain, '"') => state = State::Double,
-            (State::Plain, '`') => state = State::Backtick,
-            (State::Single, '\'') | (State::Double, '"') | (State::Backtick, '`') => state = State::Plain,
+            State::Plain
+                if !powershell
+                    && c == '<'
+                    && next == Some('<')
+                    && chars.get(i + 2) != Some(&'<')
+                    && (i == 0 || chars[i - 1] != '<') =>
+            {
+                here_doc = true;
+            }
+            State::Plain if single(c) => state = State::Single,
+            State::Plain if double(c) => state = State::Double,
+            State::Plain if !powershell && c == '`' => state = State::Backtick,
+            State::Single if single(c) => state = State::Plain,
+            State::Double if double(c) => state = State::Plain,
+            State::Backtick if c == '`' => state = State::Plain,
+            State::HereString if (c == '"' || c == '\'') && next == Some('@') => {
+                state = State::Plain;
+                text.push(c);
+                text.push('@');
+                i += 2;
+                continue;
+            }
             _ => {}
         }
         text.push(c);
@@ -660,6 +727,45 @@ mod tests {
             ok.expand_for(&sh(), &json!({"x": "*.rs"})).unwrap(),
             "find . -name '*.rs' -exec echo {} \\; ; echo ${HOME} '{a,b}' "
         );
+    }
+
+    // Review fix 252, SPEC-0005 AC40: a template must be sound under both POSIX and
+    // PowerShell rules, and a placeholder can't follow a here-document.
+    #[test]
+    fn templates_unsafe_in_powershell_or_in_here_documents_are_refused() {
+        let check = |command: &str| {
+            let text = format!(
+                "name = \"t\"\ndescription = \"d\"\ncommand = '''{command}'''\n[params]\nx = {{ type = \"string\" }}\n"
+            );
+            CustomTool::new(def(&text))
+        };
+        for (command, why) in [
+            // `\` is literal in PowerShell: `{x}` lands inside an expandable string.
+            ("echo \\\" {x} \\\"", "PowerShell"),
+            ("echo \\' {x} \\'", "PowerShell"),
+            // Typographic quotes are quotes to PowerShell.
+            ("echo \u{201c} {x} \u{201d}", "PowerShell"),
+            ("echo \u{2018} {x} \u{2019}", "PowerShell"),
+            // A here-string.
+            ("echo @\"\nfoo \" {x} \"\n\"@", "PowerShell"),
+            ("echo @'\n{x}\n'@", "inside quotes"),
+            ("echo @'\n' {x} '\n'@", "PowerShell"),
+            // An unquoted here-document body expands `$(…)` in the value.
+            ("cat <<EOF\n{x}\nEOF", "here-document"),
+            ("cat <<-EOF\n\t{x}\nEOF", "here-document"),
+            ("cat <<'EOF'\n{x}\nEOF", "here-document"),
+            ("cat<<EOF\n{x}\nEOF", "here-document"),
+        ] {
+            let err = check(command).unwrap_err();
+            assert!(err.contains(why), "{command:?}: {err}");
+        }
+        // Here-strings and POSIX-only constructs that are sound in both still load.
+        for command in ["cat <<< {x}", "grep -n {x} src", "echo `date` {x}", "echo \"a\" {x} 'b'", "Write-Output {x}"] {
+            check(command).unwrap_or_else(|e| panic!("{command:?}: {e}"));
+        }
+        // What a hostile value becomes in PowerShell stays one literal word.
+        let ok = check("echo {x}").unwrap();
+        assert_eq!(ok.expand_for(&ShellKind::PowerShell, &json!({"x": "$(calc)"})).unwrap(), "echo '$(calc)'");
     }
 
     // SPEC-0005 AC17: built-in names and repeats are refused with a warning.

@@ -130,3 +130,9 @@ scripts) without letting a cloned repository run code unasked.
   resumed session gets no second copy; compaction keeps the block.
 - **AC37** `memory` and `memory_scope` are ignored, with a warning, in an
   untrusted workspace's config; an unknown `memory_scope` is a config error.
+- **AC40** A custom tool's template must be sound under both POSIX and
+  PowerShell quoting rules, since which shell runs it is known only at run
+  time: a placeholder inside a PowerShell string (`\"` opens one, typographic
+  quotes are quotes, `@"…"@` and `@'…'@` are here-strings) is refused at load,
+  as is a placeholder after a here-document operator (`<<`, `<<-`; not the
+  `<<<` here-string), whose body would expand `$(…)` in the value.
