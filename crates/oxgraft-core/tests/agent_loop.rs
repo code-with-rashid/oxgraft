@@ -1281,7 +1281,10 @@ fn files_changed_during_the_approval_prompt_are_not_written() {
     let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
     assert_eq!(outcome.status, Status::Done);
     let results = tool_results(&events);
-    assert!(!results[1].0 && results[1].1.contains("changed on disk while the approval prompt was open"), "{results:?}");
+    assert!(
+        !results[1].0 && results[1].1.contains("changed on disk while the approval prompt was open"),
+        "{results:?}"
+    );
     assert!(!results[2].0, "a file that appeared during the prompt is not overwritten: {results:?}");
     assert_eq!(std::fs::read_to_string(ws.0.join("a.txt")).unwrap(), "two\n");
     assert_eq!(std::fs::read_to_string(ws.0.join("new.txt")).unwrap(), "theirs\n");

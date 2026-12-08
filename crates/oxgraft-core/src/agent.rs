@@ -1371,9 +1371,10 @@ impl<'a> Agent<'a> {
                 // Bind the approval to what the user was shown (GRAFT-0148, after Kilo Code):
                 // a file that appears, disappears, is replaced or is re-pointed by a
                 // symlink while the prompt is open is not written.
-                let target = file.as_ref().filter(|_| matches!(name, "edit" | "write")).and_then(|_| {
-                    input.get("path").and_then(Value::as_str).map(|p| self.config.workspace.join(p))
-                });
+                let target = file
+                    .as_ref()
+                    .filter(|_| matches!(name, "edit" | "write"))
+                    .and_then(|_| input.get("path").and_then(Value::as_str).map(|p| self.config.workspace.join(p)));
                 let before = target.as_deref().map(FileIdentity::of);
                 let answer = self.approver.approve(name, &action, input);
                 if let (Some(path), Some(before)) = (&target, &before)
