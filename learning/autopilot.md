@@ -83,7 +83,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0154) `context_compacted` protocol event instead of matching warning text (eval runner finding)
 - [x] (GRAFT-0155) lean-context refinement: protect the last 2 whole tool batches, keep inputs ≤1 KiB (vtcode B; GRAFT-0111)
 - [ ] `recall` tool over pre-compaction history + anchor index in summaries (hermes A; needs evaluation)
-- [ ] Deterministic trace compaction as a profile and as fallback when the summary fails (forgecode P1)
+- [x] (GRAFT-0159) Deterministic trace compaction as a profile and as fallback when the summary fails (forgecode P1; ADR 0012; needs long real-model evals)
 - [ ] `run --rubric FILE` finish-time grader (deepagents A; the open "model-based verifier")
 - [x] (GRAFT-0164) `oxgraft approvals suggest` from approval history, rails excluded (hermes C)
 - [ ] Verify-from-clean-state prompt block when no verify_command (deepagents B; A/B first)
