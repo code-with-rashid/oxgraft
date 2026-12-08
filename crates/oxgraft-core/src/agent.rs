@@ -292,6 +292,7 @@ fn command_prefix(part: &str) -> Option<String> {
         ".",
         "command",
         "builtin",
+        "trap",
         "sudo",
         "doas",
         "su",

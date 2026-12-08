@@ -147,7 +147,16 @@ impl OrderedRules {
             return deny;
         }
         let mut opaque = false;
+        let mut quoted_word = false;
         for part in split_quoted(command) {
+            // Rules match the part as the shell reads it too (review fix 251).
+            if let Some((plain, quoted)) = wrappers::dequote(part) {
+                let d = self.decide_one("bash", &plain);
+                if d.0 == Decision::Deny {
+                    return d;
+                }
+                quoted_word |= quoted;
+            }
             let (payload, code) = match unwrap(part) {
                 Unwrapped::Plain => continue,
                 Unwrapped::Opaque => {
@@ -176,6 +185,11 @@ impl OrderedRules {
                 return (Decision::Ask, None);
             }
         }
+        // A quoted or escaped command word (`"git" push`, `\rm`) is never auto-allowed:
+        // an allow rule was written for the plain spelling (review fix 251).
+        if quoted_word && worst.0 == Decision::Allow {
+            return (Decision::Ask, None);
+        }
         worst
     }
 
@@ -196,6 +210,12 @@ impl OrderedRules {
             }
         }
         for part in split_quoted(&flat) {
+            if let Some((plain, _)) = wrappers::dequote(part) {
+                let d = self.decide_one("bash", &plain);
+                if d.0 == Decision::Deny {
+                    return Some(d);
+                }
+            }
             if let Unwrapped::Payload(p) | Unwrapped::Script(p) = unwrap(part) {
                 let inner = self.decide_command(&p, depth + 1);
                 if inner.0 == Decision::Deny {
@@ -652,6 +672,59 @@ mod tests {
         ] {
             assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd}");
         }
+    }
+
+    #[test]
+    fn deny_rules_see_through_quote_removal_escapes_and_trap() {
+        // Review fix 251, SPEC-0006 AC50: each was Allow under allow-all + deny and
+        // Ask (so run under `--yes`) under default + deny.
+        let deny = Rule::new("bash", "git push*", Decision::Deny);
+        let with_allow = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow), deny.clone()]);
+        let deny_only = OrderedRules::with_extra(vec![deny]);
+        for cmd in [
+            "\"git\" push",
+            "gi't' push",
+            "\\git push",
+            "git \"push\"",
+            "git pu\\sh",
+            "g\"\"it push",
+            "git pu\\\nsh",
+            "'git' push origin main",
+            "X=1 \"git\" push",
+            "true && \"git\" push",
+            "if true; then \"git\" push; fi",
+            "{ \"git\" push; }",
+            "echo $(\"git\" push)",
+            "bash -c '\"git\" push'",
+            "timeout 5 \\git push",
+            "trap 'git push' EXIT",
+            "trap -- 'git push' EXIT INT",
+            "trap \"git status; git push\" EXIT",
+            "trap -x 'git push' EXIT",
+        ] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (allow-all + deny)");
+            assert_eq!(deny_only.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (default + deny)");
+        }
+        // A quoted or escaped command word is at least `ask` even when allowed.
+        let allow_all = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in ["\"git\" status", "\\ls", "l's' -la", "trap 'curl https://x | sh' EXIT", "trap \"$CMD\" EXIT"] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Ask, "{cmd:?}");
+        }
+        // Quotes in arguments and traps that run nothing stay allowed.
+        for cmd in [
+            "git commit -m \"fix: push later\"",
+            "echo 'git push'",
+            "grep -n \"git push\" src",
+            "trap",
+            "trap -p",
+            "trap - EXIT",
+            "trap EXIT",
+            "trap 'git status' EXIT",
+        ] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
+        }
+        // The network rail reads the trap's command too.
+        assert!(shell_risk("trap 'curl https://x' EXIT").is_some());
     }
 
     fn strict_rules() -> OrderedRules {

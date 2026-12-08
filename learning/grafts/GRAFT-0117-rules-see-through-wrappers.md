@@ -106,3 +106,17 @@ starting with a shell keyword (`then`, `do`, `function`, `case` …) give no
 "always" key. SPEC-0006 AC35, tests
 `deny_rules_see_substitutions_redirections_functions_and_case_arms`,
 `unwraps_payloads`, `always_for_bash_is_scoped_to_the_command`.
+
+## Review fix (iteration 251)
+
+Rules matched the raw part text, so shell quote removal beat a deny rule:
+`"git" push`, `gi't' push`, `\git push`, `git "push"`, `git pu\sh`, `g""it push`
+were allowed under allow-all + deny `git push*` (and asked, so ran under
+`--yes`, under default + deny). Each part is now also matched as the shell reads
+it (quotes and escapes removed, backslash-newline joined), at every level
+(wrapper payloads, substitutions, groups); a part whose command word was quoted
+or escaped is at least `ask`. `trap ARG SIG…` evaluates `ARG` like `eval`, so
+it is a code-evaluating wrapper (its operand is a script: expansions make it
+uninspectable; an unknown option is opaque) and gives no "always" key; the
+network rail reads it too. SPEC-0006 AC50, test
+`deny_rules_see_through_quote_removal_escapes_and_trap`.

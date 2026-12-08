@@ -1171,6 +1171,8 @@ fn always_for_web_fetch_is_per_host() {
         "function f if true; then git push; fi; f",
         "if true; then git push; fi",
         "while true; do git push; done",
+        // Review fix 251 (SPEC-0006 AC50): `trap` evaluates its operand like `eval`.
+        "trap reboot EXIT",
     ] {
         assert!(always_keys("bash", keyless).is_empty(), "{keyless}");
     }

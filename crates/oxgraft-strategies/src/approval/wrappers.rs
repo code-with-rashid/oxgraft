@@ -28,6 +28,8 @@ pub enum Unwrapped {
 struct Token {
     start: usize,
     value: String,
+    /// Whether quote removal or a backslash escape changed the word.
+    quoted: bool,
 }
 
 /// Split `s` into shell words honouring quotes and backslashes. `None` when a quote
@@ -41,11 +43,13 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
             continue;
         }
         let mut value = String::new();
+        let mut quoted = false;
         while let Some(&(_, c)) = chars.peek() {
             if c.is_whitespace() {
                 break;
             }
             chars.next();
+            quoted |= matches!(c, '\'' | '"' | '\\');
             match c {
                 '\'' => loop {
                     match chars.next() {
@@ -70,15 +74,27 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
                     }
                 },
                 '\\' => match chars.next() {
+                    // A backslash-newline joins lines (`git pu\<newline>sh` is `git push`).
+                    Some((_, '\n')) => {}
                     Some((_, ch)) => value.push(ch),
                     None => value.push('\\'),
                 },
                 _ => value.push(c),
             }
         }
-        out.push(Token { start, value });
+        out.push(Token { start, value, quoted });
     }
     Some(out)
+}
+
+/// The simple command `part` as the shell reads it: its words with quotes and
+/// escapes removed, joined by single spaces (`"git" push`, `gi't' push`,
+/// `\git push`, `git pu\sh` → `git push`), and whether its command word needed
+/// quote removal (review fix 251). `None` when a quote is left open.
+pub(super) fn dequote(part: &str) -> Option<(String, bool)> {
+    let toks = tokens(part)?;
+    let quoted = toks.first().is_some_and(|t| t.quoted);
+    Some((toks.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" "), quoted))
 }
 
 /// Split a command line into simple commands on `;`, newlines, `&&`, `||`, `|` and a
@@ -594,6 +610,7 @@ pub fn unwrap(part: &str) -> Unwrapped {
     }
     match name.as_str() {
         "env" => unwrap_env(part, &toks),
+        "trap" => unwrap_trap(&toks),
         "eval" => {
             let words: Vec<&str> = toks[1..].iter().map(|t| t.value.as_str()).collect();
             if words.is_empty() { Unwrapped::Plain } else { Unwrapped::Script(words.join(" ")) }
@@ -706,8 +723,28 @@ fn leading_redirections(part: &str, toks: &[Token]) -> usize {
 fn is_wrapper(name: &str) -> bool {
     PREFIXES.iter().any(|(n, _, _)| *n == name)
         || SHELLS.contains(&name)
-        || ["env", "eval", "busybox", "toybox", "coproc", "flock", "script", "su", "cmd", "pwsh", "powershell"]
+        || ["env", "eval", "trap", "busybox", "toybox", "coproc", "flock", "script", "su", "cmd", "pwsh", "powershell"]
             .contains(&name)
+}
+
+/// `trap 'git push' EXIT` evaluates its first operand like `eval` when the signal
+/// arrives (review fix 251). `trap`, `trap -l`/`-p`, `trap - INT`, `trap INT` and
+/// `trap 0 1` (all conditions) run nothing; an unknown option is opaque.
+fn unwrap_trap(toks: &[Token]) -> Unwrapped {
+    let mut i = 1;
+    match toks.get(i).map(|t| t.value.as_str()) {
+        Some("--") => i += 1,
+        Some("-l" | "-p" | "-lp" | "-pl") => return Unwrapped::Plain,
+        Some(v) if v.len() > 1 && v.starts_with('-') => return Unwrapped::Opaque,
+        _ => {}
+    }
+    match toks.get(i) {
+        Some(t) if t.value == "-" || i + 1 == toks.len() || t.value.chars().all(|c| c.is_ascii_digit()) => {
+            Unwrapped::Plain
+        }
+        Some(t) => Unwrapped::Script(t.value.clone()),
+        None => Unwrapped::Plain,
+    }
 }
 
 /// A code-evaluating wrapper's payload is a script.

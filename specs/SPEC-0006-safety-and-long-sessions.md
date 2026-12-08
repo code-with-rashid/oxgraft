@@ -170,3 +170,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
 - **AC43** Ephemeral sessions and subagents archive nothing and are not told
   about `recall`. A fork gets a copy of its source's archive; `prune` deletes
   a session's archive with the session.
+- **AC50** Shell rules match each part as the shell reads it, after quote
+  removal and backslash escapes (`"git" push`, `gi't' push`, `\git push`,
+  `git "push"`, `git pu\sh`), as well as its raw text, so a deny rule can't be
+  beaten by quoting, whatever allow rule matches the line; a part whose command
+  word is quoted or escaped is at least `ask`. `trap ARG SIGNAL…` is read as
+  code-evaluating, like `eval` (`trap 'git push' EXIT` is denied by a deny on
+  `git push*`; an expansion in `ARG` is uninspectable), and gives no "always" key.
