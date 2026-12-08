@@ -1,0 +1,345 @@
+//! Sandbox expansion on denial (GRAFT-0178, SPEC-0006 AC130-AC139), against
+//! the scripted mock provider and a fake `bash` whose "sandbox" refuses writes
+//! outside the writable roots the confinement names.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use oxgraft_core::sandbox_expansion::{Answer as Expand, Grant, Request, Settings};
+use oxgraft_core::{Agent, AgentConfig, Answer, Approver, Available, Fixed, Profile, Session, Toolkit};
+use oxgraft_protocol::Event;
+use oxgraft_providers::mock::{Mock, Script};
+use oxgraft_seams::{Action, Confinement, SandboxDenial, Tool, ToolContext, ToolOutput};
+use serde_json::{Value, json};
+
+/// A workspace and, beside it, a directory outside it (`outside`).
+struct Dirs(PathBuf);
+
+impl Dirs {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("oxgraft-expansion-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        Dirs(dir.canonicalize().unwrap())
+    }
+    fn ws(&self) -> PathBuf {
+        self.0.join("ws")
+    }
+    fn outside(&self) -> PathBuf {
+        self.0.join("outside")
+    }
+    fn settings(&self) -> Settings {
+        Settings { home: Some(self.0.join("home")), protected: Vec::new() }
+    }
+}
+
+impl Drop for Dirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `bash` whose command `touch PATH` succeeds only when the confinement makes
+/// PATH's directory writable; otherwise it fails as a sandbox refusal does.
+/// Records the writable roots of every run.
+struct FakeBash(std::sync::Arc<Mutex<Vec<Vec<String>>>>);
+
+impl Tool for FakeBash {
+    fn spec(&self, _: &dyn oxgraft_seams::EditFormat) -> oxgraft_seams::ToolSpec {
+        oxgraft_seams::ToolSpec {
+            name: "bash".into(),
+            description: "run".into(),
+            input_schema: json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+        }
+    }
+    fn action(&self, input: &Value) -> Action {
+        Action { tool: "bash".into(), resource: input["command"].as_str().unwrap_or_default().into() }
+    }
+    fn run(&self, input: &Value, ctx: &ToolContext<'_>) -> ToolOutput {
+        let command = input["command"].as_str().unwrap_or_default();
+        let target = command.strip_prefix("touch ").unwrap_or_default();
+        let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![command.into()] };
+        let writable = match ctx.sandbox.confinement(&probe) {
+            Confinement::Restricted { writable, .. } => writable,
+            Confinement::None => vec!["/".into()],
+        };
+        self.0.lock().unwrap().push(writable.clone());
+        if writable.iter().any(|w| Path::new(target).starts_with(w)) {
+            std::fs::write(target, "").unwrap();
+            return ToolOutput::ok("exit code: 0");
+        }
+        let mut out = ToolOutput::ok(format!(
+            "exit code: 1\n--- stderr ---\ntouch: cannot touch '{target}': Read-only file system\n"
+        ));
+        out.sandbox_denial = Some(SandboxDenial { paths: vec![target.into()], hosts: Vec::new() });
+        out
+    }
+}
+
+/// A person at the prompt: answers calls with `calls` in order (then yes) and
+/// expansions with `expansions` in order (then no), recording expansion requests.
+struct Person {
+    calls: Mutex<Vec<Answer>>,
+    expansions: Mutex<Vec<Expand>>,
+    asked: Mutex<Vec<Request>>,
+    call_prompts: Mutex<usize>,
+}
+
+impl Person {
+    fn new(calls: Vec<Answer>, expansions: Vec<Expand>) -> Self {
+        Self {
+            calls: Mutex::new(calls),
+            expansions: Mutex::new(expansions),
+            asked: Mutex::new(Vec::new()),
+            call_prompts: Mutex::new(0),
+        }
+    }
+}
+
+impl Approver for Person {
+    fn is_person(&self) -> bool {
+        true
+    }
+    fn approve(&self, _: &str, _: &Action, _: &Value) -> Answer {
+        *self.call_prompts.lock().unwrap() += 1;
+        let mut calls = self.calls.lock().unwrap();
+        if calls.is_empty() { Answer::Yes } else { calls.remove(0) }
+    }
+    fn approve_expansion(&self, request: &Request) -> Expand {
+        self.asked.lock().unwrap().push(request.clone());
+        let mut e = self.expansions.lock().unwrap();
+        if e.is_empty() { Expand::No } else { e.remove(0) }
+    }
+}
+
+fn toolkit(approval: &str) -> Toolkit {
+    let profile = Profile::from_toml(&format!(
+        "name = \"test\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \"pinned_then_in_order\"\n\
+         approval = \"{approval}\"\nsandbox = \"workspace_write\"\n"
+    ))
+    .unwrap();
+    let available = Available {
+        edit_formats: oxgraft_strategies::edit_formats(),
+        contexts: oxgraft_strategies::contexts(),
+        approvals: oxgraft_strategies::approvals(),
+        sandboxes: oxgraft_strategies::sandboxes(),
+    };
+    Toolkit::assemble(profile, available).unwrap()
+}
+
+struct Run {
+    events: Vec<Event>,
+    results: Vec<(bool, String)>,
+    writable: Vec<Vec<String>>,
+}
+
+/// Run `commands` (one `bash` call per turn) in `session` with `approver`.
+fn run(
+    d: &Dirs,
+    approval: &str,
+    approver: &dyn Approver,
+    expansion: bool,
+    session: &mut Session,
+    commands: &[String],
+) -> Run {
+    let mut turns: Vec<Value> =
+        commands.iter().map(|c| json!({"tool_calls": [{"name": "bash", "input": {"command": c}}]})).collect();
+    turns.push(json!({"text": "done"}));
+    let script: Script = serde_json::from_value(json!({ "turns": turns })).unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit(approval);
+    let mut config = AgentConfig::new("mock", d.ws());
+    config.max_turns = 10;
+    config.checkpoints = false;
+    if expansion {
+        config.sandbox_expansion = Some(d.settings());
+    }
+    let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let tools: Vec<Box<dyn Tool>> = vec![Box::new(FakeBash(seen.clone()))];
+    let mut agent = Agent::new(&toolkit, &provider, tools, approver, config);
+    agent.sleep = |_| {};
+    let mut events = Vec::new();
+    agent.run(session, "do it", &mut |e| events.push(e.clone()));
+    let results = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { ok, output, .. } => Some((*ok, output.clone())),
+            _ => None,
+        })
+        .collect();
+    let writable = seen.lock().unwrap().clone();
+    Run { events, results, writable }
+}
+
+/// The `expansion` field of approval events: (kind, decision or "", decided_by, expansion).
+fn expansion_events(events: &[Event]) -> Vec<(String, String, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalRequested { expansion: Some(x), .. } => {
+                Some(("requested".to_string(), String::new(), x.clone()))
+            }
+            Event::ApprovalResolved { decision, decided_by, expansion: Some(x), .. } => {
+                Some((decision.clone(), decided_by.clone().unwrap_or_default(), x.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn touch(dir: &Path, name: &str) -> String {
+    format!("touch {}", dir.join(name).display())
+}
+
+// SPEC-0006 AC130, AC131, AC133, AC135: a refused write is offered as exactly
+// its directory, a person's "yes" re-runs that one command with it writable,
+// the events say who decided and what was expanded, and the next command
+// runs with the sandbox as it was.
+#[test]
+fn a_person_can_rerun_one_command_with_the_denied_path_writable() {
+    let d = Dirs::new("once");
+    let person = Person::new(vec![], vec![Expand::Once]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let cmds = [touch(&d.outside(), "a"), touch(&d.outside(), "b")];
+    let r = run(&d, "allow_all", &person, true, &mut session, &cmds);
+    let dir = d.outside().display().to_string();
+    let asked = person.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "asked again for the second command: once means once");
+    assert_eq!(asked[0].grant, Grant::Write(d.outside()));
+    assert_eq!(asked[0].denied, d.outside().join("a").display().to_string());
+    assert_eq!(asked[0].command, cmds[0]);
+    assert!(d.outside().join("a").exists() && !d.outside().join("b").exists());
+    // Original run, the re-run with the grant, the next command without it.
+    assert_eq!(r.writable, vec![vec![], vec![dir.clone()], Vec::<String>::new()]);
+    assert!(r.results[0].0, "{:?}", r.results);
+    assert!(r.results[0].1.contains("for this command only") && r.results[0].1.contains("exit code: 0"));
+    assert!(r.results[1].1.contains("the user declined"), "{:?}", r.results[1]);
+    let want = format!("write {dir}");
+    assert_eq!(
+        expansion_events(&r.events),
+        vec![
+            ("requested".into(), String::new(), want.clone()),
+            ("allow".into(), "user".into(), want.clone()),
+            ("requested".into(), String::new(), want.clone()),
+            ("ask_declined".into(), "user".into(), want),
+        ]
+    );
+    assert!(session.sandbox_grants.is_empty());
+}
+
+// SPEC-0006 AC136: "always for this session" keeps the path writable for the
+// session's later commands without asking, and ends with the session: a new
+// session and a reloaded one start without it.
+#[test]
+fn a_session_grant_lasts_until_the_session_ends() {
+    let d = Dirs::new("session");
+    let person = Person::new(vec![], vec![Expand::Session]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    let cmds = [touch(&d.outside(), "a"), touch(&d.outside(), "b")];
+    let r = run(&d, "allow_all", &person, true, &mut session, &cmds);
+    let dir = d.outside().display().to_string();
+    assert_eq!(person.asked.lock().unwrap().len(), 1);
+    assert!(d.outside().join("a").exists() && d.outside().join("b").exists());
+    assert_eq!(r.writable, vec![vec![], vec![dir.clone()], vec![dir.clone()]]);
+    assert!(r.results[0].1.contains("for the rest of this session"), "{:?}", r.results[0]);
+    assert_eq!(session.sandbox_grants.writable, vec![dir.clone()]);
+
+    // A later run of the same session keeps it.
+    let r = run(&d, "allow_all", &person, true, &mut session, &[touch(&d.outside(), "c")]);
+    assert_eq!(r.writable, vec![vec![dir.clone()]]);
+    assert!(d.outside().join("c").exists());
+
+    // Never saved: the reloaded session (resume) has no grant; nor has a new one (/clear).
+    let saved = Session::load(&d.ws(), &session.id).unwrap();
+    assert!(saved.sandbox_grants.is_empty());
+    assert!(!std::fs::read_to_string(session.path()).unwrap().contains("sandbox_grants"));
+    let mut fresh = Session::new("mock", "test", &d.ws());
+    fresh.ephemeral = true;
+    let r = run(&d, "allow_all", &person, true, &mut fresh, &[touch(&d.outside(), "d")]);
+    assert_eq!(r.writable, vec![Vec::<String>::new()]);
+    assert!(!d.outside().join("d").exists());
+    assert_eq!(person.asked.lock().unwrap().len(), 2, "asked again in the new session");
+}
+
+// SPEC-0006 AC133: `--yes` (a fixed answer, not a person) never approves an
+// expansion: it is declined without asking and reported, decided by policy.
+#[test]
+fn fixed_answers_never_approve_an_expansion() {
+    let d = Dirs::new("yes");
+    for answer in [Answer::Yes, Answer::Always] {
+        let approver = Fixed(answer);
+        let mut session = Session::new("mock", "test", &d.ws());
+        session.ephemeral = true;
+        let r = run(&d, "ordered_rules", &approver, true, &mut session, &[touch(&d.outside(), "a")]);
+        assert_eq!(r.writable.len(), 1, "not re-run");
+        assert!(!d.outside().join("a").exists());
+        assert!(r.results[0].1.contains("--yes never approves it"), "{:?}", r.results);
+        assert_eq!(
+            expansion_events(&r.events),
+            vec![("deny".into(), "policy".into(), format!("write {}", d.outside().display()))]
+        );
+        assert!(session.sandbox_grants.is_empty());
+    }
+}
+
+// SPEC-0006 AC132: protected and over-broad paths are refused with a reason
+// before anyone is asked.
+#[test]
+fn unsafe_expansions_are_refused_without_asking() {
+    let d = Dirs::new("refused");
+    std::fs::create_dir_all(d.outside().join(".git")).unwrap();
+    let person = Person::new(vec![], vec![Expand::Session]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let home = d.0.join("home");
+    let cmds = [touch(&d.outside().join(".git"), "config"), touch(&home, "x"), "touch /etc/x".to_string()];
+    let r = run(&d, "allow_all", &person, true, &mut session, &cmds);
+    assert!(person.asked.lock().unwrap().is_empty());
+    assert_eq!(r.writable.len(), 3, "nothing re-run");
+    assert!(r.results[0].1.contains("protected path"), "{:?}", r.results[0]);
+    assert!(r.results[1].1.contains("home directory"), "{:?}", r.results[1]);
+    assert!(r.results[2].1.contains("top-level"), "{:?}", r.results[2]);
+    let events = expansion_events(&r.events);
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|(decision, by, _)| decision == "deny" && by == "policy"), "{events:?}");
+}
+
+// SPEC-0006 AC134: the re-run goes through every approval rule again: with a
+// policy that asks about commands, the user is asked about the command again
+// and can decline it, and then nothing is re-run.
+#[test]
+fn the_rerun_is_approved_again() {
+    let d = Dirs::new("again");
+    let person = Person::new(vec![Answer::Yes, Answer::No], vec![Expand::Once]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let r = run(&d, "ordered_rules", &person, true, &mut session, &[touch(&d.outside(), "a")]);
+    assert_eq!(*person.call_prompts.lock().unwrap(), 2, "asked about the command, then about its re-run");
+    assert_eq!(r.writable.len(), 1, "the declined re-run never ran");
+    assert!(!d.outside().join("a").exists());
+    assert!(!r.results[0].0 && r.results[0].1.contains("The user declined"), "{:?}", r.results);
+
+    // Asked and allowed: it runs.
+    let person = Person::new(vec![Answer::Yes, Answer::Yes], vec![Expand::Once]);
+    let r = run(&d, "ordered_rules", &person, true, &mut session, &[touch(&d.outside(), "b")]);
+    assert_eq!(*person.call_prompts.lock().unwrap(), 2);
+    assert!(d.outside().join("b").exists(), "{:?}", r.results);
+}
+
+// SPEC-0006 AC130: off by default: a refusal is reported as before, and no one is asked.
+#[test]
+fn off_by_default() {
+    assert!(AgentConfig::new("mock", PathBuf::from(".")).sandbox_expansion.is_none());
+    let d = Dirs::new("off");
+    let person = Person::new(vec![], vec![Expand::Session]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let r = run(&d, "allow_all", &person, false, &mut session, &[touch(&d.outside(), "a")]);
+    assert!(person.asked.lock().unwrap().is_empty());
+    assert_eq!(r.writable.len(), 1);
+    assert!(expansion_events(&r.events).is_empty());
+    assert!(!r.results[0].1.contains("[note"), "{:?}", r.results);
+}

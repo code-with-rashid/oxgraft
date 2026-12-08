@@ -45,11 +45,28 @@ pub trait Approver {
     fn is_person(&self) -> bool {
         false
     }
+    /// Whether to re-run a command the sandbox refused with the sandbox
+    /// expanded by `request.grant` (GRAFT-0178). Only asked when
+    /// [`Approver::is_person`] is true; the additive default declines, so no
+    /// fixed rule (`--yes`, `--yes-risky`) ever approves an expansion.
+    fn approve_expansion(&self, _request: &crate::sandbox_expansion::Request) -> crate::sandbox_expansion::Answer {
+        crate::sandbox_expansion::Answer::No
+    }
 }
 
 /// An `approval_resolved` event naming who decided (GRAFT-0158).
 fn resolved(id: &str, decision: &str, by: &str) -> Event {
-    Event::ApprovalResolved { id: id.into(), decision: decision.into(), decided_by: Some(by.into()) }
+    Event::ApprovalResolved { id: id.into(), decision: decision.into(), decided_by: Some(by.into()), expansion: None }
+}
+
+/// An `approval_resolved` event about a sandbox expansion (GRAFT-0178).
+fn resolved_expansion(id: &str, decision: &str, by: &str, expansion: &str) -> Event {
+    Event::ApprovalResolved {
+        id: id.into(),
+        decision: decision.into(),
+        decided_by: Some(by.into()),
+        expansion: Some(expansion.into()),
+    }
 }
 
 /// Headless approver: answers every `ask` the same way.
@@ -151,6 +168,12 @@ pub struct AgentConfig {
     /// subagents). Its changes are kept there, never merged automatically.
     /// Off by default (trial).
     pub writing_subagents: bool,
+    /// When a sandboxed `bash` command fails because the sandbox refused a
+    /// write or a host, offer the user to re-run it with the sandbox expanded
+    /// by exactly that path or host, once or for the session (GRAFT-0178,
+    /// after Gemini CLI). Only a person can approve. `None`: off (the default;
+    /// trial).
+    pub sandbox_expansion: Option<crate::sandbox_expansion::Settings>,
 }
 
 impl AgentConfig {
@@ -187,6 +210,7 @@ impl AgentConfig {
             memory: None,
             parallel_reads: false,
             writing_subagents: false,
+            sandbox_expansion: None,
         }
     }
 
@@ -2259,10 +2283,119 @@ impl<'a> Agent<'a> {
                 } else {
                     input
                 };
-                let ran = run_tool(ready.tool, name, input, ready.file.as_deref(), &self.tool_env(session));
-                self.complete_call(session, state, name, ready, ran, emit)
+                let expanding = self.expansion_applies(state, name);
+                let env = self.tool_env(session);
+                let widened;
+                let env = if expanding && !session.sandbox_grants.is_empty() {
+                    widened = crate::sandbox_expansion::Expanded::new(env.sandbox, session.sandbox_grants.clone());
+                    ToolEnv { sandbox: &widened, ..env }
+                } else {
+                    env
+                };
+                let ran = run_tool(ready.tool, name, input, ready.file.as_deref(), &env);
+                let output = self.complete_call(session, state, name, ready, ran, emit);
+                if expanding && output.sandbox_denial.as_ref().is_some_and(|d| !d.is_empty()) {
+                    return self.offer_expansion(session, state, id, name, input, output, emit);
+                }
+                output
             }
         }
+    }
+
+    /// Whether sandbox expansion (GRAFT-0178) applies to this call: the trial
+    /// is on and the call is the top-level agent's own `bash` (never a
+    /// subagent's, whose sandbox is its worktree).
+    fn expansion_applies(&self, state: &RunState, name: &str) -> bool {
+        self.config.sandbox_expansion.is_some() && state.depth == 0 && !state.writer && name == "bash"
+    }
+
+    /// GRAFT-0178 (SPEC-0006 AC130-AC139): `first` failed because the sandbox
+    /// refused a path or host. Check what was refused; when an expansion may
+    /// be offered and a person answers prompts, ask whether to re-run the
+    /// command with the sandbox expanded by exactly that, once or for the
+    /// session. The re-run goes through every check again. Without a yes,
+    /// `first` stands, with a note saying why nothing was expanded.
+    #[allow(clippy::too_many_arguments)]
+    fn offer_expansion(
+        &self,
+        session: &mut Session,
+        state: &mut RunState,
+        id: &str,
+        name: &str,
+        input: &Value,
+        mut first: ToolOutput,
+        emit: &mut dyn FnMut(&Event),
+    ) -> ToolOutput {
+        use crate::sandbox_expansion::{Answer as Expand, Expanded, Request, pick};
+        use oxgraft_seams::Sandbox as _;
+        let Some(settings) = &self.config.sandbox_expansion else { return first };
+        let Some(denial) = first.sandbox_denial.take() else { return first };
+        let command = input.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
+        let base = Expanded::new(self.toolkit.sandbox.as_ref(), session.sandbox_grants.clone());
+        let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![command.clone()] };
+        let (offer, refused) = pick(&denial, &self.config.workspace, &base.confinement(&probe), settings);
+        for (entry, why) in &refused {
+            emit(&resolved_expansion(id, "deny", "policy", entry));
+            first.content.push_str(&format!(
+                "[note: the sandbox can't be expanded for `{entry}`: {why}. Don't retry; tell the user what \
+                 needs to run outside the sandbox.]\n"
+            ));
+        }
+        let Some((denied, grant)) = offer else { return first };
+        let described = grant.describe();
+        if !self.approver.is_person() {
+            emit(&resolved_expansion(id, "deny", "policy", &described));
+            first.content.push_str(&format!(
+                "[note: re-running this command with the sandbox expanded ({described}) needs a person's yes at \
+                 the approval prompt, and no one is answering prompts here (--yes never approves it). Don't retry; \
+                 tell the user what needs this access.]\n"
+            ));
+            return first;
+        }
+        emit(&Event::ApprovalRequested {
+            id: id.into(),
+            tool: name.into(),
+            resource: command.clone(),
+            risk: None,
+            expansion: Some(described.clone()),
+        });
+        let request = Request { command, denied: denied.clone(), grant: grant.clone() };
+        let scope = match self.approver.approve_expansion(&request) {
+            Expand::No => {
+                emit(&resolved_expansion(id, "ask_declined", "user", &described));
+                first.content.push_str(&format!(
+                    "[note: the user declined re-running this command with the sandbox expanded ({described}). \
+                     Don't retry it; choose another approach or explain what you need.]\n"
+                ));
+                return first;
+            }
+            Expand::Once => "for this command only",
+            Expand::Session => {
+                session.sandbox_grants.add(&grant);
+                "for the rest of this session"
+            }
+        };
+        emit(&resolved_expansion(id, "allow", "user", &described));
+        let mut grants = session.sandbox_grants.clone();
+        grants.add(&grant);
+        let note = format!(
+            "[The sandbox refused `{denied}`. The user allowed re-running the command with the sandbox expanded \
+             ({described}) {scope}. Result of the re-run:]\n"
+        );
+        // Every check again: loop guard, hooks, rules, risk rails, prompts.
+        let mut output = match self.prepare_call(session, state, id, name, input, emit) {
+            Prepared::Done(output) => output,
+            Prepared::Run(ready) => {
+                let widened = Expanded::new(self.toolkit.sandbox.as_ref(), grants);
+                let env = ToolEnv { sandbox: &widened, ..self.tool_env(session) };
+                let ran = run_tool(ready.tool, name, input, ready.file.as_deref(), &env);
+                self.complete_call(session, state, name, ready, ran, emit)
+            }
+        };
+        // One expansion per call: a second refusal is reported, not offered.
+        output.sandbox_denial = None;
+        output.content = format!("{note}{}", output.content);
+        output
     }
 
     /// Run a batch of parallel-eligible calls (GRAFT-0173, after Claude Code's
@@ -2599,6 +2732,7 @@ impl<'a> Agent<'a> {
                     tool: name.into(),
                     resource: action.resource.clone(),
                     risk: fresh.clone(),
+                    expansion: None,
                 });
                 // Bind the approval to what the user was shown (GRAFT-0148, after Kilo Code):
                 // a file that appears, disappears, is replaced or is re-pointed by a

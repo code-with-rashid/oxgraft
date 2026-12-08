@@ -19,7 +19,7 @@ pub use model::{
     Block, Completion, CompletionRequest, ErrorKind, Message, Provider, ProviderError, Role, StopReason, ToolSpec,
     Usage,
 };
-pub use tool::{FileSnapshot, Tool, ToolContext, ToolErrorKind, ToolOutput};
+pub use tool::{FileSnapshot, SandboxDenial, Tool, ToolContext, ToolErrorKind, ToolOutput};
 
 /// A capability axis on which harnesses differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]

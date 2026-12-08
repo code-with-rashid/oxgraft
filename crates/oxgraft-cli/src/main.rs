@@ -982,6 +982,12 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.verify_prompt = cfg.verify_prompt;
     config.parallel_reads = cfg.parallel_reads;
     config.writing_subagents = cfg.writing_subagents;
+    // GRAFT-0178: the user config directory is never made writable either.
+    if cfg.sandbox_expansion {
+        let mut settings = oxgraft_core::sandbox_expansion::Settings::for_current_user();
+        settings.protected.extend(config::user_config_path().and_then(|p| p.parent().map(Path::to_path_buf)));
+        config.sandbox_expansion = Some(settings);
+    }
     // SPEC-0003 AC72: writing subagents need an OS sandbox; say so at start.
     if cfg.writing_subagents
         && let Some(why) = oxgraft_core::worktree::sandbox_refusal(toolkit.sandbox.as_ref(), &ws)
@@ -1476,6 +1482,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "verify_prompt", cfg.verify_prompt),
         format!("{:<20} {}", "parallel_reads", cfg.parallel_reads),
         format!("{:<20} {}", "writing_subagents", cfg.writing_subagents),
+        format!("{:<20} {}", "sandbox_expansion", cfg.sandbox_expansion),
         format!("{:<20} {}", "recall", cfg.recall),
         format!(
             "{:<20} {}",
@@ -2268,9 +2275,54 @@ impl Approver for Unattended {
 
 struct TerminalApprover;
 
+/// The sandbox expansion prompt (GRAFT-0178): what was refused, exactly what
+/// would be allowed (escaped like every prompt), and the scope.
+fn expansion_prompt(request: &oxgraft_core::sandbox_expansion::Request) -> (String, String) {
+    use oxgraft_core::sandbox_expansion::Grant;
+    let what = match &request.grant {
+        Grant::Write(path) => format!("write access to {}", render::escape_for_display(&path.to_string_lossy())),
+        Grant::Host(host) if host.contains(':') => {
+            format!("network access to {} through the sandbox proxy", render::escape_for_display(host))
+        }
+        Grant::Host(host) => format!(
+            "network access to {} through the sandbox proxy (HTTPS on port 443, plain HTTP on any port)",
+            render::escape_for_display(host)
+        ),
+    };
+    let header = format!(
+        "  ! the sandbox refused {} for: {}",
+        render::escape_for_display(&request.denied),
+        printable(&request.command)
+    );
+    (header, what)
+}
+
 impl Approver for TerminalApprover {
     fn is_person(&self) -> bool {
         true
+    }
+
+    fn approve_expansion(
+        &self,
+        request: &oxgraft_core::sandbox_expansion::Request,
+    ) -> oxgraft_core::sandbox_expansion::Answer {
+        use oxgraft_core::sandbox_expansion::Answer as Expand;
+        let (header, what) = expansion_prompt(request);
+        eprintln!("{header}");
+        loop {
+            eprint!("  re-run it with {what}? [y]es, this command only / [a]lways for this session / [n]o: ");
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            if std::io::stdin().lock().read_line(&mut answer).unwrap_or(0) == 0 {
+                return Expand::No;
+            }
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => return Expand::Once,
+                "a" | "always" => return Expand::Session,
+                "n" | "no" | "" => return Expand::No,
+                _ => continue,
+            }
+        }
     }
 
     fn approve(&self, tool: &str, action: &Action, input: &Value) -> Answer {
@@ -2719,5 +2771,29 @@ mod diagnostics_gate_tests {
         assert!(!edit_gate("src/a.rs"));
         gate.set(toolkit(mode_rules("full-auto").unwrap()));
         assert!(edit_gate("src/a.rs"));
+    }
+}
+
+#[cfg(test)]
+mod expansion_prompt_tests {
+    use super::*;
+    use oxgraft_core::sandbox_expansion::{Grant, Request};
+
+    // SPEC-0006 AC135 (GRAFT-0178): the prompt names exactly the path or
+    // host:port to allow, with control, bidi and invisible characters escaped.
+    #[test]
+    fn the_expansion_prompt_shows_exactly_what_is_allowed_escaped() {
+        let request = Request {
+            command: "touch '/opt/a\u{202e}b/x'\nrm -rf ~".into(),
+            denied: "/opt/a\u{202e}b/x".into(),
+            grant: Grant::Write(PathBuf::from("/opt/a\u{202e}b")),
+        };
+        let (header, what) = expansion_prompt(&request);
+        assert_eq!(what, "write access to /opt/a\\u{202e}b");
+        assert!(header.contains("refused /opt/a\\u{202e}b/x") && header.contains("\\x0arm -rf ~"), "{header}");
+        assert!(!header.contains('\u{202e}') && !header.contains('\n'));
+        let host = |h: &str| expansion_prompt(&Request { grant: Grant::Host(h.into()), ..request.clone() }).1;
+        assert_eq!(host("registry.corp:8443"), "network access to registry.corp:8443 through the sandbox proxy");
+        assert!(host("pypi.org").contains("pypi.org through the sandbox proxy (HTTPS on port 443"));
     }
 }

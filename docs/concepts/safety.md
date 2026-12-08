@@ -241,6 +241,47 @@ that `.git` is read-only, whether there is network and which hosts the proxy
 lets through), so it reports a command that needs to run outside the sandbox
 instead of retrying it.
 
+### Expanding the sandbox for one command (trial)
+
+With `sandbox_expansion = true` (user config, or a trusted workspace; off by
+default), a sandboxed `bash` command that fails because the sandbox refused a
+write outside the writable roots, or a host the network refused, gets one more
+question in an interactive session:
+
+```text
+  ! the sandbox refused /home/me/.cache/pip/x.whl for: pip install requests
+  re-run it with write access to /home/me/.cache/pip? [y]es, this command only / [a]lways for this session / [n]o:
+```
+
+- It names exactly what would be allowed: the refused path if it exists (a
+  directory or one file), otherwise the directory it would be created in; or
+  the refused `host` / `host:port`, reached through the network proxy above.
+  Control, bidi and invisible characters are escaped as in every prompt.
+- `y` re-runs that one command with the sandbox expanded; `a` also keeps the
+  expansion for the rest of the session (not saved: `/clear`, a new run or a
+  resumed session starts without it); `n` leaves the failure as it was.
+- The re-run goes through every check again (rules, hooks, risk rails, and
+  the command's own approval prompt when its rule asks).
+- Only a person can say yes. `--yes`, `--yes-risky` and headless runs never
+  expand the sandbox: the result says what was refused and that no one could
+  approve it.
+- Some paths are refused before anyone is asked, with the reason in the
+  result: a path with `.git`, `.oxgraft`, `.agents`, `.claude`, `.codex`,
+  `.gemini`, `.aws`, `.ssh`, `.gnupg`, `.github/workflows`, `AGENTS.md`,
+  `CLAUDE.md`, `GEMINI.md` or `.mcp.json` among its parts; `/`, top-level directories
+  (`/etc`, `/usr`, …) and `/proc`, `/sys`, `/dev`; your home directory and
+  anything holding it or the workspace; paths inside the workspace (what is
+  read-only there is protected on purpose); shell startup files, git and
+  Oxgraft config, `~/.local/bin` and `~/.cargo/bin` and anything holding them;
+  paths that are already writable. Hosts must be names (no IP addresses,
+  `localhost` or metadata names) and not already allowed.
+- The refused path or host is read from the command's own error output, so a
+  command can choose what it names: read the prompt. Only `bash` calls of the
+  main agent are offered (not subagents), and only one expansion per call.
+
+Approval events carry an `expansion` field (`write <path>` or
+`network <host>`) for these questions; see [headless](../headless.md).
+
 ## Limits worth knowing
 
 - Checkpoints undo file changes, not side effects outside the workspace

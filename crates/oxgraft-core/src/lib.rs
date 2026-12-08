@@ -15,6 +15,7 @@ pub mod prompt;
 pub mod restrictions;
 pub mod retry;
 pub mod rubric;
+pub mod sandbox_expansion;
 pub mod schema;
 pub mod secrets;
 pub mod session;

@@ -473,3 +473,57 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   command) never inherits them, and inside the sandbox only stdio is open.
   When the shell isn't trusted (GRAFT-0134 rules) or `/proc/<pid>/fd` doesn't
   lead to the descriptor, the sandbox is refused.
+- **AC130** (GRAFT-0178, trial) `sandbox_expansion` is off by default and
+  only the user config or a trusted workspace can turn it on. Off, a
+  sandbox refusal is reported exactly as before and no one is asked.
+- **AC131** On, a sandboxed `bash` call of the main agent that failed because
+  the sandbox refused a write or a host offers one expansion: the refused
+  path if it exists (a directory or one file), else the existing directory it
+  would be created in; or the refused `host` / `host:port` in
+  `sandbox_network` entry form, let through the egress proxy. Paths come
+  first; at most four refused entries are looked at; subagents' calls are
+  never offered one.
+- **AC132** Refused before anyone is asked, each with the reason in the
+  result and an `approval_resolved` (`deny`, `decided_by: "policy"`,
+  `expansion` naming the entry): a relative path; a path (as given or as it
+  resolves) with a protected name among its parts (`.git`, `.oxgraft`,
+  `.agents`, `.claude`, `.codex`, `.gemini`, `.aws`, `.ssh`, `.gnupg`,
+  `.github/workflows`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`);
+  `/` and top-level directories; `/proc`, `/sys`, `/dev`; anything inside the
+  workspace or holding it; the home directory or anything holding it; shell
+  startup files, git and Oxgraft config, `~/.local/bin`, `~/.cargo/bin` and
+  the user config directory, or anything holding them; a path already
+  writable; a path whose directory doesn't exist. Hosts: IP addresses,
+  `localhost`, metadata names, wildcards, invalid names or ports, hosts
+  already allowed, or a sandbox with full network.
+- **AC133** Only a person approves: when the approver isn't a person
+  (`--yes`, `--yes-risky`, a fixed answer, headless runs) the expansion is
+  declined without asking, with an `approval_resolved` (`deny`, `policy`,
+  `expansion`) and a note in the result saying no one could approve it.
+- **AC134** On a yes the same call is checked again from the start (loop
+  guard, pre_tool hooks, rules, risk rails, and the approval prompt when its
+  decision is `ask`) and, if allowed, runs once with the sandbox's writable
+  roots or proxied hosts extended by exactly the grant. Its result starts
+  with a note naming what was refused, what was allowed and for how long. A
+  refusal in the re-run is reported, not offered again.
+- **AC135** The question is an `approval_requested` with `expansion` set
+  (`write <absolute path>` or `network <host[:port]>`), answered by an
+  `approval_resolved` with the same `expansion` (`allow` or `ask_declined`,
+  `decided_by: "user"`). The terminal prompt names the refused entry, the
+  command and exactly what would be allowed, with control, bidi and
+  invisible characters escaped, and offers yes (this command only), always
+  for this session, or no.
+- **AC136** "Always for this session" keeps the grant for every later `bash`
+  call of the session without asking. It is never saved: a resumed or forked
+  session, `/clear` and a new run start without it.
+- **AC137** The `bash` tool reports what the sandbox refused a failed command
+  to core (`ToolOutput::sandbox_denial`, ADR 0015), never to the model: the
+  absolute paths on stderr lines saying "Read-only file system" or
+  "Operation not permitted" (not "Permission denied"), the proxy's refused
+  hosts, and, with no proxy and no network, the host in curl's "Could not
+  resolve host" or Node's "getaddrinfo ENOTFOUND"; only valid entries.
+- **AC138** The `approval_requested` and `approval_resolved` events gain the
+  optional `expansion` field (protocol 1, append-only); events without it
+  are unchanged.
+- **AC139** A workspace that isn't trusted can't set `sandbox_expansion`; it
+  is ignored with a warning naming it.

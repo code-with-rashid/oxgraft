@@ -77,6 +77,10 @@ pub struct Session {
     /// fix). Empty in sessions saved before it existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_by_hand: Vec<String>,
+    /// Sandbox expansions the user allowed "for this session" (GRAFT-0178).
+    /// Never saved: a resumed or forked session starts without them.
+    #[serde(skip)]
+    pub sandbox_grants: crate::sandbox_expansion::Grants,
 }
 
 fn now_ms() -> u64 {
@@ -171,6 +175,7 @@ impl Session {
             pinned_prompt: None,
             shown_instructions: None,
             approved_by_hand: Vec::new(),
+            sandbox_grants: Default::default(),
             run_start: None,
             ephemeral: false,
         }

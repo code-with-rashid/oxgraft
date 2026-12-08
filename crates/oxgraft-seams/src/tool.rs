@@ -16,20 +16,42 @@ pub struct ToolOutput {
     /// Why the call failed, when the failure has a known kind (ADR 0010). Not
     /// shown to the model; reported in the `tool_result` event.
     pub error_kind: Option<ToolErrorKind>,
+    /// What the OS sandbox refused a shell command (ADR 0015, GRAFT-0178), as
+    /// the tool observed it. Not shown to the model; core may offer the user to
+    /// re-run the command with the sandbox expanded by one of these. Unchecked:
+    /// core validates every entry before offering it.
+    pub sandbox_denial: Option<SandboxDenial>,
+}
+
+/// Writes and hosts an OS sandbox refused one shell command (ADR 0015).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxDenial {
+    /// Absolute paths the command could not write because they are outside
+    /// the sandbox's writable roots, in the order seen.
+    pub paths: Vec<String>,
+    /// Hosts (`host` or `host:port`, in the `sandbox_network` entry form) the
+    /// sandbox's network refused, in the order seen.
+    pub hosts: Vec<String>,
+}
+
+impl SandboxDenial {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.hosts.is_empty()
+    }
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: false, error_kind: None }
+        Self { content: content.into(), is_error: false, error_kind: None, sandbox_denial: None }
     }
 
     pub fn error(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: true, error_kind: None }
+        Self { content: content.into(), is_error: true, error_kind: None, sandbox_denial: None }
     }
 
     /// An error result of a known kind.
     pub fn failed(kind: ToolErrorKind, content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: true, error_kind: Some(kind) }
+        Self { content: content.into(), is_error: true, error_kind: Some(kind), sandbox_denial: None }
     }
 }
 

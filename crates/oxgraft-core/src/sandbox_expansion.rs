@@ -1,0 +1,546 @@
+//! Sandbox expansion on denial (GRAFT-0178, after Gemini CLI's sandbox
+//! expansion; built from its docs only).
+//!
+//! When a sandboxed `bash` command fails because the OS sandbox refused a
+//! write outside the writable roots or a network host, the tool reports what
+//! was refused ([`oxgraft_seams::SandboxDenial`], ADR 0015). With the
+//! `sandbox_expansion` trial on, core checks the first refused path or host
+//! here and, if it is acceptable, asks a person whether to re-run that one
+//! command with the sandbox expanded by exactly that path or host, once or
+//! for the rest of the session. Fail closed: nothing is widened without a
+//! person's yes (`--yes` never approves it), and protected paths, the home
+//! directory, `/` and anything holding the workspace are refused with a
+//! reason before anyone is asked.
+
+use std::path::{Component, Path, PathBuf};
+
+use oxgraft_seams::{Command, Confinement, Sandbox, SandboxDenial, Strategy, StrategyInfo};
+
+/// Most refused entries looked at per command (the command chooses what its
+/// stderr names, so a long list is noise or an attempt to flood the prompt).
+const MAX_CANDIDATES: usize = 4;
+
+/// Names never made writable, wherever they appear in a path: the sandbox's
+/// protected names (GRAFT-0133, `READ_ONLY_DIRS`/`READ_ONLY_FILES` in
+/// `oxgraft-tools`' sandbox.rs, and core's `protected_path`) plus key stores.
+const PROTECTED_NAMES: &[&str] = &[
+    ".git",
+    ".oxgraft",
+    ".agents",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".aws",
+    ".ssh",
+    ".gnupg",
+    ".mcp.json",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+];
+
+/// Paths under these are never made writable: the kernel's and devices'.
+const SYSTEM_DIRS: &[&str] = &["/proc", "/sys", "/dev"];
+
+/// Files and directories under the home directory never made writable, nor
+/// any directory holding them: shell startup files and git and Oxgraft
+/// configuration run code in later sessions.
+const HOME_PROTECTED: &[&str] = &[
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".gitconfig",
+    ".config/git",
+    ".config/oxgraft",
+    ".config/fish",
+    ".local/bin",
+    ".cargo/bin",
+];
+
+/// The `sandbox_expansion` trial's settings (off when `AgentConfig` has none).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// The user's home directory: it and its ancestors are never made
+    /// writable, nor the [`HOME_PROTECTED`] paths under it.
+    pub home: Option<PathBuf>,
+    /// More paths never made writable, nor any directory holding them (the
+    /// CLI adds the user config directory).
+    pub protected: Vec<PathBuf>,
+}
+
+impl Settings {
+    /// Settings for the current user (`$HOME`, else `%USERPROFILE%`).
+    pub fn for_current_user() -> Self {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+        Self { home, protected: Vec::new() }
+    }
+
+    /// Every path never made writable nor held by an expansion.
+    fn never(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self.protected.clone();
+        if let Some(home) = &self.home {
+            out.extend(HOME_PROTECTED.iter().map(|p| home.join(p)));
+        }
+        out.iter().map(|p| canonical_or_lexical(p)).collect()
+    }
+}
+
+/// What one expansion allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Grant {
+    /// Writes to this canonical absolute path (a directory, or one file).
+    Write(PathBuf),
+    /// The egress proxy lets this `host` or `host:port` through.
+    Host(String),
+}
+
+impl Grant {
+    /// The protocol form (`expansion` in approval events): `write <path>` or
+    /// `network <host[:port]>`.
+    pub fn describe(&self) -> String {
+        match self {
+            Grant::Write(p) => format!("write {}", p.display()),
+            Grant::Host(h) => format!("network {h}"),
+        }
+    }
+}
+
+/// An expansion the user is asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The command line to re-run.
+    pub command: String,
+    /// What the sandbox refused, as the command reported it (a path or host).
+    pub denied: String,
+    /// What would be allowed: may be the refused path's directory, when the
+    /// refused path doesn't exist yet.
+    pub grant: Grant,
+}
+
+/// The user's answer to an expansion request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Don't expand; the failed result stands.
+    No,
+    /// Re-run this command once with the expansion.
+    Once,
+    /// Re-run it, and keep the expansion for every command until the session
+    /// ends (not saved: a resumed session starts without it).
+    Session,
+}
+
+/// Expansions allowed for the rest of a session (never saved).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grants {
+    pub writable: Vec<String>,
+    pub hosts: Vec<String>,
+}
+
+impl Grants {
+    pub fn is_empty(&self) -> bool {
+        self.writable.is_empty() && self.hosts.is_empty()
+    }
+
+    pub fn add(&mut self, grant: &Grant) {
+        match grant {
+            Grant::Write(p) => {
+                let p = p.to_string_lossy().to_string();
+                if !self.writable.contains(&p) {
+                    self.writable.push(p);
+                }
+            }
+            Grant::Host(h) => {
+                if !self.hosts.contains(h) {
+                    self.hosts.push(h.clone());
+                }
+            }
+        }
+    }
+}
+
+/// A sandbox widened by `grants`: a `Restricted` confinement gets the extra
+/// writable paths and, without full network, the extra proxied hosts. An
+/// unconfined sandbox stays unconfined. Keeps the inner strategy's identity.
+pub struct Expanded<'a> {
+    inner: &'a dyn Sandbox,
+    grants: Grants,
+}
+
+impl std::fmt::Debug for Expanded<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Expanded").field("inner", &self.inner.info().id).field("grants", &self.grants).finish()
+    }
+}
+
+impl<'a> Expanded<'a> {
+    pub fn new(inner: &'a dyn Sandbox, grants: Grants) -> Self {
+        Self { inner, grants }
+    }
+}
+
+impl Strategy for Expanded<'_> {
+    fn info(&self) -> &StrategyInfo {
+        self.inner.info()
+    }
+}
+
+impl Sandbox for Expanded<'_> {
+    fn confinement(&self, command: &Command) -> Confinement {
+        match self.inner.confinement(command) {
+            Confinement::Restricted { mut writable, network, mut allowed_hosts } => {
+                for w in &self.grants.writable {
+                    if !writable.contains(w) {
+                        writable.push(w.clone());
+                    }
+                }
+                if !network {
+                    for h in &self.grants.hosts {
+                        if !allowed_hosts.contains(h) {
+                            allowed_hosts.push(h.clone());
+                        }
+                    }
+                }
+                Confinement::Restricted { writable, network, allowed_hosts }
+            }
+            Confinement::None => Confinement::None,
+        }
+    }
+}
+
+/// `path` canonicalized, or (when it doesn't exist) with `.` and `..` resolved
+/// lexically.
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    if let Ok(c) = path.canonicalize() {
+        return c;
+    }
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether a path contains one of [`PROTECTED_NAMES`] as a component, or
+/// `.github/workflows`. Case-folded where file systems ignore case.
+fn has_protected_name(path: &Path) -> Option<String> {
+    let fold = cfg!(any(target_os = "macos", windows));
+    let norm = |s: &str| if fold { s.to_lowercase() } else { s.to_string() };
+    let parts: Vec<String> = path.components().map(|c| norm(&c.as_os_str().to_string_lossy())).collect();
+    for name in PROTECTED_NAMES {
+        if parts.iter().any(|p| *p == norm(name)) {
+            return Some((*name).to_string());
+        }
+    }
+    if parts.windows(2).any(|w| w[0] == ".github" && w[1] == "workflows") {
+        return Some(".github/workflows".into());
+    }
+    None
+}
+
+/// The writable path an expansion for a refused `reported` path would add, or
+/// why none may be offered. `writable` are the sandbox's current extra
+/// writable roots.
+pub fn check_path(reported: &str, workspace: &Path, writable: &[String], settings: &Settings) -> Result<Grant, String> {
+    let given = Path::new(reported);
+    if !given.is_absolute() {
+        return Err("not an absolute path".into());
+    }
+    if let Some(name) = has_protected_name(given) {
+        return Err(format!("`{name}` is a protected path (git internals, agent config or keys)"));
+    }
+    // The path itself when it exists (a directory, or one file); otherwise
+    // the directory it would be created in.
+    let target = match given.canonicalize() {
+        Ok(c) => c,
+        Err(_) => match given.parent().map(Path::canonicalize) {
+            Some(Ok(dir)) if dir.is_dir() => dir,
+            _ => return Err("neither the path nor its directory exists".into()),
+        },
+    };
+    if let Some(name) = has_protected_name(&target) {
+        return Err(format!("it resolves into `{name}`, a protected path (git internals, agent config or keys)"));
+    }
+    let depth = target.components().filter(|c| matches!(c, Component::Normal(_))).count();
+    if depth < 2 {
+        return Err(format!("`{}` is the root or a top-level directory", target.display()));
+    }
+    if SYSTEM_DIRS.iter().any(|d| target.starts_with(d)) {
+        return Err("it is a kernel or device path".into());
+    }
+    let ws = canonical_or_lexical(workspace);
+    if target.starts_with(&ws) {
+        return Err(
+            "it is inside the workspace, which is already writable: what the sandbox keeps read-only there is \
+             a protected path (.git, agent config)"
+                .into(),
+        );
+    }
+    if ws.starts_with(&target) {
+        return Err("it holds the workspace, whose .git and agent config must stay read-only".into());
+    }
+    if let Some(home) = &settings.home {
+        let home = canonical_or_lexical(home);
+        if home.starts_with(&target) {
+            return Err("it is the home directory or holds it".into());
+        }
+    }
+    for p in settings.never() {
+        if target.starts_with(&p) || p.starts_with(&target) {
+            return Err(format!("`{}` is protected (it runs code or holds configuration)", p.display()));
+        }
+    }
+    if writable.iter().any(|w| target.starts_with(canonical_or_lexical(Path::new(w)))) {
+        return Err("it is already writable in the sandbox, so the failure has another cause".into());
+    }
+    Ok(Grant::Write(target))
+}
+
+/// The host an expansion for a refused `entry` would add, or why none may be
+/// offered. `allowed` are the hosts the sandbox's proxy already lets through.
+pub fn check_host(entry: &str, network: bool, allowed: &[String]) -> Result<Grant, String> {
+    if network {
+        return Err("the sandbox already has full network access".into());
+    }
+    let (name, port) = match entry.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (entry, None),
+    };
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    if name.is_empty() || name.len() > 253 || !name.split('.').all(label_ok) {
+        return Err("not a host name".into());
+    }
+    if port.is_some_and(|p| p.parse::<u16>().map_or(true, |n| n == 0)) {
+        return Err("not a valid port".into());
+    }
+    if name.rsplit('.').next().is_some_and(|l| l.chars().all(|c| c.is_ascii_digit())) {
+        return Err("IP addresses can't be allowed".into());
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower.starts_with("metadata") {
+        return Err("local and metadata hosts can't be allowed".into());
+    }
+    if allowed.iter().any(|a| a.eq_ignore_ascii_case(entry)) {
+        return Err("it is already allowed, so the failure has another cause".into());
+    }
+    Ok(Grant::Host(entry.to_ascii_lowercase()))
+}
+
+/// The first refused path or host an expansion may be offered for (paths
+/// first), with the reasons the earlier ones were refused; or, when none may
+/// be, every refusal as `(entry, reason)`.
+#[allow(clippy::type_complexity)]
+pub fn pick(
+    denial: &SandboxDenial,
+    workspace: &Path,
+    confinement: &Confinement,
+    settings: &Settings,
+) -> (Option<(String, Grant)>, Vec<(String, String)>) {
+    let Confinement::Restricted { writable, network, allowed_hosts } = confinement else {
+        return (None, Vec::new());
+    };
+    let mut refused = Vec::new();
+    let candidates =
+        denial.paths.iter().map(|p| (p, true)).chain(denial.hosts.iter().map(|h| (h, false))).take(MAX_CANDIDATES);
+    for (entry, is_path) in candidates {
+        let checked = if is_path {
+            check_path(entry, workspace, writable, settings)
+        } else {
+            check_host(entry, *network, allowed_hosts)
+        };
+        match checked {
+            Ok(grant) => return (Some((entry.clone(), grant)), refused),
+            Err(why) => refused.push((entry.clone(), why)),
+        }
+    }
+    (None, refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Ws(PathBuf);
+
+    impl Ws {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("oxgraft-expand-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("home/proj/.git")).unwrap();
+            std::fs::create_dir_all(dir.join("home/.cache/pip")).unwrap();
+            std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
+            std::fs::create_dir_all(dir.join("home/.config/oxgraft")).unwrap();
+            std::fs::create_dir_all(dir.join("other/.git")).unwrap();
+            std::fs::write(dir.join("home/.bashrc"), "").unwrap();
+            Ws(dir.canonicalize().unwrap())
+        }
+        fn settings(&self) -> Settings {
+            Settings { home: Some(self.0.join("home")), protected: Vec::new() }
+        }
+        fn ws(&self) -> PathBuf {
+            self.0.join("home/proj")
+        }
+        fn p(&self, rel: &str) -> String {
+            self.0.join(rel).to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for Ws {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // GRAFT-0178 (SPEC-0006 AC131): an existing directory or file is offered
+    // as it is; a path that doesn't exist yet offers its directory.
+    #[test]
+    fn a_refused_path_offers_exactly_that_path_or_its_directory() {
+        let t = Ws::new("ok");
+        let s = t.settings();
+        let cache = t.0.join("home/.cache/pip");
+        assert_eq!(check_path(&t.p("home/.cache/pip"), &t.ws(), &[], &s), Ok(Grant::Write(cache.clone())));
+        assert_eq!(check_path(&t.p("home/.cache/pip/new.whl"), &t.ws(), &[], &s), Ok(Grant::Write(cache.clone())));
+        std::fs::write(cache.join("f"), "x").unwrap();
+        assert_eq!(check_path(&t.p("home/.cache/pip/f"), &t.ws(), &[], &s), Ok(Grant::Write(cache.join("f"))));
+        assert_eq!(
+            check_path(&t.p("other"), &t.ws(), &[], &s),
+            Ok(Grant::Write(t.0.join("other"))),
+            "a directory holding another repository is allowed: its .git stays read-only (GRAFT-0133)"
+        );
+        assert_eq!(Grant::Write(cache.clone()).describe(), format!("write {}", cache.display()));
+    }
+
+    // GRAFT-0178 (SPEC-0006 AC132): protected paths, `/`, top-level and
+    // system directories, the home directory and its ancestors, anything
+    // holding the workspace, paths inside it, protected home paths and paths
+    // already writable are refused, each with a reason.
+    #[test]
+    fn unsafe_paths_are_refused_with_a_reason() {
+        let t = Ws::new("refuse");
+        let s = t.settings();
+        let ws = t.ws();
+        let refused = |p: &str, writable: &[String], want: &str| {
+            let why = check_path(p, &ws, writable, &s).unwrap_err();
+            assert!(why.contains(want), "{p}: {why}");
+        };
+        refused("relative/x", &[], "absolute");
+        refused(&t.p("other/.git/hooks"), &[], "protected");
+        refused(&t.p("other/.git"), &[], "protected");
+        refused(&t.p("other/AGENTS.md"), &[], "protected");
+        refused(&t.p("other/.github/workflows/ci.yml"), &[], "protected");
+        refused(&t.p("home/.ssh/id_rsa"), &[], "protected");
+        refused("/", &[], "top-level");
+        refused("/etc", &[], "top-level");
+        refused("/proc/self/x", &[], "kernel");
+        refused(&t.p("home/proj/x"), &[], "inside the workspace");
+        refused(&t.p("home"), &[], "holds the workspace");
+        refused(&t.p("home/x.txt"), &[], "holds");
+        refused(&t.p("home/.config/oxgraft/config.toml"), &[], "protected");
+        refused(&t.p("home/.config"), &[], "protected");
+        refused(&t.p("home/.bashrc"), &[], "protected");
+        refused(&t.p("nowhere/at/all"), &[], "exists");
+        refused(&t.p("home/.cache/pip/x"), &[t.p("home/.cache")], "already writable");
+        let extra = Settings { protected: vec![t.0.join("other")], ..t.settings() };
+        assert!(check_path(&t.p("other/x"), &ws, &[], &extra).unwrap_err().contains("protected"));
+        // A symlink is judged by where it leads.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(t.0.join("home/.ssh"), t.0.join("home/.cache/keys")).unwrap();
+            refused(&t.p("home/.cache/keys"), &[], "protected");
+        }
+    }
+
+    // GRAFT-0178 (SPEC-0006 AC132): hosts are offered in entry form; IP
+    // addresses, local and metadata names, wildcards and hosts already allowed
+    // are refused, and nothing is offered with full network.
+    #[test]
+    fn hosts_are_checked_before_they_are_offered() {
+        assert_eq!(check_host("PyPI.org", false, &[]), Ok(Grant::Host("pypi.org".into())));
+        assert_eq!(check_host("registry.corp:8443", false, &[]), Ok(Grant::Host("registry.corp:8443".into())));
+        assert_eq!(Grant::Host("pypi.org".into()).describe(), "network pypi.org");
+        for bad in ["10.0.0.1", "localhost", "a.localhost", "metadata.google.internal", "*.x.com", "x.com:0", "a b"] {
+            assert!(check_host(bad, false, &[]).is_err(), "{bad}");
+        }
+        assert!(check_host("pypi.org", false, &["pypi.org".into()]).unwrap_err().contains("already allowed"));
+        assert!(check_host("pypi.org", true, &[]).unwrap_err().contains("full network"));
+    }
+
+    // GRAFT-0178: the first acceptable entry wins; refusals before it are kept.
+    #[test]
+    fn pick_offers_the_first_acceptable_entry() {
+        let t = Ws::new("pick");
+        let denial = SandboxDenial { paths: vec![t.p("home/.ssh/x"), t.p("home/.cache/pip/a")], hosts: vec![] };
+        let restricted = Confinement::Restricted { writable: vec![], network: false, allowed_hosts: vec![] };
+        let (offer, refused) = pick(&denial, &t.ws(), &restricted, &t.settings());
+        assert_eq!(offer.map(|o| o.1), Some(Grant::Write(t.0.join("home/.cache/pip"))));
+        assert_eq!(refused.len(), 1);
+        let hosts = SandboxDenial { paths: vec![], hosts: vec!["10.0.0.1".into(), "pypi.org".into()] };
+        let (offer, refused) = pick(&hosts, &t.ws(), &restricted, &t.settings());
+        assert_eq!(offer.map(|o| o.1), Some(Grant::Host("pypi.org".into())));
+        assert_eq!(refused.len(), 1);
+        assert_eq!(pick(&hosts, &t.ws(), &Confinement::None, &t.settings()), (None, Vec::new()));
+    }
+
+    // GRAFT-0178 (SPEC-0006 AC134): the expanded sandbox adds the grants to a
+    // restricted confinement only, and hosts only without full network.
+    #[test]
+    fn expanded_sandbox_adds_grants_to_a_restricted_confinement() {
+        struct Fixed(Confinement);
+        static INFO: StrategyInfo = StrategyInfo {
+            id: "fixed",
+            seam: oxgraft_seams::Seam::Sandbox,
+            summary: "test",
+            provenance: oxgraft_seams::Provenance::original("test"),
+        };
+        impl Strategy for Fixed {
+            fn info(&self) -> &StrategyInfo {
+                &INFO
+            }
+        }
+        impl Sandbox for Fixed {
+            fn confinement(&self, _: &Command) -> Confinement {
+                self.0.clone()
+            }
+        }
+        let mut grants = Grants::default();
+        grants.add(&Grant::Write("/opt/cache".into()));
+        grants.add(&Grant::Write("/opt/cache".into()));
+        grants.add(&Grant::Host("pypi.org".into()));
+        let cmd = Command { program: "shell".into(), args: vec![] };
+        let closed = Fixed(Confinement::Restricted { writable: vec![], network: false, allowed_hosts: vec![] });
+        assert_eq!(
+            Expanded::new(&closed, grants.clone()).confinement(&cmd),
+            Confinement::Restricted {
+                writable: vec!["/opt/cache".into()],
+                network: false,
+                allowed_hosts: vec!["pypi.org".into()]
+            }
+        );
+        let open = Fixed(Confinement::Restricted { writable: vec![], network: true, allowed_hosts: vec![] });
+        assert_eq!(
+            Expanded::new(&open, grants.clone()).confinement(&cmd),
+            Confinement::Restricted { writable: vec!["/opt/cache".into()], network: true, allowed_hosts: vec![] }
+        );
+        let none = Fixed(Confinement::None);
+        assert_eq!(Expanded::new(&none, grants.clone()).confinement(&cmd), Confinement::None);
+        assert_eq!(Expanded::new(&none, grants).info().id, "fixed");
+    }
+}

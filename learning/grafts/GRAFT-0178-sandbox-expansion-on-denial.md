@@ -1,0 +1,94 @@
+---
+id: GRAFT-0178
+title: Offer a one-command sandbox expansion when the sandbox refuses a write or host
+kind: adopt
+status: trial
+seam: sandbox
+donor: gemini-cli
+donor_version: "v0.71.1"
+license: Apache-2.0
+origin: clean-room
+strategy: ""
+opened: 2026-12-08
+decided: ""
+---
+
+## Observation
+
+Gemini CLI's sandbox offers "sandbox expansion": when a sandboxed command is
+denied, the user can approve re-running it once with specific extra paths or
+network access ([sandbox docs at v0.71.1](https://github.com/google-gemini/gemini-cli/blob/v0.71.1/docs/cli/sandbox.md);
+see `learning/harnesses/gemini-cli.md`). Oxgraft's sandbox (GRAFT-0025,
+GRAFT-0174) only hinted at a denial (iteration 72) or noted the hosts the
+proxy refused, so the model told the user and the user had to leave the
+sandbox (`sandbox = "none"`) or edit `sandbox_network` and start over.
+
+The donor's policy is `adapt` (Apache-2.0), but this was built from its
+documented behaviour only; no source was read or copied, so `clean-room`.
+
+## Why it matters
+
+A denial is often legitimate work (`pip` writing its cache under `~/.cache`,
+a build fetching from one more registry). All-or-nothing choices push users to
+drop the sandbox altogether. A precise, per-command widening keeps every other
+limit in place.
+
+## Hypothesis
+
+In sandboxed interactive sessions, fewer runs end with "run this outside the
+sandbox" or a switch to `sandbox = "none"`, with no expansion ever granted
+without a person's yes, and none to protected paths (checked by tests).
+Measured by counting `approval_resolved` events with `expansion` and their
+decisions across real sessions, against sessions with the trial off.
+
+## Implementation
+
+Config key `sandbox_expansion = true` (user config or a trusted workspace;
+off by default; never in `profiles/default.toml`). ADR 0015: `ToolOutput`
+gains `sandbox_denial` (paths and hosts the sandbox refused, not shown to the
+model); approval events gain an optional `expansion` field.
+
+- `oxgraft-tools/src/bash.rs`: `sandbox_denial` reads a failed sandboxed
+  command's stderr (absolute paths on "Read-only file system" / "Operation
+  not permitted" lines; curl's and Node's unresolved hosts without a proxy)
+  and the proxy's refused hosts, normalized as `sandbox_network` entries.
+- `oxgraft-core/src/sandbox_expansion.rs`: checks (`check_path`,
+  `check_host`, `pick`), the `Expanded` sandbox wrapper, session `Grants`
+  (`Session::sandbox_grants`, never saved).
+- `oxgraft-core/src/agent.rs`: `offer_expansion` after a main-agent `bash`
+  call with a denial: refusals and headless declines are reported with
+  `decided_by: "policy"`; a person (`Approver::is_person`, then
+  `approve_expansion`, which declines by default) answers once / session /
+  no; the re-run goes through `prepare_call` again and runs with the grant.
+- `oxgraft-cli`: the terminal prompt (escaped like other prompts), the config
+  key with trust gating, `oxgraft config` shows it.
+- Docs: `docs/concepts/safety.md` ("Expanding the sandbox for one command"),
+  `docs/headless.md`.
+
+SPEC-0006 AC130-AC139. Tests: `sandbox_denials_name_the_refused_paths_and_hosts`,
+`a_sandboxed_write_outside_is_reported_as_a_denial` (real bubblewrap),
+`a_refused_path_offers_exactly_that_path_or_its_directory`,
+`unsafe_paths_are_refused_with_a_reason`, `hosts_are_checked_before_they_are_offered`,
+`pick_offers_the_first_acceptable_entry`, `expanded_sandbox_adds_grants_to_a_restricted_confinement`,
+`crates/oxgraft-core/tests/sandbox_expansion.rs` (once, session grant ending
+with the session, `--yes` never approves, refusals without asking, the re-run
+approved again, off by default), `untrusted_workspaces_cannot_turn_on_sandbox_expansion`,
+`the_expansion_prompt_shows_exactly_what_is_allowed_escaped`, and the e2e
+tests in `crates/oxgraft-cli/tests/sandbox_expansion.rs` (headless decline
+with `--yes` / `--yes-risky`; chat "always" then `/clear`; real sandbox,
+skipped without one).
+
+## Evaluation
+
+| Profile | Tasks | Pass rate | Tokens | Wall time | Notes |
+|---|---|---|---|---|---|
+| baseline | | | | | |
+| default (before) | | | | | |
+| with this graft | | | | | |
+
+Not yet evaluated: needs interactive sessions with a real model in the
+`sandboxed` profile.
+
+## Decision
+
+Pending (trial).

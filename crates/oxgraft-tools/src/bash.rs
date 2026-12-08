@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use oxgraft_seams::{Action, Confinement, EditFormat, Tool, ToolContext, ToolOutput, ToolSpec};
+use oxgraft_seams::{Action, Confinement, EditFormat, SandboxDenial, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 use wait_timeout::ChildExt;
 
@@ -438,8 +438,102 @@ impl Bash {
                 out.push_str(&saved_note(name, &rel, kept, dropped));
             }
         }
-        if status.is_none() && moved.is_none() { ToolOutput::error(out) } else { ToolOutput::ok(out) }
+        let mut result = if status.is_none() && moved.is_none() { ToolOutput::error(out) } else { ToolOutput::ok(out) };
+        // GRAFT-0178 (ADR 0015): what the sandbox refused this failed command,
+        // for core to offer the user a one-command expansion. Never acted on here.
+        if failed && let Some(network) = sandboxed {
+            let denial = sandbox_denial(&stderr, &denied, network, proxy.is_some());
+            if !denial.is_empty() {
+                result.sandbox_denial = Some(denial);
+            }
+        }
+        result
     }
+}
+
+/// Phrases with which an OS sandbox refuses a write outside its writable roots:
+/// bubblewrap's read-only bind (`EROFS`) and Seatbelt (`EPERM`). Plain
+/// "permission denied" is left out: that is usually the file's own mode, which
+/// no sandbox expansion changes.
+const WRITE_DENIALS: &[&str] = &["read-only file system", "operation not permitted"];
+
+/// What the sandbox refused a failed command (GRAFT-0178): absolute paths named
+/// on stderr lines that report a write refusal, and hosts the egress proxy
+/// refused (`proxy_denied`) or, with no proxy and no network, hosts a client
+/// could not resolve. Hosts are given in `sandbox_network` entry form; names
+/// that aren't valid entries (IP addresses, `localhost`) are dropped. Read from
+/// the command's own output, so the command chooses what is named: core checks
+/// every entry and asks the user before anything is widened.
+pub fn sandbox_denial(stderr: &str, proxy_denied: &[String], network: bool, proxied: bool) -> SandboxDenial {
+    let mut denial = SandboxDenial::default();
+    for line in stderr.lines() {
+        let lower = line.to_ascii_lowercase();
+        if WRITE_DENIALS.iter().any(|p| lower.contains(p)) {
+            for path in named_paths(line) {
+                if !denial.paths.contains(&path) {
+                    denial.paths.push(path);
+                }
+            }
+        }
+    }
+    let mut hosts: Vec<String> = proxy_denied.to_vec();
+    if !network && !proxied {
+        hosts.extend(stderr.lines().filter_map(unresolved_host));
+    }
+    for h in hosts {
+        if let Ok(entry) = crate::sandbox_net::normalize_entry(&h)
+            && !entry.starts_with("*.")
+            && !denial.hosts.contains(&entry)
+        {
+            denial.hosts.push(entry);
+        }
+    }
+    denial
+}
+
+/// Absolute paths on one error line: quoted ones (`'…'`, `‘…’`, `"…"`, `` `…' ``)
+/// and otherwise the `: `-separated fields that hold one (`sh: 1: cannot
+/// create /etc/x: Read-only file system`, `touch: /x: Operation not
+/// permitted`). Relative paths are left out: they are inside the workspace.
+fn named_paths(line: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (open, close) in [('\'', '\''), ('‘', '’'), ('"', '"'), ('`', '\'')] {
+        let mut rest = line;
+        while let Some(i) = rest.find(open) {
+            let after = &rest[i + open.len_utf8()..];
+            let Some(j) = after.find(close) else { break };
+            let inner = &after[..j];
+            if inner.starts_with('/') && !found.iter().any(|f: &String| f == inner) {
+                found.push(inner.to_string());
+            }
+            rest = &after[j + close.len_utf8()..];
+        }
+    }
+    if found.is_empty() {
+        for field in line.split(": ") {
+            let field = field.trim();
+            // The path starts at the first `/` that begins a word.
+            let start = field.char_indices().find(|&(i, c)| c == '/' && (i == 0 || field[..i].ends_with(' ')));
+            if let Some((i, _)) = start {
+                let path = field[i..].trim_end_matches(':');
+                if path.len() > 1 && !found.iter().any(|f: &String| f == path) {
+                    found.push(path.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The host a client could not resolve, from its usual messages: curl's
+/// `Could not resolve host: NAME` and Node's `getaddrinfo ENOTFOUND NAME`.
+fn unresolved_host(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let rest = ["could not resolve host: ", "getaddrinfo enotfound "]
+        .iter()
+        .find_map(|p| lower.find(p).map(|i| &line[i + p.len()..]))?;
+    let host: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).collect();
+    (!host.is_empty()).then_some(host)
 }
 
 /// Where a stream's copy was saved, and whether the copy stopped at the cap.
@@ -940,6 +1034,98 @@ mod tests {
         for network in [false, true] {
             assert!(sandbox_hint(unix, network).unwrap().contains("refuses all unix sockets"));
         }
+    }
+
+    // GRAFT-0178 (SPEC-0006 AC137): the paths named on write-refusal lines,
+    // the proxy's refused hosts in entry form, and (with no proxy and no
+    // network) hosts a client could not resolve; nothing else.
+    #[test]
+    fn sandbox_denials_name_the_refused_paths_and_hosts() {
+        let stderr = "sh: 1: cannot create /opt/out/a.txt: Read-only file system\n\
+                      touch: cannot touch '/home/me/.cache/x': Read-only file system\n\
+                      mkdir: cannot create directory ‘/srv/data’: Read-only file system\n\
+                      OSError: [Errno 30] Read-only file system: '/var/lib/app/db'\n\
+                      touch: /Users/me/Library/x: Operation not permitted\n\
+                      cat: /root/secret: Permission denied\n\
+                      touch: cannot touch 'rel/x': Read-only file system\n\
+                      sh: 1: cannot create /opt/out/a.txt: Read-only file system\n";
+        let d = sandbox_denial(stderr, &[], false, false);
+        assert_eq!(
+            d.paths,
+            ["/opt/out/a.txt", "/home/me/.cache/x", "/srv/data", "/var/lib/app/db", "/Users/me/Library/x"]
+        );
+        assert!(d.hosts.is_empty());
+        let curl = "curl: (6) Could not resolve host: PyPI.org\nnpm ERR! getaddrinfo ENOTFOUND registry.npmjs.org";
+        assert_eq!(sandbox_denial(curl, &[], false, false).hosts, ["pypi.org", "registry.npmjs.org"]);
+        assert!(sandbox_denial(curl, &[], true, false).hosts.is_empty(), "network on: not the sandbox");
+        assert!(sandbox_denial(curl, &[], false, true).hosts.is_empty(), "proxied: only the proxy's refusals");
+        let proxy = ["Crates.io".to_string(), "registry.corp:8443".into(), "10.0.0.1".into(), "localhost".into()];
+        assert_eq!(sandbox_denial("", &proxy, false, true).hosts, ["crates.io", "registry.corp:8443"]);
+        assert!(sandbox_denial("error: no such file", &[], false, false).is_empty());
+    }
+
+    // GRAFT-0178 (SPEC-0006 AC137): in the real sandbox, a failed write
+    // outside the workspace is reported to core with its path; with that
+    // directory writable the same command succeeds; an unconfined command
+    // reports nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandboxed_write_outside_is_reported_as_a_denial() {
+        struct Writable(Vec<String>);
+        static INFO: oxgraft_seams::StrategyInfo = oxgraft_seams::StrategyInfo {
+            id: "test",
+            seam: oxgraft_seams::Seam::Sandbox,
+            summary: "test",
+            provenance: oxgraft_seams::Provenance::original("test"),
+        };
+        impl oxgraft_seams::Strategy for Writable {
+            fn info(&self) -> &oxgraft_seams::StrategyInfo {
+                &INFO
+            }
+        }
+        impl oxgraft_seams::Sandbox for Writable {
+            fn confinement(&self, _: &oxgraft_seams::Command) -> Confinement {
+                Confinement::Restricted { writable: self.0.clone(), network: false, allowed_hosts: Vec::new() }
+            }
+        }
+        let f = Fixture::new("expand-denial");
+        if crate::sandbox::check(&f.dir).is_err() {
+            eprintln!("skipping: no OS sandbox here");
+            return;
+        }
+        // Outside the sandbox's private /tmp, so the write really is refused.
+        // Next to the test binary (the build's target directory).
+        let Some(bin_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else {
+            return;
+        };
+        let outside = bin_dir.join(format!("expand-denial-{}", std::process::id()));
+        let outside = match std::fs::create_dir_all(&outside).and_then(|_| outside.canonicalize()) {
+            // Under /tmp the sandbox's private /tmp would take the write.
+            Ok(o) if !o.starts_with("/tmp") => o,
+            _ => return,
+        };
+        let target = outside.join("out.txt");
+        let input = json!({"command": format!("touch '{}'", target.display())});
+        let run = |sandbox: &dyn oxgraft_seams::Sandbox| {
+            let ctx = ToolContext {
+                workspace: &f.dir,
+                edit_format: &oxgraft_strategies::edit::SearchReplace,
+                sandbox,
+                snapshots: &f.snapshots,
+                max_output_chars: 2_000,
+                save_outputs: false,
+                cancel: &f.cancel,
+            };
+            Bash.run(&input, &ctx)
+        };
+        let out = run(&Writable(Vec::new()));
+        let denial = out.sandbox_denial.clone().unwrap_or_else(|| panic!("no denial: {}", out.content));
+        assert_eq!(denial.paths, [target.display().to_string()], "{}", out.content);
+        assert!(!target.exists());
+        let out = run(&Writable(vec![outside.display().to_string()]));
+        assert!(out.content.starts_with("exit code: 0") && out.sandbox_denial.is_none(), "{}", out.content);
+        assert!(target.exists());
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     // SPEC-0002 AC4

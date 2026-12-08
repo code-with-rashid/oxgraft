@@ -71,6 +71,11 @@ pub enum Event {
         /// Set when the action is risky and is asked about every time (GRAFT-0042).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         risk: Option<String>,
+        /// Set when the question is whether to re-run a command the sandbox
+        /// refused with the sandbox expanded (GRAFT-0178): exactly what would
+        /// be allowed, e.g. `write /home/me/.cache/pip` or `network pypi.org`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expansion: Option<String>,
     },
     /// The approval decision for a tool call: `allow`, `deny`, or `ask_declined`.
     ApprovalResolved {
@@ -82,6 +87,10 @@ pub enum Event {
         /// answer). Calls allowed without asking are reported too, with this set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decided_by: Option<String>,
+        /// The sandbox expansion this decision is about (GRAFT-0178), as in
+        /// `approval_requested`; absent for decisions about the call itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expansion: Option<String>,
     },
     /// A retryable provider error; the request will be retried after `wait_ms`.
     Retrying {
@@ -204,8 +213,22 @@ mod tests {
                 tool: "bash".into(),
                 resource: "rm -rf target".into(),
                 risk: Some("r".into()),
+                expansion: None,
             },
-            Event::ApprovalResolved { id: "2".into(), decision: "deny".into(), decided_by: None },
+            Event::ApprovalResolved { id: "2".into(), decision: "deny".into(), decided_by: None, expansion: None },
+            Event::ApprovalRequested {
+                id: "3".into(),
+                tool: "bash".into(),
+                resource: "pip install x".into(),
+                risk: None,
+                expansion: Some("write /home/me/.cache/pip".into()),
+            },
+            Event::ApprovalResolved {
+                id: "3".into(),
+                decision: "allow".into(),
+                decided_by: Some("user".into()),
+                expansion: Some("write /home/me/.cache/pip".into()),
+            },
             Event::Retrying { attempt: 1, wait_ms: 1000, message: "429".into() },
             Event::Warning { message: "w".into() },
             Event::TextDelta { text: "par".into() },
