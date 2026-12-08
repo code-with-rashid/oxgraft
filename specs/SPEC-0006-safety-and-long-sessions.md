@@ -103,13 +103,19 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   than N tokens triggers compaction even when 80% of the context window is
   further away; the earlier of the two points wins, and the thrash breaker
   and all other compaction behaviour are unchanged.
-<<<<<<< HEAD
 - **AC30** Under `workspace_write`, a directory between a writable root and a
   protected path below it (`.github` for `.github/workflows`, or the
   directories above the target of a symlinked protected path) can't be
   renamed, removed or replaced by a sandboxed command, so the protected path
   can't be carried away and re-created writable. Files inside it stay
   writable. On macOS a missing such directory can't be created either.
+- **AC31** On Linux, an empty placeholder Oxgraft creates for a missing
+  protected path is removed only when no sandboxed command of any Oxgraft
+  process in the workspace may still have it mounted (a shared lock on
+  `.oxgraft/placeholders.lock`, held by every user; removal needs it
+  exclusively); otherwise it is left in place, empty. When the lock can't be
+  taken in time, the command is refused.
+
 - **AC34** The network rail of AC14 finds the fetcher after leading
   redirections (`2>/dev/null curl …`, `>/dev/null curl …`, `</dev/null wget …`,
   `&>f`, `2>&1`, `{fd}>f`, with the target attached or as the next word) and
@@ -126,7 +132,6 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   cmdlets as the program they name: `C:\Windows\System32\curl.exe …`,
   `& 'C:\…\curl.exe' …`, `Microsoft.PowerShell.Utility\Invoke-WebRequest …`,
   and wrappers given by a Windows path (`C:\Windows\System32\cmd.exe /c curl …`).
-=======
 - **AC40** With `recall = true` (off by default), before compaction replaces
   the history the replaced messages are appended unchanged (provider blocks
   and `<untrusted>` fences included) to `<session id>.archive.jsonl` next to
@@ -150,4 +155,3 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
 - **AC43** Ephemeral sessions and subagents archive nothing and are not told
   about `recall`. A fork gets a copy of its source's archive; `prune` deletes
   a session's archive with the session.
->>>>>>> 6b46419 (feat(core): opt-in recall tool searches the history compaction replaced (GRAFT-0169))

@@ -130,6 +130,31 @@ ancestor above a *nested* writable root inside the workspace (a `writable`
 entry under the workspace) is not protected; a symlinked protected path's link
 can still be replaced (as before).
 
+Review fix (iteration 229, review S2): the placeholder reference count lived in
+one process, so a second Oxgraft process in the same workspace could remove a
+placeholder that the first one's running sandbox had mounted. On Linux 3.18 and
+later, removing it detaches the mount in the other namespace, and the path
+becomes creatable there (the reviewer checked this with `unshare -m`). Now
+every guard takes a shared `flock` on `.oxgraft/placeholders.lock` before it
+looks at any path and keeps it for its whole life. A placeholder is removed only
+when the guard can take an exclusive lock without waiting, which means no guard
+is alive in any process. Otherwise the placeholder is left empty. `ensure`
+waits up to 10 s for a process that is removing placeholders, then refuses the
+command (fail closed). The lock file is mode 0200 and sits in the read-only
+`.oxgraft`, so a sandboxed command that isn't root can't open it and can't hold
+the lock to stall Oxgraft. `.oxgraft/.gitignore` (`*`) is written as sessions
+do. Why not simply never remove placeholders: that would permanently leave
+empty `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `.mcp.json` files, which
+`git add -A` commits (and empty JSON is invalid), plus empty `.git`, `.claude`
+and similar directories. Cost: `.oxgraft/placeholders.lock` stays in the
+workspace, also under `--ephemeral`. When sessions overlap, the process that
+created a placeholder can't remove it, and the others never took a reference
+to it, so it stays until someone removes it by hand. flock is advisory and
+local, so a workspace on NFS shared between machines is not covered. A
+sandboxed command running as root may still open the lock file and stall later
+commands for 10 s each (they are refused, never unconfined). Test:
+`placeholders_stay_while_another_process_uses_them`.
+
 ## Decision
 
 Pending maintainer review.

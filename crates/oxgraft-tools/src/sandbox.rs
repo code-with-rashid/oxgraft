@@ -160,20 +160,84 @@ fn protected_ancestors(read_only: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf>
 /// writable workspace bind any mount point it created would land on the host
 /// anyway; so Oxgraft creates an empty directory (or, for the protected file
 /// names, an empty file) itself, mounts it read-only, and removes it again when
-/// this guard drops, if it is still empty and no other sandboxed command still
-/// uses it. A crash can leave such empty placeholders behind.
+/// this guard drops, if it is still empty and no other sandboxed command uses
+/// it. A crash can leave such empty placeholders behind.
+///
+/// Other Oxgraft processes in the same workspace (review S2): removing a
+/// directory that another process's sandbox has mounted detaches that mount, so
+/// its running command could then create the path writable. Every guard holds a
+/// shared `flock` on `.oxgraft/placeholders.lock` for as long as it lives, taken
+/// before it looks at the paths; placeholders are removed only under an
+/// exclusive lock taken without waiting, so only when no guard in any process
+/// is alive. When one is, they are left in place (empty) for later. Not
+/// removing them at all was the alternative, but it would leave empty
+/// `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `.mcp.json` files behind for good,
+/// which `git add -A` commits and an empty `.mcp.json` is not valid JSON.
 #[derive(Debug, Default)]
 pub struct Placeholders {
     /// Paths this guard holds a reference to, parents before children.
     paths: Vec<PathBuf>,
+    /// The shared lock on `.oxgraft/placeholders.lock` (Unix only).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    lock: Option<std::fs::File>,
 }
 
 type Registry = std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>;
 
-/// Placeholders in use, with how many live guards hold each.
+/// Placeholders in use in this process, with how many live guards hold each.
 fn placeholder_registry() -> &'static Registry {
     static R: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
     R.get_or_init(Default::default)
+}
+
+/// How long to wait for another process that is removing its placeholders.
+const PLACEHOLDER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Open `.oxgraft/placeholders.lock` in the workspace and take a shared lock on
+/// it, waiting up to `wait` while another process holds it exclusively (S2).
+/// The file is write-only (mode 0200): inside the sandbox `.oxgraft` is
+/// read-only, so a sandboxed command (not running as root) can open it neither
+/// for writing nor for reading, and can't hold the lock to stall Oxgraft.
+#[cfg(unix)]
+fn placeholder_lock(ws: &Path, wait: std::time::Duration) -> Result<Option<std::fs::File>, String> {
+    use rustix::fs::{FlockOperation, flock};
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = ws.join(".oxgraft");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // Keep Oxgraft's own files out of git, as sessions do.
+    let ignore = dir.join(".gitignore");
+    if std::fs::symlink_metadata(&ignore).is_err() {
+        let _ = std::fs::write(&ignore, "*\n");
+    }
+    let path = dir.join("placeholders.lock");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o200)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        match flock(&file, FlockOperation::NonBlockingLockShared) {
+            Ok(()) => return Ok(Some(file)),
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK && start.elapsed() < wait => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot lock {} (another process holds it): {e}; protected paths can't be kept read-only",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn placeholder_lock(_ws: &Path, _wait: std::time::Duration) -> Result<Option<std::fs::File>, String> {
+    // bubblewrap is Linux only: placeholders are never mounted here.
+    Ok(None)
 }
 
 impl Placeholders {
@@ -182,9 +246,23 @@ impl Placeholders {
     /// (nothing is mounted there, so they stay read-only). Fails closed when a
     /// path can't be protected.
     fn ensure(read_only: &[PathBuf], roots: &[PathBuf]) -> Result<Placeholders, String> {
+        Self::ensure_waiting(read_only, roots, PLACEHOLDER_LOCK_WAIT)
+    }
+
+    fn ensure_waiting(
+        read_only: &[PathBuf],
+        roots: &[PathBuf],
+        wait: std::time::Duration,
+    ) -> Result<Placeholders, String> {
+        // Before looking at any path: a process removing placeholders holds the
+        // lock exclusively, so what is seen below stays until this guard drops.
+        let lock = match roots.first() {
+            Some(ws) => placeholder_lock(ws, wait)?,
+            None => None,
+        };
         let mut reg = placeholder_registry().lock().unwrap_or_else(|e| e.into_inner());
         // Dropped on an early return: releases what was taken so far.
-        let mut guard = Placeholders::default();
+        let mut guard = Placeholders { paths: Vec::new(), lock };
         for p in read_only {
             // The innermost root: a nested one that doesn't exist yet must not be created.
             let Some(root) = roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.components().count()) else {
@@ -234,18 +312,39 @@ impl Placeholders {
         }
         Ok(guard)
     }
+
+    /// Whether no guard in any process still holds the lock: trade this guard's
+    /// shared lock for an exclusive one, without waiting (S2).
+    fn sole_user(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(file) = &self.lock {
+            use rustix::fs::{FlockOperation, flock};
+            // Released first, so the exclusive lock conflicts only with others.
+            let _ = flock(file, FlockOperation::Unlock);
+            return flock(file, FlockOperation::NonBlockingLockExclusive).is_ok();
+        }
+        true
+    }
 }
 
 impl Drop for Placeholders {
     fn drop(&mut self) {
         let mut reg = placeholder_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut free: Vec<&PathBuf> = Vec::new();
         for p in self.paths.iter().rev() {
             let Some(count) = reg.get_mut(p) else { continue };
             *count -= 1;
-            if *count > 0 {
-                continue;
+            if *count == 0 {
+                reg.remove(p);
+                free.push(p);
             }
-            reg.remove(p);
+        }
+        // Another guard, here or in another process, may have this path mounted:
+        // leave the placeholders. The lock is held until the guard is gone.
+        if free.is_empty() || !self.sole_user() {
+            return;
+        }
+        for p in free {
             // Only while still an empty placeholder: anything put there since stays.
             match std::fs::symlink_metadata(p) {
                 Ok(m) if m.is_dir() => {
@@ -505,7 +604,44 @@ mod tests {
         let held = Placeholders::ensure(&read_only_paths(&roots), &roots).unwrap();
         assert!(!ws.join("not-there").exists());
         drop(held);
-        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 0);
+        let left: Vec<_> = std::fs::read_dir(&ws).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from(".oxgraft")], "only the lock directory stays");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // Review S2, SPEC-0006 AC31: a placeholder another Oxgraft process may have
+    // mounted is never removed. A second open file description of the lock file
+    // stands in for the other process (flock locks belong to it, not to a pid).
+    #[cfg(unix)]
+    #[test]
+    fn placeholders_stay_while_another_process_uses_them() {
+        use rustix::fs::{FlockOperation, flock};
+        let ws = temp_ws("ro-xproc");
+        let roots = writable_roots(&ws, &[]);
+        let ro = read_only_paths(&roots);
+        let mine = Placeholders::ensure(&ro, &roots).unwrap();
+        let lock_path = ws.join(".oxgraft/placeholders.lock");
+        let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&lock_path).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o200, "write-only, so a sandboxed command can't open it");
+        assert!(std::fs::read_to_string(ws.join(".oxgraft/.gitignore")).unwrap().contains('*'));
+        // The other process: ensure() sees `.claude` exists and mounts it.
+        let other = std::fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+        flock(&other, FlockOperation::LockShared).unwrap();
+        drop(mine);
+        for p in [".claude", "AGENTS.md", ".github/workflows", ".git"] {
+            assert!(ws.join(p).exists(), "{p} was removed while another process may use it");
+        }
+        // The other process removing its placeholders (exclusive lock): ensure()
+        // waits, then fails closed rather than look at paths being removed.
+        flock(&other, FlockOperation::LockExclusive).unwrap();
+        let wait = std::time::Duration::from_millis(100);
+        let err = Placeholders::ensure_waiting(&ro, &roots, wait).unwrap_err();
+        assert!(err.contains("another process holds it"), "{err}");
+        drop(other);
+        // With nobody else holding the lock, a guard that made a placeholder removes it.
+        std::fs::remove_dir(ws.join(".claude")).unwrap();
+        drop(Placeholders::ensure(&ro, &roots).unwrap());
+        assert!(!ws.join(".claude").exists());
         let _ = std::fs::remove_dir_all(&ws);
     }
 
