@@ -123,7 +123,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   as 206–214. In flight: GRAFT-0150..0155, first review of Codewhale. CI on
   Windows: fixed an unused import and a path-quoting test. Next: merge fixes,
   then an independent review of 200+.
-- 2026-12-08 13:45 tick: Windows CI fixed (unix-only test helper); Windows
+- 2026-12-08 13:00 tick: Windows CI fixed (unix-only test helper); Windows
   clippy now runs locally (`cargo clippy --target x86_64-pc-windows-gnu`,
   MinGW). Landed GRAFT-0156 (quota fail-fast), 0158 (`decided_by`), 0161
   (edit a command at the prompt), the graft results page (219) and review
