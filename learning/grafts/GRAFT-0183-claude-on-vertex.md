@@ -108,3 +108,13 @@ directories only. With no trusted gcloud the provider refuses to build and
 suggests `GOOGLE_OAUTH_ACCESS_TOKEN` (SPEC-0001 AC80, AC81). Tests:
 `only_a_trusted_gcloud_is_found`, `the_token_command_environment_has_no_secrets`,
 `the_token_command_runs_outside_the_workspace`, `gcloud_is_rechecked_before_each_run`.
+
+## Review fix (iteration 345)
+
+The trusted-gcloud lookup returned the canonical path and ran it, which
+breaks snap installs: `/snap/bin/gcloud` is a link to `/usr/bin/snap`, which
+dispatches on `argv[0]`, so Oxgraft ran `snap auth print-access-token`. The
+lookup now keeps the path as found; each run re-checks it, runs the checked
+canonical file, and on Unix passes the found path as `argv[0]`
+(`CommandExt::arg0`) (SPEC-0001 AC85). Test: vertex
+`a_linked_gcloud_runs_under_its_own_name`.

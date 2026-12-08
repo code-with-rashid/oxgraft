@@ -39,7 +39,8 @@ enum TokenSource {
     Static(String),
     /// A command that prints a token (`gcloud auth print-access-token`).
     /// With `recheck`, the program is a gcloud found by [`find_gcloud`] and
-    /// is checked again before every run, against these untrusted roots.
+    /// is checked again before every run, against these untrusted roots,
+    /// then its canonical file runs under this (link) path as argv[0].
     Command { program: PathBuf, args: Vec<String>, timeout: Duration, recheck: Option<Vec<PathBuf>> },
 }
 
@@ -196,7 +197,9 @@ fn find_gcloud(
     // up against the current directory only to report it; it is never run.
     for c in candidates.into_iter().filter(|c| c.is_file()) {
         match trusted_program(&c, untrusted) {
-            Ok(real) => return Ok(Some(real)),
+            // The path as found, not its target: a link may dispatch on its
+            // own name (snap). Each run checks it again (review fix 345).
+            Ok(_) => return Ok(Some(c)),
             Err(why) => {
                 let shown = format!("{} ({why})", c.display());
                 if !rejected.contains(&shown) {
@@ -436,16 +439,23 @@ impl Vertex {
             return Ok(token.clone());
         }
         // gcloud is checked again before each run: a directory above it may
-        // have changed since the provider was built.
-        if let Some(roots) = recheck {
-            trusted_program(program, roots).map_err(|why| {
-                config_error(format!(
-                    "not running {}: {why}; reinstall the gcloud CLI system-wide or set GOOGLE_OAUTH_ACCESS_TOKEN",
-                    program.display()
-                ))
-            })?;
-        }
-        let token = run_token_command(program, args, timeout)?;
+        // have changed since the provider was built. The checked canonical
+        // file is what runs (a link swapped later changes nothing), under the
+        // name it was found by: snap's /snap/bin/gcloud is a link to
+        // /usr/bin/snap, which picks the app from argv[0] (review fix 345).
+        let (run, arg0) = match recheck {
+            Some(roots) => {
+                let real = trusted_program(program, roots).map_err(|why| {
+                    config_error(format!(
+                        "not running {}: {why}; reinstall the gcloud CLI system-wide or set GOOGLE_OAUTH_ACCESS_TOKEN",
+                        program.display()
+                    ))
+                })?;
+                (real, Some(program.as_path()))
+            }
+            None => (program.clone(), None),
+        };
+        let token = run_token_command(&run, arg0, args, timeout)?;
         remember_token(&token);
         *cached = Some((token.clone(), Instant::now()));
         Ok(token)
@@ -492,13 +502,25 @@ impl Vertex {
 /// Run the token command with a timeout; its trimmed stdout is the token.
 /// It runs outside the workspace with a reduced environment: no secrets, and
 /// a `PATH` of trusted directories only (review fix S1, iteration 335).
-fn run_token_command(program: &Path, args: &[String], timeout: Duration) -> Result<String, ProviderError> {
-    let shown = format!("{} {}", program.display(), args.join(" "));
+/// `arg0`, on Unix, is the name the program is started under (the link it was
+/// found as); elsewhere it only names the command in messages.
+fn run_token_command(
+    program: &Path,
+    arg0: Option<&Path>,
+    args: &[String],
+    timeout: Duration,
+) -> Result<String, ProviderError> {
+    let shown = format!("{} {}", arg0.unwrap_or(program).display(), args.join(" "));
     let auth_error = |message: String| ProviderError::new(ID, ErrorKind::Auth, message);
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    #[cfg(unix)]
+    if let Some(name) = arg0 {
+        std::os::unix::process::CommandExt::arg0(&mut command, name);
+    }
+    let mut child = command
         .args(args)
         .env_clear()
-        .envs(token_command_env(std::env::vars_os(), program))
+        .envs(token_command_env(std::env::vars_os(), arg0.unwrap_or(program)))
         .current_dir(token_command_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -779,6 +801,49 @@ mod tests {
         std::fs::set_permissions(good.join("loose"), std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(trusted_program(&good.join("loose"), &roots).unwrap_err().contains("the file"));
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Review fix 345, SPEC-0001 AC85: a gcloud reached through a link (snap's
+    // /snap/bin/gcloud -> /usr/bin/snap, which dispatches on argv[0]) is run
+    // as the link's path, though its trust is checked by the canonical one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linked_gcloud_runs_under_its_own_name() {
+        let Some(base) = trusted_scratch("oxgraft-gcloud-arg0") else {
+            eprintln!("skipped: the test binary's directory is not trusted here");
+            return;
+        };
+        let shell = Path::new("/bin/sh");
+        if trusted_program(shell, &[]).is_err() {
+            eprintln!("skipped: /bin/sh is not trusted here");
+            return;
+        }
+        let bin = base.join("snap/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // `sh -c 'echo $0'` prints the name it was started under, as snap reads it.
+        std::os::unix::fs::symlink(shell, bin.join("gcloud")).unwrap();
+        let roots = vec![base.join("ws")];
+        let found = find_gcloud(&[], Some(&std::env::join_paths([&bin]).unwrap()), &roots).unwrap().unwrap();
+        assert_eq!(found, bin.join("gcloud"), "the link as found, not /bin/sh's target");
+        let v = Vertex::build(
+            "p",
+            "global",
+            None,
+            TokenSource::Command {
+                program: found.clone(),
+                args: vec!["-c".into(), "echo $0".into()],
+                timeout: Duration::from_secs(10),
+                recheck: Some(roots.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(v.token().unwrap(), found.display().to_string());
+        // The link is still checked before each run: one moved into the
+        // workspace is refused.
+        std::fs::create_dir_all(base.join("ws")).unwrap();
+        std::os::unix::fs::symlink(shell, base.join("ws/gcloud")).unwrap();
+        assert!(trusted_program(&base.join("ws/gcloud"), &roots).unwrap_err().contains("workspace"));
         let _ = std::fs::remove_dir_all(&base);
     }
 

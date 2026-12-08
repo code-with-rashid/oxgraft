@@ -278,3 +278,9 @@ provider-neutral conversation model and a small `Provider` trait.
   100; while more than 20 remain, the oldest over 2000 px) are named in text
   in that request instead of sent, with one warning per run. The history keeps
   them (append-only), so `/model` or a later compaction still sees them.
+- **AC85** (review fix 345, amends AC80) A trusted gcloud reached through a
+  link is checked by its canonical file and the link's directory, and that
+  canonical file is what runs, but on Unix it is started under the path it
+  was found by (`argv[0]`): snap's `/snap/bin/gcloud` links to
+  `/usr/bin/snap`, which picks the app to run from its name. The check is
+  repeated on the found path before every run.
