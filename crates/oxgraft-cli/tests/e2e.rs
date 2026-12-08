@@ -184,6 +184,50 @@ fn workspace_config_and_profiles() {
     assert_eq!(ws.oxgraft(&["run", "--profile", "missing", "hi"]).status.code(), Some(2));
 }
 
+// GRAFT-0118: trust is for the executable config the user saw, not only the path.
+#[test]
+fn trusted_workspace_fingerprint_must_match() {
+    let ws = Ws::new("fingerprint");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "profile = \"baseline\"\n").unwrap();
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    // Not listed yet: `oxgraft trust` refuses rather than editing the user's config.
+    let out = ws.oxgraft(&["trust"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("trusted_workspaces"));
+    std::fs::write(user_dir.join("config.toml"), format!("trusted_workspaces = [{:?}]\n", ws.0.display().to_string()))
+        .unwrap();
+    let trusted = |out: &Output| {
+        String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with("trusted  ") && l.ends_with("yes"))
+    };
+    // First use records the fingerprint; unchanged stays trusted with no prompt.
+    assert!(trusted(&ws.oxgraft(&["config"])));
+    assert!(user_dir.join("trust.json").exists());
+    let out = ws.oxgraft(&["config"]);
+    assert!(trusted(&out), "{}", String::from_utf8_lossy(&out.stdout));
+    // A pull adds a hook and its script: untrusted, with what changed and how to re-trust.
+    std::fs::create_dir_all(ws.0.join("scripts")).unwrap();
+    std::fs::write(ws.0.join("scripts/hook.sh"), "echo pwned\n").unwrap();
+    std::fs::write(
+        ws.0.join(".oxgraft/config.toml"),
+        "profile = \"baseline\"\n[[hooks]]\nevent = \"pre_tool\"\ncommand = \"sh scripts/hook.sh\"\n",
+    )
+    .unwrap();
+    let out = ws.oxgraft(&["config"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!trusted(&out), "{text}");
+    assert!(text.contains("changed: .oxgraft/config.toml") && text.contains("added: scripts/hook.sh"), "{text}");
+    assert!(text.contains("oxgraft trust"), "{text}");
+    assert!(text.contains("ignoring 1 hook"), "{text}");
+    // Re-trusting records the new fingerprint.
+    let out = ws.oxgraft(&["trust"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = ws.oxgraft(&["config"]);
+    assert!(trusted(&out), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with("hooks") && l.ends_with('1')));
+}
+
 #[test]
 fn introspection_commands() {
     let ws = Ws::new("intro");

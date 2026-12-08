@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use oxgraft_core::hooks::Hook;
 use oxgraft_tools::mcp::ServerConfig;
+
+use crate::trust;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -154,12 +156,18 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         layers.push((p.display().to_string(), c));
     }
     // A worktree Oxgraft made inside a trusted repo (`run --worktree`) is trusted too.
-    let is_trusted = trusted.iter().any(|t| {
-        same_dir(t, workspace)
-            || Path::new(t)
-                .canonicalize()
-                .is_ok_and(|root| workspace.starts_with(root.join(".oxgraft").join("worktrees")))
+    let trusted_root = trusted.iter().find_map(|t| {
+        if same_dir(t, workspace) {
+            return Some(workspace.to_path_buf());
+        }
+        Path::new(t).canonicalize().ok().filter(|root| workspace.starts_with(root.join(".oxgraft").join("worktrees")))
     });
+    // GRAFT-0118: trust also needs the executable config to be what the user trusted
+    // (a worktree is checked against the repository it came from).
+    let is_trusted = match trusted_root {
+        None => false,
+        Some(root) => check_fingerprint(trust::store_path().as_deref(), &root, &mut cfg.warnings),
+    };
     cfg.trusted = is_trusted;
     let local_profiles = std::fs::read_dir(workspace.join("profiles"))
         .map(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "toml")))
@@ -384,6 +392,43 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         cfg.model = Some(format!("anthropic/{}", oxgraft_providers::anthropic::DEFAULT_MODEL));
     }
     Ok(cfg)
+}
+
+/// Whether a workspace trusted by path still has the fingerprint the user trusted;
+/// any problem fails closed with a warning saying why (GRAFT-0118).
+fn check_fingerprint(store: Option<&Path>, root: &Path, warnings: &mut Vec<String>) -> bool {
+    let Some(store) = store else {
+        warnings.push("workspace not trusted: no place to keep its trust fingerprint (set HOME)".into());
+        return false;
+    };
+    match trust::verify(store, root) {
+        Ok(trust::Verdict::Unchanged | trust::Verdict::Recorded) => true,
+        Ok(trust::Verdict::Changed(message)) => {
+            warnings.push(message);
+            false
+        }
+        Err(e) => {
+            warnings.push(format!("workspace not trusted: can't check its trust fingerprint: {e}"));
+            false
+        }
+    }
+}
+
+/// Re-trust a workspace listed in `trusted_workspaces` after reviewing its changes:
+/// record its current fingerprint (`oxgraft trust`, GRAFT-0118).
+pub fn retrust(workspace: &Path) -> Result<String, String> {
+    let path = user_config_path().ok_or("no user config directory (set HOME)")?;
+    let listed = read(&path)?.is_some_and(|c| c.trusted_workspaces.iter().any(|t| same_dir(t, workspace)));
+    if !listed {
+        return Err(format!(
+            "{} is not in `trusted_workspaces` in {}; add it there first",
+            workspace.display(),
+            path.display()
+        ));
+    }
+    let store = trust::store_path().ok_or("no user config directory (set HOME)")?;
+    let n = trust::record(&store, workspace)?;
+    Ok(format!("trusted {} ({n} executable config file(s) fingerprinted)", workspace.display()))
 }
 
 /// The project's own quick check, by marker file: Rust, Go, a package.json

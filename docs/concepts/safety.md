@@ -117,6 +117,16 @@ but ignores everything that could run code or change what you agreed to:
 Oxgraft prints one line per ignored setting, so nothing is silently dropped.
 `oxgraft doctor` shows the trust state.
 
+Trust covers the files you trusted, not just the path. The first time a
+trusted workspace loads, Oxgraft records a SHA-256 fingerprint of its
+executable config (`.oxgraft/config.toml`, `.mcp.json`, `profiles/*.toml`,
+`.agents/agents/` and `.claude/agents/` files, and workspace files that hook,
+MCP or verify commands name) in `trust.json` next to your user config. If a
+`git pull` later changes any of them, the workspace is treated as untrusted
+and Oxgraft lists the changed, added and removed files; review them, then run
+`oxgraft trust` in the workspace to trust it again. Workspaces trusted before
+fingerprints existed are fingerprinted on their next load.
+
 ## The OS sandbox
 
 Rules decide *whether* a command runs; the sandbox limits *what it can do*

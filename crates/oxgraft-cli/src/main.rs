@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod profiles;
 mod render;
+mod trust;
 
 use std::io::{BufRead, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
@@ -125,6 +126,9 @@ enum Command {
     Undo { id: Option<String> },
     /// Show the settings in effect here, after every config layer, and where they came from.
     Config,
+    /// Trust this workspace's hooks, MCP servers, rules and agents again after reviewing
+    /// a change (it must be in `trusted_workspaces`; records their fingerprint).
+    Trust,
     /// What a session changed since it started, as a patch (default: the latest).
     Diff { id: Option<String> },
     /// Token use per model across this workspace's sessions.
@@ -527,6 +531,10 @@ fn dispatch(cli: Cli) -> CliResult {
             for line in describe_config(&ws, &cfg) {
                 println!("{line}");
             }
+            Ok(0)
+        }
+        Some(Command::Trust) => {
+            println!("{}", config::retrust(&workspace(&common)?).map_err(usage)?);
             Ok(0)
         }
         Some(Command::Diff { id }) => {

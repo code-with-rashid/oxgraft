@@ -134,7 +134,9 @@ A project `.mcp.json` (`{"mcpServers": {...}}`, the Claude Code format) is read
 only for trusted workspaces. The same goes for a workspace's `model`,
 `profile`, `verify_command`, hooks, rules and its own `profiles/*.toml`: a
 cloned repository can't change which model you talk to or what runs without
-asking until you add it to `trusted_workspaces`.
+asking until you add it to `trusted_workspaces`. If those files change after
+you trusted the workspace (a `git pull` adds a hook), it is untrusted again
+until you review the change and run `oxgraft trust`.
 
 ### Approval rules
 
