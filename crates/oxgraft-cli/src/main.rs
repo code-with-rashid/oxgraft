@@ -892,6 +892,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.defer_mcp_tools = cfg.defer_mcp_tools;
     config.compact_at = cfg.compact_at;
     config.verify_prompt = cfg.verify_prompt;
+    config.parallel_reads = cfg.parallel_reads;
     config.recall = cfg.recall;
     if cfg.memory {
         match oxgraft_core::memory::Memory::for_workspace(&ws, cfg.memory_global) {
@@ -1337,6 +1338,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "defer_mcp_tools", cfg.defer_mcp_tools),
         format!("{:<20} {}", "compact_at", cfg.compact_at.map_or("off".to_string(), |v| v.to_string())),
         format!("{:<20} {}", "verify_prompt", cfg.verify_prompt),
+        format!("{:<20} {}", "parallel_reads", cfg.parallel_reads),
         format!("{:<20} {}", "recall", cfg.recall),
         format!(
             "{:<20} {}",

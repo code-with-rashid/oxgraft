@@ -108,6 +108,7 @@ max_tokens = 16000             # per response
 max_session_tokens = 2000000   # stop a run above this many tokens
 context_window = 200000        # compaction at 80%; 0 disables
 verify_prompt = false          # trial: without a verify_command, ask the model to check its work by running it, from a clean state
+parallel_reads = false         # trial: run consecutive read/ls/glob/grep/map calls of one reply concurrently (up to 8) when none needs an approval prompt; results stay in call order
 compact_at = 0                 # trial: also compact once a request reaches this many tokens (e.g. 400000 on 1M-token models); 0 = off
 recall = false                 # trial: archive what compaction replaces (.oxgraft/sessions/<id>.archive.jsonl) and give the model a `recall` tool to search it
 instructions = "Use British English. Prefer small commits."   # added to the system prompt (also --append-system-prompt)

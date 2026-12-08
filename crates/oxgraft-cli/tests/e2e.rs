@@ -1990,3 +1990,42 @@ fn memory_notes_are_approved_saved_and_shown_next_session() {
     let out = ws.oxgraft(&["config"]);
     assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+// SPEC-0003 AC28 (GRAFT-0173): `parallel_reads = true` is read from config,
+// shown by `oxgraft config`, and a reply with several reads gets every result
+// in call order.
+#[test]
+fn parallel_reads_config_runs_reads_in_call_order() {
+    let ws = Ws::new("parallel-reads");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(ws.0.join("b.txt"), "bravo\n").unwrap();
+    let shown = |out: &Output, value: &str| {
+        String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with("parallel_reads ") && l.ends_with(value))
+    };
+    assert!(shown(&ws.oxgraft(&["config"]), "false"), "off by default");
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "parallel_reads = true\n").unwrap();
+    assert!(shown(&ws.oxgraft(&["config"]), "true"));
+    let model = ws.script(json!([
+        {"tool_calls": [
+            {"name": "read", "input": {"path": "a.txt"}},
+            {"name": "grep", "input": {"pattern": "bravo"}},
+            {"name": "read", "input": {"path": "b.txt"}}
+        ]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "read both"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let results: Vec<String> = events(&out)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { ok: true, output, .. } => Some(output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 3, "{results:?}");
+    assert!(
+        results[0].contains("alpha") && results[1].contains("b.txt") && results[2].contains("bravo"),
+        "{results:?}"
+    );
+}

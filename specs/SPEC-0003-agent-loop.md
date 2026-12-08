@@ -132,3 +132,26 @@ trips. Every step is an event on the protocol stream.
   restore any inputs it changed to experiment and re-run from that clean
   state, and say what it could not check. Subagents and runs with a
   `verify_command` don't get it.
+- **AC28** With `parallel_reads = true` (off by default, GRAFT-0173), two or
+  more consecutive calls of one reply to `read`, `ls`, `glob`, `grep` or `map`
+  whose approval decision needs no prompt run concurrently, at most 8 at a
+  time. Tool results go into history in the model's call order, and the
+  protocol events (`tool_call`, `approval_resolved`, warnings, `tool_result`)
+  are the same, in the same order, as for a sequential run; they are emitted
+  once the whole batch has finished.
+- **AC29** Every check runs for each call of a batch exactly as for a single
+  call, on the loop's thread and in call order, before any tool of the batch
+  starts: the interrupt check, verify gate, loop guard, `pre_tool` hooks,
+  read-before-edit guards and the approval decision. Post-tool work
+  (`post_tool` hooks, read tracking, nested instructions, undo snapshots)
+  runs afterwards in call order. Any other call, including `task`,
+  `web_fetch`, `bash_output`, `todo`, `skill`, `recall`, `remember`, MCP and
+  custom tools, and any call that would open an approval prompt, ends the
+  batch and runs on its own, so prompts never overlap a running call. Calls
+  in a reply cut off at `max_tokens` never run in parallel.
+- **AC30** With `parallel_reads` off, tool calls run one after another as
+  before.
+- **AC31** A panic in one call of a batch becomes that call's error result;
+  the other calls are unaffected. Calls of a batch that have not started when
+  the user interrupts are not run and report `Not executed: the user
+  interrupted the session.`

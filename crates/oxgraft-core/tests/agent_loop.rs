@@ -2540,3 +2540,277 @@ fn notes_survive_compaction() {
     assert!(opening.starts_with("<user_notes") && opening.contains("Context was compacted"), "{opening}");
     let _ = std::fs::remove_file(&store);
 }
+
+// GRAFT-0173: parallel read-only tool calls. A fake `read` that sleeps and
+// records how many calls run at once, and when each starts and ends.
+mod parallel_reads {
+    use super::*;
+    use oxgraft_seams::{Action, Block, EditFormat, Role, Tool, ToolContext, ToolOutput, ToolSpec};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Probe {
+        now: AtomicUsize,
+        max: AtomicUsize,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl Probe {
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+        fn at(&self, entry: &str) -> usize {
+            self.log().iter().position(|e| e == entry).unwrap_or_else(|| panic!("{entry} not in {:?}", self.log()))
+        }
+        fn max(&self) -> usize {
+            self.max.load(Ordering::SeqCst)
+        }
+    }
+
+    /// `name` is what the model calls; with `ask`, the approval policy sees a
+    /// `write` (so `ordered_rules` asks about it).
+    struct Slow {
+        name: &'static str,
+        ask: bool,
+        probe: Arc<Probe>,
+    }
+
+    impl Tool for Slow {
+        fn spec(&self, _: &dyn EditFormat) -> ToolSpec {
+            ToolSpec { name: self.name.into(), description: "slow".into(), input_schema: json!({"type": "object"}) }
+        }
+        fn action(&self, input: &serde_json::Value) -> Action {
+            let tool = if self.ask { "write" } else { self.name };
+            Action { tool: tool.into(), resource: input["path"].as_str().unwrap_or("").into() }
+        }
+        fn run(&self, input: &serde_json::Value, ctx: &ToolContext<'_>) -> ToolOutput {
+            let path = input["path"].as_str().unwrap_or("").to_string();
+            if path == "cancel" {
+                ctx.cancel.store(true, Ordering::SeqCst);
+            }
+            let n = self.probe.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.probe.max.fetch_max(n, Ordering::SeqCst);
+            self.probe.log.lock().unwrap().push(format!("start {path}"));
+            let ms = input["ms"].as_u64().unwrap_or(100);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            self.probe.log.lock().unwrap().push(format!("end {path}"));
+            self.probe.now.fetch_sub(1, Ordering::SeqCst);
+            if path == "boom" {
+                panic!("boom");
+            }
+            ToolOutput::ok(format!("{} {path}", self.name))
+        }
+    }
+
+    /// Approves everything, recording how many tool calls were running when asked.
+    struct Watching(Arc<Probe>, Mutex<Vec<usize>>);
+    impl oxgraft_core::Approver for Watching {
+        fn approve(&self, _: &str, _: &Action, _: &serde_json::Value) -> Answer {
+            self.1.lock().unwrap().push(self.0.now.load(Ordering::SeqCst));
+            Answer::Yes
+        }
+    }
+
+    struct Run {
+        status: Status,
+        events: Vec<Event>,
+        session: Session,
+        probe: Arc<Probe>,
+        asked: Vec<usize>,
+    }
+
+    fn call(name: &str, path: &str, ms: u64) -> serde_json::Value {
+        json!({"name": name, "input": {"path": path, "ms": ms}})
+    }
+
+    fn go(
+        ws: &Ws,
+        approval: &str,
+        ask: bool,
+        calls: Vec<serde_json::Value>,
+        configure: impl FnOnce(&mut AgentConfig),
+    ) -> Run {
+        let script: Script =
+            serde_json::from_value(json!({"turns": [{"tool_calls": calls}, {"text": "done"}]})).unwrap();
+        let provider = Mock::new(script);
+        let toolkit = toolkit(approval);
+        let probe = Arc::new(Probe::default());
+        let approver = Watching(probe.clone(), Mutex::new(Vec::new()));
+        let tools: Vec<Box<dyn Tool>> = vec![
+            Box::new(Slow { name: "read", ask, probe: probe.clone() }),
+            Box::new(Slow { name: "write", ask, probe: probe.clone() }),
+        ];
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.max_turns = 5;
+        configure(&mut config);
+        let mut agent = Agent::new(&toolkit, &provider, tools, &approver, config);
+        agent.sleep = |_| {};
+        let mut session = Session::new("mock", "test", &ws.0);
+        let mut events = Vec::new();
+        let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+        let asked = approver.1.into_inner().unwrap();
+        Run { status: outcome.status, events, session, probe, asked }
+    }
+
+    /// The tool events of a run, in order (what a UI or log consumer sees).
+    fn tool_events(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::ToolCall { .. }
+                        | Event::ToolResult { .. }
+                        | Event::ApprovalResolved { .. }
+                        | Event::ApprovalRequested { .. }
+                        | Event::Warning { .. }
+                )
+            })
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect()
+    }
+
+    /// The ids and outputs of the results message after the calls.
+    fn result_blocks(session: &Session) -> Vec<(String, String)> {
+        session
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                Block::ToolResult { tool_use_id, content, .. } => Some((tool_use_id.clone(), content.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn call_ids(session: &Session) -> Vec<String> {
+        session.messages.iter().flat_map(|m| m.tool_uses()).map(|(id, _, _)| id.to_string()).collect()
+    }
+
+    // SPEC-0003 AC28: consecutive reads overlap; results, history and events
+    // keep the model's call order, identical to a sequential run.
+    #[test]
+    fn parallel_reads_overlap_and_keep_call_order() {
+        let ws = Ws::new("parallel-order");
+        // The first call is the slowest, so the calls finish in reverse order.
+        let calls =
+            || vec![call("read", "p0", 400), call("read", "p1", 250), call("read", "p2", 100), call("read", "p3", 10)];
+        let on = go(&ws, "allow_all", false, calls(), |c| c.parallel_reads = true);
+        assert_eq!(on.status, Status::Done);
+        assert!(on.probe.max() >= 2, "calls overlapped: {:?}", on.probe.log());
+        assert!(on.probe.at("end p3") < on.probe.at("end p0"), "{:?}", on.probe.log());
+
+        let blocks = result_blocks(&on.session);
+        let outputs: Vec<&str> = blocks.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(outputs, ["read p0", "read p1", "read p2", "read p3"]);
+        let ids: Vec<String> = blocks.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(ids, call_ids(&on.session));
+
+        let off = go(&ws, "allow_all", false, calls(), |_| {});
+        assert_eq!(off.probe.max(), 1);
+        assert_eq!(tool_events(&on.events), tool_events(&off.events), "same events, same order");
+        assert_eq!(result_blocks(&on.session), result_blocks(&off.session));
+    }
+
+    // SPEC-0003 AC29: a write splits the batch (reads before it finish first,
+    // reads after it start after it), and calls that need a prompt stay
+    // sequential, with no call running while the user is asked.
+    #[test]
+    fn writes_and_prompts_stay_sequential() {
+        let ws = Ws::new("parallel-split");
+        let calls = vec![
+            call("read", "a", 150),
+            call("read", "b", 150),
+            call("write", "w", 50),
+            call("read", "c", 150),
+            call("read", "d", 150),
+        ];
+        let run = go(&ws, "allow_all", false, calls, |c| c.parallel_reads = true);
+        assert_eq!(run.status, Status::Done);
+        let p = &run.probe;
+        assert!(p.max() >= 2, "{:?}", p.log());
+        assert!(p.at("end a") < p.at("start w") && p.at("end b") < p.at("start w"), "{:?}", p.log());
+        assert!(p.at("end w") < p.at("start c") && p.at("end w") < p.at("start d"), "{:?}", p.log());
+        let outputs: Vec<String> = result_blocks(&run.session).into_iter().map(|(_, c)| c).collect();
+        assert_eq!(outputs, ["read a", "read b", "write w", "read c", "read d"]);
+
+        // `ordered_rules` asks about writes: these reads need a prompt each.
+        let calls = vec![call("read", "x", 50), call("read", "y", 50), call("read", "z", 50)];
+        let asked = go(&ws, "ordered_rules", true, calls, |c| c.parallel_reads = true);
+        assert_eq!(asked.status, Status::Done);
+        assert_eq!(asked.asked, [0, 0, 0], "asked three times, never while a call ran");
+        assert_eq!(asked.probe.max(), 1, "{:?}", asked.probe.log());
+    }
+
+    // SPEC-0003 AC30: off by default; then calls never overlap.
+    #[test]
+    fn parallel_reads_are_off_by_default() {
+        assert!(!AgentConfig::new("mock", PathBuf::from(".")).parallel_reads);
+        let ws = Ws::new("parallel-off");
+        let calls = vec![call("read", "p0", 50), call("read", "p1", 50), call("read", "p2", 50)];
+        let run = go(&ws, "allow_all", false, calls, |_| {});
+        assert_eq!(run.status, Status::Done);
+        assert_eq!(run.probe.max(), 1);
+        assert_eq!(run.probe.log(), ["start p0", "end p0", "start p1", "end p1", "start p2", "end p2"]);
+    }
+
+    // SPEC-0003 AC31: a panic in one call is that call's error; the others succeed.
+    #[test]
+    fn a_panicking_parallel_read_fails_alone() {
+        let ws = Ws::new("parallel-panic");
+        let calls = vec![call("read", "p0", 50), call("read", "boom", 50), call("read", "p2", 50)];
+        let run = go(&ws, "allow_all", false, calls, |c| c.parallel_reads = true);
+        assert_eq!(run.status, Status::Done);
+        let r = tool_results(&run.events);
+        assert_eq!(r.len(), 3);
+        assert!(r[0].0 && r[2].0, "{r:?}");
+        assert!(!r[1].0 && r[1].1.contains("panicked"), "{r:?}");
+    }
+
+    // SPEC-0003 AC31: calls of a batch not started when the user interrupts are
+    // not run, and are reported as such, in order.
+    #[test]
+    fn an_interrupt_stops_batch_calls_not_yet_started() {
+        let ws = Ws::new("parallel-cancel");
+        // 10 calls, at most 8 at once: the last two start only after one ends,
+        // by which time the first call has set the interrupt flag.
+        let mut calls = vec![call("read", "cancel", 300)];
+        calls.extend((1..10).map(|i| call("read", &format!("p{i}"), 300)));
+        let run = go(&ws, "allow_all", false, calls, |c| c.parallel_reads = true);
+        assert_eq!(run.status, Status::Stopped("interrupted by the user".into()));
+        let r = tool_results(&run.events);
+        assert_eq!(r.len(), 10);
+        assert!(r[0].0, "{r:?}");
+        for (ok, out) in &r[8..] {
+            assert!(!ok && out.contains("the user interrupted"), "{r:?}");
+        }
+        assert!(run.probe.max() <= 8);
+        assert_eq!(result_blocks(&run.session).len(), 10);
+    }
+
+    // SPEC-0003 AC29: pre_tool hooks run for every call of a batch, in call
+    // order, before any of its tools; a hook's refusal blocks only its call.
+    #[cfg(unix)]
+    #[test]
+    fn hooks_still_guard_each_parallel_read() {
+        let ws = Ws::new("parallel-hook");
+        let calls = vec![call("read", "p0", 50), call("read", "secret", 50), call("read", "p2", 50)];
+        let run = go(&ws, "allow_all", false, calls, |c| {
+            c.parallel_reads = true;
+            c.hooks = vec![oxgraft_core::hooks::Hook {
+                event: oxgraft_core::hooks::HookEvent::PreTool,
+                tools: vec!["read".into()],
+                command: "case \"$OXGRAFT_TOOL_INPUT\" in *secret*) echo nope 1>&2; exit 2;; esac".into(),
+                timeout_secs: 5,
+            }];
+        });
+        assert_eq!(run.status, Status::Done);
+        let r = tool_results(&run.events);
+        assert!(r[0].0 && r[2].0, "{r:?}");
+        assert!(!r[1].0 && r[1].1.contains("Blocked by a pre_tool hook"), "{r:?}");
+        assert!(!run.probe.log().iter().any(|e| e.contains("secret")), "{:?}", run.probe.log());
+        assert!(run.probe.max() >= 2, "{:?}", run.probe.log());
+    }
+}

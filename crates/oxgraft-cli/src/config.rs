@@ -54,6 +54,9 @@ pub struct FileConfig {
     /// Ask the model to verify from a clean state when no verify_command is
     /// set (GRAFT-0171, trial; default false).
     pub verify_prompt: Option<bool>,
+    /// Run consecutive read-only tool calls of one reply concurrently when
+    /// none needs an approval prompt (GRAFT-0173, trial; default false).
+    pub parallel_reads: Option<bool>,
     /// Archive compacted history and offer the `recall` tool (GRAFT-0169,
     /// trial; default false).
     pub recall: Option<bool>,
@@ -111,6 +114,7 @@ pub struct Config {
     pub defer_mcp_tools: bool,
     pub compact_at: Option<u64>,
     pub verify_prompt: bool,
+    pub parallel_reads: bool,
     pub recall: bool,
     /// GRAFT-0170: the `remember` tool and saved notes.
     pub memory: bool,
@@ -188,6 +192,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         defer_mcp_tools: false,
         compact_at: None,
         verify_prompt: false,
+        parallel_reads: false,
         recall: false,
         memory: false,
         memory_global: false,
@@ -472,6 +477,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.verify_prompt {
             cfg.verify_prompt = v;
+            used = true;
+        }
+        if let Some(v) = layer.parallel_reads {
+            cfg.parallel_reads = v;
             used = true;
         }
         if let Some(v) = layer.recall {

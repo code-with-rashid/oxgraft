@@ -135,6 +135,11 @@ pub struct AgentConfig {
     /// call needs the user's explicit yes) and shows saved notes at the start of
     /// new sessions. `None`: off (the default).
     pub memory: Option<crate::memory::Memory>,
+    /// Run consecutive read-only calls of one reply (`read`, `ls`, `glob`,
+    /// `grep`, `map`) concurrently when none needs an approval prompt
+    /// (GRAFT-0173, after Claude Code). Checks, results and events keep the
+    /// model's call order. Off by default (trial).
+    pub parallel_reads: bool,
 }
 
 impl AgentConfig {
@@ -169,6 +174,7 @@ impl AgentConfig {
             verify_prompt: false,
             recall: false,
             memory: None,
+            parallel_reads: false,
         }
     }
 
@@ -477,6 +483,89 @@ struct RunState {
 /// Tools that can't change the workspace, so a turn using only these needs no checkpoint.
 const READ_ONLY_TOOLS: &[&str] =
     &["read", "ls", "glob", "grep", "map", "skill", "todo", "task", "web_fetch", "bash_output", "recall", "remember"];
+
+/// Tools that may run concurrently with `parallel_reads` (GRAFT-0173): a subset
+/// of [`READ_ONLY_TOOLS`] that only reads the workspace and keeps no state
+/// between calls. Left out on purpose: `task` (a whole subagent run, with its
+/// own approvals), `web_fetch` (network, approval prompts per host),
+/// `bash_output` (consumes a background command's output), `todo` (session
+/// state), `skill`, `recall` and `remember` (not plain workspace reads),
+/// and every MCP or custom tool (side effects unknown).
+const PARALLEL_TOOLS: &[&str] = &["read", "ls", "glob", "grep", "map"];
+
+/// Most tool calls of one batch running at the same time (GRAFT-0173).
+const MAX_PARALLEL: usize = 8;
+
+/// A call after its checks: finished already, or ready to run its tool.
+enum Prepared<'t> {
+    Done(ToolOutput),
+    Run(Ready<'t>),
+}
+
+/// A call that passed every check, with what its completion needs.
+struct Ready<'t> {
+    tool: &'t dyn Tool,
+    file: Option<PathBuf>,
+    input_json: String,
+}
+
+/// What [`run_tool`] needs; every part is `Sync`, so batches can share it.
+struct ToolEnv<'a> {
+    workspace: &'a std::path::Path,
+    edit_format: &'a dyn oxgraft_seams::EditFormat,
+    sandbox: &'a dyn oxgraft_seams::Sandbox,
+    max_output_chars: usize,
+    save_outputs: bool,
+    cancel: &'a AtomicBool,
+}
+
+/// A tool's output and the undo snapshots it took.
+type Ran = (ToolOutput, Vec<FileSnapshot>);
+
+/// Run one tool. A panic becomes this call's error result.
+fn run_tool(tool: &dyn Tool, name: &str, input: &Value, env: &ToolEnv<'_>) -> Ran {
+    let snapshots = Mutex::new(Vec::<FileSnapshot>::new());
+    let ctx = ToolContext {
+        workspace: env.workspace,
+        edit_format: env.edit_format,
+        sandbox: env.sandbox,
+        snapshots: &snapshots,
+        max_output_chars: env.max_output_chars,
+        save_outputs: env.save_outputs,
+        cancel: env.cancel,
+    };
+    let output = catch_unwind(AssertUnwindSafe(|| tool.run(input, &ctx))).unwrap_or_else(|_| {
+        ToolOutput::error(format!("internal error: the `{name}` tool panicked; the session continues"))
+    });
+    (output, snapshots.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Run `jobs` on up to [`MAX_PARALLEL`] threads (this one included) and return
+/// their results in job order (GRAFT-0173). A job not yet started when the user
+/// interrupts is not run (`None`).
+fn run_parallel(jobs: &[(&dyn Tool, &str, &Value)], env: &ToolEnv<'_>) -> Vec<Option<Ran>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Ran>>> = Mutex::new(std::iter::repeat_with(|| None).take(jobs.len()).collect());
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::SeqCst);
+            let Some(&(tool, name, input)) = jobs.get(i) else { break };
+            if env.cancel.load(Ordering::Relaxed) {
+                continue;
+            }
+            let result = run_tool(tool, name, input, env);
+            results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(result);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..jobs.len().min(MAX_PARALLEL) {
+            // A thread that can't be started just leaves its share to the others.
+            let _ = std::thread::Builder::new().name("oxgraft-read".into()).spawn_scoped(scope, work);
+        }
+        work();
+    });
+    results.into_inner().unwrap_or_else(|e| e.into_inner())
+}
 
 /// What the model is told about shell confinement (GRAFT-0147, after Codex): a
 /// sandboxed command that fails with "permission denied" or a network error is
@@ -1257,7 +1346,46 @@ impl<'a> Agent<'a> {
             let may_change = calls.iter().any(|(_, name, _)| !READ_ONLY_TOOLS.contains(&name.as_str()));
             let mut results = Vec::with_capacity(calls.len());
             let auto_check = self.config.verify_command.is_some() && verify_failures < MAX_VERIFY_ROUNDS;
-            for (index, (id, name, input)) in calls.into_iter().enumerate() {
+            let mut index = 0;
+            while index < calls.len() {
+                // GRAFT-0173: a run of 2+ consecutive pure reads that need no prompt
+                // runs concurrently; its events and results keep the call order.
+                let end = if self.config.parallel_reads && !truncated {
+                    let limit = calls.len().min(MAX_CALLS_PER_TURN);
+                    (index..limit).find(|&i| !self.parallel_eligible(&state, &calls[i].1, &calls[i].2)).unwrap_or(limit)
+                } else {
+                    index
+                };
+                if end >= index + 2 {
+                    // Reads change no files, so `changed_files` stays as it is.
+                    let covered = auto_check && changed_files;
+                    let batch = &calls[index..end];
+                    for ((id, _, _), (events, output)) in
+                        batch.iter().zip(self.run_batch(session, &mut state, batch, &mut gate, &checks, covered))
+                    {
+                        for event in &events {
+                            emit(event);
+                        }
+                        let output = ToolOutput { content: self.config.secrets.mask(&output.content), ..output };
+                        emit(&Event::ToolResult {
+                            id: id.clone(),
+                            ok: !output.is_error,
+                            output: output.content.clone(),
+                            error_kind: output.error_kind.map(|k| k.as_str().to_string()),
+                        });
+                        consecutive_errors = if output.is_error { consecutive_errors + 1 } else { 0 };
+                        results.push(Block::ToolResult {
+                            tool_use_id: id.clone(),
+                            content: output.content,
+                            is_error: output.is_error,
+                        });
+                    }
+                    index = end;
+                    continue;
+                }
+                let (id, name, input) = calls[index].clone();
+                index += 1;
+                let index = index - 1;
                 // GRAFT-0162: changes the automatic check will verify after this turn pass the gate.
                 let kind = crate::verify_gate::classify(&name, &input, &checks);
                 let covered = auto_check && (changed_files || matches!(name.as_str(), "edit" | "write"));
@@ -1697,9 +1825,13 @@ impl<'a> Agent<'a> {
         input: &Value,
         emit: &mut dyn FnMut(&Event),
     ) -> ToolOutput {
-        let mut output = self.execute_call(session, state, id, name, input, emit);
-        // GRAFT-0170: a `remember` call that failed for any reason (declined,
-        // denied, hook, loop guard) says plainly that nothing was saved.
+        let output = self.execute_call(session, state, id, name, input, emit);
+        self.annotate(name, output)
+    }
+
+    /// GRAFT-0170: a `remember` call that failed for any reason (declined,
+    /// denied, hook, loop guard) says plainly that nothing was saved.
+    fn annotate(&self, name: &str, mut output: ToolOutput) -> ToolOutput {
         if name == crate::memory::TOOL
             && self.config.memory.is_some()
             && output.is_error
@@ -1719,42 +1851,184 @@ impl<'a> Agent<'a> {
         input: &Value,
         emit: &mut dyn FnMut(&Event),
     ) -> ToolOutput {
+        match self.prepare_call(session, state, id, name, input, emit) {
+            Prepared::Done(output) => output,
+            Prepared::Run(ready) => {
+                let (output, snapshots) = run_tool(ready.tool, name, input, &self.tool_env(session));
+                self.complete_call(session, state, name, ready, output, snapshots, emit)
+            }
+        }
+    }
+
+    /// Run a batch of parallel-eligible calls (GRAFT-0173, after Claude Code's
+    /// concurrent read-only tools). Every check runs on this thread in call
+    /// order, exactly as for a single call; only the tools themselves overlap.
+    /// Completion (post_tool hooks, read tracking, undo snapshots) runs in call
+    /// order again. Returns, per call, the events a sequential run would have
+    /// emitted before its `tool_result` (buffered, in the same order) and its
+    /// output.
+    fn run_batch(
+        &self,
+        session: &mut Session,
+        state: &mut RunState,
+        calls: &[(String, String, Value)],
+        gate: &mut crate::verify_gate::VerifyGate,
+        checks: &[&str],
+        covered: bool,
+    ) -> Vec<(Vec<Event>, ToolOutput)> {
+        let mut events: Vec<Vec<Event>> = Vec::with_capacity(calls.len());
+        let mut prepared = Vec::with_capacity(calls.len());
+        for (id, name, input) in calls {
+            let mut buffer = vec![Event::ToolCall { id: id.clone(), tool: name.clone(), input: input.clone() }];
+            let kind = crate::verify_gate::classify(name, input, checks);
+            // `Err`: not run and not counted by the verify gate, as in the sequential loop.
+            let step = if self.config.cancelled() {
+                Err(ToolOutput::error(INTERRUPTED))
+            } else if let Some(why) = gate.refusal(kind, covered) {
+                Err(ToolOutput::error(why))
+            } else {
+                Ok(self.prepare_call(session, state, id, name, input, &mut |e| buffer.push(e.clone())))
+            };
+            events.push(buffer);
+            prepared.push((kind, step));
+        }
+        let jobs: Vec<(&dyn Tool, &str, &Value)> = calls
+            .iter()
+            .zip(&prepared)
+            .filter_map(|((_, name, input), (_, step))| match step {
+                Ok(Prepared::Run(ready)) => Some((ready.tool, name.as_str(), input)),
+                _ => None,
+            })
+            .collect();
+        let mut ran = run_parallel(&jobs, &self.tool_env(session)).into_iter();
+        let mut out = Vec::with_capacity(calls.len());
+        for (((_, name, _), (kind, step)), mut buffer) in calls.iter().zip(prepared).zip(events) {
+            let output = match step {
+                Err(output) => output,
+                Ok(Prepared::Done(output)) => {
+                    let output = self.annotate(name, output);
+                    gate.record(kind, output.is_error, &output.content);
+                    output
+                }
+                Ok(Prepared::Run(ready)) => match ran.next().flatten() {
+                    // Checked, but the user interrupted before it started.
+                    None => ToolOutput::error(INTERRUPTED),
+                    Some((output, snapshots)) => {
+                        let output = self.complete_call(session, state, name, ready, output, snapshots, &mut |e| {
+                            buffer.push(e.clone())
+                        });
+                        let output = self.annotate(name, output);
+                        gate.record(kind, output.is_error, &output.content);
+                        output
+                    }
+                },
+            };
+            out.push((buffer, output));
+        }
+        out
+    }
+
+    /// What a tool needs to run, shareable across threads (GRAFT-0173).
+    fn tool_env(&self, session: &Session) -> ToolEnv<'_> {
+        ToolEnv {
+            workspace: &self.config.workspace,
+            edit_format: self.toolkit.edit_format.as_ref(),
+            sandbox: self.toolkit.sandbox.as_ref(),
+            max_output_chars: self.config.max_output_chars,
+            save_outputs: !session.ephemeral,
+            cancel: &self.config.cancel,
+        }
+    }
+
+    /// The tool a call names, if it is visible at this depth.
+    fn find_tool(&self, state: &RunState, name: &str) -> Option<&dyn Tool> {
         let edit = self.toolkit.edit_format.as_ref();
+        let visible = state.depth == 0 || subagent_may_use(name, state.tools.as_deref());
+        self.tools.iter().find(|t| visible && t.spec(edit).name == name).map(|t| t.as_ref())
+    }
+
+    /// Whether a call may join a parallel batch (GRAFT-0173): a tool known to
+    /// be pure, found at this depth, whose approval decision needs no prompt
+    /// (allowed, covered by an earlier "always", or denied outright). Anything
+    /// else runs on its own, in order.
+    fn parallel_eligible(&self, state: &RunState, name: &str, input: &Value) -> bool {
+        if !PARALLEL_TOOLS.contains(&name) {
+            return false;
+        }
+        let Some(tool) = self.find_tool(state, name) else { return false };
+        let action = tool.action(input);
+        let fresh = self.toolkit.approval.needs_fresh_yes(&action);
+        match self.toolkit.approval.decide(&action) {
+            Decision::Allow | Decision::Deny => fresh.is_none(),
+            Decision::Ask => fresh.is_none() && always_covers(&state.always, name, &action.resource),
+        }
+    }
+
+    /// Everything that runs before a tool does: special tools, loop guard,
+    /// pre_tool hooks, read-before-edit guards and the approval decision
+    /// (prompting if needed). `Done` holds the result of a call that is
+    /// finished already (refused, or handled without a tool).
+    fn prepare_call<'t>(
+        &'t self,
+        session: &mut Session,
+        state: &mut RunState,
+        id: &str,
+        name: &str,
+        input: &Value,
+        emit: &mut dyn FnMut(&Event),
+    ) -> Prepared<'t> {
         if name == "task" && state.depth == 0 && self.config.subagents {
-            return self.subagent(session, input);
+            return Prepared::Done(self.subagent(session, input));
         }
         if name == crate::deferred::TOOL_SEARCH && state.depth == 0 && self.config.defer_mcp_tools {
             let all = self.specs(0, None);
-            return ToolOutput::ok(crate::deferred::search(&all, input, &mut state.found_tools));
+            return Prepared::Done(ToolOutput::ok(crate::deferred::search(&all, input, &mut state.found_tools)));
         }
         if name == crate::archive::RECALL && self.recall_listed(session, state.depth) {
-            return match crate::archive::run(&crate::archive::path(session), input) {
+            return Prepared::Done(match crate::archive::run(&crate::archive::path(session), input) {
                 Ok(text) => ToolOutput::ok(text),
                 Err(e) => ToolOutput::error(e),
-            };
+            });
         }
-        let visible = state.depth == 0 || subagent_may_use(name, state.tools.as_deref());
-        let Some(tool) = self.tools.iter().find(|t| visible && t.spec(edit).name == name) else {
+        let Some(tool) = self.find_tool(state, name) else {
             let names: Vec<String> =
                 self.specs(state.depth, state.tools.as_deref()).into_iter().map(|s| s.name).collect();
-            return ToolOutput::failed(
+            return Prepared::Done(ToolOutput::failed(
                 ToolErrorKind::UnknownTool,
                 format!("unknown tool `{name}`; available tools: {}", names.join(", ")),
-            );
+            ));
         };
+        match self.guard_call(session, state, id, name, input, tool, emit) {
+            Ok((file, input_json)) => Prepared::Run(Ready { tool, file, input_json }),
+            Err(output) => Prepared::Done(output),
+        }
+    }
 
+    /// The checks of [`Self::prepare_call`] for a found tool: `Ok` with the
+    /// tracked file and the input as JSON when the call may run.
+    #[allow(clippy::too_many_arguments)]
+    fn guard_call(
+        &self,
+        session: &mut Session,
+        state: &mut RunState,
+        id: &str,
+        name: &str,
+        input: &Value,
+        tool: &dyn Tool,
+        emit: &mut dyn FnMut(&Event),
+    ) -> Result<(Option<PathBuf>, String), ToolOutput> {
         // Loop guard (SPEC-0003 AC2): block a 4th identical consecutive call.
         let key = (name.to_string(), input.clone());
         let repeats = state.recent.iter().rev().take_while(|k| **k == key).count();
         if repeats >= LOOP_LIMIT {
             emit(&Event::Warning { message: format!("blocked repeated `{name}` call (loop guard)") });
-            return ToolOutput::failed(
+            return Err(ToolOutput::failed(
                 ToolErrorKind::LoopGuard,
                 format!(
                     "Blocked: you have made this exact `{name}` call {repeats} times in a row with the same input. \
                  It will not change the result. Try a different approach."
                 ),
-            );
+            ));
         }
         // Repeating cycles too (GRAFT-0151): [A, B] x 3 or [A, B, C] x 3.
         // Polling a background command (`sleep`, then `bash_output`) repeats by
@@ -1768,14 +2042,14 @@ impl<'a> Agent<'a> {
                 state.recent[start..].iter().chain([&key]).map(|(tool, _)| format!("`{tool}`")).collect();
             let steps = steps.join(" -> ");
             emit(&Event::Warning { message: format!("blocked a repeating cycle of calls ({steps}) (loop guard)") });
-            return ToolOutput::failed(
+            return Err(ToolOutput::failed(
                 ToolErrorKind::LoopGuard,
                 format!(
                     "Blocked: this call would complete the same cycle of calls ({steps}, with the same \
                  inputs) {CYCLE_REPEATS} times in a row. Repeating it will not change the result. Step back \
                  and try a different approach, or explain what is blocking you."
                 ),
-            );
+            ));
         }
         state.recent.push(key);
         if state.recent.len() > RECENT_CALLS {
@@ -1788,16 +2062,19 @@ impl<'a> Agent<'a> {
                 HookResult::Ok | HookResult::Context(_) => {}
                 HookResult::Feedback(reason) => {
                     emit(&resolved(id, "deny", "hook"));
-                    return ToolOutput::failed(ToolErrorKind::Denied, format!("Blocked by a pre_tool hook: {reason}"));
+                    return Err(ToolOutput::failed(
+                        ToolErrorKind::Denied,
+                        format!("Blocked by a pre_tool hook: {reason}"),
+                    ));
                 }
                 // Fail closed (GRAFT-0033): a guard that cannot run must not wave the call through.
                 HookResult::Failed(msg) => {
                     emit(&Event::Warning { message: msg.clone() });
                     emit(&resolved(id, "deny", "hook"));
-                    return ToolOutput::failed(
+                    return Err(ToolOutput::failed(
                         ToolErrorKind::Denied,
                         format!("Blocked: a pre_tool hook failed ({msg}), so the call was not run."),
-                    );
+                    ));
                 }
             }
         }
@@ -1817,22 +2094,22 @@ impl<'a> Agent<'a> {
             let current = std::fs::metadata(path).and_then(|m| m.modified()).ok();
             match state.seen.get(path) {
                 None => {
-                    return ToolOutput::failed(
+                    return Err(ToolOutput::failed(
                         ToolErrorKind::NotRead,
                         format!(
                             "Read `{}` before changing it, so your change is based on its current content.",
                             input["path"].as_str().unwrap_or("")
                         ),
-                    );
+                    ));
                 }
                 Some(seen) if *seen != current => {
-                    return ToolOutput::failed(
+                    return Err(ToolOutput::failed(
                         ToolErrorKind::StaleFile,
                         format!(
                             "`{}` changed on disk since you last read it. Read it again before changing it.",
                             input["path"].as_str().unwrap_or("")
                         ),
-                    );
+                    ));
                 }
                 Some(_) => {}
             }
@@ -1847,7 +2124,7 @@ impl<'a> Agent<'a> {
                 (crate::memory::RememberTool { memory: memory.clone(), secrets: self.config.secrets.clone() })
                     .precheck(input)
         {
-            return ToolOutput::error(format!("Not saved: {why}."));
+            return Err(ToolOutput::error(format!("Not saved: {why}.")));
         }
         let action = tool.action(input);
         let protected = file.as_ref().is_some_and(|p| matches!(name, "edit" | "write") && self.is_protected(p));
@@ -1874,13 +2151,13 @@ impl<'a> Agent<'a> {
             Decision::Deny => {
                 emit(&resolved(id, "deny", "policy"));
                 let why = self.toolkit.approval.explain(&action).map(|w| format!(" Reason: {w}.")).unwrap_or_default();
-                return ToolOutput::failed(
+                return Err(ToolOutput::failed(
                     ToolErrorKind::Denied,
                     format!(
                         "Denied by the approval policy: `{name}` on `{}` is not allowed.{why} Choose another approach.",
                         action.resource
                     ),
-                );
+                ));
             }
             // The user wrote this command at the prompt (GRAFT-0161): a plain `ask`
             // is already answered. Deny rules, hooks and risk rails still apply.
@@ -1909,31 +2186,31 @@ impl<'a> Agent<'a> {
                     && FileIdentity::of(path) != *before
                 {
                     emit(&resolved(id, "deny", "guard"));
-                    return ToolOutput::failed(
+                    return Err(ToolOutput::failed(
                         ToolErrorKind::StaleFile,
                         format!(
                             "`{}` changed on disk while the approval prompt was open, so nothing was written. \
                          Read it again and make the change against its current content.",
                             input["path"].as_str().unwrap_or("")
                         ),
-                    );
+                    ));
                 }
                 match answer {
                     Answer::No => {
                         emit(&resolved(id, "ask_declined", "user"));
-                        return ToolOutput::failed(
+                        return Err(ToolOutput::failed(
                             ToolErrorKind::Denied,
                             "The user declined this action. Do not retry it; choose another approach or explain what you need.",
-                        );
+                        ));
                     }
                     Answer::NoWith(feedback) => {
                         emit(&resolved(id, "ask_declined", "user"));
-                        return ToolOutput::failed(
+                        return Err(ToolOutput::failed(
                             ToolErrorKind::Denied,
                             format!(
                                 "The user declined this action and said: {feedback}\nFollow their guidance; do not retry the same action."
                             ),
-                        );
+                        ));
                     }
                     Answer::Edit(command) => {
                         let Some(edited) = input
@@ -1947,10 +2224,10 @@ impl<'a> Agent<'a> {
                             .filter(|e| e != input)
                         else {
                             emit(&resolved(id, "ask_declined", "user"));
-                            return ToolOutput::failed(
+                            return Err(ToolOutput::failed(
                                 ToolErrorKind::Denied,
                                 "The user declined this action. Do not retry it; choose another approach or explain what you need.",
-                            );
+                            ));
                         };
                         emit(&resolved(id, "edited", "user"));
                         // The model's own call never ran: only the edited one counts
@@ -1971,7 +2248,7 @@ impl<'a> Agent<'a> {
                             "[The user edited your command, but the edited command was not run:]"
                         };
                         output.content = format!("{note}\n{command}\n\n{}", output.content);
-                        return output;
+                        return Err(output);
                     }
                     Answer::Always => {
                         state.always.extend(always_keys(name, &action.resource));
@@ -1984,19 +2261,23 @@ impl<'a> Agent<'a> {
             Decision::Allow => emit(&resolved(id, "allow", by)),
         }
 
-        let snapshots = Mutex::new(Vec::<FileSnapshot>::new());
-        let ctx = ToolContext {
-            workspace: &self.config.workspace,
-            edit_format: edit,
-            sandbox: self.toolkit.sandbox.as_ref(),
-            snapshots: &snapshots,
-            max_output_chars: self.config.max_output_chars,
-            save_outputs: !session.ephemeral,
-            cancel: &self.config.cancel,
-        };
-        let mut output = catch_unwind(AssertUnwindSafe(|| tool.run(input, &ctx))).unwrap_or_else(|_| {
-            ToolOutput::error(format!("internal error: the `{name}` tool panicked; the session continues"))
-        });
+        Ok((file, input_json))
+    }
+
+    /// Everything that runs after a tool did, in call order: post_tool hooks,
+    /// read-before-edit tracking, nested instructions and undo snapshots.
+    #[allow(clippy::too_many_arguments)]
+    fn complete_call(
+        &self,
+        session: &mut Session,
+        state: &mut RunState,
+        name: &str,
+        ready: Ready<'_>,
+        mut output: ToolOutput,
+        snapshots: Vec<FileSnapshot>,
+        emit: &mut dyn FnMut(&Event),
+    ) -> ToolOutput {
+        let Ready { file, input_json, .. } = ready;
         for hook in self.config.hooks.iter().filter(|h| h.matches(HookEvent::PostTool, name)) {
             match hook.run(
                 &self.config.shell,
@@ -2026,7 +2307,7 @@ impl<'a> Agent<'a> {
             }
             state.seen.insert(path, mtime);
         }
-        for snap in snapshots.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        for snap in snapshots {
             if let Err(e) = session.record_original(&snap.path, snap.original.as_deref()) {
                 emit(&Event::Warning { message: format!("could not back up {} for undo: {e}", snap.path.display()) });
             }
