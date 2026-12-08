@@ -67,6 +67,17 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [x] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys ask (env-var git config such as `GIT_SSH_COMMAND` still out of scope)
 - [x] (264) `approval_resolved` says `decided_by: "user"` when `--yes` answered: no change; docs/headless.md defines `user` as "the approver was asked (with `--yes`, the automatic yes)" and documented filters rely on it. A person-vs-automatic distinction would be a new optional field (protocol is append-only); left for the maintainer
+- [x] Independent review of iterations 312–321: 1 serious, 5 correctness, 4 minor findings (fixes in flight as iterations 325–334):
+  - [ ] (325) sandbox expansion: bare repositories (`proj.git`) aren't spotted by the protected-name walk
+  - [ ] (326) sandbox expansion: an "always" grant is kept when the re-run's sandbox can't be set up, breaking every later bash call
+  - [ ] (327) sandbox expansion: editing the command at the re-run prompt can open a second expansion and keep a grant while saying nothing was kept
+  - [ ] (328) sandbox expansion: persistence locations outside $HOME (WSL Windows profile and Startup, /run/user/<uid>/systemd, /var/home homes)
+  - [ ] (329) sandbox expansion: a checklist file outside the config directory isn't protected
+  - [ ] (330) sandbox expansion: a session-granted directory isn't re-checked when a repository appears in it later
+  - [ ] (331) finish checklist sent with one turn left turns a successful run into "reached max turns"
+  - [ ] (332) finish checklist: an exhausted budget or Ctrl-C after it turns Done into Stopped and leaves a dangling message
+  - [ ] (333) thinking line erased for the whole request by the "elided older tool outputs" warning
+  - [ ] (334) untested ACs: checklist never sent to subagents (SPEC-0003 AC83); approval prompts hide the thinking line (SPEC-0004 AC43)
 - [x] Independent review of GRAFT-0178 (iteration 311): 2 serious, 3 correctness, 3 minor findings (all fixed: 313–320):
   - [x] (313) a granted directory can hold protected names further down (`~/code/other/.git/hooks`, `<repo>/.github/workflows`)
   - [x] (314) Oxgraft's data directory (memory notes, checkpoints) can be offered
@@ -262,3 +273,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: review fixes 313–320 for sandbox expansion merged; all 8 findings fixed.
 - 2026-12-08: images in tool results merged (GRAFT-0181, iteration 322, ADR 0016, trial `read_images`). CI green on f35016c.
 - 2026-12-08: started Bedrock and Vertex providers (GRAFT-0182/0183, iterations 323–324); independent review of 312–321 running.
+- 2026-12-08: review of 312–321 done (1 serious, 5 correctness, 4 minor); fixes 325–334 started (R20 sandbox expansion, R21 checklist and thinking line).
