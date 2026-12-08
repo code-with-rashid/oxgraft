@@ -20,7 +20,9 @@ scripts) without letting a cloned repository run code unasked.
 - **AC2** Hooks run for `pre_tool`, `post_tool` and `session_end`, filtered by
   tool name, with a timeout. Exit 2 blocks (pre) or returns feedback (post);
   other failures are warnings only.
-- **AC3** MCP servers from the user config start over stdio; their tools appear
+- **AC3** MCP servers from the user config start over stdio, with a clean
+  environment (a fixed allowlist such as `PATH` and `HOME`, the variables named
+  in `env_vars`, then `env`); their tools appear
   as `mcp__<server>__<tool>` (characters outside `[A-Za-z0-9_-]` become `_`;
   a name that was changed or cut to 64 characters gets a short hash of the
   original names appended, and a name already taken is refused with a

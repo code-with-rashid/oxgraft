@@ -124,11 +124,19 @@ command = "cargo fmt --all"    # exit 2 = feedback (post_tool, stop) or block (p
 command = "github-mcp-server"
 args = ["stdio"]
 env = { GITHUB_TOKEN = "…" }
+env_vars = ["GH_HOST"]             # passed through from your environment
 
 [mcp_servers.remote]               # Streamable HTTP server
 url = "https://mcp.example.com/mcp"
 headers = { Authorization = "Bearer ${EXAMPLE_TOKEN}" }   # ${VAR} reads the environment
 ```
+
+A stdio MCP server starts with a clean environment: only `HOME`, `LOGNAME`,
+`PATH`, `SHELL`, `USER`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `TMPDIR` and `TZ`
+(plus `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `PATHEXT`, `APPDATA`, `LOCALAPPDATA`,
+`USERPROFILE`, `TEMP`, `TMP`, `PROGRAMDATA` and `PROGRAMFILES` on Windows) come
+from your environment, then the variables named in `env_vars`, then `env`. Your
+provider API keys are never passed on unless you list them.
 
 A project `.mcp.json` (`{"mcpServers": {...}}`, the Claude Code format) is read
 only for trusted workspaces. The same goes for a workspace's `model`,

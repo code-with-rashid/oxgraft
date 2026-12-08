@@ -27,6 +27,10 @@ pub struct ServerConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// Variables passed through from Oxgraft's own environment to a stdio server,
+    /// beyond the basic set in [`BASE_ENV`] (GRAFT-0135).
+    #[serde(default)]
+    pub env_vars: Vec<String>,
     /// URL of a Streamable HTTP server (instead of `command`).
     #[serde(default)]
     pub url: Option<String>,
@@ -80,11 +84,51 @@ fn expand_env(value: &str) -> String {
     out
 }
 
+/// The variables a stdio MCP server inherits from Oxgraft's environment
+/// (GRAFT-0135, after Codex rust-v0.174.0 `rmcp-client/src/utils.rs`; updates
+/// GRAFT-0094): enough to find programs and run, nothing secret.
+pub const BASE_ENV: &[&str] =
+    &["HOME", "LOGNAME", "PATH", "SHELL", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "TZ"];
+/// Also passed through on Windows, where programs need them to start.
+pub const WINDOWS_ENV: &[&str] = &[
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+];
+
+/// The complete environment for a stdio server: the allowlisted variables and
+/// the server's `env_vars` taken from `parent`, then its configured `env` on top.
+/// Provider API keys and other secrets in Oxgraft's environment are not passed
+/// unless the user names them.
+fn server_env(config: &ServerConfig, parent: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let same = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
+    let extra = if cfg!(windows) { WINDOWS_ENV } else { &[] };
+    let allowed =
+        |k: &str| BASE_ENV.iter().chain(extra).any(|a| same(a, k)) || config.env_vars.iter().any(|a| same(a, k));
+    let mut env: Vec<(String, String)> = parent.filter(|(k, _)| allowed(k)).collect();
+    for (k, v) in &config.env {
+        env.retain(|(name, _)| !same(name, k));
+        env.push((k.clone(), v.clone()));
+    }
+    env
+}
+
 impl Client {
     pub fn spawn(name: &str, config: &ServerConfig, cwd: &std::path::Path) -> Result<Arc<Self>, String> {
+        let parent = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
         let mut child = Command::new(&config.command)
             .args(&config.args)
-            .envs(&config.env)
+            // A clean environment: never hand provider keys to a third-party server.
+            .env_clear()
+            .envs(server_env(config, parent))
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -494,6 +538,49 @@ mod tests {
         let warnings = register(&mut tools, vec![tool("s", "x"), tool("s", "x"), tool("s", "y")]);
         assert_eq!(tools.len(), before + 2);
         assert_eq!(warnings, vec!["MCP tool `mcp__s__x` not added: another tool already has that name"]);
+    }
+
+    // SPEC-0005 AC3 (GRAFT-0135): stdio servers get an allowlisted environment.
+    #[test]
+    fn stdio_servers_get_only_allowlisted_env() {
+        let parent = [("PATH", "/bin"), ("HOME", "/h"), ("ANTHROPIC_API_KEY", "sk-secret"), ("MY_TOKEN", "t")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        let config = ServerConfig {
+            env: HashMap::from([("PATH".to_string(), "/custom".to_string()), ("EXTRA".to_string(), "1".to_string())]),
+            env_vars: vec!["MY_TOKEN".into()],
+            ..Default::default()
+        };
+        let mut env = server_env(&config, parent.into_iter());
+        env.sort();
+        let expect = [("EXTRA", "1"), ("HOME", "/h"), ("MY_TOKEN", "t"), ("PATH", "/custom")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(env, expect.to_vec());
+    }
+
+    // GRAFT-0135, end to end: a real server process sees the cleaned environment.
+    #[cfg(unix)]
+    #[test]
+    fn stdio_server_process_does_not_inherit_secrets() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-mcp-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = ServerConfig {
+            command: "sh".into(),
+            args: vec!["-c".into(), "env > env.txt".into()],
+            env: HashMap::from([("FROM_CONFIG".to_string(), "yes".to_string())]),
+            env_vars: vec!["CARGO_MANIFEST_DIR".into()],
+            ..Default::default()
+        };
+        assert!(connect("dump", &config, &dir).is_err(), "the fake server exits at once");
+        let dumped = std::fs::read_to_string(dir.join("env.txt")).unwrap();
+        let names: Vec<&str> = dumped.lines().filter_map(|l| l.split_once('=').map(|(k, _)| k)).collect();
+        assert!(names.contains(&"FROM_CONFIG") && names.contains(&"PATH"), "{names:?}");
+        assert_eq!(names.contains(&"CARGO_MANIFEST_DIR"), std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        // Cargo gives test processes many variables; none of them may leak through.
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("CARGO_PKG") || k.ends_with("_API_KEY")) {
+            assert!(!names.contains(&k.as_str()), "{k} leaked");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
