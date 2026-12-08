@@ -1310,4 +1310,41 @@ fn unchanged_files_are_written_after_approval() {
     let outcome = agent.run(&mut session, "task", &mut |_| {});
     assert_eq!(outcome.status, Status::Done);
     assert_eq!(std::fs::read_to_string(ws.0.join("a.txt")).unwrap(), "mine\n");
+
+// GRAFT-0145: a known secret printed by a tool is masked in the history, the
+// tool_result event and the echoed reply; short values are left alone.
+#[test]
+fn known_secrets_are_masked_in_tool_output() {
+    let ws = Ws::new("secrets");
+    let key = "sk-live-abcdef0123456789";
+    std::fs::write(ws.0.join("keys.txt"), format!("OPENAI_API_KEY={key}\nSHORT=abc1234\n")).unwrap();
+    let (status, events, session) = run_with(
+        &ws,
+        json!({"turns": [
+            {"tool_calls": [{"name": "read", "input": {"path": "keys.txt"}}]},
+            {"text": format!("The key is {key}")}
+        ]}),
+        |c| c.secrets = oxgraft_core::Secrets::fixed(vec![key.into(), "abc1234".into()]),
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    let results = tool_results(&events);
+    assert!(results[0].1.contains("OPENAI_API_KEY=<secret-hidden>"), "{results:?}");
+    assert!(results[0].1.contains("SHORT=abc1234"), "short values stay: {results:?}");
+    // No tool result in the history holds the key (the model's own reply is kept as sent).
+    for m in &session.messages {
+        for b in &m.content {
+            if let oxgraft_seams::Block::ToolResult { content, .. } = b {
+                assert!(!content.contains(key), "{content}");
+            }
+        }
+    }
+    let shown: String = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TextDelta { text } | Event::Message { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(shown.contains("The key is <secret-hidden>") && !shown.contains(key), "{shown}");
 }

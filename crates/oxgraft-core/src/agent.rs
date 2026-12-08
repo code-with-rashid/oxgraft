@@ -93,6 +93,9 @@ pub struct AgentConfig {
     pub output_schema: Option<Value>,
     /// Named subagents the `task` tool can start (GRAFT-0106).
     pub subagent_types: Vec<SubagentType>,
+    /// Secret values masked out of tool results and streamed text (GRAFT-0145).
+    /// Read each time output is masked, so rotated keys are covered.
+    pub secrets: crate::secrets::Secrets,
 }
 
 impl AgentConfig {
@@ -118,6 +121,7 @@ impl AgentConfig {
             todo_reminder: true,
             output_schema: None,
             subagent_types: Vec::new(),
+            secrets: crate::secrets::Secrets::default(),
         }
     }
 
@@ -726,7 +730,9 @@ impl<'a> Agent<'a> {
             let completion = if self.config.stream {
                 // Both closures need `emit`; route retries through a cell (ADR 0007).
                 let emit_cell = std::cell::RefCell::new(&mut *emit);
-                stream_with_retries(
+                // Streamed text is masked too, holding back a possibly split secret (GRAFT-0145).
+                let masker = std::cell::RefCell::new(self.config.secrets.stream());
+                let result = stream_with_retries(
                     self.backend(depth).0,
                     &request,
                     &self.config.retry,
@@ -738,8 +744,18 @@ impl<'a> Agent<'a> {
                             message: err.to_string(),
                         })
                     },
-                    &mut |text| (emit_cell.borrow_mut())(&Event::TextDelta { text: text.to_string() }),
-                )
+                    &mut |text| {
+                        let text = masker.borrow_mut().push(text);
+                        if !text.is_empty() {
+                            (emit_cell.borrow_mut())(&Event::TextDelta { text })
+                        }
+                    },
+                );
+                let rest = masker.borrow_mut().finish();
+                if !rest.is_empty() {
+                    (emit_cell.borrow_mut())(&Event::TextDelta { text: rest });
+                }
+                result
             } else {
                 complete_with_retries(
                     self.backend(depth).0,
@@ -833,7 +849,8 @@ impl<'a> Agent<'a> {
             }
 
             let assistant = Message::assistant(completion.content);
-            let text = assistant.text();
+            // Shown and returned masked; the history keeps the reply as sent (GRAFT-0145).
+            let text = self.config.secrets.mask(&assistant.text());
             if !text.trim().is_empty() {
                 final_text = text.clone();
                 emit(&Event::Message { role: EventRole::Assistant, text });
@@ -958,6 +975,7 @@ impl<'a> Agent<'a> {
                             return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
                         }
                         finish_failures += 1;
+                        let out = self.config.secrets.mask(&out);
                         emit(&Event::Warning { message: format!("finish check `{check}` failed; continuing") });
                         session.messages.push(Message::user(format!(
                             "[The task is not done: the check `{check}` failed. Fix the problems below, then finish \
@@ -1028,6 +1046,8 @@ impl<'a> Agent<'a> {
                 } else {
                     self.execute(session, &mut state, &id, &name, &input, emit)
                 };
+                // Known secret values never enter the history or the event stream (GRAFT-0145).
+                let output = ToolOutput { content: self.config.secrets.mask(&output.content), ..output };
                 emit(&Event::ToolResult { id: id.clone(), ok: !output.is_error, output: output.content.clone() });
                 if matches!(name.as_str(), "edit" | "write") && !output.is_error {
                     changed_files = true;
@@ -1046,6 +1066,7 @@ impl<'a> Agent<'a> {
                 } else {
                     verify_failures += 1;
                     emit(&Event::Warning { message: format!("verify command `{command}` failed") });
+                    let out = self.config.secrets.mask(&out);
                     results.push(Block::text(format!(
                         "[Automatic check `{command}` failed after your changes. Fix the problems below.]\n{out}"
                     )));

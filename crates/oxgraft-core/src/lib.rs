@@ -10,9 +10,11 @@ pub mod lock;
 pub mod prompt;
 pub mod retry;
 pub mod schema;
+pub mod secrets;
 pub mod session;
 
 pub use agent::{Agent, AgentConfig, Answer, Approver, Fixed, Outcome, Status, SubagentType};
+pub use secrets::Secrets;
 pub use session::Session;
 
 use oxgraft_protocol::{Event, PROTOCOL_VERSION};

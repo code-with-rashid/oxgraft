@@ -5,6 +5,7 @@ mod commands;
 mod config;
 mod profiles;
 mod render;
+mod secrets;
 mod trust;
 
 use std::io::{BufRead, IsTerminal, Write as _};
@@ -729,6 +730,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.shell = oxgraft_core::hooks::Shell { program, args };
     config.hooks = cfg.hooks.clone();
     config.subagent_types = agents::discover(&ws, cfg.trusted);
+    config.secrets = secrets::source(&cfg.mcp_servers);
     let (mut tools, skills) = oxgraft_tools::for_workspace(&ws);
     for (name, server) in &cfg.mcp_servers {
         match oxgraft_tools::mcp::connect(name, server, &ws) {

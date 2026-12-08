@@ -91,7 +91,7 @@ impl Drop for Client {
 }
 
 /// `${VAR}` in a header value is replaced by that environment variable.
-fn expand_env(value: &str) -> String {
+pub fn expand_env(value: &str) -> String {
     let mut out = String::new();
     let mut rest = value;
     while let Some(start) = rest.find("${") {
