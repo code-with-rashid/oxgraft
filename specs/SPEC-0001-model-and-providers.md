@@ -301,10 +301,11 @@ provider-neutral conversation model and a small `Provider` trait.
   `[NAME]` there is not the profile). For the same setting the credentials
   file wins over the config file; environment keys win over both. Files are
   read only when the environment has no keys.
-- **AC88** The files are parsed strictly: `[section]` headers, `key = value`
-  lines, whole-line comments starting with `#` or `;` and comments after
-  whitespace at a line's end; keys are case-insensitive, values trimmed; an
-  indented line continues the property above it and is skipped. A property
+- **AC88** (amended by AC100) The files are parsed strictly, refusing what
+  the AWS tools' parser would read differently: `[section]` headers,
+  `key = value` lines and whole-line comments starting with `#` or `;`;
+  keys are case-insensitive, values trimmed; an indented line under a
+  property with an empty value is a nested setting and is skipped. A property
   before any section, a line without `=`, an unclosed or empty header or an
   unreadable file is a configuration error naming the file and line number,
   never the line's text. A missing file is no profile.
@@ -377,3 +378,10 @@ provider-neutral conversation model and a small `Provider` trait.
 - **AC99** (review fix 354, amends AC95) An `expires_in` over 3600 s counts
   as 3600 s, so a huge value (up to `u64::MAX`) neither panics on the clock
   nor keeps a token past an hour.
+- **AC100** (review fix 356, amends AC88) As in botocore, `#` or `;` after
+  a value is part of the value (no inline comments). A repeated section, a
+  key set twice in one section (case-insensitively), `key: value`, an
+  indented line continuing a non-empty value (a multi-line value) and a
+  `[DEFAULT]` section are configuration errors naming the file and line. Two
+  config-file sections naming the same profile (`[default]` and
+  `[profile default]`) are refused as ambiguous.

@@ -115,3 +115,17 @@ where the AWS tools use `prod`. It now names the profile when `AWS_PROFILE` is
 unset; both set to different profiles is a configuration error naming both,
 since botocore and the CLI docs disagree on which wins (SPEC-0001 AC98). Test:
 `aws_default_profile_is_honoured`.
+
+## Review fix (iteration 356)
+
+The parser was laxer than botocore's and could read a file differently from
+the AWS tools: `secret = abc ;x` lost `;x` (botocore has no inline comments),
+repeated sections merged and repeated keys took the last value (botocore
+errors), and `[default]` beside `[profile default]` in the config file was
+merged. Now `#`/`;` after a value is part of it; repeated sections or keys,
+`key: value`, multi-line values, `[DEFAULT]` and two config sections naming
+one profile are configuration errors naming the file and line (SPEC-0001
+AC100, amends AC88, whose "as the AWS CLI reads it" is now "refusing what it
+would read differently"). Keys mixed across the two files were fixed with
+iteration 352 (AC97). Test: `parsing_matches_botocore`; `parses_the_aws_file_format`
+and `comments_and_malformed_files` updated.

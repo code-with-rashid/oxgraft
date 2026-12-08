@@ -10,17 +10,24 @@ use std::path::{Path, PathBuf};
 /// One section's properties, keys lowercased.
 pub(crate) type Section = BTreeMap<String, String>;
 
-/// Parse an AWS shared file: `[section]` headers, `key = value` properties,
-/// whole-line comments starting with `#` or `;`, and comments after
-/// whitespace at the end of a line. Keys are lowercased (AWS treats property
-/// names case-insensitively); section names keep their case. An indented line
-/// continues the property above it (nested settings such as `s3 =`) and is
-/// skipped. Anything else is an error naming the line number, never its text,
-/// which may hold a secret. A later value for the same key wins.
+/// Parse an AWS shared file as botocore's parser does, or refuse it:
+/// `[section]` headers, `key = value` properties and whole-line comments
+/// starting with `#` or `;`. A `#` or `;` after a value is part of the value
+/// (botocore has no inline comments). Keys are lowercased (AWS treats
+/// property names case-insensitively); section names keep their case. An
+/// indented line under a property with an empty value is a nested setting
+/// (`s3 =`) and is skipped. A repeated section or key, `key: value`, a
+/// multi-line value and a `[DEFAULT]` section (which botocore errors on, or
+/// reads differently) are refused, as is anything else unparsable (review fix
+/// 356). Errors name the line number, never its text, which may hold a secret.
 pub(crate) fn parse(text: &str) -> Result<BTreeMap<String, Section>, String> {
     let mut sections: BTreeMap<String, Section> = BTreeMap::new();
+    let mut section_lines: BTreeMap<String, usize> = BTreeMap::new();
+    let mut key_lines: BTreeMap<String, usize> = BTreeMap::new();
     let mut current: Option<String> = None;
-    let mut after_property = false;
+    // Whether the last property's value was empty (nested settings may follow
+    // it); `None` before the first property of a section.
+    let mut last_value_empty: Option<bool> = None;
     for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let n = i + 1;
         let trimmed = raw.trim();
@@ -28,43 +35,56 @@ pub(crate) fn parse(text: &str) -> Result<BTreeMap<String, Section>, String> {
             continue;
         }
         if raw.starts_with([' ', '\t']) {
-            if !after_property {
-                return Err(format!("line {n}: an indented line with no property above it"));
+            match last_value_empty {
+                None => return Err(format!("line {n}: an indented line with no property above it")),
+                Some(false) => {
+                    return Err(format!(
+                        "line {n}: an indented line continuing a value (a multi-line value is not read)"
+                    ));
+                }
+                Some(true) => continue,
             }
-            continue;
         }
-        let line = strip_comment(trimmed);
-        if let Some(rest) = line.strip_prefix('[') {
-            let name = rest.strip_suffix(']').ok_or_else(|| format!("line {n}: a section header without `]`"))?.trim();
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            // As botocore: the header runs to the last `]`; text after it is ignored.
+            let end = rest.rfind(']').ok_or_else(|| format!("line {n}: a section header without `]`"))?;
+            let name = rest[..end].trim();
             if name.is_empty() {
                 return Err(format!("line {n}: an empty section name"));
             }
+            if name == "DEFAULT" {
+                return Err(format!("line {n}: a `[DEFAULT]` section (applied to every profile) is not read"));
+            }
+            if let Some(first) = section_lines.insert(name.to_string(), n) {
+                return Err(format!("line {n}: a section already started on line {first}"));
+            }
             sections.entry(name.to_string()).or_default();
             current = Some(name.to_string());
-            after_property = false;
+            key_lines.clear();
+            last_value_empty = None;
             continue;
         }
-        let (key, value) = line.split_once('=').ok_or_else(|| format!("line {n}: expected `key = value`"))?;
+        let colon = || format!("line {n}: `key: value` is not read; write `key = value`");
+        let (key, value) = trimmed
+            .split_once('=')
+            .ok_or_else(|| if trimmed.contains(':') { colon() } else { format!("line {n}: expected `key = value`") })?;
         let key = key.trim();
+        if key.contains(':') {
+            return Err(colon());
+        }
         if key.is_empty() {
             return Err(format!("line {n}: a property with no name"));
         }
         let section = current.as_ref().ok_or_else(|| format!("line {n}: a property before any `[section]`"))?;
-        sections.entry(section.clone()).or_default().insert(key.to_ascii_lowercase(), value.trim().to_string());
-        after_property = true;
+        let key = key.to_ascii_lowercase();
+        if let Some(first) = key_lines.insert(key.clone(), n) {
+            return Err(format!("line {n}: a property already set on line {first} of this section"));
+        }
+        let value = value.trim();
+        last_value_empty = Some(value.is_empty());
+        sections.entry(section.clone()).or_default().insert(key, value.to_string());
     }
     Ok(sections)
-}
-
-/// Drop a comment that starts after whitespace (`key = v # note`).
-fn strip_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    for i in 1..bytes.len() {
-        if matches!(bytes[i], b'#' | b';') && matches!(bytes[i - 1], b' ' | b'\t') {
-            return line[..i].trim_end();
-        }
-    }
-    line
 }
 
 /// The profile name a config-file section is for: `[default]` and
@@ -148,14 +168,23 @@ impl Profile {
         if let Some(path) = &profile.config_path
             && let Some(sections) = read(path)?
         {
-            // `[default]` and `[profile default]` both name the default profile.
-            let mut merged: Option<Section> = None;
+            // `[default]` and `[profile default]` (or `[profile  dev]` and
+            // `[profile dev]`) both name one profile: ambiguous, refused.
+            let mut found: Option<(String, Section)> = None;
             for (section, values) in sections {
-                if config_profile(&section) == Some(profile.name.as_str()) {
-                    merged.get_or_insert_with(Section::new).extend(values);
+                if config_profile(&section) != Some(profile.name.as_str()) {
+                    continue;
                 }
+                if let Some((first, _)) = &found {
+                    return Err(format!(
+                        "{}: `[{first}]` and `[{section}]` both name profile `{}`; keep one",
+                        path.display(),
+                        profile.name
+                    ));
+                }
+                found = Some((section, values));
             }
-            profile.config = merged;
+            profile.config = found.map(|(_, values)| values);
         }
         Ok(profile)
     }
@@ -227,15 +256,14 @@ mod tests {
     // settings and errors that never echo the line.
     #[test]
     fn parses_the_aws_file_format() {
-        let text = "\u{feff}# top comment\n; another\n\n[default]\r\nAWS_Access_Key_ID = AKID # inline note\n\
-                    aws_secret_access_key=se#cret;x\n  [ profile  dev ]  ; trailing\nregion=eu-west-1\n\
-                    s3 =\n  max_concurrent_requests = 10\n[default]\nregion = us-east-1\n";
-        // An indented section header is a continuation line, not a header.
+        let text = "\u{feff}# top comment\n; another\n\n[default]  # header comment\r\nAWS_Access_Key_ID = AKID\n\
+                    aws_secret_access_key=se#cret;x\ns3 =\n  [ profile  dev ]  ; nested\n  max = 10\nregion = us-east-1\n";
+        // An indented section header under an empty value is a nested setting, not a header.
         let sections = parse(text).unwrap();
         let default = &sections["default"];
         assert_eq!(default["aws_access_key_id"], "AKID");
-        assert_eq!(default["aws_secret_access_key"], "se#cret;x", "no whitespace before #: part of the value");
-        assert_eq!(default["region"], "us-east-1", "a repeated section adds to the first");
+        assert_eq!(default["aws_secret_access_key"], "se#cret;x");
+        assert_eq!(default["region"], "us-east-1");
         assert!(!sections.contains_key("profile  dev"));
         let sections = parse("[ profile  dev ]  ; c\nregion=eu-west-1\ns3 =\n  max = 10\n").unwrap();
         assert_eq!(sections["profile  dev"]["region"], "eu-west-1");
@@ -257,6 +285,49 @@ mod tests {
             assert_eq!(e, why);
             assert!(!e.contains("s3cr3t") && !e.contains("just-a-secret"));
         }
+    }
+
+    // Review fix 356, SPEC-0001 AC100: the strictness of botocore's parser.
+    // Repeated sections and keys are errors, `;`/`#` after a value are part
+    // of it, and anything botocore reads differently is refused.
+    #[test]
+    fn parsing_matches_botocore() {
+        let sections = parse("[default]\naws_secret_access_key = abc ;x\nregion = us-east-1 # note\n").unwrap();
+        assert_eq!(sections["default"]["aws_secret_access_key"], "abc ;x", "no inline comments");
+        assert_eq!(sections["default"]["region"], "us-east-1 # note");
+        for (bad, why) in [
+            ("[default]\nregion = a\n[default]\nregion = b\n", "line 3: a section already started on line 1"),
+            ("[default]\nRegion = a\nregion = b\n", "line 3: a property already set on line 2 of this section"),
+            ("[default]\nkey: s3cr3t = x\n", "line 2: `key: value` is not read; write `key = value`"),
+            (
+                "[default]\naws_secret_access_key = s3cr3t\n  more\n",
+                "line 3: an indented line continuing a value (a multi-line value is not read)",
+            ),
+            ("[DEFAULT]\nregion = a\n", "line 1: a `[DEFAULT]` section (applied to every profile) is not read"),
+        ] {
+            let e = parse(bad).unwrap_err();
+            assert_eq!(e, why);
+            assert!(!e.contains("s3cr3t"));
+        }
+        // Nested settings under an empty value still read.
+        assert!(parse("[default]\ns3 =\n  max = 1\n  other = 2\nregion = x\n").is_ok());
+        // Two config sections naming one profile are ambiguous.
+        let dir = std::env::temp_dir().join(format!("oxgraft-awsfiles-{}-ambiguous", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config");
+        std::fs::write(&config, "[default]\nregion = us-east-1\n[profile default]\nregion = eu-west-1\n").unwrap();
+        let path = config.display().to_string();
+        let lookup = |name: &str| (name == "AWS_CONFIG_FILE").then(|| path.clone());
+        let e = Profile::load(&lookup, false).unwrap_err();
+        assert!(e.contains("`[default]` and `[profile default]` both name profile `default`"), "{e}");
+        std::fs::write(&config, "[profile dev]\nregion = a\n[profile  dev]\nregion = b\n").unwrap();
+        let named = |name: &str| match name {
+            "AWS_CONFIG_FILE" => Some(path.clone()),
+            "AWS_PROFILE" => Some("dev".into()),
+            _ => None,
+        };
+        assert!(Profile::load(&named, false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

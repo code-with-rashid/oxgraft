@@ -731,7 +731,7 @@ mod tests {
         let home = AwsHome::new(
             "default",
             Some("# keys\n[default]\naws_access_key_id = AKIDFILE\naws_secret_access_key = fileSecretKey123456\n"),
-            Some("[default]\nregion = eu-central-1 ; Frankfurt\n[profile other]\nregion = us-west-2\n"),
+            Some("[default]\n; Frankfurt\nregion = eu-central-1\n[profile other]\nregion = us-west-2\n"),
         );
         assert_eq!(home.keys(), ("AKIDFILE".into(), "fileSecretKey123456".into(), None, "eu-central-1".into()));
         assert!(format!("{:?}", home.build().unwrap()).contains("Some(\"default\")"));
@@ -928,21 +928,22 @@ mod tests {
         assert!(e.message.contains("AWS_DEFAULT_PROFILE is `stage`, but no such profile"), "{}", e.message);
     }
 
-    // GRAFT-0186, SPEC-0001 AC88: comments and spacing are read as the AWS CLI
-    // reads them; a malformed file is an error naming the file and line only.
+    // GRAFT-0186, SPEC-0001 AC88, AC100: comments and spacing are read as
+    // botocore reads them (whole-line comments only); a malformed file is an
+    // error naming the file and line only.
     #[test]
     fn comments_and_malformed_files() {
         let home = AwsHome::new(
             "comments",
             Some(
                 "; credentials\n  \n[default]   # main\n# aws_access_key_id = AKIDCOMMENTED\n\
-                 AWS_ACCESS_KEY_ID=AKIDREAL   ; note\n\taws_secret_access_key = continuation\n\
-                 aws_secret_access_key\t=\tcommentSecret+/123\n",
+                 AWS_ACCESS_KEY_ID=AKIDREAL\n\t; an indented comment\n\
+                 aws_secret_access_key\t=\tcommentSecret+/123 ;part of it\n",
             ),
             Some("[default]\nregion=us-east-1\n"),
         );
         assert_eq!(home.keys().0, "AKIDREAL");
-        assert_eq!(home.keys().1, "commentSecret+/123");
+        assert_eq!(home.keys().1, "commentSecret+/123 ;part of it", "no inline comments, as botocore");
         let home = AwsHome::new("malformed", Some("[default]\nbrokenSecretLine\n"), None);
         let e = home.build().unwrap_err();
         assert_eq!(e.kind, ErrorKind::Config);
