@@ -82,7 +82,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
 - **Learning**: all 17 watched harnesses reviewed at their latest tags on
   2026-12-08 (Roo Code is archived; first reviews of newly discovered harnesses
   in progress); `pnpm watch` supports `tag_pattern`, `--git` and `--discover`;
-  135+ graft records; specs SPEC-0001..0006; ADRs 0001–0011 (0010 pending).
+  135+ graft records; specs SPEC-0001..0006; ADRs 0001–0011.
 - **Since 156 (PR #4)**: context seam consulted (`lean-context` trial profile
   prunes old tool output, ADR 0008); overflow → compact and retry once;
   compaction thrash breaker; stalled streams retried once with a lifetime cap;

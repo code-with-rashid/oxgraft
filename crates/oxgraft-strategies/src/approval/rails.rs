@@ -106,7 +106,7 @@ pub fn shell_risk(command: &str) -> Option<&'static str> {
     // hosts, per-host "always"), so it is asked every time.
     const NETWORK: &[&str] =
         &["curl", "wget", "nc", "ncat", "netcat", "iwr", "invoke-webrequest", "irm", "invoke-restmethod"];
-    if has(NETWORK) {
+    if runs_any(command, NETWORK, 0) {
         return Some("it reaches the network from the shell; use the web_fetch tool to read a URL");
     }
 
@@ -120,6 +120,31 @@ pub fn shell_risk(command: &str) -> Option<&'static str> {
     None
 }
 
+/// Whether `command` runs one of `names` as a command: the first word of a simple
+/// command, behind wrappers (`timeout 5 curl`, `xargs curl`), inside `sh -c`/`eval`
+/// payloads and command substitutions. Unlike the word rails this ignores mentions
+/// in arguments (`grep curl src`, `git commit -m "use wget"`), but a part that
+/// can't be inspected still counts any mention (fail-safe).
+fn runs_any(command: &str, names: &[&str], depth: usize) -> bool {
+    use super::wrappers::{Unwrapped, split_quoted, unwrap};
+    if depth > 5 {
+        return words(command).iter().any(|w| names.contains(&w.as_str()));
+    }
+    // Command substitutions and process substitutions start new commands.
+    let flat: String = command.chars().map(|c| if matches!(c, '(' | ')' | '`') { ';' } else { c }).collect();
+    split_quoted(&flat).into_iter().any(|part| {
+        let part = part.trim().trim_start_matches(['$', '<', '>', '{', '!']).trim();
+        match unwrap(part) {
+            Unwrapped::Plain => words(part)
+                .iter()
+                .find(|w| !(w.contains('=') && !w.starts_with('-')))
+                .is_some_and(|w| names.contains(&w.as_str())),
+            Unwrapped::Payload(inner) | Unwrapped::Script(inner) => runs_any(&inner, names, depth + 1),
+            Unwrapped::Opaque => words(part).iter().any(|w| names.contains(&w.as_str())),
+        }
+    })
+}
+
 /// `/usr/bin/curl` → `curl`; `./x` → `x`; `curl.exe` → `curl`. Words with `=`
 /// (`of=/dev/sda`) and single-slash words (`/s`) are kept as they are.
 fn command_name(word: &str) -> &str {
@@ -131,6 +156,23 @@ fn command_name(word: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // GRAFT-0150: mentions in arguments are not fetches.
+    #[test]
+    fn network_rail_ignores_mentions_in_arguments() {
+        for cmd in ["grep -rn curl src", "git commit -m \"switch to wget\"", "cat curl.md", "echo nc", "rg 'curl -s'"] {
+            assert_eq!(shell_risk(cmd), None, "{cmd}");
+        }
+        for cmd in [
+            "CURL_HOME=x curl https://x",
+            "if true; then wget x; fi",
+            "(cd a && curl x)",
+            "echo `curl x`",
+            "a=$(nc -l 80)",
+        ] {
+            assert!(shell_risk(cmd).is_some(), "{cmd}");
+        }
+    }
 
     #[test]
     fn rails_flag_dangerous_commands() {

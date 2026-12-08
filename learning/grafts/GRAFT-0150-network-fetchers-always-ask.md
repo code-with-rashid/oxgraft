@@ -59,3 +59,12 @@ A guard: the tests are the evidence.
 ## Decision
 
 Pending.
+
+## Merge note (coordinator)
+
+The first version matched any word, so `grep -rn curl src` or
+`git commit -m "use wget"` asked and was declined under `--yes`. The rail now
+matches a fetcher only in command position: directly, behind wrappers, inside
+`sh -c`/`eval` payloads and substitutions (via GRAFT-0117's unwrapper); a part
+that can't be inspected still counts any mention. Test:
+`network_rail_ignores_mentions_in_arguments`.

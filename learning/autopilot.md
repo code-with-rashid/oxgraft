@@ -76,11 +76,11 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Declarative shell-backed custom tools, trust-gated (crush)
 - [ ] Compaction threshold cap on 1M-token windows (claude-code; needs evaluation)
 - [x] (GRAFT-0149) `--yes` must not auto-approve risk-rail commands; `--yes-risky` opt-out (kimi-code P5, warp) — security
-- [ ] (in flight, GRAFT-0150) curl/wget/nc always ask, never covered by "always"; hint web_fetch (vtcode A) — security
-- [ ] (in flight, GRAFT-0151) Loop guard catches repeating cycles of length 2–4 (forgecode P2)
+- [x] (GRAFT-0150) curl/wget/nc always ask, never covered by "always"; hint web_fetch (vtcode A) — security
+- [x] (GRAFT-0151) Loop guard catches repeating cycles of length 2–4 (forgecode P2)
 - [x] (GRAFT-0152) Offload any oversized tool result to `.oxgraft/outputs/` with paging hint (deepagents C; extends GRAFT-0060)
-- [ ] (in flight, GRAFT-0153) `error_kind` on tool_result events, counted in `stats` (oh-my-pi D) — helps M4
-- [ ] (in flight, GRAFT-0154) `context_compacted` protocol event instead of matching warning text (eval runner finding)
+- [x] (GRAFT-0153) `error_kind` on tool_result events, counted in `stats` (oh-my-pi D) — helps M4
+- [x] (GRAFT-0154) `context_compacted` protocol event instead of matching warning text (eval runner finding)
 - [x] (GRAFT-0155) lean-context refinement: protect the last 2 whole tool batches, keep inputs ≤1 KiB (vtcode B; GRAFT-0111)
 - [ ] `recall` tool over pre-compaction history + anchor index in summaries (hermes A; needs evaluation)
 - [ ] Deterministic trace compaction as a profile and as fallback when the summary fails (forgecode P1)
