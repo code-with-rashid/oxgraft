@@ -198,6 +198,25 @@ fn deny_rules_resist_known_shell_bypasses() {
         "export GIT_SSH_COMMAND='git push' && git fetch",
         "export GIT_SSH_COMMAND=\"$X\"; git fetch",
         "GIT_SSH_COMMAND='git push' timeout 5 git fetch",
+        // SPEC-0006 AC112 (review fix 299): git variables set without an
+        // assignment word, or exported with a value that can't be read.
+        "printf -v GIT_CONFIG_PARAMETERS \"'alias.f=push'\"; export GIT_CONFIG_PARAMETERS; git f",
+        "printf -vGIT_SSH_COMMAND 'git push'; export GIT_SSH_COMMAND; git fetch",
+        "read -r GIT_CONFIG_PARAMETERS < cfg; export GIT_CONFIG_PARAMETERS; git f",
+        "read -r GIT_SSH_COM''MAND < f; export GIT_SSH_COMMAND; git fetch",
+        "read -r GIT_SSH_COMMAND < f; timeout 5 git fetch",
+        "mapfile -t GIT_CONFIG_PARAMETERS < cfg; export GIT_CONFIG_PARAMETERS; git f",
+        "declare -n r=GIT_SSH_COMMAND; r='git push'; export GIT_SSH_COMMAND; git fetch",
+        "n=GIT_SSH_COMMAND; declare -n r=$n; r='git push'; export GIT_SSH_COMMAND; git fetch",
+        "declare -n r=\"$N\"; r='git push'; export GIT_SSH_COMMAND; git fetch",
+        "export GIT_CONFIG_PARAMETERS; git f",
+        "export GIT_SSH_COMMAND && git fetch",
+        "declare -x GIT_SSH_COMMAND; git fetch",
+        "GIT_SSH_COMMAND=x; read GIT_SSH_COMMAND < f; export GIT_SSH_COMMAND; git fetch",
+        "eval \"export GIT_SSH_COMMAND='git push'\"; git fetch",
+        "export \"$N\"; git fetch",
+        "export \"$N=git push\"; git fetch",
+        "read -r \"$N\" < f; export GIT_SSH_COMMAND; git fetch",
     ] {
         let a = with_allow.decide(&act(cmd));
         let b = deny_only.decide(&act(cmd));
@@ -282,6 +301,11 @@ fn deny_rules_resist_known_shell_bypasses() {
         "ls | xargs -I{} cp {} out/",
         "find . -name '*.log' -exec gzip {} \\;",
         "unshare -r id",
+        // SPEC-0006 AC112: variables that aren't git's stay ordinary.
+        "read -r line < f; git status",
+        "printf -v x '%s' y; git status",
+        "declare -n r=arr; git status",
+        "export EDITOR=vim; git status",
         // SPEC-0006 AC110: attached redirections stay ordinary.
         "cargo test>out.txt",
         "git status>/dev/null",
@@ -322,6 +346,9 @@ fn deny_rules_resist_known_shell_bypasses() {
         // SPEC-0006 AC93: an exported program variable asks like a prefix one.
         "export GIT_PAGER=cat; git status",
         "GIT_PAGER=less; export GIT_PAGER; git log",
+        // SPEC-0006 AC112: an unread value asks like `GIT_PAGER="$X"`.
+        "read -r GIT_PAGER < f; export GIT_PAGER; git log",
+        "export GIT_PAGER; git log",
     ] {
         let a = allow_all.decide(&act(cmd));
         if a == Decision::Allow {

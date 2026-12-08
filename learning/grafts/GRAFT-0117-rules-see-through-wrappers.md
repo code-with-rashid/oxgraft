@@ -290,3 +290,24 @@ stdin arguments of `xargs` (`echo push | xargs git`, `xargs -I{} git {}`).
 rules; a deny such as `rm -rf*` now also covers `… | xargs rm`, whose
 arguments may be `-rf x`. SPEC-0006 AC111; tests
 `deny_rules_resist_known_shell_bypasses`, `more_wrappers_are_unwrapped`.
+
+## Review fix (iteration 299)
+
+Review 282 (S3) found that AC93 only read git variables from `NAME=VALUE`
+words, so a value set another way and exported bare reached git unseen:
+`printf -v GIT_CONFIG_PARAMETERS "'alias.f=push'"; export
+GIT_CONFIG_PARAMETERS; git f` (the alias runs), `read -r
+GIT_CONFIG_PARAMETERS < cfg; …`, `declare -n r=GIT_SSH_COMMAND; r='git
+push'; …` and a plain `export GIT_CONFIG_PARAMETERS; git f` were all Allow
+under a `git push*` deny. A part that may set or export a git variable with
+a value that can't be read now adds an unknown `GIT_CONFIG_PARAMETERS` for
+the rest of the line, so later git parts are `ask`, or denied when any shell
+deny rule exists (as AC56 already did for `GIT_CONFIG_PARAMETERS="$X"`). The
+test is deliberately broad: any mention of a git variable outside a
+`NAME=VALUE` word (which also covers `mapfile`, `eval "export …"` and
+namerefs), a dynamic variable name in `export`/`declare`-like commands and
+dynamic `read`/`mapfile`/`printf -v` operands. A bare `export VAR` after
+`VAR=…` on the same line keeps its known value. Accepted cost: a line that
+merely mentions a git variable before a git part (`unset GIT_PAGER; git
+log`) asks. SPEC-0006 AC112; tests `deny_rules_resist_known_shell_bypasses`,
+`more_wrappers_are_unwrapped`.

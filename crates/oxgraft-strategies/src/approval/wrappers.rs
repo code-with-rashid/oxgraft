@@ -1671,6 +1671,60 @@ pub(super) fn git_assignments(part: &str) -> Vec<String> {
         .collect()
 }
 
+/// An assignment standing for git variables whose values can't be read: read
+/// like `GIT_CONFIG_PARAMETERS` set to an expansion, so every later git part
+/// is at least `ask` and denied when a shell deny rule exists (review fix 299).
+pub(super) const UNKNOWN_GIT_ENV: &str = "GIT_CONFIG_PARAMETERS=\"$OXGRAFT_UNKNOWN\"";
+
+/// Whether the simple command `part` may set, export or alias one of git's
+/// config or program variables with a value that can't be read (review fix
+/// 299): bash sets variables without an assignment word too
+/// (`printf -v GIT_CONFIG_PARAMETERS …`, `read GIT_SSH_COMMAND`, `mapfile`,
+/// a `declare -n` nameref, `eval "export …"`), and a bare `export NAME` exports
+/// whatever it holds. So any mention of a git variable outside a `NAME=VALUE`
+/// word counts, unless `known` (the assignments seen so far) gives its
+/// value, as does a variable name that is an expansion in
+/// `export`/`declare`-like commands and any expansion in `read`/`mapfile`
+/// operands or `printf -v`. Read generously: it only makes later git parts
+/// stricter.
+pub(super) fn git_env_unknown(part: &str, known: &[String]) -> bool {
+    let Some(toks) = tokens(part) else { return false };
+    let c = command_word(part, &toks);
+    let name = toks.get(c).map(|t| program(&t.value)).unwrap_or_default();
+    let exporter = matches!(name.as_str(), "export" | "declare" | "typeset" | "local" | "readonly");
+    let mentions = |text: &str| text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(git_variable);
+    for (k, t) in toks.iter().enumerate() {
+        if is_assignment(&t.value) && git_variable(t.value.split('=').next().unwrap_or("")) {
+            continue;
+        }
+        // `VAR=…; export VAR`: the value was read from the assignment.
+        if exporter && k > c && known.iter().any(|a| a.split('=').next() == Some(t.value.as_str())) {
+            continue;
+        }
+        if mentions(&part[t.start..t.end]) || mentions(&t.value) {
+            return true;
+        }
+    }
+    let Some(args) = toks.get(c + 1..) else { return false };
+    let options_end = args.iter().position(|t| !t.value.starts_with(['-', '+'])).unwrap_or(args.len());
+    match name.as_str() {
+        "export" | "declare" | "typeset" | "local" | "readonly" => {
+            let nameref = args[..options_end].iter().any(|t| t.value.starts_with('-') && t.value.contains('n'));
+            args[options_end..].iter().any(|t| {
+                let name = t.pattern.split('=').next().unwrap_or("");
+                name.contains(ANY) || (nameref && t.dynamic())
+            })
+        }
+        "read" | "mapfile" | "readarray" => args.iter().any(Token::dynamic),
+        "printf" => args.iter().enumerate().any(|(k, t)| match t.value.strip_prefix("-v") {
+            Some("") => args.get(k + 1).is_some_and(Token::dynamic),
+            Some(_) => t.dynamic(),
+            None => false,
+        }),
+        _ => false,
+    }
+}
+
 /// Options whose value is free text (a message, a pattern), not a path.
 const TEXT_OPTIONS: &[&str] = &[
     "-m",
@@ -2419,6 +2473,17 @@ mod tests {
         assert_eq!(git_exports("GIT_PAGER=less"), ["GIT_PAGER=less"]);
         assert_eq!(git_exports("declare -gx GIT_CONFIG_COUNT=1"), ["GIT_CONFIG_COUNT=1"]);
         assert!(git_exports("declare GIT_PAGER=x").is_empty() && git_exports("GIT_PAGER=x git log").is_empty());
+        // SPEC-0006 AC112 (review fix 299)
+        let known = ["GIT_PAGER=less".to_string()];
+        for part in
+            ["printf -v GIT_PAGER x", "read GIT_SSH", "export GIT_SSH_COMMAND", "declare -n r=$n", "export \"$N\""]
+        {
+            assert!(git_env_unknown(part, &known), "{part}");
+        }
+        for part in ["export GIT_PAGER", "export GIT_PAGER=x", "read line", "export PATH=$PATH:/x", "git status"] {
+            assert!(!git_env_unknown(part, &known), "{part}");
+        }
+        assert!(git_env_unknown("read GIT_PAGER", &known));
         assert_eq!(path_words("cat -n '.env' --file=a.txt"), ["cat", ".env", "a.txt"]);
         assert_eq!(path_words("git commit -m 'x .env' --grep=.env -- .env"), ["git", "commit", ".env"]);
         assert_eq!(path_words("grep -r '.env' src"), ["grep", "src"]);

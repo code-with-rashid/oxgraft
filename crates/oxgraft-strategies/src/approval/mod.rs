@@ -221,7 +221,7 @@ impl OrderedRules {
                 }
             }
             let env: Vec<String> = exported.iter().cloned().chain(wrappers::git_assignments(part)).collect();
-            exported.extend(wrappers::git_exports(part));
+            note_exports(&mut exported, part);
             let (payload, code) = match unwrap(part) {
                 Unwrapped::Plain => continue,
                 Unwrapped::Opaque => {
@@ -297,7 +297,7 @@ impl OrderedRules {
             {
                 return Some(d);
             }
-            exported.extend(wrappers::git_exports(part));
+            note_exports(&mut exported, part);
             if let Unwrapped::Payload(p) | Unwrapped::Script(p) = unwrap(part) {
                 let inner = self.decide_command(&p, depth + 1);
                 if inner.0 == Decision::Deny {
@@ -381,6 +381,16 @@ impl OrderedRules {
         }
         worst
     }
+}
+
+/// Add the git variables the shell part `part` leaves set for later parts
+/// (review fix 283), or [`wrappers::UNKNOWN_GIT_ENV`] when it may set or
+/// export one whose value can't be read (review fix 299).
+fn note_exports(exported: &mut Vec<String>, part: &str) {
+    if wrappers::git_env_unknown(part, exported) && !exported.iter().any(|e| e == wrappers::UNKNOWN_GIT_ENV) {
+        exported.push(wrappers::UNKNOWN_GIT_ENV.to_string());
+    }
+    exported.extend(wrappers::git_exports(part));
 }
 
 /// `part` with git variables exported earlier on the line set for it as

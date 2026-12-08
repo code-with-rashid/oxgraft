@@ -333,6 +333,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `export GIT_PAGER=cat; git status` is at least `ask`, like
   `GIT_PAGER=cat git status`. Variables set as assignments on a wrapper
   (`GIT_SSH_COMMAND=… timeout 5 git fetch`) reach the command it runs.
+  Values set without an assignment word: AC112.
 - **AC94** The catch-all `*` path rules (the default `*.env` deny) are also
   matched against each word of a shell part that may name a file, with quotes
   removed: `cat '.env'`, `cat ".env"`, `cat .e''nv`, `cat < '.env'` and
@@ -359,6 +360,17 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   appended when a replacement string is present; and `xargs` arguments from
   stdin, in place of `-I STR`/`-i` or appended (`echo push | xargs git`). All
   of these meet a deny on `git push*`. `parallel -I STR` is uninspectable.
+- **AC112** (extends AC93) A part that may set or export one of git's config
+  or program variables with a value that can't be read makes every later git
+  part read as if `GIT_CONFIG_PARAMETERS` were set to an expansion: at least
+  `ask`, and denied when any shell deny rule exists. That is any mention of
+  such a variable outside a `NAME=VALUE` word (`printf -v GIT_X …`,
+  `read GIT_X`, `mapfile GIT_X`, `declare -n r=GIT_X`,
+  `eval "export GIT_X=…"`, a bare `export GIT_X` or `declare -x GIT_X`
+  whose value no earlier `GIT_X=…` gave), a variable name that is an
+  expansion in `export`/`declare`/`typeset`/`local`/`readonly` (or any
+  expansion in a nameref), and an expansion among the operands of `read`,
+  `mapfile`/`readarray` or `printf -v`. `VAR=…; export VAR` keeps AC93.
 - **AC100** A sandboxed command can't reach the host's unix sockets (D-Bus,
   docker.sock, ssh and gpg agents), with or without network. Linux: bubblewrap
   loads a seccomp filter (`--seccomp`) for the forwarder and the command that
