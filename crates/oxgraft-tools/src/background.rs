@@ -33,6 +33,9 @@ struct Process {
     reaped: bool,
     /// The model has been told that it exited (GRAFT-0142).
     notified: bool,
+    /// When the shell was first seen to have exited while its output was
+    /// still being copied (see [`Process::exit`]).
+    exit_seen: Option<std::time::Instant>,
     /// Read-only placeholders the OS sandbox made for this command; removed
     /// when the process is forgotten (after it was stopped).
     _placeholders: Option<crate::sandbox::Placeholders>,
@@ -40,9 +43,20 @@ struct Process {
 
 impl Process {
     /// How the shell exited, or None while it runs. Never reaps it on Unix.
+    ///
+    /// An exit counts once the output readers have drained the pipes, so a
+    /// notice or listing never misses the command's last lines; a pipe still
+    /// held open by something the command left running delays it by at most
+    /// [`DRAIN_GRACE`].
     fn exit(&mut self) -> Result<Option<String>, String> {
-        if self.exit.is_none() {
-            self.exit = peek_exit(&mut self.child)?;
+        if self.exit.is_none()
+            && let Some(exit) = peek_exit(&mut self.child)?
+        {
+            let drained = self.output.lock().map_or(true, |o| o.open_pipes == 0);
+            let seen = *self.exit_seen.get_or_insert_with(std::time::Instant::now);
+            if drained || seen.elapsed() >= DRAIN_GRACE {
+                self.exit = Some(exit);
+            }
         }
         Ok(self.exit.clone())
     }
@@ -92,7 +106,13 @@ pub(crate) struct Buffer {
     data: Vec<u8>,
     /// Bytes dropped from the front so far.
     dropped: usize,
+    /// Pipes of a background command whose reader has not reached end of file.
+    open_pipes: usize,
 }
+
+/// How long an exited command's output may still be copied before its exit is
+/// reported anyway (a background child can keep the pipe open forever).
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Buffer {
     pub(crate) fn push(&mut self, bytes: &[u8]) {
@@ -136,6 +156,9 @@ pub fn start(
     .into_iter()
     .flatten()
     .collect();
+    if let Ok(mut o) = output.lock() {
+        o.open_pipes = pipes.len();
+    }
     for mut pipe in pipes {
         let out = output.clone();
         std::thread::spawn(move || {
@@ -147,6 +170,9 @@ pub fn start(
                 if let Ok(mut o) = out.lock() {
                     o.push(&buf[..n]);
                 }
+            }
+            if let Ok(mut o) = out.lock() {
+                o.open_pipes = o.open_pipes.saturating_sub(1);
             }
         });
     }
@@ -161,6 +187,7 @@ pub fn start(
             exit: None,
             reaped: false,
             notified: false,
+            exit_seen: None,
             _placeholders: placeholders,
         },
     );
@@ -193,6 +220,7 @@ pub(crate) fn adopt(
         exit: None,
         reaped: false,
         notified: false,
+        exit_seen: None,
         _placeholders: placeholders.take(),
     };
     reg.insert(id, process);
@@ -617,6 +645,46 @@ mod tests {
 
     // Review fix: finished commands don't pile up; the oldest finished ones are
     // stopped and forgotten, running ones are kept.
+    // GRAFT-0142 fix: an exit is reported only after the output is copied (or
+    // after the grace period), so the exit notice can't miss the last lines.
+    #[cfg(unix)]
+    #[test]
+    fn exit_waits_for_the_output_to_drain() {
+        let child = std::process::Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+        let output: Arc<Mutex<Buffer>> = Arc::default();
+        output.lock().unwrap().open_pipes = 1;
+        let mut p = Process {
+            child,
+            output: output.clone(),
+            shown: 0,
+            command: "exit 3".into(),
+            exit: None,
+            reaped: false,
+            notified: false,
+            exit_seen: None,
+            _placeholders: None,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while p.exit_seen.is_none() {
+            assert_eq!(p.exit().unwrap(), None, "reported before the pipe drained");
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        output.lock().unwrap().open_pipes = 0;
+        assert_eq!(p.exit().unwrap().as_deref(), Some("exited with 3"));
+        // A pipe that never closes delays the exit by the grace period only.
+        let child = std::process::Command::new("sh").args(["-c", "exit 4"]).spawn().unwrap();
+        let stuck: Arc<Mutex<Buffer>> = Arc::default();
+        stuck.lock().unwrap().open_pipes = 1;
+        let mut q = Process { child, output: stuck, exit: None, exit_seen: None, ..p };
+        let start = std::time::Instant::now();
+        while q.exit().unwrap().is_none() {
+            assert!(start.elapsed() < DRAIN_GRACE + std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(q.exit.as_deref(), Some("exited with 4"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn finished_commands_are_pruned() {
@@ -631,6 +699,7 @@ mod tests {
                 exit: None,
                 reaped: false,
                 notified: false,
+                exit_seen: None,
                 _placeholders: None,
             }
         };

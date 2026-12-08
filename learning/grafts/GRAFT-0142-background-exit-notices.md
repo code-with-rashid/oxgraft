@@ -62,3 +62,11 @@ Needs tasks with dev servers or long background builds.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 262)
+
+CI caught the exit notice saying "no output" for a command that printed four
+lines: the shell's exit was seen before the reader threads had copied the
+pipes. An exit now counts once every output pipe reached end of file, or
+after a 500 ms grace period (a child the command left running can hold a pipe
+open). Test: `exit_waits_for_the_output_to_drain`.
