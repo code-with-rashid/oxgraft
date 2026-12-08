@@ -3,12 +3,24 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-11-29: user docs with diagrams (`docs/`), iteration 156._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–196._
 
-**Branches:** `main` has iterations 1–156 (PR #1 merged `next` on
-2026-11-25; PR #2 merged the user docs and iteration 156 on 2026-11-29).
-None of it has been tried against a real model yet; the maintainer's
-real-model test is the next step.
+**Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
+adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
+all 17 watched harnesses re-reviewed at their latest tags, a quieter watcher
+with harness discovery, and ~35 grafts and fixes (iterations 157–196). Work
+queue and log: `learning/autopilot.md`. A scheduled task runs a weekly triage
+of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
+`profiles/default.toml`. None of it has been tried against a real model yet;
+the maintainer's real-model test is still the next step.
+
+**Needs the maintainer** (also in `learning/autopilot.md`): behaviour changes
+to review in PR #4: `/commit` no longer runs the repo's commit hooks (0125);
+MCP tools whose names needed sanitising get a hash suffix, so old rules for
+them stop matching (0120); stdio MCP servers no longer inherit the whole
+environment, so list extra variables in `env_vars` (0135); a trusted workspace
+whose hooks/MCP/rules change becomes untrusted until `oxgraft trust` (0118);
+globs containing `..` are refused (0114).
 
 **Docs:** `docs/README.md` is the entry point: getting started, a no-key
 tutorial with the `mock:` model, six concept pages with Mermaid diagrams
@@ -18,7 +30,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Current milestone
 
-**M3 (grafts) done; M4 (evidence) not started.** See `ROADMAP.md`.
+**M3 (grafts) done; M4 (evidence) in progress** (an offline evaluation runner is being built in PR #4). See `ROADMAP.md`.
 
 ## Works now (verified by tests; CI on Linux, macOS, Windows)
 
@@ -67,9 +79,21 @@ renders them (`pnpm site:dev`) and so does GitHub.
   Oxgraft); named subagents from `.agents/agents` / `.claude/agents`;
   `AGENTS.local.md` / `CLAUDE.local.md`; JSON/TOML syntax notes after edits;
   `read` on a directory lists it; `doctor` reports named agents.
-- **Learning**: 16 of 17 watched harnesses reviewed at pinned tags (Roo Code is
-  archived); 109 graft records; 156 logged iterations; specs SPEC-0001..0006;
-  ADRs 0001–0007.
+- **Learning**: all 17 watched harnesses reviewed at their latest tags on
+  2026-12-08 (Roo Code is archived; first reviews of newly discovered harnesses
+  in progress); `pnpm watch` supports `tag_pattern`, `--git` and `--discover`;
+  135+ graft records; specs SPEC-0001..0006; ADRs 0001–0008.
+- **Since 156 (PR #4)**: context seam consulted (`lean-context` trial profile
+  prunes old tool output, ADR 0008); overflow → compact and retry once;
+  compaction thrash breaker; stalled streams retried once with a lifetime cap;
+  output budget raised once after reasoning-only cut-offs; bounded streamed
+  bash output; approval prompts escape hidden characters; rules see through
+  shell wrappers; `.env.*` denied (templates allowed); case-insensitive path
+  rules on macOS/Windows; workspace trust fingerprint + `oxgraft trust`;
+  sandbox keeps `.git`/agent config read-only and uses only a trusted `bwrap`,
+  and the model is told the sandbox's limits; hardened git calls; session
+  lock; MCP env allowlist, unique names, HTTP session renewal; edit keeps
+  mixed line endings and refuses non-UTF-8; subagents pinned fail-closed.
 
 ## Not verified
 
