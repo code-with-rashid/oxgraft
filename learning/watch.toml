@@ -215,4 +215,39 @@ ignore = [
   "bojieli/ai-agent-book",             # book
   "nocobase/nocobase",                 # low-code platform
   "YaoApp/yao",                        # app engine
+  # Triaged 2026-12-08 (autopilot discovery pass):
+  "garrytan/gstack",                   # skills/workflow pack for other agents, not a harness
+  "VoltAgent/awesome-design-md",       # curated list
+  "Leonxlnx/taste-skill",              # skill pack
+  "JuliusBrussee/caveman",             # skill + output-shortening proxy
+  "pbakaus/impeccable",                # design skill pack
+  "addyosmani/agent-skills",           # skill pack
+  "ayghri/i-have-adhd",                # skill
+  "ChromeDevTools/chrome-devtools-mcp",# MCP server
+  "JCodesMore/ai-website-cloner-template", # template
+  "multica-ai/multica",                # workspace for running other agents
+  "herdrdev/herdr",                    # runtime/manager for other agents
+  "headroomlabs-ai/headroom",          # tool-output compression proxy; idea noted, not a harness
+  "openinterpreter/openinterpreter",   # general computer-use agent; stale releases
+  "ultraworkers/claw-code",            # Claude Code rewrite: provenance risk
+  "Kuberwastaken/claurst",             # Claude Code reimplementation: provenance risk
+  "paoloanzn/free-code",               # Claude Code fork: provenance risk
+  "XiaomiMiMo/MiMo-Code",              # opencode fork
+  "MoonshotAI/kimi-cli",               # archived; replaced by MoonshotAI/kimi-code
+  "plandex-ai/plandex",                # inactive since 2025-10
+  "coder/mux",                         # multi-agent manager, not a harness
+  "just-every/code",                   # codex fork
+  "ccch1mneyyy/dsh-Go",                # AGPL port of deepseek-harness (watched)
+  "mksglu/context-mode",               # plugin that keeps tool output out of context; idea noted (GRAFT-0111)
+  "vercel/turborepo",                  # build system
+  "alirezarezvani/claude-skills",      # skill pack
+  "rohitg00/agentmemory",              # memory add-on for other agents
+  "google-labs-code/design.md",        # format spec
+  "GoogleChrome/modern-web-guidance",  # guidance pack
+  "gastownhall/beads",                 # memory/issue tracker add-on
+  "manaflow-ai/cmux",                  # terminal for running agents
+  "BloopAI/vibe-kanban",               # agent manager
+  "OthmanAdi/planning-with-files",     # planning skill
+  "getpaseo/paseo",                    # agent orchestration UI
+  "coleam00/Archon",                   # workflow builder around other agents
 ]
