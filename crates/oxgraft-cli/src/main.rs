@@ -721,7 +721,9 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     let (mut tools, skills) = oxgraft_tools::for_workspace(&ws);
     for (name, server) in &cfg.mcp_servers {
         match oxgraft_tools::mcp::connect(name, server, &ws) {
-            Ok(found) => tools.extend(found),
+            Ok(found) => oxgraft_tools::mcp::register(&mut tools, found)
+                .into_iter()
+                .for_each(|w| eprintln!("oxgraft: warning: {w}")),
             // One broken server must not stop the session (stability over completeness).
             Err(e) => eprintln!("oxgraft: warning: {e}"),
         }

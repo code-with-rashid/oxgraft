@@ -21,7 +21,10 @@ scripts) without letting a cloned repository run code unasked.
   tool name, with a timeout. Exit 2 blocks (pre) or returns feedback (post);
   other failures are warnings only.
 - **AC3** MCP servers from the user config start over stdio; their tools appear
-  as `mcp__<server>__<tool>`; tool errors (`isError`) become tool errors; every
+  as `mcp__<server>__<tool>` (characters outside `[A-Za-z0-9_-]` become `_`;
+  a name that was changed or cut to 64 characters gets a short hash of the
+  original names appended, and a name already taken is refused with a
+  warning); tool errors (`isError`) become tool errors; every
   request times out; a server that fails to start is a warning, not a fatal error.
 - **AC4** Hooks and MCP servers defined by the workspace (`.oxgraft/config.toml`,
   `.mcp.json`) load only when the workspace is listed in the user config's

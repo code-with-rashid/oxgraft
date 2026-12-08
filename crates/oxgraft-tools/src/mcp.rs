@@ -306,10 +306,41 @@ fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
 }
 
-/// The name the model sees, limited to 64 characters of `[A-Za-z0-9_-]`.
+/// 64-bit FNV-1a: a stable, dependency-free hash for name suffixes.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The name the model sees, limited to 64 characters of `[A-Za-z0-9_-]`. When
+/// sanitising or truncating changed the name, an 8-hex-digit hash of the raw
+/// server and tool names is appended (GRAFT-0120, after OpenHands SDK v1.66.0
+/// and Crush 2b99713), so `a.b` and `a_b`, or two long names sharing their first
+/// 64 characters, can't end up as the same tool.
 pub fn tool_name(server: &str, tool: &str) -> String {
-    let name = format!("mcp__{}__{}", sanitize(server), sanitize(tool));
-    name.chars().take(64).collect()
+    let (s, t) = (sanitize(server), sanitize(tool));
+    let name = format!("mcp__{s}__{t}");
+    if s == server && t == tool && name.len() <= 64 {
+        return name;
+    }
+    let suffix = format!("_{:08x}", fnv1a(format!("{server}\0{tool}").as_bytes()) as u32);
+    // Sanitised names are ASCII, so byte and char counts agree.
+    format!("{}{suffix}", &name[..name.len().min(64 - suffix.len())])
+}
+
+/// Add a server's tools to `tools`, refusing any whose name is already taken
+/// (GRAFT-0120): the first registration wins and each refusal is returned as a
+/// warning, instead of two tools silently shadowing each other.
+pub fn register(tools: &mut Vec<Box<dyn Tool>>, found: Vec<Box<dyn Tool>>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for tool in found {
+        let name = tool.action(&json!({})).tool;
+        if tools.iter().any(|t| t.action(&json!({})).tool == name) {
+            warnings.push(format!("MCP tool `{name}` not added: another tool already has that name"));
+        } else {
+            tools.push(tool);
+        }
+    }
+    warnings
 }
 
 /// Start a server and wrap its tools. Errors are returned, not panicked, so one
@@ -432,8 +463,37 @@ mod tests {
 
     #[test]
     fn names_are_sanitized_and_bounded() {
-        assert_eq!(tool_name("git hub", "create.issue"), "mcp__git_hub__create_issue");
+        assert_eq!(tool_name("github", "create_issue"), "mcp__github__create_issue", "clean names are unchanged");
+        let changed = tool_name("git hub", "create.issue");
+        assert!(changed.starts_with("mcp__git_hub__create_issue_") && changed.len() == 35, "{changed}");
         assert!(tool_name(&"x".repeat(100), "y").len() <= 64);
+    }
+
+    // SPEC-0005 AC3 (GRAFT-0120): names stay unique after sanitising and truncating; duplicates are refused.
+    #[test]
+    fn names_stay_unique_and_duplicates_are_refused() {
+        assert_ne!(tool_name("s", "a.b"), tool_name("s", "a_b"));
+        assert_ne!(tool_name("s", "a.b"), tool_name("s", "a,b"));
+        let long = "t".repeat(80);
+        let (a, b) = (tool_name("s", &format!("{long}1")), tool_name("s", &format!("{long}2")));
+        assert!(a != b && a.len() == 64 && b.len() == 64, "{a} {b}");
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+        assert_eq!(tool_name("s", "a.b"), tool_name("s", "a.b"), "stable");
+
+        let tool = |server: &str, name: &str| -> Box<dyn Tool> {
+            let client = Arc::new(Client {
+                name: server.into(),
+                transport: Transport::Http { url: String::new(), headers: Vec::new(), session: Mutex::new(None) },
+                next_id: Mutex::new(1),
+            });
+            let spec = ToolSpec { name: tool_name(server, name), description: String::new(), input_schema: json!({}) };
+            Box::new(McpTool { client, remote_name: name.into(), spec })
+        };
+        let mut tools = crate::builtin();
+        let before = tools.len();
+        let warnings = register(&mut tools, vec![tool("s", "x"), tool("s", "x"), tool("s", "y")]);
+        assert_eq!(tools.len(), before + 2);
+        assert_eq!(warnings, vec!["MCP tool `mcp__s__x` not added: another tool already has that name"]);
     }
 
     #[test]
