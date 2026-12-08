@@ -144,3 +144,13 @@ assignment: `RUSTFLAGS="-D warnings" cargo build` and `CC='gcc -m32' make`
 lost auto-allow under `bash *` allow. The command word is now the first word
 after leading assignments and redirections. SPEC-0006 AC58, test
 `quoted_assignments_do_not_make_the_command_word_quoted`.
+
+## Review fix (iteration 268)
+
+The dequoted view of fix 251 was matched against every rule, including the
+default `*`-tool `*.env` path deny, so `git commit -m "document how to fill .env"`,
+`echo 'cp .env.example .env'` and `git log --grep='.env'` became Deny under
+allow-all (they were Allow before 251). Derived views (dequoted, git options
+removed, and the later base-name and wildcard views) now consult only rules
+whose tool names `bash`; the raw part keeps its old behaviour. SPEC-0006 AC57,
+test `derived_shell_views_ignore_path_rules`.

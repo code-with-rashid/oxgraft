@@ -120,6 +120,17 @@ impl OrderedRules {
         }
     }
 
+    /// A deny for a derived view of a shell part (dequoted, git options removed …).
+    /// Only rules naming the shell tool apply: the catch-all `*` path rules (the
+    /// default `*.env` deny) are for paths, and a quoted argument such as
+    /// `git commit -m "fill .env"` must not read as one (review fix 268).
+    fn view_deny(&self, view: &str) -> Option<(Decision, Option<&Rule>)> {
+        self.rules
+            .iter()
+            .find(|r| r.decision == Decision::Deny && r.tool != "*" && r.matches("bash", view))
+            .map(|r| (Decision::Deny, Some(r)))
+    }
+
     /// Whether any deny rule names the shell tool (not the catch-all `*` tool).
     fn has_shell_deny(&self) -> bool {
         self.rules.iter().any(|r| r.decision == Decision::Deny && r.tool != "*" && wildcard(&r.tool, "bash"))
@@ -151,8 +162,7 @@ impl OrderedRules {
         for part in split_quoted(command) {
             // Rules match the part as the shell reads it too (review fix 251).
             if let Some((plain, quoted)) = wrappers::dequote(part) {
-                let d = self.decide_one("bash", &plain);
-                if d.0 == Decision::Deny {
+                if let Some(d) = self.view_deny(&plain) {
                     return d;
                 }
                 quoted_word |= quoted;
@@ -219,11 +229,10 @@ impl OrderedRules {
             }
         }
         for part in split_quoted(&flat) {
-            if let Some((plain, _)) = wrappers::dequote(part) {
-                let d = self.decide_one("bash", &plain);
-                if d.0 == Decision::Deny {
-                    return Some(d);
-                }
+            if let Some((plain, _)) = wrappers::dequote(part)
+                && let Some(d) = self.view_deny(&plain)
+            {
+                return Some(d);
             }
             if let Some(d) = self.decide_git(part, depth)
                 && d.0 == Decision::Deny
@@ -253,8 +262,7 @@ impl OrderedRules {
         let mut views: Vec<&String> = call.plain.iter().chain(&call.unknown).chain(&call.aliases).collect();
         views.dedup();
         for view in views {
-            let d = self.decide_one("bash", view);
-            if d.0 == Decision::Deny {
+            if let Some(d) = self.view_deny(view) {
                 return Some(d);
             }
         }
@@ -872,6 +880,29 @@ mod tests {
             assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
         }
         assert_eq!(allow_all.decide(&act("bash", "git --frobnicate status")), Decision::Allow, "no git deny rule");
+    }
+
+    #[test]
+    fn derived_shell_views_ignore_path_rules() {
+        // Review fix 268, SPEC-0006 AC57: the default `*`-tool `*.env` deny matched
+        // the dequoted view of these, which were Allow before fix 251.
+        let allow_all = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in [
+            "git commit -m \"document how to fill .env\"",
+            "echo 'cp .env.example .env'",
+            "git log --grep='.env'",
+            "git commit -m 'stop tracking .env'",
+            "git -C . log --grep='.env'",
+        ] {
+            assert_eq!(allow_all.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
+        }
+        // The raw view still meets the path rules, and shell deny rules still see derived views.
+        assert_eq!(allow_all.decide(&act("bash", "cat .env")), Decision::Deny);
+        let env_deny = OrderedRules::with_extra(vec![
+            Rule::new("bash", "*", Decision::Allow),
+            Rule::new("bash", "*.env", Decision::Deny),
+        ]);
+        assert_eq!(env_deny.decide(&act("bash", "cat \".env\"")), Decision::Deny);
     }
 
     #[test]

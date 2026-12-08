@@ -209,6 +209,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   user's own empty file or directory with a protected name, named by a
   tampered or committed record (another identity, or an entry without one), is
   never removed, and such entries are dropped from the record.
+- **AC57** Views derived from a shell part (quotes removed, git options
+  removed, the command word's base name, expansions as wildcards) are matched
+  only against rules whose tool names `bash`, not against the catch-all `*`
+  path rules: `git commit -m "document how to fill .env"`,
+  `echo 'cp .env.example .env'` and `git log --grep='.env'` are not denied by
+  the default `*.env` rule. The raw text of each part still meets every rule.
 - **AC58** The command word of a part is the first word after its leading
   assignments and redirections: a quoted assignment value
   (`RUSTFLAGS="-D warnings" cargo build`, `CC='gcc -m32' make`) does not make
