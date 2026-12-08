@@ -1083,6 +1083,10 @@ impl<'a> Agent<'a> {
                      check your assumptions, and try a different approach.]"
                 )));
             }
+            // What happened between calls, e.g. a background command exited (GRAFT-0142).
+            if depth == 0 {
+                results.extend(self.tools.iter().flat_map(|t| t.notices()).map(Block::text));
+            }
             let stop = consecutive_errors >= MISTAKE_STOP;
             session.messages.push(Message { role: Role::User, content: results });
             if may_change {

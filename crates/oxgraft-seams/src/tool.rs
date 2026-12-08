@@ -68,4 +68,11 @@ pub trait Tool: Send + Sync {
     /// Describe the call for the approval policy (tool name + resource).
     fn action(&self, input: &Value) -> Action;
     fn run(&self, input: &Value, ctx: &ToolContext<'_>) -> ToolOutput;
+    /// Short notes for the model about things that happened between calls,
+    /// such as a background command exiting (GRAFT-0142); each is returned
+    /// once. The agent loop appends them to the next tool-results message.
+    /// An additive default method: existing tools need no change.
+    fn notices(&self) -> Vec<String> {
+        Vec::new()
+    }
 }

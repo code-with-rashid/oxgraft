@@ -1392,3 +1392,57 @@ fn requests_carry_the_session_id() {
     assert_eq!(ids.len(), 2);
     assert!(ids.iter().all(|id| id.as_deref() == Some(session.id.as_str())), "{ids:?}");
 }
+
+// GRAFT-0142: what tools report between calls (e.g. a background command
+// exited) goes into the next tool-results message, after the results.
+#[test]
+fn tool_notices_join_the_next_results() {
+    use oxgraft_seams::{Action, Block, EditFormat, Role, Tool, ToolContext, ToolOutput, ToolSpec};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Notifier(AtomicBool);
+    impl Tool for Notifier {
+        fn spec(&self, _: &dyn EditFormat) -> ToolSpec {
+            ToolSpec { name: "poke".into(), description: "poke".into(), input_schema: json!({"type": "object"}) }
+        }
+        fn action(&self, _: &serde_json::Value) -> Action {
+            Action { tool: "poke".into(), resource: String::new() }
+        }
+        fn run(&self, _: &serde_json::Value, _: &ToolContext<'_>) -> ToolOutput {
+            ToolOutput::ok("poked")
+        }
+        fn notices(&self) -> Vec<String> {
+            if self.0.swap(false, Ordering::SeqCst) {
+                vec!["[background 7 exited with code 3; no output]".into()]
+            } else {
+                vec![]
+            }
+        }
+    }
+
+    let ws = Ws::new("notices");
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"tool_calls": [{"name": "poke", "input": {}}]},
+        {"tool_calls": [{"name": "poke", "input": {}}]},
+        {"text": "finished"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let tools: Vec<Box<dyn Tool>> = vec![Box::new(Notifier(AtomicBool::new(true)))];
+    let agent = Agent::new(&toolkit, &provider, tools, &approver, AgentConfig::new("mock", ws.0.clone()));
+    let mut session = Session::new("mock", "test", &ws.0);
+    let outcome = agent.run(&mut session, "task", &mut |_| {});
+    assert_eq!(outcome.status, Status::Done);
+    let results: Vec<&Vec<Block>> = session
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User && m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })))
+        .map(|m| &m.content)
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(matches!(results[0][0], Block::ToolResult { .. }));
+    assert_eq!(results[0][1], Block::text("[background 7 exited with code 3; no output]"));
+    assert_eq!(results[1].len(), 1, "reported once: {:?}", results[1]);
+}

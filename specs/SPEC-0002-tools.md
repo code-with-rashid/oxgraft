@@ -97,3 +97,6 @@ tools beat many overlapping ones) that is safe by default.
   background id K …"), keeping its output so far in the result and the rest
   for `bash_output`. When the registry is full, or the command is sandboxed,
   it is killed with everything it started, as before.
+- **AC24** When a background command exits, the next tool-results message
+  carries one line "[background K exited with code C; last lines: …]", once
+  per command; none if `bash_output` already showed its exit.

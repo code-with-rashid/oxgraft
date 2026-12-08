@@ -31,6 +31,8 @@ struct Process {
     /// its pid (the process group id) can't be reused by an unrelated process;
     /// after that its group is never signalled again.
     reaped: bool,
+    /// The model has been told that it exited (GRAFT-0142).
+    notified: bool,
 }
 
 impl Process {
@@ -141,7 +143,10 @@ pub fn start(mut child: Child, command: &str) -> Result<u32, String> {
         });
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    reg.insert(id, Process { child, output, shown: 0, command: command.to_string(), exit: None, reaped: false });
+    reg.insert(
+        id,
+        Process { child, output, shown: 0, command: command.to_string(), exit: None, reaped: false, notified: false },
+    );
     Ok(id)
 }
 
@@ -158,8 +163,15 @@ pub(crate) fn adopt(child: Child, command: &str) -> Result<(u32, Arc<Mutex<Buffe
     }
     let output = Arc::new(Mutex::new(Buffer::default()));
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let process =
-        Process { child, output: output.clone(), shown: 0, command: command.to_string(), exit: None, reaped: false };
+    let process = Process {
+        child,
+        output: output.clone(),
+        shown: 0,
+        command: command.to_string(),
+        exit: None,
+        reaped: false,
+        notified: false,
+    };
     reg.insert(id, process);
     Ok((id, output))
 }
@@ -236,6 +248,42 @@ fn stop_all(procs: &mut [&mut Process]) {
     }
 }
 
+/// One line per background command that exited since the model last heard
+/// about it (GRAFT-0142, after Crush's notice when a background job finishes):
+/// "[background K exited with code C; last lines: …]". Each command once; one
+/// whose exit `bash_output` already showed is skipped.
+pub fn exit_notices() -> Vec<String> {
+    let Ok(mut reg) = registry().lock() else { return Vec::new() };
+    let mut notes = Vec::new();
+    for (id, p) in reg.iter_mut() {
+        if p.notified {
+            continue;
+        }
+        let Ok(Some(exit)) = p.exit() else { continue };
+        p.notified = true;
+        let tail = match p.output.lock() {
+            Ok(out) => last_lines(&String::from_utf8_lossy(&out.data), 3, 300),
+            Err(_) => String::new(),
+        };
+        let exit = match exit.strip_prefix("exited with ") {
+            Some(code) if code.parse::<i32>().is_ok() => format!("exited with code {code}"),
+            _ => exit,
+        };
+        let tail = if tail.is_empty() { "no output".to_string() } else { format!("last lines: {tail}") };
+        notes.push(format!("[background {id} {exit}; {tail}]"));
+    }
+    notes
+}
+
+/// The last `n` non-empty lines, joined with " ⏎ ", at most `max` characters
+/// (the end is kept).
+fn last_lines(text: &str, n: usize, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let joined = lines[lines.len().saturating_sub(n)..].join(" ⏎ ");
+    let count = joined.chars().count();
+    if count <= max { joined } else { format!("…{}", joined.chars().skip(count - max).collect::<String>()) }
+}
+
 /// Stop every background process (called when a run or chat ends, and on exit).
 pub fn kill_all() {
     // A poisoned lock still holds the children; stop them anyway.
@@ -267,6 +315,10 @@ impl Drop for StopOnDrop {
 pub struct BashOutput;
 
 impl Tool for BashOutput {
+    fn notices(&self) -> Vec<String> {
+        exit_notices()
+    }
+
     fn spec(&self, _: &dyn EditFormat) -> ToolSpec {
         ToolSpec {
             name: "bash_output".into(),
@@ -307,6 +359,7 @@ impl Tool for BashOutput {
                 .iter_mut()
                 .map(|(id, p)| {
                     let state = status(p);
+                    p.notified |= p.exit.is_some();
                     format!("{id}: {} ({state})", p.command)
                 })
                 .collect();
@@ -319,6 +372,8 @@ impl Tool for BashOutput {
             stop_all(&mut [p]);
         }
         let state = status(p);
+        // The model sees the exit here; no separate notice (GRAFT-0142).
+        p.notified |= p.exit.is_some();
         let (skipped, new) = {
             let Ok(out) = p.output.lock() else { return ToolOutput::error("output buffer poisoned") };
             let skipped = out.dropped.saturating_sub(p.shown);
@@ -431,6 +486,48 @@ mod tests {
         f.run(&BashOutput, json!({"id": id, "kill": true}));
     }
 
+    // GRAFT-0142: an exited background command is reported once, with its
+    // last lines; one whose exit bash_output showed is not.
+    #[test]
+    fn exits_are_noticed_once() {
+        if !matches!(crate::shell_kind(), crate::ShellKind::Posix(_)) {
+            return;
+        }
+        let f = Fixture::new("background-notice");
+        let start = |cmd: &str| -> u64 {
+            let out = f.run(&crate::Bash, json!({"command": cmd, "background": true}));
+            out.content.split_whitespace().nth(3).unwrap().trim_end_matches(';').parse().unwrap()
+        };
+        let noisy = start("echo one; echo two; echo three; echo four; exit 3");
+        let shown = start("exit 0");
+        let running = start("sleep 30");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let exited =
+            |list: &str, id: u64| list.lines().any(|l| l.starts_with(&format!("{id}: ")) && l.contains("(exited"));
+        while !{
+            let list = f.run(&BashOutput, json!({})).content;
+            exited(&list, noisy) && exited(&list, shown)
+        } {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Listing showed both exits; reset one to check the notice itself.
+        registry().lock().unwrap().get_mut(&(noisy as u32)).unwrap().notified = false;
+        let notes = BashOutput.notices();
+        let mine: Vec<&String> = notes.iter().filter(|n| n.starts_with(&format!("[background {noisy} "))).collect();
+        assert_eq!(
+            mine,
+            vec![&format!("[background {noisy} exited with code 3; last lines: two ⏎ three ⏎ four]")],
+            "{notes:?}"
+        );
+        assert!(!notes.iter().any(|n| n.starts_with(&format!("[background {shown} "))), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.starts_with(&format!("[background {running} "))), "{notes:?}");
+        assert!(!BashOutput.notices().iter().any(|n| n.starts_with(&format!("[background {noisy} "))));
+        assert_eq!(last_lines("a\n\nb\n", 3, 300), "a ⏎ b");
+        assert_eq!(last_lines("abcdef", 3, 3), "…def");
+        f.run(&BashOutput, json!({"id": running, "kill": true}));
+    }
+
     // Review fix: output is capped as it arrives, and dropped bytes are reported.
     #[test]
     fn buffer_is_capped_as_output_arrives() {
@@ -503,7 +600,15 @@ mod tests {
         use std::os::unix::process::CommandExt as _;
         let spawn = |script: &str| {
             let child = std::process::Command::new("sh").args(["-c", script]).process_group(0).spawn().unwrap();
-            Process { child, output: Arc::default(), shown: 0, command: script.into(), exit: None, reaped: false }
+            Process {
+                child,
+                output: Arc::default(),
+                shown: 0,
+                command: script.into(),
+                exit: None,
+                reaped: false,
+                notified: false,
+            }
         };
         let mut reg = BTreeMap::new();
         reg.insert(0, spawn("sleep 30"));
