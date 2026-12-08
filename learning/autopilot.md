@@ -225,3 +225,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: review fixes 283–285 merged (shell deny rules see past mid-command redirections, git-core programs, more launchers and exported GIT_* variables; `cat '.env'` denied again; verify gate ignores only `||`-guarded exits). In flight: R14 sandbox/proxy (286–293).
 - 2026-12-08: started image input (GRAFT-0177, iteration 296, ADR 0014 if a seam change is needed). PR #4 body updated through 295.
 - 2026-12-08: image input (GRAFT-0177, iteration 296, ADR 0014) and sandbox/proxy review fixes 286–293 merged; all 17 findings of the 265–281 review are fixed.
+- 2026-12-08: started an independent review of iterations 282–296 (writing subagents, diagnostics fixes, shell-rule fixes, image input, sandbox/proxy fixes).
