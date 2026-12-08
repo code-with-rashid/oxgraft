@@ -48,12 +48,20 @@ license and graft record, and `oxgraft strategies` prints them.
 | sandbox | `workspace_write` | Codex | GRAFT-0025 |
 | context | `pinned_then_in_order` | Oxgraft | |
 | context | `prune_old_tool_output` | OpenCode | GRAFT-0111 |
+| context | `trace_compaction` | Forge Code | GRAFT-0159 |
+| context | `summary_with_trace_fallback` | Forge Code | GRAFT-0159 |
 
 Before each request the agent loop asks the `context` strategy which older
 tool results to keep once the request nears the context window (ADR 0008).
 `pinned_then_in_order` keeps them all, so compaction is the only context
 management in the default profile; `prune_old_tool_output` sends the oldest
 large ones as short stubs first.
+
+A context strategy may also compact without a model call (ADR 0012):
+`trace_compaction` replaces the oldest ~20% of the history with a trace of
+what was said, read, changed and run, and keeps the rest unchanged;
+`summary_with_trace_fallback` asks the model for a summary as usual and uses
+such a trace only when the summary fails.
 
 ## Profiles
 
@@ -64,6 +72,8 @@ large ones as short stubs first.
 | `codex-like` | apply_patch | ordered_rules | none | GPT-5 / Codex-family models |
 | `fewer-prompts` | search_replace | inert_reads | none | `ls`, `cat`, `grep`… run without asking |
 | `lean-context` | search_replace | ordered_rules | none | long sessions: old tool output pruned before compaction |
+| `trace-compaction` | search_replace | ordered_rules | none | long sessions: compaction without a model call (trial) |
+| `summary-fallback` | search_replace | ordered_rules | none | a failed compaction summary falls back to a trace (trial) |
 | `sandboxed` | search_replace | ordered_rules | workspace_write | unattended runs on Linux / macOS |
 | `ci` | search_replace | allow_all | none | inside a disposable container |
 | `baseline` | whole_file | ordered_rules | none | the floor every graft is measured against |

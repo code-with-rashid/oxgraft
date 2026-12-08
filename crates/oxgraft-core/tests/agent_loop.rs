@@ -1814,3 +1814,147 @@ fn compaction_repins_the_prompt() {
     assert!(seen[3].0.contains("rule two") && !seen[3].0.contains("rule one"), "{}", seen[3].0);
     assert!(!seen[3].1.contains("context_update"), "{}", seen[3].1);
 }
+
+fn context_toolkit(context: &str) -> Toolkit {
+    let profile = Profile::from_toml(&format!(
+        "name = \"t\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \"{context}\"\napproval = \"allow_all\"\nsandbox = \"none\"\n"
+    ))
+    .unwrap();
+    let available = Available {
+        edit_formats: oxgraft_strategies::edit_formats(),
+        contexts: oxgraft_strategies::contexts(),
+        approvals: oxgraft_strategies::approvals(),
+        sandboxes: oxgraft_strategies::sandboxes(),
+    };
+    Toolkit::assemble(profile, available).unwrap()
+}
+
+/// A history to compact: the task, then `pairs` x (assistant with a thinking
+/// block and a read call, user with its result).
+fn traced_history(ws: &Ws, pairs: usize) -> Session {
+    use oxgraft_seams::{Block, Message, Role};
+    let mut session = Session::new("mock", "t", &ws.0);
+    session.messages.push(Message::user("task"));
+    for i in 0..pairs {
+        let id = format!("r{i}");
+        session.messages.push(Message::assistant(vec![
+            Block::Opaque {
+                provider: "anthropic".into(),
+                raw: json!({"type": "thinking", "signature": format!("s{i}")}),
+            },
+            Block::text(format!("reading f{i}")),
+            Block::ToolUse { id: id.clone(), name: "read".into(), input: json!({"path": format!("f{i}.txt")}) },
+        ]));
+        session.messages.push(Message {
+            role: Role::User,
+            content: vec![Block::ToolResult { tool_use_id: id, content: "y".repeat(2_000), is_error: false }],
+        });
+    }
+    session
+}
+
+// GRAFT-0159 (SPEC-0006 AC18, ADR 0012): `trace_compaction` compacts without a
+// model call. The oldest span becomes a trace in a new first message; the rest
+// of the history follows exactly as it was, thinking blocks included.
+#[test]
+fn trace_compaction_needs_no_model_call_and_keeps_recent_messages_unchanged() {
+    let ws = Ws::new("trace-manual");
+    let toolkit = context_toolkit("trace_compaction");
+    // An empty script: any model call would fail.
+    let provider = Mock::new(serde_json::from_value(json!({"turns": []})).unwrap());
+    let approver = Fixed(Answer::Yes);
+    let agent =
+        Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, AgentConfig::new("mock", ws.0.clone()));
+    let mut session = traced_history(&ws, 10);
+    let before = session.messages.clone();
+    let mut events = Vec::new();
+    assert!(agent.compact_session(&mut session, &mut |e| events.push(e.clone())));
+    assert_eq!(session.compactions, 1);
+    let first = session.messages[0].text();
+    assert!(first.starts_with("task"), "{first}");
+    assert!(first.contains("recorded without a model call") && first.contains("- Read: f0.txt"), "{first}");
+    let traced = before.len() - (session.messages.len() - 1);
+    assert!((3..before.len() - 6).contains(&traced), "the oldest ~20% only: {traced} of {}", before.len());
+    assert_eq!(&session.messages[1..], &before[traced..], "kept messages are unchanged, opaque blocks included");
+    assert_eq!(session.messages[1].role, oxgraft_seams::Role::Assistant);
+    assert!(events.iter().any(|e| matches!(e, Event::ContextCompacted { reason, messages, .. }
+        if reason == "manual" && *messages == traced as u64)));
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("without a model call"))));
+
+    // Too short to trace: it falls back to the model summary.
+    let mut short = traced_history(&ws, 2);
+    assert!(!agent.compact_session(&mut short, &mut |_| {}), "no trace, and the model has no turns left");
+    assert_eq!(short.messages.len(), 5);
+}
+
+// GRAFT-0159 (SPEC-0006 AC18): in a run, `trace_compaction` compacts at the
+// threshold without spending a scripted turn on a summary.
+#[test]
+fn trace_compaction_in_a_run_spends_no_model_turn() {
+    let ws = Ws::new("trace-run");
+    let toolkit = context_toolkit("trace_compaction");
+    let provider = Mock::new(
+        serde_json::from_value(json!({"turns": [
+            {"tool_calls": [{"name": "ls", "input": {}}]},
+            {"text": "all done"}
+        ]}))
+        .unwrap(),
+    );
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.context_window = Some(10);
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = traced_history(&ws, 10);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done, "{events:?}");
+    assert_eq!(outcome.final_text, "all done");
+    assert_eq!(session.compactions, 1);
+    assert!(session.messages[0].text().contains("[Context was compacted. The earlier work, as a trace:]"));
+}
+
+// GRAFT-0159 (SPEC-0006 AC19, ADR 0012; iteration 214): when the model summary
+// fails, `summary_with_trace_fallback` compacts with a trace instead of
+// keeping the full history; the default strategy still fails the compaction.
+#[test]
+fn a_failed_summary_falls_back_to_a_trace() {
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "ls", "input": {}}]},
+        {"text": "SUMMARY: one more look", "tool_calls": [{"name": "ls", "input": {}}]},
+        {"text": "all done"}
+    ]});
+    let run = |context: &str, name: &str| {
+        let ws = Ws::new(name);
+        let toolkit = context_toolkit(context);
+        let provider = Mock::new(serde_json::from_value(script.clone()).unwrap());
+        let approver = Fixed(Answer::Yes);
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.context_window = Some(10);
+        let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+        agent.sleep = |_| {};
+        let mut session = traced_history(&ws, 10);
+        let before = session.messages.clone();
+        let mut events = Vec::new();
+        let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+        (outcome, events, session, before)
+    };
+
+    let (outcome, events, session, before) = run("summary_with_trace_fallback", "fallback");
+    assert_eq!(outcome.status, Status::Done, "{events:?}");
+    assert_eq!(session.compactions, 1);
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("called a tool"))));
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("using a trace"))));
+    let first = session.messages[0].text();
+    assert!(first.contains("- Read: f7.txt") && !first.contains("SUMMARY:"), "{first}");
+    // At compaction the history is `before` + the task + the `ls` call and its
+    // result (24 messages). All but the last six were traced, the cut moved back
+    // to the assistant message at 17 so no tool call loses its result.
+    assert_eq!(session.archived_messages, 17);
+    assert_eq!(session.messages.len(), 1 + 7 + 1, "trace, seven kept, final answer");
+    assert_eq!(&session.messages[1..5], &before[before.len() - 4..], "kept messages are unchanged");
+
+    let (_, events, session, _) = run("pinned_then_in_order", "no-fallback");
+    assert_eq!(session.compactions, 0, "without the fallback the failed summary compacts nothing");
+    assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("compaction failed"))));
+}

@@ -1587,3 +1587,45 @@ fn approvals_suggest_proposes_rules_from_approved_commands() {
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("no suggestions"));
 }
+
+// GRAFT-0159 (SPEC-0006 AC18): the built-in `trace-compaction` profile
+// compacts a long run without a model call: the script has no turn for a
+// summary, and the run still finishes.
+#[test]
+fn trace_compaction_profile_compacts_without_a_model_call() {
+    let ws = Ws::new("trace-compaction");
+    for i in 0..4 {
+        std::fs::write(ws.0.join(format!("f{i}.txt")), format!("{}\n", "z".repeat(79)).repeat(50)).unwrap();
+    }
+    let mut turns: Vec<_> =
+        (0..4).map(|i| json!({"tool_calls": [{"name": "read", "input": {"path": format!("f{i}.txt")}}]})).collect();
+    turns.push(json!({"text": "read them all"}));
+    let model = ws.script(json!(turns));
+    let run = |profile: &str| {
+        Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+            .args(["run", "--json", "--yes", "--profile", profile, "--model", &model, "read the files"])
+            .current_dir(&ws.0)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("OXGRAFT_MODEL")
+            .env("OXGRAFT_CONTEXT_WINDOW", "3250")
+            .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+            .env("APPDATA", ws.0.join("no-user-config"))
+            .env("OXGRAFT_DATA_DIR", ws.data())
+            .output()
+            .unwrap()
+    };
+    let out = run("trace-compaction");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let ev = events(&out);
+    assert!(ev.iter().any(|e| matches!(e, Event::StrategySelected { strategy, .. } if strategy == "trace_compaction")));
+    assert!(ev.iter().any(|e| matches!(e, Event::ContextCompacted { reason, .. } if reason == "threshold")), "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, Event::SessionFinished { ok: true, .. })), "{ev:?}");
+
+    // The default profile asks the model for a summary at the same point and
+    // consumes the final scripted turn for it.
+    let out = run("default");
+    let ev = events(&out);
+    assert!(ev.iter().any(|e| matches!(e, Event::ContextCompacted { .. })), "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, Event::SessionFinished { ok: false, .. })), "script ran out: {ev:?}");
+}

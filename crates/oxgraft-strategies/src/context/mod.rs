@@ -1,3 +1,7 @@
+mod trace;
+
+pub use trace::{SummaryWithTraceFallback, TraceCompaction};
+
 use oxgraft_seams::{ContextItem, ContextStrategy, Origin, Provenance, Seam, Strategy, StrategyInfo};
 
 /// Once the request nears the context window, send older tool results as

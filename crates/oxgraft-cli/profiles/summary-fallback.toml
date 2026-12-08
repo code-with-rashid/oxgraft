@@ -1,0 +1,12 @@
+# Default strategies, but when the model's compaction summary fails (the call
+# errors, or the reply is cut off, empty or a tool call), all but the last few
+# messages become a trace made without a model call instead of compacting
+# nothing (GRAFT-0159, ADR 0012). Trial until an evaluation shows it helps.
+name = "summary-fallback"
+description = "Default strategies; a failed compaction summary falls back to a trace made without a model call."
+
+[strategies]
+edit_format = "search_replace"
+context = "summary_with_trace_fallback"
+approval = "ordered_rules"
+sandbox = "none"

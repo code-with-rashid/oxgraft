@@ -129,6 +129,16 @@ pub struct ContextItem {
     pub pinned: bool,
 }
 
+/// A compaction made without a model call (ADR 0012, GRAFT-0159).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelFreeCompaction {
+    /// Replaces `messages[..keep_from]`.
+    pub summary: String,
+    /// Index of the first message kept unchanged: `messages.len()` (keep none)
+    /// or an assistant message, so a tool call never loses its result.
+    pub keep_from: usize,
+}
+
 /// What goes into the model's context window.
 pub trait ContextStrategy: Strategy {
     /// Return the ids to include, in order, within `budget` tokens where possible.
@@ -140,6 +150,19 @@ pub trait ContextStrategy: Strategy {
     /// `None` (the default) means this strategy does not prune tool output.
     fn keep_tool_outputs(&self, _items: &[ContextItem], _budget: usize) -> Option<Vec<String>> {
         None
+    }
+
+    /// A summary of the oldest messages made without a model call (ADR 0012).
+    /// Core replaces `messages[..keep_from]` with it and keeps the rest
+    /// unchanged. `None` (the default) means this strategy offers none.
+    fn compact_without_model(&self, _messages: &[Message]) -> Option<ModelFreeCompaction> {
+        None
+    }
+
+    /// Whether core uses [`ContextStrategy::compact_without_model`] instead of
+    /// the model's summary (`true`) or only when that summary fails (`false`).
+    fn prefers_model_free_compaction(&self) -> bool {
+        false
     }
 }
 

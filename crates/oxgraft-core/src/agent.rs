@@ -1312,7 +1312,12 @@ impl<'a> Agent<'a> {
     /// the provider's prompt cache still matches (after DeepSeek Harness); a summary
     /// cut off at `max_tokens` or made of tool calls is a failure (after OpenHands);
     /// if the summary request itself overflows, older tool output is stubbed and it
-    /// is tried once more (after Qwen Code). Returns whether the history was replaced.
+    /// is tried once more (after Qwen Code).
+    ///
+    /// ADR 0012 (GRAFT-0159, after Forge Code): a context strategy may offer a
+    /// compaction made without a model call, used instead of the summary or when
+    /// the summary fails. It replaces only the oldest messages; the rest are kept
+    /// unchanged. Returns whether the history was replaced.
     #[allow(clippy::too_many_arguments)]
     fn compact(
         &self,
@@ -1325,6 +1330,114 @@ impl<'a> Agent<'a> {
         depth: u32,
         reason: &str,
     ) -> bool {
+        let context = &*self.toolkit.context;
+        let model_free = |session: &Session, emit: &mut dyn FnMut(&Event)| {
+            let c = context.compact_without_model(&session.messages)?;
+            let n = session.messages.len();
+            let valid = c.keep_from > 0
+                && (c.keep_from == n || (c.keep_from < n && session.messages[c.keep_from].role == Role::Assistant));
+            if !valid {
+                emit(&Event::Warning {
+                    message: format!(
+                        "ignored a model-free compaction that would keep messages from {} of {n}",
+                        c.keep_from
+                    ),
+                });
+                return None;
+            }
+            Some(c)
+        };
+        let compaction = if context.prefers_model_free_compaction() {
+            match model_free(session, emit) {
+                Some(c) => Ok((c.summary, c.keep_from, false)),
+                None => {
+                    self.model_summary(session, system, tools, usage, depth).map(|s| (s, session.messages.len(), true))
+                }
+            }
+        } else {
+            match self.model_summary(session, system, tools, usage, depth) {
+                Ok(s) => Ok((s, session.messages.len(), true)),
+                Err(why) => match model_free(session, emit) {
+                    Some(c) => {
+                        emit(&Event::Warning {
+                            message: format!(
+                                "the model summary failed ({why}); using a trace made without a model call"
+                            ),
+                        });
+                        Ok((c.summary, c.keep_from, false))
+                    }
+                    None => Err(why),
+                },
+            }
+        };
+        let (summary, keep_from, by_model) = match compaction {
+            Ok(c) => c,
+            Err(why) => {
+                emit(&Event::Warning {
+                    message: format!("context compaction failed ({why}); continuing with the full history"),
+                });
+                return false;
+            }
+        };
+        let tokens_before = crate::context::view_tokens(&session.messages, &session.elided_outputs) as u64;
+        // The whole history is replaced: a new first message, then the kept
+        // messages exactly as they were (append-only; provider blocks round-trip).
+        let mut old = std::mem::take(&mut session.messages);
+        let kept = old.split_off(keep_from);
+        let kept_ids: std::collections::BTreeSet<&str> = kept
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                Block::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        session.elided_outputs.retain(|id| kept_ids.contains(id.as_str()));
+        session.archived_messages += old.len();
+        session.compactions += 1;
+        // GRAFT-0160: instruction updates sent so far were summarised or traced
+        // away, so the next user turn pins a fresh prompt holding the current
+        // instructions.
+        if depth == 0 {
+            session.pinned_prompt = None;
+            session.shown_instructions = None;
+        }
+        let first = if by_model {
+            format!(
+                "{task}\n\n[Context was compacted. Your handover summary of the work so far:]\n{summary}\n\n\
+                 Continue the task from where you left off."
+            )
+        } else {
+            let after = if kept.is_empty() { "" } else { " The most recent messages follow unchanged." };
+            format!(
+                "{task}\n\n[Context was compacted. The earlier work, as a trace:]\n{summary}\n\
+                 Continue the task from where you left off.{after}"
+            )
+        };
+        session.messages.push(Message::user(first));
+        session.messages.extend(kept);
+        let how = if by_model { "summarised" } else { "traced without a model call" };
+        emit(&Event::Warning { message: format!("context compacted ({} messages {how})", old.len()) });
+        // A typed event too, so clients and evals need not match the warning (GRAFT-0154).
+        emit(&Event::ContextCompacted {
+            reason: reason.to_string(),
+            messages: old.len() as u64,
+            tokens_before,
+            tokens_after: crate::context::view_tokens(&session.messages, &session.elided_outputs) as u64,
+        });
+        self.save(session, emit);
+        true
+    }
+
+    /// Ask the model for a handover summary of the whole history (GRAFT-0023, GRAFT-0119).
+    fn model_summary(
+        &self,
+        session: &mut Session,
+        system: &str,
+        tools: &[ToolSpec],
+        usage: &mut Usage,
+        depth: u32,
+    ) -> Result<String, String> {
         // Summarise with the model that produced this history (review fix).
         let (provider, model) = self.backend(depth);
         let instruction = Message::user(
@@ -1334,7 +1447,7 @@ impl<'a> Agent<'a> {
         );
         let mut elided = session.elided_outputs.clone();
         let mut attempt = 0;
-        let summary = loop {
+        loop {
             attempt += 1;
             let mut messages = crate::context::view(&session.messages, &elided);
             messages.push(instruction.clone());
@@ -1376,41 +1489,7 @@ impl<'a> Agent<'a> {
                 }
                 Err(e) => break Err(e.to_string()),
             }
-        };
-        let summary = match summary {
-            Ok(s) => s,
-            Err(why) => {
-                emit(&Event::Warning {
-                    message: format!("context compaction failed ({why}); continuing with the full history"),
-                });
-                return false;
-            }
-        };
-        let tokens_before = crate::context::view_tokens(&session.messages, &session.elided_outputs) as u64;
-        let old = std::mem::take(&mut session.messages);
-        session.elided_outputs.clear();
-        session.archived_messages += old.len();
-        session.compactions += 1;
-        // GRAFT-0160: instruction updates sent so far were summarised away, so the
-        // next user turn pins a fresh prompt holding the current instructions.
-        if depth == 0 {
-            session.pinned_prompt = None;
-            session.shown_instructions = None;
         }
-        session.messages.push(Message::user(format!(
-            "{task}\n\n[Context was compacted. Your handover summary of the work so far:]\n{summary}\n\n\
-             Continue the task from where you left off."
-        )));
-        emit(&Event::Warning { message: format!("context compacted ({} messages summarised)", old.len()) });
-        // A typed event too, so clients and evals need not match the warning (GRAFT-0154).
-        emit(&Event::ContextCompacted {
-            reason: reason.to_string(),
-            messages: old.len() as u64,
-            tokens_before,
-            tokens_after: crate::context::view_tokens(&session.messages, &session.elided_outputs) as u64,
-        });
-        self.save(session, emit);
-        true
     }
 
     fn execute(

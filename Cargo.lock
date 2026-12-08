@@ -649,6 +649,7 @@ name = "oxgraft-strategies"
 version = "0.0.1"
 dependencies = [
  "oxgraft-seams",
+ "serde_json",
 ]
 
 [[package]]

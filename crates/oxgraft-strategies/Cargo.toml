@@ -11,6 +11,7 @@ authors.workspace = true
 # Layering rule: depends on oxgraft-seams only. Checked by scripts/check-layering.mjs.
 [dependencies]
 oxgraft-seams.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

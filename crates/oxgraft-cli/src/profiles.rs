@@ -9,6 +9,8 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("sandboxed", include_str!("../profiles/sandboxed.toml")),
     ("fewer-prompts", include_str!("../profiles/fewer-prompts.toml")),
     ("lean-context", include_str!("../profiles/lean-context.toml")),
+    ("trace-compaction", include_str!("../profiles/trace-compaction.toml")),
+    ("summary-fallback", include_str!("../profiles/summary-fallback.toml")),
 ];
 
 /// Resolve a profile by path, by name in `<workspace>/profiles/`, or built-in (SPEC-0004 AC5).

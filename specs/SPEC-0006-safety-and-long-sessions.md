@@ -2,7 +2,7 @@
 id: SPEC-0006
 title: Sandbox, interrupts, budgets, compaction
 status: implemented
-grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148, GRAFT-0149, GRAFT-0157]
+grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148, GRAFT-0149, GRAFT-0157, GRAFT-0159]
 ---
 
 # SPEC-0006: Safety and long sessions
@@ -83,3 +83,19 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   the history as it wrote it, and the tool result begins by saying what ran
   instead. `approval_resolved` reports `edited` for the original call. An edit
   answer for a tool that has no command counts as a decline.
+- **AC18** With `context = "trace_compaction"` (profile `trace-compaction`),
+  compaction makes no model call: the oldest ~20% of the history (estimated
+  tokens), never the last six messages, is replaced by one user message with
+  the task and a trace (user and assistant text, commands run, todo changes,
+  other tool calls, failed ones marked, and the last successful read or update
+  of each file; no tool output). The span ends just before an assistant
+  message, so a tool call is never separated from its result, and the kept
+  messages follow unchanged, provider blocks included. If nothing can be
+  traced, the model summary of AC5 is used (ADR 0012).
+- **AC19** With `context = "summary_with_trace_fallback"` (profile
+  `summary-fallback`), compaction asks for the model summary of AC5; when it
+  fails (the call errors, or the reply is cut off, empty or calls a tool), the
+  whole history except its last six messages (more if needed to start at an
+  assistant message) is replaced by the trace of AC18, with a warning naming
+  why the summary failed. Other context strategies keep the
+  full history when the summary fails (ADR 0012).
