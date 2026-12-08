@@ -168,3 +168,17 @@ explicit list of patterns (with `protocol.*.allow=always` and
 included file is unreadable code, denied when shell deny rules exist.
 SPEC-0006 AC59, tests `git_program_keys_are_an_explicit_list`,
 `git_calls_are_read_past_global_options`.
+
+## Review fix (iterations 266 and 271)
+
+Rules matched the raw and dequoted part, neither of which normalises the
+command word, so `/usr/bin/git push`, `./git push`, `C:\x\git.exe push` and
+`/bin/rm -rf x` got past deny rules on `git push*` / `rm -rf*` (Allow under
+allow-all + deny, Ask under default + deny). Each part is now also matched with
+its command word replaced by its program name (base name, lowercased, `.exe`
+removed, POSIX and literal Windows readings), at every level the other views
+are checked. Related (271): "always" on `/usr/bin/git status` stored
+`bash:/usr/bin/git`, approving every subcommand; a path-qualified, `.exe`,
+recased or glob command word of a subcommand tool now gives no key (the safe
+option; `./build.sh` keeps its exact-path key). SPEC-0006 AC55, tests
+`deny_rules_see_path_qualified_command_words`, `always_for_web_fetch_is_per_host`.

@@ -366,6 +366,12 @@ fn command_prefix(part: &str) -> Option<String> {
         "terraform",
         "helm",
     ];
+    // A path-qualified, `.exe` or glob command word (`/usr/bin/git status`,
+    // `git.exe status`, `gi[t] status`) gives no key: `bash:/usr/bin/git` would
+    // approve every subcommand, `push` included (review fix 271).
+    if first.contains(['*', '?', '[']) || (name != first && SUBCOMMANDS.contains(&name)) {
+        return None;
+    }
     match words.next() {
         Some(second) if SUBCOMMANDS.contains(&first) => {
             let plain = !second.starts_with(['-', '+'])

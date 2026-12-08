@@ -100,6 +100,35 @@ pub(super) fn dequote(part: &str) -> Option<(String, bool)> {
     Some((toks.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" "), quoted))
 }
 
+/// The program names the command word at `toks[i]` may stand for: its base name
+/// read with POSIX escapes (`/usr/bin/git` → `git`) and as a literal Windows path
+/// (`C:\x\git.exe` → `git`).
+fn command_names(part: &str, toks: &[Token], i: usize) -> Vec<String> {
+    let Some(t) = toks.get(i) else { return Vec::new() };
+    let mut names = vec![program(&t.value)];
+    let literal = program(&literal_first(&part[t.start..]));
+    if !names.contains(&literal) {
+        names.push(literal);
+    }
+    names
+}
+
+/// `part` with its command word replaced by its program name, when that differs
+/// (`/usr/bin/git push` → `git push`, `./node_modules/.bin/x` → `x`,
+/// `C:\x\git.exe push` → `git push`), so rules written for the bare name match
+/// a path-qualified call too (review fix 266). Quotes are removed, as in [`dequote`].
+pub(super) fn basename_views(part: &str) -> Vec<String> {
+    let Some(toks) = tokens(part) else { return Vec::new() };
+    let i = command_word(part, &toks);
+    let Some(word) = toks.get(i) else { return Vec::new() };
+    let rest: Vec<&str> = toks[i + 1..].iter().map(|t| t.value.as_str()).collect();
+    command_names(part, &toks, i)
+        .into_iter()
+        .filter(|name| *name != word.value && !name.is_empty())
+        .map(|name| if rest.is_empty() { name } else { format!("{name} {}", rest.join(" ")) })
+        .collect()
+}
+
 /// A `git` call read past its global options (review fix 263).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct GitCall {
@@ -236,7 +265,7 @@ pub(super) fn git_key_runs_programs(key: &str, value: Option<&str>) -> bool {
 /// caller ([`unwrap`]), which re-reads their payload.
 pub(super) fn git_call(part: &str) -> Option<GitCall> {
     let toks = tokens(part)?;
-    if program(&toks.first()?.value) != "git" {
+    if !command_names(part, &toks, 0).iter().any(|n| n == "git") {
         return None;
     }
     let words: Vec<&str> = toks.iter().map(|t| t.value.as_str()).collect();

@@ -1179,9 +1179,16 @@ fn always_for_web_fetch_is_per_host() {
         "git --git-dir=.git status",
         "git -c core.pager=less log",
         "git --config-env=core.pager=P log",
+        // Review fix 271 (SPEC-0006 AC55): `bash:/usr/bin/git` would approve `push` too.
+        "/usr/bin/git status",
+        "./git status",
+        "git.exe status",
+        "Git status",
+        "gi[t] status",
     ] {
         assert!(always_keys("bash", keyless).is_empty(), "{keyless}");
     }
+    assert_eq!(always_keys("bash", "./build.sh --fast"), vec!["bash:./build.sh"]);
     assert_eq!(always_keys("bash", "cargo test --release"), vec!["bash:cargo test"]);
     assert_eq!(always_keys("bash", "ls -la && git status"), vec!["bash:ls", "bash:git status"]);
 }

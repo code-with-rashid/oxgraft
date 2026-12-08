@@ -167,6 +167,12 @@ impl OrderedRules {
                 }
                 quoted_word |= quoted;
             }
+            // `/usr/bin/git push` is `git push` to the rules (review fix 266).
+            for view in wrappers::basename_views(part) {
+                if let Some(d) = self.view_deny(&view) {
+                    return d;
+                }
+            }
             // `git -c k=v -C dir push` is `git push` to the rules (review fix 263).
             if let Some(d) = self.decide_git(part, depth) {
                 if d.0 == Decision::Deny {
@@ -233,6 +239,11 @@ impl OrderedRules {
                 && let Some(d) = self.view_deny(&plain)
             {
                 return Some(d);
+            }
+            for view in wrappers::basename_views(part) {
+                if let Some(d) = self.view_deny(&view) {
+                    return Some(d);
+                }
             }
             if let Some(d) = self.decide_git(part, depth)
                 && d.0 == Decision::Deny
@@ -880,6 +891,38 @@ mod tests {
             assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
         }
         assert_eq!(allow_all.decide(&act("bash", "git --frobnicate status")), Decision::Allow, "no git deny rule");
+    }
+
+    #[test]
+    fn deny_rules_see_path_qualified_command_words() {
+        // Review fix 266, SPEC-0006 AC55: each was Allow under allow-all + deny and
+        // Ask (so run under `--yes`) under default + deny.
+        let deny = Rule::new("bash", "git push*", Decision::Deny);
+        let rm = Rule::new("bash", "rm -rf*", Decision::Deny);
+        let with_allow =
+            OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow), deny.clone(), rm.clone()]);
+        let deny_only = OrderedRules::with_extra(vec![deny, rm]);
+        for cmd in [
+            "/usr/bin/git push",
+            "/usr/bin/git push origin main",
+            "./git push",
+            "C:\\x\\git.exe push",
+            "C:\\x\\GIT.EXE push",
+            "git.exe push",
+            "/bin/rm -rf x",
+            "X=1 /usr/bin/git push",
+            "timeout 5 /usr/bin/git push",
+            "bash -c '/usr/bin/git push'",
+            "echo $(/usr/bin/git push)",
+            "trap '/usr/bin/git push' EXIT",
+            "{ /usr/bin/git push; }",
+        ] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (allow-all + deny)");
+            assert_eq!(deny_only.decide(&act("bash", cmd)), Decision::Deny, "{cmd:?} (default + deny)");
+        }
+        for cmd in ["/usr/bin/git status", "./node_modules/.bin/eslint src", "/bin/rm -f x"] {
+            assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd:?}");
+        }
     }
 
     #[test]

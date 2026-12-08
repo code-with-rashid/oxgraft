@@ -209,6 +209,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   user's own empty file or directory with a protected name, named by a
   tampered or committed record (another identity, or an entry without one), is
   never removed, and such entries are dropped from the record.
+- **AC55** Shell rules also match each part with its command word replaced by
+  its program name (base name, lowercased, `.exe` removed, read as a POSIX path
+  and as a literal Windows path): `/usr/bin/git push`, `./git push`,
+  `C:\x\git.exe push` and `/bin/rm -rf x` meet a deny on `git push*` or
+  `rm -rf*`, directly, behind wrappers, in `bash -c`, substitutions, groups
+  and `trap`. A path-qualified, `.exe`, differently cased or glob command word
+  of a tool whose subcommand matters (`/usr/bin/git status`) gives no "always"
+  key.
 - **AC57** Views derived from a shell part (quotes removed, git options
   removed, the command word's base name, expansions as wildcards) are matched
   only against rules whose tool names `bash`, not against the catch-all `*`
