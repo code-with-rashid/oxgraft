@@ -2911,6 +2911,8 @@ command = "cargo check --manifest-path missing/Cargo.toml""#,
     assert!(r[3].0, "the custom check cleared the gate: {r:?}");
     assert!(r[5].0, "{r:?}");
     assert!(!r[6].0 && r[6].1.starts_with("Not executed"), "the MCP call was a change: {r:?}");
+    // SPEC-0003 AC53 (review fix 276): the refusal names the MCP call, not file changes.
+    assert!(r[6].1.contains("1 of them MCP tool calls") && !r[6].1.contains("file changes"), "{r:?}");
     assert!(!ws.0.join("b.txt").exists());
 }
 

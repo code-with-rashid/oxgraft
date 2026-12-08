@@ -24,6 +24,9 @@ pub(crate) enum Kind {
     Verification,
     /// Neither (reads, searches, read-only shell commands, other tools).
     Neutral,
+    /// A tool whose effects are unknown (an MCP call): counted as a change
+    /// (fail closed), but named as such when the gate refuses (review fix 276).
+    External,
 }
 
 const FILE_TOOLS: &[&str] = &["edit", "write", "apply_patch", "multi_edit"];
@@ -243,12 +246,40 @@ fn read_only(command: &str) -> bool {
 pub(crate) struct VerifyGate {
     limit: Option<u32>,
     unverified: u32,
+    /// How many of `unverified` are [`Kind::External`] calls.
+    external: u32,
     nudged: bool,
+    /// The configured check, named in the refusal (review fix 276).
+    command: Option<String>,
 }
 
 impl VerifyGate {
     pub(crate) fn new(limit: Option<u32>) -> Self {
-        Self { limit: limit.filter(|l| *l > 0), unverified: 0, nudged: false }
+        Self { limit: limit.filter(|l| *l > 0), unverified: 0, external: 0, nudged: false, command: None }
+    }
+
+    /// Name `command` (the configured verify command or finish check) as the way
+    /// to clear the count.
+    pub(crate) fn with_command(mut self, command: Option<&str>) -> Self {
+        self.command = command.map(str::to_string);
+        self
+    }
+
+    /// What to run to clear the count (`now`: " now", for the nudge).
+    fn how(&self, now: &str) -> String {
+        match &self.command {
+            Some(c) => format!("Run `{c}` (or the tests or build){now} with bash"),
+            None => format!("Run the tests or build{now} (with bash)"),
+        }
+    }
+
+    /// What has been counted: "3 file changes", or, when MCP calls are among
+    /// them, "3 possible changes (2 of them MCP tool calls)".
+    fn counted(&self) -> String {
+        match self.external {
+            0 => format!("{} file changes", self.unverified),
+            e => format!("{} possible changes ({e} of them MCP tool calls)", self.unverified),
+        }
     }
 
     fn reached(&self) -> bool {
@@ -258,11 +289,22 @@ impl VerifyGate {
     /// The refusal for a call, if the gate is closed. `covered`: the automatic
     /// `verify_command` will run after this turn and check this change.
     pub(crate) fn refusal(&self, kind: Kind, covered: bool) -> Option<String> {
-        (kind == Kind::Mutation && !covered && self.reached()).then(|| {
+        if !matches!(kind, Kind::Mutation | Kind::External) || covered || !self.reached() {
+            return None;
+        }
+        let (counted, how) = (self.counted(), self.how(""));
+        Some(if kind == Kind::External || self.external > 0 {
+            // MCP calls count as changes because their effects are unknown: say
+            // so, rather than claim files changed (review fix 276).
             format!(
-                "Not executed: {} file changes since the last test or build run. Run the tests or build (with bash) \
-                 to check your changes, then continue editing.",
-                self.unverified
+                "Not executed: {counted} since the last test or build run. MCP tool calls count as possible \
+                 changes, since Oxgraft can't tell whether they change anything, and this call is refused until \
+                 a check runs. {how} to clear the count, then retry this call."
+            )
+        } else {
+            format!(
+                "Not executed: {counted} since the last test or build run. {how} to check your changes, then \
+                 continue editing."
             )
         })
     }
@@ -273,6 +315,10 @@ impl VerifyGate {
     pub(crate) fn record(&mut self, kind: Kind, is_error: bool, output: &str) {
         match kind {
             Kind::Mutation if !is_error && self.limit.is_some() => self.unverified += 1,
+            Kind::External if !is_error && self.limit.is_some() => {
+                self.unverified += 1;
+                self.external += 1;
+            }
             Kind::Verification if !is_error && output.contains("exit code:") => self.verified(),
             _ => {}
         }
@@ -281,6 +327,7 @@ impl VerifyGate {
     /// The automatic `verify_command` ran.
     pub(crate) fn verified(&mut self) {
         self.unverified = 0;
+        self.external = 0;
         self.nudged = false;
     }
 
@@ -291,11 +338,8 @@ impl VerifyGate {
             return None;
         }
         self.nudged = true;
-        Some(format!(
-            "[{} file changes since the last test or build run. Run the tests or build now (with bash); further \
-             changes are refused until you do.]",
-            self.unverified
-        ))
+        let (counted, how) = (self.counted(), self.how(" now"));
+        Some(format!("[{counted} since the last test or build run. {how}; further changes are refused until you do.]"))
     }
 }
 
@@ -446,5 +490,26 @@ mod tests {
         gate.record(Kind::Mutation, false, "");
         gate.verified();
         assert!(gate.refusal(Kind::Mutation, false).is_none(), "the automatic check counts too");
+    }
+
+    // SPEC-0003 AC53 (review fix 276): MCP calls still count as changes, but the
+    // refusal says so and names the check to run instead of "file changes".
+    #[test]
+    fn mcp_calls_are_named_in_the_refusal() {
+        let mut gate = VerifyGate::new(Some(1)).with_command(Some("./check.sh"));
+        gate.record(Kind::External, false, "");
+        let why = gate.refusal(Kind::External, false).unwrap();
+        assert!(why.starts_with("Not executed: 1 possible changes (1 of them MCP tool calls)"), "{why}");
+        assert!(why.contains("MCP tool calls count as possible changes") && why.contains("Run `./check.sh`"), "{why}");
+        assert!(!why.contains("file changes"), "{why}");
+        assert!(gate.nudge().unwrap().contains("MCP tool calls"));
+        assert!(gate.refusal(Kind::Mutation, false).unwrap().contains("MCP tool calls"));
+        assert!(gate.refusal(Kind::Neutral, false).is_none());
+        gate.verified();
+        gate.record(Kind::Mutation, false, "");
+        let why = gate.refusal(Kind::External, false).unwrap();
+        assert!(why.starts_with("Not executed: 1 file changes") && why.contains("MCP tool calls count"), "{why}");
+        let plain = gate.refusal(Kind::Mutation, false).unwrap();
+        assert!(!plain.contains("MCP") && plain.contains("Run `./check.sh`"), "{plain}");
     }
 }

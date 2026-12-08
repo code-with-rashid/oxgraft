@@ -109,3 +109,14 @@ check counted as a change and pushed the gate toward refusing edits. Only an
 `exit` that starts a `;`-chain (and is not piped) now ends the command; a
 `{ exit 1; }` group still does. SPEC-0003 AC52; test
 `hidden_changes_and_checks_that_do_not_run`.
+
+## Review fix (iteration 276)
+
+With a gate limit set, a read-only MCP workflow (docs or issue lookups) was
+refused with "N file changes since the last test or build run", which is
+wrong for MCP calls. They still count as changes (fail closed), but the gate
+now tracks how many of the counted calls were MCP calls and words the refusal
+and nudge accordingly ("possible changes (N of them MCP tool calls)", why they
+count, and the configured verify command or finish check to run). SPEC-0003
+AC53; tests `mcp_calls_are_named_in_the_refusal` and
+`verify_gate_judges_custom_and_mcp_tools_by_what_they_do`.

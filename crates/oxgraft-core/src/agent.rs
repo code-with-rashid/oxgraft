@@ -966,7 +966,8 @@ impl<'a> Agent<'a> {
         let mut continuations = 0;
         let mut changed_files = false;
         let mut verify_failures = 0;
-        let mut gate = crate::verify_gate::VerifyGate::new(self.config.verify_gate);
+        let mut gate = crate::verify_gate::VerifyGate::new(self.config.verify_gate)
+            .with_command(self.config.verify_command.as_deref().or(self.config.finish_check.as_deref()));
         let checks: Vec<&str> = [&self.config.verify_command, &self.config.finish_check]
             .into_iter()
             .flatten()
@@ -2403,7 +2404,7 @@ impl<'a> Agent<'a> {
     /// (fail closed) and never as a verification.
     fn gate_kind(&self, name: &str, input: &Value, known: &[&str]) -> crate::verify_gate::Kind {
         if name.starts_with("mcp__") {
-            return crate::verify_gate::Kind::Mutation;
+            return crate::verify_gate::Kind::External;
         }
         if name != "bash" {
             let edit = self.toolkit.edit_format.as_ref();

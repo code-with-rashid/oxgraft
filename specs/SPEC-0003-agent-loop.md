@@ -175,3 +175,9 @@ trips. Every step is an event on the protocol stream.
   later check from counting: one after `||` or `&&` (`cd sub || exit 1;
   cargo test`, `[ -f x ] || exit 1; cargo test`) or inside a pipeline may not
   end the command, so the check after the next `;` or newline still counts.
+- **AC53** An MCP call still counts as a change for the verify gate (AC45),
+  but when the gate refuses an MCP call, or the count includes MCP calls, the
+  refusal says "possible changes (N of them MCP tool calls)" rather than "file
+  changes", explains that MCP calls count because their effects are unknown,
+  and names the configured verify command (or finish check), if any, as the
+  way to clear the count.
