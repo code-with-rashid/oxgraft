@@ -55,6 +55,20 @@ Unit test `a_session_is_locked_once_and_stale_locks_are_reclaimed` (oxgraft-core
 lock.rs) and e2e `resume_continues_a_session` (second resume refused while a
 live pid holds the lock; `--fork` still works).
 
+Review fix (2026-12-08, iteration 211): two processes that both saw a stale
+lock could each remove it and create their own, the second removing the
+first's fresh lock, so both held the session. Now the lock is created whole
+and without clobbering (a unique temp file hard-linked into place; `create_new`
+plus write where hard links aren't supported) and holds `<pid> <host> <nonce>`;
+only the process that creates `<id>.lock.takeover` (`create_new`) may remove a
+stale lock, after judging it stale again while holding that marker, and it
+never removes one that vanished meanwhile; after creating, the owner re-reads
+the file and holds the lock only if it says exactly what it wrote (Drop uses the
+same check). A marker older than 10 s (left by a crash) is removed and the
+attempt refused with "try again". Test
+`racing_takeovers_of_a_stale_lock_have_one_winner` (4 threads x 100 rounds;
+the old code had two winners within a few rounds).
+
 ## Decision
 
 Pending maintainer review.
