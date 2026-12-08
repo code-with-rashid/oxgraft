@@ -13,8 +13,13 @@ use oxgraft_seams::Block;
 
 /// Largest image that can be attached: Anthropic's per-image limit (5 MiB).
 pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
-/// Most images one message may carry.
+/// Most images one message may carry, `--image` and `@` mentions together.
 pub const MAX_IMAGES: usize = 20;
+/// Most image bytes (decoded) one request may carry, counting every image
+/// still in the conversation (review fix M2 of iterations 282-296): 20 MiB is
+/// about 28 MB in base64, under Anthropic's 32 MB request limit, and every
+/// later request sends the whole history again.
+pub const MAX_TOTAL_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 /// File extensions an `@` mention treats as an image (case-insensitive).
 pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -32,6 +37,33 @@ pub enum ImageError {
     NotAnImage(String),
     #[error("{0} images given; at most {MAX_IMAGES} can be attached to one message")]
     TooMany(usize),
+    #[error(
+        "images total {0} bytes; at most {MAX_TOTAL_IMAGE_BYTES} bytes (20 MiB) of images can be sent in one \
+         request, counting every image still in the conversation (attach fewer or smaller images, or drop \
+         earlier ones with `/compact` or `/clear` in chat)"
+    )]
+    TotalTooLarge(u64),
+}
+
+/// The decoded size of an image block's data (0 for other blocks).
+pub fn image_bytes(block: &Block) -> u64 {
+    match block {
+        Block::Image { data, .. } => {
+            let padding = data.bytes().rev().take_while(|&b| b == b'=').count();
+            (data.len() / 4 * 3).saturating_sub(padding) as u64
+        }
+        _ => 0,
+    }
+}
+
+/// The decoded size of all images in `blocks`.
+pub fn total_bytes<'a>(blocks: impl IntoIterator<Item = &'a Block>) -> u64 {
+    blocks.into_iter().map(image_bytes).sum()
+}
+
+/// Refuse a request whose images total more than [`MAX_TOTAL_IMAGE_BYTES`].
+pub fn check_total(total: u64) -> Result<(), ImageError> {
+    if total > MAX_TOTAL_IMAGE_BYTES { Err(ImageError::TotalTooLarge(total)) } else { Ok(()) }
 }
 
 /// The media type of `bytes`, from their magic numbers only.
@@ -147,12 +179,15 @@ pub fn load(workspace: &Path, path: &str, may_read: &dyn Fn(&str) -> bool) -> Re
     Ok(Block::Image { media_type: media_type.into(), data: base64(&bytes) })
 }
 
-/// Load each path in order; the first refusal fails them all.
+/// Load each path in order; the first refusal fails them all, and so does a
+/// total over [`MAX_TOTAL_IMAGE_BYTES`].
 pub fn load_all(workspace: &Path, paths: &[String], may_read: &dyn Fn(&str) -> bool) -> Result<Vec<Block>, ImageError> {
     if paths.len() > MAX_IMAGES {
         return Err(ImageError::TooMany(paths.len()));
     }
-    paths.iter().map(|p| load(workspace, p, may_read)).collect()
+    let blocks = paths.iter().map(|p| load(workspace, p, may_read)).collect::<Result<Vec<_>, _>>()?;
+    check_total(total_bytes(&blocks))?;
+    Ok(blocks)
 }
 
 /// The `@path` mentions in `task` that name an image by extension, cleaned
@@ -172,15 +207,35 @@ pub fn mentions(task: &str) -> Vec<String> {
 /// Images mentioned in `task`, and a warning for each mention that names an
 /// image file which exists but can't be attached. A mention of a missing file
 /// is ignored, like any `@word` that is not a file.
-pub fn attach_mentions(workspace: &Path, task: &str, may_read: &dyn Fn(&str) -> bool) -> (Vec<Block>, Vec<String>) {
+///
+/// `count` images are already attached to this message (`--image`) and
+/// `bytes` of images are already in the request (those and the history's):
+/// one cap covers both (review fix M5 of iterations 282-296), so a mention
+/// past [`MAX_IMAGES`] or [`MAX_TOTAL_IMAGE_BYTES`] gets a warning and is
+/// skipped rather than failing the run.
+pub fn attach_mentions(
+    workspace: &Path,
+    task: &str,
+    may_read: &dyn Fn(&str) -> bool,
+    count: usize,
+    bytes: u64,
+) -> (Vec<Block>, Vec<String>) {
     let (mut images, mut warnings) = (Vec::new(), Vec::new());
+    let mut total = bytes;
     for rel in mentions(task) {
-        if images.len() >= MAX_IMAGES {
+        if count + images.len() >= MAX_IMAGES {
             warnings.push(format!("@{rel} not attached: at most {MAX_IMAGES} images per message"));
             continue;
         }
         match load(workspace, &rel, may_read) {
-            Ok(block) => images.push(block),
+            Ok(block) if check_total(total + image_bytes(&block)).is_err() => warnings.push(format!(
+                "@{rel} not attached: at most {MAX_TOTAL_IMAGE_BYTES} bytes (20 MiB) of images per request, \
+                 counting every image still in the conversation"
+            )),
+            Ok(block) => {
+                total += image_bytes(&block);
+                images.push(block);
+            }
             Err(ImageError::Unreadable { .. }) if !workspace.join(&rel).exists() => {}
             Err(e) => warnings.push(format!("@{rel} not attached: {e}")),
         }
@@ -334,12 +389,55 @@ mod tests {
         std::fs::write(t.ws().join("shot.png"), PNG).unwrap();
         std::fs::write(t.ws().join("fake.jpg"), "text").unwrap();
         assert_eq!(mentions("see @shot.png, @shot.png and @src/lib.rs or me@x.png"), vec!["shot.png"]);
-        let (images, warnings) = attach_mentions(&t.ws(), "what is @shot.png? and @fake.jpg and @gone.webp", &|_| true);
+        let (images, warnings) =
+            attach_mentions(&t.ws(), "what is @shot.png? and @fake.jpg and @gone.webp", &|_| true, 0, 0);
         assert_eq!(images.len(), 1);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("@fake.jpg not attached") && warnings[0].contains("not a PNG"), "{warnings:?}");
-        let (images, warnings) = attach_mentions(&t.ws(), "what is @shot.png", &|p| p != "shot.png");
+        let (images, warnings) = attach_mentions(&t.ws(), "what is @shot.png", &|p| p != "shot.png", 0, 0);
         assert!(images.is_empty());
         assert!(warnings[0].contains("deny"), "{warnings:?}");
+    }
+
+    // SPEC-0001 AC45 (review fix M2 of iterations 282-296): sizes are counted
+    // decoded, and `--image` paths totalling over 20 MiB are refused with a
+    // typed error before anything is sent.
+    #[test]
+    fn refuses_images_over_the_total_cap() {
+        for n in [0, 1, 2, 3, 4, 5, 6] {
+            let block = Block::Image { media_type: "image/png".into(), data: base64(&vec![7u8; n]) };
+            assert_eq!(image_bytes(&block), n as u64, "{n}");
+        }
+        assert_eq!(image_bytes(&Block::text("abcd")), 0);
+        let t = Ws::new("total");
+        let mut big = PNG.to_vec();
+        big.resize(MAX_IMAGE_BYTES as usize, 0);
+        std::fs::write(t.ws().join("big.png"), &big).unwrap();
+        let four = vec!["big.png".to_string(); 4];
+        assert_eq!(total_bytes(&load_all(&t.ws(), &four, &|_| true).unwrap()), MAX_TOTAL_IMAGE_BYTES);
+        let five = vec!["big.png".to_string(); 5];
+        let err = load_all(&t.ws(), &five, &|_| true).unwrap_err();
+        assert_eq!(err, ImageError::TotalTooLarge(5 * MAX_IMAGE_BYTES));
+        assert!(err.to_string().contains("20 MiB") && err.to_string().contains("every image"), "{err}");
+        assert_eq!(check_total(MAX_TOTAL_IMAGE_BYTES), Ok(()));
+    }
+
+    // SPEC-0001 AC46 (review fix M5 of iterations 282-296): `@` mentions share
+    // the caps with images already attached (`--image`) and in the history;
+    // one past either cap is skipped with a warning, never failing the run.
+    #[test]
+    fn mentions_share_the_caps_with_other_images() {
+        let t = Ws::new("mention-caps");
+        std::fs::write(t.ws().join("a.png"), PNG).unwrap();
+        std::fs::write(t.ws().join("b.png"), PNG).unwrap();
+        let (images, warnings) = attach_mentions(&t.ws(), "@a.png @b.png", &|_| true, MAX_IMAGES - 1, 0);
+        assert_eq!(images.len(), 1);
+        assert_eq!(warnings, vec![format!("@b.png not attached: at most {MAX_IMAGES} images per message")]);
+        let room = PNG.len() as u64;
+        let (images, warnings) = attach_mentions(&t.ws(), "@a.png @b.png", &|_| true, 0, MAX_TOTAL_IMAGE_BYTES - room);
+        assert_eq!(images.len(), 1, "{warnings:?}");
+        assert!(
+            warnings.len() == 1 && warnings[0].starts_with("@b.png not attached") && warnings[0].contains("20 MiB")
+        );
     }
 }

@@ -97,9 +97,14 @@ oxgraft run -i before.png -i after.png "what changed between these?"
 oxgraft                                   # then: what does the error in @crash.webp mean?
 ```
 
-- Formats: PNG, JPEG, GIF and WebP, at most 5 MiB each and 20 per message.
-  The format is read from the file's contents, so a text file named `x.png`
-  is refused.
+- Formats: PNG, JPEG, GIF and WebP, at most 5 MiB each and 20 per message
+  (`--image` and `@` mentions together). The format is read from the file's
+  contents, so a text file named `x.png` is refused.
+- At most 20 MiB of images go in one request, counting every image still in
+  the conversation (each request sends the whole history again; Anthropic
+  refuses requests over 32 MB). `--image` files over that are refused before
+  anything is sent; an `@` mention past either cap prints a warning and is
+  skipped. In chat, `/compact` or `/clear` drops earlier images.
 - Paths are relative to the workspace (absolute paths must be inside it) and
   follow the same approval rules as the `read` tool: a path you deny reading,
   such as `.env` under the default rules, can't be attached.

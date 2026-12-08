@@ -96,3 +96,22 @@ Not yet run: needs a screenshot eval set and a vision model.
 ## Decision
 
 Pending (trial).
+
+## Review fix (iteration 309)
+
+There was no total cap: 20 images of 5 MiB is about 134 MiB of base64 in one
+message, resent with every later request, while Anthropic refuses requests
+over 32 MB. A request now carries at most 20 MiB of images (decoded),
+counting the whole history: `--image` paths over it are refused before
+sending (`ImageError::TotalTooLarge`), and a run whose history is over it
+fails before sending with a hint to `/compact` or `/clear` (SPEC-0001 AC45).
+Tests: image `refuses_images_over_the_total_cap`; agent_loop
+`image_history_over_the_total_cap_fails_before_sending`.
+
+## Review fix (iteration 310)
+
+`@` mentions and `--image` were capped separately, so 20 `--image` files plus
+one mention failed the whole run. They now share the caps: `--image` counts
+first, and a mention past 20 images or 20 MiB gets a warning and is skipped
+(SPEC-0001 AC46). Tests: image `mentions_share_the_caps_with_other_images`;
+agent_loop `image_mentions_past_the_cap_are_skipped_with_a_warning`.

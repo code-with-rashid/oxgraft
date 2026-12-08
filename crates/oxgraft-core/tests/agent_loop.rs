@@ -3491,3 +3491,58 @@ fn writing_subagent_commands_never_outlive_it() {
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert!(!changes.path.join("late.txt").exists(), "a command outlived the subagent");
 }
+
+// SPEC-0001 AC46 (review fix M5 of iterations 282-296): `--image` and `@`
+// mentions share one cap of 20 images: 20 given images plus a mention run
+// with a warning for the mention, instead of failing the run.
+#[test]
+fn image_mentions_past_the_cap_are_skipped_with_a_warning() {
+    let ws = Ws::new("image-caps");
+    std::fs::write(ws.0.join("a.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+    let toolkit = toolkit("ordered_rules");
+    let provider = Mock::new(serde_json::from_value(json!({"turns": [{"text": "saw {images}"}]})).unwrap());
+    let approver = Fixed(Answer::Yes);
+    let agent =
+        Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, AgentConfig::new("mock", ws.0.clone()));
+    let images = agent.attach_images(&vec!["a.png".to_string(); 20]).unwrap();
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run_with_images(&mut session, "compare with @a.png", images, &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done, "{events:?}");
+    assert_eq!(outcome.final_text.matches("image/png").count(), 20, "{}", outcome.final_text);
+    assert!(
+        events.iter().any(
+            |e| matches!(e, Event::Warning { message } if message == "@a.png not attached: at most 20 images per message")
+        ),
+        "{events:?}"
+    );
+}
+
+// SPEC-0001 AC45 (review fix M2 of iterations 282-296): a request whose
+// images total over 20 MiB, counting the history's, fails before anything is
+// sent, with an error saying how to drop them.
+#[test]
+fn image_history_over_the_total_cap_fails_before_sending() {
+    let ws = Ws::new("image-total");
+    let toolkit = toolkit("ordered_rules");
+    let provider = Recording {
+        inner: Mock::new(serde_json::from_value(json!({"turns": [{"text": "sent"}]})).unwrap()),
+        seen: Default::default(),
+    };
+    let approver = Fixed(Answer::Yes);
+    let agent =
+        Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, AgentConfig::new("mock", ws.0.clone()));
+    let mut session = Session::new("mock", "test", &ws.0);
+    // 21 MiB of image data (decoded) from earlier turns.
+    let mut earlier = oxgraft_seams::Message::user("look");
+    for _ in 0..3 {
+        let data = "A".repeat(7 * 1024 * 1024 / 3 * 4);
+        earlier.content.push(oxgraft_seams::Block::Image { media_type: "image/png".into(), data });
+    }
+    session.messages.push(earlier);
+    session.messages.push(oxgraft_seams::Message::assistant(vec![oxgraft_seams::Block::text("ok")]));
+    let outcome = agent.run(&mut session, "and now?", &mut |_| {});
+    let Status::Failed(reason) = &outcome.status else { panic!("{:?}", outcome.status) };
+    assert!(reason.contains("20 MiB") && reason.contains("/compact"), "{reason}");
+    assert!(provider.seen.lock().unwrap().is_empty(), "nothing was sent");
+}

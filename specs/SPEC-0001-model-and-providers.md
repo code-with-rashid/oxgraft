@@ -99,3 +99,12 @@ provider-neutral conversation model and a small `Provider` trait.
   and `.webp` files attach the image under the same rules instead of inlining
   text; a mention of a missing file is ignored, one that is refused gives a
   warning and is not attached.
+- **AC45** One request carries at most 20 MiB of images (decoded bytes),
+  counting every image in the history as well as the new message's: `run
+  --image` paths totalling more are refused before any request is sent (exit
+  2), and a run whose history plus new images is over the cap fails before
+  sending with an error that names the cap and how to drop images
+  (`/compact`, `/clear`), never a 413 from the server.
+- **AC46** `--image` and `@` mentions share the caps (20 images per message,
+  AC42; 20 MiB per request, AC45): images given with `--image` count first,
+  and a mention past either cap gets a warning and is skipped; the run goes on.

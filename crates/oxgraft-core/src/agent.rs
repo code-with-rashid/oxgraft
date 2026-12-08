@@ -1177,10 +1177,20 @@ impl<'a> Agent<'a> {
                 message: format!("closed {repaired} unanswered tool call(s) left by an interrupted run"),
             });
         }
+        // Image bytes the request will carry besides this message's (review
+        // fix M2 of iterations 282-296): every image still in the history.
+        let history_bytes = crate::image::total_bytes(session.messages.iter().flat_map(|m| &m.content));
         let (mut task_text, attached) = if depth == 0 {
             let may_read = |rel: &str| self.may_read(rel);
-            // `@shot.png` attaches the image itself (GRAFT-0177).
-            let (mentioned, warnings) = crate::image::attach_mentions(&self.config.workspace, task, &may_read);
+            // `@shot.png` attaches the image itself (GRAFT-0177), within the
+            // caps `--image` images count toward too (review fix M5).
+            let (mentioned, warnings) = crate::image::attach_mentions(
+                &self.config.workspace,
+                task,
+                &may_read,
+                images.len(),
+                history_bytes + crate::image::total_bytes(&images),
+            );
             for message in warnings {
                 emit(&Event::Warning { message });
             }
@@ -1190,9 +1200,12 @@ impl<'a> Agent<'a> {
             (task.to_string(), Vec::new())
         };
         // Fail closed: images are refused up front rather than dropped (ADR 0014).
-        if !images.is_empty() {
+        if !images.is_empty() || history_bytes > crate::image::MAX_TOTAL_IMAGE_BYTES {
+            let total = history_bytes + crate::image::total_bytes(&images);
             let refusal = if images.len() > crate::image::MAX_IMAGES {
                 Some(crate::image::ImageError::TooMany(images.len()).to_string())
+            } else if let Err(e) = crate::image::check_total(total) {
+                Some(e.to_string())
             } else {
                 self.images_refused(depth)
             };
@@ -1325,7 +1338,10 @@ impl<'a> Agent<'a> {
             // History from a resumed session, or kept across `/model`, may hold
             // images this model can't take: refuse, never strip them (ADR 0014).
             if session.messages.iter().any(Message::has_images)
-                && let Some(reason) = self.images_refused(depth)
+                && let Some(reason) = self.images_refused(depth).or_else(|| {
+                    let total = crate::image::total_bytes(session.messages.iter().flat_map(|m| &m.content));
+                    crate::image::check_total(total).err().map(|e| e.to_string())
+                })
             {
                 return self.finish(session, emit, Status::Failed(reason), turn - 1, usage, final_text);
             }
