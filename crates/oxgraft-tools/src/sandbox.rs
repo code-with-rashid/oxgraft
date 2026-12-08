@@ -666,6 +666,9 @@ mod tests {
     // GRAFT-0133 review fix: protected paths that don't exist get empty read-only
     // placeholders (bwrap can only mount over an existing path), mounted without
     // `-try`, and removed again when the guard drops. Not run under bwrap here.
+    // Unix only: bubblewrap is Linux only, so placeholders are never recorded
+    // or cleaned up on Windows.
+    #[cfg(unix)]
     #[test]
     fn missing_protected_paths_get_placeholders_that_are_removed_after() {
         let ws = temp_ws("ro-missing");
