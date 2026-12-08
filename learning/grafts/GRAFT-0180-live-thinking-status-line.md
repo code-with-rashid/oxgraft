@@ -62,7 +62,7 @@ A UI change in the CLI, not a strategy, and no seam or protocol change
   changes once a second).
 - No token count: the provider seam's `stream` callback carries visible text
   only, so reasoning tokens aren't known until the reply ends. Adding a
-  reasoning-progress callback would be a seam change (ADR 0016); left as a
+  reasoning-progress callback would be a seam change (a new ADR); left as a
   follow-up, as are protocol events for headless consumers, who already get
   `turn_started` and `text_delta`.
 

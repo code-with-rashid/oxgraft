@@ -33,7 +33,7 @@ file named `.git` (as in a git worktree) is now a protected path, so writing it
 asks first (0176).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
-`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013), `writing_subagents` (0176, `oxgraft worktree list|apply|discard`), `sandbox_expansion` (0178, ADR 0015), `finish_checklist` (0179),
+`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013), `writing_subagents` (0176, `oxgraft worktree list|apply|discard`), `sandbox_expansion` (0178, ADR 0015), `finish_checklist` (0179), `read_images` (0181, ADR 0016),
 `verify_gate` (0162), `run --rubric` (0163), profiles `trace-compaction` /
 `summary-fallback` (0159), `hashline` (0172), `lean-context` (0111/0155). Interactive additions:
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`
@@ -98,7 +98,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
   `read` on a directory lists it; `doctor` reports named agents.
 - **Learning**: all 26 watched harnesses reviewed at their latest tags on
   2026-12-08 (Roo Code and Continue are archived; Warp is `manual`); `pnpm watch` supports `tag_pattern`, `--git` and `--discover`;
-  135+ graft records; specs SPEC-0001..0006; ADRs 0001–0015.
+  135+ graft records; specs SPEC-0001..0006; ADRs 0001–0016.
 - **Since 156 (PR #4)**: context seam consulted (`lean-context` trial profile
   prunes old tool output, ADR 0008); overflow → compact and retry once;
   compaction thrash breaker; stalled streams retried once with a lifetime cap;
@@ -165,7 +165,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
 3. ROADMAP backlog is done as trials. Image input (GRAFT-0177, ADR 0014)
    needs a real vision-model check; sandbox expansion on denial (GRAFT-0178,
    ADR 0015) needs a hands-on check of the prompt. Next ideas: Bedrock/Vertex
-   providers; a reasoning-token count on the thinking line (needs ADR 0016).
+   providers; a reasoning-token count on the thinking line (needs a new ADR).
 
 ## Known problems
 

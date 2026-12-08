@@ -60,7 +60,8 @@ Opt-in trial: parallel read-only tool calls within a turn (`parallel_reads`, GRA
 Done: switching model or mode inside chat (`/model`, `/mode`).
 Done: image input (`run --image`, `@shot.png`; GRAFT-0177, ADR 0014).
 Done: a live "thinking" line in the terminal (GRAFT-0180; no token count yet).
-Still open (new): Bedrock and Vertex; images in tool results.
+Done: images in tool results (trial `read_images`, GRAFT-0181, ADR 0016).
+Still open (new): Bedrock and Vertex.
 
 ## Docs
 
