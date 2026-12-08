@@ -408,6 +408,45 @@ fn malformed_tool_calls_are_requeried_out_of_history() {
     assert_eq!(session.messages.len(), 4);
 }
 
+// SPEC-0003 AC95, AC96 (GRAFT-0044, iteration 342): an optional `null` the schema
+// rejects is dropped from what the tool receives (and the `tool_call` event), the
+// history keeps the call as sent; a required `null` is re-asked as missing.
+#[test]
+fn null_arguments_the_schema_rejects_are_repaired_or_reasked() {
+    let ws = Ws::new("nulls");
+    std::fs::write(ws.0.join("a.txt"), "alpha\n").unwrap();
+    let (status, events, session) = run(
+        &ws,
+        "allow_all",
+        Answer::Yes,
+        json!({"turns": [
+            {"tool_calls": [{"name": "read", "input": {"path": null}}]},
+            {"tool_calls": [{"name": "read", "input": {"path": "a.txt", "limit": null}}]},
+            {"text": "done"}
+        ]}),
+        5,
+    );
+    assert_eq!(status, Status::Done);
+    let warning = events.iter().find_map(|e| match e {
+        Event::Warning { message } if message.contains("malformed") => Some(message.clone()),
+        _ => None,
+    });
+    assert!(warning.is_some_and(|w| w.contains("path (sent as null)")), "{events:?}");
+    let inputs: Vec<&serde_json::Value> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolCall { input, .. } => Some(input),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, vec![&json!({"path": "a.txt"})]);
+    let results = tool_results(&events);
+    assert!(results.len() == 1 && results[0].0 && results[0].1.contains("alpha"), "{results:?}");
+    let history = serde_json::to_string(&session.messages).unwrap();
+    assert!(history.contains("\"limit\":null"), "the call is kept as sent: {history}");
+    assert!(!history.contains("\"path\":null"), "the re-asked call stays out: {history}");
+}
+
 // SPEC-0006 AC6: risky shell commands are asked about every time, even after "always".
 #[test]
 fn risky_commands_ignore_always_answers() {

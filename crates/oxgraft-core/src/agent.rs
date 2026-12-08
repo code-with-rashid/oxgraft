@@ -458,16 +458,22 @@ fn malformed_calls(reply: &Message, specs: &[ToolSpec]) -> Vec<(String, String)>
         };
         // `edit` also accepts old_string/new_string in place of `edit` (GRAFT-0035).
         let alternative = name == "edit" && (object.contains_key("old_string") || object.contains_key("edits"));
+        // A required field sent as `null` its schema rejects counts as missing (GRAFT-0044, AC96).
+        let nulls = crate::tool_input::null_required(input, &spec.input_schema);
         let missing: Vec<&str> = spec.input_schema["required"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|field| !object.contains_key(*field))
+            .filter(|field| !object.contains_key(*field) || nulls.contains(field))
             .filter(|field| !(alternative && *field == "edit"))
             .collect();
         if !missing.is_empty() {
-            out.push((id.to_string(), format!("`{name}` is missing required field(s): {}", missing.join(", "))));
+            let fields: Vec<String> = missing
+                .iter()
+                .map(|f| if nulls.contains(f) { format!("{f} (sent as null)") } else { f.to_string() })
+                .collect();
+            out.push((id.to_string(), format!("`{name}` is missing required field(s): {}", fields.join(", "))));
         }
     }
     out
@@ -1624,8 +1630,20 @@ impl<'a> Agent<'a> {
                 final_text = text.clone();
                 emit(&Event::Message { role: EventRole::Assistant, text });
             }
-            let calls: Vec<(String, String, Value)> =
-                assistant.tool_uses().into_iter().map(|(i, n, v)| (i.to_string(), n.to_string(), v.clone())).collect();
+            // GRAFT-0044 (AC95): optional nulls the schema rejects are dropped from what
+            // the tool receives (and the `tool_call` event shows); the history keeps the
+            // call as the model sent it.
+            let calls: Vec<(String, String, Value)> = assistant
+                .tool_uses()
+                .into_iter()
+                .map(|(i, n, v)| {
+                    let repaired = specs
+                        .iter()
+                        .find(|s| s.name == n)
+                        .and_then(|s| crate::tool_input::drop_rejected_nulls(v, &s.input_schema));
+                    (i.to_string(), n.to_string(), repaired.unwrap_or_else(|| v.clone()))
+                })
+                .collect();
             session.messages.push(assistant);
             self.save(session, emit);
 

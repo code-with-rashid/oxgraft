@@ -294,3 +294,14 @@ trips. Every step is an event on the protocol stream.
 - **AC94** Streamed text masks exactly as the whole text masked at once,
   however it is split into chunks, overlapping secrets across a chunk
   boundary included (GRAFT-0145, iteration 340).
+- **AC95** Before a tool call runs (built-in, MCP or custom tool), a
+  top-level optional argument sent as `null` is dropped when its schema has
+  a plain `type` that excludes `null`. Arguments whose schema allows `null`
+  (`"null"` in `type`, `nullable: true`, `null` in `enum`), has no `type`, or
+  uses `$ref`, `anyOf`, `oneOf`, `allOf`, `not` or `if` keep their `null`.
+  The history keeps the call exactly as the model sent it; the `tool_call`
+  event, approvals, hooks and loop guards see the input the tool receives
+  (GRAFT-0044, iteration 342).
+- **AC96** A required argument sent as `null` whose schema rejects `null`
+  counts as missing (AC8): the model is asked again with the field named
+  `<field> (sent as null)` (GRAFT-0044, iteration 342).
