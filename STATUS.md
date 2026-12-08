@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–351._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–357._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -174,6 +174,18 @@ renders them (`pnpm site:dev`) and so does GitHub.
    count on the thinking line (needs a new ADR).
 
 ## Known problems
+
+- **Review of iterations 349–351** found nothing serious; all fixed
+  (352–357). Behaviour changes: Bedrock refuses profiles whose identity the
+  AWS tools would take from SSO, `login_session`, roles or
+  `credential_process` even beside static keys, honours
+  `AWS_DEFAULT_PROFILE` (refuses if it disagrees with `AWS_PROFILE`), and
+  refuses AWS files with duplicates, inline comments after values,
+  multi-line values or `[DEFAULT]`. `verify_command`/`--until`/`!command`
+  checks run in their own process group (Unix), which is killed when the
+  check ends; Ctrl-C reaches them through the run's cancel flag. On Windows a
+  process left behind after a normal exit isn't stopped. Hooks still kill
+  only the shell at a timeout.
 
 - **Review of iterations 335–343** found nothing serious; all 5 fixes are
   in (344–348), and `verify_command`/`--until` checks got the same bounded
