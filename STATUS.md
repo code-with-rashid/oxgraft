@@ -3,12 +3,14 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–196._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–244._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
-all 17 watched harnesses re-reviewed at their latest tags, a quieter watcher
-with harness discovery, and ~35 grafts and fixes (iterations 157–196). Work
+all 17 watched harnesses re-reviewed at their latest tags, nine newly
+discovered harnesses reviewed and watched (26 in total), a quieter watcher
+with harness discovery, an offline eval runner, and ~80 grafts and fixes
+(iterations 157–244, two independent reviews with their fixes). Work
 queue and log: `learning/autopilot.md`. A scheduled task runs a weekly triage
 of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 `profiles/default.toml`. None of it has been tried against a real model yet;
@@ -20,7 +22,16 @@ MCP tools whose names needed sanitising get a hash suffix, so old rules for
 them stop matching (0120); stdio MCP servers no longer inherit the whole
 environment, so list extra variables in `env_vars` (0135); a trusted workspace
 whose hooks/MCP/rules change becomes untrusted until `oxgraft trust` (0118);
-globs containing `..` are refused (0114).
+globs containing `..` are refused (0114); `--yes` declines risk-rail shell
+commands (`--yes-risky` opts in, 0149); `approval_resolved` is now emitted for
+calls allowed without asking, with `decided_by` (0158).
+
+**Opt-in trials waiting for real-model evaluation** (all off by default):
+`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168),
+`verify_gate` (0162), `run --rubric` (0163), profiles `trace-compaction` /
+`summary-fallback` (0159), `lean-context` (0111/0155). Interactive additions:
+`[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`
+(0164).
 
 **Docs:** `docs/README.md` is the entry point: getting started, a no-key
 tutorial with the `mock:` model, six concept pages with Mermaid diagrams
@@ -30,7 +41,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Current milestone
 
-**M3 (grafts) done; M4 (evidence) in progress** (an offline evaluation runner is being built in PR #4). See `ROADMAP.md`.
+**M3 (grafts) done; M4 (evidence) in progress**: the offline eval runner landed in PR #4 (`pnpm eval:smoke`); real-model runs need the maintainer's key. See `ROADMAP.md`.
 
 ## Works now (verified by tests; CI on Linux, macOS, Windows)
 
@@ -79,9 +90,8 @@ renders them (`pnpm site:dev`) and so does GitHub.
   Oxgraft); named subagents from `.agents/agents` / `.claude/agents`;
   `AGENTS.local.md` / `CLAUDE.local.md`; JSON/TOML syntax notes after edits;
   `read` on a directory lists it; `doctor` reports named agents.
-- **Learning**: all 17 watched harnesses reviewed at their latest tags on
-  2026-12-08 (Roo Code is archived; first reviews of newly discovered harnesses
-  in progress); `pnpm watch` supports `tag_pattern`, `--git` and `--discover`;
+- **Learning**: all 26 watched harnesses reviewed at their latest tags on
+  2026-12-08 (Roo Code and Continue are archived; Warp is `manual`); `pnpm watch` supports `tag_pattern`, `--git` and `--discover`;
   135+ graft records; specs SPEC-0001..0006; ADRs 0001–0012.
 - **Since 156 (PR #4)**: context seam consulted (`lean-context` trial profile
   prunes old tool output, ADR 0008); overflow → compact and retry once;
@@ -144,6 +154,13 @@ renders them (`pnpm site:dev`) and so does GitHub.
    read-only tool calls, image input.
 
 ## Known problems
+
+- **Review of iterations 200–221** found 4 serious issues (sandbox ancestor
+  rename, cross-process placeholders, shell parsing gaps in rails and deny
+  rules) plus correctness and minor items; fixes in flight as iterations
+  228–239, tracked in `learning/autopilot.md`. macOS CI fails
+  `git_metadata_is_read_only_in_the_sandbox_when_available` (Seatbelt lets a
+  missing `.github` be created) until fix 228 lands.
 
 - **Leftovers from the 157–199 review fixes** (all nine findings are fixed,
   iterations 206–214): on Linux, bubblewrap placeholders for missing protected
