@@ -944,8 +944,26 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         }
     }
     // GRAFT-0165: `diagnostics`, only for file types a user-configured language server handles.
-    for w in oxgraft_tools::lsp::register(&mut tools, &cfg.lsp_servers, &ws) {
+    let (lsp, warnings) = oxgraft_tools::lsp::register_shared(&mut tools, &cfg.lsp_servers, &ws);
+    for w in warnings {
         eprintln!("oxgraft: warning: {w}");
+    }
+    // GRAFT-0175: errors from the same servers after `edit`/`write`. Wrapped last,
+    // so it also wraps the hashline wrappers and appends after their output. A
+    // rule that denies `diagnostics` by name turns it off too.
+    if cfg.diagnostics_after_edit {
+        let denied = Action { tool: "diagnostics".into(), resource: String::new() };
+        match lsp {
+            _ if toolkit.approval.decide(&denied) == oxgraft_seams::Decision::Deny => {
+                eprintln!("oxgraft: warning: diagnostics_after_edit is off: a rule denies `diagnostics`")
+            }
+            Some(lsp) => oxgraft_tools::lsp::diagnose_edits(
+                &mut tools,
+                &lsp,
+                std::time::Duration::from_millis(cfg.diagnostics_after_edit_ms),
+            ),
+            None => eprintln!("oxgraft: warning: diagnostics_after_edit is on but no `[lsp_servers]` are configured"),
+        }
     }
     // Standing instructions (GRAFT-0067) go before the skills list.
     let mut extra: Vec<String> = cfg.instructions.clone();
@@ -1396,6 +1414,15 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
                 "(none)".into()
             } else {
                 cfg.lsp_servers.keys().cloned().collect::<Vec<_>>().join(", ")
+            }
+        ),
+        format!(
+            "{:<20} {}",
+            "diagnostics_after_edit",
+            if cfg.diagnostics_after_edit {
+                format!("on (wait {} ms)", cfg.diagnostics_after_edit_ms)
+            } else {
+                "off".into()
             }
         ),
         format!("{:<20} {}", "rules", cfg.rules.len()),

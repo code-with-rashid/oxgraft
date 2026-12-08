@@ -67,6 +67,12 @@ pub struct FileConfig {
     /// Where notes are kept: "workspace" (default, one list per workspace) or
     /// "global" (one list for every workspace).
     pub memory_scope: Option<String>,
+    /// After a successful `edit` or `write` of a file a configured language
+    /// server handles, append that file's errors to the result (GRAFT-0175,
+    /// trial; default false). User config or trusted workspaces only.
+    pub diagnostics_after_edit: Option<bool>,
+    /// How long to wait for those errors, in milliseconds (default 2000, 100-10000).
+    pub diagnostics_after_edit_ms: Option<u64>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -120,6 +126,9 @@ pub struct Config {
     pub memory: bool,
     /// Notes are kept in one global list rather than per workspace.
     pub memory_global: bool,
+    /// GRAFT-0175: errors from the file's language server after edits.
+    pub diagnostics_after_edit: bool,
+    pub diagnostics_after_edit_ms: u64,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -196,6 +205,8 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         recall: false,
         memory: false,
         memory_global: false,
+        diagnostics_after_edit: false,
+        diagnostics_after_edit_ms: oxgraft_tools::lsp::AFTER_EDIT_DEFAULT_MS,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -343,6 +354,14 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         if !is_trusted && (c.memory.take().is_some() | c.memory_scope.take().is_some()) {
             cfg.warnings.push(format!(
                 "ignoring `memory` settings in {}: workspace not trusted (set them in the user config)",
+                ws_path.display()
+            ));
+        }
+        // GRAFT-0175: starting the user's language servers on every edit is the
+        // user's choice, not a cloned repo's.
+        if !is_trusted && (c.diagnostics_after_edit.take().is_some() | c.diagnostics_after_edit_ms.take().is_some()) {
+            cfg.warnings.push(format!(
+                "ignoring `diagnostics_after_edit` settings in {}: workspace not trusted (set them in the user config)",
                 ws_path.display()
             ));
         }
@@ -497,6 +516,14 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                 "global" => true,
                 other => return Err(format!("{source}: unknown memory_scope `{other}`: use workspace or global")),
             };
+            used = true;
+        }
+        if let Some(v) = layer.diagnostics_after_edit {
+            cfg.diagnostics_after_edit = v;
+            used = true;
+        }
+        if let Some(v) = layer.diagnostics_after_edit_ms {
+            cfg.diagnostics_after_edit_ms = v.clamp(100, oxgraft_tools::lsp::AFTER_EDIT_MAX_MS);
             used = true;
         }
         if let Some(v) = layer.bell {

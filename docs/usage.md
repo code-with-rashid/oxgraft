@@ -121,6 +121,8 @@ pin_system_prompt = false      # trial: keep a session's system prompt byte-stab
 defer_mcp_tools = false        # trial: MCP tool schemas stay out of requests until the model finds them with `tool_search` (saves context with big MCP servers)
 memory = false                 # trial: the model may propose short notes for later sessions; you approve each one (see "Memory")
 memory_scope = "workspace"     # where notes are kept: "workspace" (one list per workspace) or "global"
+diagnostics_after_edit = false # trial: after edit/write, append the file's errors from your [lsp_servers] (see "Errors after each edit")
+diagnostics_after_edit_ms = 2000  # how long an edit waits for them (100-10000)
 
 # User config only: workspaces whose own hooks and MCP servers may run.
 trusted_workspaces = ["/home/me/code/my-repo"]
@@ -243,6 +245,35 @@ env_vars = ["VIRTUAL_ENV"]          # same environment rules as MCP servers
   `suggest` mode; allow it with a rule (`tool = "diagnostics"`, `resource = "*"`,
   `decision = "allow"`) if you trust your servers. `oxgraft doctor` shows which
   program each server resolves to.
+
+#### Errors after each edit (trial)
+
+With `diagnostics_after_edit = true`, every successful `edit` or `write` of a
+file one of your language servers handles is followed by that file's errors,
+so the model sees a type error the moment it makes one:
+
+```toml
+diagnostics_after_edit = true
+diagnostics_after_edit_ms = 2000    # how long an edit waits for them (default 2000, 100-10000)
+```
+
+```
+Edited src/main.rs.
+
+[diagnostics after edit: 1 error]
+src/main.rs:12:17 error mismatched types [E0308]
+```
+
+- Only errors are added (no warnings or hints), at most 10 lines and about
+  2,000 characters. A clean file adds nothing.
+- The edit never fails because of this. If no server handles the file, the
+  server can't start or fails, or nothing arrives in time, the result is just
+  the edit's own. The first edit of a session may get nothing while the
+  server starts; it keeps starting in the background for later edits.
+- It uses the same servers as the `diagnostics` tool, with the same
+  confinement (inside the sandbox in the `sandboxed` profile). Set it in your
+  user config, or in a trusted workspace's `.oxgraft/config.toml`. A rule that
+  denies `diagnostics` turns it off. `oxgraft config` shows whether it is on.
 
 ### Approval rules
 

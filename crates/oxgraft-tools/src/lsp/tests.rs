@@ -229,3 +229,131 @@ pub(crate) fn alive(pid: &str) -> bool {
     let stat = String::from_utf8_lossy(&out.stdout);
     !stat.trim().is_empty() && !stat.trim().starts_with('Z')
 }
+
+// GRAFT-0175: the configured `rs` server, already running (the in-process fixture).
+fn lsp_with_fixture(f: &Fixture) -> Arc<Lsp> {
+    let config = LspServerConfig { command: "fixture-ls".into(), extensions: vec!["rs".into()], ..Default::default() };
+    let mut tools = Vec::new();
+    let (lsp, warnings) = register_shared(&mut tools, &BTreeMap::from([("fx".to_string(), config)]), &f.dir);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let lsp = lsp.expect("servers");
+    let mut s = fixture_server();
+    s.initialize(&f.dir.canonicalize().unwrap(), secs(5), &AtomicBool::new(false)).unwrap();
+    lsp.running.lock().unwrap().insert(0, s);
+    lsp
+}
+
+fn wrapped(lsp: &Arc<Lsp>, wait: Duration) -> (Box<dyn Tool>, Box<dyn Tool>) {
+    let mut tools = crate::builtin();
+    diagnose_edits(&mut tools, lsp, wait);
+    let take = |name: &str, tools: &mut Vec<Box<dyn Tool>>| {
+        let i = tools.iter().position(|t| t.action(&json!({})).tool == name).unwrap();
+        tools.remove(i)
+    };
+    let edit = take("edit", &mut tools);
+    (take("write", &mut tools), edit)
+}
+
+// GRAFT-0175, SPEC-0002 AC71-AC72: a write or edit that leaves errors gets them
+// appended (errors only, marked); a clean one, a failed one and a file no
+// server handles get nothing extra.
+#[test]
+fn errors_are_appended_after_edits() {
+    let f = Fixture::new("lsp-after-edit");
+    f.file("a.rs", "fn main() {}\n");
+    let lsp = lsp_with_fixture(&f);
+    let (write, edit) = wrapped(&lsp, Duration::from_secs(5));
+    let content = "fn main() {\n    x ERROR: cannot find `x`\n}\n// WARN: unused\n";
+    let o = f.run(write.as_ref(), json!({"path": "a.rs", "content": content}));
+    assert!(!o.is_error, "{}", o.content);
+    let (head, note) = o.content.split_once("\n\n").expect("note appended");
+    assert!(!head.contains("diagnostics"), "{head}");
+    assert_eq!(note, "[diagnostics after edit: 1 error]\na.rs:2:7 error cannot find `x` [E1]");
+
+    let fix = json!({"path": "a.rs", "old_string": "x ERROR: cannot find `x`", "new_string": "let _x = 1;"});
+    let o = f.run(edit.as_ref(), fix);
+    assert!(!o.is_error, "{}", o.content);
+    assert!(!o.content.contains("diagnostics after edit"), "{}", o.content);
+
+    let o = f.run(edit.as_ref(), json!({"path": "a.rs", "old_string": "no such text", "new_string": "ERROR: x"}));
+    assert!(o.is_error && !o.content.contains("diagnostics after edit"), "{}", o.content);
+
+    let o = f.run(write.as_ref(), json!({"path": "notes.md", "content": "ERROR: not code\n"}));
+    assert!(!o.is_error && !o.content.contains("diagnostics after edit"), "{}", o.content);
+
+    // Tool names, schemas and approval actions are the inner tools'.
+    assert_eq!(write.spec(&oxgraft_strategies::edit::SearchReplace).name, "write");
+    assert_eq!(edit.action(&json!({"path": "a.rs"})), Action { tool: "edit".into(), resource: "a.rs".into() });
+}
+
+// SPEC-0002 AC73: a server that stays silent for the file doesn't hold the edit
+// past the bound, and the server is kept for later edits.
+#[test]
+fn a_silent_server_does_not_delay_the_edit_past_the_bound() {
+    let f = Fixture::new("lsp-after-edit-hang");
+    let lsp = lsp_with_fixture(&f);
+    let (write, _) = wrapped(&lsp, Duration::from_millis(300));
+    let started = Instant::now();
+    let o = f.run(write.as_ref(), json!({"path": "b.rs", "content": "HANG\n"}));
+    assert!(started.elapsed() < Duration::from_millis(1_500), "{:?}", started.elapsed());
+    assert!(!o.is_error && !o.content.contains("diagnostics after edit"), "{}", o.content);
+    let o = f.run(write.as_ref(), json!({"path": "b.rs", "content": "ERROR: now\n"}));
+    assert!(o.content.ends_with("[diagnostics after edit: 1 error]\nb.rs:1:1 error now [E1]"), "{}", o.content);
+}
+
+// SPEC-0002 AC73: a server still starting gives nothing within the bound and
+// is kept (not restarted per edit) until its own `timeout_secs` passes.
+#[cfg(unix)]
+#[test]
+fn a_server_still_starting_is_kept_until_its_timeout() {
+    let f = Fixture::new("lsp-after-edit-start");
+    let pidfile = f.dir.join("pids");
+    let config = LspServerConfig {
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("echo $$ >> '{}'; exec sleep 300", pidfile.display())],
+        extensions: vec!["rs".into()],
+        timeout_secs: Some(1),
+        ..Default::default()
+    };
+    let mut tools = crate::builtin();
+    let (lsp, _) = register_shared(&mut Vec::new(), &BTreeMap::from([("slow".to_string(), config)]), &f.dir);
+    diagnose_edits(&mut tools, &lsp.unwrap(), Duration::from_millis(300));
+    let write = tools.iter().find(|t| t.action(&json!({})).tool == "write").unwrap();
+    for _ in 0..2 {
+        let started = Instant::now();
+        let o = f.run(write.as_ref(), json!({"path": "a.rs", "content": "ERROR: x\n"}));
+        assert!(started.elapsed() < Duration::from_millis(1_500));
+        assert!(!o.is_error && !o.content.contains("diagnostics after edit"), "{}", o.content);
+    }
+    let pids = std::fs::read_to_string(&pidfile).unwrap();
+    assert_eq!(pids.lines().count(), 1, "started once, kept while starting");
+    std::thread::sleep(Duration::from_millis(800));
+    // Past its timeout: stopped (and a new one started for this edit).
+    f.run(write.as_ref(), json!({"path": "a.rs", "content": "ERROR: x\n"}));
+    let first = pids.trim().to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(&first) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive(&first), "a server that never answered was kept past its timeout");
+}
+
+// SPEC-0002 AC72: errors only, capped in lines and characters.
+#[test]
+fn after_edit_note_lists_errors_only_and_is_capped() {
+    let d = |line: u64, sev: u64, msg: &str| json!({"range": {"start": {"line": line, "character": 0}}, "severity": sev, "message": msg});
+    assert_eq!(after_edit_note("a.rs", &[]), None);
+    assert_eq!(after_edit_note("a.rs", &[d(0, 2, "warn"), d(1, 3, "info")]), None);
+    assert_eq!(
+        after_edit_note("a.rs", &[d(3, 1, "late"), d(0, 2, "warn"), d(1, 1, "early")]).unwrap(),
+        "[diagnostics after edit: 2 errors]\na.rs:2:1 error early\na.rs:4:1 error late"
+    );
+    let many: Vec<Value> = (0..30).map(|i| d(i, 1, "e")).collect();
+    let note = after_edit_note("a.rs", &many).unwrap();
+    assert_eq!(note.lines().count(), 1 + AFTER_EDIT_MAX_LINES + 1);
+    assert!(note.ends_with("\n… 20 more not shown"), "{note}");
+    let long: Vec<Value> = (0..12).map(|i| d(i, 1, &"m".repeat(190))).collect();
+    let note = after_edit_note("a.rs", &long).unwrap();
+    assert!(note.chars().count() <= AFTER_EDIT_MAX_CHARS + 40, "{}", note.chars().count());
+    assert!(note.contains("more not shown"), "{note}");
+}

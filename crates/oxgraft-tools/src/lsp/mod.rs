@@ -16,6 +16,13 @@
 //! - Every call has a deadline; output is capped; the server and everything it
 //!   started is killed when the tool is dropped (process group on Unix,
 //!   `taskkill /T` on Windows) and the process is reaped.
+//!
+//! Diagnostics after edits (GRAFT-0175, SPEC-0002 AC70-AC74): with
+//! `diagnostics_after_edit` on, the CLI wraps `edit` and `write` with
+//! [`diagnose_edits`]; after a successful change to a file a configured server
+//! handles, the wrapper waits a bounded time for that server's errors and
+//! appends them to the result. It shares the `diagnostics` tool's servers
+//! ([`Lsp`]) and their confinement; any failure or timeout adds nothing.
 
 mod fixture;
 pub mod framing;
@@ -24,9 +31,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use oxgraft_seams::{Action, Confinement, EditFormat, Tool, ToolContext, ToolOutput, ToolSpec};
@@ -48,6 +55,11 @@ const MAX_LINES: usize = 100;
 const MAX_MESSAGE_CHARS: usize = 200;
 /// Files looked at when checking whether the workspace has any file a server handles.
 const SCAN_LIMIT: usize = 20_000;
+/// Diagnostics after an edit (GRAFT-0175): default and largest wait, and caps on what is appended.
+pub const AFTER_EDIT_DEFAULT_MS: u64 = 2_000;
+pub const AFTER_EDIT_MAX_MS: u64 = 10_000;
+const AFTER_EDIT_MAX_LINES: usize = 10;
+const AFTER_EDIT_MAX_CHARS: usize = 2_000;
 
 /// One `[lsp_servers.<name>]` entry in the user config.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
@@ -161,6 +173,8 @@ struct Server {
     /// Confinement it was started under; a different one restarts it.
     confinement: Confinement,
     dead: bool,
+    /// `initialize` was sent (with this id, at this time) and not answered yet.
+    pending_init: Option<(i64, Instant)>,
     settle: Duration,
     /// Sandbox placeholders, kept until the server is gone.
     _held: Option<crate::sandbox::Placeholders>,
@@ -246,6 +260,7 @@ impl Server {
             versions: HashMap::new(),
             confinement,
             dead: false,
+            pending_init: None,
             settle: SETTLE,
             _held: None,
         }
@@ -311,7 +326,18 @@ impl Server {
         }
     }
 
+    #[cfg(test)]
     fn initialize(&mut self, root: &Path, deadline: Instant, cancel: &AtomicBool) -> Result<(), String> {
+        self.begin_initialize(root)?;
+        if self.finish_initialize(deadline, cancel)? {
+            Ok(())
+        } else {
+            Err("language server did not answer `initialize` in time".into())
+        }
+    }
+
+    /// Send `initialize`; [`Server::finish_initialize`] waits for the answer.
+    fn begin_initialize(&mut self, root: &Path) -> Result<(), String> {
         let root_uri = file_uri(root)?;
         let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let id = self.next_id;
@@ -331,9 +357,17 @@ impl Server {
                 "general": {"positionEncodings": ["utf-16"]}
             }
         }}))?;
+        self.pending_init = Some((id, Instant::now()));
+        Ok(())
+    }
+
+    /// Wait until `until` for the answer to `initialize`: `Ok(true)` once the
+    /// server is ready, `Ok(false)` if it hasn't answered yet (it may later).
+    fn finish_initialize(&mut self, until: Instant, cancel: &AtomicBool) -> Result<bool, String> {
+        let Some((id, _)) = self.pending_init else { return Ok(true) };
         loop {
-            match self.next(deadline, cancel)? {
-                None => return Err("language server did not answer `initialize` in time".into()),
+            match self.next(until, cancel)? {
+                None => return Ok(false),
                 Some(msg) if msg.get("id") == Some(&json!(id)) => {
                     if let Some(e) = msg.get("error") {
                         let why = e.get("message").and_then(Value::as_str).unwrap_or("error");
@@ -344,7 +378,30 @@ impl Server {
                 Some(_) => {}
             }
         }
-        self.notify("initialized", json!({}))
+        self.pending_init = None;
+        self.notify("initialized", json!({}))?;
+        Ok(true)
+    }
+
+    /// Handle what already arrived (answering server requests), so results for
+    /// an earlier version, left over from a call that timed out, are not
+    /// mistaken for new ones.
+    fn drain(&mut self) -> Result<(), String> {
+        loop {
+            match self.inbox.try_recv() {
+                Ok(msg) => {
+                    if let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id")) {
+                        let (method, id) = (method.to_string(), id.clone());
+                        self.answer(id, &method, &msg)?;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.dead = true;
+                    return Err("language server exited".into());
+                }
+            }
+        }
     }
 
     /// Open (or update) `path` with `text` and collect its diagnostics. `None`
@@ -358,6 +415,7 @@ impl Server {
         cancel: &AtomicBool,
     ) -> Result<Option<Vec<Value>>, String> {
         let uri = file_uri(path)?;
+        self.drain()?;
         let version = match self.versions.get(&uri) {
             Some(v) => {
                 let v = v + 1;
@@ -498,20 +556,36 @@ struct Configured {
     extensions: Vec<String>,
 }
 
-/// The `diagnostics` tool. Servers start on first use and stay up for the
-/// session; dropping the tool stops them.
-pub struct Diagnostics {
+/// The configured language servers. Servers start on first use and stay up
+/// for the session, shared by the `diagnostics` tool and diagnostics after
+/// edits; dropping the last handle stops them.
+pub struct Lsp {
     servers: Vec<Configured>,
     running: Mutex<HashMap<usize, Server>>,
 }
 
-impl std::fmt::Debug for Diagnostics {
+impl std::fmt::Debug for Lsp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Diagnostics").field("servers", &self.handled()).finish_non_exhaustive()
+        f.debug_struct("Lsp").field("servers", &self.handled()).finish_non_exhaustive()
     }
 }
 
-impl Diagnostics {
+/// A file ready to send to its server.
+struct Target {
+    index: usize,
+    path: PathBuf,
+    text: String,
+    language: String,
+    confinement: Confinement,
+    /// The server's own per-call deadline, in seconds.
+    timeout: u64,
+}
+
+fn extension(path: &Path) -> String {
+    path.extension().map(|e| normalize_ext(&e.to_string_lossy())).unwrap_or_default()
+}
+
+impl Lsp {
     fn server_for(&self, ext: &str) -> Option<usize> {
         self.servers.iter().position(|s| s.extensions.iter().any(|e| e == ext))
     }
@@ -527,13 +601,8 @@ impl Diagnostics {
             .join("; ")
     }
 
-    fn check(&self, input: &Value, ctx: &ToolContext<'_>) -> Result<String, String> {
-        let rel = crate::util::str_field(input, "path")?;
-        let path = crate::util::resolve(ctx.workspace, rel)?;
-        let ext = path.extension().map(|e| normalize_ext(&e.to_string_lossy())).unwrap_or_default();
-        let index = self
-            .server_for(&ext)
-            .ok_or_else(|| format!("no language server is configured for `{rel}` (configured: {})", self.handled()))?;
+    /// Read `path` for server `index` and work out how to run that server.
+    fn target(&self, index: usize, path: PathBuf, rel: &str, ctx: &ToolContext<'_>) -> Result<Target, String> {
         let meta = std::fs::metadata(&path).map_err(|e| format!("{rel}: {e}"))?;
         if !meta.is_file() {
             return Err(format!("`{rel}` is not a file"));
@@ -544,38 +613,150 @@ impl Diagnostics {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
         let server = &self.servers[index];
         let timeout = server.config.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(1, MAX_TIMEOUT_SECS);
-        let deadline = Instant::now() + Duration::from_secs(timeout);
         let probe = oxgraft_seams::Command { program: server.config.command.clone(), args: server.config.args.clone() };
         let confinement = ctx.sandbox.confinement(&probe);
-        let language = server.config.language_id.clone().unwrap_or_else(|| language_id(&ext).to_string());
+        let language = server.config.language_id.clone().unwrap_or_else(|| language_id(&extension(&path)).to_string());
+        Ok(Target { index, path, text, language, confinement, timeout })
+    }
 
-        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        if running.get(&index).is_some_and(|s| s.dead || s.confinement != confinement) {
-            running.remove(&index); // dropping it stops it
+    /// Make sure server `t.index` runs under `t.confinement` and has answered
+    /// `initialize`, waiting until `deadline`. `Ok(false)`: still starting.
+    /// Unless `patient`, a server that hasn't answered by then is stopped (as
+    /// is a patient one once its own `timeout_secs` has passed since it started).
+    fn ready(
+        &self,
+        running: &mut HashMap<usize, Server>,
+        t: &Target,
+        ctx: &ToolContext<'_>,
+        deadline: Instant,
+        patient: bool,
+    ) -> Result<bool, String> {
+        let server = &self.servers[t.index];
+        let named = |e: String| format!("language server `{}`: {e}", server.name);
+        if running.get(&t.index).is_some_and(|s| s.dead || s.confinement != t.confinement) {
+            running.remove(&t.index); // dropping it stops it
         }
-        let s = match running.entry(index) {
+        let s = match running.entry(t.index) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let named = |e: String| format!("language server `{}`: {e}", server.name);
-                let mut s = Server::start(&server.config, ctx.workspace, &confinement).map_err(named)?;
+                let mut s = Server::start(&server.config, ctx.workspace, &t.confinement).map_err(named)?;
                 let root = ctx.workspace.canonicalize().unwrap_or_else(|_| ctx.workspace.to_path_buf());
                 // A server that fails to start is dropped here, which stops it.
-                s.initialize(&root, deadline, ctx.cancel).map_err(named)?;
+                s.begin_initialize(&root).map_err(named)?;
                 e.insert(s)
             }
         };
-        let result = s.diagnostics(&path, &language, &text, deadline, ctx.cancel);
+        match s.finish_initialize(deadline, ctx.cancel) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                let overdue = s.pending_init.is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(t.timeout));
+                if patient && !overdue {
+                    return Ok(false);
+                }
+                running.remove(&t.index);
+                Err(named("did not answer `initialize` in time".into()))
+            }
+            Err(e) => {
+                running.remove(&t.index);
+                Err(named(e))
+            }
+        }
+    }
+
+    fn check(&self, input: &Value, ctx: &ToolContext<'_>) -> Result<String, String> {
+        let rel = crate::util::str_field(input, "path")?;
+        let path = crate::util::resolve(ctx.workspace, rel)?;
+        let index = self
+            .server_for(&extension(&path))
+            .ok_or_else(|| format!("no language server is configured for `{rel}` (configured: {})", self.handled()))?;
+        let t = self.target(index, path, rel, ctx)?;
+        let server = &self.servers[index];
+        let deadline = Instant::now() + Duration::from_secs(t.timeout);
+
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready(&mut running, &t, ctx, deadline, false)?;
+        let Some(s) = running.get_mut(&index) else { return Err("language server is gone".into()) };
+        let result = s.diagnostics(&t.path, &t.language, &t.text, deadline, ctx.cancel);
         if result.is_err() && s.dead {
             running.remove(&index);
         }
-        let shown = crate::util::display(ctx.workspace, &path);
+        let shown = crate::util::display(ctx.workspace, &t.path);
         match result.map_err(|e| format!("language server `{}`: {e}", server.name))? {
             Some(d) => Ok(format(&shown, &d)),
             None => Err(format!(
-                "no diagnostics from language server `{}` for {shown} within {timeout} s (it may still be indexing; try again later)",
-                server.name
+                "no diagnostics from language server `{}` for {shown} within {} s (it may still be indexing; try again later)",
+                server.name, t.timeout
             )),
         }
+    }
+
+    /// Errors for `rel` after an edit (GRAFT-0175, SPEC-0002 AC71-AC73), as a
+    /// note to append to the edit's result, or `None`: no server for the file,
+    /// no errors, or nothing usable within `wait` (start-up, failure, timeout,
+    /// interrupt). Never longer than about `wait`; a server still starting is
+    /// kept, so later edits get results.
+    pub fn after_edit(&self, rel: &str, ctx: &ToolContext<'_>, wait: Duration) -> Option<String> {
+        let deadline = Instant::now() + wait;
+        let path = crate::util::resolve(ctx.workspace, rel).ok()?;
+        let index = self.server_for(&extension(&path))?;
+        let t = self.target(index, path, rel, ctx).ok()?;
+        // Don't queue behind a slow `diagnostics` call past the bound.
+        let mut running = loop {
+            match self.running.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        if !self.ready(&mut running, &t, ctx, deadline, true).ok()? {
+            return None;
+        }
+        let s = running.get_mut(&index)?;
+        let result = s.diagnostics(&t.path, &t.language, &t.text, deadline, ctx.cancel);
+        if s.dead {
+            running.remove(&index);
+        }
+        after_edit_note(&crate::util::display(ctx.workspace, &t.path), &result.ok()??)
+    }
+}
+
+/// The note appended after an edit (SPEC-0002 AC72): errors only, at most
+/// [`AFTER_EDIT_MAX_LINES`] lines and about [`AFTER_EDIT_MAX_CHARS`]
+/// characters; `None` when there are no errors.
+pub fn after_edit_note(path: &str, diagnostics: &[Value]) -> Option<String> {
+    // A diagnostic without a severity counts as an error, as in `format`.
+    let errors: Vec<Value> =
+        diagnostics.iter().filter(|d| d.get("severity").and_then(Value::as_u64).unwrap_or(1) == 1).cloned().collect();
+    if errors.is_empty() {
+        return None;
+    }
+    let n = errors.len();
+    let mut out = format!("[diagnostics after edit: {n} error{}]", if n == 1 { "" } else { "s" });
+    let mut shown = 0;
+    let prefix = format!("{path}:");
+    for line in format(path, &errors).lines().skip(1).filter(|l| l.starts_with(&prefix)) {
+        if shown == AFTER_EDIT_MAX_LINES || out.chars().count() + line.chars().count() + 1 > AFTER_EDIT_MAX_CHARS {
+            break;
+        }
+        out.push('\n');
+        out.push_str(line);
+        shown += 1;
+    }
+    if shown < n {
+        out.push_str(&format!("\n… {} more not shown", n - shown));
+    }
+    Some(out)
+}
+
+/// The `diagnostics` tool.
+pub struct Diagnostics {
+    lsp: Arc<Lsp>,
+}
+
+impl std::fmt::Debug for Diagnostics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Diagnostics").field("servers", &self.lsp.handled()).finish_non_exhaustive()
     }
 }
 
@@ -587,7 +768,7 @@ impl Tool for Diagnostics {
                 "Compiler and linter diagnostics (errors, warnings) for one file from a language server the user configured ({}). \
                  Returns a summary line, then `path:line:col severity message` per diagnostic. Use it after editing a file to check it; \
                  the first call can be slow while the server starts and indexes.",
-                self.handled()
+                self.lsp.handled()
             ),
             input_schema: json!({
                 "type": "object",
@@ -602,7 +783,7 @@ impl Tool for Diagnostics {
     }
 
     fn run(&self, input: &Value, ctx: &ToolContext<'_>) -> ToolOutput {
-        match self.check(input, ctx) {
+        match self.lsp.check(input, ctx) {
             Ok(text) => ToolOutput::ok(crate::util::cap_output(ctx, "diagnostics", &text)),
             Err(e) => ToolOutput::error(e),
         }
@@ -627,6 +808,17 @@ pub fn register(
     servers: &BTreeMap<String, LspServerConfig>,
     workspace: &Path,
 ) -> Vec<String> {
+    register_shared(tools, servers, workspace).1
+}
+
+/// [`register`], also returning the servers (when any entry is usable) for
+/// [`diagnose_edits`], whether or not the tool was added: an edit may create
+/// the workspace's first file of a type.
+pub fn register_shared(
+    tools: &mut Vec<Box<dyn Tool>>,
+    servers: &BTreeMap<String, LspServerConfig>,
+    workspace: &Path,
+) -> (Option<Arc<Lsp>>, Vec<String>) {
     let mut warnings = Vec::new();
     let mut configured: Vec<Configured> = Vec::new();
     for (name, config) in servers {
@@ -650,16 +842,82 @@ pub fn register(
         }
         configured.push(Configured { name: name.clone(), config: config.clone(), extensions });
     }
+    if configured.is_empty() {
+        return (None, warnings);
+    }
     let all: Vec<String> = configured.iter().flat_map(|c| c.extensions.clone()).collect();
-    if configured.is_empty() || !workspace_has(workspace, &all) {
-        return warnings;
+    let lsp = Arc::new(Lsp { servers: configured, running: Mutex::new(HashMap::new()) });
+    if !workspace_has(workspace, &all) {
+        return (Some(lsp), warnings);
     }
     if tools.iter().any(|t| t.action(&json!({})).tool == "diagnostics") {
         warnings.push("`diagnostics` tool not added: another tool already has that name".into());
-        return warnings;
+        return (Some(lsp), warnings);
     }
-    tools.push(Box::new(Diagnostics { servers: configured, running: Mutex::new(HashMap::new()) }));
-    warnings
+    tools.push(Box::new(Diagnostics { lsp: lsp.clone() }));
+    (Some(lsp), warnings)
+}
+
+/// Wrap `edit` and `write` so a successful change is followed by the file's
+/// errors from its language server (GRAFT-0175, SPEC-0002 AC70-AC73), waiting
+/// at most `wait`. Wraps whatever tool has those names, so it composes with
+/// other wrappers (the hashline profile's): call it last to append after them.
+pub fn diagnose_edits(tools: &mut [Box<dyn Tool>], lsp: &Arc<Lsp>, wait: Duration) {
+    for slot in tools.iter_mut() {
+        if !matches!(slot.action(&json!({})).tool.as_str(), "edit" | "write") {
+            continue;
+        }
+        let inner = std::mem::replace(slot, Box::new(Placeholder));
+        *slot = Box::new(AfterEdit { inner, lsp: lsp.clone(), wait });
+    }
+}
+
+struct Placeholder;
+
+impl Tool for Placeholder {
+    fn spec(&self, _: &dyn EditFormat) -> ToolSpec {
+        ToolSpec { name: String::new(), description: String::new(), input_schema: Value::Null }
+    }
+    fn action(&self, _: &Value) -> Action {
+        Action { tool: String::new(), resource: String::new() }
+    }
+    fn run(&self, _: &Value, _: &ToolContext<'_>) -> ToolOutput {
+        ToolOutput::error("unavailable")
+    }
+}
+
+struct AfterEdit {
+    inner: Box<dyn Tool>,
+    lsp: Arc<Lsp>,
+    wait: Duration,
+}
+
+impl Tool for AfterEdit {
+    fn spec(&self, edit_format: &dyn EditFormat) -> ToolSpec {
+        self.inner.spec(edit_format)
+    }
+
+    fn action(&self, input: &Value) -> Action {
+        self.inner.action(input)
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.inner.notices()
+    }
+
+    fn run(&self, input: &Value, ctx: &ToolContext<'_>) -> ToolOutput {
+        let mut out = self.inner.run(input, ctx);
+        if out.is_error {
+            return out;
+        }
+        if let Some(path) = input.get("path").and_then(Value::as_str)
+            && let Some(note) = self.lsp.after_edit(path, ctx, self.wait)
+        {
+            out.content.push_str("\n\n");
+            out.content.push_str(&note);
+        }
+        out
+    }
 }
 
 #[cfg(test)]

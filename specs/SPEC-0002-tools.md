@@ -196,3 +196,27 @@ tools beat many overlapping ones) that is safe by default.
 - **AC66** The lines a refused line edit reveals (AC53) stay within the tool
   output limit (`max_output_chars`) as well as the 200-line cap; only the lines
   shown count as seen, and the reply says how many unseen lines were left out.
+- **AC70** `diagnostics_after_edit = true` (GRAFT-0175; default false; user
+  config or a trusted workspace, ignored with a warning elsewhere) makes the
+  binary wrap `edit` and `write` (after the hashline wrappers, when those
+  apply); off, their output is unchanged. It needs `[lsp_servers]`, uses the
+  same servers as `diagnostics` (one per server entry, started on first use,
+  shared, same confinement and environment rules as AC42/AC44), and is off when
+  a rule denies `diagnostics` by name.
+- **AC71** After a successful `edit` or `write` of a file whose extension a
+  configured server handles, the file's text is sent to that server and its
+  diagnostics are collected as in AC40, waiting at most
+  `diagnostics_after_edit_ms` (default 2000, clamped to 100-10000).
+- **AC72** If the file has errors, the result gets a blank line and
+  `[diagnostics after edit: N error(s)]`, then one `path:line:col error message
+  [code]` line per error (AC40 format), at most 10 lines and about 2,000
+  characters, then `… K more not shown` if any were cut. Warnings, information
+  and hints are not appended. No errors: nothing is appended.
+- **AC73** Nothing is appended, and the edit's result is otherwise unchanged,
+  when the edit failed, no server handles the file, the server can't start
+  (sandbox unavailable included) or fails, or nothing arrives within the wait;
+  the wait never runs past the bound. A server still answering `initialize`
+  when the wait ends is kept for later calls until its own `timeout_secs`
+  passes, then stopped.
+- **AC74** `oxgraft config` shows `diagnostics_after_edit` as `off` or
+  `on (wait N ms)`.

@@ -388,6 +388,86 @@ fn lsp_diagnostics_from_user_configured_servers_only() {
     assert!(!pids.exists(), "a workspace-configured server was started");
 }
 
+// GRAFT-0175, SPEC-0002 AC70-AC74: with `diagnostics_after_edit`, a write or edit
+// that leaves errors gets them appended; a clean one gets nothing; off by default
+// nothing changes; a server that stays silent doesn't hold the edit past the bound.
+#[test]
+fn lsp_diagnostics_after_edits_when_enabled() {
+    let ws = Ws::new("lsp-after-edit");
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let exe = env!("CARGO_BIN_EXE_oxgraft").replace('\\', "/");
+    // `timeout_secs` well above the bound: waiting for the server's own deadline would show.
+    let server = format!(
+        "[lsp_servers.fixture]\ncommand = \"{exe}\"\nargs = [\"__lsp-fixture\"]\nextensions = [\"rs\"]\ntimeout_secs = 30\n"
+    );
+    let config = |extra: &str| std::fs::write(user_dir.join("config.toml"), format!("{extra}\n{server}")).unwrap();
+    let broken = "fn main() {\n    let x: u8 = ERROR: mismatched types\n}\n";
+    let turns = json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "src/a.rs", "content": broken}}]},
+        {"tool_calls": [{"name": "read", "input": {"path": "src/a.rs"}}]},
+        {"tool_calls": [{"name": "edit", "input": {"path": "src/a.rs", "old_string": "ERROR: mismatched types", "new_string": "1;"}}]},
+        {"text": "done"}
+    ]);
+    let note = "[diagnostics after edit: 1 error]\nsrc/a.rs:2:17 error mismatched types [E1]";
+
+    // Off by default: results are unchanged.
+    config("");
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &ws.script(turns.clone()), "fix it"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        tool_results(&out).iter().all(|r| r.0 && !r.1.contains("diagnostics after edit")),
+        "{:?}",
+        tool_results(&out)
+    );
+
+    config("diagnostics_after_edit = true\ndiagnostics_after_edit_ms = 8000");
+    let shown = ws.oxgraft(&["config"]);
+    assert!(String::from_utf8_lossy(&shown.stdout).contains("on (wait 8000 ms)"));
+    let _ = std::fs::remove_dir_all(ws.0.join("src"));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &ws.script(turns), "fix it"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let results = tool_results(&out);
+    assert!(results.iter().all(|r| r.0), "{results:?}");
+    assert!(results[0].1.ends_with(&format!("\n\n{note}")), "{:?}", results[0]);
+    assert!(!results[1].1.contains("diagnostics after edit"), "a read is not wrapped: {:?}", results[1]);
+    assert!(!results[2].1.contains("diagnostics after edit"), "clean edit: {:?}", results[2]);
+
+    // With the hashline profile both wrappers apply: its tag, then the errors.
+    let turns = json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "src/c.rs", "content": broken}}]},
+        {"text": "done"}
+    ]);
+    let model = ws.script(turns);
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--profile", "hashline", "--model", &model, "write it"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let results = tool_results(&out);
+    assert!(results[0].0 && results[0].1.contains("tag: @"), "{results:?}");
+    assert!(results[0].1.ends_with(&format!("\n\n{}", note.replace("a.rs", "c.rs"))), "{results:?}");
+
+    // A server that publishes nothing for the file: the edit returns at the bound.
+    config("diagnostics_after_edit = true\ndiagnostics_after_edit_ms = 500");
+    let turns = json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "src/b.rs", "content": "HANG ERROR: x\n"}}]},
+        {"text": "done"}
+    ]);
+    let started = std::time::Instant::now();
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &ws.script(turns), "write it"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}", started.elapsed());
+    let results = tool_results(&out);
+    assert!(results[0].0 && !results[0].1.contains("diagnostics after edit"), "{results:?}");
+
+    // A workspace can't turn it on unless trusted.
+    config("");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "diagnostics_after_edit = true\n").unwrap();
+    let out = ws.oxgraft(&["config"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ignoring `diagnostics_after_edit` settings"), "{text}");
+    assert!(text.contains("diagnostics_after_edit off"), "{text}");
+}
+
 #[test]
 fn doctor_reports_problems_and_readiness() {
     let ws = Ws::new("doctor");
