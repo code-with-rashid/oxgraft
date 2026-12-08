@@ -47,9 +47,9 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [ ] (209) git hardening misses textconv and repo-configured signing programs
   - [ ] (210) Linux sandbox doesn't stop *creating* missing protected paths (`--ro-bind-try`); the prompt note overstates it until fixed
   - [ ] (211) stale session-lock takeover race
-  - [ ] (212) trust fingerprint: profile-by-path not covered, corrupt store re-trusts, worktree checked against parent
-  - [ ] (213) raised max_tokens can 400 and fail the run
-  - [ ] (214) compaction accepts a reply with a tool call as the summary
+  - [x] (212) trust fingerprint: profile-by-path not covered, corrupt store re-trusts, worktree checked against parent
+  - [x] (213) raised max_tokens can 400 and fail the run
+  - [x] (214) compaction accepts a reply with a tool call as the summary
 - [ ] Independent review of iterations 200+ once they land (fresh reviewer)
 
 ### Evidence (M4)
