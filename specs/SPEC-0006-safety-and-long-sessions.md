@@ -115,6 +115,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `.oxgraft/placeholders.lock`, held by every user; removal needs it
   exclusively); otherwise it is left in place, empty. When the lock can't be
   taken in time, the command is refused.
+- **AC44** Under `workspace_write`, a symlink on the way to a protected name in
+  a writable directory (`CLAUDE.md -> AGENTS.md`, `.claude -> cfg/claude`,
+  `.github -> gh`) can't be removed, renamed or replaced by a sandboxed
+  command. On macOS Seatbelt denies writes to the link path itself; on Linux,
+  where bubblewrap can't protect a symlink, sandboxed commands are refused
+  with a message naming the link. A protected name listed explicitly as
+  writable is exempt.
 - **AC34** The network rail of AC14 finds the fetcher after leading
   redirections (`2>/dev/null curl …`, `>/dev/null curl …`, `</dev/null wget …`,
   `&>f`, `2>&1`, `{fd}>f`, with the target attached or as the next word) and

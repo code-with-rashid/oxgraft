@@ -155,6 +155,24 @@ sandboxed command running as root may still open the lock file and stall later
 commands for 10 s each (they are refused, never unconfined). Test:
 `placeholders_stay_while_another_process_uses_them`.
 
+Review fix (iteration 248, review S1 of iterations 222-245): protected names are
+canonicalized, so for `CLAUDE.md -> AGENTS.md` (a common layout) or `.claude ->
+cfg/claude` only the target was read-only; the link was an ordinary entry in the
+writable workspace, and `rm CLAUDE.md && echo evil > CLAUDE.md` worked inside
+bwrap (the reviewer reproduced it). `replaceable_links` now lists every symlink
+on the way to a protected name whose directory is writable (not one inside a
+protected path or outside the writable roots, nor an opted-out name). On macOS
+each gets a Seatbelt `literal` deny, so the link can't be removed, renamed or
+recreated. bubblewrap can't mount onto a symlink (it follows it), and the
+workspace root holding the link must stay writable, so on Linux sandboxed
+commands are refused (fail closed) with a message naming the link and the
+remedy (a regular file; a `CLAUDE.md` can say `@AGENTS.md`). Cost: Linux users
+with a symlinked `CLAUDE.md`, `.claude` or `.git` (the `repo` tool) lose
+`workspace_write` until they change the layout or pick `sandbox = "none"`.
+SPEC-0006 AC44. Tests: `symlinked_protected_names_are_refused_by_bwrap_when_available`,
+`symlinked_protected_names_are_found_and_denied_by_seatbelt`,
+`symlinked_claude_md_cannot_be_replaced_under_seatbelt` (macOS only).
+
 ## Decision
 
 Pending maintainer review.

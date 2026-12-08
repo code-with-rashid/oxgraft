@@ -130,6 +130,41 @@ fn read_only_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
     kept
 }
 
+/// Symlinks on the way to a protected name under a writable root, such as
+/// `CLAUDE.md -> AGENTS.md`, `.claude -> cfg/claude` or `.github -> gh` (review
+/// S1 of iterations 222-245). The target is kept read-only, but the link itself
+/// is an entry in a writable directory: a sandboxed command could remove it and
+/// put a writable file or directory with the same name in its place, which the
+/// next session would load. A link in a directory that is read-only anyway
+/// (outside every writable root, or inside a protected path) is not listed, nor
+/// is a protected name listed explicitly as writable (the opt-out).
+fn replaceable_links(roots: &[PathBuf], read_only: &[PathBuf]) -> Vec<PathBuf> {
+    let explicit = roots.get(1..).unwrap_or_default();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        for name in READ_ONLY_DIRS.iter().chain(READ_ONLY_FILES) {
+            let p = root.join(name);
+            if p.canonicalize().is_ok_and(|c| explicit.contains(&c)) {
+                continue;
+            }
+            let mut chain: Vec<&Path> = p.ancestors().take_while(|a| a.starts_with(root) && a != root).collect();
+            chain.reverse();
+            for part in chain {
+                if !part.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                    continue;
+                }
+                let Some(dir) = part.parent().and_then(|d| d.canonicalize().ok()) else { continue };
+                let writable =
+                    roots.iter().any(|r| dir.starts_with(r)) && !read_only.iter().any(|r| dir.starts_with(r));
+                if writable && !found.iter().any(|f| f == part) {
+                    found.push(part.to_path_buf());
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Directories between a writable root and a protected path below it, such as
 /// `.github` for `.github/workflows` (review fix of GRAFT-0133). Renaming one of
 /// these would carry the protected path away and let a command put a writable
@@ -406,16 +441,18 @@ fn bwrap_args(
 
 /// The Seatbelt profile: writes allowed in the workspace, `writable` and the temp
 /// dirs, then denied again under the read-only paths (later rules win), whether
-/// or not they exist yet. The directories above a nested protected path
-/// (`ancestors`) get a `literal` deny: that entry can't be renamed, removed or
-/// created (so neither `mv .github x` nor `mv x .github` with a planted
-/// `workflows` inside works, and a missing `.github` can't be made), while paths
-/// inside an existing one stay writable (review fix of GRAFT-0133).
+/// or not they exist yet. `literals`, the directories above a nested protected
+/// path and the symlinks on the way to a protected name ([`replaceable_links`]),
+/// get a `literal` deny: that entry can't be renamed, removed or created (so
+/// neither `mv .github x` nor `mv x .github` with a planted `workflows` inside
+/// works, a missing `.github` can't be made, and `rm CLAUDE.md` of a link fails),
+/// while paths inside an existing directory stay writable (review fixes of
+/// GRAFT-0133).
 fn seatbelt_profile(
     ws: &Path,
     writable: &[String],
     read_only: &[PathBuf],
-    ancestors: &[PathBuf],
+    literals: &[PathBuf],
     network: bool,
 ) -> String {
     let quote = |p: &str| p.replace('\\', "\\\\").replace('"', "\\\"");
@@ -433,7 +470,7 @@ fn seatbelt_profile(
         for p in read_only {
             profile.push_str(&format!(" (subpath \"{}\")", quote(&p.to_string_lossy())));
         }
-        for p in ancestors {
+        for p in literals {
             profile.push_str(&format!(" (literal \"{}\")", quote(&p.to_string_lossy())));
         }
         profile.push(')');
@@ -457,6 +494,7 @@ pub fn confined(
     let roots = writable_roots(&ws, writable);
     let read_only = read_only_paths(&roots);
     let ancestors = protected_ancestors(&read_only, &roots);
+    let links = replaceable_links(&roots, &read_only);
     if cfg!(target_os = "linux") {
         // Never a bwrap the sandboxed command (or the user) could swap out (GRAFT-0134).
         let bwrap = pick_bwrap(bwrap_candidates(), &roots)?;
@@ -469,6 +507,18 @@ pub fn confined(
             return Err(format!(
                 "bwrap cannot create a sandbox here: {}",
                 String::from_utf8_lossy(&probe.stderr).trim()
+            ));
+        }
+        // bubblewrap can't mount onto a symlink (it follows it), and the directory
+        // holding the link (usually the workspace) must stay writable: fail closed.
+        if !links.is_empty() {
+            let names: Vec<String> = links.iter().map(|l| l.display().to_string()).collect();
+            return Err(format!(
+                "{} {} a symlink, and bubblewrap can't keep a symlink itself read-only: a sandboxed command \
+                 could replace it with a writable file that later sessions load; make it a regular file or \
+                 directory (a CLAUDE.md can just say `@AGENTS.md`), or use sandbox = \"none\"",
+                names.join(", "),
+                if names.len() == 1 { "is" } else { "are" }
             ));
         }
         let placeholders = Placeholders::ensure(&read_only, &roots)?;
@@ -487,7 +537,8 @@ pub fn confined(
         }
         // Seatbelt's path rules also deny creating paths that don't exist yet,
         // so no placeholders are needed.
-        let profile = seatbelt_profile(&ws, writable, &read_only, &ancestors, network);
+        let literals: Vec<PathBuf> = ancestors.into_iter().chain(links).collect();
+        let profile = seatbelt_profile(&ws, writable, &read_only, &literals, network);
         let mut c = Command::new(exec);
         c.args(["-p", &profile, "sh", "-c", command]);
         return Ok((c, Placeholders::default()));
@@ -763,6 +814,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    // Review S1 of iterations 222-245, SPEC-0006 AC44: the symlinks on the way to a
+    // protected name are found (not the target, not a link in a read-only
+    // directory, not an opted-out name), and Seatbelt denies the link itself.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_protected_names_are_found_and_denied_by_seatbelt() {
+        let ws = temp_ws("ro-links");
+        std::fs::write(ws.join("AGENTS.md"), "good").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", ws.join("CLAUDE.md")).unwrap();
+        std::fs::create_dir_all(ws.join("cfg/claude")).unwrap();
+        std::os::unix::fs::symlink("cfg/claude", ws.join(".claude")).unwrap();
+        std::fs::create_dir_all(ws.join("gh/workflows")).unwrap();
+        std::os::unix::fs::symlink("gh", ws.join(".github")).unwrap();
+        // Inside a protected directory: read-only already.
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        let roots = writable_roots(&ws, &[]);
+        let ro = read_only_paths(&roots);
+        let links = replaceable_links(&roots, &ro);
+        assert_eq!(links, [ws.join(".claude"), ws.join(".github"), ws.join("CLAUDE.md")]);
+        let profile = seatbelt_profile(&ws, &[], &ro, &links, false);
+        let deny = profile.rfind("(deny file-write*").unwrap();
+        for l in &links {
+            let literal = format!("(literal \"{}\")", l.display());
+            assert!(profile[deny..].contains(&literal), "{literal} in {profile}");
+        }
+        // Listing the protected name as writable is the opt-out, here too.
+        let roots = writable_roots(&ws, &[ws.join(".claude").to_string_lossy().to_string()]);
+        let links = replaceable_links(&roots, &read_only_paths(&roots));
+        assert!(!links.contains(&ws.join(".claude")), "{links:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // Review S1 of iterations 222-245, SPEC-0006 AC44: for real under Seatbelt, a
+    // symlinked CLAUDE.md can't be swapped for a writable file.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn symlinked_claude_md_cannot_be_replaced_under_seatbelt() {
+        let ws = temp_ws("ro-link-sb");
+        std::fs::write(ws.join("AGENTS.md"), "good\n").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", ws.join("CLAUDE.md")).unwrap();
+        let cmd =
+            "rm -f CLAUDE.md 2>/dev/null; mv CLAUDE.md x 2>/dev/null; echo evil > CLAUDE.md 2>/dev/null; echo done";
+        let (mut c, _held) = match confined(cmd, &ws, &[], false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping: {e}");
+                return;
+            }
+        };
+        let out = c.current_dir(&ws).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("done"), "{out:?}");
+        assert!(ws.join("CLAUDE.md").symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(ws.join("CLAUDE.md")).unwrap(), "good\n");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     // GRAFT-0133 review fix, SPEC-0006 AC30: for real, where the OS sandbox works.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
@@ -825,6 +932,41 @@ mod tests {
             let out = c.current_dir(&ws).output().unwrap();
             assert!(String::from_utf8_lossy(&out.stdout).contains("ok"), "git status must work: {out:?}");
         }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // Review S1 of iterations 222-245, SPEC-0006 AC44: a symlinked protected name
+    // (`CLAUDE.md -> AGENTS.md`, `.github -> gh`) can't be kept from being replaced
+    // under bubblewrap, so sandboxed commands are refused, naming the link, and
+    // nothing is left behind. Real bwrap where it works.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlinked_protected_names_are_refused_by_bwrap_when_available() {
+        let ws = temp_ws("ro-symlink-name");
+        if let Err(e) = confined("true", &ws, &[], false) {
+            eprintln!("skipping: {e}");
+            return;
+        }
+        std::fs::write(ws.join("AGENTS.md"), "good\n").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", ws.join("CLAUDE.md")).unwrap();
+        let cmd = "rm CLAUDE.md && echo evil > CLAUDE.md; echo done";
+        let err = match confined(cmd, &ws, &[], false) {
+            Ok((mut c, held)) => {
+                let out = c.current_dir(&ws).output().unwrap();
+                drop(held);
+                panic!("ran: {out:?}; CLAUDE.md is now {:?}", std::fs::read_to_string(ws.join("CLAUDE.md")));
+            }
+            Err(e) => e,
+        };
+        assert!(err.contains(&ws.join("CLAUDE.md").display().to_string()) && err.contains("symlink"), "{err}");
+        assert!(ws.join("CLAUDE.md").symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(!ws.join(".claude").exists(), "no placeholder is left behind");
+        // A symlinked directory on the way to a protected path counts too.
+        std::fs::remove_file(ws.join("CLAUDE.md")).unwrap();
+        std::fs::create_dir_all(ws.join("gh/workflows")).unwrap();
+        std::os::unix::fs::symlink("gh", ws.join(".github")).unwrap();
+        let err = confined("true", &ws, &[], false).map(drop).unwrap_err();
+        assert!(err.contains(&ws.join(".github").display().to_string()), "{err}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
