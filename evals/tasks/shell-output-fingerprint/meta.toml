@@ -1,0 +1,4 @@
+title = "Copy a command's exact output into a file"
+tags = ["shell", "edit"]
+timeout_secs = 300
+max_turns = 12

@@ -1,0 +1,18 @@
+#!/bin/sh
+# Pass: exactly the two intended lines changed; tabs and trailing spaces kept.
+set -eu
+python3 - "$EVAL_TASK_DIR/setup" <<'PY'
+import sys
+setup = sys.argv[1]
+
+def expect(name, old, new):
+    orig = open(f"{setup}/{name}", "rb").read()
+    assert orig.count(old) == 1, f"fixture: {old!r} must occur once in {name}"
+    if open(name, "rb").read() != orig.replace(old, new):
+        sys.exit(f"{name} differs from the expected result")
+
+expect("client.py",
+       b"    def connect(self):\n        timeout = 30\n",
+       b"    def connect(self):\n        timeout = 60\n")
+expect("Makefile", b"test:\n\tpython3 -m unittest\n", b"test:\n\tpython3 -m unittest -v\n")
+PY

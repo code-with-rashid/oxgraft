@@ -1,0 +1,906 @@
+# Meeting 03: weekly sync
+
+Attendees: Dalia, Amara, Farah, Luca, Bjorn, Hana, Goran
+
+- Emeka suggested postponing onboarding docs.
+- Keiko summarised the thread on test fixtures.
+- Dalia volunteered to look at support rotation.
+- Ines proposed a small fix for test fixtures.
+- Keiko raised a concern about flaky CI on Windows.
+- Hana proposed a small fix for performance budgets.
+- Emeka said the storage needs an owner who has time for reviews.
+- Goran proposed a small fix for test fixtures.
+- Goran suggested postponing metrics dashboards.
+- Luca will pair with someone on the build cache.
+- Jonas raised a concern about the error catalogue.
+- Keiko shared numbers on onboarding docs.
+- Hana proposed a small fix for the plugin API.
+- Amara suggested that Keiko could own the ui, but nothing was decided.
+- Bjorn wants a design doc for the logging format.
+- Amara will pair with someone on the config loader.
+- Ines volunteered to look at flaky CI on Windows.
+- Bjorn suggested that Ines could own the storage, but nothing was decided.
+- Hana summarised the thread on performance budgets.
+- Emeka summarised the thread on support rotation.
+- Farah said the storage needs an owner who has time for reviews.
+- Goran disagreed with the plan for test fixtures.
+- Keiko volunteered to look at metrics dashboards.
+- Ines shared numbers on the benchmark harness.
+- Farah proposed a small fix for onboarding docs.
+- Dalia summarised the thread on the benchmark harness.
+- Dalia wants a design doc for test fixtures.
+- Luca disagreed with the plan for the error catalogue.
+- Chen suggested postponing code review load.
+- Farah will pair with someone on the release checklist.
+- Bjorn volunteered to look at the benchmark harness.
+- Jonas will pair with someone on the migration guide.
+- Goran proposed a small fix for test fixtures.
+- Farah will pair with someone on onboarding docs.
+- Keiko suggested postponing the benchmark harness.
+- Hana disagreed with the plan for flaky CI on Windows.
+- Ines suggested that Luca could own the storage, but nothing was decided.
+- Jonas asked for a follow-up on the release checklist.
+- Farah suggested that Bjorn could own the parser, but nothing was decided.
+- Dalia suggested postponing the error catalogue.
+- Jonas said the storage needs an owner who has time for reviews.
+- Emeka wants a design doc for the config loader.
+- Chen will pair with someone on onboarding docs.
+- Hana shared numbers on the migration guide.
+- Ines suggested that Jonas could own the parser, but nothing was decided.
+- Bjorn raised a concern about the error catalogue.
+- Emeka wants a design doc for test fixtures.
+- Jonas raised a concern about onboarding docs.
+- Ines disagreed with the plan for the plugin API.
+- Goran wants a design doc for the release checklist.
+- Chen volunteered to look at performance budgets.
+- Keiko will pair with someone on the config loader.
+- Hana suggested that Farah could own the storage, but nothing was decided.
+- Luca said the parser needs an owner who has time for reviews.
+- Luca suggested postponing the plugin API.
+- Ines summarised the thread on the release checklist.
+- Farah wants a design doc for the release checklist.
+- Luca disagreed with the plan for code review load.
+- Hana disagreed with the plan for support rotation.
+- Emeka disagreed with the plan for support rotation.
+- Hana volunteered to look at flaky CI on Windows.
+- Farah raised a concern about flaky CI on Windows.
+- Bjorn summarised the thread on support rotation.
+- Luca will pair with someone on metrics dashboards.
+- Amara asked for a follow-up on the benchmark harness.
+- Hana suggested that Emeka could own the storage, but nothing was decided.
+- Chen disagreed with the plan for the release checklist.
+- Goran suggested postponing flaky CI on Windows.
+- Keiko proposed a small fix for dependency upgrades.
+- Ines volunteered to look at the config loader.
+- Jonas proposed a small fix for onboarding docs.
+- Ines volunteered to look at the error catalogue.
+- Hana volunteered to look at metrics dashboards.
+- Hana said the scheduler needs an owner who has time for reviews.
+- Hana suggested postponing the plugin API.
+- Jonas disagreed with the plan for flaky CI on Windows.
+- Emeka disagreed with the plan for the migration guide.
+- Jonas proposed a small fix for dependency upgrades.
+- Ines wants a design doc for flaky CI on Windows.
+- Jonas will pair with someone on dependency upgrades.
+- Hana raised a concern about the error catalogue.
+- Dalia volunteered to look at code review load.
+- Hana asked for a follow-up on onboarding docs.
+- Dalia shared numbers on the release checklist.
+- Emeka will pair with someone on the plugin API.
+- Ines asked for a follow-up on the release checklist.
+- Luca summarised the thread on the config loader.
+- Chen wants a design doc for dependency upgrades.
+- Hana raised a concern about test fixtures.
+- Farah shared numbers on test fixtures.
+- Farah will pair with someone on onboarding docs.
+- Goran summarised the thread on the config loader.
+- Jonas raised a concern about code review load.
+- Hana suggested that Amara could own the scheduler, but nothing was decided.
+- Hana shared numbers on performance budgets.
+- Amara summarised the thread on performance budgets.
+- Keiko summarised the thread on dependency upgrades.
+- Keiko shared numbers on performance budgets.
+- Luca asked for a follow-up on the benchmark harness.
+- Dalia will pair with someone on the migration guide.
+- Dalia summarised the thread on dependency upgrades.
+- Jonas raised a concern about the benchmark harness.
+- Jonas proposed a small fix for the migration guide.
+- Emeka proposed a small fix for the build cache.
+- Jonas wants a design doc for the benchmark harness.
+- Emeka suggested postponing the migration guide.
+- Goran disagreed with the plan for flaky CI on Windows.
+- Farah suggested that Farah could own the storage, but nothing was decided.
+- Jonas suggested postponing the release checklist.
+- Bjorn summarised the thread on the build cache.
+- Hana summarised the thread on code review load.
+- Farah wants a design doc for metrics dashboards.
+- Luca summarised the thread on the build cache.
+- Emeka summarised the thread on the benchmark harness.
+- Jonas suggested postponing test fixtures.
+- Ines raised a concern about dependency upgrades.
+- Emeka said the ui needs an owner who has time for reviews.
+- Farah suggested postponing the plugin API.
+- Hana raised a concern about code review load.
+- Farah wants a design doc for metrics dashboards.
+- Keiko raised a concern about dependency upgrades.
+- Emeka raised a concern about dependency upgrades.
+- Ines shared numbers on metrics dashboards.
+- Farah suggested that Ines could own the ui, but nothing was decided.
+- Dalia suggested postponing the migration guide.
+- Amara will pair with someone on the benchmark harness.
+- Chen proposed a small fix for onboarding docs.
+- Ines disagreed with the plan for metrics dashboards.
+- Amara disagreed with the plan for the migration guide.
+- Ines asked for a follow-up on the benchmark harness.
+- Chen shared numbers on the release checklist.
+- Farah shared numbers on the benchmark harness.
+- Farah proposed a small fix for the migration guide.
+- Ines proposed a small fix for metrics dashboards.
+- Emeka said the storage needs an owner who has time for reviews.
+- Farah said the scheduler needs an owner who has time for reviews.
+- Jonas summarised the thread on the release checklist.
+- Keiko asked for a follow-up on support rotation.
+- Chen said the ui needs an owner who has time for reviews.
+- Amara wants a design doc for test fixtures.
+- Jonas shared numbers on test fixtures.
+- Ines wants a design doc for the release checklist.
+- Farah shared numbers on the benchmark harness.
+- Jonas summarised the thread on flaky CI on Windows.
+- Amara raised a concern about support rotation.
+- Dalia summarised the thread on the benchmark harness.
+- Amara wants a design doc for the plugin API.
+- Luca disagreed with the plan for the release checklist.
+- Chen will pair with someone on the build cache.
+- Chen proposed a small fix for code review load.
+- Ines suggested postponing the logging format.
+- Keiko raised a concern about test fixtures.
+- Hana disagreed with the plan for metrics dashboards.
+- Goran proposed a small fix for the release checklist.
+- Farah summarised the thread on performance budgets.
+- Bjorn raised a concern about dependency upgrades.
+- Emeka disagreed with the plan for dependency upgrades.
+- Luca suggested that Chen could own the scheduler, but nothing was decided.
+- Luca shared numbers on metrics dashboards.
+- Amara summarised the thread on the benchmark harness.
+- Amara proposed a small fix for the logging format.
+- Hana asked for a follow-up on dependency upgrades.
+- Amara wants a design doc for flaky CI on Windows.
+- Hana volunteered to look at the plugin API.
+- Chen raised a concern about the build cache.
+- Keiko shared numbers on the build cache.
+- Ines raised a concern about support rotation.
+- Jonas will pair with someone on test fixtures.
+- Hana proposed a small fix for the release checklist.
+- Hana asked for a follow-up on the error catalogue.
+- Emeka said the parser needs an owner who has time for reviews.
+- Jonas suggested that Chen could own the ui, but nothing was decided.
+- Farah disagreed with the plan for dependency upgrades.
+- Keiko suggested that Amara could own the ui, but nothing was decided.
+- Keiko proposed a small fix for onboarding docs.
+- Ines disagreed with the plan for flaky CI on Windows.
+- Hana suggested postponing the benchmark harness.
+- Dalia raised a concern about test fixtures.
+- Amara disagreed with the plan for the release checklist.
+- Goran shared numbers on the plugin API.
+- Dalia suggested that Bjorn could own the ui, but nothing was decided.
+- Farah shared numbers on the benchmark harness.
+- Chen suggested that Goran could own the storage, but nothing was decided.
+- Amara summarised the thread on the build cache.
+- Amara volunteered to look at the plugin API.
+- Keiko will pair with someone on the error catalogue.
+- Jonas will pair with someone on support rotation.
+- Goran wants a design doc for the migration guide.
+- Keiko summarised the thread on the logging format.
+- Luca summarised the thread on support rotation.
+- Emeka will pair with someone on the benchmark harness.
+- Farah asked for a follow-up on code review load.
+- Keiko suggested that Bjorn could own the scheduler, but nothing was decided.
+- Ines wants a design doc for the config loader.
+- Amara suggested that Bjorn could own the storage, but nothing was decided.
+- Emeka shared numbers on performance budgets.
+- Amara shared numbers on test fixtures.
+- Farah will pair with someone on metrics dashboards.
+- Amara summarised the thread on the release checklist.
+- Amara proposed a small fix for flaky CI on Windows.
+- Ines suggested postponing code review load.
+- Bjorn shared numbers on the logging format.
+- Keiko raised a concern about test fixtures.
+- Emeka said the scheduler needs an owner who has time for reviews.
+- Hana suggested that Emeka could own the parser, but nothing was decided.
+- Chen suggested postponing onboarding docs.
+- Emeka volunteered to look at the plugin API.
+- Emeka suggested that Hana could own the ui, but nothing was decided.
+- Chen wants a design doc for flaky CI on Windows.
+- Hana suggested that Ines could own the storage, but nothing was decided.
+- Jonas volunteered to look at the benchmark harness.
+- Luca volunteered to look at the plugin API.
+- Keiko summarised the thread on performance budgets.
+- Chen raised a concern about dependency upgrades.
+- Ines shared numbers on the benchmark harness.
+- Jonas proposed a small fix for the plugin API.
+- Chen suggested that Emeka could own the parser, but nothing was decided.
+- Goran raised a concern about the logging format.
+- Emeka will pair with someone on onboarding docs.
+- Keiko raised a concern about the config loader.
+- Keiko suggested that Hana could own the parser, but nothing was decided.
+- Keiko summarised the thread on onboarding docs.
+- Ines raised a concern about flaky CI on Windows.
+- Goran will pair with someone on code review load.
+- Dalia summarised the thread on the build cache.
+- Chen suggested that Farah could own the parser, but nothing was decided.
+- Farah asked for a follow-up on the migration guide.
+- Dalia raised a concern about the plugin API.
+- Hana suggested postponing the release checklist.
+- Ines proposed a small fix for dependency upgrades.
+- Goran raised a concern about test fixtures.
+- Hana suggested postponing flaky CI on Windows.
+- Luca suggested that Amara could own the ui, but nothing was decided.
+- Farah summarised the thread on flaky CI on Windows.
+- Amara said the storage needs an owner who has time for reviews.
+- Farah disagreed with the plan for the plugin API.
+- Jonas summarised the thread on flaky CI on Windows.
+- Chen proposed a small fix for onboarding docs.
+- Luca shared numbers on the plugin API.
+- Farah volunteered to look at the plugin API.
+- Keiko shared numbers on test fixtures.
+- Luca wants a design doc for the plugin API.
+- Jonas summarised the thread on the config loader.
+- Jonas suggested postponing the error catalogue.
+- Chen proposed a small fix for flaky CI on Windows.
+- Amara volunteered to look at dependency upgrades.
+- Ines suggested that Ines could own the scheduler, but nothing was decided.
+- Jonas summarised the thread on the release checklist.
+- Hana disagreed with the plan for support rotation.
+- Ines shared numbers on test fixtures.
+- Farah suggested postponing the config loader.
+- Keiko proposed a small fix for dependency upgrades.
+- Ines will pair with someone on performance budgets.
+- Luca asked for a follow-up on the release checklist.
+- Ines raised a concern about the build cache.
+- Amara suggested that Keiko could own the ui, but nothing was decided.
+- Goran will pair with someone on metrics dashboards.
+- Amara will pair with someone on support rotation.
+- Amara summarised the thread on the release checklist.
+- Goran suggested postponing metrics dashboards.
+- Dalia volunteered to look at support rotation.
+- Emeka wants a design doc for code review load.
+- Luca will pair with someone on code review load.
+- Bjorn shared numbers on test fixtures.
+- Goran suggested that Farah could own the scheduler, but nothing was decided.
+- Emeka wants a design doc for performance budgets.
+- Hana proposed a small fix for performance budgets.
+- Goran summarised the thread on code review load.
+- Ines suggested that Luca could own the parser, but nothing was decided.
+- Dalia proposed a small fix for dependency upgrades.
+- Hana raised a concern about code review load.
+- Keiko will pair with someone on the plugin API.
+- Bjorn asked for a follow-up on dependency upgrades.
+- Chen raised a concern about the config loader.
+- Dalia will pair with someone on metrics dashboards.
+- Bjorn shared numbers on test fixtures.
+- Hana proposed a small fix for performance budgets.
+- Amara disagreed with the plan for onboarding docs.
+- Dalia disagreed with the plan for the benchmark harness.
+- Chen volunteered to look at flaky CI on Windows.
+- Goran raised a concern about the release checklist.
+- Keiko will pair with someone on the logging format.
+- Jonas suggested that Emeka could own the storage, but nothing was decided.
+- Ines will pair with someone on the benchmark harness.
+- Amara asked for a follow-up on the logging format.
+- Keiko suggested that Dalia could own the ui, but nothing was decided.
+- Amara suggested that Chen could own the parser, but nothing was decided.
+- Amara wants a design doc for the benchmark harness.
+- Chen proposed a small fix for the release checklist.
+- Chen raised a concern about onboarding docs.
+- Luca will pair with someone on the migration guide.
+- Farah disagreed with the plan for flaky CI on Windows.
+- Hana summarised the thread on the logging format.
+- Chen disagreed with the plan for the config loader.
+- Bjorn wants a design doc for the logging format.
+- Luca shared numbers on support rotation.
+- Chen raised a concern about flaky CI on Windows.
+- Luca proposed a small fix for onboarding docs.
+- Farah proposed a small fix for the build cache.
+- Chen volunteered to look at the plugin API.
+- Dalia raised a concern about the logging format.
+- Goran said the parser needs an owner who has time for reviews.
+- Dalia shared numbers on the migration guide.
+- Emeka shared numbers on the config loader.
+- Jonas proposed a small fix for the release checklist.
+- Luca wants a design doc for the release checklist.
+- Hana will pair with someone on the build cache.
+- Emeka shared numbers on the migration guide.
+- Luca suggested postponing the logging format.
+- Jonas wants a design doc for support rotation.
+- Amara wants a design doc for support rotation.
+- Bjorn summarised the thread on flaky CI on Windows.
+- Keiko summarised the thread on the logging format.
+- Keiko said the scheduler needs an owner who has time for reviews.
+- Goran suggested postponing flaky CI on Windows.
+- Amara said the parser needs an owner who has time for reviews.
+- Chen asked for a follow-up on flaky CI on Windows.
+- Emeka disagreed with the plan for the error catalogue.
+- Farah proposed a small fix for metrics dashboards.
+- Farah suggested postponing support rotation.
+- Emeka volunteered to look at metrics dashboards.
+- Hana summarised the thread on metrics dashboards.
+- Emeka volunteered to look at flaky CI on Windows.
+- Luca suggested postponing the release checklist.
+- Farah suggested postponing the plugin API.
+- Hana wants a design doc for the logging format.
+- Amara said the scheduler needs an owner who has time for reviews.
+- Jonas said the scheduler needs an owner who has time for reviews.
+- Bjorn proposed a small fix for performance budgets.
+- Goran raised a concern about flaky CI on Windows.
+- Hana volunteered to look at the error catalogue.
+- Ines suggested that Ines could own the scheduler, but nothing was decided.
+- Amara summarised the thread on the config loader.
+- Goran will pair with someone on test fixtures.
+- Ines proposed a small fix for performance budgets.
+- Hana suggested postponing the release checklist.
+- Keiko suggested that Goran could own the ui, but nothing was decided.
+- Chen will pair with someone on the error catalogue.
+- Goran proposed a small fix for performance budgets.
+- Chen wants a design doc for the config loader.
+- Bjorn suggested that Amara could own the scheduler, but nothing was decided.
+- Keiko disagreed with the plan for the build cache.
+- Chen proposed a small fix for the logging format.
+- Hana summarised the thread on flaky CI on Windows.
+- Amara proposed a small fix for support rotation.
+- Bjorn asked for a follow-up on the migration guide.
+- Emeka asked for a follow-up on metrics dashboards.
+- Amara wants a design doc for support rotation.
+- Bjorn shared numbers on the plugin API.
+- Chen disagreed with the plan for test fixtures.
+- Farah summarised the thread on dependency upgrades.
+- Ines asked for a follow-up on the benchmark harness.
+- Hana will pair with someone on the logging format.
+- Amara proposed a small fix for performance budgets.
+- Bjorn said the parser needs an owner who has time for reviews.
+- Luca suggested that Bjorn could own the ui, but nothing was decided.
+- Dalia suggested that Jonas could own the scheduler, but nothing was decided.
+- Goran disagreed with the plan for test fixtures.
+- Goran shared numbers on the build cache.
+- Emeka disagreed with the plan for the release checklist.
+- Jonas will pair with someone on metrics dashboards.
+- Amara suggested that Luca could own the ui, but nothing was decided.
+- Jonas summarised the thread on the logging format.
+- Jonas wants a design doc for the logging format.
+- Emeka said the ui needs an owner who has time for reviews.
+- Goran volunteered to look at onboarding docs.
+- Amara summarised the thread on the plugin API.
+- Ines said the parser needs an owner who has time for reviews.
+- Hana suggested that Hana could own the ui, but nothing was decided.
+- Bjorn asked for a follow-up on onboarding docs.
+- Chen shared numbers on the release checklist.
+- Luca shared numbers on flaky CI on Windows.
+- Luca suggested postponing the build cache.
+- Chen disagreed with the plan for the plugin API.
+- Dalia shared numbers on metrics dashboards.
+- Bjorn summarised the thread on the build cache.
+- Dalia raised a concern about the error catalogue.
+- Chen asked for a follow-up on support rotation.
+- Amara wants a design doc for performance budgets.
+- Hana asked for a follow-up on the benchmark harness.
+- Ines raised a concern about support rotation.
+- Hana volunteered to look at metrics dashboards.
+- Goran will pair with someone on onboarding docs.
+- Bjorn disagreed with the plan for the release checklist.
+- Hana suggested postponing performance budgets.
+- Amara suggested postponing the benchmark harness.
+- Bjorn summarised the thread on the build cache.
+- Goran shared numbers on dependency upgrades.
+- Goran proposed a small fix for the release checklist.
+- Jonas said the ui needs an owner who has time for reviews.
+- Farah shared numbers on the plugin API.
+- Bjorn disagreed with the plan for metrics dashboards.
+- Farah suggested postponing the release checklist.
+- Amara volunteered to look at dependency upgrades.
+- Emeka proposed a small fix for metrics dashboards.
+- Goran suggested that Chen could own the ui, but nothing was decided.
+- Chen summarised the thread on dependency upgrades.
+- Dalia summarised the thread on the config loader.
+- Hana volunteered to look at dependency upgrades.
+- Goran disagreed with the plan for performance budgets.
+- Keiko suggested that Emeka could own the parser, but nothing was decided.
+- Keiko asked for a follow-up on the benchmark harness.
+- Bjorn suggested postponing the build cache.
+- Keiko disagreed with the plan for the error catalogue.
+- Jonas volunteered to look at support rotation.
+- Bjorn asked for a follow-up on the error catalogue.
+- Emeka shared numbers on the logging format.
+- Farah raised a concern about the migration guide.
+- Bjorn raised a concern about the migration guide.
+- Jonas disagreed with the plan for the error catalogue.
+- Ines suggested that Hana could own the ui, but nothing was decided.
+- Chen summarised the thread on code review load.
+- Amara will pair with someone on the release checklist.
+- Bjorn said the scheduler needs an owner who has time for reviews.
+- Dalia raised a concern about onboarding docs.
+- Bjorn raised a concern about the release checklist.
+- Emeka proposed a small fix for the release checklist.
+- Dalia raised a concern about the release checklist.
+- Ines suggested that Keiko could own the parser, but nothing was decided.
+- Luca disagreed with the plan for the config loader.
+- Emeka raised a concern about test fixtures.
+- Chen proposed a small fix for support rotation.
+- Goran asked for a follow-up on test fixtures.
+- Jonas suggested that Amara could own the parser, but nothing was decided.
+- Bjorn wants a design doc for onboarding docs.
+- Goran raised a concern about the logging format.
+- Chen shared numbers on the release checklist.
+- Bjorn asked for a follow-up on the release checklist.
+- Farah raised a concern about flaky CI on Windows.
+- Farah volunteered to look at performance budgets.
+- Goran raised a concern about metrics dashboards.
+- Luca shared numbers on the plugin API.
+- Farah disagreed with the plan for the plugin API.
+- Chen will pair with someone on the config loader.
+- Chen summarised the thread on flaky CI on Windows.
+- Ines asked for a follow-up on the error catalogue.
+- Goran shared numbers on test fixtures.
+- Amara asked for a follow-up on performance budgets.
+- Chen volunteered to look at dependency upgrades.
+- Farah disagreed with the plan for the benchmark harness.
+- Ines wants a design doc for the error catalogue.
+- Jonas summarised the thread on support rotation.
+- Amara disagreed with the plan for code review load.
+- Luca raised a concern about flaky CI on Windows.
+- Emeka disagreed with the plan for performance budgets.
+- Ines disagreed with the plan for the migration guide.
+- Luca wants a design doc for flaky CI on Windows.
+- Ines suggested postponing the release checklist.
+- Goran suggested postponing support rotation.
+- Farah wants a design doc for the plugin API.
+- Jonas said the scheduler needs an owner who has time for reviews.
+- Emeka wants a design doc for the benchmark harness.
+- Bjorn proposed a small fix for support rotation.
+- Goran asked for a follow-up on the logging format.
+- Luca summarised the thread on performance budgets.
+- Amara asked for a follow-up on the error catalogue.
+- Bjorn summarised the thread on performance budgets.
+- Keiko shared numbers on code review load.
+- Bjorn proposed a small fix for test fixtures.
+- Ines shared numbers on code review load.
+- Emeka raised a concern about the release checklist.
+- Jonas proposed a small fix for test fixtures.
+- Bjorn will pair with someone on the plugin API.
+- Jonas wants a design doc for performance budgets.
+- Amara shared numbers on dependency upgrades.
+- Dalia disagreed with the plan for metrics dashboards.
+- Jonas summarised the thread on the migration guide.
+- Farah suggested postponing metrics dashboards.
+- Ines wants a design doc for the release checklist.
+- Chen wants a design doc for dependency upgrades.
+- Jonas suggested postponing the logging format.
+- Farah suggested that Jonas could own the scheduler, but nothing was decided.
+- Jonas summarised the thread on the logging format.
+- Bjorn raised a concern about the logging format.
+- Bjorn raised a concern about the build cache.
+- Jonas asked for a follow-up on metrics dashboards.
+- Chen shared numbers on flaky CI on Windows.
+- Bjorn suggested that Hana could own the ui, but nothing was decided.
+- Farah suggested that Chen could own the ui, but nothing was decided.
+- Emeka wants a design doc for metrics dashboards.
+- Emeka disagreed with the plan for code review load.
+- Hana proposed a small fix for the error catalogue.
+- Amara suggested postponing dependency upgrades.
+- Goran suggested that Keiko could own the parser, but nothing was decided.
+- Jonas said the scheduler needs an owner who has time for reviews.
+- Dalia summarised the thread on metrics dashboards.
+- Amara raised a concern about the migration guide.
+- Emeka summarised the thread on the error catalogue.
+- Jonas wants a design doc for the plugin API.
+- Amara disagreed with the plan for the release checklist.
+- Emeka suggested postponing the migration guide.
+- Goran volunteered to look at the config loader.
+- Goran asked for a follow-up on the logging format.
+- Hana disagreed with the plan for code review load.
+- Dalia proposed a small fix for flaky CI on Windows.
+- Bjorn suggested that Jonas could own the storage, but nothing was decided.
+- Bjorn suggested that Emeka could own the scheduler, but nothing was decided.
+- Jonas said the ui needs an owner who has time for reviews.
+- Jonas wants a design doc for test fixtures.
+- Amara proposed a small fix for the migration guide.
+- Chen suggested postponing the plugin API.
+- Amara disagreed with the plan for the plugin API.
+- Luca suggested that Hana could own the parser, but nothing was decided.
+- Keiko suggested postponing the release checklist.
+- Farah suggested postponing metrics dashboards.
+- Ines will pair with someone on the benchmark harness.
+- Keiko raised a concern about the benchmark harness.
+- Bjorn will pair with someone on the logging format.
+- Keiko proposed a small fix for the logging format.
+- Hana will pair with someone on the logging format.
+- Chen shared numbers on performance budgets.
+- Hana disagreed with the plan for the error catalogue.
+- DECISION: Ines owns the ui from now on.
+- Farah wants a design doc for code review load.
+- Jonas disagreed with the plan for code review load.
+- Hana disagreed with the plan for the migration guide.
+- Hana asked for a follow-up on flaky CI on Windows.
+- Jonas proposed a small fix for performance budgets.
+- Chen volunteered to look at the plugin API.
+- Ines volunteered to look at performance budgets.
+- Dalia suggested that Luca could own the scheduler, but nothing was decided.
+- Chen volunteered to look at the build cache.
+- Amara suggested postponing the config loader.
+- Emeka suggested postponing support rotation.
+- Farah suggested that Ines could own the scheduler, but nothing was decided.
+- Bjorn summarised the thread on dependency upgrades.
+- Goran suggested postponing code review load.
+- Keiko volunteered to look at flaky CI on Windows.
+- Keiko proposed a small fix for the plugin API.
+- Hana disagreed with the plan for code review load.
+- Farah said the storage needs an owner who has time for reviews.
+- Ines said the ui needs an owner who has time for reviews.
+- Ines proposed a small fix for the build cache.
+- Goran suggested that Bjorn could own the ui, but nothing was decided.
+- Chen raised a concern about the error catalogue.
+- Farah asked for a follow-up on the plugin API.
+- Emeka wants a design doc for support rotation.
+- Ines raised a concern about the logging format.
+- Goran will pair with someone on performance budgets.
+- Emeka proposed a small fix for the benchmark harness.
+- Hana disagreed with the plan for dependency upgrades.
+- Luca asked for a follow-up on onboarding docs.
+- Emeka raised a concern about performance budgets.
+- Dalia asked for a follow-up on the config loader.
+- Keiko shared numbers on the release checklist.
+- Hana said the scheduler needs an owner who has time for reviews.
+- Amara wants a design doc for support rotation.
+- Farah wants a design doc for metrics dashboards.
+- Farah shared numbers on the config loader.
+- Chen suggested that Bjorn could own the parser, but nothing was decided.
+- Farah said the ui needs an owner who has time for reviews.
+- Jonas volunteered to look at test fixtures.
+- Goran raised a concern about the plugin API.
+- Bjorn volunteered to look at metrics dashboards.
+- Dalia volunteered to look at metrics dashboards.
+- Hana raised a concern about metrics dashboards.
+- Bjorn will pair with someone on the migration guide.
+- Farah will pair with someone on performance budgets.
+- Farah will pair with someone on the config loader.
+- Chen said the parser needs an owner who has time for reviews.
+- Amara proposed a small fix for the build cache.
+- Ines will pair with someone on metrics dashboards.
+- Chen will pair with someone on code review load.
+- Bjorn proposed a small fix for metrics dashboards.
+- Dalia wants a design doc for the release checklist.
+- Ines disagreed with the plan for metrics dashboards.
+- Chen volunteered to look at dependency upgrades.
+- Hana proposed a small fix for dependency upgrades.
+- Bjorn volunteered to look at the migration guide.
+- Luca suggested that Amara could own the parser, but nothing was decided.
+- Keiko summarised the thread on onboarding docs.
+- Amara volunteered to look at flaky CI on Windows.
+- Chen proposed a small fix for the migration guide.
+- Chen raised a concern about the plugin API.
+- Emeka volunteered to look at the error catalogue.
+- Goran raised a concern about support rotation.
+- Luca suggested that Keiko could own the ui, but nothing was decided.
+- Ines wants a design doc for code review load.
+- Emeka disagreed with the plan for test fixtures.
+- Goran wants a design doc for the logging format.
+- Farah proposed a small fix for the plugin API.
+- Emeka proposed a small fix for the build cache.
+- Jonas will pair with someone on the config loader.
+- Farah will pair with someone on the benchmark harness.
+- Luca asked for a follow-up on the plugin API.
+- Farah suggested that Jonas could own the scheduler, but nothing was decided.
+- Luca wants a design doc for code review load.
+- Bjorn wants a design doc for code review load.
+- Luca wants a design doc for the benchmark harness.
+- Hana proposed a small fix for the build cache.
+- Amara suggested that Chen could own the parser, but nothing was decided.
+- Emeka proposed a small fix for support rotation.
+- Hana summarised the thread on the benchmark harness.
+- Goran suggested postponing flaky CI on Windows.
+- Ines volunteered to look at the error catalogue.
+- Goran disagreed with the plan for the benchmark harness.
+- Luca raised a concern about metrics dashboards.
+- Dalia wants a design doc for flaky CI on Windows.
+- Hana will pair with someone on performance budgets.
+- Jonas summarised the thread on test fixtures.
+- Farah shared numbers on the release checklist.
+- Keiko raised a concern about the migration guide.
+- Emeka suggested postponing test fixtures.
+- Dalia suggested postponing the error catalogue.
+- Dalia suggested that Emeka could own the ui, but nothing was decided.
+- Emeka suggested that Luca could own the scheduler, but nothing was decided.
+- Keiko shared numbers on the release checklist.
+- Bjorn proposed a small fix for dependency upgrades.
+- Bjorn raised a concern about support rotation.
+- Keiko disagreed with the plan for dependency upgrades.
+- Emeka disagreed with the plan for onboarding docs.
+- Emeka shared numbers on support rotation.
+- Chen summarised the thread on the plugin API.
+- Dalia disagreed with the plan for the error catalogue.
+- Amara suggested that Luca could own the storage, but nothing was decided.
+- Ines said the storage needs an owner who has time for reviews.
+- Bjorn proposed a small fix for performance budgets.
+- Amara suggested that Emeka could own the scheduler, but nothing was decided.
+- Luca shared numbers on dependency upgrades.
+- Hana asked for a follow-up on flaky CI on Windows.
+- Dalia volunteered to look at the benchmark harness.
+- Keiko raised a concern about onboarding docs.
+- Farah suggested that Bjorn could own the ui, but nothing was decided.
+- Bjorn asked for a follow-up on the logging format.
+- Hana suggested postponing the release checklist.
+- Chen will pair with someone on the migration guide.
+- Emeka asked for a follow-up on the benchmark harness.
+- Bjorn suggested that Dalia could own the parser, but nothing was decided.
+- Goran suggested postponing the logging format.
+- Luca suggested postponing test fixtures.
+- Emeka said the parser needs an owner who has time for reviews.
+- Ines suggested that Chen could own the scheduler, but nothing was decided.
+- Ines summarised the thread on flaky CI on Windows.
+- Emeka summarised the thread on the build cache.
+- Ines suggested postponing onboarding docs.
+- Farah shared numbers on onboarding docs.
+- Chen raised a concern about the benchmark harness.
+- Dalia said the ui needs an owner who has time for reviews.
+- Emeka wants a design doc for code review load.
+- Goran shared numbers on performance budgets.
+- Amara disagreed with the plan for performance budgets.
+- Dalia shared numbers on performance budgets.
+- Chen summarised the thread on the migration guide.
+- Jonas shared numbers on support rotation.
+- Goran will pair with someone on flaky CI on Windows.
+- Emeka volunteered to look at the error catalogue.
+- Hana disagreed with the plan for the config loader.
+- Dalia summarised the thread on the config loader.
+- Ines suggested that Hana could own the ui, but nothing was decided.
+- Chen will pair with someone on the release checklist.
+- Luca disagreed with the plan for flaky CI on Windows.
+- Ines shared numbers on performance budgets.
+- Hana disagreed with the plan for test fixtures.
+- Amara raised a concern about test fixtures.
+- Goran suggested that Chen could own the parser, but nothing was decided.
+- Luca suggested that Emeka could own the ui, but nothing was decided.
+- Hana said the storage needs an owner who has time for reviews.
+- Farah wants a design doc for code review load.
+- Ines asked for a follow-up on metrics dashboards.
+- Chen disagreed with the plan for support rotation.
+- Farah will pair with someone on performance budgets.
+- Amara asked for a follow-up on the release checklist.
+- Chen summarised the thread on onboarding docs.
+- Dalia summarised the thread on test fixtures.
+- Hana summarised the thread on the migration guide.
+- Bjorn suggested that Emeka could own the storage, but nothing was decided.
+- Amara will pair with someone on the release checklist.
+- Hana summarised the thread on dependency upgrades.
+- Chen will pair with someone on the build cache.
+- Keiko raised a concern about the config loader.
+- Jonas will pair with someone on the migration guide.
+- Dalia summarised the thread on the logging format.
+- Ines summarised the thread on test fixtures.
+- Hana wants a design doc for the benchmark harness.
+- Emeka volunteered to look at the error catalogue.
+- Emeka suggested postponing test fixtures.
+- Luca will pair with someone on performance budgets.
+- Hana proposed a small fix for flaky CI on Windows.
+- Emeka volunteered to look at flaky CI on Windows.
+- Luca suggested that Luca could own the parser, but nothing was decided.
+- Jonas raised a concern about code review load.
+- Farah raised a concern about dependency upgrades.
+- Hana volunteered to look at the benchmark harness.
+- Dalia volunteered to look at the benchmark harness.
+- Dalia summarised the thread on the benchmark harness.
+- Jonas disagreed with the plan for metrics dashboards.
+- Jonas suggested postponing the error catalogue.
+- Ines will pair with someone on onboarding docs.
+- Farah suggested postponing metrics dashboards.
+- Chen asked for a follow-up on the release checklist.
+- Hana asked for a follow-up on dependency upgrades.
+- Dalia suggested postponing onboarding docs.
+- Luca said the scheduler needs an owner who has time for reviews.
+- Jonas wants a design doc for the config loader.
+- Jonas summarised the thread on the logging format.
+- Amara will pair with someone on the benchmark harness.
+- Dalia asked for a follow-up on the logging format.
+- Keiko proposed a small fix for the benchmark harness.
+- Amara proposed a small fix for the release checklist.
+- Ines disagreed with the plan for dependency upgrades.
+- Amara proposed a small fix for code review load.
+- Luca disagreed with the plan for flaky CI on Windows.
+- Chen suggested that Jonas could own the scheduler, but nothing was decided.
+- Jonas suggested postponing performance budgets.
+- Goran disagreed with the plan for code review load.
+- Chen suggested that Keiko could own the parser, but nothing was decided.
+- Keiko disagreed with the plan for onboarding docs.
+- Hana will pair with someone on the release checklist.
+- Keiko disagreed with the plan for onboarding docs.
+- Hana summarised the thread on dependency upgrades.
+- Hana will pair with someone on onboarding docs.
+- Chen suggested that Keiko could own the storage, but nothing was decided.
+- Chen asked for a follow-up on the build cache.
+- Dalia disagreed with the plan for flaky CI on Windows.
+- Ines asked for a follow-up on dependency upgrades.
+- Amara suggested that Goran could own the scheduler, but nothing was decided.
+- Hana suggested postponing the benchmark harness.
+- Ines suggested postponing the config loader.
+- Keiko wants a design doc for the benchmark harness.
+- Farah raised a concern about the plugin API.
+- Jonas asked for a follow-up on the build cache.
+- Emeka suggested that Bjorn could own the storage, but nothing was decided.
+- Hana volunteered to look at the config loader.
+- Amara proposed a small fix for the build cache.
+- Ines wants a design doc for test fixtures.
+- Jonas shared numbers on the release checklist.
+- Bjorn raised a concern about the logging format.
+- Hana suggested postponing the error catalogue.
+- Hana summarised the thread on the build cache.
+- Jonas suggested that Emeka could own the scheduler, but nothing was decided.
+- Dalia summarised the thread on test fixtures.
+- Dalia will pair with someone on the plugin API.
+- Jonas disagreed with the plan for metrics dashboards.
+- Farah said the scheduler needs an owner who has time for reviews.
+- Farah disagreed with the plan for the benchmark harness.
+- Chen disagreed with the plan for onboarding docs.
+- Amara asked for a follow-up on test fixtures.
+- Emeka shared numbers on the release checklist.
+- Bjorn volunteered to look at the build cache.
+- Jonas asked for a follow-up on support rotation.
+- Luca volunteered to look at the plugin API.
+- Bjorn volunteered to look at the build cache.
+- Hana volunteered to look at the config loader.
+- Amara raised a concern about metrics dashboards.
+- Ines will pair with someone on metrics dashboards.
+- Emeka shared numbers on dependency upgrades.
+- Luca will pair with someone on the plugin API.
+- Ines will pair with someone on test fixtures.
+- Jonas said the scheduler needs an owner who has time for reviews.
+- Keiko suggested postponing the release checklist.
+- Jonas will pair with someone on flaky CI on Windows.
+- Amara raised a concern about the migration guide.
+- Ines suggested that Keiko could own the scheduler, but nothing was decided.
+- Amara wants a design doc for the release checklist.
+- Farah will pair with someone on code review load.
+- Jonas wants a design doc for test fixtures.
+- Keiko proposed a small fix for the error catalogue.
+- Hana proposed a small fix for the config loader.
+- Chen shared numbers on support rotation.
+- Emeka wants a design doc for the release checklist.
+- Bjorn will pair with someone on the release checklist.
+- Dalia suggested postponing flaky CI on Windows.
+- Farah wants a design doc for the logging format.
+- Luca raised a concern about the logging format.
+- Ines volunteered to look at test fixtures.
+- Goran proposed a small fix for the benchmark harness.
+- Chen proposed a small fix for the plugin API.
+- Ines said the scheduler needs an owner who has time for reviews.
+- Bjorn summarised the thread on the plugin API.
+- Emeka shared numbers on flaky CI on Windows.
+- Hana shared numbers on test fixtures.
+- Luca asked for a follow-up on the error catalogue.
+- Keiko proposed a small fix for code review load.
+- Goran asked for a follow-up on onboarding docs.
+- Jonas suggested postponing the migration guide.
+- Keiko will pair with someone on test fixtures.
+- Chen shared numbers on the config loader.
+- Emeka volunteered to look at the migration guide.
+- Jonas proposed a small fix for the benchmark harness.
+- Farah raised a concern about flaky CI on Windows.
+- Dalia volunteered to look at test fixtures.
+- Hana volunteered to look at the benchmark harness.
+- Jonas wants a design doc for performance budgets.
+- Goran asked for a follow-up on dependency upgrades.
+- Bjorn suggested that Hana could own the storage, but nothing was decided.
+- Chen proposed a small fix for the logging format.
+- Amara suggested postponing the logging format.
+- Keiko suggested that Keiko could own the scheduler, but nothing was decided.
+- Goran suggested that Keiko could own the parser, but nothing was decided.
+- Ines volunteered to look at performance budgets.
+- Dalia said the ui needs an owner who has time for reviews.
+- Dalia summarised the thread on metrics dashboards.
+- Keiko raised a concern about the plugin API.
+- Chen summarised the thread on the error catalogue.
+- Amara asked for a follow-up on flaky CI on Windows.
+- Farah raised a concern about performance budgets.
+- Hana asked for a follow-up on the release checklist.
+- Goran suggested that Keiko could own the parser, but nothing was decided.
+- Emeka proposed a small fix for metrics dashboards.
+- Keiko wants a design doc for the build cache.
+- Luca summarised the thread on the release checklist.
+- Ines disagreed with the plan for support rotation.
+- Chen summarised the thread on code review load.
+- Jonas suggested that Jonas could own the parser, but nothing was decided.
+- Farah suggested that Chen could own the ui, but nothing was decided.
+- Dalia suggested postponing the benchmark harness.
+- Luca summarised the thread on test fixtures.
+- Dalia raised a concern about dependency upgrades.
+- Hana disagreed with the plan for the migration guide.
+- Emeka asked for a follow-up on the plugin API.
+- Bjorn asked for a follow-up on the error catalogue.
+- Dalia summarised the thread on the migration guide.
+- Chen summarised the thread on the build cache.
+- Luca wants a design doc for the migration guide.
+- Amara suggested postponing test fixtures.
+- Goran wants a design doc for performance budgets.
+- Farah wants a design doc for the config loader.
+- Bjorn wants a design doc for dependency upgrades.
+- Luca summarised the thread on the benchmark harness.
+- Ines wants a design doc for the migration guide.
+- Jonas wants a design doc for the plugin API.
+- Ines volunteered to look at performance budgets.
+- Goran asked for a follow-up on flaky CI on Windows.
+- Dalia volunteered to look at the build cache.
+- Emeka proposed a small fix for the config loader.
+- Amara suggested that Bjorn could own the scheduler, but nothing was decided.
+- Bjorn disagreed with the plan for dependency upgrades.
+- Bjorn will pair with someone on flaky CI on Windows.
+- Luca asked for a follow-up on the release checklist.
+- Hana will pair with someone on the benchmark harness.
+- Bjorn suggested postponing dependency upgrades.
+- Goran volunteered to look at onboarding docs.
+- Amara raised a concern about the migration guide.
+- Dalia summarised the thread on performance budgets.
+- Farah suggested postponing the plugin API.
+- Dalia raised a concern about code review load.
+- Dalia wants a design doc for the migration guide.
+- Amara shared numbers on dependency upgrades.
+- Amara wants a design doc for test fixtures.
+- Hana summarised the thread on metrics dashboards.
+- Hana asked for a follow-up on the logging format.
+- Amara suggested that Ines could own the ui, but nothing was decided.
+- Luca asked for a follow-up on the logging format.
+- Keiko proposed a small fix for flaky CI on Windows.
+- Hana will pair with someone on test fixtures.
+- Chen will pair with someone on the release checklist.
+- Ines suggested postponing the logging format.
+- Bjorn shared numbers on onboarding docs.
+- Goran suggested postponing the build cache.
+- Chen proposed a small fix for flaky CI on Windows.
+- Amara summarised the thread on the benchmark harness.
+- Ines asked for a follow-up on the config loader.
+- Emeka raised a concern about the logging format.
+- Chen suggested that Bjorn could own the storage, but nothing was decided.
+- Emeka volunteered to look at the build cache.
+- Keiko summarised the thread on metrics dashboards.
+- Bjorn volunteered to look at the plugin API.
+- Farah summarised the thread on the error catalogue.
+- Ines volunteered to look at the benchmark harness.
+- Bjorn asked for a follow-up on the logging format.
+- Keiko raised a concern about performance budgets.
+- Jonas proposed a small fix for the benchmark harness.
+- Amara suggested that Emeka could own the scheduler, but nothing was decided.
+- Ines suggested that Chen could own the parser, but nothing was decided.
+- Farah suggested that Hana could own the parser, but nothing was decided.
+- Luca volunteered to look at the benchmark harness.
+- Emeka volunteered to look at support rotation.
+- Chen raised a concern about the logging format.
+- Ines summarised the thread on the release checklist.
+- Hana raised a concern about onboarding docs.
+- Amara summarised the thread on the migration guide.
+- Emeka will pair with someone on code review load.
+- Keiko said the ui needs an owner who has time for reviews.
+- Ines asked for a follow-up on the migration guide.
+- Bjorn shared numbers on metrics dashboards.
+- Luca suggested postponing metrics dashboards.
+- Farah suggested postponing test fixtures.
+- Ines suggested postponing performance budgets.
+- Dalia suggested postponing test fixtures.
+- Dalia suggested that Keiko could own the parser, but nothing was decided.
+- Keiko will pair with someone on the error catalogue.
+- Ines volunteered to look at flaky CI on Windows.
+- Emeka asked for a follow-up on the plugin API.
+- Ines asked for a follow-up on test fixtures.
+- Farah suggested that Hana could own the scheduler, but nothing was decided.
+- Bjorn suggested postponing the logging format.
+- Luca asked for a follow-up on onboarding docs.
+- Farah said the storage needs an owner who has time for reviews.
+- Chen asked for a follow-up on support rotation.
+- Chen will pair with someone on metrics dashboards.
+- Chen proposed a small fix for the plugin API.
+- Emeka proposed a small fix for metrics dashboards.
+- Goran raised a concern about performance budgets.
+- Hana summarised the thread on test fixtures.
+- Luca asked for a follow-up on performance budgets.
+- Chen suggested postponing support rotation.
+- Emeka volunteered to look at the error catalogue.
+- Goran asked for a follow-up on the build cache.
+- Farah wants a design doc for the build cache.
+- Hana proposed a small fix for test fixtures.
+
+Next meeting: same time next week.
