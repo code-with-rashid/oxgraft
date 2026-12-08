@@ -40,7 +40,17 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Backlog: parallel read-only tool calls
 - [ ] Backlog: sandbox network egress via an allowlisting proxy (needs graft + maybe ADR)
 - [x] Independent review of iterations 146–156: 2 serious, 2 correctness, 3 minor findings; fixes in flight (iterations 157–161)
-- [ ] Independent review of iterations 157+ once they land (fresh reviewer)
+- [x] Independent review of iterations 157–199: 4 serious, 3 correctness, 2 minor findings (fixes in flight as iterations 206–214):
+  - [ ] (206) shell piped/here-string into `sh`, lone `&`, busybox/script/flock/watch/coproc bypass bash deny rules
+  - [ ] (207) clustered short options (`env -iu`, `xargs -0n`, `sudo -nu`) misparsed by the wrapper unwrapper
+  - [ ] (208) bash spill file beyond 8 MiB is unbounded (filled a disk)
+  - [ ] (209) git hardening misses textconv and repo-configured signing programs
+  - [ ] (210) Linux sandbox doesn't stop *creating* missing protected paths (`--ro-bind-try`); the prompt note overstates it until fixed
+  - [ ] (211) stale session-lock takeover race
+  - [ ] (212) trust fingerprint: profile-by-path not covered, corrupt store re-trusts, worktree checked against parent
+  - [ ] (213) raised max_tokens can 400 and fail the run
+  - [ ] (214) compaction accepts a reply with a tool call as the summary
+- [ ] Independent review of iterations 200+ once they land (fresh reviewer)
 
 ### Evidence (M4)
 - [x] Offline evaluation runner: task suite + `oxgraft run --json` driver that
@@ -66,12 +76,12 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Declarative shell-backed custom tools, trust-gated (crush)
 - [ ] Compaction threshold cap on 1M-token windows (claude-code; needs evaluation)
 - [x] (GRAFT-0149) `--yes` must not auto-approve risk-rail commands; `--yes-risky` opt-out (kimi-code P5, warp) — security
-- [ ] curl/wget/nc always ask, never covered by "always"; hint web_fetch (vtcode A) — security
-- [ ] Loop guard catches repeating cycles of length 2–4 (forgecode P2)
-- [ ] Offload any oversized tool result to `.oxgraft/outputs/` with paging hint (deepagents C; extends GRAFT-0060)
-- [ ] `error_kind` on tool_result events, counted in `stats` (oh-my-pi D) — helps M4
-- [ ] `context_compacted` protocol event instead of matching warning text (eval runner finding)
-- [ ] lean-context refinement: protect the last 2 whole tool batches, keep inputs ≤1 KiB (vtcode B; GRAFT-0111)
+- [ ] (in flight, GRAFT-0150) curl/wget/nc always ask, never covered by "always"; hint web_fetch (vtcode A) — security
+- [ ] (in flight, GRAFT-0151) Loop guard catches repeating cycles of length 2–4 (forgecode P2)
+- [ ] (in flight, GRAFT-0152) Offload any oversized tool result to `.oxgraft/outputs/` with paging hint (deepagents C; extends GRAFT-0060)
+- [ ] (in flight, GRAFT-0153) `error_kind` on tool_result events, counted in `stats` (oh-my-pi D) — helps M4
+- [ ] (in flight, GRAFT-0154) `context_compacted` protocol event instead of matching warning text (eval runner finding)
+- [ ] (in flight, GRAFT-0155) lean-context refinement: protect the last 2 whole tool batches, keep inputs ≤1 KiB (vtcode B; GRAFT-0111)
 - [ ] `recall` tool over pre-compaction history + anchor index in summaries (hermes A; needs evaluation)
 - [ ] Deterministic trace compaction as a profile and as fallback when the summary fails (forgecode P1)
 - [ ] `run --rubric FILE` finish-time grader (deepagents A; the open "model-based verifier")

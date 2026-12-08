@@ -145,6 +145,13 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
+- **Open findings from the review of iterations 157–199** (fixes in flight in
+  PR #4, tracked in `learning/autopilot.md`): commands piped into `sh` or
+  joined with a lone `&` slip past bash deny rules; the Linux sandbox doesn't
+  stop *creating* missing `.claude/`, `.mcp.json`, `AGENTS.md`… (existing ones
+  are protected); bash spill files are unbounded; `/commit` can run a repo's
+  textconv or signing program; trust-store and lock edge cases.
+
 - Checkpoints restore removes files that became tracked after `.gitignore`
   changed; the pre-restore checkpoint keeps them recoverable.
 
