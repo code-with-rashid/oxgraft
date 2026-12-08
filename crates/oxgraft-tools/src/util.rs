@@ -265,12 +265,16 @@ fn claim_for_removal(path: &Path) -> Option<std::fs::File> {
 /// returns how many were granted (review C4).
 pub fn reserve_spill(live: &std::sync::atomic::AtomicU64, cap: u64, want: u64) -> u64 {
     use std::sync::atomic::Ordering;
-    let mut granted = 0;
-    let _ = live.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-        granted = want.min(cap.saturating_sub(used));
-        Some(used + granted)
-    });
-    granted
+    // A plain CAS loop: `fetch_update` is deprecated on newer stable and its
+    // replacement (`try_update`) is newer than our MSRV.
+    let mut used = live.load(Ordering::Acquire);
+    loop {
+        let granted = want.min(cap.saturating_sub(used));
+        match live.compare_exchange_weak(used, used + granted, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return granted,
+            Err(now) => used = now,
+        }
+    }
 }
 
 /// Delete saved outputs in `dir`: beyond the [`KEEP`] newest of the kind
