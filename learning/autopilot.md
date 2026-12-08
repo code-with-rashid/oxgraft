@@ -59,13 +59,13 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Results page on the docs site generated from graft records
 
 ### Proposed, not started (from the 2026-12-08 reviews; details in the harness profiles)
-- [ ] (in flight, GRAFT-0139) Resumed sessions keep their restrictions (`--mode`, `--deny-tool`, `--plan`) (pi P3) — security
-- [ ] (in flight, GRAFT-0143) Windows Git Bash: pass long commands via an env var (pi P2)
-- [ ] (in flight, GRAFT-0141) Shell timeout moves the command to the background instead of killing it (opencode; update GRAFT-0104)
-- [ ] (in flight, GRAFT-0142) Tell the agent when a background command finishes (crush; update GRAFT-0104)
+- [x] (GRAFT-0139) Resumed sessions keep their restrictions (`--mode`, `--deny-tool`, `--plan`) (pi P3) — security
+- [x] (GRAFT-0143) Windows Git Bash: pass long commands via an env var (pi P2)
+- [x] (GRAFT-0141) Shell timeout moves the command to the background instead of killing it (opencode; update GRAFT-0104)
+- [x] (GRAFT-0142) Tell the agent when a background command finishes (crush; update GRAFT-0104)
 - [x] (GRAFT-0148) Bind write approvals to the file identity seen at approval time (kilocode)
 - [x] (GRAFT-0147) Tell the model what the sandbox allows (codex C5)
-- [ ] (in flight, GRAFT-0140) Tell the model when the approval mode changes (qwen-code; update GRAFT-0077)
+- [x] (GRAFT-0140) Tell the model when the approval mode changes (qwen-code; update GRAFT-0077)
 - [ ] Live AGENTS.md changes appended as instruction updates (opencode; update GRAFT-0037)
 - [x] (GRAFT-0145) Mask known secret values in tool output, streaming-safe (openhands)
 - [x] (GRAFT-0146) Prompt-cache key for OpenAI/OpenRouter and cached-token accounting (openhands)
