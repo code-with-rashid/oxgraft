@@ -90,7 +90,8 @@ provider-neutral conversation model and a small `Provider` trait.
   message without images stays a plain string).
 - **AC42** `oxgraft run --image PATH` (`-i`, repeatable) attaches images to the
   task's message. A path outside the workspace, one the `read` approval rules
-  deny (e.g. `.env`), a missing file or non-regular file, a file over 5 MiB,
+  deny (e.g. `.env`), a missing file or non-regular file, a file over 3.75 MiB
+  (5 MiB base64-encoded, AC82), over 8000 px on a side or of unreadable size,
   more than 20 images, or bytes that are not PNG, JPEG, GIF or WebP (sniffed,
   whatever the extension) is refused with an error naming the path (exit 2)
   before any request is sent.
@@ -118,7 +119,7 @@ provider-neutral conversation model and a small `Provider` trait.
   `read` tool returns a file whose bytes are PNG, JPEG, GIF or WebP (sniffed,
   whatever its name) as an image (`ToolResult.images`, ADR 0016) with a line
   naming its path, media type and size; `offset` and `limit` don't apply, and
-  one over 5 MiB is an error naming the limit. Off, such a file is refused as
+  one over 3.75 MiB (5 MiB base64-encoded, AC82) is an error naming the limit. Off, such a file is refused as
   binary as before, and other files read the same either way. The workspace
   and `read` approval rules apply unchanged. When it is on and the model takes
   images, the system prompt says `read` shows images; otherwise it is unchanged.
@@ -138,7 +139,7 @@ provider-neutral conversation model and a small `Provider` trait.
   same tool-results message; one past it becomes a note naming the cap and
   `/compact`/`/clear`, never a failed run or a 413.
 - **AC55** At most 20 images go in one tool-results message, and core checks
-  the 5 MiB per image again; one past either becomes a note.
+  the per-image size again (AC82); one past either becomes a note.
 - **AC56** Images from tools already in the history, sent to a model that
   can't take them (after `/model`, or a resume on another model), are named in
   the request as a line in their result's text (type, size); the session keeps
@@ -260,3 +261,20 @@ provider-neutral conversation model and a small `Provider` trait.
   system variables a `.cmd` needs). API keys, cloud credentials and tokens are
   not passed. Its `PATH` holds only the trusted system directories and
   gcloud's own (where it finds its Python).
+- **AC82** Images follow the API's per-image limits for every provider
+  (review fix C2, iteration 337): at most 5 MiB of base64 data (the APIs
+  measure the encoded size: 5 MB on Bedrock and Vertex, 10 MB on Anthropic's
+  API, so 3.75 MiB decoded), and at most 8000 px on each side, read from the
+  PNG, JPEG, GIF or WebP header. An image whose size in pixels can't be read
+  is refused. Attached images past a limit are refused (AC42).
+- **AC83** A request carries at most 100 images, counting every image the
+  history sends (elided tool results don't), and once it holds more than 20,
+  each must be at most 2000 px on each side. A tool's image past either
+  becomes a note (AC52-AC55); new attached images over 2000 px that would
+  take the request past 20 fail the run before sending (exit 1), naming the
+  limit.
+- **AC84** Before each request, images in the history that would break it
+  (over 5 MiB encoded or 8000 px, saved before these checks; the oldest past
+  100; while more than 20 remain, the oldest over 2000 px) are named in text
+  in that request instead of sent, with one warning per run. The history keeps
+  them (append-only), so `/model` or a later compaction still sees them.

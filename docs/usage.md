@@ -165,8 +165,9 @@ oxgraft run -i before.png -i after.png "what changed between these?"
 oxgraft                                   # then: what does the error in @crash.webp mean?
 ```
 
-- Formats: PNG, JPEG, GIF and WebP, at most 5 MiB each and 20 per message
-  (`--image` and `@` mentions together). The format is read from the file's
+- Formats: PNG, JPEG, GIF and WebP, at most 3.75 MiB each (5 MiB once
+  base64-encoded, the per-image limit the APIs measure) and 8000 px on a side,
+  and 20 per message (`--image` and `@` mentions together). The format is read from the file's
   contents, so a text file named `x.png` is refused.
 - At most 20 MiB of images go in one request, counting every image still in
   the conversation (each request sends the whole history again; Anthropic
@@ -196,10 +197,14 @@ without you attaching it. Off by default: `read` then refuses image files as
 binary, as before; other files read the same either way.
 
 - The same rules as attached images: workspace files only, the `read`
-  approval rules, the format told by the file's contents, at most 5 MiB per
-  image, 20 per message, and 20 MiB of images per request counting every image
-  still in the conversation (images the model read are sent again each turn
-  too).
+  approval rules, the format told by the file's contents, at most 3.75 MiB
+  and 8000 px a side per image, 20 per message, and 20 MiB of images per
+  request counting every image still in the conversation (images the model
+  read are sent again each turn too). A request carries at most 100 images,
+  and once it holds more than 20 each must be at most 2000 px a side (the
+  API's many-image limit): a read past either becomes a note, and older
+  images that would break a request are named in text in it instead of sent
+  (the session keeps them).
 - An image that can't be shown never fails the run: the model gets a line in
   the tool result naming its type, size and why (`[image not attached
   (image/png, 81234 bytes): mock/m does not accept image input]`), for a

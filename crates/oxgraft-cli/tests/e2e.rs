@@ -2429,9 +2429,10 @@ fn replies(out: &Output) -> Vec<String> {
 #[test]
 fn images_attach_resume_and_fail_closed() {
     let ws = Ws::new("images");
-    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01";
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
     std::fs::write(ws.0.join("shot.png"), png).unwrap();
-    std::fs::write(ws.0.join("photo.JPG"), [0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10]).unwrap();
+    // A JPEG with a frame header (1x1 px), so its size can be read.
+    std::fs::write(ws.0.join("photo.JPG"), [0xFF, 0xD8, 0xFF, 0xC0, 0, 0x11, 8, 0, 1, 0, 1, 3]).unwrap();
     std::fs::write(ws.0.join("notes.png"), "not an image").unwrap();
     std::fs::write(ws.0.join(".env"), png).unwrap();
 
@@ -2450,7 +2451,7 @@ fn images_attach_resume_and_fail_closed() {
     let model = ws.script(json!([{"text": "saw {images}"}]));
     let out = ws.oxgraft(&["run", "--json", "--model", &model, "compare @photo.JPG please"]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(replies(&out), vec!["saw image/jpeg:6"]);
+    assert_eq!(replies(&out), vec!["saw image/jpeg:12"]);
 
     // Refused before anything is sent: usage errors (exit 2) naming the reason.
     for (path, why) in [
@@ -2627,7 +2628,7 @@ fn thinking_indicator_changes_no_output_off_a_terminal() {
 #[test]
 fn read_returns_images_when_configured() {
     let ws = Ws::new("read-images");
-    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01";
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
     std::fs::write(ws.0.join("shot.png"), png).unwrap();
     let read = json!({"tool_calls": [{"name": "read", "input": {"path": "shot.png"}}]});
 
@@ -2668,7 +2669,7 @@ fn read_returns_images_when_configured() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(replies(&out), vec!["saw none"]);
     let (ok, output) = &tool_results(&out)[0];
-    assert!(*ok && output.contains("[image not attached (image/png, 20 bytes): mock/"), "{output}");
+    assert!(*ok && output.contains("[image not attached (image/png, 24 bytes): mock/"), "{output}");
     assert!(output.contains("does not accept image input"), "{output}");
 }
 

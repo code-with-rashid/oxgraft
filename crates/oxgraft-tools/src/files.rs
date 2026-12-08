@@ -9,9 +9,10 @@ const DEFAULT_READ_LINES: u64 = 2_000;
 /// Files above these sizes are refused instead of loaded into memory (stability).
 const MAX_READ_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_EDIT_BYTES: u64 = 10 * 1024 * 1024;
-/// Largest image `read` returns as an image (GRAFT-0181): Anthropic's per-image limit,
-/// the same as for attached images (`oxgraft-core::image::MAX_IMAGE_BYTES`).
-const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// Largest image `read` returns as an image (GRAFT-0181): 3.75 MiB, which is the
+/// APIs' per-image limit of 5 MiB once base64-encoded (review fix C2, iteration
+/// 337), the same as for attached images (`oxgraft-core::image::MAX_IMAGE_BYTES`).
+const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024 / 4 * 3;
 
 /// A syntax check for data files after a write or edit (GRAFT-0105, a light
 /// version of the diagnostics OpenCode and Aider report after edits): JSON and
@@ -165,8 +166,8 @@ impl Tool for Read {
             let size = bytes.len() as u64;
             if size > MAX_IMAGE_BYTES {
                 return ToolOutput::error(format!(
-                    "`{path}` is an image ({media_type}, {size} bytes), over the {MAX_IMAGE_BYTES}-byte (5 MiB) \
-                     limit for images; not shown"
+                    "`{path}` is an image ({media_type}, {size} bytes), over the {MAX_IMAGE_BYTES}-byte limit \
+                     for images (3.75 MiB, 5 MiB once base64-encoded); not shown"
                 ));
             }
             let note = format!("`{path}` is an image ({media_type}, {size} bytes).");
@@ -676,7 +677,7 @@ mod tests {
         f.file("fake.png", "not an image\n");
         let fake = f.run_reading_images(&Read, json!({"path": "fake.png"}));
         assert!(fake.images.is_empty() && fake.content.contains("not an image"));
-        // Over 5 MiB: refused, naming the limit.
+        // Over 5 MiB base64-encoded: refused, naming the limit.
         let mut big = png.clone();
         big.resize(MAX_IMAGE_BYTES as usize + 1, 0);
         std::fs::write(f.dir.join("big.png"), &big).unwrap();

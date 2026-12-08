@@ -521,7 +521,7 @@ const VERIFY_PROMPT: &str = "\n\nVERIFYING YOUR WORK: nothing checks your work a
 
 /// Added to the system prompt when `read_images` is on and the model takes
 /// images (GRAFT-0181): the `read` tool's own description stays the same.
-const READ_IMAGES_PROMPT: &str = "\n\nIMAGES: `read` returns PNG, JPEG, GIF and WebP files (up to 5 MiB) as images \
+const READ_IMAGES_PROMPT: &str = "\n\nIMAGES: `read` returns PNG, JPEG, GIF and WebP files (up to 3.75 MiB and 8000 px a side) as images \
      you can see; read a screenshot, diagram or mockup to look at it.";
 
 /// Tool calls executed per model turn; extra calls get an error result (stability).
@@ -1226,7 +1226,8 @@ impl<'a> Agent<'a> {
     }
 
     /// Load image files for `run --image` (GRAFT-0177): workspace files only, the
-    /// `read` approval rules apply, at most 5 MiB each, PNG/JPEG/GIF/WebP by content.
+    /// `read` approval rules apply, at most 3.75 MiB (5 MiB base64) and 8000 px a side each,
+    /// PNG/JPEG/GIF/WebP by content.
     pub fn attach_images(&self, paths: &[String]) -> Result<Vec<Block>, crate::image::ImageError> {
         crate::image::load_all(&self.config.workspace, paths, &|p| self.may_read(p))
     }
@@ -1257,6 +1258,13 @@ impl<'a> Agent<'a> {
                 .then(|| format!("{}/{model} does not accept image input", provider.id())),
             in_message: results.iter().map(crate::image::image_count).sum(),
             bytes: crate::image::total_bytes(session.messages.iter().flat_map(|m| &m.content).chain(results)),
+            // Review fix C2 (iteration 337): images the request carries, as sent.
+            in_request: crate::context::view(&session.messages, &session.elided_outputs)
+                .iter()
+                .flat_map(|m| &m.content)
+                .chain(results)
+                .map(crate::image::image_count)
+                .sum(),
         };
         crate::image::admit_tool_images(output, &budget)
     }
@@ -1315,8 +1323,32 @@ impl<'a> Agent<'a> {
         // Fail closed: images are refused up front rather than dropped (ADR 0014).
         if !images.is_empty() || history_bytes > crate::image::MAX_TOTAL_IMAGE_BYTES {
             let total = history_bytes + crate::image::total_bytes(&images);
+            // Review fix C2 (iteration 337): past 20 images in the request,
+            // counting the history as sent, each new one must be at most 2000 px.
+            let in_request = images.len()
+                + crate::context::view(&session.messages, &session.elided_outputs)
+                    .iter()
+                    .flat_map(|m| &m.content)
+                    .map(crate::image::image_count)
+                    .sum::<usize>();
+            let too_big_for_many = (in_request > crate::image::MANY_IMAGES)
+                .then(|| {
+                    images.iter().enumerate().find_map(|(i, block)| match block {
+                        Block::Image { data, .. } => crate::image::encoded_dimensions(data)
+                            .filter(|(w, h)| *w.max(h) > crate::image::MAX_DIMENSION_MANY)
+                            .map(|(width, height)| crate::image::ImageError::TooLargeForMany {
+                                path: format!("#{}", i + 1),
+                                width,
+                                height,
+                            }),
+                        _ => None,
+                    })
+                })
+                .flatten();
             let refusal = if images.len() > crate::image::MAX_IMAGES {
                 Some(crate::image::ImageError::TooMany(images.len()).to_string())
+            } else if let Some(e) = too_big_for_many {
+                Some(e.to_string())
             } else if let Err(e) = crate::image::check_total(total) {
                 Some(e.to_string())
             } else {
@@ -1436,6 +1468,7 @@ impl<'a> Agent<'a> {
         let mut back_to_back = 0u32;
         let mut last_compaction: Option<u32> = None;
         let mut compact_at_warned = false;
+        let mut images_fitted_warned = false;
 
         for turn in 1..=self.config.max_turns {
             if self.config.cancelled() {
@@ -1457,6 +1490,22 @@ impl<'a> Agent<'a> {
             // Images tools returned (GRAFT-0181) are named in text instead for
             // such a model: the tool's own text already says what it returned.
             let mut messages = crate::context::view(&session.messages, &session.elided_outputs);
+            // Review fix C2 (iteration 337): images that would make the API
+            // reject the request (over 100, or over 2000 px past 20, or saved
+            // before those checks) are named in text in it; history keeps them.
+            if messages.iter().any(|m| m.has_images() || m.has_tool_images()) {
+                let (fitted, named) = crate::image::fit_request(messages);
+                messages = fitted;
+                if named > 0 && !images_fitted_warned {
+                    images_fitted_warned = true;
+                    emit(&Event::Warning {
+                        message: format!(
+                            "{named} earlier image(s) are named in text instead of sent: the request would be \
+                             over the API's image limits (`/compact` or `/clear` in chat drops them)"
+                        ),
+                    });
+                }
+            }
             let user_images = messages.iter().any(Message::has_images);
             let tool_images = messages.iter().any(Message::has_tool_images);
             if (user_images || tool_images)

@@ -115,3 +115,13 @@ one mention failed the whole run. They now share the caps: `--image` counts
 first, and a mention past 20 images or 20 MiB gets a warning and is skipped
 (SPEC-0001 AC46). Tests: image `mentions_share_the_caps_with_other_images`;
 agent_loop `image_mentions_past_the_cap_are_skipped_with_a_warning`.
+
+## Review fix (iteration 337)
+
+Attached images are now also held to the API's per-image limits measured as
+it measures them: 5 MiB of base64 data (3.75 MiB decoded) and 8000 px per
+side, read from the image header; one whose size in pixels can't be read is
+refused. New images over 2000 px that would take a request past 20 images
+fail the run before sending, and history images that would break a request
+are named in text in it (SPEC-0001 AC82-AC84; details in GRAFT-0181).
+Test: `refuses_images_too_large_in_pixels_or_encoded`.

@@ -11,8 +11,8 @@ use oxgraft_providers::mock::{Mock, Script};
 use oxgraft_seams::{Block, Completion, CompletionRequest, Message, Provider, ProviderError};
 use serde_json::json;
 
-/// A PNG header: 16 bytes.
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+/// A PNG header with its size (1x1 px): 24 bytes.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01";
 
 struct Ws(PathBuf);
 
@@ -136,7 +136,7 @@ fn read_images_reach_the_model_and_round_trip_with_the_session() {
     assert_eq!(text, format!("saw image/png:{}", PNG.len()));
     let (ok, output) = &results(&events)[0];
     assert!(ok, "{output}");
-    assert_eq!(output, "`shot.png` is an image (image/png, 16 bytes).\n[image attached: image/png, 16 bytes]");
+    assert_eq!(output, "`shot.png` is an image (image/png, 24 bytes).\n[image attached: image/png, 24 bytes]");
     assert_eq!(tool_images(&session), 1);
     // The system prompt says `read` shows images only when it is on.
     let first = provider.seen.lock().unwrap()[0].system.clone();
@@ -146,7 +146,7 @@ fn read_images_reach_the_model_and_round_trip_with_the_session() {
     assert_eq!(loaded.messages, session.messages);
     let (status, text, _) = run(&ws, &provider, true, &mut loaded, "and now?");
     assert_eq!(status, Status::Done);
-    assert_eq!(text, "still image/png:16", "images in history are resent each turn");
+    assert_eq!(text, "still image/png:24", "images in history are resent each turn");
 }
 
 // SPEC-0001 AC50: off (the default), an image file is refused as binary as
@@ -179,7 +179,7 @@ fn a_text_only_model_gets_a_note_instead_of_failing() {
     assert!(ok);
     assert_eq!(
         output,
-        "`shot.png` is an image (image/png, 16 bytes).\n[image not attached (image/png, 16 bytes): mock/mock does not \
+        "`shot.png` is an image (image/png, 24 bytes).\n[image not attached (image/png, 24 bytes): mock/mock does not \
          accept image input]"
     );
     assert_eq!(tool_images(&session), 0);
@@ -206,7 +206,7 @@ fn read_images_past_the_total_cap_become_notes() {
     assert!(provider.seen.lock().unwrap()[1].messages.iter().all(|m| !m.has_tool_images()));
     let output = &results(&events)[0].1;
     assert!(
-        output.contains("[image not attached (image/png, 16 bytes): at most") && output.contains("20 MiB"),
+        output.contains("[image not attached (image/png, 24 bytes): at most") && output.contains("20 MiB"),
         "{output}"
     );
 }
@@ -227,7 +227,7 @@ fn read_images_past_twenty_in_one_message_become_notes() {
     let mut session = Session::new("mock", "test", &ws.0);
     let (status, text, events) = run(&ws, &provider, true, &mut session, "look 21 times");
     assert_eq!(status, Status::Done, "{events:?}");
-    assert_eq!(text.matches("image/png:16").count(), 20, "{text}");
+    assert_eq!(text.matches("image/png:24").count(), 20, "{text}");
     let notes: Vec<_> = results(&events).into_iter().filter(|(_, o)| o.contains("not attached")).collect();
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].1.contains("at most 20 images per message"));
@@ -265,7 +265,126 @@ fn read_images_in_history_are_named_for_a_text_only_model() {
     let named = sent
         .iter()
         .flat_map(|m| &m.content)
-        .any(|b| matches!(b, Block::ToolResult { content, .. } if content.contains("[The tool returned an image (image/png, 16 bytes); it is not shown here")));
+        .any(|b| matches!(b, Block::ToolResult { content, .. } if content.contains("[The tool returned an image (image/png, 24 bytes); it is not shown here")));
     assert!(named, "{sent:?}");
     assert_eq!(tool_images(&session), 1, "the history keeps the image");
+}
+
+/// A PNG header of `w` x `h` pixels.
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    b.extend(w.to_be_bytes());
+    b.extend(h.to_be_bytes());
+    b
+}
+
+// Review fix C2 (iteration 337), SPEC-0001 AC83: screenshots read one per
+// turn stop at 20 large ones in the request; the 21st becomes a note, so no
+// request breaks the API's many-image limit.
+#[test]
+fn large_read_images_past_twenty_in_the_request_become_notes() {
+    let ws = Ws::new("many-large");
+    let mut turns: Vec<_> = (0..21)
+        .map(|i| {
+            std::fs::write(ws.0.join(format!("s{i}.png")), png(2560, 1600)).unwrap();
+            read(&format!("s{i}.png"))
+        })
+        .collect();
+    turns.push(json!({"text": "done"}));
+    let provider = Recording::new(json!({ "turns": turns }));
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut requests = 0;
+    let (status, _, events) = run(&ws, &provider, true, &mut session, "look 21 times");
+    assert_eq!(status, Status::Done, "{events:?}");
+    let notes: Vec<_> = results(&events).into_iter().filter(|(_, o)| o.contains("not attached")).collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].1.contains("2560x1600 px") && notes[0].1.contains("2000 px"), "{notes:?}");
+    for req in provider.seen.lock().unwrap().iter() {
+        let n: usize = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .map(|b| match b {
+                Block::ToolResult { images, .. } => images.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(n <= 20, "{n} images in one request");
+        requests += 1;
+    }
+    assert_eq!(requests, 22);
+}
+
+// Review fix C2 (iteration 337), SPEC-0001 AC84: a session that already
+// holds more large images than one request may carry (saved before the
+// checks) sends the oldest as text with a warning; the session keeps them.
+#[test]
+fn a_history_over_the_image_limits_is_sent_with_old_images_named() {
+    let ws = Ws::new("history-many");
+    let provider = Recording::new(json!({"turns": [{"text": "saw {tool_images}"}]}));
+    let mut session = Session::new("mock", "test", &ws.0);
+    let shot = oxgraft_seams::ToolImage::from_bytes(&png(2560, 1600)).unwrap();
+    for i in 0..21 {
+        session.messages.push(Message::assistant(vec![Block::ToolUse {
+            id: format!("t{i}"),
+            name: "read".into(),
+            input: json!({"path": format!("s{i}.png")}),
+        }]));
+        session.messages.push(Message {
+            role: oxgraft_seams::Role::User,
+            content: vec![Block::ToolResult {
+                tool_use_id: format!("t{i}"),
+                content: "an image".into(),
+                is_error: false,
+                images: vec![shot.clone()],
+            }],
+        });
+    }
+    let (status, text, events) = run(&ws, &provider, true, &mut session, "what did you see?");
+    assert_eq!(status, Status::Done, "{events:?}");
+    assert_eq!(text.matches("image/png").count(), 20, "{text}");
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("named in text"))),
+        "{events:?}"
+    );
+    assert_eq!(tool_images(&session), 21, "the session keeps every image");
+}
+
+// Review fix C2 (iteration 337), SPEC-0001 AC83: a new attached image over
+// 2000 px that would take the request past 20 images fails the run before
+// anything is sent; a small one goes through.
+#[test]
+fn a_large_attached_image_past_twenty_in_the_request_fails_before_sending() {
+    let ws = Ws::new("attach-many");
+    let small = oxgraft_seams::ToolImage::from_bytes(&png(100, 100)).unwrap();
+    let mut session = Session::new("mock", "test", &ws.0);
+    for i in 0..20 {
+        session.messages.push(Message::assistant(vec![Block::ToolUse {
+            id: format!("t{i}"),
+            name: "read".into(),
+            input: json!({"path": format!("s{i}.png")}),
+        }]));
+        session.messages.push(Message {
+            role: oxgraft_seams::Role::User,
+            content: vec![Block::ToolResult {
+                tool_use_id: format!("t{i}"),
+                content: "an image".into(),
+                is_error: false,
+                images: vec![small.clone()],
+            }],
+        });
+    }
+    let provider = Recording::new(json!({"turns": [{"text": "ok"}]}));
+    let toolkit = toolkit();
+    let approver = Fixed(Answer::Yes);
+    let agent =
+        Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, AgentConfig::new("mock", ws.0.clone()));
+    let big = Block::Image { media_type: "image/png".into(), data: oxgraft_core::image::base64(&png(2560, 1600)) };
+    let outcome = agent.run_with_images(&mut session.clone(), "look", vec![big], &mut |_| {});
+    let Status::Failed(why) = &outcome.status else { panic!("{:?}", outcome.status) };
+    assert!(why.contains("2560x1600 px") && why.contains("2000 px"), "{why}");
+    assert!(provider.seen.lock().unwrap().is_empty(), "nothing sent");
+    let fine = Block::Image { media_type: "image/png".into(), data: oxgraft_core::image::base64(&png(1600, 1000)) };
+    let outcome = agent.run_with_images(&mut session, "look", vec![fine], &mut |_| {});
+    assert_eq!(outcome.status, Status::Done);
 }

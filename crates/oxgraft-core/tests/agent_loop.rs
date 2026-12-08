@@ -3592,7 +3592,7 @@ fn writing_subagent_commands_never_outlive_it() {
 #[test]
 fn image_mentions_past_the_cap_are_skipped_with_a_warning() {
     let ws = Ws::new("image-caps");
-    std::fs::write(ws.0.join("a.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+    std::fs::write(ws.0.join("a.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01").unwrap();
     let toolkit = toolkit("ordered_rules");
     let provider = Mock::new(serde_json::from_value(json!({"turns": [{"text": "saw {images}"}]})).unwrap());
     let approver = Fixed(Answer::Yes);

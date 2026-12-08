@@ -113,3 +113,21 @@ Not yet run: needs an image-in-workspace eval set and a vision model.
 ## Decision
 
 Pending (trial).
+
+## Review fix (iteration 337)
+
+Admission checked 5 MiB per image, 20 per message and 20 MiB per request, but
+not the API's request-wide limits: 100 images per request, 8000 px per side,
+2000 px per side once a request holds more than 20 images, and the per-image
+size measured on the base64 data (Anthropic's vision docs: 5 MB encoded on
+Bedrock and Vertex, 10 MB on the API). Twenty-one screenshots read one per
+turn, or one 1200x9000 capture, made every later request fail with a 400.
+Sizes in pixels are now read from the PNG/JPEG/GIF/WebP header (no new
+dependency); the per-image cap is 3.75 MiB decoded (5 MiB encoded); a tool
+image past a limit becomes a note; and before each request, history images
+that would break it are named in text in that request (oldest first), the
+history unchanged (SPEC-0001 AC82-AC84). Tests: `reads_dimensions_from_image_headers`,
+`tool_images_past_the_request_limits_become_notes`,
+`requests_over_the_limits_name_old_images_in_text`,
+`large_read_images_past_twenty_in_the_request_become_notes`,
+`a_history_over_the_image_limits_is_sent_with_old_images_named`.

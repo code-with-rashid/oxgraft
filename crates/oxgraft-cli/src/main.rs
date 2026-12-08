@@ -120,7 +120,7 @@ enum Command {
         /// under .oxgraft/sessions, so the run can't be resumed.
         #[arg(long, conflicts_with = "worktree")]
         ephemeral: bool,
-        /// Attach an image (PNG, JPEG, GIF or WebP, at most 5 MiB) from the workspace
+        /// Attach an image (PNG, JPEG, GIF or WebP, at most 3.75 MiB and 8000 px a side) from the workspace
         /// to the task; repeat for more. The `read` approval rules apply.
         #[arg(long = "image", short = 'i', value_name = "PATH")]
         images: Vec<String>,
