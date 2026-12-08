@@ -90,7 +90,12 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (356) AWS file parser: duplicates merged, inline comments stripped, `[default]`+`[profile default]` merged, keys mixed across files
   - [x] (357) global masking-list test fragility; document that a well-known ADC file now wins over gcloud
 - [x] (358) hooks: kill a timed-out hook's whole process tree like `run_check` (355), not only the shell
-- [ ] Independent review of iterations 352–358 (process groups for checks and hooks, AWS profile resolution)
+- [x] Independent review of iterations 352–358: 1 serious (Ctrl-C ignored while a background child holds a check's output), 3 correctness, minor (fixes in flight as 359–363):
+  - [ ] (359) a cancel is ignored while a check's or hook's background child holds its output
+  - [ ] (360) SIGTERM/SIGHUP leave checks and hooks running
+  - [ ] (361) a reaped check leader's process group can be signalled after pid reuse
+  - [ ] (362) checks and hooks that use the terminal stop (SIGTTIN/SIGTTOU) and hang
+  - [ ] (363) fixed-path `kill`/`taskkill`; AWS section names not trimmed; legacy `aws_security_token`
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
   - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
@@ -317,5 +322,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08 23:35: review of 349–351 done (nothing serious; two AWS identity mismatches); fixes 352–357 started (R27).
 - 2026-12-09: fixes 352–357 merged; hooks still kill only the shell at a timeout (queued as 358).
 - 2026-12-09: 358 merged (hooks kill their process tree at a timeout, interrupt, or held output).
+- 2026-12-09: review of 352–358 done (1 serious regression from process groups: Ctrl-C ignored while a background child holds output; terminal-using checks hang); fixes 359–363 started (R29).
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
