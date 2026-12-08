@@ -258,6 +258,40 @@ fn always_answer_is_remembered_for_the_tool() {
     assert!(ws.0.join("b.txt").exists());
 }
 
+// SPEC-0006 AC16: every gated call says who decided, allowed-unasked ones included.
+#[test]
+fn approval_events_name_who_decided() {
+    let ws = Ws::new("decided-by");
+    let (_, events, _) = run(
+        &ws,
+        "ordered_rules",
+        Answer::Always,
+        json!({"turns": [
+            {"tool_calls": [{"name": "write", "input": {"path": "a.txt", "content": "a"}}]},
+            {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "b"}}]},
+            {"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}]},
+            {"tool_calls": [{"name": "read", "input": {"path": "secret.env"}}]},
+            {"text": "ok"}
+        ]}),
+        8,
+    );
+    let resolved: Vec<(String, Option<String>)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalResolved { decision, decided_by, .. } => Some((decision.clone(), decided_by.clone())),
+            _ => None,
+        })
+        .collect();
+    let want = |d: &str, by: &str| (d.to_string(), Some(by.to_string()));
+    assert_eq!(
+        resolved,
+        vec![want("allow", "user"), want("allow", "session"), want("allow", "policy"), want("deny", "policy")]
+    );
+    let line =
+        serde_json::to_string(&events.iter().find(|e| matches!(e, Event::ApprovalResolved { .. })).unwrap()).unwrap();
+    assert!(line.contains(r#""decided_by":"user""#), "{line}");
+}
+
 // SPEC-0003 AC8: malformed tool calls are re-asked privately and kept out of history.
 #[test]
 fn malformed_tool_calls_are_requeried_out_of_history() {
@@ -669,6 +703,9 @@ fn failing_pre_tool_hooks_fail_closed() {
     let r = tool_results(&events);
     assert!(!r[0].0 && r[0].1.contains("pre_tool hook failed"), "{:?}", r[0]);
     assert!(!ws.0.join("w.txt").exists());
+    // SPEC-0006 AC16: the hook is named as the decider.
+    assert!(events.iter().any(|e| matches!(e, Event::ApprovalResolved { decision, decided_by: Some(by), .. }
+        if decision == "deny" && by == "hook")));
 }
 
 #[test]

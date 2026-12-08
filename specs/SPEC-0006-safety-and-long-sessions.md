@@ -70,3 +70,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   characters, Unicode tags) is a risk rail: asked every time with the text
   escaped, never covered by "always", declined under `--yes`. Zero-width
   joiners and variation selectors inside emoji sequences are allowed.
+- **AC16** Every gated tool call emits one `approval_resolved` event, including
+  calls allowed without asking, and it names who decided in `decided_by`:
+  `policy` (a rule or the approval strategy), `session` (an earlier "always"
+  answer), `user` (the approver was asked), `hook` (a pre_tool hook) or
+  `guard` (a safety check after the answer, such as the file changing while
+  the prompt was open). A log reader can list everything that ran unasked.

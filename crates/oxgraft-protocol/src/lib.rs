@@ -76,6 +76,12 @@ pub enum Event {
     ApprovalResolved {
         id: String,
         decision: String,
+        /// Who decided (GRAFT-0158): `policy` (a rule or the approval strategy),
+        /// `session` (an earlier "always" answer), `user` (the approver was
+        /// asked), `hook` (a pre_tool hook) or `guard` (a safety check after the
+        /// answer). Calls allowed without asking are reported too, with this set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decided_by: Option<String>,
     },
     /// A retryable provider error; the request will be retried after `wait_ms`.
     Retrying {
@@ -167,7 +173,7 @@ mod tests {
                 resource: "rm -rf target".into(),
                 risk: Some("r".into()),
             },
-            Event::ApprovalResolved { id: "2".into(), decision: "deny".into() },
+            Event::ApprovalResolved { id: "2".into(), decision: "deny".into(), decided_by: None },
             Event::Retrying { attempt: 1, wait_ms: 1000, message: "429".into() },
             Event::Warning { message: "w".into() },
             Event::TextDelta { text: "par".into() },

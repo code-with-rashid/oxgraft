@@ -36,6 +36,11 @@ pub trait Approver {
     fn approve(&self, tool: &str, action: &Action, input: &Value) -> Answer;
 }
 
+/// An `approval_resolved` event naming who decided (GRAFT-0158).
+fn resolved(id: &str, decision: &str, by: &str) -> Event {
+    Event::ApprovalResolved { id: id.into(), decision: decision.into(), decided_by: Some(by.into()) }
+}
+
 /// Headless approver: answers every `ask` the same way.
 #[derive(Debug, Clone)]
 pub struct Fixed(pub Answer);
@@ -1405,13 +1410,13 @@ impl<'a> Agent<'a> {
             match hook.run(&self.config.shell, &self.config.workspace, HookEvent::PreTool, name, &input_json, None) {
                 HookResult::Ok | HookResult::Context(_) => {}
                 HookResult::Feedback(reason) => {
-                    emit(&Event::ApprovalResolved { id: id.into(), decision: "deny".into() });
+                    emit(&resolved(id, "deny", "hook"));
                     return ToolOutput::failed(ToolErrorKind::Denied, format!("Blocked by a pre_tool hook: {reason}"));
                 }
                 // Fail closed (GRAFT-0033): a guard that cannot run must not wave the call through.
                 HookResult::Failed(msg) => {
                     emit(&Event::Warning { message: msg.clone() });
-                    emit(&Event::ApprovalResolved { id: id.into(), decision: "deny".into() });
+                    emit(&resolved(id, "deny", "hook"));
                     return ToolOutput::failed(
                         ToolErrorKind::Denied,
                         format!("Blocked: a pre_tool hook failed ({msg}), so the call was not run."),
@@ -1459,17 +1464,21 @@ impl<'a> Agent<'a> {
         let action = tool.action(input);
         let protected = file.as_ref().is_some_and(|p| matches!(name, "edit" | "write") && self.is_protected(p));
         let fresh = self.toolkit.approval.needs_fresh_yes(&action);
+        let mut by = "policy";
         let decision = match self.toolkit.approval.decide(&action) {
             // Protected paths (GRAFT-0040) always need an explicit yes: no rule or
             // "always" answer can fast-path changes to agent config, CI or git internals.
             Decision::Allow | Decision::Ask if protected => Decision::Ask,
             // Risky commands (GRAFT-0042) are asked about every time.
-            Decision::Ask if fresh.is_none() && always_covers(&state.always, name, &action.resource) => Decision::Allow,
+            Decision::Ask if fresh.is_none() && always_covers(&state.always, name, &action.resource) => {
+                by = "session";
+                Decision::Allow
+            }
             d => d,
         };
         match decision {
             Decision::Deny => {
-                emit(&Event::ApprovalResolved { id: id.into(), decision: "deny".into() });
+                emit(&resolved(id, "deny", "policy"));
                 let why = self.toolkit.approval.explain(&action).map(|w| format!(" Reason: {w}.")).unwrap_or_default();
                 return ToolOutput::failed(
                     ToolErrorKind::Denied,
@@ -1499,7 +1508,7 @@ impl<'a> Agent<'a> {
                     && !matches!(answer, Answer::No | Answer::NoWith(_))
                     && FileIdentity::of(path) != *before
                 {
-                    emit(&Event::ApprovalResolved { id: id.into(), decision: "deny".into() });
+                    emit(&resolved(id, "deny", "guard"));
                     return ToolOutput::failed(
                         ToolErrorKind::StaleFile,
                         format!(
@@ -1511,14 +1520,14 @@ impl<'a> Agent<'a> {
                 }
                 match answer {
                     Answer::No => {
-                        emit(&Event::ApprovalResolved { id: id.into(), decision: "ask_declined".into() });
+                        emit(&resolved(id, "ask_declined", "user"));
                         return ToolOutput::failed(
                             ToolErrorKind::Denied,
                             "The user declined this action. Do not retry it; choose another approach or explain what you need.",
                         );
                     }
                     Answer::NoWith(feedback) => {
-                        emit(&Event::ApprovalResolved { id: id.into(), decision: "ask_declined".into() });
+                        emit(&resolved(id, "ask_declined", "user"));
                         return ToolOutput::failed(
                             ToolErrorKind::Denied,
                             format!(
@@ -1531,9 +1540,10 @@ impl<'a> Agent<'a> {
                     }
                     Answer::Yes => {}
                 }
-                emit(&Event::ApprovalResolved { id: id.into(), decision: "allow".into() });
+                emit(&resolved(id, "allow", "user"));
             }
-            Decision::Allow => {}
+            // Report what ran without asking, and why (GRAFT-0158).
+            Decision::Allow => emit(&resolved(id, "allow", by)),
         }
 
         let snapshots = Mutex::new(Vec::<FileSnapshot>::new());

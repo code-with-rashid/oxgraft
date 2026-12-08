@@ -94,7 +94,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] LSP diagnostics tool, user-config servers only (oh-my-pi C)
 - [x] (GRAFT-0156) Quota/billing errors fail fast; HTTP-date Retry-After; a server wait longer than max_wait is reported, not retried early (codewhale 1)
 - [x] (GRAFT-0157) Hidden Unicode in a shell command is a risk rail (codewhale 3; extends GRAFT-0130)
-- [ ] `decided_by` on approval_resolved, emitted for allows too; stats shows what ran unasked (codewhale 4)
+- [x] (GRAFT-0158) `decided_by` on approval_resolved, emitted for allows too (codewhale 4; `stats` cannot show it yet: sessions store messages, not events)
 - [ ] Fixed system prompt in chat; AGENTS.md changes appended as a diff message (codewhale 2; evidence for the live-AGENTS.md item)
 
 ## Needs a maintainer

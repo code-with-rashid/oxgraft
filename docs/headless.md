@@ -31,8 +31,8 @@ sequenceDiagram
             O-->>S: tool_call {id, tool, input}
             opt needs approval
                 O-->>S: approval_requested {id, tool, resource, risk?}
-                O-->>S: approval_resolved {id, decision}
             end
+            O-->>S: approval_resolved {id, decision, decided_by}
             O-->>S: tool_result {id, ok, output}
         end
     end
@@ -50,7 +50,7 @@ sequenceDiagram
 | `message` | `role`, `text` | a complete assistant reply |
 | `tool_call` | `id`, `tool`, `input` | the model asked for a tool |
 | `approval_requested` | `id`, `tool`, `resource`, `risk` | an `ask` decision; `risk` is set when a risk rail fired |
-| `approval_resolved` | `id`, `decision` | `allow`, `deny` or `ask_declined` |
+| `approval_resolved` | `id`, `decision`, `decided_by` | `allow`, `deny` or `ask_declined`; emitted for every gated call, including those allowed without asking. `decided_by` says who decided: `policy` (a rule or the approval strategy), `session` (an earlier "always" answer), `user` (the approver was asked; with `--yes` that is the automatic yes), `hook` (a pre_tool hook) or `guard` (a safety check after the answer). Filter `decision == "allow"` and `decided_by != "user"` to list what ran unasked |
 | `tool_result` | `id`, `ok`, `output`, `error_kind` | what the model will see; `error_kind` names why a failed call failed, when known: `no_match`, `ambiguous_match`, `malformed_edit`, `stale_file`, `not_read`, `non_utf8`, `no_change`, `denied`, `unknown_tool`, `loop_guard` (omitted otherwise; more kinds may be added) |
 | `retrying` | `attempt`, `wait_ms`, `message` | a provider error is being retried |
 | `warning` | `message` | anything worth knowing (ignored settings, compaction, repairs) |
