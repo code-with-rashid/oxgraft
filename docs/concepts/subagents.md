@@ -63,10 +63,20 @@ and the smallest fix. Say "no problems found" if there are none.
 
 With `writing_subagents = true` (user config, or a
 [trusted](safety.md#trusted-workspaces) workspace's `.oxgraft/config.toml`;
-off by default), `task` takes `isolation: "worktree"`. That subagent may also
-`edit`, `write` and run `bash`, but in a separate git worktree, so nothing it
-does touches your checkout until you say so. The idea comes from Claude
-Code's `isolation: worktree` subagents.
+off by default) and a profile whose shell commands run in an OS sandbox
+(`--profile sandboxed`, or any profile with `sandbox = "workspace_write"`),
+`task` takes `isolation: "worktree"`. That subagent may also `edit`, `write`
+and run `bash`, but in a separate git worktree, so nothing it does touches
+your checkout until you say so. The idea comes from Claude Code's
+`isolation: worktree` subagents.
+
+The OS sandbox is required: file tools can be kept inside the worktree by
+path, but a shell command can `cd ..`, use absolute paths or run
+`git config`, and only an OS sandbox whose writable root is the worktree stops
+that. Without one (the default profile has `sandbox = "none"`; Windows has no
+OS sandbox), writing subagents are refused with a warning at start, and
+`task` stays read-only. A sandbox that makes another path holding (or inside)
+your workspace writable is refused too.
 
 ```mermaid
 sequenceDiagram
@@ -95,10 +105,13 @@ sequenceDiagram
   copied faithfully (an untracked symlink, over 2,000 untracked files or
   64 MiB).
 - **What it may do:** `read`, `ls`, `glob`, `grep`, `map`, `skill`, `edit`,
-  `write`, `bash` (no background commands), within its agent file's `tools`
-  if it has one. It can't start subagents, use MCP or custom tools, or save
-  memory notes. File tools are confined to the worktree and commands run
-  there (and in the sandbox's worktree root, if your profile has one).
+  `write`, `bash` (foreground only), within its agent file's `tools` if it
+  has one. It can't start subagents, use MCP or custom tools, or save memory
+  notes. File tools are confined to the worktree; commands run there, in the
+  OS sandbox with the worktree as its only writable root. A command still
+  running at its timeout is killed (never moved to the background), and
+  anything a command left running is stopped when it ends, so nothing writes
+  to the worktree after the subagent has finished.
 - **Approvals:** the same approval mode, rules, risk rails and hooks as the
   main agent, and every prompt comes to you. A warning names the worktree
   first, so you know the paths in the prompts are there. When no one answers

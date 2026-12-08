@@ -982,6 +982,12 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.verify_prompt = cfg.verify_prompt;
     config.parallel_reads = cfg.parallel_reads;
     config.writing_subagents = cfg.writing_subagents;
+    // SPEC-0003 AC72: writing subagents need an OS sandbox; say so at start.
+    if cfg.writing_subagents
+        && let Some(why) = oxgraft_core::worktree::sandbox_refusal(toolkit.sandbox.as_ref(), &ws)
+    {
+        eprintln!("oxgraft: warning: writing subagents are refused in this run: {why}");
+    }
     config.recall = cfg.recall;
     if cfg.memory {
         match oxgraft_core::memory::Memory::for_workspace(&ws, cfg.memory_global) {

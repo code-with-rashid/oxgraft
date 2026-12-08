@@ -714,6 +714,12 @@ impl FileIdentity {
 /// Tools a subagent may use: read-only, so its work never needs undo.
 const SUBAGENT_TOOLS: &[&str] = &["read", "ls", "glob", "grep", "map", "skill"];
 
+/// Input field the `bash` tool reads (set by the agent, never by the model):
+/// the command must not move to the background at its timeout, and whatever
+/// it started is stopped when it ends (review fix C1 of iterations 282-296).
+/// The same name is read in `oxgraft-tools` (`bash.rs`).
+const FOREGROUND_ONLY: &str = "_oxgraft_foreground_only";
+
 /// Tools a writing subagent may use, in its own worktree (GRAFT-0176): the
 /// read-only ones plus the file and shell tools. No `task` (no nesting), no
 /// background-command output, memory, MCP or custom tools.
@@ -807,7 +813,7 @@ impl<'a> Agent<'a> {
                     "description": "Named agent to use (optional)"
                 });
             }
-            if self.config.writing_subagents {
+            if self.config.writing_subagents && self.writer_refusal().is_none() {
                 description.push_str(
                     "\n\nWith `isolation: \"worktree\"` the subagent may also edit, write and run commands, in a \
                      separate git worktree of the workspace (HEAD plus your uncommitted changes). Its changes stay \
@@ -882,7 +888,17 @@ impl<'a> Agent<'a> {
         };
         let writer = match input.get("isolation") {
             None | Some(Value::Null) => false,
-            Some(Value::String(i)) if i == "worktree" && self.config.writing_subagents => true,
+            Some(Value::String(i)) if i == "worktree" && self.config.writing_subagents => {
+                // Review fix C2 of iterations 282-296: fail closed without an
+                // OS sandbox that keeps its commands in the worktree.
+                if let Some(why) = self.writer_refusal() {
+                    return ToolOutput::error(format!(
+                        "could not start a writing subagent: {why}. Nothing was changed. Run it without \
+                         `isolation` (read-only), or make the change yourself."
+                    ));
+                }
+                true
+            }
             Some(Value::String(i)) if i == "worktree" => {
                 return ToolOutput::error(
                     "writing subagents are off: subagents are read-only here (the user can enable them with \
@@ -1011,6 +1027,12 @@ impl<'a> Agent<'a> {
             ),
         };
         Ok((outcome, note))
+    }
+
+    /// Why a writing subagent can't start with this toolkit's sandbox, if it
+    /// can't (SPEC-0003 AC72).
+    fn writer_refusal(&self) -> Option<String> {
+        crate::worktree::sandbox_refusal(self.toolkit.sandbox.as_ref(), &self.config.workspace)
     }
 
     /// Provider and model for a run at `depth` (subagents may use a cheaper model).
@@ -2202,6 +2224,21 @@ impl<'a> Agent<'a> {
         match self.prepare_call(session, state, id, name, input, emit) {
             Prepared::Done(output) => output,
             Prepared::Run(ready) => {
+                // Review fix C1 of iterations 282-296 (SPEC-0003 AC71): a writing
+                // subagent's command never moves to the background at its
+                // timeout, and nothing it started outlives it, so nothing
+                // writes to the worktree after it is summarised or removed.
+                let foreground;
+                let input = if state.writer && name == "bash" {
+                    let mut marked = input.clone();
+                    if let Some(map) = marked.as_object_mut() {
+                        map.insert(FOREGROUND_ONLY.into(), Value::Bool(true));
+                    }
+                    foreground = marked;
+                    &foreground
+                } else {
+                    input
+                };
                 let ran = run_tool(ready.tool, name, input, ready.file.as_deref(), &self.tool_env(session));
                 self.complete_call(session, state, name, ready, ran, emit)
             }

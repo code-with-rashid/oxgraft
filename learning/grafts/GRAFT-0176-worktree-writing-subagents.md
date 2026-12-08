@@ -111,3 +111,29 @@ Not yet evaluated: needs a real model and multi-part eval tasks.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 306)
+
+With `sandbox = "none"` a writer's foreground command still moved to the
+background at its timeout (GRAFT-0141) and could keep writing to the worktree
+after `finish` had summarised or removed it. The agent now marks a writer's
+`bash` calls foreground only: a timed-out command is killed, never moved, and
+the command's process group is stopped when it ends, so nothing it started
+outlives the call (SPEC-0003 AC71). Tests: bash
+`foreground_only_commands_never_outlive_their_call`; agent_loop
+`writing_subagent_commands_are_marked_foreground_only`,
+`writing_subagent_commands_never_outlive_it`.
+
+## Review fix (iteration 307)
+
+The docs and AC62 promised a writer can't touch the checkout, but without an
+OS sandbox its shell was only `cwd`-confined (`cd ..`, absolute paths,
+`git config`). Fail closed: writing subagents now need a `Restricted` sandbox
+whose writable root is the worktree, with no extra writable path holding or
+inside the workspace; otherwise `isolation` isn't offered, a call is refused
+naming the reason, and `run`/`chat` warn at start (SPEC-0003 AC72). This
+makes the trial need `--profile sandboxed` (Linux with bubblewrap, or macOS);
+Windows has no writers. Tests: worktree
+`writers_need_a_sandbox_rooted_in_their_worktree`; agent_loop
+`writing_subagents_need_an_os_sandbox`; e2e
+`writing_subagents_work_in_worktrees_until_applied`.

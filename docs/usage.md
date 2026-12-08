@@ -161,7 +161,7 @@ sandbox_network = []           # hosts sandboxed commands may reach over HTTP(S)
                                # ["crates.io", "static.crates.io", "index.crates.io", "*.npmjs.org"]; exact names or
                                # "*." + name (subdomains only); empty = no network in the sandbox. User config, or a
                                # trusted workspace (adds to yours); see "The OS sandbox" in Safety
-writing_subagents = false      # trial: `task` may start subagents that edit and run commands in their own git worktree (see docs/concepts/subagents.md)
+writing_subagents = false      # trial: `task` may start subagents that edit and run commands in their own git worktree; needs an OS sandbox profile, e.g. `sandboxed` (see docs/concepts/subagents.md)
 
 # User config only: workspaces whose own hooks and MCP servers may run.
 trusted_workspaces = ["/home/me/code/my-repo"]

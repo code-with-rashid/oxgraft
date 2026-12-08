@@ -228,6 +228,38 @@ fn copy_uncommitted(ws: &Path, wt: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Why writing subagents can't run with `sandbox` in workspace `ws`, if they
+/// can't (review fix C2 of iterations 282-296, SPEC-0003 AC72). The file tools
+/// are confined to the worktree by path, but a shell is confined only by an OS
+/// sandbox: without one, `cd ..`, an absolute path or `git config` reach the
+/// user's checkout. So a writer needs shell commands to run in an OS sandbox
+/// whose writable root is the worktree, with no extra writable path that holds
+/// or lies inside the workspace (fail closed).
+pub fn sandbox_refusal(sandbox: &dyn oxgraft_seams::Sandbox, ws: &Path) -> Option<String> {
+    let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![String::new()] };
+    let oxgraft_seams::Confinement::Restricted { writable, .. } = sandbox.confinement(&probe) else {
+        return Some(format!(
+            "writing subagents need shell commands to run in an OS sandbox, so their commands can't reach the \
+             workspace outside their worktree, and the `{}` sandbox runs them unconfined. Use a profile with an \
+             OS sandbox (e.g. `--profile sandboxed`; Linux needs bubblewrap, macOS has Seatbelt; Windows has none)",
+            sandbox.info().id
+        ));
+    };
+    let plain = crate::checkpoint::plain_path(ws);
+    let ws = plain.canonicalize().unwrap_or(plain);
+    for w in &writable {
+        let w = Path::new(w).canonicalize().unwrap_or_else(|_| PathBuf::from(w));
+        if ws.starts_with(&w) || w.starts_with(&ws) {
+            return Some(format!(
+                "writing subagents need the workspace to be read-only for their commands, and the sandbox makes {} \
+                 writable",
+                w.display()
+            ));
+        }
+    }
+    None
+}
+
 /// A worktree for a writing subagent (GRAFT-0176): HEAD plus the workspace's
 /// uncommitted changes, committed as its base. Fails closed: not a git
 /// repository, no commit yet, or changes that can't be copied faithfully.
@@ -486,5 +518,48 @@ mod tests {
             assert!(list(&ws).is_empty() && !root(&ws).read_dir().unwrap().any(|_| true), "nothing left behind");
             let _ = std::fs::remove_dir_all(&ws);
         }
+    }
+
+    /// A sandbox with a fixed confinement, for [`sandbox_refusal`].
+    struct Fixed(oxgraft_seams::StrategyInfo, oxgraft_seams::Confinement);
+
+    impl oxgraft_seams::Strategy for Fixed {
+        fn info(&self) -> &oxgraft_seams::StrategyInfo {
+            &self.0
+        }
+    }
+
+    impl oxgraft_seams::Sandbox for Fixed {
+        fn confinement(&self, _: &oxgraft_seams::Command) -> oxgraft_seams::Confinement {
+            self.1.clone()
+        }
+    }
+
+    // SPEC-0003 AC62 (sandbox root), AC72 (review fix C2 of iterations 282-296): writing subagents
+    // need an OS sandbox whose only writable place in the workspace is the
+    // worktree (the sandbox root): no sandbox, or an extra writable path that
+    // holds or lies inside the workspace, refuses them.
+    #[test]
+    fn writers_need_a_sandbox_rooted_in_their_worktree() {
+        use oxgraft_seams::{Confinement, Provenance, Seam, StrategyInfo};
+        let ws = std::env::temp_dir().join(format!("oxgraft-wt-sbx-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let info = |id| StrategyInfo { id, seam: Seam::Sandbox, summary: "", provenance: Provenance::original("test") };
+        let restricted =
+            |writable: Vec<String>| Confinement::Restricted { writable, network: true, allowed_hosts: Vec::new() };
+        let none = Fixed(info("none"), Confinement::None);
+        let why = sandbox_refusal(&none, &ws).expect("refused");
+        assert!(why.contains("OS sandbox") && why.contains("`none`"), "{why}");
+        let plain = Fixed(info("workspace_write"), restricted(Vec::new()));
+        assert_eq!(sandbox_refusal(&plain, &ws), None);
+        let elsewhere =
+            Fixed(info("w"), restricted(vec![std::env::temp_dir().join("oxgraft-elsewhere").display().to_string()]));
+        assert_eq!(sandbox_refusal(&elsewhere, &ws), None);
+        for w in [ws.parent().unwrap().to_path_buf(), ws.clone(), ws.join("sub")] {
+            let s = Fixed(info("w"), restricted(vec![w.display().to_string()]));
+            let why = sandbox_refusal(&s, &ws).unwrap_or_else(|| panic!("{} must refuse", w.display()));
+            assert!(why.contains("writable"), "{why}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

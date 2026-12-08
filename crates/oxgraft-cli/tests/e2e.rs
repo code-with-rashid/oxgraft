@@ -2295,8 +2295,8 @@ fn hashline_profile_edits_by_line_number_and_tag() {
     assert!(read.is_some_and(|r| r.contains("item 1") && !r.contains("tag: @")));
 }
 
-// GRAFT-0176 (SPEC-0003 AC60-AC63): writing subagents are opt-in from the user
-// config only; one works in its own worktree, and `oxgraft worktree` lists,
+// GRAFT-0176 (SPEC-0003 AC60-AC63, AC72): writing subagents are opt-in from the user
+// config only and need an OS sandbox; one works in its own worktree, and `oxgraft worktree` lists,
 // applies and discards what it left.
 #[test]
 fn writing_subagents_work_in_worktrees_until_applied() {
@@ -2327,18 +2327,39 @@ fn writing_subagents_work_in_worktrees_until_applied() {
     std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
     std::fs::write(ws.0.join(".oxgraft/config.toml"), "writing_subagents = true\n").unwrap();
     let refused = json!([turns[0].clone(), {"text": "done"}]);
-    let out = ws.oxgraft(&["run", "--json", "--mode", "auto-edit", "--model", &ws.script(refused), "x"]);
+    let out = ws.oxgraft(&["run", "--json", "--mode", "auto-edit", "--model", &ws.script(refused.clone()), "x"]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains("ignoring `writing_subagents`"));
     let results = tool_results(&out);
     assert!(!results[0].0 && results[0].1.contains("writing subagents are off"), "{results:?}");
     std::fs::remove_file(ws.0.join(".oxgraft/config.toml")).unwrap();
 
-    // From the user config: the edit lands in a worktree, not the checkout.
+    // From the user config, but without an OS sandbox (the default profile):
+    // refused with a warning, since its shell could reach the checkout
+    // (SPEC-0003 AC72, review fix C2 of iterations 282-296).
     let user_dir = ws.0.join("no-user-config").join("oxgraft");
     std::fs::create_dir_all(&user_dir).unwrap();
     std::fs::write(user_dir.join("config.toml"), "writing_subagents = true\n").unwrap();
-    let out = ws.oxgraft(&["run", "--json", "--mode", "auto-edit", "--model", &ws.script(turns), "x"]);
+    let out = ws.oxgraft(&["run", "--json", "--mode", "auto-edit", "--model", &ws.script(refused.clone()), "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(stderr.contains("writing subagents are refused in this run") && stderr.contains("OS sandbox"), "{stderr}");
+    let results = tool_results(&out);
+    assert!(!results[0].0 && results[0].1.contains("OS sandbox"), "{results:?}");
+    assert!(!ws.0.join(".oxgraft/worktrees").exists());
+
+    // With the sandboxed profile, the edit lands in a worktree, not the checkout.
+    let out = ws.oxgraft(&[
+        "run",
+        "--json",
+        "--mode",
+        "auto-edit",
+        "--profile",
+        "sandboxed",
+        "--model",
+        &ws.script(turns),
+        "x",
+    ]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let results = tool_results(&out);
     assert!(

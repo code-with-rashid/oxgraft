@@ -202,12 +202,12 @@ trips. Every step is an event on the protocol stream.
   uncommitted changes can't be copied faithfully (an untracked symlink, more
   than 2,000 untracked files or 64 MiB), it is refused and nothing runs.
 - **AC62** It may use `read`, `ls`, `glob`, `grep`, `map`, `skill`, `edit`,
-  `write` and `bash` (foreground only; within its agent file's list, if any),
-  never `task`, confined to its worktree (path confinement, protected paths
-  including a `.git` pointer file, shell working directory and sandbox root),
-  under the parent's approval policy, risk rails and hooks. Every prompt goes
-  to the parent's approver; when no person answers it (AC20) `ask` is
-  `deny`.
+  `write` and `bash` (foreground only, AC71; within its agent file's list, if
+  any), never `task`, confined to its worktree (path confinement, protected
+  paths including a `.git` pointer file, shell working directory, and the OS
+  sandbox's writable root, AC72), under the parent's approval policy, risk
+  rails and hooks. Every prompt goes to the parent's approver; when no person
+  answers it (AC20) `ask` is `deny`.
 - **AC63** When it finishes, its work is committed on its branch and the
   `task` result adds the files changed with added/removed lines, the
   worktree path, branch and id; nothing is applied to the workspace. A
@@ -220,3 +220,15 @@ trips. Every step is an event on the protocol stream.
   (`test -d sub && exit 0; cargo test`) or in the body of an `if` or a loop
   (`if [ -d sub ]; then exit 0; fi; cargo test`). The `exit` itself, and
   `test`/`[`, are not changes.
+- **AC71** A writing subagent's `bash` is foreground only: `background: true`
+  is refused, a command still running at its timeout is killed (never moved
+  to the background as GRAFT-0141 does, even without a sandbox), and whatever a
+  command started that is still running when it ends (`server &`) is stopped
+  then (its process group on Unix; on Linux the sandbox's PID namespace), so
+  nothing writes to the worktree after it is summarised or removed.
+- **AC72** Writing subagents need shell commands to run in an OS sandbox (a
+  `Restricted` confinement) whose writable root is the worktree: with no
+  sandbox (`sandbox = "none"`, the default profile; Windows) or one that also
+  makes a path holding or inside the workspace writable, `isolation` is not
+  offered, a call with it is refused with an error naming the reason and
+  starting nothing, and `run`/`chat` warn at start.

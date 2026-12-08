@@ -12,6 +12,10 @@ use wait_timeout::ChildExt;
 use crate::util::{opt_u64, str_field, truncate};
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+/// Input field the agent sets on a writing subagent's commands (never shown to
+/// the model): no move to the background, and the command's process group is
+/// stopped when it ends. Read under the same name in `oxgraft-core` (`agent.rs`).
+pub const FOREGROUND_ONLY: &str = "_oxgraft_foreground_only";
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 /// Output of one stream kept in memory while a command runs (GRAFT-0129): the
 /// first half and the newest half; the middle is dropped and counted, and
@@ -215,13 +219,23 @@ impl Bash {
             cmd.env_remove(name);
         }
         let background = input.get("background").and_then(Value::as_bool).unwrap_or(false);
+        // A writing subagent's command (review fix C1 of iterations 282-296):
+        // never in the background, and whatever it started is stopped when it
+        // ends, so nothing writes to its worktree after the subagent finished.
+        let foreground_only = input.get(FOREGROUND_ONLY).and_then(Value::as_bool) == Some(true);
+        if foreground_only && background {
+            return ToolOutput::error("background commands are not available here; run the command in the foreground");
+        }
         // A background command gets its own process group, so stopping it also stops
         // whatever it started (a dev server under `npm run dev`, for example). So
         // does an unconfined foreground one, which may move to the background at
         // its timeout (GRAFT-0141); a sandboxed one is killed at its timeout.
-        let promote = promote && sandboxed.is_none();
+        let promote = promote && sandboxed.is_none() && !foreground_only;
+        // Commands whose whole process group is stopped at their end (or timeout).
         #[cfg(unix)]
-        if background || promote {
+        let group = promote || foreground_only;
+        #[cfg(unix)]
+        if background || group {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
@@ -340,7 +354,7 @@ impl Bash {
                         interrupted = cancelled;
                         // The whole group, so nothing it started outlives it.
                         #[cfg(unix)]
-                        if promote {
+                        if group {
                             crate::background::signal_pgid(pid, "KILL");
                         }
                         let _ = child.kill();
@@ -356,6 +370,13 @@ impl Bash {
         };
         if promote {
             crate::background::track_foreground(pid, false);
+        }
+        // Whatever a foreground-only command left running (`server &`, a
+        // daemonized child still in its group) is stopped now. The group can't
+        // have been reused: its id stays taken while any member lives.
+        #[cfg(unix)]
+        if foreground_only && moved.is_none() {
+            crate::background::signal_pgid(pid, "KILL");
         }
 
         // Grandchildren may keep pipes open; take what has arrived after a grace
@@ -948,6 +969,38 @@ mod tests {
         let out = run_killing(&f, json!({"command": "sleep 30", "timeout_secs": 1}));
         assert!(out.is_error && out.content.contains("timed out"), "{}", out.content);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    // SPEC-0003 AC62 (foreground only), AC71 (review fix C1 of iterations 282-296): a writing
+    // subagent's command (`FOREGROUND_ONLY`) is killed at its timeout, even
+    // unsandboxed, never moved to the background; what it left running is
+    // stopped when it ends; `background: true` is refused.
+    #[cfg(unix)]
+    #[test]
+    fn foreground_only_commands_never_outlive_their_call() {
+        let f = Fixture::new("foreground-only");
+        let out = f.run(&Bash, json!({"command": "sleep 30", "timeout_secs": 1, FOREGROUND_ONLY: true}));
+        assert!(out.is_error && out.content.contains("timed out after 1s; process killed"), "{}", out.content);
+        assert!(!out.content.contains("background"), "{}", out.content);
+        // Left running by a command that exited, and by one that timed out.
+        let out = f.run(
+            &Bash,
+            json!({"command": "(sleep 1; touch late1.txt) >/dev/null 2>&1 & echo started", FOREGROUND_ONLY: true}),
+        );
+        assert!(out.content.contains("exit code: 0"), "{}", out.content);
+        let out = f.run(
+            &Bash,
+            json!({"command": "(sleep 2; touch late2.txt) >/dev/null 2>&1 & sleep 30", "timeout_secs": 1, FOREGROUND_ONLY: true}),
+        );
+        assert!(out.content.contains("timed out"), "{}", out.content);
+        let out = f.run(&Bash, json!({"command": "sleep 30", "background": true, FOREGROUND_ONLY: true}));
+        assert!(out.is_error && out.content.contains("not available"), "{}", out.content);
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!f.dir.join("late1.txt").exists() && !f.dir.join("late2.txt").exists(), "a leftover process ran");
+        // Without the marker, the same leftover does run (the test can see it).
+        f.run(&Bash, json!({"command": "(sleep 1; touch late3.txt) >/dev/null 2>&1 &"}));
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(f.dir.join("late3.txt").exists());
     }
 
     // GRAFT-0141: a command still running at its timeout moves to the

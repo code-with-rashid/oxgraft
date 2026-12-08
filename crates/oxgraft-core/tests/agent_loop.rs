@@ -25,8 +25,12 @@ impl Drop for Ws {
 }
 
 fn toolkit(approval: &str) -> Toolkit {
+    toolkit_with(approval, "none")
+}
+
+fn toolkit_with(approval: &str, sandbox: &str) -> Toolkit {
     let profile = Profile::from_toml(&format!(
-        "name = \"test\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \"pinned_then_in_order\"\napproval = \"{approval}\"\nsandbox = \"none\"\n"
+        "name = \"test\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \"pinned_then_in_order\"\napproval = \"{approval}\"\nsandbox = \"{sandbox}\"\n"
     ))
     .unwrap();
     let available = Available {
@@ -3212,15 +3216,26 @@ fn git_ws(name: &str) -> Option<Ws> {
 /// What the model saw per request: first message, tool names, `task` schema.
 type Seen = Vec<(String, Vec<String>, serde_json::Value)>;
 
-/// Run `script` with `writing_subagents` set as given.
+/// Run `script` with `writing_subagents` set as given, shell commands in the
+/// OS sandbox writing subagents need (SPEC-0003 AC72).
 fn run_writer(
     ws: &Ws,
     writing: bool,
     approver: &dyn oxgraft_core::Approver,
     script: serde_json::Value,
 ) -> (Vec<Event>, Seen) {
+    run_writer_in(ws, writing, approver, script, "workspace_write")
+}
+
+fn run_writer_in(
+    ws: &Ws,
+    writing: bool,
+    approver: &dyn oxgraft_core::Approver,
+    script: serde_json::Value,
+    sandbox: &str,
+) -> (Vec<Event>, Seen) {
     let provider = Recording { inner: Mock::new(serde_json::from_value(script).unwrap()), seen: Default::default() };
-    let toolkit = toolkit("ordered_rules");
+    let toolkit = toolkit_with("ordered_rules", sandbox);
     let mut config = AgentConfig::new("mock", ws.0.clone());
     config.writing_subagents = writing;
     let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), approver, config);
@@ -3273,7 +3288,12 @@ fn writing_subagent_edits_land_in_its_worktree() {
     assert_eq!(kept.len(), 1);
     let changes = kept[0].as_ref().unwrap();
     let files: Vec<&str> = changes.files.iter().map(|f| f.path.as_str()).collect();
-    assert_eq!(files, ["b.txt", "c.txt"], "only the subagent's own work, shell included");
+    // The shell runs in the OS sandbox; where none works here, it fails closed.
+    if oxgraft_tools::sandbox_check(&ws.0).is_ok() {
+        assert_eq!(files, ["b.txt", "c.txt"], "only the subagent's own work, shell included");
+    } else {
+        assert_eq!(files, ["b.txt"]);
+    }
     assert_eq!(std::fs::read_to_string(changes.path.join("b.txt")).unwrap(), "bee\n");
     assert!(!ws.0.join("c.txt").exists(), "bash ran in the worktree");
     assert_eq!(std::fs::read_to_string(changes.path.join("a.txt")).unwrap(), "one\nuncommitted\n");
@@ -3353,4 +3373,121 @@ fn writing_subagent_asks_are_denied_without_a_person() {
     assert!(report.1.contains("no files changed; it was removed"), "{}", report.1);
     assert!(oxgraft_core::worktree::list(&ws.0).is_empty());
     assert!(!ws.0.join("b.txt").exists());
+}
+
+// SPEC-0003 AC62 (sandbox root), AC72 (review fix C2 of iterations 282-296): without an OS sandbox
+// a writer's shell could reach the workspace, so writing subagents fail
+// closed: `isolation` is not offered, and a call with it starts nothing.
+#[test]
+fn writing_subagents_need_an_os_sandbox() {
+    let Some(ws) = git_ws("writer-nosandbox") else { return };
+    let person = Person(Default::default());
+    let (events, seen) = run_writer_in(
+        &ws,
+        true,
+        &person,
+        json!({"turns": [
+            {"tool_calls": [{"name": "task", "input": {"prompt": "add b.txt", "isolation": "worktree"}}]},
+            {"text": "done"}
+        ]}),
+        "none",
+    );
+    assert!(seen[0].2["properties"].get("isolation").is_none(), "not offered without a sandbox");
+    let results = tool_results(&events);
+    assert!(!results[0].0 && results[0].1.contains("need shell commands to run in an OS sandbox"), "{results:?}");
+    assert!(results[0].1.contains("--profile sandboxed"), "{results:?}");
+    assert_eq!(seen.len(), 2, "no subagent turn ran");
+    assert!(!ws.0.join(".oxgraft/worktrees").exists());
+    assert!(person.0.lock().unwrap().is_empty());
+}
+
+/// A `bash` tool that records the input it was run with.
+struct RecordingBash(std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+
+impl oxgraft_seams::Tool for RecordingBash {
+    fn spec(&self, _: &dyn oxgraft_seams::EditFormat) -> oxgraft_seams::ToolSpec {
+        oxgraft_seams::ToolSpec {
+            name: "bash".into(),
+            description: "run".into(),
+            input_schema: json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+        }
+    }
+    fn action(&self, input: &serde_json::Value) -> oxgraft_seams::Action {
+        oxgraft_seams::Action { tool: "bash".into(), resource: input["command"].as_str().unwrap_or_default().into() }
+    }
+    fn run(&self, input: &serde_json::Value, _: &oxgraft_seams::ToolContext<'_>) -> oxgraft_seams::ToolOutput {
+        self.0.lock().unwrap().push(input.clone());
+        oxgraft_seams::ToolOutput::ok("exit code: 0")
+    }
+}
+
+// SPEC-0003 AC62 (foreground only), AC71 (review fix C1 of iterations 282-296): a writing subagent's
+// commands are foreground only: the agent marks them so `bash` neither moves
+// them to the background at their timeout nor leaves anything they started
+// running (the parent's own commands are not marked).
+#[test]
+fn writing_subagent_commands_are_marked_foreground_only() {
+    let Some(ws) = git_ws("writer-foreground") else { return };
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut tools: Vec<Box<dyn oxgraft_seams::Tool>> = oxgraft_tools::builtin()
+        .into_iter()
+        .filter(|t| t.spec(&oxgraft_strategies::edit::SearchReplace).name != "bash")
+        .collect();
+    tools.push(Box::new(RecordingBash(recorded.clone())));
+    let provider = Mock::new(
+        serde_json::from_value(json!({"turns": [
+            {"tool_calls": [{"name": "bash", "input": {"command": "parent"}}]},
+            {"tool_calls": [{"name": "task", "input": {"prompt": "run", "isolation": "worktree"}}]},
+            {"tool_calls": [{"name": "bash", "input": {"command": "child", "timeout_secs": 1}}]},
+            {"text": "REPORT"},
+            {"text": "done"}
+        ]}))
+        .unwrap(),
+    );
+    let toolkit = toolkit_with("allow_all", "workspace_write");
+    let person = Person(Default::default());
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.writing_subagents = true;
+    let mut agent = Agent::new(&toolkit, &provider, tools, &person, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let outcome = agent.run(&mut session, "task", &mut |_| {});
+    assert_eq!(outcome.status, Status::Done);
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded.len(), 2, "{recorded:?}");
+    assert_eq!(recorded[0], json!({"command": "parent"}));
+    assert_eq!(recorded[1], json!({"command": "child", "timeout_secs": 1, "_oxgraft_foreground_only": true}));
+}
+
+// SPEC-0003 AC62 (foreground only, sandbox root), AC71: end to end where the OS sandbox works here: a writer's
+// command that times out is killed, not moved to the background, and what it
+// started never writes to the worktree after the subagent finished.
+#[test]
+fn writing_subagent_commands_never_outlive_it() {
+    let Some(ws) = git_ws("writer-outlive") else { return };
+    if let Err(e) = oxgraft_tools::sandbox_check(&ws.0) {
+        eprintln!("skipping: {e}");
+        return;
+    }
+    let person = Person(Default::default());
+    let (events, _) = run_writer(
+        &ws,
+        true,
+        &person,
+        json!({"turns": [
+            {"tool_calls": [{"name": "task", "input": {"prompt": "run", "isolation": "worktree"}}]},
+            {"tool_calls": [
+                {"name": "write", "input": {"path": "b.txt", "content": "bee\n"}},
+                {"name": "bash", "input": {"command": "(sleep 2; echo late > late.txt) & sleep 30", "timeout_secs": 1}}
+            ]},
+            {"text": "REPORT"},
+            {"text": "done"}
+        ]}),
+    );
+    let report = tool_results(&events).into_iter().find(|(_, o)| o.contains("REPORT")).expect("report");
+    assert!(report.1.contains("b.txt +1 -0") && !report.1.contains("late.txt"), "{}", report.1);
+    let kept = oxgraft_core::worktree::list(&ws.0);
+    let changes = kept[0].as_ref().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(!changes.path.join("late.txt").exists(), "a command outlived the subagent");
 }
