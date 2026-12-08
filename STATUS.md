@@ -157,8 +157,8 @@ renders them (`pnpm site:dev`) and so does GitHub.
 1. Real-model smoke tests (Anthropic, OpenAI-compatible, Ollama), streaming on and off.
 2. agentic-arena adapter for `oxgraft run --json`, then evaluate edit formats
    (GRAFT-0001/0015/0024/0038) and `fewer-prompts` vs default.
-3. Remaining backlog (ROADMAP): sandbox expansion on denial, image
-   input.
+3. Remaining backlog (ROADMAP): sandbox expansion on denial. Image input
+   landed (GRAFT-0177, ADR 0014, trial): needs a real vision-model check.
 
 ## Known problems
 
