@@ -50,7 +50,10 @@ scripts) without letting a cloned repository run code unasked.
 - **AC9** An MCP server may be given by `url` (Streamable HTTP) instead of
   `command`: messages are POSTed as JSON, replies may be JSON or SSE, the
   `Mcp-Session-Id` from the server is sent back on later requests, `headers`
-  are added (with `${VAR}` from the environment). Setting both or neither of
+  are added (with `${VAR}` from the environment). An HTTP 404 to a request that
+  carried a session id drops the id and reinitializes once: `tools/list` is
+  then retried, a tool call fails with "MCP session expired; reconnected, call
+  again" and is not replayed. Setting both or neither of
   `command` and `url` is an error for that server.
 - **AC10** `verify_command = "auto"` resolves, in trusted workspaces only, to
   the project's own quick check by marker file (Cargo.toml, go.mod, a

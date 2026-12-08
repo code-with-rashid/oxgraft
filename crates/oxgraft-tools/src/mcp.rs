@@ -46,6 +46,26 @@ enum Transport {
     Http { url: String, headers: Vec<(String, String)>, session: Mutex<Option<String>> },
 }
 
+/// Why an HTTP POST failed.
+#[derive(Debug)]
+enum PostError {
+    /// HTTP 404 for a request that carried a session id: the session is gone.
+    Expired,
+    Failed(String),
+}
+
+impl From<String> for PostError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<&str> for PostError {
+    fn from(e: &str) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
 /// A connected MCP server.
 pub struct Client {
     name: String,
@@ -201,6 +221,13 @@ impl Client {
         Ok(client)
     }
 
+    fn post_error(&self, e: PostError) -> String {
+        match e {
+            PostError::Expired => format!("MCP server `{}`: MCP session expired", self.name),
+            PostError::Failed(e) => e,
+        }
+    }
+
     fn initialize(&self) -> Result<(), String> {
         self.request(
             "initialize",
@@ -222,12 +249,12 @@ impl Client {
                     .and_then(|_| stdin.flush())
                     .map_err(|e| format!("MCP server `{}`: {e}", self.name))
             }
-            Transport::Http { .. } => self.http_post(msg, INIT_TIMEOUT).map(|_| ()),
+            Transport::Http { .. } => self.http_post(msg, INIT_TIMEOUT).map(|_| ()).map_err(|e| self.post_error(e)),
         }
     }
 
     /// POST one JSON-RPC message; returns the response for `msg`'s id, if any.
-    fn http_post(&self, msg: &Value, timeout: Duration) -> Result<Option<Value>, String> {
+    fn http_post(&self, msg: &Value, timeout: Duration) -> Result<Option<Value>, PostError> {
         let Transport::Http { url, headers, session } = &self.transport else { return Ok(None) };
         // No redirects: auth headers must never be replayed to another host.
         let agent =
@@ -240,16 +267,23 @@ impl Client {
         for (k, v) in headers {
             req = req.set(k, v);
         }
-        if let Some(id) = session.lock().map_err(|_| "session poisoned")?.as_deref() {
+        let sent_session = session.lock().map_err(|_| "session poisoned")?.clone();
+        if let Some(id) = sent_session.as_deref() {
             req = req.set("Mcp-Session-Id", id);
         }
         let resp = match req.send_string(&msg.to_string()) {
             Ok(r) => r,
+            // The server forgot our session (restart, expiry): drop the id so the
+            // next initialize starts a new one (GRAFT-0136).
+            Err(ureq::Error::Status(404, _)) if sent_session.is_some() => {
+                *session.lock().map_err(|_| "session poisoned")? = None;
+                return Err(PostError::Expired);
+            }
             Err(ureq::Error::Status(code, r)) => {
                 let body: String = r.into_string().unwrap_or_default().chars().take(300).collect();
-                return Err(format!("MCP server `{}`: HTTP {code}: {body}", self.name));
+                return Err(format!("MCP server `{}`: HTTP {code}: {body}", self.name).into());
             }
-            Err(e) => return Err(format!("MCP server `{}`: {e}", self.name)),
+            Err(e) => return Err(format!("MCP server `{}`: {e}", self.name).into()),
         };
         if let Some(id) = resp.header("Mcp-Session-Id") {
             *session.lock().map_err(|_| "session poisoned")? = Some(id.to_string());
@@ -290,9 +324,25 @@ impl Client {
         let pending = match &self.transport {
             Transport::Stdio { pending, .. } => pending,
             Transport::Http { .. } => {
-                let reply = self
-                    .http_post(&msg, timeout)?
-                    .ok_or_else(|| format!("MCP server `{}`: {method}: no response in the reply", self.name))?;
+                let reply = match self.http_post(&msg, timeout) {
+                    // Session expired (GRAFT-0136, after Codex 358e3dd and DeepSeek Harness
+                    // afad4cd): start a new one once. `tools/list` is safe to repeat; a tool
+                    // call is not replayed, since it may already have had effects.
+                    Err(PostError::Expired) => {
+                        self.initialize().map_err(|e| {
+                            format!("MCP server `{}`: session expired and reconnecting failed: {e}", self.name)
+                        })?;
+                        if method != "tools/list" {
+                            return Err(format!(
+                                "MCP server `{}`: {method}: MCP session expired; reconnected, call again",
+                                self.name
+                            ));
+                        }
+                        self.http_post(&msg, timeout).map_err(|e| self.post_error(e))?
+                    }
+                    other => other.map_err(|e| self.post_error(e))?,
+                }
+                .ok_or_else(|| format!("MCP server `{}`: {method}: no response in the reply", self.name))?;
                 return match (reply.get("result"), reply.get("error")) {
                     (Some(r), _) => Ok(r.clone()),
                     (_, Some(e)) => Err(format!(
@@ -594,13 +644,17 @@ mod tests {
 
     /// Serve the fixture over HTTP: JSON for most replies, SSE for tools/list, and a
     /// session id that later requests must send back.
-    fn http_fixture() -> (String, std::sync::mpsc::Receiver<Vec<String>>) {
+    /// While `expire` is set, the next request carrying a session id gets HTTP 404 and
+    /// the server moves to a new session id (`s-124`, …), as after a server restart.
+    fn http_fixture(expire: Arc<std::sync::atomic::AtomicBool>) -> (String, std::sync::mpsc::Receiver<Vec<String>>) {
         use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for stream in listener.incoming().take(6) {
+            let mut session = 123;
+            for stream in listener.incoming().take(30) {
                 let Ok(mut stream) = stream else { break };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut headers = Vec::new();
@@ -619,8 +673,15 @@ mod tests {
                 }
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
-                let _ = tx.send(headers);
                 let msg: Value = serde_json::from_slice(&body).unwrap();
+                let has_session = headers.iter().any(|h| h.to_ascii_lowercase().starts_with("mcp-session-id:"));
+                headers.push(format!("method: {}", msg.get("method").and_then(Value::as_str).unwrap_or("")));
+                let _ = tx.send(headers);
+                if has_session && expire.swap(false, Ordering::SeqCst) {
+                    session += 1;
+                    let _ = write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    continue;
+                }
                 let reply = fixture_reply(&msg);
                 let (status, ctype, text) = match (&reply, msg.get("method").and_then(Value::as_str)) {
                     (None, _) => ("202 Accepted", "application/json", String::new()),
@@ -631,7 +692,7 @@ mod tests {
                 };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\nmcp-session-id: s-123\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                    "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\nmcp-session-id: s-{session}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
                     text.len()
                 );
             }
@@ -639,10 +700,56 @@ mod tests {
         (url, rx)
     }
 
+    // SPEC-0005 AC9 (GRAFT-0136): an expired session is renewed once; tool calls aren't replayed.
+    #[test]
+    fn expired_http_sessions_reconnect_without_replaying_calls() {
+        use std::sync::atomic::Ordering;
+        let expire: Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let (url, rx) = http_fixture(expire.clone());
+        let client = Client::connect_http("remote", &url, &HashMap::new()).unwrap();
+        let f = crate::testing::Fixture::new("mcp-expire");
+        let echo = McpTool {
+            client: client.clone(),
+            remote_name: "echo".into(),
+            spec: ToolSpec { name: "mcp__remote__echo".into(), description: String::new(), input_schema: json!({}) },
+        };
+        let _: Vec<_> = rx.try_iter().collect();
+        let session_of = |h: &Vec<String>| {
+            h.iter().find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id: ").map(str::to_string))
+        };
+
+        expire.store(true, Ordering::SeqCst);
+        let out = f.run(&echo, json!({"text": "hi"}));
+        assert!(
+            out.is_error && out.content.contains("MCP session expired; reconnected, call again"),
+            "{}",
+            out.content
+        );
+        let seen: Vec<Vec<String>> = rx.try_iter().collect();
+        let methods: Vec<&str> =
+            seen.iter().filter_map(|h| h.iter().find_map(|l| l.strip_prefix("method: "))).collect();
+        assert_eq!(methods, vec!["tools/call", "initialize", "notifications/initialized"], "the call is not replayed");
+        assert_eq!(session_of(&seen[1]), None, "the stale id is dropped before initialize");
+        assert_eq!(session_of(&seen[2]).as_deref(), Some("s-124"));
+
+        let out = f.run(&echo, json!({"text": "again"}));
+        assert!(!out.is_error && out.content.contains("echo: again"), "{}", out.content);
+        assert_eq!(session_of(&rx.try_iter().next().unwrap()).as_deref(), Some("s-124"));
+
+        // tools/list is idempotent: retried once after reconnecting.
+        expire.store(true, Ordering::SeqCst);
+        assert_eq!(client.list_tools().unwrap().len(), 2);
+        let methods: Vec<String> = rx
+            .try_iter()
+            .filter_map(|h| h.iter().find_map(|l| l.strip_prefix("method: ").map(str::to_string)))
+            .collect();
+        assert_eq!(methods, ["tools/list", "initialize", "notifications/initialized", "tools/list"]);
+    }
+
     // SPEC-0005 AC9 (GRAFT-0072)
     #[test]
     fn http_servers_work_with_json_and_sse_replies() {
-        let (url, rx) = http_fixture();
+        let (url, rx) = http_fixture(Default::default());
         let config = ServerConfig {
             url: Some(url),
             headers: HashMap::from([("Authorization".to_string(), "Bearer t0ken".to_string())]),
