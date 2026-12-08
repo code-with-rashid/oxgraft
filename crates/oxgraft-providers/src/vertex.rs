@@ -34,6 +34,8 @@ const TOKEN_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Google's OAuth 2.0 token endpoint, where a refresh token is exchanged.
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest `expires_in` believed from the token endpoint, in seconds.
+const MAX_ADC_TOKEN_SECS: u64 = 3600;
 /// Name of the application-default credentials file in gcloud's config directory.
 const ADC_FILE: &str = "application_default_credentials.json";
 
@@ -484,7 +486,11 @@ fn refresh_access_token(user: &AuthorizedUser) -> Result<(String, Duration), Pro
         Some(n) => n.as_u64(),
         None => None,
     }
-    .unwrap_or(3600);
+    .unwrap_or(3600)
+    // At most an hour (what Google issues for user credentials): a larger or
+    // absurd value (u64::MAX) can't overflow the clock or pin a token
+    // (review fix 354, SPEC-0001 AC99).
+    .min(MAX_ADC_TOKEN_SECS);
     // Stop five minutes early (half the lifetime for short-lived tokens).
     let lifetime = expires_in - (expires_in / 2).min(300);
     Ok((token.to_string(), Duration::from_secs(lifetime)))
@@ -646,7 +652,9 @@ impl Vertex {
                 }
                 let (token, lifetime) = refresh_access_token(user)?;
                 remember_token(&token);
-                *cached = Some((token.clone(), Instant::now() + lifetime));
+                // An overflow (not reachable after the cap) refreshes next time, never panics.
+                let now = Instant::now();
+                *cached = Some((token.clone(), now.checked_add(lifetime).unwrap_or(now)));
                 return Ok(token);
             }
             TokenSource::Command { program, args, timeout, recheck } => (program, args, *timeout, recheck),

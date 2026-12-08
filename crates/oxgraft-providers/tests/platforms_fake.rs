@@ -432,3 +432,23 @@ fn vertex_adc_tokens_expire_and_refusals_are_clear() {
     assert!(e.message.contains("did not return an access token"), "{}", e.message);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// Review fix 354, SPEC-0001 AC99: an `expires_in` too large for the clock
+// (u64::MAX) neither panics nor keeps the token forever: the lifetime is
+// capped at an hour, so the token is cached and used.
+#[test]
+fn vertex_adc_huge_expiry_is_capped() {
+    let (dir, file) = adc_file("huge", "1//adc-huge-refresh");
+    let (token_url, tokens) = serve(vec![token_json("ya29.huge-1", u64::MAX)]);
+    let (url, calls) = serve(vec![
+        (200, "application/json".into(), RESPONSE.as_bytes().to_vec()),
+        (200, "application/json".into(), RESPONSE.as_bytes().to_vec()),
+    ]);
+    let p = Vertex::with_credentials_file("p", "us-east5", Some(&url), &file, &token_url).unwrap();
+    p.complete(&req(VERTEX_MODEL)).unwrap();
+    p.complete(&req(VERTEX_MODEL)).unwrap();
+    assert_eq!(calls.recv().unwrap().header("authorization"), Some("Bearer ya29.huge-1"));
+    assert_eq!(calls.recv().unwrap().header("authorization"), Some("Bearer ya29.huge-1"), "cached");
+    assert!(tokens.recv().is_ok(), "one exchange");
+    let _ = std::fs::remove_dir_all(&dir);
+}

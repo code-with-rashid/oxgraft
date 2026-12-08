@@ -105,7 +105,7 @@ oxgraft run --model vertex/claude-sonnet-4-5@20250929 "…"
   `%APPDATA%\gcloud\application_default_credentials.json` on Windows). It
   exchanges the refresh token at `https://oauth2.googleapis.com/token` at the
   first request and keeps the access token until five minutes before it
-  expires. Otherwise it runs `gcloud auth print-access-token` at the first
+  expires (an `expires_in` over an hour counts as an hour). Otherwise it runs `gcloud auth print-access-token` at the first
   request (30 s timeout) and keeps the token for 45 minutes. A fetched token
   is fetched again once if Vertex answers 401.
 - Service-account key files and other credential types (workload identity

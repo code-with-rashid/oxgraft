@@ -374,3 +374,6 @@ provider-neutral conversation model and a small `Provider` trait.
   different profiles is a configuration error naming both (the AWS tools
   disagree on which wins). A named profile in neither file is AC90's error,
   naming the variable that named it.
+- **AC99** (review fix 354, amends AC95) An `expires_in` over 3600 s counts
+  as 3600 s, so a huge value (up to `u64::MAX`) neither panics on the clock
+  nor keeps a token past an hour.
