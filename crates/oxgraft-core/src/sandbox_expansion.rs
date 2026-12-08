@@ -42,36 +42,54 @@ const PROTECTED_NAMES: &[&str] = &[
     "GEMINI.md",
 ];
 
-/// Paths under these are never made writable: the kernel's and devices'.
-const SYSTEM_DIRS: &[&str] = &["/proc", "/sys", "/dev"];
-
-/// Files and directories under the home directory never made writable, nor
-/// any directory holding them: shell startup files and git and Oxgraft
-/// configuration run code in later sessions.
-const HOME_PROTECTED: &[&str] = &[
-    ".bashrc",
-    ".bash_profile",
-    ".bash_login",
-    ".profile",
-    ".zshrc",
-    ".zprofile",
-    ".zshenv",
-    ".gitconfig",
-    ".config/git",
-    ".config/oxgraft",
-    ".config/fish",
-    ".local/bin",
-    ".cargo/bin",
+/// Paths under these are never made writable: the kernel's and devices',
+/// system configuration (`/etc`: cron, profile.d, sudoers), installed
+/// programs and libraries, boot files, and system state that runs code
+/// (cron spools, package databases). Review fix C1 (iteration 315).
+const SYSTEM_DIRS: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/etc",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/boot",
+    "/opt/homebrew",
+    "/nix",
+    "/snap",
+    "/var/spool",
+    "/var/lib",
+    "/var/db",
+    "/var/root",
+    "/Library",
+    "/System",
+    "/Applications",
 ];
+
+/// Directories under the home directory never made writable (besides every
+/// hidden one): macOS's and Windows' per-user configuration, launch agents
+/// and application data. Review fix C1 (iteration 315).
+const HOME_DIRS: &[&str] = &["Library", "AppData"];
+
+/// Directories holding users' home directories: another user's home is
+/// never made writable (its startup files run code when that user logs in).
+const HOMES: &[&str] = &["/home", "/Users"];
 
 /// The `sandbox_expansion` trial's settings (off when `AgentConfig` has none).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
     /// The user's home directory: it and its ancestors are never made
-    /// writable, nor the [`HOME_PROTECTED`] paths under it.
+    /// writable, nor any hidden path or [`HOME_DIRS`] entry under it, nor
+    /// other users' homes.
     pub home: Option<PathBuf>,
-    /// More paths never made writable, nor any directory holding them (the
-    /// CLI adds the user config directory).
+    /// More paths never made writable, nor any directory holding them:
+    /// Oxgraft's data and config directories and every directory on `PATH`
+    /// ([`Self::for_current_user`]; the CLI adds the user config directory).
     pub protected: Vec<PathBuf>,
 }
 
@@ -101,17 +119,18 @@ impl Settings {
                 protected.push(home.join(rel));
             }
         }
+        // Review fix C1 (iteration 315): a program planted in a directory on
+        // PATH runs in place of the one a later command (or the user) names.
+        if let Some(path) = var("PATH") {
+            protected.extend(std::env::split_paths(&path));
+        }
         protected.retain(|p| p.is_absolute());
         Self { home, protected }
     }
 
     /// Every path never made writable nor held by an expansion.
     fn never(&self) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = self.protected.clone();
-        if let Some(home) = &self.home {
-            out.extend(HOME_PROTECTED.iter().map(|p| home.join(p)));
-        }
-        out.iter().map(|p| canonical_or_lexical(p)).collect()
+        self.protected.iter().map(|p| canonical_or_lexical(p)).collect()
     }
 }
 
@@ -344,7 +363,7 @@ pub fn check_path(reported: &str, workspace: &Path, writable: &[String], setting
         return Err(format!("`{}` is the root or a top-level directory", target.display()));
     }
     if SYSTEM_DIRS.iter().any(|d| target.starts_with(d)) {
-        return Err("it is a kernel or device path".into());
+        return Err("it is a system path (kernel, devices, system configuration or installed programs)".into());
     }
     let ws = canonical_or_lexical(workspace);
     if target.starts_with(&ws) {
@@ -357,10 +376,36 @@ pub fn check_path(reported: &str, workspace: &Path, writable: &[String], setting
     if ws.starts_with(&target) {
         return Err("it holds the workspace, whose .git and agent config must stay read-only".into());
     }
-    if let Some(home) = &settings.home {
-        let home = canonical_or_lexical(home);
+    let home = settings.home.as_deref().map(canonical_or_lexical);
+    if let Some(home) = &home {
         if home.starts_with(&target) {
             return Err("it is the home directory or holds it".into());
+        }
+        // Review fix C1 (iteration 315): under the home directory only plain
+        // directories may be granted. Hidden ones hold startup files, tool
+        // config, caches later installs trust, and code that runs at login.
+        if let Ok(rel) = target.strip_prefix(home) {
+            if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+                return Err(
+                    "hidden paths in the home directory (startup files, tool config, caches) are protected".into()
+                );
+            }
+            if rel.components().next().is_some_and(|c| HOME_DIRS.iter().any(|d| c.as_os_str() == *d)) {
+                return Err("per-user configuration in the home directory (~/Library, ~/AppData) is protected".into());
+            }
+        }
+    }
+    for homes in HOMES.iter().map(Path::new).chain([Path::new("/root")]) {
+        // `/home/<user>` (or `/root`) holding the target.
+        let user = if homes == Path::new("/root") {
+            target.starts_with(homes).then(|| homes.to_path_buf())
+        } else {
+            target.strip_prefix(homes).ok().and_then(|r| r.components().next()).map(|c| homes.join(c))
+        };
+        if let Some(user) = user
+            && !home.as_ref().is_some_and(|h| h.starts_with(&user))
+        {
+            return Err(format!("`{}` is another user's home directory", user.display()));
         }
     }
     for p in settings.never() {
@@ -455,7 +500,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("oxgraft-expand-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(dir.join("home/proj/.git")).unwrap();
-            std::fs::create_dir_all(dir.join("home/.cache/pip")).unwrap();
+            std::fs::create_dir_all(dir.join("home/cache/pip")).unwrap();
             std::fs::create_dir_all(dir.join("home/.ssh")).unwrap();
             std::fs::create_dir_all(dir.join("home/.config/oxgraft")).unwrap();
             std::fs::create_dir_all(dir.join("other/.git")).unwrap();
@@ -485,11 +530,11 @@ mod tests {
     fn a_refused_path_offers_exactly_that_path_or_its_directory() {
         let t = Ws::new("ok");
         let s = t.settings();
-        let cache = t.0.join("home/.cache/pip");
-        assert_eq!(check_path(&t.p("home/.cache/pip"), &t.ws(), &[], &s), Ok(Grant::Write(cache.clone())));
-        assert_eq!(check_path(&t.p("home/.cache/pip/new.whl"), &t.ws(), &[], &s), Ok(Grant::Write(cache.clone())));
+        let cache = t.0.join("home/cache/pip");
+        assert_eq!(check_path(&t.p("home/cache/pip"), &t.ws(), &[], &s), Ok(Grant::Write(cache.clone())));
+        assert_eq!(check_path(&t.p("home/cache/pip/new.whl"), &t.ws(), &[], &s), Ok(Grant::Write(cache.clone())));
         std::fs::write(cache.join("f"), "x").unwrap();
-        assert_eq!(check_path(&t.p("home/.cache/pip/f"), &t.ws(), &[], &s), Ok(Grant::Write(cache.join("f"))));
+        assert_eq!(check_path(&t.p("home/cache/pip/f"), &t.ws(), &[], &s), Ok(Grant::Write(cache.join("f"))));
         assert_eq!(Grant::Write(cache.clone()).describe(), format!("write {}", cache.display()));
     }
 
@@ -571,14 +616,86 @@ mod tests {
         refused(&t.p("home/.config"), &[], "protected");
         refused(&t.p("home/.bashrc"), &[], "protected");
         refused(&t.p("nowhere/at/all"), &[], "exists");
-        refused(&t.p("home/.cache/pip/x"), &[t.p("home/.cache")], "already writable");
+        refused(&t.p("home/cache/pip/x"), &[t.p("home/cache")], "already writable");
         let extra = Settings { protected: vec![t.0.join("other")], ..t.settings() };
         assert!(check_path(&t.p("other/x"), &ws, &[], &extra).unwrap_err().contains("protected"));
         // A symlink is judged by where it leads.
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(t.0.join("home/.ssh"), t.0.join("home/.cache/keys")).unwrap();
-            refused(&t.p("home/.cache/keys"), &[], "protected");
+            std::os::unix::fs::symlink(t.0.join("home/.ssh"), t.0.join("home/cache/keys")).unwrap();
+            refused(&t.p("home/cache/keys"), &[], "protected");
+        }
+    }
+
+    // Review fix C1 (iteration 315, SPEC-0006 AC142): persistence and
+    // code-run locations are refused: every hidden path under the home
+    // directory and ~/Library, every directory on PATH and anything holding
+    // one, system directories, and other users' home directories.
+    #[cfg(unix)]
+    #[test]
+    fn persistence_and_code_run_locations_are_refused() {
+        let t = Ws::new("persist");
+        for d in [
+            "home/.config/systemd/user",
+            "home/.config/autostart",
+            "home/Library/LaunchAgents",
+            "home/.local/lib/python3/site-packages",
+            "home/.newtool",
+            "home/go/bin",
+            "home/docs",
+            "tools/bin",
+        ] {
+            std::fs::create_dir_all(t.0.join(d)).unwrap();
+        }
+        for f in ["home/.zlogin", "home/.npmrc", "home/.vimrc", "home/.bash_logout"] {
+            std::fs::write(t.0.join(f), "").unwrap();
+        }
+        let path = std::env::join_paths([t.0.join("home/go/bin"), t.0.join("tools/bin"), "rel/bin".into()]).unwrap();
+        let env: Vec<(&str, std::ffi::OsString)> = vec![("HOME", t.0.join("home").into_os_string()), ("PATH", path)];
+        let s = Settings::from_env(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()));
+        let refused = |p: &str, want: &str| {
+            let why = check_path(p, &t.ws(), &[], &s).unwrap_err();
+            assert!(why.contains(want), "{p}: {why}");
+        };
+        for rel in [
+            "home/.config/systemd/user/evil.service",
+            "home/.config/autostart/x.desktop",
+            "home/.local/lib/python3/site-packages/x.pth",
+            "home/.zlogin",
+            "home/.npmrc",
+            "home/.vimrc",
+            "home/.bash_logout",
+            "home/.newtool/x",
+        ] {
+            refused(&t.p(rel), "hidden");
+        }
+        refused(&t.p("home/Library/LaunchAgents/x.plist"), "Library");
+        refused(&t.p("home/go/bin/go"), "protected");
+        refused(&t.p("home/go/x"), "protected");
+        refused(&t.p("tools/bin/x"), "protected");
+        refused(&t.p("tools"), "protected");
+        #[cfg(target_os = "linux")]
+        for p in ["/etc/profile.d", "/etc/cron.d", "/etc/ssl", "/usr/lib", "/usr/bin", "/var/spool"] {
+            if Path::new(p).is_dir() {
+                refused(&format!("{p}/x"), "system path");
+            }
+        }
+        assert_eq!(check_path(&t.p("home/docs/x"), &t.ws(), &[], &s), Ok(Grant::Write(t.0.join("home/docs"))));
+        // Another user's home (one that exists here, if any).
+        for homes in HOMES {
+            let Some(user) = std::fs::read_dir(homes)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.is_dir() && p.canonicalize().is_ok_and(|c| c == *p))
+            else {
+                continue;
+            };
+            refused(&user.join("x").to_string_lossy(), "another user's home");
+            let mine = Settings { home: Some(user.join("me")), protected: Vec::new() };
+            let r = check_path(&user.join("x").to_string_lossy(), &t.ws(), &[], &mine);
+            assert!(!matches!(&r, Err(why) if why.contains("another user's")), "{r:?}");
         }
     }
 
@@ -635,10 +752,10 @@ mod tests {
     #[test]
     fn pick_offers_the_first_acceptable_entry() {
         let t = Ws::new("pick");
-        let denial = SandboxDenial { paths: vec![t.p("home/.ssh/x"), t.p("home/.cache/pip/a")], hosts: vec![] };
+        let denial = SandboxDenial { paths: vec![t.p("home/.ssh/x"), t.p("home/cache/pip/a")], hosts: vec![] };
         let restricted = Confinement::Restricted { writable: vec![], network: false, allowed_hosts: vec![] };
         let (offer, refused) = pick(&denial, &t.ws(), &restricted, &t.settings());
-        assert_eq!(offer.map(|o| o.1), Some(Grant::Write(t.0.join("home/.cache/pip"))));
+        assert_eq!(offer.map(|o| o.1), Some(Grant::Write(t.0.join("home/cache/pip"))));
         assert_eq!(refused.len(), 1);
         let hosts = SandboxDenial { paths: vec![], hosts: vec!["10.0.0.1".into(), "pypi.org".into()] };
         let (offer, refused) = pick(&hosts, &t.ws(), &restricted, &t.settings());

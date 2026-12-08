@@ -112,3 +112,17 @@ repositories `/undo` restores could be granted. `Settings::for_current_user`
 now protects Oxgraft's data and config directories in every platform location
 and under every overriding variable (SPEC-0006 AC141). Test:
 `oxgraft_data_and_config_directories_are_refused`.
+
+## Review fix (iteration 315)
+
+The never-writable home list missed common persistence locations
+(`~/.config/systemd/user`, `~/.config/autostart`, `~/Library/LaunchAgents`,
+`~/.zlogin`, `~/.npmrc`, PATH directories, `/etc` when run as root, other
+users' homes). Instead of a longer denylist, under the home directory only
+plain paths may be granted now (no hidden component, no `~/Library` or
+`~/AppData`); every `PATH` directory and anything holding one, system
+directories (`/etc`, `/usr`, `/lib*`, `/opt/homebrew`, cron spools, ...) and
+other users' homes are refused (SPEC-0006 AC142). This drops the most common
+use, `~/.cache/<tool>`: a cache later installs trust is a code-run location
+too, so it stays refused (fail closed). Test:
+`persistence_and_code_run_locations_are_refused`.

@@ -53,7 +53,10 @@ impl Setup {
             .env_remove("ANTHROPIC_AUTH_TOKEN")
             .env_remove("OXGRAFT_MODEL")
             .env("XDG_CONFIG_HOME", self.ws.join("no-user-config"))
-            .env("OXGRAFT_DATA_DIR", self.ws.with_extension("data"));
+            .env("OXGRAFT_DATA_DIR", self.ws.with_extension("data"))
+            // `outside` is a plain directory under this home (SPEC-0006
+            // AC142: another user's home, e.g. `/home/x` run as root, is refused).
+            .env("HOME", self.outside.parent().unwrap());
         c
     }
 
@@ -143,7 +146,8 @@ fn a_directory_holding_another_repository_is_never_offered() {
             "touch {} || echo pwn > {}", other.join(".github/new.yml").display(), workflow.display())}}]},
         {"text": "done"}
     ]));
-    let out = s.command(&["run", "--json", "--yes", "--profile", "sandboxed", "--model", &model, "x"]).output().unwrap();
+    let out =
+        s.command(&["run", "--json", "--yes", "--profile", "sandboxed", "--model", &model, "x"]).output().unwrap();
     let results: Vec<String> = events(&out)
         .into_iter()
         .filter_map(|e| match e {

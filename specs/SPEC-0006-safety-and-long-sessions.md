@@ -541,3 +541,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `$XDG_DATA_HOME/oxgraft`, `$XDG_CONFIG_HOME/oxgraft`,
   `%LOCALAPPDATA%\oxgraft`, `%APPDATA%\oxgraft`, `~/.local/share/oxgraft`,
   `~/.config/oxgraft` and `~/Library/Application Support/oxgraft`.
+- **AC142** (review fix 315) Persistence and code-run locations are refused,
+  allowlist-shaped where it is clean: under the home directory only plain
+  paths may be granted (any hidden component is refused, which covers shell
+  startup and logout files, `~/.config` (systemd user units, autostart),
+  `~/.local` (bin, the Python user site), `~/.npmrc`, `~/.vimrc` and caches
+  later installs trust), and `~/Library` and `~/AppData` are refused; every
+  directory on `PATH` and anything holding one; `/etc`, `/usr` (so
+  `/usr/local`), `/bin`, `/sbin`, `/lib*`, `/boot`, `/opt/homebrew`, `/nix`,
+  `/snap`, `/var/spool`, `/var/lib`, `/var/db`, `/var/root`, `/Library`,
+  `/System`, `/Applications`; and other users' home directories (`/home/*`,
+  `/Users/*`, `/root` unless the home directory is in it).
