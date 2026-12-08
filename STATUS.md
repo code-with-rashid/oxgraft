@@ -31,7 +31,7 @@ file named `.git` (as in a git worktree) is now a protected path, so writing it
 asks first (0176).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
-`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013), `writing_subagents` (0176, `oxgraft worktree list|apply|discard`), `sandbox_expansion` (0178, ADR 0015),
+`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013), `writing_subagents` (0176, `oxgraft worktree list|apply|discard`), `sandbox_expansion` (0178, ADR 0015), `finish_checklist` (0179),
 `verify_gate` (0162), `run --rubric` (0163), profiles `trace-compaction` /
 `summary-fallback` (0159), `hashline` (0172), `lean-context` (0111/0155). Interactive additions:
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`
@@ -163,7 +163,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
 3. ROADMAP backlog is done as trials. Image input (GRAFT-0177, ADR 0014)
    needs a real vision-model check; sandbox expansion on denial (GRAFT-0178,
    ADR 0015) needs a hands-on check of the prompt. Next ideas: a live
-   "thinking" indicator, Bedrock/Vertex providers, a pre-finish checklist.
+   "thinking" indicator, Bedrock/Vertex providers.
 
 ## Known problems
 

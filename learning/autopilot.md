@@ -257,3 +257,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: sandbox expansion on denial merged (GRAFT-0178, iteration 311, ADR 0015, trial `sandbox_expansion`). ROADMAP backlog item 12 done as a trial.
 - 2026-12-08: started an independent review of GRAFT-0178 (sandbox expansion, safety-sensitive) and the pre-finish checklist (GRAFT-0179, iteration 312, ROADMAP item 7).
 - 2026-12-08: review of GRAFT-0178 done (2 serious, 3 correctness, 3 minor; none lets --yes or headless approve); fixes 313–320 started (R19). CI fixes for the feature on macOS (/private/etc) and Windows (unix-path test).
+- 2026-12-08: pre-finish checklist merged (GRAFT-0179, iteration 312, trial `finish_checklist`); ROADMAP backlog item 7 done.
