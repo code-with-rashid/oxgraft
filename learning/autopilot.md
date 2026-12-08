@@ -67,6 +67,21 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [x] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys ask (env-var git config such as `GIT_SSH_COMMAND` still out of scope)
 - [x] (264) `approval_resolved` says `decided_by: "user"` when `--yes` answered: no change; docs/headless.md defines `user` as "the approver was asked (with `--yes`, the automatic yes)" and documented filters rely on it. A person-vs-automatic distinction would be a new optional field (protocol is append-only); left for the maintainer
+- [x] Independent review of iterations 282–296: 3 serious, 6 correctness, 5 minor findings (fixes in flight as iterations 297–310):
+  - [ ] (297) deny rules: a redirection attached to the command word (`git>out push`, `git<<<x push`) or `>|`
+  - [ ] (298) deny rules: `parallel` `{1}`/`{.}` replacement strings; `find push -exec git {} \;` puts the start path in `{}`
+  - [ ] (299) deny rules: git variables set by `printf -v`, `read` or `declare -n` and exported bare
+  - [ ] (300) `.env` paths hidden behind global free-text options (`dotenv -e .env.local`, `curl -F f=@.env`, `curl -d@.env`)
+  - [ ] (301) false denials: `jq '.env' config.json`, `yq .env`, `git-push-helper status`
+  - [ ] (302) proxy: bare-LF header injection and pipelined requests through `CONNECT host:80` beat AC101
+  - [ ] (303) seccomp blocks every AF_UNIX socket, including the sandbox's own (Python forkserver, sockets in private /tmp); docs say host only
+  - [ ] (304) forwarder copy needs bubblewrap ≥ 0.5 (`--perms`)
+  - [ ] (305) unsandboxed spawns on other threads can inherit the seccomp memfd or forwarder fd
+  - [ ] (306) a writing subagent's foreground command can move to the background at its timeout and outlive it
+  - [ ] (307) with `sandbox = "none"` a writing subagent's bash can reach the parent checkout; docs and AC62 overclaim
+  - [ ] (308) language servers keyed by index only: a writer's worktree can root the shared server
+  - [ ] (309) no total size cap on images in a request (20 × 5 MiB)
+  - [ ] (310) `@` mentions and `--image` capped separately: 20 + 20 fails the run instead of warning
 - [x] Independent review of iterations 265–281: 2 serious, 7 correctness, 8 minor findings (all fixed: 283–295):
   - [x] (283) deny-rule bypasses: redirection before the subcommand (`git 2>&1 push`), `/usr/lib/git-core/git-push`, `find -exec`, exported git config earlier on the line, `unshare -r`, `parallel`
   - [x] (284) regression from 268: `cat '.env'`, `cat .e''nv` beat the default `*.env` deny
@@ -226,3 +241,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: started image input (GRAFT-0177, iteration 296, ADR 0014 if a seam change is needed). PR #4 body updated through 295.
 - 2026-12-08: image input (GRAFT-0177, iteration 296, ADR 0014) and sandbox/proxy review fixes 286–293 merged; all 17 findings of the 265–281 review are fixed.
 - 2026-12-08: started an independent review of iterations 282–296 (writing subagents, diagnostics fixes, shell-rule fixes, image input, sandbox/proxy fixes).
+- 2026-12-08: review of 282–296 done (3 serious, 6 correctness, 5 minor); fixes 297–310 started in three batches (R16 shell rules, R17 sandbox/proxy, R18 subagents/LSP/images). CI green on 76dabb3 after fixing absolute image paths on macOS and Windows.
