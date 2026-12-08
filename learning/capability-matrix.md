@@ -8,7 +8,7 @@ updates a harness profile or adds or promotes a strategy.
 
 | Seam / area | Default | Also available | Ideas still to evaluate (donor) |
 |---|---|---|---|
-| edit_format | **search_replace** (GRAFT-0001) | whole_file, search_replace_tolerant (GRAFT-0015), apply_patch (GRAFT-0024) | fuzzy diff (cline) |
+| edit_format | **search_replace** (GRAFT-0001) | whole_file, search_replace_tolerant (GRAFT-0015), apply_patch (GRAFT-0024), hashline (0172, profile `hashline`; snapshot tag + line ops + seen-line guard; trial, benchmark first) | fuzzy diff (cline) |
 | context | **pinned_then_in_order** + compaction (GRAFT-0023; overflow retry 0131, thrash breaker 0119; `context_compacted` event 0154; git context bounded to 5 s 0115) | `map` tool (0053), pinned system prompt with instruction changes sent as a diff (0160, opt-in `pin_system_prompt`), trace_compaction (0159, profile `trace-compaction`; no model call, ADR 0012), summary_with_trace_fallback (0159, profile `summary-fallback`), `compact_at` cap for large windows (0168), `recall` tool over an archive of compacted history with a mechanical anchor index (0169, opt-in `recall`), prune_old_tool_output (0111, profile `lean-context`; last two tool batches and results under ~1 KiB never stubbed 0155) | ranked repo map with tree-sitter (aider), retrieval |
 | approval | **ordered_rules** (GRAFT-0002) + risk rails (0042); hidden characters escaped in prompts (0130); approvals bound to the file seen at the prompt (0148); `--yes` never approves rail commands (0149); network fetchers in bash are rails, pointing to web_fetch (0150); hidden characters in commands are rails (0157); every approval event names who decided, unasked allows included (0158); shell commands can be edited at the prompt and are re-checked (0161); `approvals suggest` proposes rules from commands approved by hand, rails and destructive classes excluded (0164); model told when the approval mode changes (0140); rules see through shell wrappers (0117; background `&`, stdin shells and option clusters covered, unknown wrapper options fail closed); case-insensitive paths on macOS/Windows (0127); `.env.*` denied, templates allowed via `unless` (0128) | inert_reads (0047), allow_all; modes read-only/auto-edit/full-auto (0052) | per-tool modes in chat |
 | sandbox | **none** | workspace_write (GRAFT-0025; `.git` and agent config read-only 0133, trusted bwrap only 0134; limits described in the prompt 0147); own git calls ignore repo config programs (0125) | Landlock without bwrap (codex), containers (openhands) |
@@ -43,7 +43,7 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | crush | v0.105.0 (clean-room) | 0047, 0125 |
 | hermes-agent | v2026.9.24 | 0169, 0170 |
 | deepagents | deepagents-code==0.2.18 | 0171 |
-| oh-my-pi | v19.4.9 | — |
+| oh-my-pi | v19.4.9 | 0172 |
 | vtcode | 0.188.5 | — |
 | forgecode | v2.14.0 | — |
 | letta-code | v0.34.97 | — |

@@ -118,7 +118,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0171) Verify-from-clean-state prompt block when no verify_command (deepagents B; opt-in `verify_prompt`, A/B still needed)
 - [x] (GRAFT-0162) verify_gate after K unverified mutations (vtcode C; opt-in `verify_gate = K`)
 - [x] (GRAFT-0161) Edit a shell command at the approval prompt, re-checked by the full chain (warp P6; core Answer variant)
-- [ ] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi A/B; benchmark first; in flight as a trial profile, GRAFT-0172)
+- [x] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi; done as trial profile `hashline`, GRAFT-0172, iteration 246; real-model A/B still needed, command in the graft record)
 - [x] Parallel read-only tool calls within a turn (ROADMAP backlog; done as opt-in trial `parallel_reads`, GRAFT-0173, iteration 247)
 - [x] Bounded memory applied next session, user data dir only (hermes D, letta P4; done as opt-in trial, GRAFT-0170, iteration 244)
 - [x] (GRAFT-0165) LSP diagnostics tool, user-config servers only (oh-my-pi C)
