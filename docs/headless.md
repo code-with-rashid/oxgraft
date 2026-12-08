@@ -11,7 +11,9 @@ another program. Three output styles:
 
 Without a terminal there is nobody to answer prompts, so `ask` actions are
 **declined** unless you pass `--yes` (deny rules still apply) or a mode such
-as `--mode auto-edit`.
+as `--mode auto-edit`. Even with `--yes`, risky shell commands (pipe-to-shell,
+`rm -rf`, `sudo`, raw disk writes …) are declined with a note to the model;
+add `--yes-risky` only in a disposable sandbox.
 
 ## The event stream
 

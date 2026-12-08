@@ -1348,3 +1348,25 @@ fn profile_command_accepts_built_in_names() {
     assert_ne!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown profile"));
 }
+
+// GRAFT-0149 (SPEC-0006 AC13): `--yes` does not approve risk-rail commands;
+// `--yes-risky` does.
+#[test]
+fn yes_does_not_approve_risky_commands() {
+    let ws = Ws::new("yes-risky");
+    std::fs::create_dir(ws.0.join("victim")).unwrap();
+    let script = json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "rm -rf victim"}}]},
+        {"text": "done"}
+    ]);
+    let model = ws.script(script.clone());
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "clean up"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(ws.0.join("victim").exists(), "rm -rf ran under --yes");
+    assert!(stdout.contains("--yes does not cover risky commands"), "{stdout}");
+    let model = ws.script(script);
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--yes-risky", "--model", &model, "clean up"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!ws.0.join("victim").exists(), "--yes-risky approves it");
+}

@@ -41,9 +41,13 @@ struct Common {
     /// Maximum model turns per task.
     #[arg(long, global = true)]
     max_turns: Option<u32>,
-    /// Approve every `ask` action without prompting (deny rules still apply).
+    /// Approve every `ask` action without prompting (deny rules still apply). Risky
+    /// shell commands (pipe-to-shell, `rm -rf`, sudo, raw disk …) are still declined.
     #[arg(long, short = 'y', global = true)]
     yes: bool,
+    /// With `--yes`, also approve risky shell commands. Only for disposable sandboxes.
+    #[arg(long, global = true, requires = "yes")]
+    yes_risky: bool,
     /// Approval mode: read-only, suggest (default), auto-edit, full-auto.
     #[arg(long, global = true)]
     mode: Option<String>,
@@ -890,7 +894,7 @@ fn run(
     // One process per session (GRAFT-0126); released when `run` returns.
     let _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
     let approver: Box<dyn Approver> = if common.yes || json || !std::io::stdin().is_terminal() {
-        Box::new(Fixed(if common.yes { Answer::Yes } else { Answer::No }))
+        if common.yes { Box::new(Unattended { risky: common.yes_risky }) } else { Box::new(Fixed(Answer::No)) }
     } else {
         Box::new(TerminalApprover)
     };
@@ -1363,7 +1367,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
     // One process per session (GRAFT-0126); swapped on /resume and /clear.
     let mut _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
     let approver: Box<dyn Approver> =
-        if common.yes { Box::new(Fixed(Answer::Yes)) } else { Box::new(TerminalApprover) };
+        if common.yes { Box::new(Unattended { risky: common.yes_risky }) } else { Box::new(TerminalApprover) };
     // One toolkit per approval mode, so `/mode` can switch without restarting.
     let mode_toolkits: Vec<Toolkit> = MODES
         .iter()
@@ -1665,6 +1669,25 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
 }
 
 /// Prompts on the terminal for `ask` decisions.
+/// `--yes`: approve every ask except risk-rail shell commands (GRAFT-0149, after
+/// Kimi Code's `/yolo`): those are what the rails exist for, and nobody is watching.
+struct Unattended {
+    risky: bool,
+}
+
+impl Approver for Unattended {
+    fn approve(&self, tool: &str, action: &Action, _input: &Value) -> Answer {
+        let risk = if tool == "bash" { oxgraft_strategies::approval::shell_risk(&action.resource) } else { None };
+        match risk {
+            Some(why) if !self.risky => Answer::NoWith(format!(
+                "not approved automatically: {why}. --yes does not cover risky commands (the user can rerun \
+                 with --yes-risky). Find a safer way, or finish and say what the user should run."
+            )),
+            _ => Answer::Yes,
+        }
+    }
+}
+
 struct TerminalApprover;
 
 impl Approver for TerminalApprover {

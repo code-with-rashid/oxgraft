@@ -2,7 +2,7 @@
 id: SPEC-0006
 title: Sandbox, interrupts, budgets, compaction
 status: implemented
-grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148]
+grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148, GRAFT-0149]
 ---
 
 # SPEC-0006: Safety and long sessions
@@ -53,3 +53,6 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `edit` or `write` target appears, disappears, changes, or is re-pointed by a
   symlink while the prompt is open, nothing is written and the model is told
   to read it again.
+- **AC13** `--yes` approves `ask` actions except risk-rail shell commands,
+  which are declined with a message telling the model why; `--yes-risky`
+  (which requires `--yes`) approves those too.

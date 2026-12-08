@@ -65,7 +65,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Deferred tool schemas behind `tool_search` (qwen-code, vtcode)
 - [ ] Declarative shell-backed custom tools, trust-gated (crush)
 - [ ] Compaction threshold cap on 1M-token windows (claude-code; needs evaluation)
-- [ ] `--yes` must not auto-approve risk-rail commands; `--yes-risky` opt-out (kimi-code P5, warp) — security
+- [x] (GRAFT-0149) `--yes` must not auto-approve risk-rail commands; `--yes-risky` opt-out (kimi-code P5, warp) — security
 - [ ] curl/wget/nc always ask, never covered by "always"; hint web_fetch (vtcode A) — security
 - [ ] Loop guard catches repeating cycles of length 2–4 (forgecode P2)
 - [ ] Offload any oversized tool result to `.oxgraft/outputs/` with paging hint (deepagents C; extends GRAFT-0060)
