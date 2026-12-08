@@ -51,7 +51,7 @@ sequenceDiagram
 | `tool_call` | `id`, `tool`, `input` | the model asked for a tool |
 | `approval_requested` | `id`, `tool`, `resource`, `risk` | an `ask` decision; `risk` is set when a risk rail fired |
 | `approval_resolved` | `id`, `decision` | `allow`, `deny` or `ask_declined` |
-| `tool_result` | `id`, `ok`, `output` | what the model will see |
+| `tool_result` | `id`, `ok`, `output`, `error_kind` | what the model will see; `error_kind` names why a failed call failed, when known: `no_match`, `ambiguous_match`, `malformed_edit`, `stale_file`, `not_read`, `non_utf8`, `no_change`, `denied`, `unknown_tool`, `loop_guard` (omitted otherwise; more kinds may be added) |
 | `retrying` | `attempt`, `wait_ms`, `message` | a provider error is being retried |
 | `warning` | `message` | anything worth knowing (ignored settings, compaction, repairs) |
 | `files_changed` | `files` | files the run changed, from its checkpoints |

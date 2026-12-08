@@ -12,7 +12,7 @@ use crate::hooks::{Hook, HookEvent, HookResult};
 use oxgraft_protocol::{Event, PROTOCOL_VERSION, Role as EventRole};
 use oxgraft_seams::{
     Action, Block, CompletionRequest, Decision, FileSnapshot, Message, Provider, Role, StopReason, Tool, ToolContext,
-    ToolOutput, ToolSpec, Usage,
+    ToolErrorKind, ToolOutput, ToolSpec, Usage,
 };
 use serde_json::Value;
 
@@ -1088,7 +1088,12 @@ impl<'a> Agent<'a> {
                 };
                 // Known secret values never enter the history or the event stream (GRAFT-0145).
                 let output = ToolOutput { content: self.config.secrets.mask(&output.content), ..output };
-                emit(&Event::ToolResult { id: id.clone(), ok: !output.is_error, output: output.content.clone() });
+                emit(&Event::ToolResult {
+                    id: id.clone(),
+                    ok: !output.is_error,
+                    output: output.content.clone(),
+                    error_kind: output.error_kind.map(|k| k.as_str().to_string()),
+                });
                 if matches!(name.as_str(), "edit" | "write") && !output.is_error {
                     changed_files = true;
                 }
@@ -1346,7 +1351,10 @@ impl<'a> Agent<'a> {
         let Some(tool) = self.tools.iter().find(|t| visible && t.spec(edit).name == name) else {
             let names: Vec<String> =
                 self.specs(state.depth, state.tools.as_deref()).into_iter().map(|s| s.name).collect();
-            return ToolOutput::error(format!("unknown tool `{name}`; available tools: {}", names.join(", ")));
+            return ToolOutput::failed(
+                ToolErrorKind::UnknownTool,
+                format!("unknown tool `{name}`; available tools: {}", names.join(", ")),
+            );
         };
 
         // Loop guard (SPEC-0003 AC2): block a 4th identical consecutive call.
@@ -1354,10 +1362,13 @@ impl<'a> Agent<'a> {
         let repeats = state.recent.iter().rev().take_while(|k| **k == key).count();
         if repeats >= LOOP_LIMIT {
             emit(&Event::Warning { message: format!("blocked repeated `{name}` call (loop guard)") });
-            return ToolOutput::error(format!(
-                "Blocked: you have made this exact `{name}` call {repeats} times in a row with the same input. \
+            return ToolOutput::failed(
+                ToolErrorKind::LoopGuard,
+                format!(
+                    "Blocked: you have made this exact `{name}` call {repeats} times in a row with the same input. \
                  It will not change the result. Try a different approach."
-            ));
+                ),
+            );
         }
         // Repeating cycles too (GRAFT-0151): [A, B] x 3 or [A, B, C] x 3.
         if let Some(period) = repeating_cycle(&state.recent, &key) {
@@ -1366,11 +1377,14 @@ impl<'a> Agent<'a> {
                 state.recent[start..].iter().chain([&key]).map(|(tool, _)| format!("`{tool}`")).collect();
             let steps = steps.join(" -> ");
             emit(&Event::Warning { message: format!("blocked a repeating cycle of calls ({steps}) (loop guard)") });
-            return ToolOutput::error(format!(
-                "Blocked: this call would complete the same cycle of calls ({steps}, with the same \
+            return ToolOutput::failed(
+                ToolErrorKind::LoopGuard,
+                format!(
+                    "Blocked: this call would complete the same cycle of calls ({steps}, with the same \
                  inputs) {CYCLE_REPEATS} times in a row. Repeating it will not change the result. Step back \
                  and try a different approach, or explain what is blocking you."
-            ));
+                ),
+            );
         }
         state.recent.push(key);
         if state.recent.len() > RECENT_CALLS {
@@ -1383,15 +1397,16 @@ impl<'a> Agent<'a> {
                 HookResult::Ok | HookResult::Context(_) => {}
                 HookResult::Feedback(reason) => {
                     emit(&Event::ApprovalResolved { id: id.into(), decision: "deny".into() });
-                    return ToolOutput::error(format!("Blocked by a pre_tool hook: {reason}"));
+                    return ToolOutput::failed(ToolErrorKind::Denied, format!("Blocked by a pre_tool hook: {reason}"));
                 }
                 // Fail closed (GRAFT-0033): a guard that cannot run must not wave the call through.
                 HookResult::Failed(msg) => {
                     emit(&Event::Warning { message: msg.clone() });
                     emit(&Event::ApprovalResolved { id: id.into(), decision: "deny".into() });
-                    return ToolOutput::error(format!(
-                        "Blocked: a pre_tool hook failed ({msg}), so the call was not run."
-                    ));
+                    return ToolOutput::failed(
+                        ToolErrorKind::Denied,
+                        format!("Blocked: a pre_tool hook failed ({msg}), so the call was not run."),
+                    );
                 }
             }
         }
@@ -1411,16 +1426,22 @@ impl<'a> Agent<'a> {
             let current = std::fs::metadata(path).and_then(|m| m.modified()).ok();
             match state.seen.get(path) {
                 None => {
-                    return ToolOutput::error(format!(
-                        "Read `{}` before changing it, so your change is based on its current content.",
-                        input["path"].as_str().unwrap_or("")
-                    ));
+                    return ToolOutput::failed(
+                        ToolErrorKind::NotRead,
+                        format!(
+                            "Read `{}` before changing it, so your change is based on its current content.",
+                            input["path"].as_str().unwrap_or("")
+                        ),
+                    );
                 }
                 Some(seen) if *seen != current => {
-                    return ToolOutput::error(format!(
-                        "`{}` changed on disk since you last read it. Read it again before changing it.",
-                        input["path"].as_str().unwrap_or("")
-                    ));
+                    return ToolOutput::failed(
+                        ToolErrorKind::StaleFile,
+                        format!(
+                            "`{}` changed on disk since you last read it. Read it again before changing it.",
+                            input["path"].as_str().unwrap_or("")
+                        ),
+                    );
                 }
                 Some(_) => {}
             }
@@ -1441,10 +1462,13 @@ impl<'a> Agent<'a> {
             Decision::Deny => {
                 emit(&Event::ApprovalResolved { id: id.into(), decision: "deny".into() });
                 let why = self.toolkit.approval.explain(&action).map(|w| format!(" Reason: {w}.")).unwrap_or_default();
-                return ToolOutput::error(format!(
-                    "Denied by the approval policy: `{name}` on `{}` is not allowed.{why} Choose another approach.",
-                    action.resource
-                ));
+                return ToolOutput::failed(
+                    ToolErrorKind::Denied,
+                    format!(
+                        "Denied by the approval policy: `{name}` on `{}` is not allowed.{why} Choose another approach.",
+                        action.resource
+                    ),
+                );
             }
             Decision::Ask => {
                 emit(&Event::ApprovalRequested {
@@ -1467,24 +1491,31 @@ impl<'a> Agent<'a> {
                     && FileIdentity::of(path) != *before
                 {
                     emit(&Event::ApprovalResolved { id: id.into(), decision: "deny".into() });
-                    return ToolOutput::error(format!(
-                        "`{}` changed on disk while the approval prompt was open, so nothing was written. \
+                    return ToolOutput::failed(
+                        ToolErrorKind::StaleFile,
+                        format!(
+                            "`{}` changed on disk while the approval prompt was open, so nothing was written. \
                          Read it again and make the change against its current content.",
-                        input["path"].as_str().unwrap_or("")
-                    ));
+                            input["path"].as_str().unwrap_or("")
+                        ),
+                    );
                 }
                 match answer {
                     Answer::No => {
                         emit(&Event::ApprovalResolved { id: id.into(), decision: "ask_declined".into() });
-                        return ToolOutput::error(
+                        return ToolOutput::failed(
+                            ToolErrorKind::Denied,
                             "The user declined this action. Do not retry it; choose another approach or explain what you need.",
                         );
                     }
                     Answer::NoWith(feedback) => {
                         emit(&Event::ApprovalResolved { id: id.into(), decision: "ask_declined".into() });
-                        return ToolOutput::error(format!(
-                            "The user declined this action and said: {feedback}\nFollow their guidance; do not retry the same action."
-                        ));
+                        return ToolOutput::failed(
+                            ToolErrorKind::Denied,
+                            format!(
+                                "The user declined this action and said: {feedback}\nFollow their guidance; do not retry the same action."
+                            ),
+                        );
                     }
                     Answer::Always => {
                         state.always.extend(always_keys(name, &action.resource));

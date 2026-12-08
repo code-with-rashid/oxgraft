@@ -49,6 +49,11 @@ pub enum Event {
         id: String,
         ok: bool,
         output: String,
+        /// Why a failed call failed, when known (GRAFT-0153, ADR 0010): `no_match`,
+        /// `ambiguous_match`, `malformed_edit`, `stale_file`, `not_read`, `non_utf8`,
+        /// `no_change`, `denied`, `unknown_tool`, `loop_guard`. Omitted otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<String>,
     },
     /// A request to the model is about to be sent (GRAFT-0080); UIs can show that
     /// the model is working until text or a tool call arrives.
@@ -140,7 +145,8 @@ mod tests {
             Event::StrategySelected { seam: "edit_format".into(), strategy: "search_replace".into() },
             Event::Message { role: Role::Assistant, text: "hello".into() },
             Event::ToolCall { id: "1".into(), tool: "read".into(), input: serde_json::json!({"path": "a.rs"}) },
-            Event::ToolResult { id: "1".into(), ok: true, output: "fn main() {}".into() },
+            Event::ToolResult { id: "1".into(), ok: true, output: "fn main() {}".into(), error_kind: None },
+            Event::ToolResult { id: "3".into(), ok: false, output: "nope".into(), error_kind: Some("no_match".into()) },
             Event::ApprovalRequested {
                 id: "2".into(),
                 tool: "bash".into(),
@@ -174,5 +180,9 @@ mod tests {
         // Lines written before optional fields were added must keep parsing (append-only rule).
         assert_eq!(Event::from_jsonl(r#"{"type":"session_finished","ok":false}"#).unwrap(), Event::finished(false));
         assert!(Event::from_jsonl(r#"{"type":"session_started","protocol":1,"profile":"default"}"#).is_ok());
+        // GRAFT-0153: `error_kind` is optional and omitted when absent.
+        let old = Event::from_jsonl(r#"{"type":"tool_result","id":"1","ok":true,"output":"x"}"#).unwrap();
+        assert_eq!(old, Event::ToolResult { id: "1".into(), ok: true, output: "x".into(), error_kind: None });
+        assert!(!old.to_jsonl().contains("error_kind"));
     }
 }

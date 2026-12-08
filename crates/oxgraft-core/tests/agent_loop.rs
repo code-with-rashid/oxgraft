@@ -148,6 +148,50 @@ fn blocks_repeating_cycles_of_calls() {
     assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("repeating cycle"))));
 }
 
+// GRAFT-0153 (SPEC-0002 AC12): failed tool results carry a typed `error_kind`.
+#[test]
+fn tool_results_carry_error_kinds() {
+    let ws = Ws::new("kinds");
+    std::fs::write(ws.0.join("a.txt"), "a\n").unwrap();
+    let edit = |s: &str| json!({"name": "edit", "input": {"path": "a.txt", "edit": format!("<<<<<<< SEARCH\n{s}\n=======\nb\n>>>>>>> REPLACE")}});
+    let ls = json!({"tool_calls": [{"name": "ls", "input": {}}]});
+    let (_, events, _) = run(
+        &ws,
+        "allow_all",
+        Answer::Yes,
+        json!({"turns": [
+            {"tool_calls": [edit("a")]},
+            {"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}]},
+            {"tool_calls": [edit("zzz")]},
+            // Unknown tools are re-asked privately twice; the third reply fails normally.
+            {"tool_calls": [{"name": "teleport", "input": {}}]},
+            {"tool_calls": [{"name": "teleport", "input": {}}]},
+            {"tool_calls": [{"name": "teleport", "input": {}}]},
+            ls, ls, ls, ls,
+            {"text": "ok"}
+        ]}),
+        20,
+    );
+    let kinds: Vec<Option<String>> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { error_kind, .. } => Some(error_kind.clone()),
+            _ => None,
+        })
+        .collect();
+    let k = |s: &str| Some(s.to_string());
+    assert_eq!(kinds, [k("not_read"), None, k("no_match"), k("unknown_tool"), None, None, None, k("loop_guard")]);
+    // A declined approval is `denied`.
+    let (_, events, _) = run(
+        &ws,
+        "ordered_rules",
+        Answer::No,
+        json!({"turns": [{"tool_calls": [{"name": "bash", "input": {"command": "true"}}]}, {"text": "ok"}]}),
+        5,
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { error_kind: Some(k), .. } if k == "denied")));
+}
+
 // SPEC-0003 AC3, SPEC-0002 AC1
 #[test]
 fn unknown_tools_and_bad_input_become_errors() {

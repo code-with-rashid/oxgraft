@@ -2,7 +2,7 @@
 id: SPEC-0002
 title: Built-in tools
 status: implemented
-grafts: [GRAFT-0003, GRAFT-0004, GRAFT-0005, GRAFT-0047, GRAFT-0050, GRAFT-0053, GRAFT-0055, GRAFT-0060, GRAFT-0061, GRAFT-0073, GRAFT-0086, GRAFT-0092, GRAFT-0104, GRAFT-0105, GRAFT-0109, GRAFT-0110, GRAFT-0112, GRAFT-0113, GRAFT-0114, GRAFT-0141, GRAFT-0142, GRAFT-0143, GRAFT-0152]
+grafts: [GRAFT-0003, GRAFT-0004, GRAFT-0005, GRAFT-0047, GRAFT-0050, GRAFT-0053, GRAFT-0055, GRAFT-0060, GRAFT-0061, GRAFT-0073, GRAFT-0086, GRAFT-0092, GRAFT-0104, GRAFT-0105, GRAFT-0109, GRAFT-0110, GRAFT-0112, GRAFT-0113, GRAFT-0114, GRAFT-0141, GRAFT-0142, GRAFT-0143, GRAFT-0152, GRAFT-0153]
 ---
 
 # SPEC-0002: Built-in tools
@@ -110,3 +110,10 @@ tools beat many overlapping ones) that is safe by default.
   `.oxgraft` or `outputs` is never followed) and the result is a head-and-tail
   preview, lines over 1000 characters clipped, that names the file. `--ephemeral`
   runs write nothing and just truncate.
+- **AC27** A failed tool call whose cause is known reports it in the
+  `tool_result` event's optional `error_kind` (omitted otherwise): `edit`
+  reports `no_match`, `ambiguous_match`, `malformed_edit`, `no_change` and
+  `non_utf8` (also `write`); the loop reports `not_read` and `stale_file`
+  (read-before-edit, changed since read or during the approval prompt),
+  `denied` (deny rule, declined approval, pre_tool hook), `unknown_tool` and
+  `loop_guard` (GRAFT-0153, ADR 0010).

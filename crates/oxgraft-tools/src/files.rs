@@ -1,4 +1,4 @@
-use oxgraft_seams::{Action, EditFormat, Tool, ToolContext, ToolOutput, ToolSpec};
+use oxgraft_seams::{Action, EditFormat, Tool, ToolContext, ToolErrorKind, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
 use crate::util::{display, looks_binary, opt_str, opt_u64, resolve, str_field, truncate};
@@ -234,7 +234,7 @@ impl Tool for Write {
         // Overwriting a non-UTF-8 file with text that carries U+FFFD (what `read` shows
         // for invalid bytes) would destroy the original bytes: refuse (GRAFT-0113).
         if old_bytes.as_deref().is_some_and(|b| before.is_none() && !looks_binary(b)) && content.contains('\u{FFFD}') {
-            return ToolOutput::error(non_utf8(path));
+            return ToolOutput::failed(ToolErrorKind::NonUtf8, non_utf8(path));
         }
         ctx.snapshot(&full);
         if let Some(parent) = full.parent()
@@ -308,7 +308,7 @@ impl Tool for Edit {
             // replaced with U+FFFD on write (GRAFT-0113). A UTF-8 BOM is valid and kept.
             Ok(b) => match String::from_utf8(b) {
                 Ok(text) => text,
-                Err(_) => return ToolOutput::error(non_utf8(path)),
+                Err(_) => return ToolOutput::failed(ToolErrorKind::NonUtf8, non_utf8(path)),
             },
             Err(_) => return ToolOutput::error(format!("`{path}` does not exist; use `write` to create it")),
         };
@@ -322,19 +322,23 @@ impl Tool for Edit {
             let new = try_tool!(str_field(input, "new_string")).replace("\r\n", "\n");
             let all = input.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
             match base.matches(old.as_str()).count() {
-                _ if old.is_empty() => Err("`old_string` is empty".to_string()),
-                0 => whitespace_tolerant_replace(&base, &old, &new)
-                    .ok_or_else(|| format!("`old_string` not found: {:?}", truncate(&old, 200))),
+                _ if old.is_empty() => Err((ToolErrorKind::MalformedEdit, "`old_string` is empty".to_string())),
+                0 => whitespace_tolerant_replace(&base, &old, &new).ok_or_else(|| {
+                    (ToolErrorKind::NoMatch, format!("`old_string` not found: {:?}", truncate(&old, 200)))
+                }),
                 1 => Ok(base.replacen(old.as_str(), &new, 1)),
                 _ if all => Ok(base.replace(old.as_str(), &new)),
-                n => Err(format!("`old_string` matches {n} times; add context to make it unique or set replace_all")),
+                n => Err((
+                    ToolErrorKind::AmbiguousMatch,
+                    format!("`old_string` matches {n} times; add context to make it unique or set replace_all"),
+                )),
             }
         } else {
-            ctx.edit_format.apply(&base, &edit.replace("\r\n", "\n")).map_err(|e| e.to_string())
+            ctx.edit_format.apply(&base, &edit.replace("\r\n", "\n")).map_err(|e| ((&e).into(), e.to_string()))
         };
         let updated = match result {
             Ok(text) => text,
-            Err(e) => {
+            Err((kind, e)) => {
                 let probe = if legacy {
                     input["old_string"].as_str().unwrap_or("")
                 } else if batch {
@@ -343,11 +347,11 @@ impl Tool for Edit {
                     edit
                 };
                 let hint = nearest_lines(&base, probe).map(|h| format!("\n{h}")).unwrap_or_default();
-                return ToolOutput::error(format!("edit failed, `{path}` unchanged: {e}{hint}"));
+                return ToolOutput::failed(kind, format!("edit failed, `{path}` unchanged: {e}{hint}"));
             }
         };
         if updated == base {
-            return ToolOutput::error(format!("edit made no change to `{path}`"));
+            return ToolOutput::failed(ToolErrorKind::NoChange, format!("edit made no change to `{path}`"));
         }
         let updated = if crlf { restore_line_endings(&original, &updated) } else { updated };
         ctx.snapshot(&full);
@@ -510,34 +514,38 @@ fn whitespace_tolerant_replace(base: &str, old: &str, new: &str) -> Option<Strin
 
 /// Apply `[{old_string, new_string}, ...]` to `base`: every `old_string` must occur
 /// exactly once in the original text and the matches must not overlap.
-fn apply_batch(base: &str, edits: &Value) -> Result<String, String> {
+fn apply_batch(base: &str, edits: &Value) -> Result<String, (ToolErrorKind, String)> {
+    use ToolErrorKind::{AmbiguousMatch, MalformedEdit, NoMatch};
     let Some(list) = edits.as_array().filter(|l| !l.is_empty()) else {
-        return Err("`edits` must be a non-empty list of {old_string, new_string}".into());
+        return Err((MalformedEdit, "`edits` must be a non-empty list of {old_string, new_string}".into()));
     };
     let mut spans = Vec::with_capacity(list.len());
     for (i, e) in list.iter().enumerate() {
         let n = i + 1;
         let (Some(old), Some(new)) = (e["old_string"].as_str(), e["new_string"].as_str()) else {
-            return Err(format!("edit {n}: needs string `old_string` and `new_string`"));
+            return Err((MalformedEdit, format!("edit {n}: needs string `old_string` and `new_string`")));
         };
         let old = old.replace("\r\n", "\n");
         if old.is_empty() {
-            return Err(format!("edit {n}: `old_string` is empty"));
+            return Err((MalformedEdit, format!("edit {n}: `old_string` is empty")));
         }
         let Some(start) = base.find(old.as_str()) else {
-            return Err(format!("edit {n}: `old_string` not found: {:?}", truncate(&old, 200)));
+            return Err((NoMatch, format!("edit {n}: `old_string` not found: {:?}", truncate(&old, 200))));
         };
         // Look again from the next character, so overlapping repeats (`aa` in `aaa`) count.
         let next = start + base[start..].chars().next().map_or(1, char::len_utf8);
         if base[next..].contains(old.as_str()) {
-            return Err(format!("edit {n}: `old_string` matches more than once; add context to make it unique"));
+            return Err((
+                AmbiguousMatch,
+                format!("edit {n}: `old_string` matches more than once; add context to make it unique"),
+            ));
         }
         spans.push((start, start + old.len(), new.replace("\r\n", "\n"), n));
     }
     spans.sort_by_key(|s| s.0);
     for pair in spans.windows(2) {
         if pair[1].0 < pair[0].1 {
-            return Err(format!("edits {} and {} overlap; merge them into one", pair[0].3, pair[1].3));
+            return Err((MalformedEdit, format!("edits {} and {} overlap; merge them into one", pair[0].3, pair[1].3)));
         }
     }
     let mut out = String::with_capacity(base.len());
@@ -803,6 +811,35 @@ mod tests {
         let edit = "<<<<<<< SEARCH\nb\n=======\nc\n>>>>>>> REPLACE";
         assert!(!f.run(&Edit, json!({"path": "w.txt", "edit": edit})).is_error);
         assert_eq!(f.read("w.txt"), "a\r\nc\r\n");
+    }
+
+    // GRAFT-0153: edit failures carry a typed kind, whatever the edit shape.
+    #[test]
+    fn edit_failures_have_kinds() {
+        use ToolErrorKind::*;
+        let f = Fixture::new("kinds");
+        f.file("k.txt", "a\nb\nb\n");
+        std::fs::write(f.dir.join("l.txt"), b"caf\xe9\n").unwrap();
+        let sr = |s: &str, r: &str| format!("<<<<<<< SEARCH\n{s}\n=======\n{r}\n>>>>>>> REPLACE");
+        for (input, kind) in [
+            (json!({"path": "k.txt", "edit": sr("zzz", "y")}), NoMatch),
+            (json!({"path": "k.txt", "edit": sr("b", "y")}), AmbiguousMatch),
+            (json!({"path": "k.txt", "edit": "not an edit"}), MalformedEdit),
+            (json!({"path": "k.txt", "edit": sr("a", "a")}), NoChange),
+            (json!({"path": "k.txt", "old_string": "zzz", "new_string": "y"}), NoMatch),
+            (json!({"path": "k.txt", "old_string": "b", "new_string": "y"}), AmbiguousMatch),
+            (json!({"path": "k.txt", "old_string": "", "new_string": "y"}), MalformedEdit),
+            (json!({"path": "k.txt", "edits": [{"old_string": "zzz", "new_string": "y"}]}), NoMatch),
+            (json!({"path": "k.txt", "edits": [{"old_string": "b", "new_string": "y"}]}), AmbiguousMatch),
+            (json!({"path": "k.txt", "edits": []}), MalformedEdit),
+            (json!({"path": "l.txt", "old_string": "x", "new_string": "y"}), NonUtf8),
+        ] {
+            let out = f.run(&Edit, input.clone());
+            assert!(out.is_error && out.error_kind == Some(kind), "{input}: {out:?}");
+        }
+        let out = f.run(&Write, json!({"path": "l.txt", "content": "caf\u{FFFD}\n"}));
+        assert_eq!(out.error_kind, Some(NonUtf8));
+        assert_eq!(f.run(&Edit, json!({"path": "k.txt", "old_string": "a", "new_string": "c"})).error_kind, None);
     }
 
     // GRAFT-0113: files that aren't valid UTF-8 are refused, not rewritten lossily.

@@ -13,15 +13,94 @@ use crate::{Action, EditFormat, Sandbox};
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    /// Why the call failed, when the failure has a known kind (ADR 0010). Not
+    /// shown to the model; reported in the `tool_result` event.
+    pub error_kind: Option<ToolErrorKind>,
 }
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: false }
+        Self { content: content.into(), is_error: false, error_kind: None }
     }
 
     pub fn error(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: true }
+        Self { content: content.into(), is_error: true, error_kind: None }
+    }
+
+    /// An error result of a known kind.
+    pub fn failed(kind: ToolErrorKind, content: impl Into<String>) -> Self {
+        Self { content: content.into(), is_error: true, error_kind: Some(kind) }
+    }
+}
+
+/// Typed reasons a tool call failed (ADR 0010, GRAFT-0153), so clients and evals
+/// can count failure modes without parsing messages. New kinds may be added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ToolErrorKind {
+    /// The text to replace was not found.
+    NoMatch,
+    /// The text to replace matched more than once.
+    AmbiguousMatch,
+    /// The edit itself could not be parsed or was incomplete.
+    MalformedEdit,
+    /// The file changed since the model last read it (or while the prompt was open).
+    StaleFile,
+    /// The file was not read before an edit or overwrite.
+    NotRead,
+    /// The file is not valid UTF-8, so it was not edited.
+    NonUtf8,
+    /// The edit would leave the file as it is.
+    NoChange,
+    /// An approval rule, the user, or a pre_tool hook refused the call.
+    Denied,
+    /// The model called a tool that does not exist (or is not offered here).
+    UnknownTool,
+    /// The loop guard blocked a repeated call or cycle.
+    LoopGuard,
+}
+
+impl ToolErrorKind {
+    /// The protocol name (`snake_case`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMatch => "no_match",
+            Self::AmbiguousMatch => "ambiguous_match",
+            Self::MalformedEdit => "malformed_edit",
+            Self::StaleFile => "stale_file",
+            Self::NotRead => "not_read",
+            Self::NonUtf8 => "non_utf8",
+            Self::NoChange => "no_change",
+            Self::Denied => "denied",
+            Self::UnknownTool => "unknown_tool",
+            Self::LoopGuard => "loop_guard",
+        }
+    }
+}
+
+impl From<&crate::EditError> for ToolErrorKind {
+    fn from(e: &crate::EditError) -> Self {
+        match e {
+            crate::EditError::NotFound(_) => Self::NoMatch,
+            crate::EditError::Ambiguous(_) => Self::AmbiguousMatch,
+            crate::EditError::Malformed(_) => Self::MalformedEdit,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // GRAFT-0153: kinds map from edit errors and have stable protocol names.
+    #[test]
+    fn error_kinds_have_protocol_names() {
+        assert_eq!(ToolErrorKind::from(&crate::EditError::NotFound("x".into())).as_str(), "no_match");
+        assert_eq!(ToolErrorKind::from(&crate::EditError::Ambiguous(2)).as_str(), "ambiguous_match");
+        assert_eq!(ToolErrorKind::from(&crate::EditError::Malformed("x".into())).as_str(), "malformed_edit");
+        let out = ToolOutput::failed(ToolErrorKind::NoChange, "same");
+        assert!(out.is_error && out.error_kind == Some(ToolErrorKind::NoChange));
+        assert_eq!(ToolOutput::error("x").error_kind, None);
     }
 }
 
