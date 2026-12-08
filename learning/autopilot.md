@@ -50,7 +50,22 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (212) trust fingerprint: profile-by-path not covered, corrupt store re-trusts, worktree checked against parent
   - [x] (213) raised max_tokens can 400 and fail the run
   - [x] (214) compaction accepts a reply with a tool call as the summary
-- [ ] Independent review of iterations 200+ once they land (fresh reviewer)
+- [x] Independent review of iterations 200–221: 4 serious, 4 correctness, 7 minor findings (fixes in flight as iterations 228–241):
+  - [ ] (228) renaming `.github` escapes the read-only `.github/workflows` (bwrap and Seatbelt)
+  - [ ] (229) another Oxgraft process can remove a placeholder a running sandbox relies on
+  - [ ] (230) bash spill files: no total cap; pruning can unlink files still being written
+  - [ ] (231) network rail misses fetchers after a leading redirect or inside a function body
+  - [ ] (232) deny rules bypassed by process substitution, leading redirects, functions and `case` arms
+  - [ ] (233) PowerShell network rail misses backslash paths
+  - [ ] (234) commit signing set in an included git config file is turned off
+  - [ ] (235) Gemini's ordinary 429 ("quota … billing") fails fast instead of retrying
+  - [ ] (236) trust-store stale-lock takeover race
+  - [ ] (237) huge `Retry-After` year overflows
+  - [ ] (238) offloaded web/MCP output loses its untrusted fence
+  - [ ] (239) graft-results frontmatter cuts quoted `#`
+  - [ ] (240) cycle loop guard blocks `sleep` + `bash_output` polling
+  - [ ] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
+- [ ] Independent review of iterations 222+ once they land (fresh reviewer)
 
 ### Evidence (M4)
 - [x] Offline evaluation runner: task suite + `oxgraft run --json` driver that
@@ -84,7 +99,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0155) lean-context refinement: protect the last 2 whole tool batches, keep inputs ≤1 KiB (vtcode B; GRAFT-0111)
 - [ ] `recall` tool over pre-compaction history + anchor index in summaries (hermes A; needs evaluation)
 - [x] (GRAFT-0159) Deterministic trace compaction as a profile and as fallback when the summary fails (forgecode P1; ADR 0012; needs long real-model evals)
-- [ ] `run --rubric FILE` finish-time grader (deepagents A; the open "model-based verifier")
+- [x] (GRAFT-0163) `run --rubric FILE` finish-time grader (deepagents A; the open "model-based verifier")
 - [x] (GRAFT-0164) `oxgraft approvals suggest` from approval history, rails excluded (hermes C)
 - [ ] Verify-from-clean-state prompt block when no verify_command (deepagents B; A/B first)
 - [x] (GRAFT-0162) verify_gate after K unverified mutations (vtcode C; opt-in `verify_gate = K`)
