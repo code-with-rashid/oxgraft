@@ -52,7 +52,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] (in flight, GRAFT-0143) Windows Git Bash: pass long commands via an env var (pi P2)
 - [ ] (in flight, GRAFT-0141) Shell timeout moves the command to the background instead of killing it (opencode; update GRAFT-0104)
 - [ ] (in flight, GRAFT-0142) Tell the agent when a background command finishes (crush; update GRAFT-0104)
-- [ ] Bind write approvals to the file identity seen at approval time (kilocode)
+- [x] (GRAFT-0148) Bind write approvals to the file identity seen at approval time (kilocode)
 - [x] (GRAFT-0147) Tell the model what the sandbox allows (codex C5)
 - [ ] (in flight, GRAFT-0140) Tell the model when the approval mode changes (qwen-code; update GRAFT-0077)
 - [ ] Live AGENTS.md changes appended as instruction updates (opencode; update GRAFT-0037)

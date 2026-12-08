@@ -1241,3 +1241,70 @@ fn the_prompt_describes_the_sandbox_only_when_there_is_one() {
     assert!(with.contains("`git commit` from bash fails"), "{with}");
     assert!(!prompt(&open).contains("Sandbox:"), "no note without a sandbox");
 }
+
+/// Says yes, but first changes files on disk as if another process did while
+/// the prompt was open.
+struct Meddling(Vec<(std::path::PathBuf, &'static str)>);
+
+impl oxgraft_core::Approver for Meddling {
+    fn approve(&self, _tool: &str, _action: &oxgraft_seams::Action, _input: &serde_json::Value) -> Answer {
+        for (path, text) in &self.0 {
+            std::fs::write(path, text).unwrap();
+        }
+        Answer::Yes
+    }
+}
+
+// GRAFT-0148 (SPEC-0006 AC12): an approval covers the file as it was when the
+// prompt opened.
+#[test]
+fn files_changed_during_the_approval_prompt_are_not_written() {
+    let ws = Ws::new("approval-identity");
+    std::fs::write(ws.0.join("a.txt"), "one\n").unwrap();
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}]},
+        {"tool_calls": [
+            {"name": "write", "input": {"path": "a.txt", "content": "mine\n"}},
+            {"name": "write", "input": {"path": "new.txt", "content": "mine\n"}}
+        ]},
+        {"text": "done"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("ordered_rules");
+    let approver = Meddling(vec![(ws.0.join("a.txt"), "two\n"), (ws.0.join("new.txt"), "theirs\n")]);
+    let mut agent =
+        Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, AgentConfig::new("mock", ws.0.clone()));
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done);
+    let results = tool_results(&events);
+    assert!(!results[1].0 && results[1].1.contains("changed on disk while the approval prompt was open"), "{results:?}");
+    assert!(!results[2].0, "a file that appeared during the prompt is not overwritten: {results:?}");
+    assert_eq!(std::fs::read_to_string(ws.0.join("a.txt")).unwrap(), "two\n");
+    assert_eq!(std::fs::read_to_string(ws.0.join("new.txt")).unwrap(), "theirs\n");
+}
+
+#[test]
+fn unchanged_files_are_written_after_approval() {
+    let ws = Ws::new("approval-identity-ok");
+    std::fs::write(ws.0.join("a.txt"), "one\n").unwrap();
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}]},
+        {"tool_calls": [{"name": "write", "input": {"path": "a.txt", "content": "mine\n"}}]},
+        {"text": "done"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("ordered_rules");
+    let approver = Meddling(vec![]);
+    let mut agent =
+        Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, AgentConfig::new("mock", ws.0.clone()));
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let outcome = agent.run(&mut session, "task", &mut |_| {});
+    assert_eq!(outcome.status, Status::Done);
+    assert_eq!(std::fs::read_to_string(ws.0.join("a.txt")).unwrap(), "mine\n");
+}

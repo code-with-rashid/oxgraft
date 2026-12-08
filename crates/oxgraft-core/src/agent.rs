@@ -404,6 +404,35 @@ fn sandbox_note(sandbox: &dyn oxgraft_seams::Sandbox) -> Option<String> {
     ))
 }
 
+/// What a file path pointed at when an approval prompt opened (GRAFT-0148): where
+/// it resolves, whether it is a symlink, its size, modification time and (up to
+/// 8 MiB) its bytes, so a same-size rewrite within one mtime tick is still seen.
+#[derive(Debug, PartialEq, Eq)]
+struct FileIdentity {
+    resolved: Option<PathBuf>,
+    symlink: bool,
+    meta: Option<(u64, Option<std::time::SystemTime>)>,
+    content: Option<Vec<u8>>,
+}
+
+impl FileIdentity {
+    const MAX_CONTENT: u64 = 8 * 1024 * 1024;
+
+    fn of(path: &std::path::Path) -> Self {
+        let meta = std::fs::metadata(path).ok();
+        let content = meta
+            .as_ref()
+            .filter(|m| m.is_file() && m.len() <= Self::MAX_CONTENT)
+            .and_then(|_| std::fs::read(path).ok());
+        Self {
+            resolved: path.canonicalize().ok(),
+            symlink: std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()),
+            meta: meta.map(|m| (m.len(), m.modified().ok())),
+            content,
+        }
+    }
+}
+
 /// Tools a subagent may use: read-only, so its work never needs undo.
 const SUBAGENT_TOOLS: &[&str] = &["read", "ls", "glob", "grep", "map", "skill"];
 
@@ -1339,7 +1368,26 @@ impl<'a> Agent<'a> {
                     resource: action.resource.clone(),
                     risk: fresh.clone(),
                 });
-                match self.approver.approve(name, &action, input) {
+                // Bind the approval to what the user was shown (GRAFT-0148, after Kilo Code):
+                // a file that appears, disappears, is replaced or is re-pointed by a
+                // symlink while the prompt is open is not written.
+                let target = file.as_ref().filter(|_| matches!(name, "edit" | "write")).and_then(|_| {
+                    input.get("path").and_then(Value::as_str).map(|p| self.config.workspace.join(p))
+                });
+                let before = target.as_deref().map(FileIdentity::of);
+                let answer = self.approver.approve(name, &action, input);
+                if let (Some(path), Some(before)) = (&target, &before)
+                    && !matches!(answer, Answer::No | Answer::NoWith(_))
+                    && FileIdentity::of(path) != *before
+                {
+                    emit(&Event::ApprovalResolved { id: id.into(), decision: "deny".into() });
+                    return ToolOutput::error(format!(
+                        "`{}` changed on disk while the approval prompt was open, so nothing was written. \
+                         Read it again and make the change against its current content.",
+                        input["path"].as_str().unwrap_or("")
+                    ));
+                }
+                match answer {
                     Answer::No => {
                         emit(&Event::ApprovalResolved { id: id.into(), decision: "ask_declined".into() });
                         return ToolOutput::error(

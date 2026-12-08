@@ -2,7 +2,7 @@
 id: SPEC-0006
 title: Sandbox, interrupts, budgets, compaction
 status: implemented
-grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134]
+grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076, GRAFT-0094, GRAFT-0133, GRAFT-0134, GRAFT-0148]
 ---
 
 # SPEC-0006: Safety and long sessions
@@ -49,3 +49,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   not owned by root or is group- or world-writable. If no trusted `bwrap` is
   found, commands are refused as when it is missing, naming the skipped paths.
   `doctor` shows the sandbox program in use.
+- **AC12** An approval covers the file as it was when the prompt opened: if an
+  `edit` or `write` target appears, disappears, changes, or is re-pointed by a
+  symlink while the prompt is open, nothing is written and the model is told
+  to read it again.
