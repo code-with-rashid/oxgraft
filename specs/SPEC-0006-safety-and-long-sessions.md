@@ -103,3 +103,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   than N tokens triggers compaction even when 80% of the context window is
   further away; the earlier of the two points wins, and the thrash breaker
   and all other compaction behaviour are unchanged.
+- **AC30** Under `workspace_write`, a directory between a writable root and a
+  protected path below it (`.github` for `.github/workflows`, or the
+  directories above the target of a symlinked protected path) can't be
+  renamed, removed or replaced by a sandboxed command, so the protected path
+  can't be carried away and re-created writable. Files inside it stay
+  writable. On macOS a missing such directory can't be created either.

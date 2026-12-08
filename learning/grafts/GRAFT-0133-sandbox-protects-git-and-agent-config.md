@@ -108,6 +108,28 @@ without `.git` now fails (the empty `.git` is read-only), as the prompt note
 already says. A protected path that is a symlink is protected at its target,
 but the link itself can still be replaced (pre-existing).
 
+Review fix (iteration 228, review S1): `rename()` refuses only a mount point,
+so `mv .github x && mkdir -p .github/workflows && echo … >
+.github/workflows/evil.yml` escaped the read-only `.github/workflows` (verified
+with `unshare -m`). Now every directory between a writable root and a protected
+path below it (`protected_ancestors`: `.github`, and the directories above the
+target of a symlinked protected path) is protected too. bwrap binds each onto
+itself, still writable, after the writable binds and before the read-only
+mounts: a mount point can't be renamed, removed or renamed over (EBUSY), and
+the files in it stay writable. Checked with `unshare -m` on Linux 6.18 using
+the same mounts: `mv .github x`, `rmdir .github` and `mv -T d .github` fail,
+while `.github/other.yml` and `.github/ISSUE/` can be created. Seatbelt adds a
+`(literal ".../.github")` deny: that entry can't be renamed, removed or
+created, while paths inside an existing `.github` stay writable. A missing
+`.github` therefore can't be created on macOS (on Linux the placeholder exists
+already), which also fixes the macOS failure of
+`git_metadata_is_read_only_in_the_sandbox_when_available` (`mkdir -p
+.github/workflows/x` created the missing `.github`). Seatbelt was not run here:
+the profile is unit-tested and reasoned from its path rules. Residual: an
+ancestor above a *nested* writable root inside the workspace (a `writable`
+entry under the workspace) is not protected; a symlinked protected path's link
+can still be replaced (as before).
+
 ## Decision
 
 Pending maintainer review.

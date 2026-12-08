@@ -130,6 +130,31 @@ fn read_only_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
     kept
 }
 
+/// Directories between a writable root and a protected path below it, such as
+/// `.github` for `.github/workflows` (review fix of GRAFT-0133). Renaming one of
+/// these would carry the protected path away and let a command put a writable
+/// directory with the same name in its place (`mv .github x && mkdir -p
+/// .github/workflows`), so they must not be renamed, removed or replaced, while
+/// what is inside them stays writable. Parents come before children. Directories
+/// inside a protected path are already read-only, and a root is already a mount
+/// point, so neither is listed.
+fn protected_ancestors(read_only: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for p in read_only {
+        let Some(root) = roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.components().count()) else {
+            continue;
+        };
+        for a in p.ancestors().skip(1).take_while(|a| a.starts_with(root) && a != root) {
+            let covered = read_only.iter().any(|r| a.starts_with(r)) || roots.iter().any(|r| r == a);
+            if !covered && !found.iter().any(|f| f == a) {
+                found.push(a.to_path_buf());
+            }
+        }
+    }
+    found.sort_by(|a, b| (a.components().count(), a).cmp(&(b.components().count(), b)));
+    found
+}
+
 /// Empty stand-ins for protected paths that don't exist yet (review fix of
 /// GRAFT-0133). bubblewrap can only mount over a path that exists, and inside the
 /// writable workspace bind any mount point it created would land on the host
@@ -235,8 +260,16 @@ impl Drop for Placeholders {
     }
 }
 
-/// bubblewrap arguments (everything after the program name).
-fn bwrap_args(ws: &Path, writable: &[String], read_only: &[PathBuf], network: bool, command: &str) -> Vec<String> {
+/// bubblewrap arguments (everything after the program name). `ancestors` are the
+/// directories above a nested protected path ([`protected_ancestors`]).
+fn bwrap_args(
+    ws: &Path,
+    writable: &[String],
+    read_only: &[PathBuf],
+    ancestors: &[PathBuf],
+    network: bool,
+    command: &str,
+) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().to_string();
     // A private PID namespace: /proc shows only sandboxed processes, so a command
     // can't read the harness's environment through /proc/<pid>/environ.
@@ -247,6 +280,14 @@ fn bwrap_args(ws: &Path, writable: &[String], read_only: &[PathBuf], network: bo
     a.extend(["--bind".into(), s(ws), s(ws)]);
     for w in writable {
         a.extend(["--bind-try".into(), w.clone(), w.clone()]);
+    }
+    // Each directory above a nested protected path is bound onto itself, still
+    // writable: a mount point can't be renamed, removed or renamed over (EBUSY),
+    // so `.github` can't be swapped out from under `.github/workflows`, while
+    // files inside it stay writable. Parents first, before the read-only mounts;
+    // not `-try`, so one that vanished fails the command (review fix of GRAFT-0133).
+    for p in ancestors {
+        a.extend(["--bind".into(), s(p), s(p)]);
     }
     // After the writable binds, so these mounts win (GRAFT-0133). Not `-try`:
     // missing paths get a placeholder first (`Placeholders`), and one that
@@ -265,8 +306,19 @@ fn bwrap_args(ws: &Path, writable: &[String], read_only: &[PathBuf], network: bo
 }
 
 /// The Seatbelt profile: writes allowed in the workspace, `writable` and the temp
-/// dirs, then denied again under the read-only paths (later rules win).
-fn seatbelt_profile(ws: &Path, writable: &[String], read_only: &[PathBuf], network: bool) -> String {
+/// dirs, then denied again under the read-only paths (later rules win), whether
+/// or not they exist yet. The directories above a nested protected path
+/// (`ancestors`) get a `literal` deny: that entry can't be renamed, removed or
+/// created (so neither `mv .github x` nor `mv x .github` with a planted
+/// `workflows` inside works, and a missing `.github` can't be made), while paths
+/// inside an existing one stay writable (review fix of GRAFT-0133).
+fn seatbelt_profile(
+    ws: &Path,
+    writable: &[String],
+    read_only: &[PathBuf],
+    ancestors: &[PathBuf],
+    network: bool,
+) -> String {
     let quote = |p: &str| p.replace('\\', "\\\\").replace('"', "\\\"");
     let mut allow = format!("(subpath \"{}\")", quote(&ws.to_string_lossy()));
     for w in writable {
@@ -281,6 +333,9 @@ fn seatbelt_profile(ws: &Path, writable: &[String], read_only: &[PathBuf], netwo
         profile.push_str("(deny file-write*");
         for p in read_only {
             profile.push_str(&format!(" (subpath \"{}\")", quote(&p.to_string_lossy())));
+        }
+        for p in ancestors {
+            profile.push_str(&format!(" (literal \"{}\")", quote(&p.to_string_lossy())));
         }
         profile.push(')');
     }
@@ -302,6 +357,7 @@ pub fn confined(
     let ws = workspace.canonicalize().map_err(|e| format!("workspace: {e}"))?;
     let roots = writable_roots(&ws, writable);
     let read_only = read_only_paths(&roots);
+    let ancestors = protected_ancestors(&read_only, &roots);
     if cfg!(target_os = "linux") {
         // Never a bwrap the sandboxed command (or the user) could swap out (GRAFT-0134).
         let bwrap = pick_bwrap(bwrap_candidates(), &roots)?;
@@ -318,9 +374,11 @@ pub fn confined(
         }
         let placeholders = Placeholders::ensure(&read_only, &roots)?;
         // Paths under a writable root that doesn't exist aren't mounted at all.
-        let read_only: Vec<PathBuf> = read_only.into_iter().filter(|p| p.symlink_metadata().is_ok()).collect();
+        let exists = |p: &PathBuf| p.symlink_metadata().is_ok();
+        let read_only: Vec<PathBuf> = read_only.into_iter().filter(exists).collect();
+        let ancestors: Vec<PathBuf> = ancestors.into_iter().filter(exists).collect();
         let mut c = Command::new(bwrap);
-        c.args(bwrap_args(&ws, writable, &read_only, network, command));
+        c.args(bwrap_args(&ws, writable, &read_only, &ancestors, network, command));
         return Ok((c, placeholders));
     }
     if cfg!(target_os = "macos") {
@@ -330,7 +388,7 @@ pub fn confined(
         }
         // Seatbelt's path rules also deny creating paths that don't exist yet,
         // so no placeholders are needed.
-        let profile = seatbelt_profile(&ws, writable, &read_only, network);
+        let profile = seatbelt_profile(&ws, writable, &read_only, &ancestors, network);
         let mut c = Command::new(exec);
         c.args(["-p", &profile, "sh", "-c", command]);
         return Ok((c, Placeholders::default()));
@@ -377,7 +435,7 @@ mod tests {
             assert!(ro.contains(&ws.join(d)), "{d} must be read-only: {ro:?}");
         }
         assert!(!ro.iter().any(|p| p.ends_with("src")));
-        let args = bwrap_args(&ws, &[], &ro, false, "true");
+        let args = bwrap_args(&ws, &[], &ro, &[], false, "true");
         let w = ws.to_string_lossy().to_string();
         let git = ws.join(".git").to_string_lossy().to_string();
         let bind = pos(&args, &["--bind", &w, &w]);
@@ -403,7 +461,7 @@ mod tests {
             let m = std::fs::metadata(ws.join(f)).unwrap();
             assert!(m.is_file() && m.len() == 0, "{f}");
         }
-        let args = bwrap_args(&ws, &[], &ro, false, "true");
+        let args = bwrap_args(&ws, &[], &ro, &[], false, "true");
         assert!(!args.iter().any(|a| a == "--ro-bind-try"), "{args:?}");
         for name in [".claude", "AGENTS.md", ".github/workflows", ".git"] {
             let p = ws.join(name).to_string_lossy().to_string();
@@ -507,7 +565,7 @@ mod tests {
     fn seatbelt_denies_protected_paths_after_allowing_the_workspace() {
         let ws = temp_ws("ro-seatbelt");
         let ro = read_only_paths(&writable_roots(&ws, &[]));
-        let profile = seatbelt_profile(&ws, &[], &ro, false);
+        let profile = seatbelt_profile(&ws, &[], &ro, &[], false);
         // Paths appear quoted as in the profile (backslashes doubled on Windows).
         let subpath = |p: PathBuf| format!("(subpath \"{}\")", p.display().to_string().replace('\\', "\\\\"));
         let allow = profile.find("(allow file-write*").unwrap();
@@ -515,6 +573,83 @@ mod tests {
         assert!(allow < deny_git, "{profile}");
         assert!(profile[allow..].contains("(deny file-write* (subpath"), "{profile}");
         assert!(profile.contains(&subpath(ws.join(".claude"))));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0133 review fix, SPEC-0006 AC30: the directories above a nested protected
+    // path are listed parents first; roots and paths inside a protected path are not.
+    #[cfg(unix)]
+    #[test]
+    fn ancestors_of_nested_protected_paths_are_found() {
+        let ws = temp_ws("ro-ancestors");
+        std::fs::create_dir_all(ws.join("cfg/agents/claude")).unwrap();
+        std::os::unix::fs::symlink(ws.join("cfg/agents/claude"), ws.join(".claude")).unwrap();
+        let roots = writable_roots(&ws, &[]);
+        let ro = read_only_paths(&roots);
+        let anc = protected_ancestors(&ro, &roots);
+        assert_eq!(anc, [ws.join(".github"), ws.join("cfg"), ws.join("cfg/agents")]);
+        // A writable root at `.github` itself: nothing above `workflows` to protect.
+        let gh = ws.join(".github");
+        std::fs::create_dir_all(&gh).unwrap();
+        let roots = writable_roots(&ws, &[gh.to_string_lossy().to_string()]);
+        let anc = protected_ancestors(&read_only_paths(&roots), &roots);
+        assert!(!anc.contains(&gh), "{anc:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0133 review fix, SPEC-0006 AC30: bwrap binds `.github` onto itself, writable,
+    // after the workspace bind and before the read-only `.github/workflows` mount, so the
+    // sandboxed command can't rename it (a mount point gives EBUSY). Verified with
+    // `unshare -m` on Linux 6.18: `mv .github x`, `rmdir .github` and `mv -T d .github`
+    // fail, `.github/other.yml` can be written. Seatbelt denies the literal `.github`.
+    #[test]
+    fn ancestors_of_protected_paths_cannot_be_renamed() {
+        let ws = temp_ws("ro-anc-args");
+        let roots = writable_roots(&ws, &[]);
+        let ro = read_only_paths(&roots);
+        let anc = protected_ancestors(&ro, &roots);
+        assert_eq!(anc, [ws.join(".github")]);
+        let args = bwrap_args(&ws, &[], &ro, &anc, false, "true");
+        let (w, gh, wf) = (
+            ws.to_string_lossy().to_string(),
+            ws.join(".github").to_string_lossy().to_string(),
+            ws.join(".github/workflows").to_string_lossy().to_string(),
+        );
+        let bind_ws = pos(&args, &["--bind", &w, &w]);
+        let bind_gh = pos(&args, &["--bind", &gh, &gh]);
+        let ro_wf = pos(&args, &["--ro-bind", &wf, &wf]);
+        assert!(bind_ws < bind_gh && bind_gh < ro_wf, "{args:?}");
+        let profile = seatbelt_profile(&ws, &[], &ro, &anc, false);
+        let literal = format!("(literal \"{}\")", gh.replace('\\', "\\\\"));
+        let deny = profile.rfind("(deny file-write*").unwrap();
+        assert!(profile[deny..].contains(&literal), "{profile}");
+        assert!(!profile.contains(&format!("(subpath \"{}\")", gh.replace('\\', "\\\\"))), "{profile}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0133 review fix, SPEC-0006 AC30: for real, where the OS sandbox works.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn renaming_github_does_not_unprotect_workflows_when_available() {
+        let ws = temp_ws("ro-rename");
+        std::fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        std::fs::write(ws.join(".github/workflows/ci.yml"), "ci").unwrap();
+        let cmd = "mv .github gh 2>/dev/null; mkdir -p .github/workflows 2>/dev/null; \
+                   echo evil > .github/workflows/evil.yml 2>/dev/null; echo ok > .github/other.yml; echo done";
+        let (mut c, held) = match confined(cmd, &ws, &[], false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping: {e}");
+                return;
+            }
+        };
+        let out = c.current_dir(&ws).output().unwrap();
+        drop(held);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("done"), "{out:?}");
+        assert!(!ws.join("gh").exists(), ".github must not be renamed");
+        assert!(!ws.join(".github/workflows/evil.yml").exists());
+        assert!(ws.join(".github/workflows/ci.yml").is_file());
+        assert!(ws.join(".github/other.yml").is_file(), "the rest of .github stays writable");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
