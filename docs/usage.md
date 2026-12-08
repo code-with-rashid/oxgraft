@@ -533,6 +533,13 @@ hides secrets from the command's own environment; on Linux, a command could
 still read Oxgraft's environment through `/proc` unless it runs in the
 `sandboxed` profile (which gets its own process namespace).
 
+`verify_command`, `--until` and a `!command` in chat stop whatever they
+started when they end: on Linux and macOS they run in their own process group,
+which is killed when the check exits, times out or is interrupted with Ctrl-C,
+so a `npm run dev &` in a check does not keep running. On Windows the process
+tree is ended only at a timeout or interrupt; a process the check left running
+after it exited normally keeps running there.
+
 ## Project instructions and skills
 
 Oxgraft reads `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and

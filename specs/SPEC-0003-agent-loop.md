@@ -335,3 +335,16 @@ trips. Every step is an event on the protocol stream.
   100 &`) cannot stall the run. A check whose output is still held open then
   fails (fail closed), with what was read and a note saying the output was cut
   off.
+- **AC102** (review fix 355, amends AC101) On Unix a check Oxgraft runs
+  itself (`verify_command`, `oxgraft run --until`, a `!command` in chat) runs
+  in its own process group, and the whole group is killed when the check
+  times out or is interrupted, and after it exits (once its output was read
+  as AC101 says), so a process it started in the background (`npm run dev &`)
+  never outlives it and a verify loop leaks nothing. On Windows the process
+  tree is ended with `taskkill /T` at a timeout or interrupt, while the shell
+  still runs; a process left running after a normal exit is not stopped there.
+- **AC103** (review fix 355) As the check's own group no longer gets the
+  terminal's Ctrl-C, the run's interrupt flag is polled (every 100 ms): an
+  interrupt stops the check and its group promptly and the check fails as
+  interrupted. A second Ctrl-C, which exits Oxgraft, stops the running checks'
+  groups first.

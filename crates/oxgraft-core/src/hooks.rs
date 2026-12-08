@@ -26,6 +26,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -339,7 +340,21 @@ pub fn secret_env_names() -> Vec<String> {
 /// Run a check command. `scrub` hides secret-looking environment variables: use
 /// it whenever the command runs code the model may have written (verify_command,
 /// `--until`), not for the user's own commands.
-pub fn run_check(shell: &Shell, command: &str, workspace: &Path, timeout_secs: u64, scrub: bool) -> (bool, String) {
+///
+/// On Unix the check runs in its own process group, and the whole group is
+/// stopped when the check ends, times out or `cancel` is set, so a command it
+/// left in the background (`npm run dev &`) does not outlive it; on Windows
+/// the process tree is ended with `taskkill /T` at a timeout or cancel, while
+/// the shell still runs (review fix 355, SPEC-0003 AC102-AC103). Its own
+/// group no longer gets the terminal's Ctrl-C, so `cancel` is polled instead.
+pub fn run_check(
+    shell: &Shell,
+    command: &str,
+    workspace: &Path,
+    timeout_secs: u64,
+    scrub: bool,
+    cancel: &AtomicBool,
+) -> (bool, String) {
     let mut cmd = shell.command(command);
     if scrub {
         for name in secret_env_names() {
@@ -347,23 +362,47 @@ pub fn run_check(shell: &Shell, command: &str, workspace: &Path, timeout_secs: u
         }
     }
     cmd.current_dir(workspace).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return (false, format!("could not start `{command}`: {e}")),
     };
+    let pid = child.id();
+    track_check(pid, true);
     let started = Instant::now();
     let out_pipe = PipeReader::spawn(child.stdout.take());
     let err_pipe = PipeReader::spawn(child.stderr.take());
     let timeout = Duration::from_secs(timeout_secs.max(1));
-    let ok = match child.wait_timeout(timeout) {
-        Ok(Some(status)) => status.success(),
-        Ok(None) => {
+    // Wait in short slices so an interrupt stops the check promptly.
+    let waited = loop {
+        match child.wait_timeout(CANCEL_POLL) {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if cancel.load(Ordering::SeqCst) => break Err(format!("`{command}` was interrupted")),
+            Ok(None) if started.elapsed() >= timeout => {
+                break Err(format!("`{command}` timed out after {timeout_secs}s"));
+            }
+            Ok(None) => {}
+            Err(e) => break Err(e.to_string()),
+        }
+    };
+    let ok = match waited {
+        Ok(status) => status.success(),
+        Err(message) => {
+            // The whole tree, while the shell still runs (its pid can't be reused yet).
+            stop_check_tree(pid);
             let _ = child.kill();
             let _ = child.wait();
-            return (false, format!("`{command}` timed out after {timeout_secs}s"));
+            track_check(pid, false);
+            return (false, message);
         }
-        Err(e) => return (false, e.to_string()),
     };
+    // On Windows the shell's pid may be reused once it was reaped: forget it now.
+    #[cfg(not(unix))]
+    track_check(pid, false);
     // A process the check left in the background may still hold its stdout or
     // stderr open: wait for the pipes only until the check's timeout runs out
     // (at least PIPE_GRACE after exit), then go on with what was read. A check
@@ -371,6 +410,14 @@ pub fn run_check(shell: &Shell, command: &str, workspace: &Path, timeout_secs: u
     let deadline = (started + timeout).max(Instant::now() + PIPE_GRACE);
     let (out_bytes, out_done) = out_pipe.finish(deadline);
     let (err_bytes, err_done) = err_pipe.finish(deadline);
+    // Then whatever it left running is stopped. The group can't have been
+    // reused: its id stays taken while any member lives (as the bash tool's
+    // foreground-only commands, SPEC-0003 AC71).
+    #[cfg(unix)]
+    {
+        stop_check_tree(pid);
+        track_check(pid, false);
+    }
     let mut text = String::from_utf8_lossy(&out_bytes).into_owned();
     text.push_str(&String::from_utf8_lossy(&err_bytes));
     let cut_off = !(out_done && err_done);
@@ -389,9 +436,56 @@ pub fn run_check(shell: &Shell, command: &str, workspace: &Path, timeout_secs: u
     (ok, tail)
 }
 
+/// How often a running check looks at its cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// Checks running now: their process groups (Unix) or shell pids (Windows,
+/// only while the shell runs), so an exit can stop them first.
+static RUNNING_CHECKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn track_check(pid: u32, running: bool) {
+    let mut checks = RUNNING_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    checks.retain(|p| *p != pid);
+    if running {
+        checks.push(pid);
+    }
+}
+
+/// Stop every check running now and whatever it started. Call it before the
+/// process exits without unwinding (a second Ctrl-C), as the checks no longer
+/// share the terminal's process group.
+pub fn stop_running_checks() {
+    let checks = RUNNING_CHECKS.lock().map(|c| c.clone()).unwrap_or_default();
+    for pid in checks {
+        stop_check_tree(pid);
+    }
+}
+
+/// Kill a check's process tree: its process group on Unix (with the `kill`
+/// command: no `unsafe`, as the bash tool does), the tree under its shell
+/// with `taskkill /T` on Windows.
+fn stop_check_tree(pid: u32) {
+    #[cfg(unix)]
+    let mut kill = {
+        let mut c = Command::new("kill");
+        c.args(["-s", "KILL", "--", &format!("-{pid}")]);
+        c
+    };
+    #[cfg(not(unix))]
+    let mut kill = {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        c
+    };
+    let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    static NEVER: AtomicBool = AtomicBool::new(false);
 
     fn hook(command: &str) -> Hook {
         Hook { event: HookEvent::PreTool, tools: vec!["bash".into()], command: command.into(), timeout_secs: 5 }
@@ -523,18 +617,86 @@ mod tests {
     fn a_background_process_holding_output_cannot_stall_a_check() {
         let ws = std::env::temp_dir();
         let started = Instant::now();
-        let (ok, text) = run_check(&Shell::default(), "sleep 5 & echo checked; exit 0", &ws, 1, true);
+        let (ok, text) = run_check(&Shell::default(), "sleep 5 & echo checked; exit 0", &ws, 1, true, &NEVER);
         assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
         assert!(!ok, "a check whose output was cut off must fail: {text}");
         assert!(text.contains("checked") && text.contains("still held its output open"), "{text}");
         // A redirected background command passes, and output is kept.
         let (ok, text) =
-            run_check(&Shell::default(), "sleep 5 >/dev/null 2>&1 & echo fine; echo warn 1>&2", &ws, 1, true);
+            run_check(&Shell::default(), "sleep 5 >/dev/null 2>&1 & echo fine; echo warn 1>&2", &ws, 1, true, &NEVER);
         assert!(ok, "{text}");
         assert_eq!(text, "fine\nwarn");
         // A failing check still fails with its output.
-        let (ok, text) = run_check(&Shell::default(), "echo broken; exit 3", &ws, 5, true);
+        let (ok, text) = run_check(&Shell::default(), "echo broken; exit 3", &ws, 5, true, &NEVER);
         assert!(!ok && text == "broken", "{text}");
+    }
+
+    /// Whether `pid` is a live process (not a zombie), waiting up to 3 s for it to end.
+    #[cfg(unix)]
+    fn still_running(pid: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let alive = if Path::new("/proc/self/stat").exists() {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z')))
+            } else {
+                Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+            };
+            if !alive || Instant::now() >= deadline {
+                return alive;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // Review fix 355, SPEC-0003 AC102: whatever a check started in the
+    // background is stopped with it, whether the check timed out or exited.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_leaves_nothing_running() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-check-group-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        for (name, command, timeout, passes) in [
+            ("timeout", "sleep 5 >/dev/null 2>&1 & echo $! > bg.pid; sleep 5", 1, false),
+            ("exit", "sleep 5 >/dev/null 2>&1 & echo $! > bg.pid; echo done", 5, true),
+        ] {
+            let started = Instant::now();
+            let (ok, text) = run_check(&Shell::default(), command, &ws, timeout, true, &NEVER);
+            assert_eq!(ok, passes, "{name}: {text}");
+            assert!(started.elapsed() < Duration::from_secs(4), "{name} took {:?}", started.elapsed());
+            let pid = std::fs::read_to_string(ws.join("bg.pid")).unwrap().trim().to_string();
+            let leaked = still_running(&pid);
+            let _ = Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
+            assert!(!leaked, "{name}: the background process {pid} outlived the check");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // Review fix 355, SPEC-0003 AC103: a check in its own process group
+    // doesn't get the terminal's Ctrl-C, so the interrupt flag stops it (and
+    // what it started) promptly; one already interrupted doesn't run on.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_stops_a_check() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-check-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let command = "sleep 5 >/dev/null 2>&1 & echo $! > bg.pid; sleep 5";
+        let (ok, text) = run_check(&Shell::default(), command, &ws, 30, true, &cancel);
+        setter.join().unwrap();
+        assert!(!ok && text.contains("was interrupted"), "{text}");
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        let pid = std::fs::read_to_string(ws.join("bg.pid")).unwrap().trim().to_string();
+        let leaked = still_running(&pid);
+        let _ = Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
+        assert!(!leaked, "the background process {pid} outlived the interrupted check");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

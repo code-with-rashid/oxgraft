@@ -1098,6 +1098,8 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             eprintln!("\noxgraft: exiting");
             // `exit` runs no destructors: stop background commands first (review fix).
             oxgraft_tools::background::kill_all();
+            // Checks run in their own process group (review fix 355).
+            oxgraft_core::hooks::stop_running_checks();
             std::process::exit(130);
         }
         indicator::clear();
@@ -1467,9 +1469,14 @@ fn read_message(input: &mut dyn BufRead) -> std::io::Result<Option<String>> {
 
 /// Run a command the user typed with `!` in chat (GRAFT-0058): the user's own
 /// action, so no approval; same shell as the bash tool; 5-minute limit.
-fn run_user_command(ws: &Path, command: &str) -> (bool, String) {
+/// Ctrl-C (`cancel`) stops it and whatever it started.
+fn run_user_command(ws: &Path, command: &str, cancel: &std::sync::atomic::AtomicBool) -> (bool, String) {
     let (program, args) = oxgraft_tools::shell_program();
-    oxgraft_core::hooks::run_check(&oxgraft_core::hooks::Shell { program, args }, command, ws, 300, false)
+    cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+    let result =
+        oxgraft_core::hooks::run_check(&oxgraft_core::hooks::Shell { program, args }, command, ws, 300, false, cancel);
+    cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+    result
 }
 
 /// Ring the terminal bell when a task took long enough that the user may have
@@ -1921,7 +1928,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                     );
                     continue;
                 }
-                let (ok, output) = run_user_command(&s.ws, command);
+                let (ok, output) = run_user_command(&s.ws, command, &agent.config.cancel);
                 eprintln!("{output}");
                 if !ok {
                     eprintln!("(command failed)");

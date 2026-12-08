@@ -48,3 +48,17 @@ pipes are waited for only until the timeout runs out (at least 250 ms after
 exit), and a check whose output is still held open fails (fail closed) with a
 note that its output was cut off (SPEC-0003 AC101). Test: hooks
 `a_background_process_holding_output_cannot_stall_a_check`.
+
+## Review fix (iteration 355)
+
+A check that started a background process (`npm run dev &`) left it running:
+`child.kill()` at a timeout hit only the shell, and nothing stopped it after
+a normal exit, so a verify loop leaked one process per round. On Unix,
+`run_check` now runs the check in its own process group and kills the group
+(with the `kill` command, as the bash tool does; no `unsafe`) at a timeout,
+on interrupt and after exit; on Windows `taskkill /T` ends the tree at a
+timeout or interrupt. Since the group no longer gets the terminal's Ctrl-C,
+`run_check` takes the run's cancel flag and polls it, and the CLI stops the
+running checks before exiting on a second Ctrl-C (SPEC-0003 AC102-AC103).
+Hooks keep their own code and are unchanged. Tests: hooks
+`a_check_leaves_nothing_running`, `an_interrupt_stops_a_check`.
