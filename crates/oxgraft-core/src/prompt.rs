@@ -43,23 +43,36 @@ pub fn system_prompt(workspace: &Path, today: &str) -> String {
 }
 
 /// Branch and a short `git status` (GRAFT-0013, as Claude Code and Codex give the model repo state up front).
+/// Each git command is killed after [`crate::git::CONTEXT_TIMEOUT`] (GRAFT-0115), so a
+/// huge or network-mounted repo can't hang session start.
 pub fn git_summary(workspace: &Path) -> Option<String> {
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(workspace)
-            .args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim_end().to_string())
+    git_summary_with(workspace, std::ffi::OsStr::new("git"), crate::git::CONTEXT_TIMEOUT)
+}
+
+fn git_summary_with(workspace: &Path, program: &std::ffi::OsStr, timeout: std::time::Duration) -> Option<String> {
+    use crate::git::{RunError, output_with_timeout};
+    // Ok(Some(stdout)) on success, Ok(None) on failure, Err(()) on timeout.
+    let git = |args: &[&str]| -> Result<Option<String>, ()> {
+        let mut cmd = std::process::Command::new(program);
+        cmd.arg("-C").arg(workspace).args(args).env("GIT_TERMINAL_PROMPT", "0");
+        match output_with_timeout(&mut cmd, timeout) {
+            Ok(o) if o.status.success() => Ok(Some(String::from_utf8_lossy(&o.stdout).trim_end().to_string())),
+            Ok(_) | Err(RunError::Spawn(_)) => Ok(None),
+            Err(RunError::TimedOut) => Err(()),
+        }
     };
-    let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let status = git(&["status", "--porcelain"]).unwrap_or_default();
-    let lines: Vec<&str> = status.lines().collect();
+    const SKIPPED: &str = "- Git status: skipped (timed out)\n";
+    let branch = match git(&["rev-parse", "--abbrev-ref", "HEAD"]) {
+        Ok(branch) => branch?,
+        Err(()) => return Some(SKIPPED.to_string()),
+    };
     let mut out = format!("- Git branch: {branch}\n");
+    let Ok(status) = git(&["status", "--porcelain"]) else {
+        out.push_str(SKIPPED);
+        return Some(out);
+    };
+    let status = status.unwrap_or_default();
+    let lines: Vec<&str> = status.lines().collect();
     if lines.is_empty() {
         out.push_str("- Git status: clean\n");
     } else {
@@ -198,6 +211,28 @@ mod tests {
         assert_eq!(civil_date(0), "1970-01-01");
         assert_eq!(civil_date(951_782_400), "2000-02-29");
         assert_eq!(civil_date(1_795_564_800), "2026-11-25");
+    }
+
+    // GRAFT-0115: a git that hangs can't hang session start.
+    #[cfg(unix)]
+    #[test]
+    fn slow_git_status_is_skipped_not_waited_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oxgraft-prompt-slowgit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("git");
+        let script = "#!/bin/sh\nfor a; do case \"$a\" in rev-parse) echo main; exit 0;; esac; done\nexec sleep 30\n";
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = std::time::Instant::now();
+        // Retry: exec of a just-written script can fail with ETXTBSY while other tests fork.
+        let summary = (0..5)
+            .find_map(|_| git_summary_with(&dir, fake.as_os_str(), std::time::Duration::from_millis(300)))
+            .unwrap();
+        assert_eq!(summary, "- Git branch: main\n- Git status: skipped (timed out)\n");
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // GRAFT-0107

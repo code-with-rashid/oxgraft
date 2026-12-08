@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod checkpoint;
 pub mod context;
+pub mod git;
 pub mod hooks;
 pub mod prompt;
 pub mod retry;
