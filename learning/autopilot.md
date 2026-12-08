@@ -89,7 +89,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (355) `run_check`: background processes a check starts outlive it (one orphan per verify iteration)
   - [x] (356) AWS file parser: duplicates merged, inline comments stripped, `[default]`+`[profile default]` merged, keys mixed across files
   - [x] (357) global masking-list test fragility; document that a well-known ADC file now wins over gcloud
-- [ ] (358) hooks: kill a timed-out hook's whole process tree like `run_check` (355), not only the shell
+- [x] (358) hooks: kill a timed-out hook's whole process tree like `run_check` (355), not only the shell
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
   - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
@@ -315,5 +315,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08 23:25: worker restarted mid-tick; checks had passed, pushed 350–351 and updated PR #4; review of 349–351 started.
 - 2026-12-08 23:35: review of 349–351 done (nothing serious; two AWS identity mismatches); fixes 352–357 started (R27).
 - 2026-12-09: fixes 352–357 merged; hooks still kill only the shell at a timeout (queued as 358).
+- 2026-12-09: 358 merged (hooks kill their process tree at a timeout, interrupt, or held output).
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
