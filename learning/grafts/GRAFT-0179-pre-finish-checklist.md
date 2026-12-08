@@ -105,3 +105,20 @@ the run ended "reached max turns" instead of done. It is now sent only when
 at least two turns remain after the finish (`MIN_TURNS_LEFT`: one to act on
 it, one to answer); otherwise the finish stands (SPEC-0003 AC90). Test:
 agent_loop `finish_checklist_needs_two_turns_left`.
+
+## Review fix (iteration 332)
+
+After the checklist, an exhausted `max_session_tokens` budget or a Ctrl-C
+pressed while the final answer streamed stopped the run at the top of the
+next turn, turning a finished answer into "Stopped" and leaving the
+checklist as the last message. The checklist is now not sent after Ctrl-C or
+when the budget can't cover one more request (used plus the last request's
+context; SPEC-0003 AC91). If the run is still stopped after the checklist
+(Ctrl-C, budget or turn limit) before anything that may change files ran,
+it ends done with the earlier answer and a warning; the checklist message
+stays in the history, which is append-only. With an output schema,
+`--until`, a rubric or a `stop` hook configured, the earlier answer was
+never judged by them, so the run stays stopped (AC92). Tests: agent_loop
+`finish_checklist_is_not_sent_past_the_token_budget`,
+`finish_checklist_never_turns_a_finished_answer_into_stopped`,
+`finish_checklist_answer_does_not_skip_later_finish_checks`.

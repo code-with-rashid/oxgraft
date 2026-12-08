@@ -1376,6 +1376,10 @@ impl<'a> Agent<'a> {
         // counts changes), and whether the pre-finish checklist was sent.
         let mut run_changed = false;
         let mut checklist_sent = false;
+        // The answer the checklist was sent after, while nothing has changed
+        // since (AC92): if the run is stopped before the model answers again,
+        // that answer stands.
+        let mut checklist_answer: Option<String> = None;
         let mut verify_failures = 0;
         let mut gate = crate::verify_gate::VerifyGate::new(self.config.verify_gate)
             .with_command(self.config.verify_command.as_deref().or(self.config.finish_check.as_deref()));
@@ -1400,20 +1404,14 @@ impl<'a> Agent<'a> {
 
         for turn in 1..=self.config.max_turns {
             if self.config.cancelled() {
-                return self.finish(
-                    session,
-                    emit,
-                    Status::Stopped("interrupted by the user".into()),
-                    turn - 1,
-                    usage,
-                    final_text,
-                );
+                let status = Status::Stopped("interrupted by the user".into());
+                return self.stop(session, emit, &mut checklist_answer, status, turn - 1, usage, final_text);
             }
             if let Some(budget) = self.config.max_session_tokens
                 && usage.input_tokens + usage.output_tokens > budget
             {
-                let reason = format!("token budget exhausted ({budget} tokens)");
-                return self.finish(session, emit, Status::Stopped(reason), turn - 1, usage, final_text);
+                let status = Status::Stopped(format!("token budget exhausted ({budget} tokens)"));
+                return self.stop(session, emit, &mut checklist_answer, status, turn - 1, usage, final_text);
             }
             if depth == 0 {
                 emit(&Event::TurnStarted { turn });
@@ -1690,15 +1688,28 @@ impl<'a> Agent<'a> {
                 // model to check its work before "done" is accepted. It comes before
                 // the schema, `--until`, rubric and stop-hook checks, so those judge
                 // the reviewed work; the answer after it is not sent the list again.
-                // Only with room to act on it and answer (AC90).
+                // Only with room to act on it and answer (AC90), never after
+                // Ctrl-C, and only while the token budget still covers the next
+                // request, which sends at least this context again (AC91).
+                let used = usage.input_tokens + usage.output_tokens;
+                let context = completion.usage.input_tokens + completion.usage.output_tokens;
                 if let Some(checklist) = &self.config.finish_checklist
                     && depth == 0
                     && run_changed
                     && !checklist_sent
                     && !self.config.plan_mode
                     && self.config.max_turns.saturating_sub(turn) >= crate::finish_checklist::MIN_TURNS_LEFT
+                    && !self.config.cancelled()
+                    && self.config.max_session_tokens.is_none_or(|budget| used.saturating_add(context) <= budget)
                 {
                     checklist_sent = true;
+                    // The earlier answer can stand only if no later finish check
+                    // would have judged it (AC92).
+                    let later_checks = self.config.output_schema.is_some()
+                        || self.config.finish_check.is_some()
+                        || self.config.rubric.is_some()
+                        || self.config.hooks.iter().any(|h| h.event == HookEvent::Stop);
+                    checklist_answer = (!later_checks).then(|| final_text.clone());
                     emit(&Event::FinishChecklist { source: checklist.source().into() });
                     session.messages.push(Message::user(checklist.message(&checks)));
                     self.save(session, emit);
@@ -1889,6 +1900,11 @@ impl<'a> Agent<'a> {
                     let output = self.execute(session, &mut state, &id, &name, &input, emit);
                     gate.record(kind, output.is_error, &output.content);
                     run_changed |= kind == crate::verify_gate::Kind::Mutation && !output.is_error;
+                    // Something that may change files ran after the checklist:
+                    // the earlier answer no longer describes the work (AC92).
+                    if matches!(kind, crate::verify_gate::Kind::Mutation | crate::verify_gate::Kind::External) {
+                        checklist_answer = None;
+                    }
                     output
                 };
                 // Known secret values never enter the history or the event stream (GRAFT-0145).
@@ -1982,7 +1998,36 @@ impl<'a> Agent<'a> {
             }
         }
         let turns = self.config.max_turns;
-        self.finish(session, emit, Status::Stopped(format!("reached max turns ({turns})")), turns, usage, final_text)
+        let status = Status::Stopped(format!("reached max turns ({turns})"));
+        self.stop(session, emit, &mut checklist_answer, status, turns, usage, final_text)
+    }
+
+    /// End a run stopped by Ctrl-C, the token budget or the turn limit. If the
+    /// pre-finish checklist was the last thing sent and nothing that may change
+    /// files ran since, the answer it was sent after stands: the run is done
+    /// with that answer, and a warning says the checklist was not acted on
+    /// (SPEC-0003 AC92). The checklist message stays in the history.
+    #[allow(clippy::too_many_arguments)]
+    fn stop(
+        &self,
+        session: &mut Session,
+        emit: &mut dyn FnMut(&Event),
+        checklist_answer: &mut Option<String>,
+        status: Status,
+        turns: u32,
+        usage: Usage,
+        final_text: String,
+    ) -> Outcome {
+        if let (Status::Stopped(reason), Some(answer)) = (&status, checklist_answer.take()) {
+            emit(&Event::Warning {
+                message: format!(
+                    "{reason} before the model acted on the pre-finish checklist; nothing changed since its \
+                     earlier answer, which stands"
+                ),
+            });
+            return self.finish(session, emit, Status::Done, turns, usage, answer);
+        }
+        self.finish(session, emit, status, turns, usage, final_text)
     }
 
     /// Take a checkpoint and record it if the workspace changed. A failing checkpoint

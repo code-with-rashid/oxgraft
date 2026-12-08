@@ -273,3 +273,16 @@ trips. Every step is an event on the protocol stream.
   that finished (one to act on it, one to answer again); with fewer, the
   finish is accepted as it is, so the checklist never turns a run that would
   have ended done into "reached max turns" (review fix C3, iteration 331).
+- **AC91** It is not sent after Ctrl-C, nor when the session token budget
+  (`max_session_tokens`) can't cover one more request (tokens used so far
+  plus the last request's context, which the next request sends again): the
+  finish is accepted as it is (review fix C4, iteration 332).
+- **AC92** If the run is stopped by Ctrl-C, the token budget or the turn
+  limit after the checklist was sent and before the model answered again,
+  and nothing that may change files (a change as in AC82, failed or not, or
+  an MCP call) ran since, the run ends done with the answer the checklist was
+  sent after, and a warning says the checklist was not acted on. The
+  checklist message stays in the history (append-only). This does not apply
+  when an output schema, `--until`, a rubric or a `stop` hook is configured,
+  since none of them judged that answer: the run stays stopped (review fix
+  C4, iteration 332).

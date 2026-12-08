@@ -3758,7 +3758,8 @@ fn finish_checklist_needs_two_turns_left() {
             c.max_turns = n;
         }
     };
-    let (statuses, events, session) = run_checklist("checklist-one-left", &max_turns(3), script.clone(), &["add b.txt"]);
+    let (statuses, events, session) =
+        run_checklist("checklist-one-left", &max_turns(3), script.clone(), &["add b.txt"]);
     assert_eq!(statuses, [Status::Done], "one turn left: the finish stands");
     assert!(checklists(&events).is_empty());
     assert_eq!(session.messages.last().unwrap().text(), "Done.");
@@ -3768,4 +3769,148 @@ fn finish_checklist_needs_two_turns_left() {
     assert_eq!(statuses, [Status::Done]);
     assert_eq!(checklists(&events), ["built_in"]);
     assert_eq!(session.messages.last().unwrap().text(), "Checked.");
+}
+
+fn tokens_used(events: &[Event]) -> u64 {
+    events
+        .iter()
+        .find_map(|e| match e {
+            Event::SessionFinished { input_tokens, output_tokens, .. } => Some(input_tokens + output_tokens),
+            _ => None,
+        })
+        .unwrap()
+}
+
+// SPEC-0003 AC91 (review fix C4, iteration 332): when the session token
+// budget can't cover another request, the checklist is not sent and the
+// finish stands, instead of the next turn stopping on the budget.
+#[test]
+fn finish_checklist_is_not_sent_past_the_token_budget() {
+    let script = json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "two\n"}}]},
+        {"text": "Done."},
+        {"text": "Checked."}
+    ]);
+    // What the first turn used: the budget lets the second turn start, and its
+    // answer goes over it.
+    let (_, events, _) = run_checklist("checklist-budget-probe", &|c| c.max_turns = 1, script.clone(), &["add b.txt"]);
+    let budget = tokens_used(&events);
+    let (statuses, events, session) = run_checklist(
+        "checklist-budget",
+        &|c| {
+            checklist_on(c);
+            c.max_session_tokens = Some(budget);
+        },
+        script,
+        &["add b.txt"],
+    );
+    assert_eq!(statuses, [Status::Done]);
+    assert!(checklists(&events).is_empty());
+    assert_eq!(session.messages.last().unwrap().text(), "Done.");
+}
+
+/// Like `run_checklist` with the checklist on, but `interrupt` decides from
+/// each event whether to press Ctrl-C at that point. Returns the outcome too.
+fn run_checklist_interrupted(
+    name: &str,
+    turns: serde_json::Value,
+    interrupt: &dyn Fn(&Event) -> bool,
+) -> (oxgraft_core::Outcome, Vec<Event>, Session) {
+    let ws = Ws::new(name);
+    let script: Script = serde_json::from_value(json!({ "turns": turns })).unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    checklist_on(&mut config);
+    let cancel = config.cancel.clone();
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "add b.txt", &mut |e| {
+        if interrupt(e) {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        events.push(e.clone());
+    });
+    (outcome, events, session)
+}
+
+// SPEC-0003 AC91, AC92 (review fix C4, iteration 332): Ctrl-C while the
+// final answer streams ends the run done, with no checklist sent; Ctrl-C
+// right after the checklist, before the model changed anything, ends it done
+// with the earlier answer and a warning (the checklist stays in the history,
+// which is append-only); Ctrl-C after a change made since the checklist
+// stops the run as before.
+#[test]
+fn finish_checklist_never_turns_a_finished_answer_into_stopped() {
+    let write = |f: &str| json!({"tool_calls": [{"name": "write", "input": {"path": f, "content": "x\n"}}]});
+    let is_answer = |e: &Event| matches!(e, Event::Message { text, .. } if text == "Done.");
+
+    let (outcome, events, session) =
+        run_checklist_interrupted("checklist-ctrlc-answer", json!([write("b.txt"), {"text": "Done."}]), &is_answer);
+    assert_eq!(outcome.status, Status::Done);
+    assert!(checklists(&events).is_empty());
+    assert_eq!(session.messages.last().unwrap().text(), "Done.");
+
+    let (outcome, events, session) = run_checklist_interrupted(
+        "checklist-ctrlc-after",
+        json!([write("b.txt"), {"text": "Done."}, {"text": "Checked."}]),
+        &|e| matches!(e, Event::FinishChecklist { .. }),
+    );
+    assert_eq!(outcome.status, Status::Done);
+    assert_eq!(outcome.final_text, "Done.");
+    assert_eq!(checklists(&events), ["built_in"]);
+    let warned = events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("which stands")));
+    assert!(warned, "{events:?}");
+    assert!(session.messages.last().unwrap().text().contains("Before you finish"), "kept, append-only");
+
+    // Ctrl-C on the first tool result after the checklist.
+    let after_checklist = |name: &str, call: serde_json::Value| {
+        let seen = std::cell::Cell::new(false);
+        run_checklist_interrupted(name, json!([write("b.txt"), {"text": "Done."}, call, {"text": "Checked."}]), &|e| {
+            seen.set(seen.get() || matches!(e, Event::FinishChecklist { .. }));
+            seen.get() && matches!(e, Event::ToolResult { .. })
+        })
+        .0
+    };
+    // A read changes nothing: the answer still stands.
+    let read =
+        after_checklist("checklist-ctrlc-read", json!({"tool_calls": [{"name": "read", "input": {"path": "b.txt"}}]}));
+    assert_eq!((read.status, read.final_text.as_str()), (Status::Done, "Done."));
+    // A change since the checklist: the earlier answer no longer describes the work.
+    let changed = after_checklist("checklist-ctrlc-change", write("c.txt"));
+    assert_eq!(changed.status, Status::Stopped("interrupted by the user".into()));
+}
+
+// SPEC-0003 AC92 (review fix C4, iteration 332): out of turns after the
+// checklist with only reads since, the earlier answer stands; but with a
+// later finish check configured, which never judged that answer, the run
+// stays stopped.
+#[test]
+fn finish_checklist_answer_does_not_skip_later_finish_checks() {
+    let check = if cfg!(windows) { "type b.txt" } else { "cat b.txt" };
+    let run = |name: &str, until: bool| {
+        let (statuses, _, _) = run_checklist(
+            name,
+            &|c| {
+                checklist_on(c);
+                c.max_turns = 4;
+                if until {
+                    c.finish_check = Some(check.into());
+                }
+            },
+            json!([
+                {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "two\n"}}]},
+                {"text": "Done."},
+                {"tool_calls": [{"name": "read", "input": {"path": "b.txt"}}]},
+                {"tool_calls": [{"name": "read", "input": {"path": "b.txt"}}]}
+            ]),
+            &["add b.txt"],
+        );
+        statuses
+    };
+    assert_eq!(run("checklist-out-of-turns", false), [Status::Done]);
+    assert_eq!(run("checklist-stop-until", true), [Status::Stopped("reached max turns (4)".into())]);
 }
