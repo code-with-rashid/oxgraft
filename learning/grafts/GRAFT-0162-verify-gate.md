@@ -120,3 +120,15 @@ and nudge accordingly ("possible changes (N of them MCP tool calls)", why they
 count, and the configured verify command or finish check to run). SPEC-0003
 AC53; tests `mcp_calls_are_named_in_the_refusal` and
 `verify_gate_judges_custom_and_mcp_tools_by_what_they_do`.
+
+## Review fix (iteration 285)
+
+Fix 274 over-corrected: an `exit` after `&&` (`test -d sub && exit 0; cargo
+test`, the "skip the rest" idiom) was treated as never ending the command, so
+the check counted as a verification although it may never run while bash
+still reports exit code 0. Now only an `||`-guarded or piped `exit` is
+ignored; any other one, including an `exit` in the body of an `if` or a loop
+(`then exit 0`, missed before), makes the later check not a verification.
+`exit`, `return`, `test` and `[` are read-only, so a guarded exit isn't a
+change by itself. SPEC-0003 AC70 (AC52 narrowed); test
+`hidden_changes_and_checks_that_do_not_run`.

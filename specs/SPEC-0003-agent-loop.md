@@ -171,10 +171,10 @@ trips. Every step is an event on the protocol stream.
   expanded command, with the same per-command-prefix rules as for `bash`
   (AC14): it never approves later calls whose expanded command it would not
   cover as a `bash` command, and the prompt names that scope.
-- **AC52** For AC35, only an `exit` (or `return`) that is sure to run stops a
-  later check from counting: one after `||` or `&&` (`cd sub || exit 1;
-  cargo test`, `[ -f x ] || exit 1; cargo test`) or inside a pipeline may not
-  end the command, so the check after the next `;` or newline still counts.
+- **AC52** For AC35, an `exit` (or `return`) after `||` (`cd sub || exit 1;
+  cargo test`, `[ -f x ] || exit 1; cargo test`) or inside a pipeline does not
+  stop a later check from counting: the check after the next `;` or newline
+  still counts. (Narrowed by AC70.)
 - **AC53** An MCP call still counts as a change for the verify gate (AC45),
   but when the gate refuses an MCP call, or the count includes MCP calls, the
   refusal says "possible changes (N of them MCP tool calls)" rather than "file
@@ -215,3 +215,8 @@ trips. Every step is an event on the protocol stream.
   lists kept worktrees, applies one (`git apply` of base..branch, checked
   first: all or nothing, the worktree is kept if it doesn't apply) or removes
   one with its branch.
+- **AC70** Any other `exit` (or `return`) may end the command before a later
+  check runs, so that check is not a verification: one after `&&`
+  (`test -d sub && exit 0; cargo test`) or in the body of an `if` or a loop
+  (`if [ -d sub ]; then exit 0; fi; cargo test`). The `exit` itself, and
+  `test`/`[`, are not changes.

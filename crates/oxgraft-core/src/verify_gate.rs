@@ -61,10 +61,12 @@ pub(crate) fn classify(tool: &str, input: &Value, known: &[&str]) -> Kind {
 /// to be reached and nothing after it may change files, `Mutation` if
 /// something after it may (review fix 253). `None` when no reachable check runs.
 /// `false && cargo test`, `true || cargo test` and `exit; cargo test` never run
-/// the check; a `;` or newline starts a fresh chain (an `exit` doesn't). Only
-/// an `exit` that is sure to run ends the command: one after `||` or `&&`
-/// (`cd sub || exit 1; cargo test`) may not run, and one in a pipeline runs
-/// in a subshell (review fix 274).
+/// the check; a `;` or newline starts a fresh chain (an `exit` doesn't). An
+/// `exit` guarded by `||` (`cd sub || exit 1; cargo test`) only runs on
+/// failure, and one in a pipeline runs in a subshell, so neither stops a later
+/// check from counting (review fix 274). Any other `exit` may end the command,
+/// including one after `&&` (`test -d sub && exit 0; cargo test`) or inside
+/// `then`/`else`/`do`: the check after it is not sure to run (review fix 285).
 fn check_kind(command: &str) -> Option<Kind> {
     let parts = segments_with_ops(command);
     let (mut skipped, mut exited, mut last_check) = (false, false, None);
@@ -76,10 +78,12 @@ fn check_kind(command: &str) -> Option<Kind> {
         }
         let w = words(s);
         let first = w.first().copied().unwrap_or("");
-        // `{ exit 1; }` is a group in this shell: its `exit` ends the command too.
-        let word = if first == "{" { w.get(1).copied().unwrap_or("") } else { first };
-        let unconditional = *op == ";" && !matches!(parts.get(i + 1), Some((next, _)) if *next == "|");
-        if !skipped && unconditional && matches!(word, "exit" | "return") {
+        // `{ exit 1; }` is a group in this shell: its `exit` ends the command
+        // too, and so may one in the body of an `if` or a loop.
+        let word = if matches!(first, "{" | "then" | "else" | "do") { w.get(1).copied().unwrap_or("") } else { first };
+        let in_pipeline = *op == "|" || matches!(parts.get(i + 1), Some((next, _)) if *next == "|");
+        let may_exit = *op != "||" && !in_pipeline;
+        if !skipped && may_exit && matches!(word, "exit" | "return") {
             exited = true;
         }
         if !skipped && !exited && is_check(&w) {
@@ -201,7 +205,8 @@ const TOOLS: &[&str] = &[
 const READ_ONLY: &[&str] = &[
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "ag", "pwd", "echo", "printf", "tree", "file", "stat", "which",
     "type", "du", "df", "sort", "uniq", "cut", "diff", "jq", "less", "more", "true", "cd", "date", "whoami", "uname",
-    "basename", "dirname", "realpath", "readlink", "nl", "tr", "column", "fd", "find", "sed", "awk",
+    "basename", "dirname", "realpath", "readlink", "nl", "tr", "column", "fd", "find", "sed", "awk", "test", "[", "[[",
+    "exit", "return",
 ];
 
 const GIT_READ: &[&str] =
@@ -435,6 +440,13 @@ mod tests {
             "ls && false && npm test",
             "{ exit 1; }; cargo test",
             "true || true; exit; cargo test",
+            // SPEC-0003 AC70 (review fix 285): an `exit` after `&&` or in the
+            // body of an `if` or a loop may end the command before the check.
+            "test -d sub && exit 0; cargo test",
+            "[ -d sub ] && exit 0\ncargo test",
+            "if [ -d sub ]; then exit 0; fi; cargo test",
+            "if x; then :; else exit 0; fi; cargo test",
+            "for f in a; do exit 0; done; cargo test",
         ] {
             assert_ne!(bash(not_a_check), Kind::Verification, "{not_a_check}");
         }
@@ -449,14 +461,22 @@ mod tests {
             // doesn't stop the check after it.
             "cd sub || exit 1; cargo test",
             "[ -f Cargo.toml ] || exit 1; cargo test",
-            "test -d sub && exit 0; cargo test",
             "false || exit 1\ncargo test",
             "echo x | exit 3; cargo test",
             "true || exit 1; cargo test",
         ] {
             assert_eq!(bash(check), Kind::Verification, "{check}");
         }
-        for read in ["env", "env | grep PATH", "sort -u f.txt", "uniq f.txt", "find . -name x -print0"] {
+        // SPEC-0003 AC70: a guarded `exit` is not a change by itself.
+        for read in [
+            "test -d sub && exit 0",
+            "[ -f x ] || exit 1",
+            "env",
+            "env | grep PATH",
+            "sort -u f.txt",
+            "uniq f.txt",
+            "find . -name x -print0",
+        ] {
             assert_eq!(bash(read), Kind::Neutral, "{read}");
         }
     }
