@@ -173,6 +173,10 @@ impl OpenAiCompatible {
     }
 }
 
+fn image_part(media_type: &str, data: &str) -> Value {
+    json!({"type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}})
+}
+
 fn messages_json(req: &CompletionRequest) -> Vec<Value> {
     let mut out = Vec::new();
     if !req.system.is_empty() {
@@ -182,26 +186,30 @@ fn messages_json(req: &CompletionRequest) -> Vec<Value> {
         match m.role {
             Role::User => {
                 // Tool results must directly follow the assistant tool_calls message.
+                // A tool message carries text only, so images a tool returned
+                // follow the tool messages in one user message, each labelled
+                // with its call id (ADR 0016, GRAFT-0181).
+                let mut tool_parts = Vec::new();
                 for b in &m.content {
-                    if let Block::ToolResult { tool_use_id, content, is_error } = b {
+                    if let Block::ToolResult { tool_use_id, content, is_error, images } = b {
                         let content = if *is_error { format!("ERROR: {content}") } else { content.clone() };
                         out.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}));
+                        if !images.is_empty() {
+                            tool_parts.push(json!({"type": "text", "text": format!(
+                                "[The image(s) returned by tool call {tool_use_id}, which tool messages can't carry:]"
+                            )}));
+                            tool_parts.extend(images.iter().map(|i| image_part(&i.media_type, &i.data)));
+                        }
                     }
                 }
-                if m.has_images() {
+                if m.has_images() || !tool_parts.is_empty() {
                     // Content parts in block order; images as data: URIs (ADR 0014, GRAFT-0177).
-                    let parts: Vec<Value> = m
-                        .content
-                        .iter()
-                        .filter_map(|b| match b {
-                            Block::Text { text } if !text.is_empty() => Some(json!({"type": "text", "text": text})),
-                            Block::Image { media_type, data } => Some(json!({
-                                "type": "image_url",
-                                "image_url": {"url": format!("data:{media_type};base64,{data}")},
-                            })),
-                            _ => None,
-                        })
-                        .collect();
+                    let mut parts = tool_parts;
+                    parts.extend(m.content.iter().filter_map(|b| match b {
+                        Block::Text { text } if !text.is_empty() => Some(json!({"type": "text", "text": text})),
+                        Block::Image { media_type, data } => Some(image_part(media_type, data)),
+                        _ => None,
+                    }));
                     out.push(json!({"role": "user", "content": parts}));
                     continue;
                 }
@@ -486,10 +494,7 @@ mod tests {
                 ]),
                 Message {
                     role: Role::User,
-                    content: vec![
-                        Block::ToolResult { tool_use_id: "c1".into(), content: "boom".into(), is_error: true },
-                        Block::text("and also"),
-                    ],
+                    content: vec![Block::tool_result("c1", "boom", true), Block::text("and also")],
                 },
             ],
             tools: vec![ToolSpec { name: "read".into(), description: "d".into(), input_schema: json!({}) }],
@@ -543,6 +548,53 @@ mod tests {
         assert!(provider("openai").accepts_images("gpt-x"));
         assert!(provider("ollama").accepts_images("llava"));
         assert!(!provider("deepseek").accepts_images("deepseek-chat"));
+    }
+
+    // SPEC-0001 AC51 (GRAFT-0181): tool messages take text only, so an image a
+    // tool returned follows the tool messages in one user message, labelled
+    // with its call id, before any text of the same turn.
+    #[test]
+    fn tool_result_images_follow_the_tool_messages() {
+        let image = oxgraft_seams::ToolImage { media_type: "image/png".into(), data: "iVBO".into() };
+        let req = CompletionRequest {
+            model: "m".into(),
+            system: String::new(),
+            messages: vec![
+                Message::assistant(vec![
+                    Block::ToolUse { id: "c1".into(), name: "read".into(), input: json!({"path": "a.png"}) },
+                    Block::ToolUse { id: "c2".into(), name: "read".into(), input: json!({"path": "b.rs"}) },
+                ]),
+                Message {
+                    role: Role::User,
+                    content: vec![
+                        Block::ToolResult {
+                            tool_use_id: "c1".into(),
+                            content: "`a.png` is an image".into(),
+                            is_error: false,
+                            images: vec![image],
+                        },
+                        Block::tool_result("c2", "fn main() {}", false),
+                        Block::text("[note]"),
+                    ],
+                },
+            ],
+            tools: vec![],
+            max_tokens: 10,
+            session_id: None,
+        };
+        let body = provider("openai").request_body(&req);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "{msgs:?}");
+        assert_eq!(msgs[1], json!({"role": "tool", "tool_call_id": "c1", "content": "`a.png` is an image"}));
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(
+            msgs[3],
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "[The image(s) returned by tool call c1, which tool messages can't carry:]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBO"}},
+                {"type": "text", "text": "[note]"},
+            ]})
+        );
     }
 
     #[test]

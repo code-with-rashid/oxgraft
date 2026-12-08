@@ -2589,3 +2589,55 @@ fn thinking_indicator_changes_no_output_off_a_terminal() {
     assert_eq!(strip(&on.stderr), strip(&off.stderr));
     assert_eq!(shape(&on_json), shape(&off_json));
 }
+
+// SPEC-0001 AC50, AC52, AC53, AC59 (GRAFT-0181): with `read_images = true` in
+// the user config, `read` of a PNG reaches the model as an image and the session
+// resumes with it; a model without image support gets a note and the run goes
+// on; without the setting, image files are refused as binary as before.
+#[test]
+fn read_returns_images_when_configured() {
+    let ws = Ws::new("read-images");
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01";
+    std::fs::write(ws.0.join("shot.png"), png).unwrap();
+    let read = json!({"tool_calls": [{"name": "read", "input": {"path": "shot.png"}}]});
+
+    // Off (the default): refused as binary, nothing sent.
+    let model = ws.script(json!([read, {"text": "saw {tool_images}"}]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "look at shot.png"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(replies(&out), vec!["saw none"]);
+    assert!(tool_results(&out)[0].1.contains("binary"), "{:?}", tool_results(&out));
+
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("config.toml"), "read_images = true\n").unwrap();
+    let config = ws.oxgraft(&["config"]);
+    assert!(
+        String::from_utf8_lossy(&config.stdout).lines().any(|l| l.starts_with("read_images") && l.ends_with("true"))
+    );
+
+    // On: the model gets the image inside the tool result.
+    let model = ws.script(json!([read, {"text": "saw {tool_images}"}]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "look at shot.png"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(replies(&out), vec![format!("saw image/png:{}", png.len())]);
+    let (ok, output) = &tool_results(&out)[0];
+    assert!(*ok && output.ends_with(&format!("[image attached: image/png, {} bytes]", png.len())), "{output}");
+
+    // The saved session keeps it; resuming sends it again.
+    let model = ws.script(json!([{"text": "still {tool_images}"}]));
+    let out = ws.oxgraft(&["run", "--json", "--model", &model, "--resume", "last", "and now?"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(replies(&out), vec![format!("still image/png:{}", png.len())]);
+
+    // A text-only model: a note naming type and size; the run succeeds.
+    let p = ws.0.join("text-only.json");
+    std::fs::write(&p, json!({"images": false, "turns": [read, {"text": "saw {tool_images}"}]}).to_string()).unwrap();
+    let text_only = format!("mock:{}", p.display());
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &text_only, "look at shot.png"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(replies(&out), vec!["saw none"]);
+    let (ok, output) = &tool_results(&out)[0];
+    assert!(*ok && output.contains("[image not attached (image/png, 20 bytes): mock/"), "{output}");
+    assert!(output.contains("does not accept image input"), "{output}");
+}

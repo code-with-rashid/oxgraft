@@ -124,6 +124,30 @@ oxgraft                                   # then: what does the error in @crash.
   size), so `--resume` sends them again. Resuming on a model that can't take
   them fails the same way; `/compact` replaces the history with a text summary.
 
+**Images the model reads itself (trial).** With `read_images = true` in your
+config, the `read` tool returns PNG, JPEG, GIF and WebP files as images, so the
+model can open a screenshot, diagram or mockup it finds in the workspace
+without you attaching it. Off by default: `read` then refuses image files as
+binary, as before; other files read the same either way.
+
+- The same rules as attached images: workspace files only, the `read`
+  approval rules, the format told by the file's contents, at most 5 MiB per
+  image, 20 per message, and 20 MiB of images per request counting every image
+  still in the conversation (images the model read are sent again each turn
+  too).
+- An image that can't be shown never fails the run: the model gets a line in
+  the tool result naming its type, size and why (`[image not attached
+  (image/png, 81234 bytes): mock/m does not accept image input]`), for a
+  model without image support, past a cap, or with `read_images` off. One
+  that is shown gets `[image attached: image/png, 81234 bytes]`.
+- Claude models get the image inside the tool result. OpenAI-compatible
+  servers can't put images in tool messages, so the image follows them in a
+  user message labelled with the tool call's id.
+- Read images are saved with the session and resumed with it. After `/model`
+  switches to a model without image support, they are named in text instead
+  (the session keeps them); `/compact` summaries name them too. Old tool
+  results that context pruning shortens drop their images as well.
+
 ### Headless events (`--json`)
 
 One JSON object per line (protocol version 1). The event list, a sequence
@@ -163,6 +187,7 @@ stream = true                  # show replies as they are written (OXGRAFT_STREA
 checkpoints = true             # snapshot the workspace after changing turns (private git repo in your data dir; OXGRAFT_DATA_DIR overrides)
 pin_system_prompt = false      # trial: keep a session's system prompt byte-stable (prompt cache); AGENTS.md edits arrive as a diff with your next message
 defer_mcp_tools = false        # trial: MCP tool schemas stay out of requests until the model finds them with `tool_search` (saves context with big MCP servers)
+read_images = false            # trial: `read` returns PNG/JPEG/GIF/WebP files as images the model sees (see "Attach images")
 memory = false                 # trial: the model may propose short notes for later sessions; you approve each one (see "Memory")
 memory_scope = "workspace"     # where notes are kept: "workspace" (one list per workspace) or "global"
 diagnostics_after_edit = false # trial: after edit/write, append the file's errors from your [lsp_servers] (see "Errors after each edit")

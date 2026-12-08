@@ -16,8 +16,8 @@ pub mod model;
 pub mod tool;
 
 pub use model::{
-    Block, Completion, CompletionRequest, ErrorKind, Message, Provider, ProviderError, Role, StopReason, ToolSpec,
-    Usage,
+    Block, Completion, CompletionRequest, ErrorKind, Message, Provider, ProviderError, Role, StopReason, ToolImage,
+    ToolSpec, Usage,
 };
 pub use tool::{FileSnapshot, SandboxDenial, Tool, ToolContext, ToolErrorKind, ToolOutput};
 

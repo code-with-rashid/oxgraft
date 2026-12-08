@@ -50,6 +50,9 @@ pub struct FileConfig {
     /// Keep MCP tool schemas out of requests until the model finds them with
     /// `tool_search` (GRAFT-0167, trial; default false).
     pub defer_mcp_tools: Option<bool>,
+    /// Let `read` return PNG, JPEG, GIF and WebP files as images the model sees
+    /// (GRAFT-0181, trial; default false).
+    pub read_images: Option<bool>,
     /// Compact at this many tokens even when 80% of the window is further away
     /// (GRAFT-0168, trial; 0 or unset: 80% of the window only).
     pub compact_at: Option<u64>,
@@ -148,6 +151,7 @@ pub struct Config {
     pub checkpoints: bool,
     pub pin_system_prompt: bool,
     pub defer_mcp_tools: bool,
+    pub read_images: bool,
     pub compact_at: Option<u64>,
     pub verify_prompt: bool,
     pub parallel_reads: bool,
@@ -240,6 +244,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         checkpoints: true,
         pin_system_prompt: false,
         defer_mcp_tools: false,
+        read_images: false,
         compact_at: None,
         verify_prompt: false,
         parallel_reads: false,
@@ -568,6 +573,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.defer_mcp_tools {
             cfg.defer_mcp_tools = v;
+            used = true;
+        }
+        if let Some(v) = layer.read_images {
+            cfg.read_images = v;
             used = true;
         }
         if let Some(v) = layer.compact_at {

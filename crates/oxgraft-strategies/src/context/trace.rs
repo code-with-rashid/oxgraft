@@ -115,7 +115,7 @@ fn tokens(message: &Message) -> usize {
         .map(|b| match b {
             Block::Text { text } => text.len(),
             Block::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
-            Block::ToolResult { content, .. } => content.len(),
+            Block::ToolResult { content, images, .. } => content.len() + images.len() * 6_400,
             // About 1,600 tokens per image (GRAFT-0177), counted as 4 bytes each.
             Block::Image { .. } => 6_400,
             Block::Opaque { raw, .. } => raw.to_string().len(),
@@ -249,10 +249,7 @@ mod tests {
     }
 
     fn result(id: &str, content: &str, is_error: bool) -> Message {
-        Message {
-            role: Role::User,
-            content: vec![Block::ToolResult { tool_use_id: id.into(), content: content.into(), is_error }],
-        }
+        Message { role: Role::User, content: vec![Block::tool_result(id, content, is_error)] }
     }
 
     /// task, then `turns` x (assistant tool call, user result), then a final answer.

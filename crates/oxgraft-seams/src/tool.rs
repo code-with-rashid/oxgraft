@@ -21,6 +21,10 @@ pub struct ToolOutput {
     /// re-run the command with the sandbox expanded by one of these. Unchecked:
     /// core validates every entry before offering it.
     pub sandbox_denial: Option<SandboxDenial>,
+    /// Images to show the model with `content` (ADR 0016, GRAFT-0181), e.g. a
+    /// `read` of a PNG. Core checks them against the caps and the model before
+    /// they go into the history, and replaces any it refuses with a text note.
+    pub images: Vec<crate::model::ToolImage>,
 }
 
 /// Writes and hosts an OS sandbox refused one shell command (ADR 0015).
@@ -42,16 +46,22 @@ impl SandboxDenial {
 
 impl ToolOutput {
     pub fn ok(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: false, error_kind: None, sandbox_denial: None }
+        Self { content: content.into(), is_error: false, error_kind: None, sandbox_denial: None, images: Vec::new() }
     }
 
     pub fn error(content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: true, error_kind: None, sandbox_denial: None }
+        Self { content: content.into(), is_error: true, error_kind: None, sandbox_denial: None, images: Vec::new() }
     }
 
     /// An error result of a known kind.
     pub fn failed(kind: ToolErrorKind, content: impl Into<String>) -> Self {
-        Self { content: content.into(), is_error: true, error_kind: Some(kind), sandbox_denial: None }
+        Self {
+            content: content.into(),
+            is_error: true,
+            error_kind: Some(kind),
+            sandbox_denial: None,
+            images: Vec::new(),
+        }
     }
 }
 
@@ -146,6 +156,9 @@ pub struct ToolContext<'a> {
     /// under `.oxgraft/outputs/` (ADR 0011, GRAFT-0152). False for
     /// `--ephemeral` runs, which write nothing; tools then just truncate.
     pub save_outputs: bool,
+    /// Whether `read` may return an image file as an image (`read_images`, ADR
+    /// 0016, GRAFT-0181). Off by default: the file is then refused as binary.
+    pub read_images: bool,
     /// Set when the user interrupts; long-running tools should stop promptly.
     pub cancel: &'a std::sync::atomic::AtomicBool,
 }

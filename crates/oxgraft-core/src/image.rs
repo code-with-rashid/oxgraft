@@ -1,5 +1,6 @@
 //! Image input (ADR 0014, GRAFT-0177, SPEC-0001 AC41-AC44): load a workspace
 //! file as a `Block::Image`, for `run --image PATH` and `@shot.png` mentions.
+//! Images tools return (ADR 0016, GRAFT-0181) pass [`admit_tool_images`].
 //!
 //! Fail closed: a path outside the workspace, one the approval policy denies
 //! reading (e.g. `.env`), anything that is not a regular file, a file over
@@ -9,7 +10,7 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use oxgraft_seams::Block;
+use oxgraft_seams::{Block, ToolImage, ToolOutput};
 
 /// Largest image that can be attached: Anthropic's per-image limit (5 MiB).
 pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
@@ -45,15 +46,91 @@ pub enum ImageError {
     TotalTooLarge(u64),
 }
 
-/// The decoded size of an image block's data (0 for other blocks).
+/// The decoded size of an image block's data, or of the images in a tool
+/// result (ADR 0016); 0 for other blocks.
 pub fn image_bytes(block: &Block) -> u64 {
     match block {
-        Block::Image { data, .. } => {
-            let padding = data.bytes().rev().take_while(|&b| b == b'=').count();
-            (data.len() / 4 * 3).saturating_sub(padding) as u64
-        }
+        Block::Image { data, .. } => oxgraft_seams::model::base64_decoded_len(data),
+        Block::ToolResult { images, .. } => images.iter().map(ToolImage::size).sum(),
         _ => 0,
     }
+}
+
+/// How many images `block` carries: 1 for an image, a tool result's count.
+pub fn image_count(block: &Block) -> usize {
+    match block {
+        Block::Image { .. } => 1,
+        Block::ToolResult { images, .. } => images.len(),
+        _ => 0,
+    }
+}
+
+/// What the agent loop knows when a tool returns images (GRAFT-0181).
+#[derive(Debug, Clone, Default)]
+pub struct ToolImageBudget {
+    /// The user opted in (`read_images`); off, every image is refused.
+    pub enabled: bool,
+    /// Why the current model can't take images, if it can't.
+    pub model_refusal: Option<String>,
+    /// Images already in this tool-results message.
+    pub in_message: usize,
+    /// Image bytes (decoded) the next request carries already: the history's
+    /// and this message's so far.
+    pub bytes: u64,
+}
+
+/// Keep the images of a tool's output that pass every check, in order, and
+/// replace each one that doesn't with a text note naming its type, size and
+/// why (ADR 0016, SPEC-0001 AC52-AC55): images from tools are off, the model
+/// can't take images, the bytes are not a PNG, JPEG, GIF or WebP whatever the
+/// tool said, over 5 MiB, past 20 images in one message, or past 20 MiB in the
+/// request. A note never fails the run. Each kept image gets a line saying it
+/// is attached, so the model knows which it is seeing.
+pub fn admit_tool_images(mut output: ToolOutput, budget: &ToolImageBudget) -> ToolOutput {
+    if output.images.is_empty() {
+        return output;
+    }
+    let (mut count, mut bytes) = (budget.in_message, budget.bytes);
+    let mut kept = Vec::new();
+    for image in std::mem::take(&mut output.images) {
+        let size = image.size();
+        let sniffed = sniff(&oxgraft_seams::model::base64_prefix(&image.data, 12));
+        let refusal = if !budget.enabled {
+            Some("images from tools are off (set `read_images = true` to allow them)".to_string())
+        } else if let Some(why) = &budget.model_refusal {
+            Some(why.clone())
+        } else if sniffed != Some(image.media_type.as_str()) {
+            Some("its bytes are not a PNG, JPEG, GIF or WebP image".to_string())
+        } else if size > MAX_IMAGE_BYTES {
+            Some(format!("over the {MAX_IMAGE_BYTES}-byte (5 MiB) limit per image"))
+        } else if count >= MAX_IMAGES {
+            Some(format!("at most {MAX_IMAGES} images per message"))
+        } else if check_total(bytes + size).is_err() {
+            Some(format!(
+                "at most {MAX_TOTAL_IMAGE_BYTES} bytes (20 MiB) of images per request, counting every image still in \
+                 the conversation (`/compact` or `/clear` in chat drops earlier ones)"
+            ))
+        } else {
+            None
+        };
+        let media_type = &image.media_type;
+        if !output.content.is_empty() && !output.content.ends_with('\n') {
+            output.content.push('\n');
+        }
+        match refusal {
+            Some(why) => {
+                output.content.push_str(&format!("[image not attached ({media_type}, {size} bytes): {why}]"));
+            }
+            None => {
+                output.content.push_str(&format!("[image attached: {media_type}, {size} bytes]"));
+                count += 1;
+                bytes += size;
+                kept.push(image);
+            }
+        }
+    }
+    output.images = kept;
+    output
 }
 
 /// The decoded size of all images in `blocks`.
@@ -66,39 +143,12 @@ pub fn check_total(total: u64) -> Result<(), ImageError> {
     if total > MAX_TOTAL_IMAGE_BYTES { Err(ImageError::TotalTooLarge(total)) } else { Ok(()) }
 }
 
-/// The media type of `bytes`, from their magic numbers only.
-pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
+/// The media type of `bytes`, from their magic numbers only (shared with the
+/// `read` tool through the seam, ADR 0016).
+pub use oxgraft_seams::model::sniff_image as sniff;
 
 /// Standard base64 with padding (RFC 4648), as both APIs expect.
-pub fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
+pub use oxgraft_seams::model::base64;
 
 /// Whether a mention's path names an image by its extension.
 pub fn has_image_extension(path: &str) -> bool {
@@ -438,6 +488,70 @@ mod tests {
         assert_eq!(images.len(), 1, "{warnings:?}");
         assert!(
             warnings.len() == 1 && warnings[0].starts_with("@b.png not attached") && warnings[0].contains("20 MiB")
+        );
+    }
+
+    fn with_images(images: Vec<ToolImage>) -> ToolOutput {
+        ToolOutput { images, ..ToolOutput::ok("`a.png` is an image") }
+    }
+
+    fn open() -> ToolImageBudget {
+        ToolImageBudget { enabled: true, ..ToolImageBudget::default() }
+    }
+
+    // SPEC-0001 AC52 (GRAFT-0181): an image that passes every check is kept, and
+    // the text says it is attached; output without images is left alone.
+    #[test]
+    fn tool_images_within_the_caps_are_kept() {
+        let png = ToolImage::from_bytes(PNG).unwrap();
+        let out = admit_tool_images(with_images(vec![png.clone()]), &open());
+        assert_eq!(out.images, vec![png.clone()]);
+        assert_eq!(out.content, format!("`a.png` is an image\n[image attached: image/png, {} bytes]", PNG.len()));
+        assert_eq!(admit_tool_images(ToolOutput::ok("x"), &open()), ToolOutput::ok("x"));
+        let tool_result = Block::ToolResult {
+            tool_use_id: "t".into(),
+            content: String::new(),
+            is_error: false,
+            images: vec![png.clone(), png],
+        };
+        assert_eq!((image_count(&tool_result), image_bytes(&tool_result)), (2, 2 * PNG.len() as u64));
+    }
+
+    // SPEC-0001 AC53-AC55 (GRAFT-0181): one note per refusal, naming the type,
+    // size and reason; the output stays a success and the run goes on.
+    #[test]
+    fn tool_images_past_a_check_become_text_notes() {
+        let png = ToolImage::from_bytes(PNG).unwrap();
+        let size = PNG.len() as u64;
+        let note = |budget: &ToolImageBudget, image: &ToolImage| {
+            let out = admit_tool_images(with_images(vec![image.clone()]), budget);
+            assert!(out.images.is_empty() && !out.is_error, "{out:?}");
+            let line = out.content.lines().last().unwrap().to_string();
+            assert!(line.starts_with("[image not attached ("), "{line}");
+            line
+        };
+        assert!(note(&ToolImageBudget::default(), &png).contains("read_images = true"));
+        let text_only = ToolImageBudget { model_refusal: Some("mock/m does not accept image input".into()), ..open() };
+        assert!(note(&text_only, &png).contains(&format!("image/png, {size} bytes): mock/m does not accept")));
+        let lying = ToolImage { media_type: "image/png".into(), data: base64(b"<svg></svg>") };
+        assert!(note(&open(), &lying).contains("not a PNG"));
+        let gif_called_png = ToolImage { media_type: "image/png".into(), data: base64(b"GIF89a......") };
+        assert!(note(&open(), &gif_called_png).contains("not a PNG"));
+        let mut big = PNG.to_vec();
+        big.resize(MAX_IMAGE_BYTES as usize + 1, 0);
+        assert!(note(&open(), &ToolImage::from_bytes(&big).unwrap()).contains("5 MiB"));
+        let full = ToolImageBudget { in_message: MAX_IMAGES, ..open() };
+        assert!(note(&full, &png).contains("at most 20 images"));
+        let heavy = ToolImageBudget { bytes: MAX_TOTAL_IMAGE_BYTES - size + 1, ..open() };
+        assert!(note(&heavy, &png).contains("20 MiB"));
+        // The caps count the images kept earlier in the same output.
+        let room = ToolImageBudget { bytes: MAX_TOTAL_IMAGE_BYTES - size, ..open() };
+        let out = admit_tool_images(with_images(vec![png.clone(), png]), &room);
+        assert_eq!(out.images.len(), 1);
+        assert!(
+            out.content.contains("[image attached") && out.content.contains("[image not attached"),
+            "{}",
+            out.content
         );
     }
 }

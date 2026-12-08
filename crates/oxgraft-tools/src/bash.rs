@@ -941,6 +941,7 @@ mod tests {
             max_output_chars: 2_000,
             cancel: &f.cancel,
             save_outputs: false,
+            read_images: false,
         };
         // Past the in-memory budget, so a stream copy would be started.
         let size = STREAM_BUDGET + 100_000;
@@ -969,6 +970,7 @@ mod tests {
             max_output_chars: 2_000,
             cancel: &f.cancel,
             save_outputs: false,
+            read_images: false,
         };
         let out = Bash.run_with(&json!({"command": "touch ran.txt"}), &ctx, false);
         assert!(out.is_error && out.content.contains("command not run"), "{}", out.content);
@@ -1114,6 +1116,7 @@ mod tests {
                 snapshots: &f.snapshots,
                 max_output_chars: 2_000,
                 save_outputs: false,
+                read_images: false,
                 cancel: &f.cancel,
             };
             Bash.run(&input, &ctx)
@@ -1157,6 +1160,7 @@ mod tests {
             max_output_chars: 2_000,
             cancel: &f.cancel,
             save_outputs: true,
+            read_images: false,
         };
         Bash.run_with(&input, &ctx, false)
     }

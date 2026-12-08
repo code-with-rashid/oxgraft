@@ -11,7 +11,8 @@
 //! `"images": false` at the top level makes the mock a text-only model (it
 //! refuses image input, ADR 0014). In a turn's text, `{images}` is replaced by
 //! the media types and decoded sizes of the images in the request, e.g.
-//! `image/png:67`, or `none`, so tests can check what was sent.
+//! `image/png:67`, or `none`, so tests can check what was sent; `{tool_images}`
+//! likewise lists the images inside tool results (ADR 0016, GRAFT-0181).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -119,7 +120,9 @@ impl Provider for Mock {
         }
         let mut content = Vec::new();
         if !turn.text.is_empty() {
-            content.push(Block::text(turn.text.replace("{images}", &seen_images(req))));
+            content.push(Block::text(
+                turn.text.replace("{images}", &seen_images(req)).replace("{tool_images}", &seen_tool_images(req)),
+            ));
         }
         for (i, call) in turn.tool_calls.iter().enumerate() {
             content.push(Block::ToolUse {
@@ -161,6 +164,22 @@ fn seen_images(req: &CompletionRequest) -> String {
             }
             _ => None,
         })
+        .collect();
+    if seen.is_empty() { "none".into() } else { seen.join(", ") }
+}
+
+/// The same for the images inside tool results (GRAFT-0181).
+fn seen_tool_images(req: &CompletionRequest) -> String {
+    let seen: Vec<String> = req
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult { images, .. } => Some(images),
+            _ => None,
+        })
+        .flatten()
+        .map(|i| format!("{}:{}", i.media_type, i.size()))
         .collect();
     if seen.is_empty() { "none".into() } else { seen.join(", ") }
 }
@@ -211,5 +230,21 @@ mod tests {
         let c = mock.complete(&with_image).unwrap();
         assert_eq!(c.content, vec![Block::text("saw image/png:4")]);
         assert_eq!(mock.complete(&req()).unwrap().content, vec![Block::text("saw none")]);
+    }
+
+    // SPEC-0001 AC58 (GRAFT-0181): `{tool_images}` lists the images inside tool
+    // results, apart from the user's.
+    #[test]
+    fn reports_tool_result_images() {
+        let script: Script = serde_json::from_str(r#"{"turns":[{"text":"{images} / {tool_images}"}]}"#).unwrap();
+        let mut with_image = req();
+        with_image.messages[0].content.push(Block::ToolResult {
+            tool_use_id: "t".into(),
+            content: String::new(),
+            is_error: false,
+            images: vec![oxgraft_seams::ToolImage { media_type: "image/gif".into(), data: "R0lGODlh".into() }],
+        });
+        let c = Mock::new(script).complete(&with_image).unwrap();
+        assert_eq!(c.content, vec![Block::text("none / image/gif:6")]);
     }
 }

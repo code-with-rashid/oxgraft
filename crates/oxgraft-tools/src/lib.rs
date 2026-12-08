@@ -100,6 +100,21 @@ pub(crate) mod testing {
         }
 
         pub fn run_with(&self, tool: &dyn Tool, input: Value, edit_format: &dyn EditFormat) -> ToolOutput {
+            self.run_ctx(tool, input, edit_format, false)
+        }
+
+        /// Run with `read_images` on (GRAFT-0181).
+        pub fn run_reading_images(&self, tool: &dyn Tool, input: Value) -> ToolOutput {
+            self.run_ctx(tool, input, &SearchReplace, true)
+        }
+
+        fn run_ctx(
+            &self,
+            tool: &dyn Tool,
+            input: Value,
+            edit_format: &dyn EditFormat,
+            read_images: bool,
+        ) -> ToolOutput {
             let ctx = ToolContext {
                 workspace: &self.dir,
                 edit_format,
@@ -107,6 +122,7 @@ pub(crate) mod testing {
                 snapshots: &self.snapshots,
                 max_output_chars: 2_000,
                 save_outputs: true,
+                read_images,
                 cancel: &self.cancel,
             };
             tool.run(&input, &ctx)

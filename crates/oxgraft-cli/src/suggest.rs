@@ -177,10 +177,7 @@ mod tests {
     }
 
     fn result(id: &str, content: &str) -> Message {
-        Message {
-            role: oxgraft_seams::Role::User,
-            content: vec![Block::ToolResult { tool_use_id: id.into(), content: content.into(), is_error: false }],
-        }
+        Message { role: oxgraft_seams::Role::User, content: vec![Block::tool_result(id, content, false)] }
     }
 
     // GRAFT-0164, SPEC-0004 AC33: only commands that ran as written count.

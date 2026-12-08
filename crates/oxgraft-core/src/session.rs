@@ -383,10 +383,8 @@ impl Session {
         }
         let results = ids
             .iter()
-            .map(|id| oxgraft_seams::Block::ToolResult {
-                tool_use_id: id.clone(),
-                content: "Not executed: the previous run was interrupted.".into(),
-                is_error: true,
+            .map(|id| {
+                oxgraft_seams::Block::tool_result(id.clone(), "Not executed: the previous run was interrupted.", true)
             })
             .collect();
         self.messages.push(Message { role: oxgraft_seams::Role::User, content: results });
@@ -486,10 +484,7 @@ mod fork_tests {
                 name: "ls".into(),
                 input: serde_json::json!({}),
             }]),
-            Message {
-                role: oxgraft_seams::Role::User,
-                content: vec![Block::ToolResult { tool_use_id: "t".into(), content: "a".into(), is_error: false }],
-            },
+            Message { role: oxgraft_seams::Role::User, content: vec![Block::tool_result("t", "a", false)] },
             Message::assistant(vec![Block::text("answer 1")]),
             Message::user("task 2"),
             Message::assistant(vec![Block::text("answer 2")]),

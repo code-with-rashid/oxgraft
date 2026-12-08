@@ -983,6 +983,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.checkpoints = cfg.checkpoints;
     config.pin_system_prompt = cfg.pin_system_prompt;
     config.defer_mcp_tools = cfg.defer_mcp_tools;
+    config.read_images = cfg.read_images;
     config.compact_at = cfg.compact_at;
     config.verify_prompt = cfg.verify_prompt;
     config.parallel_reads = cfg.parallel_reads;
@@ -1489,6 +1490,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "checkpoints", cfg.checkpoints),
         format!("{:<20} {}", "pin_system_prompt", cfg.pin_system_prompt),
         format!("{:<20} {}", "defer_mcp_tools", cfg.defer_mcp_tools),
+        format!("{:<20} {}", "read_images", cfg.read_images),
         format!("{:<20} {}", "compact_at", cfg.compact_at.map_or("off".to_string(), |v| v.to_string())),
         format!("{:<20} {}", "verify_prompt", cfg.verify_prompt),
         format!("{:<20} {}", "parallel_reads", cfg.parallel_reads),

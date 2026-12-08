@@ -2023,10 +2023,9 @@ fn traced_history(ws: &Ws, pairs: usize) -> Session {
             Block::text(format!("reading f{i}")),
             Block::ToolUse { id: id.clone(), name: "read".into(), input: json!({"path": format!("f{i}.txt")}) },
         ]));
-        session.messages.push(Message {
-            role: Role::User,
-            content: vec![Block::ToolResult { tool_use_id: id, content: "y".repeat(2_000), is_error: false }],
-        });
+        session
+            .messages
+            .push(Message { role: Role::User, content: vec![Block::tool_result(id, "y".repeat(2_000), false)] });
     }
     session
 }

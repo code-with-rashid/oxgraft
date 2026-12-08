@@ -1,4 +1,5 @@
-use oxgraft_seams::{Action, EditFormat, Tool, ToolContext, ToolErrorKind, ToolOutput, ToolSpec};
+use oxgraft_seams::model::sniff_image;
+use oxgraft_seams::{Action, EditFormat, Tool, ToolContext, ToolErrorKind, ToolImage, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
 use crate::util::{display, looks_binary, opt_str, opt_u64, resolve, str_field, truncate};
@@ -8,6 +9,9 @@ const DEFAULT_READ_LINES: u64 = 2_000;
 /// Files above these sizes are refused instead of loaded into memory (stability).
 const MAX_READ_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_EDIT_BYTES: u64 = 10 * 1024 * 1024;
+/// Largest image `read` returns as an image (GRAFT-0181): Anthropic's per-image limit,
+/// the same as for attached images (`oxgraft-core::image::MAX_IMAGE_BYTES`).
+const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 
 /// A syntax check for data files after a write or edit (GRAFT-0105, a light
 /// version of the diagnostics OpenCode and Aider report after edits): JSON and
@@ -151,6 +155,23 @@ impl Tool for Read {
             }
             Err(e) => return ToolOutput::error(format!("cannot read `{path}`: {e}")),
         };
+        // GRAFT-0181 (after Claude Code's Read): with `read_images` on, a PNG,
+        // JPEG, GIF or WebP file (told by its bytes, not its name) comes back as
+        // an image. Core checks it against the caps and the model, and turns it
+        // into a note if it can't be shown; `offset` and `limit` don't apply.
+        if ctx.read_images
+            && let Some(media_type) = sniff_image(&bytes)
+        {
+            let size = bytes.len() as u64;
+            if size > MAX_IMAGE_BYTES {
+                return ToolOutput::error(format!(
+                    "`{path}` is an image ({media_type}, {size} bytes), over the {MAX_IMAGE_BYTES}-byte (5 MiB) \
+                     limit for images; not shown"
+                ));
+            }
+            let note = format!("`{path}` is an image ({media_type}, {size} bytes).");
+            return ToolOutput { images: ToolImage::from_bytes(&bytes).into_iter().collect(), ..ToolOutput::ok(note) };
+        }
         if looks_binary(&bytes) {
             return ToolOutput::error(format!("`{path}` looks like a binary file ({} bytes); not shown", bytes.len()));
         }
@@ -629,6 +650,40 @@ mod tests {
         assert!(f.run(&Read, json!({})).is_error);
         std::fs::write(f.dir.join("bin"), [0u8, 1, 2]).unwrap();
         assert!(f.run(&Read, json!({"path": "bin"})).content.contains("binary"));
+    }
+
+    // SPEC-0001 AC50 (GRAFT-0181): with `read_images` on, an image file (told
+    // by its bytes) comes back as an image with a line naming it; off, it is
+    // refused as binary as before; other files read the same either way.
+    #[test]
+    fn read_returns_image_files_as_images_when_asked() {
+        let f = Fixture::new("read-image");
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        std::fs::write(f.dir.join("shot.png"), &png).unwrap();
+        std::fs::write(f.dir.join("photo.txt"), [0xFF, 0xD8, 0xFF, 0xE0, 0, 1]).unwrap();
+        f.file("a.txt", "one\n");
+        let out = f.run_reading_images(&Read, json!({"path": "shot.png", "offset": 5}));
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content, format!("`shot.png` is an image (image/png, {} bytes).", png.len()));
+        assert_eq!(out.images, vec![ToolImage::from_bytes(&png).unwrap()]);
+        let jpeg = f.run_reading_images(&Read, json!({"path": "photo.txt"}));
+        assert_eq!(jpeg.images[0].media_type, "image/jpeg", "the name is not trusted");
+        // Off (the default): as before.
+        let off = f.run(&Read, json!({"path": "shot.png"}));
+        assert!(off.is_error && off.content.contains("binary") && off.images.is_empty(), "{}", off.content);
+        assert_eq!(f.run_reading_images(&Read, json!({"path": "a.txt"})), f.run(&Read, json!({"path": "a.txt"})));
+        // A fake image (text named .png) is read as text.
+        f.file("fake.png", "not an image\n");
+        let fake = f.run_reading_images(&Read, json!({"path": "fake.png"}));
+        assert!(fake.images.is_empty() && fake.content.contains("not an image"));
+        // Over 5 MiB: refused, naming the limit.
+        let mut big = png.clone();
+        big.resize(MAX_IMAGE_BYTES as usize + 1, 0);
+        std::fs::write(f.dir.join("big.png"), &big).unwrap();
+        let big = f.run_reading_images(&Read, json!({"path": "big.png"}));
+        assert!(big.is_error && big.images.is_empty() && big.content.contains("5 MiB"), "{}", big.content);
+        // Outside the workspace: refused as for any read.
+        assert!(f.run_reading_images(&Read, json!({"path": "../x.png"})).is_error);
     }
 
     // SPEC-0002 AC2

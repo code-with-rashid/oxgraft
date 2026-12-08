@@ -449,6 +449,7 @@ mod tests {
             snapshots: &f.snapshots,
             max_output_chars: 2_000,
             save_outputs,
+            read_images: false,
             cancel: &f.cancel,
         }
     }

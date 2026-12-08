@@ -48,7 +48,31 @@ pub fn images_as_text(mut messages: Vec<Message>) -> Vec<Message> {
             *block = Block::text(format!("[The user attached an image ({media_type}); it is not shown here.]"));
         }
     }
+    tool_images_as_text(messages)
+}
+
+/// `messages` with the images inside tool results replaced by a line in the
+/// result's text naming each one (type, size), for a request to a model that
+/// can't take images (ADR 0016, GRAFT-0181): after `/model` switches to a
+/// text-only model, or for its compaction summary. The history keeps them.
+pub fn tool_images_as_text(mut messages: Vec<Message>) -> Vec<Message> {
+    for block in messages.iter_mut().flat_map(|m| m.content.iter_mut()) {
+        if let Block::ToolResult { content, images, .. } = block {
+            for image in std::mem::take(images) {
+                content.push_str(&format!(
+                    "\n[The tool returned an image ({}, {} bytes); it is not shown here: this model does not take \
+                     images.]",
+                    image.media_type,
+                    image.size()
+                ));
+            }
+        }
+    }
     messages
+}
+
+fn result_tokens(content: &str, images: &[oxgraft_seams::ToolImage]) -> usize {
+    estimate_tokens(content) + images.len() * IMAGE_TOKENS
 }
 
 fn block_tokens(block: &Block) -> usize {
@@ -56,7 +80,7 @@ fn block_tokens(block: &Block) -> usize {
         Block::Text { text } => estimate_tokens(text),
         Block::Image { .. } => IMAGE_TOKENS,
         Block::ToolUse { name, input, .. } => estimate_tokens(name) + estimate_tokens(&input.to_string()),
-        Block::ToolResult { content, .. } => estimate_tokens(content),
+        Block::ToolResult { content, images, .. } => result_tokens(content, images),
         Block::Opaque { raw, .. } => estimate_tokens(&raw.to_string()),
     }
 }
@@ -90,12 +114,10 @@ pub fn view(messages: &[Message], elided: &BTreeSet<String>) -> Vec<Message> {
                 .content
                 .iter()
                 .map(|b| match b {
-                    Block::ToolResult { tool_use_id, content, is_error } if elided.contains(tool_use_id) => {
-                        Block::ToolResult {
-                            tool_use_id: tool_use_id.clone(),
-                            content: stub(estimate_tokens(content)),
-                            is_error: *is_error,
-                        }
+                    Block::ToolResult { tool_use_id, content, is_error, .. } if elided.contains(tool_use_id) => {
+                        // An elided result drops its images too (GRAFT-0181): the stub says
+                        // to run the tool again.
+                        Block::tool_result(tool_use_id.clone(), stub(estimate_tokens(content)), *is_error)
                     }
                     other => other.clone(),
                 })
@@ -127,10 +149,10 @@ pub fn plan(
     let mut candidates_tokens = 0;
     for (index, message) in messages.iter().enumerate().rev() {
         for block in message.content.iter().rev() {
-            if let Block::ToolResult { tool_use_id, content, .. } = block
+            if let Block::ToolResult { tool_use_id, content, images, .. } = block
                 && !elided.contains(tool_use_id)
             {
-                let tokens = estimate_tokens(content);
+                let tokens = result_tokens(content, images);
                 candidates_tokens += tokens;
                 items.push(ContextItem {
                     id: tool_use_id.clone(),
@@ -234,6 +256,30 @@ mod tests {
         assert!(messages[0].has_images(), "the history itself is untouched");
     }
 
+    // SPEC-0001 AC56-AC57 (GRAFT-0181): a tool result's image counts as an
+    // image in estimates; for a text-only model it becomes a line in the
+    // result's text naming its type and size; an elided result drops it.
+    #[test]
+    fn tool_result_images_are_estimated_named_and_elided() {
+        let image = oxgraft_seams::ToolImage { media_type: "image/gif".into(), data: "R0lGODlh".into() };
+        let result = Block::ToolResult {
+            tool_use_id: "t1".into(),
+            content: "a".repeat(400),
+            is_error: false,
+            images: vec![image],
+        };
+        let messages = vec![Message { role: Role::User, content: vec![result] }];
+        assert_eq!(view_tokens(&messages, &BTreeSet::new()), 100 + IMAGE_TOKENS);
+        for named in [tool_images_as_text(messages.clone()), images_as_text(messages.clone())] {
+            assert!(!named[0].has_tool_images());
+            let Block::ToolResult { content, .. } = &named[0].content[0] else { panic!() };
+            assert!(content.ends_with("[The tool returned an image (image/gif, 6 bytes); it is not shown here: this model does not take images.]"), "{content}");
+        }
+        assert!(messages[0].has_tool_images(), "the history itself is untouched");
+        let elided = view(&messages, &BTreeSet::from(["t1".to_string()]));
+        assert!(!elided[0].has_tool_images(), "an elided result drops its images");
+    }
+
     /// Keeps pinned items, then the rest in the order offered while they fit.
     struct InOrder;
     static INFO: StrategyInfo =
@@ -288,6 +334,7 @@ mod tests {
                     tool_use_id: format!("t{t}"),
                     content: "x".repeat(bytes),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             });
         }
@@ -396,6 +443,7 @@ mod tests {
                         tool_use_id: format!("t{t}{s}"),
                         content: "x".repeat(60_000),
                         is_error: false,
+                        images: Vec::new(),
                     })
                     .collect(),
             });

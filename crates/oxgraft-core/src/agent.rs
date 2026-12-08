@@ -142,6 +142,11 @@ pub struct AgentConfig {
     /// Keep MCP tool schemas out of requests until `tool_search` finds them
     /// (GRAFT-0167, after Hermes Agent and VT Code). Off by default (trial).
     pub defer_mcp_tools: bool,
+    /// Let `read` return PNG, JPEG, GIF and WebP files as images the model sees
+    /// (GRAFT-0181, ADR 0016, after Claude Code's Read). Core still checks each
+    /// image against the caps and the model; a refused one becomes a text note.
+    /// Off by default (trial): the file is then refused as binary, as before.
+    pub read_images: bool,
     /// Compact once a request uses this many tokens, even when 80% of the
     /// window is further away (GRAFT-0168, after Claude Code's ~400K point on
     /// 1M-token models: compact for quality, not only to fit). `None`: 80% only.
@@ -212,6 +217,7 @@ impl AgentConfig {
             secrets: crate::secrets::Secrets::default(),
             pin_system_prompt: false,
             defer_mcp_tools: false,
+            read_images: false,
             compact_at: None,
             verify_prompt: false,
             recall: false,
@@ -494,6 +500,11 @@ const VERIFY_PROMPT: &str = "\n\nVERIFYING YOUR WORK: nothing checks your work a
      again from that clean state. Report what you ran and what it printed; if you could not check something, say \
      so instead of calling it verified.";
 
+/// Added to the system prompt when `read_images` is on and the model takes
+/// images (GRAFT-0181): the `read` tool's own description stays the same.
+const READ_IMAGES_PROMPT: &str = "\n\nIMAGES: `read` returns PNG, JPEG, GIF and WebP files (up to 5 MiB) as images \
+     you can see; read a screenshot, diagram or mockup to look at it.";
+
 /// Tool calls executed per model turn; extra calls get an error result (stability).
 const MAX_CALLS_PER_TURN: usize = 32;
 /// Consecutive failing verify rounds before automatic checks pause (Aider uses 3).
@@ -591,6 +602,7 @@ struct ToolEnv<'a> {
     sandbox: &'a dyn oxgraft_seams::Sandbox,
     max_output_chars: usize,
     save_outputs: bool,
+    read_images: bool,
     cancel: &'a AtomicBool,
 }
 
@@ -621,6 +633,7 @@ fn run_tool(tool: &dyn Tool, name: &str, input: &Value, file: Option<&std::path:
         snapshots: &snapshots,
         max_output_chars: env.max_output_chars,
         save_outputs: env.save_outputs,
+        read_images: env.read_images,
         cancel: env.cancel,
     };
     let output = catch_unwind(AssertUnwindSafe(|| tool.run(input, &ctx))).unwrap_or_else(|_| {
@@ -1141,6 +1154,12 @@ impl<'a> Agent<'a> {
         if self.config.verify_prompt && self.config.verify_command.is_none() && depth == 0 {
             p.push_str(VERIFY_PROMPT);
         }
+        // GRAFT-0181: say so only when it is on and this model can see images,
+        // so the prompt of every other run is unchanged.
+        let (provider, model) = self.backend(depth);
+        if self.config.read_images && provider.accepts_images(model) {
+            p.push_str(READ_IMAGES_PROMPT);
+        }
         if let Some(extra) = &self.config.append_system {
             p.push_str("\n\n");
             p.push_str(extra);
@@ -1188,6 +1207,24 @@ impl<'a> Agent<'a> {
                 provider.id()
             )
         })
+    }
+
+    /// Check the images a tool returned (GRAFT-0181, ADR 0016) against the
+    /// opt-in, the model and the caps, counting every image in the history and
+    /// in this turn's earlier `results`; refused ones become text notes.
+    fn admit_tool_images(&self, session: &Session, results: &[Block], output: ToolOutput, depth: u32) -> ToolOutput {
+        if output.images.is_empty() {
+            return output;
+        }
+        let (provider, model) = self.backend(depth);
+        let budget = crate::image::ToolImageBudget {
+            enabled: self.config.read_images,
+            model_refusal: (!provider.accepts_images(model))
+                .then(|| format!("{}/{model} does not accept image input", provider.id())),
+            in_message: results.iter().map(crate::image::image_count).sum(),
+            bytes: crate::image::total_bytes(session.messages.iter().flat_map(|m| &m.content).chain(results)),
+        };
+        crate::image::admit_tool_images(output, &budget)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1384,18 +1421,26 @@ impl<'a> Agent<'a> {
             self.prune_context(session, emit);
             // History from a resumed session, or kept across `/model`, may hold
             // images this model can't take: refuse, never strip them (ADR 0014).
-            if session.messages.iter().any(Message::has_images)
-                && let Some(reason) = self.images_refused(depth).or_else(|| {
-                    let total = crate::image::total_bytes(session.messages.iter().flat_map(|m| &m.content));
+            // Images tools returned (GRAFT-0181) are named in text instead for
+            // such a model: the tool's own text already says what it returned.
+            let mut messages = crate::context::view(&session.messages, &session.elided_outputs);
+            let user_images = messages.iter().any(Message::has_images);
+            let tool_images = messages.iter().any(Message::has_tool_images);
+            if (user_images || tool_images)
+                && let Some(reason) = user_images.then(|| self.images_refused(depth)).flatten().or_else(|| {
+                    let total = crate::image::total_bytes(messages.iter().flat_map(|m| &m.content));
                     crate::image::check_total(total).err().map(|e| e.to_string())
                 })
             {
                 return self.finish(session, emit, Status::Failed(reason), turn - 1, usage, final_text);
             }
+            if tool_images && !self.backend(depth).0.accepts_images(self.backend(depth).1) {
+                messages = crate::context::tool_images_as_text(messages);
+            }
             let request = CompletionRequest {
                 model: self.backend(depth).1.to_string(),
                 system: system.clone(),
-                messages: crate::context::view(&session.messages, &session.elided_outputs),
+                messages,
                 tools: {
                     let mut tools = if depth == 0 && self.config.defer_mcp_tools {
                         let mut found = crate::deferred::used_in(&session.messages);
@@ -1523,7 +1568,7 @@ impl<'a> Agent<'a> {
                             "Not executed: another call in this reply was malformed. Send all calls again.".to_string(),
                             |(_, w)| format!("Not executed: {w}. Send a corrected call."),
                         );
-                        Block::ToolResult { tool_use_id: id.to_string(), content: why, is_error: true }
+                        Block::tool_result(id, why, true)
                     })
                     .collect();
                 trail.push(bad);
@@ -1790,6 +1835,7 @@ impl<'a> Agent<'a> {
                             emit(event);
                         }
                         let output = ToolOutput { content: self.config.secrets.mask(&output.content), ..output };
+                        let output = self.admit_tool_images(session, &results, output, depth);
                         emit(&Event::ToolResult {
                             id: id.clone(),
                             ok: !output.is_error,
@@ -1801,6 +1847,7 @@ impl<'a> Agent<'a> {
                             tool_use_id: id.clone(),
                             content: output.content,
                             is_error: output.is_error,
+                            images: output.images,
                         });
                     }
                     index = end;
@@ -1845,6 +1892,7 @@ impl<'a> Agent<'a> {
                 };
                 // Known secret values never enter the history or the event stream (GRAFT-0145).
                 let output = ToolOutput { content: self.config.secrets.mask(&output.content), ..output };
+                let output = self.admit_tool_images(session, &results, output, depth);
                 emit(&Event::ToolResult {
                     id: id.clone(),
                     ok: !output.is_error,
@@ -1855,7 +1903,12 @@ impl<'a> Agent<'a> {
                     changed_files = true;
                 }
                 consecutive_errors = if output.is_error { consecutive_errors + 1 } else { 0 };
-                results.push(Block::ToolResult { tool_use_id: id, content: output.content, is_error: output.is_error });
+                results.push(Block::ToolResult {
+                    tool_use_id: id,
+                    content: output.content,
+                    is_error: output.is_error,
+                    images: output.images,
+                });
             }
             // Automatic verification after edits (GRAFT-0039, Aider's lint/test-and-fix loop).
             if changed_files
@@ -2544,6 +2597,7 @@ impl<'a> Agent<'a> {
             sandbox: self.toolkit.sandbox.as_ref(),
             max_output_chars: self.config.max_output_chars,
             save_outputs: !session.ephemeral,
+            read_images: self.config.read_images,
             cancel: &self.config.cancel,
         }
     }

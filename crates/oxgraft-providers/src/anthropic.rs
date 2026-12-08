@@ -137,6 +137,10 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+fn image_json(media_type: &str, data: &str) -> Value {
+    json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+}
+
 fn messages_json(req: &CompletionRequest) -> Vec<Value> {
     req.messages
         .iter()
@@ -154,17 +158,27 @@ fn messages_json(req: &CompletionRequest) -> Vec<Value> {
                         let input = if input.is_object() { input.clone() } else { json!({ "unparsed_input": input }) };
                         Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
                     }
-                    Block::ToolResult { tool_use_id, content, is_error } => Some(json!({
+                    Block::ToolResult { tool_use_id, content, is_error, images } if images.is_empty() => Some(json!({
                         "type": "tool_result",
                         "tool_use_id": tool_use_id,
                         "content": if content.is_empty() { "(no output)" } else { content.as_str() },
                         "is_error": is_error,
                     })),
+                    // Images a tool returned go inside its result, after the text
+                    // (ADR 0016, GRAFT-0181): `content` becomes a list of blocks.
+                    Block::ToolResult { tool_use_id, content, is_error, images } => {
+                        let text = if content.is_empty() { "(no output)" } else { content.as_str() };
+                        let mut parts = vec![json!({"type": "text", "text": text})];
+                        parts.extend(images.iter().map(|i| image_json(&i.media_type, &i.data)));
+                        Some(json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": parts,
+                            "is_error": is_error,
+                        }))
+                    }
                     // Native image block with a base64 source (ADR 0014, GRAFT-0177).
-                    Block::Image { media_type, data } => Some(json!({
-                        "type": "image",
-                        "source": {"type": "base64", "media_type": media_type, "data": data},
-                    })),
+                    Block::Image { media_type, data } => Some(image_json(media_type, data)),
                     Block::Opaque { provider, raw } if provider == ID => Some(raw.clone()),
                     Block::Opaque { .. } => None,
                 })
@@ -397,10 +411,7 @@ mod tests {
                     Block::Opaque { provider: "openai".into(), raw: json!({}) },
                     Block::ToolUse { id: "t1".into(), name: "read".into(), input: json!({"path": "a"}) },
                 ]),
-                Message {
-                    role: Role::User,
-                    content: vec![Block::ToolResult { tool_use_id: "t1".into(), content: "x".into(), is_error: false }],
-                },
+                Message { role: Role::User, content: vec![Block::tool_result("t1", "x", false)] },
             ],
             tools: vec![ToolSpec {
                 name: "read".into(),
@@ -449,6 +460,43 @@ mod tests {
         assert_eq!(content[1], json!({"type": "text", "text": "what is this?"}));
         assert!(provider().accepts_images(DEFAULT_MODEL));
         assert!(!provider().accepts_images("not-claude"));
+    }
+
+    // SPEC-0001 AC51 (GRAFT-0181): an image a tool returned goes inside its
+    // `tool_result`, after the text; a result without images keeps a string.
+    #[test]
+    fn tool_result_images_go_inside_the_tool_result() {
+        let image = oxgraft_seams::ToolImage { media_type: "image/jpeg".into(), data: "/9j/".into() };
+        let req = CompletionRequest {
+            model: DEFAULT_MODEL.into(),
+            system: String::new(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![
+                    Block::ToolResult {
+                        tool_use_id: "t1".into(),
+                        content: "`a.jpg` is an image".into(),
+                        is_error: false,
+                        images: vec![image],
+                    },
+                    Block::tool_result("t2", "plain", false),
+                ],
+            }],
+            tools: vec![],
+            max_tokens: 10,
+            session_id: None,
+        };
+        let body = provider().request_body(&req);
+        let content = &body["messages"][0]["content"];
+        assert_eq!(
+            content[0],
+            json!({"type": "tool_result", "tool_use_id": "t1", "is_error": false, "content": [
+                {"type": "text", "text": "`a.jpg` is an image"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "/9j/"}},
+            ]})
+        );
+        assert_eq!(content[1]["content"], "plain");
+        assert_eq!(content.as_array().unwrap().len(), 2, "no image block outside the result");
     }
 
     // SPEC-0001 AC3

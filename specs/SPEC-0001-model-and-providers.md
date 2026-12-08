@@ -108,3 +108,40 @@ provider-neutral conversation model and a small `Provider` trait.
 - **AC46** `--image` and `@` mentions share the caps (20 images per message,
   AC42; 20 MiB per request, AC45): images given with `--image` count first,
   and a mention past either cap gets a warning and is skipped; the run goes on.
+- **AC50** With `read_images = true` (config; off by default, GRAFT-0181), the
+  `read` tool returns a file whose bytes are PNG, JPEG, GIF or WebP (sniffed,
+  whatever its name) as an image (`ToolResult.images`, ADR 0016) with a line
+  naming its path, media type and size; `offset` and `limit` don't apply, and
+  one over 5 MiB is an error naming the limit. Off, such a file is refused as
+  binary as before, and other files read the same either way. The workspace
+  and `read` approval rules apply unchanged. When it is on and the model takes
+  images, the system prompt says `read` shows images; otherwise it is unchanged.
+- **AC51** Anthropic gets a tool's images inside its `tool_result`, whose
+  `content` becomes a text block then `image` blocks (a result without images
+  keeps a string). OpenAI-compatible tool messages carry text only, so the
+  images follow the turn's tool messages in one user message, each group
+  labelled with its tool call id, before the turn's other text.
+- **AC52** Core keeps a tool's image only if `read_images` is on, the model
+  takes images, and its bytes are the media type the tool named; each kept
+  image adds `[image attached: TYPE, N bytes]` to the result's text.
+- **AC53** For a model without image support, the image is replaced by
+  `[image not attached (TYPE, N bytes): PROVIDER/MODEL does not accept image
+  input]` in the result's text; the call still succeeds and the run goes on.
+- **AC54** Images from tools count toward the 20 MiB per request (AC45) with
+  every image in the history, user-attached or read, and those earlier in the
+  same tool-results message; one past it becomes a note naming the cap and
+  `/compact`/`/clear`, never a failed run or a 413.
+- **AC55** At most 20 images go in one tool-results message, and core checks
+  the 5 MiB per image again; one past either becomes a note.
+- **AC56** Images from tools already in the history, sent to a model that
+  can't take them (after `/model`, or a resume on another model), are named in
+  the request as a line in their result's text (type, size); the session keeps
+  them, and the run goes on (unlike user-attached images, AC43). Compaction
+  summaries for such a model name them the same way.
+- **AC57** Token estimates count about 1,600 tokens per image in a tool result;
+  a tool result that context pruning elides drops its images with its text.
+- **AC58** The mock's `{tool_images}` lists the media types and decoded sizes
+  of the images inside tool results in the request, or `none`.
+- **AC59** Sessions save a tool result's images (the field is left out when
+  empty, so sessions saved earlier load unchanged), and a resumed session sends
+  them again.

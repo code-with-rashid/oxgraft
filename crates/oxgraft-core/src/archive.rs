@@ -393,6 +393,7 @@ mod tests {
                     tool_use_id: "1".into(),
                     content: "fn parse() { panic!(\"Unexpected EOF at line 42\") }".into(),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             },
             Message::assistant(vec![Block::ToolUse {
@@ -406,6 +407,7 @@ mod tests {
                     tool_use_id: "2".into(),
                     content: "error[E0308]: mismatched types in parse".into(),
                     is_error: true,
+                    images: Vec::new(),
                 }],
             },
         ]

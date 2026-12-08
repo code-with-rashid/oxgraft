@@ -468,6 +468,7 @@ mod tests {
             snapshots: &snapshots,
             max_output_chars: 1000,
             save_outputs: false,
+            read_images: false,
             cancel: &cancel,
         };
         let out = tool.run(&input, &ctx);
