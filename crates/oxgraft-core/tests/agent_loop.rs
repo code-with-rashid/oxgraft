@@ -2850,3 +2850,60 @@ fn manual_compaction_keeps_the_opening_notes_once() {
     assert!(first.contains("a question"), "{first}");
     let _ = std::fs::remove_file(&store);
 }
+
+// SPEC-0003 AC45 (C3 review fix): the verify gate judges a custom `[[tools]]`
+// tool by its expanded command (a mutating one counts as a change, a test or
+// build one as a verification) and counts an MCP call as a change, never as a
+// verification.
+#[test]
+fn verify_gate_judges_custom_and_mcp_tools_by_what_they_do() {
+    let ws = Ws::new("verify-gate-custom");
+    let defs: Vec<(String, oxgraft_tools::custom::ToolDef)> = [
+        r#"name = "make_dir"
+description = "Make the scratch directory"
+command = "mkdir d1""#,
+        r#"name = "run_checks"
+description = "Run the project's checks"
+command = "cargo check --manifest-path missing/Cargo.toml""#,
+    ]
+    .iter()
+    .map(|t| ("test".to_string(), toml::from_str(t).unwrap()))
+    .collect();
+    let (custom, warnings) = oxgraft_tools::custom::compile(defs, &oxgraft_tools::custom::reserved_names());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let call = |name: &str, input: serde_json::Value| json!({"tool_calls": [{"name": name, "input": input}]});
+    let write = |p: &str| call("write", json!({"path": p, "content": "x\n"}));
+    let script: Script = serde_json::from_value(json!({"turns": [
+        call("make_dir", json!({})),
+        write("a.txt"),
+        call("run_checks", json!({})),
+        write("a.txt"),
+        call("run_checks", json!({})),
+        call("mcp__gh__create_issue", json!({"title": "bug"})),
+        write("b.txt"),
+        {"text": "done"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.verify_gate = Some(1);
+    let mut tools = oxgraft_tools::builtin();
+    tools.push(Box::new(FakeMcp));
+    tools.extend(custom.into_iter().map(|t| Box::new(t) as Box<dyn oxgraft_seams::Tool>));
+    let mut agent = Agent::new(&toolkit, &provider, tools, &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done);
+    let r = tool_results(&events);
+    assert!(r[0].0 && ws.0.join("d1").is_dir(), "{r:?}");
+    assert!(!r[1].0 && r[1].1.starts_with("Not executed"), "the custom mkdir was a change: {r:?}");
+    assert!(r[2].1.contains("exit code:"), "{r:?}");
+    assert!(r[3].0, "the custom check cleared the gate: {r:?}");
+    assert!(r[5].0, "{r:?}");
+    assert!(!r[6].0 && r[6].1.starts_with("Not executed"), "the MCP call was a change: {r:?}");
+    assert!(!ws.0.join("b.txt").exists());
+}

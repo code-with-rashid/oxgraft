@@ -90,3 +90,13 @@ because any check segment was enough. `env` is now skipped like an assignment
 are changes, and a check counts only when it is reached (not after `false &&`,
 `||` or `exit`) and nothing after it may change files. SPEC-0003 AC35, test
 `hidden_changes_and_checks_that_do_not_run`.
+## Review fix (iteration 255)
+
+Review 222 (C3): the gate classified calls by tool name, so a custom
+`[[tools]]` shell tool (`make migrate`, `cargo test -p {crate}`) was neutral:
+it neither counted as a change nor cleared the gate, and MCP tools never
+counted at all. The agent loop now classifies a custom tool by its expanded
+command (its `action` is `bash` on that command), and an MCP call
+(`mcp__…`) counts as a change (its effects are unknown, so fail closed) and
+never as a verification. SPEC-0003 AC45; test
+`verify_gate_judges_custom_and_mcp_tools_by_what_they_do`.

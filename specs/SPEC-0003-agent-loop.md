@@ -162,3 +162,8 @@ trips. Every step is an event on the protocol stream.
   counts as a verification only if it is sure to be reached (not after
   `false &&`, `||` or `exit`) and nothing after it may change files
   (`cargo build && rm -rf src` is a change).
+- **AC45** The verify gate (AC24) judges a call by what the tool does, not its
+  name: a custom `[[tools]]` tool is classified as its expanded shell command
+  (a mutating command counts as a change, a test or build command as a
+  verification); an MCP tool call always counts as a change and never as a
+  verification.

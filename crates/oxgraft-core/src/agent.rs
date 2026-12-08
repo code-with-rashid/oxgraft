@@ -1397,7 +1397,7 @@ impl<'a> Agent<'a> {
                 index += 1;
                 let index = index - 1;
                 // GRAFT-0162: changes the automatic check will verify after this turn pass the gate.
-                let kind = crate::verify_gate::classify(&name, &input, &checks);
+                let kind = self.gate_kind(&name, &input, &checks);
                 let covered = auto_check && (changed_files || matches!(name.as_str(), "edit" | "write"));
                 emit(&Event::ToolCall { id: id.clone(), tool: name.clone(), input: input.clone() });
                 if name == "todo"
@@ -2343,6 +2343,28 @@ impl<'a> Agent<'a> {
             }
         }
         output
+    }
+
+    /// What a call means to the verify gate (GRAFT-0162), judged on what the
+    /// tool does, not its name (C3 review fix): a custom `[[tools]]` tool runs
+    /// its expanded command with bash semantics, so it is classified as that
+    /// command; an MCP tool's effects are unknown, so it counts as a change
+    /// (fail closed) and never as a verification.
+    fn gate_kind(&self, name: &str, input: &Value, known: &[&str]) -> crate::verify_gate::Kind {
+        if name.starts_with("mcp__") {
+            return crate::verify_gate::Kind::Mutation;
+        }
+        if name != "bash" {
+            let edit = self.toolkit.edit_format.as_ref();
+            if let Some(tool) = self.tools.iter().find(|t| t.spec(edit).name == name) {
+                let action = tool.action(input);
+                if action.tool == "bash" {
+                    let command = serde_json::json!({ "command": action.resource });
+                    return crate::verify_gate::classify("bash", &command, known);
+                }
+            }
+        }
+        crate::verify_gate::classify(name, input, known)
     }
 
     /// The saved-notes block, when memory is on and has notes (GRAFT-0170). A
