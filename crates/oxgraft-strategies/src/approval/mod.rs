@@ -66,14 +66,15 @@ fn wildcard_case(pattern: &str, text: &str, fold: bool) -> bool {
 /// - Any matching `deny` wins, whatever its position or specificity (Claude Code's
 ///   ordering; a narrow allow can never punch a hole in a deny).
 /// - Otherwise the last matching rule wins (OpenCode's ordering), else `fallback`.
-/// - Shell commands are split on `&&`, `||`, `;`, `|` and newlines; every part must
+/// - Shell commands are split on `&&`, `||`, `;`, `|`, a lone `&` and newlines; every part must
 ///   pass and the most restrictive decision applies, so `cargo *` cannot approve
 ///   `cargo test && rm -rf ~`. Command substitution (`$(`, backticks) is at least `ask`.
 /// - Wrappers are seen through (GRAFT-0117): `timeout 60 git push`, `env X=1 git push`,
 ///   `bash -c "git push"`, `cmd /c git push`, `pwsh -c "git push"` … are checked as the
 ///   wrapper *and* as the command they run, recursively; the most restrictive decision
 ///   wins and an inner check never turns anything into an allow. A payload that can't be
-///   inspected (`-EncodedCommand`, a variable, a substitution, an open quote) is denied
+///   inspected (`-EncodedCommand`, a variable, a substitution, an open quote, a shell
+///   reading its script from stdin or a file) is denied
 ///   when any shell deny rule exists, else at least asks. Nesting deeper than
 ///   `MAX_WRAP_DEPTH` is denied.
 #[derive(Debug, Clone)]
@@ -207,6 +208,7 @@ pub fn split_command(command: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut chars = command.chars().peekable();
+    let mut prev = None;
     while let Some(c) = chars.next() {
         let sep = match c {
             ';' | '\n' => true,
@@ -214,6 +216,8 @@ pub fn split_command(command: &str) -> Vec<String> {
                 chars.next();
                 true
             }
+            // `2>&1`, `<&3` and `&> f` redirect; a lone `&` ends a background command.
+            '&' => !matches!(prev, Some('>' | '<')) && chars.peek() != Some(&'>'),
             '|' => {
                 if chars.peek() == Some(&'|') {
                     chars.next();
@@ -230,6 +234,7 @@ pub fn split_command(command: &str) -> Vec<String> {
         } else {
             current.push(c);
         }
+        prev = Some(c);
     }
     if !current.trim().is_empty() {
         parts.push(current.trim().to_string());
@@ -542,6 +547,66 @@ mod tests {
         for cmd in ["timeout 60 cargo test", "env RUST_LOG=1 cargo test", "bash -c 'git status'", "nice git pull"] {
             assert_eq!(with_allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd}");
         }
+    }
+
+    fn strict_rules() -> OrderedRules {
+        OrderedRules::with_extra(vec![
+            Rule::new("bash", "*", Decision::Allow),
+            Rule::new("bash", "git push*", Decision::Deny),
+        ])
+    }
+
+    #[test]
+    fn background_commands_stdin_shells_and_more_wrappers_are_checked() {
+        // Review fix 206 (GRAFT-0117), SPEC-0006
+        let strict = strict_rules();
+        for cmd in [
+            "true & git push",
+            "true & timeout 5 git push",
+            "sleep 1 &git push",
+            "echo 'git push' | sh",
+            "echo 'git push' | bash -s",
+            "printf 'git push' | busybox sh",
+            "sh <<< 'git push'",
+            "bash <<EOF\ngit push\nEOF",
+            "cat x | zsh",
+            "echo 'git push' | dash -",
+            "echo 'git push' | ksh",
+            "echo 'git push' | fish",
+            "echo 'git push' | pwsh",
+            "echo 'git push' | powershell -NoProfile",
+            "echo 'git push' | pwsh -Command -",
+            "echo git push | cmd",
+            "bash script.sh",
+            "busybox sh -c 'git push'",
+            "script -c 'git push'",
+            "script -qc 'git push' /dev/null",
+            "flock /tmp/l git push",
+            "flock /tmp/l -c 'git push'",
+            "watch git push",
+            "watch -n 1 'git push'",
+            "coproc git push",
+            "coproc P { git push; }",
+            "su -c 'git push'",
+            "fish -C 'git push' -c true",
+        ] {
+            assert_eq!(strict.decide(&act("bash", cmd)), Decision::Deny, "{cmd}");
+        }
+        assert_eq!(
+            split_command("a & b 2>&1 &> f <&3 |& c"),
+            vec!["a", "b 2>&1 &> f <&3", "c"],
+            "redirections are not separators"
+        );
+        // Safe forms still behave.
+        let allow = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in ["echo a & echo b", "ls 2>&1", "cargo test &> log.txt", "ls -la 2>&1 | grep x", "sleep 1 &"] {
+            assert_eq!(allow.decide(&act("bash", cmd)), Decision::Allow, "{cmd}");
+            assert_eq!(strict.decide(&act("bash", cmd)), Decision::Allow, "{cmd}");
+        }
+        // Without a shell deny rule a stdin shell asks instead of being allowed.
+        assert_eq!(allow.decide(&act("bash", "echo ls | sh")), Decision::Ask);
+        let echo = OrderedRules::with_extra(vec![Rule::new("bash", "echo *", Decision::Allow)]);
+        assert_eq!(echo.decide(&act("bash", "echo a & rm -rf x")), Decision::Ask, "each background part is checked");
     }
 
     #[test]

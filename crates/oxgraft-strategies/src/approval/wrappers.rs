@@ -81,8 +81,8 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
     Some(out)
 }
 
-/// Split a command line into simple commands on `;`, newlines, `&&`, `||` and `|`,
-/// honouring quotes (unlike [`super::split_command`], which splits more eagerly).
+/// Split a command line into simple commands on `;`, newlines, `&&`, `||`, `|` and a
+/// lone `&` (not the `&` of `2>&1`, `<&3` or `&> f`), honouring quotes (unlike [`super::split_command`], which splits more eagerly).
 pub fn split_quoted(command: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let (mut single, mut double, mut escaped) = (false, false, false);
@@ -103,6 +103,10 @@ pub fn split_quoted(command: &str) -> Vec<&str> {
             let width = match b {
                 b';' | b'\n' => 1,
                 b'&' if bytes.get(i + 1) == Some(&b'&') => 2,
+                // `2>&1`, `<&3`, `&> f` redirect; `a & b` runs `a` in the background.
+                b'&' if i > 0 && matches!(bytes[i - 1], b'>' | b'<') => 0,
+                b'&' if bytes.get(i + 1) == Some(&b'>') => 0,
+                b'&' => 1,
                 b'|' if bytes.get(i + 1) == Some(&b'|') => 2,
                 b'|' => 1,
                 _ => 0,
@@ -146,6 +150,90 @@ fn rest(part: &str, toks: &[Token], i: usize) -> Unwrapped {
         Some(t) if i + 1 == toks.len() => Unwrapped::Payload(t.value.clone()),
         Some(t) => Unwrapped::Payload(part[t.start..].to_string()),
     }
+}
+
+/// The options a wrapper accepts, so its command can be found without guessing.
+struct Spec {
+    /// Short options that take a value: the rest of the cluster, else the next word.
+    value: &'static str,
+    /// Short options whose value can only be attached (`-i{}`, `-hhost`).
+    optional: &'static str,
+    /// Short options without a value.
+    flags: &'static str,
+    /// Long options that take a value (`--signal KILL`, `--signal=KILL`).
+    long_value: &'static [&'static str],
+    /// Long options without a value, or whose value can only follow `=`.
+    long_flags: &'static [&'static str],
+}
+
+/// One option seen while skipping: its letter or long name, and its value if it took one.
+type Seen = (String, Option<String>);
+
+/// Skip the options from word `i` (GRAFT-0117, review fix 207): `--` ends them,
+/// short clusters are read letter by letter (`-iu HOME`, `-0n 1`, `-oL`). `None`
+/// when an option is unknown or lacks its value: the command can't be found
+/// reliably, so the caller treats it as opaque rather than guess.
+fn parse_options(toks: &[Token], mut i: usize, spec: &Spec) -> Option<(usize, Vec<Seen>)> {
+    let mut seen = Vec::new();
+    while let Some(t) = toks.get(i) {
+        let v = t.value.as_str();
+        if v == "--" {
+            return Some((i + 1, seen));
+        }
+        if !v.starts_with('-') || v == "-" {
+            break;
+        }
+        if let Some(long) = v.strip_prefix("--") {
+            match long.split_once('=') {
+                Some((name, value)) => {
+                    if !spec.long_value.contains(&name) && !spec.long_flags.contains(&name) {
+                        return None;
+                    }
+                    seen.push((name.to_string(), Some(value.to_string())));
+                    i += 1;
+                }
+                None if spec.long_value.contains(&long) => {
+                    seen.push((long.to_string(), Some(toks.get(i + 1)?.value.clone())));
+                    i += 2;
+                }
+                None if spec.long_flags.contains(&long) => {
+                    seen.push((long.to_string(), None));
+                    i += 1;
+                }
+                None => return None,
+            }
+            continue;
+        }
+        let cluster = &v[1..];
+        let mut next = i + 1;
+        for (at, c) in cluster.char_indices() {
+            let tail = &cluster[at + c.len_utf8()..];
+            if spec.value.contains(c) {
+                let value = if tail.is_empty() {
+                    next = i + 2;
+                    toks.get(i + 1)?.value.clone()
+                } else {
+                    tail.to_string()
+                };
+                seen.push((c.to_string(), Some(value)));
+                break;
+            }
+            if spec.optional.contains(c) {
+                seen.push((c.to_string(), (!tail.is_empty()).then(|| tail.to_string())));
+                break;
+            }
+            if !spec.flags.contains(c) {
+                return None;
+            }
+            seen.push((c.to_string(), None));
+        }
+        i = next;
+    }
+    Some((i, seen))
+}
+
+fn saw(seen: &[Seen], names: &[&str]) -> bool {
+    seen.iter().any(|(n, _)| names.contains(&n.as_str()))
 }
 
 /// Skip options from `i`: `--` ends them; words in `with_value` take the next word.
@@ -227,12 +315,33 @@ const PREFIXES: &[(&str, &[&str], usize)] = &[
         0,
     ),
     ("doas", &["-u", "-C"], 0),
+    ("watch", &["-n", "--interval", "-q", "--equexit", "-s", "--shotsfile"], 0),
 ];
+
+const FLOCK: Spec = Spec {
+    value: "wE",
+    optional: "",
+    flags: "sexnouFvhV",
+    long_value: &["timeout", "wait", "conflict-exit-code"],
+    long_flags: &["shared", "exclusive", "nonblock", "nb", "close", "unlock", "no-fork", "verbose", "help", "version"],
+};
+
+const SCRIPT: Spec = Spec {
+    // util-linux and BSD `script`; `-t` takes a value on BSD, so it is read as one.
+    value: "cEIOBTmoFt",
+    optional: "",
+    flags: "aefqhVdkpr",
+    long_value: &["command", "echo", "log-in", "log-out", "log-io", "log-timing", "logging-format", "output-limit"],
+    long_flags: &["append", "return", "flush", "force", "quiet", "help", "version"],
+};
 
 /// Shell keywords and operators that start a part but run what follows.
 const KEYWORDS: &[&str] = &["!", "{", "(", "then", "do", "else", "elif", "if", "while", "until", "&"];
 
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"];
+const SHELLS: &[&str] = &[
+    "sh", "bash", "rbash", "zsh", "dash", "ksh", "mksh", "oksh", "loksh", "ash", "yash", "posh", "csh", "tcsh", "fish",
+    "elvish", "nu", "xonsh",
+];
 
 /// What the simple command `part` runs (see [`Unwrapped`]).
 pub fn unwrap(part: &str) -> Unwrapped {
@@ -259,6 +368,12 @@ pub fn unwrap(part: &str) -> Unwrapped {
     let name = program(&first.value);
     if let Some((_, with_value, positionals)) = PREFIXES.iter().find(|(n, _, _)| *n == name) {
         let mut i = skip_options(&toks, 1, with_value);
+        let seen: Vec<Seen> = toks[1..i]
+            .iter()
+            .filter(|t| t.value.starts_with('-') && !t.value.starts_with("--"))
+            .flat_map(|t| t.value[1..].chars().map(|c| (c.to_string(), None)).collect::<Vec<_>>())
+            .chain(toks[1..i].iter().filter_map(|t| t.value.strip_prefix("--").map(|l| (l.to_string(), None))))
+            .collect();
         for _ in 0..*positionals {
             // `chrt -m` has no priority: only skip a number there.
             if name == "chrt" && !toks.get(i).is_some_and(|t| t.value.parse::<i64>().is_ok()) {
@@ -269,7 +384,18 @@ pub fn unwrap(part: &str) -> Unwrapped {
         if name == "sudo" {
             i += toks.iter().skip(i).take_while(|t| is_assignment(&t.value)).count();
         }
-        return rest(part, &toks, i);
+        let run = rest(part, &toks, i);
+        // `sudo -s`, `sudo -i`, `doas -s` with no command start a shell that reads stdin.
+        let shell = match name.as_str() {
+            "sudo" => saw(&seen, &["s", "i", "shell", "login"]),
+            "doas" => saw(&seen, &["s"]),
+            _ => false,
+        };
+        if shell && run == Unwrapped::Plain {
+            return Unwrapped::Opaque;
+        }
+        // `watch` hands its words to `sh -c`.
+        return if name == "watch" { script(run) } else { run };
     }
     match name.as_str() {
         "env" => unwrap_env(part, &toks),
@@ -277,8 +403,15 @@ pub fn unwrap(part: &str) -> Unwrapped {
             let words: Vec<&str> = toks[1..].iter().map(|t| t.value.as_str()).collect();
             if words.is_empty() { Unwrapped::Plain } else { Unwrapped::Script(words.join(" ")) }
         }
+        // `busybox sh -c …`, `toybox env …`: the applet is the command.
+        "busybox" | "toybox" => rest(part, &toks, 1),
+        "coproc" => unwrap_coproc(part, &toks),
+        "flock" => unwrap_flock(part, &toks),
+        "script" => unwrap_script(part, &toks),
+        "su" => code_options(&toks, &["c", "C"], &["command", "session-command"]),
         "cmd" => script(unwrap_cmd(part, &toks)),
         "pwsh" | "powershell" => script(unwrap_powershell(&toks)),
+        "fish" => code_options(&toks, &["c", "C"], &["command", "init-command"]),
         n if SHELLS.contains(&n) => script(unwrap_shell(&toks)),
         _ => Unwrapped::Plain,
     }
@@ -326,6 +459,90 @@ fn unwrap_env(part: &str, toks: &[Token]) -> Unwrapped {
     rest(part, toks, i)
 }
 
+/// `coproc git push`, `coproc NAME { git push; }`.
+fn unwrap_coproc(part: &str, toks: &[Token]) -> Unwrapped {
+    let compound =
+        |t: &Token| KEYWORDS.contains(&t.value.as_str()) || t.value.starts_with(['{', '(']) || t.value == "for";
+    let named = toks.get(1).is_some_and(|t| !compound(t)) && toks.get(2).is_some_and(compound);
+    rest(part, toks, if named { 2 } else { 1 })
+}
+
+/// `flock FILE CMD…`, `flock FILE -c CMD`; `flock FD` runs nothing.
+fn unwrap_flock(part: &str, toks: &[Token]) -> Unwrapped {
+    let Some((i, seen)) = parse_options(toks, 1, &FLOCK) else {
+        return Unwrapped::Opaque;
+    };
+    if saw(&seen, &["c", "command"]) {
+        // `-c` before the lock file: not a form we read reliably.
+        return Unwrapped::Opaque;
+    }
+    match toks.get(i + 1).map(|t| t.value.as_str()) {
+        Some("-c" | "--command") => match toks.get(i + 2) {
+            Some(t) => Unwrapped::Script(t.value.clone()),
+            None => Unwrapped::Opaque,
+        },
+        Some(v) if v.starts_with("--command=") => Unwrapped::Script(v["--command=".len()..].to_string()),
+        _ => rest(part, toks, i + 1),
+    }
+}
+
+/// `script -c CMD` (util-linux) or `script FILE CMD…` (BSD); without a command it
+/// starts an interactive shell, which reads its commands from stdin.
+fn unwrap_script(part: &str, toks: &[Token]) -> Unwrapped {
+    let Some((i, seen)) = parse_options(toks, 1, &SCRIPT) else {
+        return Unwrapped::Opaque;
+    };
+    if let Some((_, Some(cmd))) = seen.iter().find(|(n, _)| n == "c" || n == "command") {
+        return Unwrapped::Script(cmd.clone());
+    }
+    match rest(part, toks, i + 1) {
+        Unwrapped::Plain => Unwrapped::Opaque,
+        run => run,
+    }
+}
+
+/// Shells whose options may come in any order (`fish`, `su`): every value of a
+/// code option anywhere in the line is a script; without one, the shell reads a
+/// script file or stdin and is opaque.
+fn code_options(toks: &[Token], short: &[&str], long: &[&str]) -> Unwrapped {
+    if toks.len() == 2 && matches!(toks[1].value.as_str(), "--help" | "--version" | "-h" | "-v" | "-V") {
+        return Unwrapped::Plain;
+    }
+    let mut code = Vec::new();
+    let mut i = 1;
+    while let Some(t) = toks.get(i) {
+        let v = t.value.as_str();
+        i += 1;
+        if let Some(l) = v.strip_prefix("--") {
+            match l.split_once('=') {
+                Some((name, value)) if long.contains(&name) => code.push(value.to_string()),
+                None if long.contains(&l) => match toks.get(i) {
+                    Some(next) => code.push(next.value.clone()),
+                    None => return Unwrapped::Opaque,
+                },
+                _ => {}
+            }
+        } else if let Some(cluster) = v.strip_prefix('-') {
+            // A code letter anywhere in a cluster: its value is the rest, else the next word.
+            if let Some(at) = cluster.find(|c: char| short.iter().any(|s| s.starts_with(c))) {
+                let tail = &cluster[at + 1..];
+                if !tail.is_empty() {
+                    code.push(tail.to_string());
+                } else {
+                    match toks.get(i) {
+                        Some(next) => code.push(next.value.clone()),
+                        None => return Unwrapped::Opaque,
+                    }
+                }
+            }
+        }
+    }
+    if code.is_empty() { Unwrapped::Opaque } else { Unwrapped::Script(code.join("\n")) }
+}
+
+/// `sh -c CMD`. Without `-c` a shell runs a script file or reads stdin (`echo … | sh`,
+/// `sh <<< …`, a here-doc): code we can't see, so opaque (review fix 206). A script
+/// file is opaque too, even though `./script.sh` (run directly) is not.
 fn unwrap_shell(toks: &[Token]) -> Unwrapped {
     let mut i = 1;
     let mut command = false;
@@ -338,16 +555,19 @@ fn unwrap_shell(toks: &[Token]) -> Unwrapped {
         if let Some(cmd) = v.strip_prefix("--command=") {
             return Unwrapped::Payload(cmd.to_string());
         }
+        if matches!(v, "--version" | "--help") && toks.len() == 2 {
+            return Unwrapped::Plain;
+        }
         if v == "--command" {
             command = true;
         } else if v.starts_with("--") {
             if matches!(v, "--rcfile" | "--init-file") {
                 i += 1;
             }
-        } else if v.starts_with('-') || v.starts_with('+') {
-            if matches!(v, "-o" | "+o" | "-O" | "+O") {
-                i += 1;
-            } else if v.starts_with('-') && v.contains('c') {
+        } else if let Some(cluster) = v.strip_prefix(['-', '+']) {
+            // `-o NAME` / `-O NAME` take a word each, also inside a cluster (`-euo pipefail`).
+            i += cluster.chars().filter(|c| matches!(c, 'o' | 'O')).count();
+            if v.starts_with('-') && cluster.contains('c') {
                 command = true;
             }
         } else {
@@ -356,8 +576,7 @@ fn unwrap_shell(toks: &[Token]) -> Unwrapped {
         i += 1;
     }
     if !command {
-        // `bash script.sh` runs a file, like any other program.
-        return Unwrapped::Plain;
+        return Unwrapped::Opaque;
     }
     match toks.get(i) {
         Some(t) => Unwrapped::Payload(t.value.clone()),
@@ -365,11 +584,15 @@ fn unwrap_shell(toks: &[Token]) -> Unwrapped {
     }
 }
 
+/// `cmd /c …`; without `/c`, `/k` or `/r` cmd reads its commands from stdin.
 fn unwrap_cmd(part: &str, toks: &[Token]) -> Unwrapped {
     for (i, t) in toks.iter().enumerate().skip(1) {
         let v = t.value.to_ascii_lowercase();
-        if !v.starts_with('/') {
+        if v == "/?" {
             return Unwrapped::Plain;
+        }
+        if !v.starts_with('/') {
+            return Unwrapped::Opaque;
         }
         if matches!(v.as_str(), "/c" | "/k" | "/r") {
             return rest(part, toks, i + 1);
@@ -380,7 +603,7 @@ fn unwrap_cmd(part: &str, toks: &[Token]) -> Unwrapped {
             return Unwrapped::Payload(tail.trim_matches('"').to_string());
         }
     }
-    Unwrapped::Plain
+    Unwrapped::Opaque
 }
 
 fn unwrap_powershell(toks: &[Token]) -> Unwrapped {
@@ -417,7 +640,10 @@ fn unwrap_powershell(toks: &[Token]) -> Unwrapped {
             break;
         }
         if n == "f" || prefix_of(&n, "file", 2) {
-            // A script file runs like any other program.
+            // A script file (or `-File -`, stdin): code we can't see (review fix 206).
+            return Unwrapped::Opaque;
+        }
+        if toks.len() == 2 && matches!(n.as_str(), "?" | "h" | "help" | "v" | "version") {
             return Unwrapped::Plain;
         }
         let takes_value =
@@ -425,9 +651,10 @@ fn unwrap_powershell(toks: &[Token]) -> Unwrapped {
         i += if takes_value { 2 } else { 1 };
     }
     let words: Vec<&str> = toks.iter().skip(i).map(|t| t.value.as_str()).collect();
-    if words.is_empty() || words == ["-"] {
-        // Nothing, or the script comes from stdin.
-        return if command { Unwrapped::Opaque } else { Unwrapped::Plain };
+    if !command || words.is_empty() || words == ["-"] {
+        // Commands from stdin (`… | pwsh`, `-Command -`), or a script file run by
+        // position (`pwsh x.ps1`): code we can't see (review fix 206).
+        return Unwrapped::Opaque;
     }
     // Script blocks and the call operator: `& { git push }` → `& ; git push ;`.
     Unwrapped::Payload(words.join(" ").replace(['{', '}'], ";"))
@@ -473,7 +700,8 @@ mod tests {
         ] {
             assert_eq!(unwrap(cmd), want, "{cmd}");
         }
-        for cmd in ["git push", "env", "xargs", "bash script.sh", "pwsh -File x.ps1", "cmd", "sudo -i"] {
+        for cmd in ["git push", "env", "xargs", "sudo -v", "bash --version", "pwsh -?", "cmd /?", "flock 9", "busybox"]
+        {
             assert_eq!(unwrap(cmd), Unwrapped::Plain, "{cmd}");
         }
         for cmd in ["pwsh -EncodedCommand ZwBpAHQA", "powershell -enc ZwBp", "bash -c", "sh -c 'unterminated"] {
@@ -482,8 +710,66 @@ mod tests {
     }
 
     #[test]
+    fn shells_without_a_command_string_are_opaque() {
+        // Review fix 206 (GRAFT-0117): stdin or a script file is code we can't see.
+        for cmd in [
+            "sh",
+            "bash -s",
+            "sh <<< 'git push'",
+            "bash -euo pipefail",
+            "bash script.sh",
+            "zsh -f x.zsh",
+            "fish",
+            "fish x.fish",
+            "pwsh",
+            "pwsh x.ps1",
+            "pwsh -File x.ps1",
+            "pwsh -Command -",
+            "powershell -NoProfile",
+            "cmd",
+            "cmd /q",
+            "sudo -i",
+            "sudo -s",
+            "doas -s",
+            "su",
+            "su - root",
+            "script -q /dev/null",
+        ] {
+            assert_eq!(unwrap(cmd), Unwrapped::Opaque, "{cmd}");
+        }
+        assert_eq!(unwrap("bash -euo pipefail -c 'git push'"), script("git push"));
+        assert_eq!(unwrap("sudo -s git push"), payload("git push"));
+    }
+
+    #[test]
+    fn more_wrappers_are_unwrapped() {
+        // Review fix 206 (GRAFT-0117)
+        for (cmd, want) in [
+            ("busybox sh -c 'git push'", payload("sh -c 'git push'")),
+            ("toybox env git push", payload("env git push")),
+            ("script -qc 'git push' /dev/null", script("git push")),
+            ("script --command='git push'", script("git push")),
+            ("script -q /dev/null git push", payload("git push")),
+            ("flock /tmp/l git push", payload("git push")),
+            ("flock -w 5 /tmp/l -c 'git push'", script("git push")),
+            ("watch git push", script("git push")),
+            ("watch -n1 -d 'git push'", script("git push")),
+            ("coproc git push", payload("git push")),
+            ("coproc P { git push; }", payload("{ git push; }")),
+            ("su -c 'git push'", script("git push")),
+            ("su root -c 'git push'", script("git push")),
+            ("fish -C 'git push' -c 'echo'", script("git push\necho")),
+        ] {
+            assert_eq!(unwrap(cmd), want, "{cmd}");
+        }
+    }
+
+    #[test]
     fn splits_outside_quotes_only() {
         assert_eq!(split_quoted("a 'b;c' && d | e"), vec!["a 'b;c'", "d", "e"]);
         assert_eq!(split_quoted("bash -c \"x; y\"; z"), vec!["bash -c \"x; y\"", "z"]);
+        // Review fix 206: a lone `&` separates; redirections and quoted `&` don't.
+        assert_eq!(split_quoted("true & git push &"), vec!["true", "git push"]);
+        assert_eq!(split_quoted("a 2>&1 && b &> f |& c <&3 'x & y'"), vec!["a 2>&1", "b &> f", "c <&3 'x & y'"]);
     }
 }

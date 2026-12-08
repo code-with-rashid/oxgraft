@@ -59,7 +59,18 @@ open quote) are denied when any shell deny rule exists (OpenCode's scanner rule)
 into ask. Nesting 5 or more wrappers deep is denied. The risk rails also flag encoded PowerShell, and tests
 show they and `inert_reads` already looked through wrappers.
 
-Not covered: `find -exec`, `python -c`, `node -e` and similar interpreters (their payload is not shell);
+Review fix (iteration 206): a lone `&` (background) now separates commands in both splitters (not the
+`&` of `2>&1`, `<&3`, `&> f`; quotes respected), so `true & git push` is checked part by part. A shell
+(`sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`, `csh`, `nu`, … `pwsh`, `powershell`, `cmd`) run without
+`-c`/`-Command`/`/c` reads its script from stdin (`echo … | sh`, `sh <<< …`, a here-doc) or from a script
+file: both are code we can't see, so the part is opaque (denied when a shell deny rule exists, else ask).
+Decision for script files: `bash x.sh`, `pwsh x.ps1`, `pwsh -File x.ps1` are opaque too (the model may have
+just written the file); `--version`/`--help` stay plain. `sudo -s`/`-i` and `doas -s` without a command,
+`su` without `-c`, and `script` without a command start a stdin shell and are opaque too. Also unwrapped:
+`busybox`/`toybox <applet>`, `script -c CMD` (and BSD `script FILE CMD…`), `flock FILE CMD…` /
+`flock FILE -c CMD`, `watch CMD…` (as a script), `coproc [NAME] CMD`, `su -c CMD`, every `fish -c`/`-C`.
+
+Not covered: running a script file directly (`./x.sh`, `python x.py`) is not inspected; `find -exec`, `python -c`, `node -e` and similar interpreters (their payload is not shell);
 `xargs` payloads are checked without the arguments it appends.
 
 ## Evaluation
