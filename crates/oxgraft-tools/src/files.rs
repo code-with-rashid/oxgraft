@@ -57,6 +57,12 @@ fn too_large(path: &std::path::Path, limit: u64, shown: &str) -> Option<String> 
     })
 }
 
+/// The refusal for files that are not valid UTF-8 (GRAFT-0113, after Claude Code
+/// 2.1.333 and OpenCode 2.4.6 refusing files they can't round-trip).
+fn non_utf8(shown: &str) -> String {
+    format!("`{shown}` is not valid UTF-8; not edited (use bash for non-UTF-8 files)")
+}
+
 fn action(tool: &str, input: &Value, field: &str) -> Action {
     Action { tool: tool.into(), resource: normalize_path(input.get(field).and_then(Value::as_str).unwrap_or("")) }
 }
@@ -170,7 +176,15 @@ impl Tool for Read {
         if end < lines.len() {
             out.push_str(&format!("… {} more lines; continue with offset {}\n", lines.len() - end, end + 1));
         }
-        ToolOutput::ok(truncate(&out, ctx.max_output_chars))
+        let mut out = truncate(&out, ctx.max_output_chars);
+        // Shown with replacement characters, so say so: `edit` refuses the file (GRAFT-0113).
+        if std::str::from_utf8(&bytes).is_err() {
+            out.push_str(&format!(
+                "note: `{path}` is not valid UTF-8; invalid bytes are shown as \u{FFFD} and `edit` won't change it \
+                 (use bash for non-UTF-8 files)\n"
+            ));
+        }
+        ToolOutput::ok(out)
     }
 }
 
@@ -211,12 +225,18 @@ impl Tool for Write {
         if let Some(msg) = special_file(&full, path) {
             return ToolOutput::error(msg);
         }
-        ctx.snapshot(&full);
-        // The old content, for the syntax note (only small existing files).
-        let before = std::fs::metadata(&full)
+        // The old content (only small existing files), for the syntax note and the lossy check.
+        let old_bytes = std::fs::metadata(&full)
             .is_ok_and(|m| m.is_file() && m.len() <= MAX_EDIT_BYTES)
-            .then(|| std::fs::read_to_string(&full).ok())
+            .then(|| std::fs::read(&full).ok())
             .flatten();
+        let before = old_bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok());
+        // Overwriting a non-UTF-8 file with text that carries U+FFFD (what `read` shows
+        // for invalid bytes) would destroy the original bytes: refuse (GRAFT-0113).
+        if old_bytes.as_deref().is_some_and(|b| before.is_none() && !looks_binary(b)) && content.contains('\u{FFFD}') {
+            return ToolOutput::error(non_utf8(path));
+        }
+        ctx.snapshot(&full);
         if let Some(parent) = full.parent()
             && let Err(e) = std::fs::create_dir_all(parent)
         {
@@ -228,7 +248,7 @@ impl Tool for Write {
                 content.len(),
                 content.lines().count(),
                 display(ctx.workspace, &full),
-                syntax_note(&full, before.as_deref(), content)
+                syntax_note(&full, before, content)
             )),
             Err(e) => ToolOutput::error(format!("cannot write `{path}`: {e}")),
         }
@@ -284,7 +304,12 @@ impl Tool for Edit {
         }
         let original = match std::fs::read(&full) {
             Ok(b) if looks_binary(&b) => return ToolOutput::error(format!("`{path}` is binary; cannot edit")),
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            // Never round-trip through a lossy decode: the invalid bytes would be
+            // replaced with U+FFFD on write (GRAFT-0113). A UTF-8 BOM is valid and kept.
+            Ok(b) => match String::from_utf8(b) {
+                Ok(text) => text,
+                Err(_) => return ToolOutput::error(non_utf8(path)),
+            },
             Err(_) => return ToolOutput::error(format!("`{path}` does not exist; use `write` to create it")),
         };
         // Models often send \r\n-free edits for CRLF files: normalise, then restore.
@@ -778,6 +803,38 @@ mod tests {
         let edit = "<<<<<<< SEARCH\nb\n=======\nc\n>>>>>>> REPLACE";
         assert!(!f.run(&Edit, json!({"path": "w.txt", "edit": edit})).is_error);
         assert_eq!(f.read("w.txt"), "a\r\nc\r\n");
+    }
+
+    // GRAFT-0113: files that aren't valid UTF-8 are refused, not rewritten lossily.
+    #[test]
+    fn non_utf8_files_are_refused_not_mangled() {
+        let f = Fixture::new("non-utf8");
+        let latin1 = b"caf\xe9 = 1\nother = 2\n".to_vec();
+        std::fs::write(f.dir.join("l.txt"), &latin1).unwrap();
+        let refused = "`l.txt` is not valid UTF-8; not edited (use bash for non-UTF-8 files)";
+        let single = json!({"path": "l.txt", "old_string": "other = 2", "new_string": "other = 3"});
+        let batch = json!({"path": "l.txt", "edits": [{"old_string": "other = 2", "new_string": "other = 3"}]});
+        let sr = json!({"path": "l.txt", "edit": "<<<<<<< SEARCH\nother = 2\n=======\nother = 3\n>>>>>>> REPLACE"});
+        for input in [single, batch, sr] {
+            let out = f.run(&Edit, input);
+            assert!(out.is_error && out.content == refused, "{}", out.content);
+        }
+        let patch = "*** Begin Patch\n*** Update File: l.txt\n-other = 2\n+other = 3\n*** End Patch";
+        let out = f.run_with(&Edit, json!({"path": "l.txt", "edit": patch}), &oxgraft_strategies::edit::ApplyPatch);
+        assert!(out.is_error && out.content == refused, "{}", out.content);
+        assert_eq!(std::fs::read(f.dir.join("l.txt")).unwrap(), latin1, "bytes untouched");
+        // `read` still shows it, and says why `edit` won't work.
+        let out = f.run(&Read, json!({"path": "l.txt"}));
+        assert!(!out.is_error && out.content.contains("caf\u{FFFD}") && out.content.contains("not valid UTF-8"));
+        // Writing back what `read` showed would destroy the byte: refused. New content is fine.
+        let out = f.run(&Write, json!({"path": "l.txt", "content": "caf\u{FFFD} = 1\nother = 3\n"}));
+        assert!(out.is_error && out.content.contains("not valid UTF-8"), "{}", out.content);
+        assert!(!f.run(&Write, json!({"path": "l.txt", "content": "café = 1\n"})).is_error);
+        assert_eq!(f.read("l.txt"), "café = 1\n");
+        // A UTF-8 BOM round-trips through an edit.
+        f.file("bom.txt", "\u{FEFF}a\nb\n");
+        assert!(!f.run(&Edit, json!({"path": "bom.txt", "old_string": "b", "new_string": "c"})).is_error);
+        assert_eq!(std::fs::read(f.dir.join("bom.txt")).unwrap(), b"\xef\xbb\xbfa\nc\n");
     }
 
     // GRAFT-0112: a mixed CRLF/LF file keeps each untouched line's own ending.

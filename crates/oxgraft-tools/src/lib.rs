@@ -63,7 +63,7 @@ pub(crate) mod testing {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    use oxgraft_seams::{FileSnapshot, Tool, ToolContext, ToolOutput};
+    use oxgraft_seams::{EditFormat, FileSnapshot, Tool, ToolContext, ToolOutput};
     use oxgraft_strategies::edit::SearchReplace;
     use oxgraft_strategies::sandbox::NoSandbox;
     use serde_json::Value;
@@ -93,9 +93,13 @@ pub(crate) mod testing {
         }
 
         pub fn run(&self, tool: &dyn Tool, input: Value) -> ToolOutput {
+            self.run_with(tool, input, &SearchReplace)
+        }
+
+        pub fn run_with(&self, tool: &dyn Tool, input: Value, edit_format: &dyn EditFormat) -> ToolOutput {
             let ctx = ToolContext {
                 workspace: &self.dir,
-                edit_format: &SearchReplace,
+                edit_format,
                 sandbox: &NoSandbox,
                 snapshots: &self.snapshots,
                 max_output_chars: 2_000,
