@@ -502,13 +502,17 @@ impl Tool for McpTool {
                 }
                 // Oversized results are saved in full, not just cut (GRAFT-0152).
                 let text = text.trim_end();
+                let source = format!("MCP tool {}", self.spec.name);
                 if result.get("isError").and_then(Value::as_bool).unwrap_or(false) {
-                    let (text, note) = crate::util::spill(ctx, &self.spec.name, text);
-                    ToolOutput::error(text + &note)
+                    // Error text from a third-party server is just as untrusted (M4 review fix).
+                    if text.is_empty() {
+                        ToolOutput::error(format!("{} reported an error with no message", self.spec.name))
+                    } else {
+                        ToolOutput::error(crate::util::untrusted_output(ctx, &self.spec.name, &source, text))
+                    }
                 } else if text.is_empty() {
                     ToolOutput::ok("(no output)")
                 } else {
-                    let source = format!("MCP tool {}", self.spec.name);
                     ToolOutput::ok(crate::util::untrusted_output(ctx, &self.spec.name, &source, text))
                 }
             }

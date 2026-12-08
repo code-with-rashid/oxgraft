@@ -37,3 +37,11 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 259)
+
+Review 222 (M4): MCP results marked `isError` were passed through `spill`
+without the untrusted fence (and saved unfenced when oversized), although
+error text from a third-party server is as untrusted as its output. They now
+go through `untrusted_output` like successful results. SPEC-0002 AC60; test
+`mcp_tools_work_end_to_end` (e2e).

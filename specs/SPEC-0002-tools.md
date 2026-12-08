@@ -186,3 +186,6 @@ tools beat many overlapping ones) that is safe by default.
 - **AC56** The binary wraps `read`, `write` and `edit` this way only when the
   profile's edit format is `hashline`; with other profiles their output is
   unchanged.
+- **AC60** An MCP tool result that the server marks `isError` is fenced as
+  untrusted data like a successful one (and saved fenced when oversized); an
+  error with no text says so.

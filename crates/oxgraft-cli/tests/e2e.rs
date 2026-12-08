@@ -286,7 +286,13 @@ fn mcp_tools_work_end_to_end() {
         results[0].0
             && results[0].1.contains("<untrusted source=\"MCP tool mcp__fixture__echo\">\necho: hello\n</untrusted>")
     );
-    assert!(!results[1].0 && results[1].1.contains("it failed"));
+    // SPEC-0002 AC60 (M4 review fix): error text is fenced the same way.
+    assert!(
+        !results[1].0
+            && results[1].1.contains("<untrusted source=\"MCP tool mcp__fixture__fail\">\nit failed\n</untrusted>"),
+        "{}",
+        results[1].1
+    );
 
     // Untrusted project-level .mcp.json is ignored with a warning.
     std::fs::write(user_dir.join("config.toml"), "").unwrap();
