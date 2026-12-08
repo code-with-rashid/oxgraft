@@ -187,8 +187,9 @@ provider-neutral conversation model and a small `Provider` trait.
 - **AC65** `AWS_BEARER_TOKEN_BEDROCK` (a Bedrock API key), when set, is used
   instead of SigV4 and sent as `Authorization: Bearer`.
 - **AC66** Missing credentials or region are a configuration error naming the
-  variables; profiles, SSO and instance roles are not read, and the error says
-  to export them with `aws configure export-credentials --format env`. An auth
+  variables and the shared files (AC87); SSO, `credential_process`, assumed
+  roles and instance roles are not read, and the error says to export them
+  with `aws configure export-credentials --format env`. An auth
   failure says what to check (keys, session token expiry, region, clock, model
   access). No error message or `Debug` output contains a secret.
 - **AC67** Tool-output secret masking (GRAFT-0145) covers
@@ -289,3 +290,39 @@ provider-neutral conversation model and a small `Provider` trait.
   the current directory, through links): owner and permission bits aren't
   read there, so a `gcloud.cmd` in a directory other users can write to is
   not refused. Set `GOOGLE_OAUTH_ACCESS_TOKEN` where that matters.
+- **AC87** (GRAFT-0186, amends AC66) With neither `AWS_BEARER_TOKEN_BEDROCK`
+  nor `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` set, Bedrock reads the
+  static keys `aws_access_key_id`, `aws_secret_access_key` and
+  `aws_session_token` of profile `AWS_PROFILE` (else `default`) from the
+  credentials file (`AWS_SHARED_CREDENTIALS_FILE`, else `~/.aws/credentials`,
+  sections `[NAME]`) and the config file (`AWS_CONFIG_FILE`, else
+  `~/.aws/config`, sections `[profile NAME]` or `[default]`; a bare
+  `[NAME]` there is not the profile). For the same setting the credentials
+  file wins over the config file; environment keys win over both. Files are
+  read only when the environment has no keys.
+- **AC88** The files are parsed strictly: `[section]` headers, `key = value`
+  lines, whole-line comments starting with `#` or `;` and comments after
+  whitespace at a line's end; keys are case-insensitive, values trimmed; an
+  indented line continues the property above it and is skipped. A property
+  before any section, a line without `=`, an unclosed or empty header or an
+  unreadable file is a configuration error naming the file and line number,
+  never the line's text. A missing file is no profile.
+- **AC89** A profile that sets `role_arn` or `web_identity_token_file`
+  (which the AWS tools use instead of static keys) is refused even with
+  keys; one that has no static keys and sets `sso_session`, `sso_start_url`,
+  `sso_account_id`, `sso_role_name`, `credential_process` or `login_session`
+  is refused too. The configuration error names the profile and the setting
+  and says to export the credentials with
+  `aws configure export-credentials --profile NAME --format env`.
+  `credential_process` is never run.
+- **AC90** An `AWS_PROFILE` in neither file is a configuration error naming
+  it and the files looked in. A missing `default` profile, or one with
+  neither keys nor an unsupported setting, gives AC66's "no AWS
+  credentials" error; half a key pair names the missing key.
+- **AC91** The region is `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the
+  profile's `region` in the config file (also when the keys come from the
+  environment); it is checked as in AC68.
+- **AC92** A secret access key and session token read from the files join
+  the masked secrets (AC67) when read; the access key id does not. No error
+  message, auth hint or `Debug` output contains a value from the files; the
+  auth hint names the profile the keys came from.

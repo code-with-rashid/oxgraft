@@ -81,7 +81,7 @@ seam or core change, so no ADR.
   `AWS_SESSION_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`. Docs: docs/usage.md
   "Claude on Amazon Bedrock".
 
-Not supported (documented): `~/.aws` profiles, SSO, `credential_process`,
+Not supported (documented): `~/.aws` profiles (static keys since GRAFT-0186), SSO, `credential_process`,
 instance and container roles (export them with `aws configure
 export-credentials --format env`); application inference profile ARNs hide the
 model, so thinking is not requested and images are refused; Bedrock's

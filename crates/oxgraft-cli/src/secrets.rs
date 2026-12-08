@@ -46,6 +46,8 @@ pub fn source(servers: &BTreeMap<String, ServerConfig>) -> Secrets {
         let mut found = values(std::env::vars(), &servers);
         // Access tokens fetched at run time (`gcloud auth print-access-token`, GRAFT-0183).
         found.extend(oxgraft_providers::vertex::fetched_tokens());
+        // AWS keys read from the shared credentials and config files (GRAFT-0186).
+        found.extend(oxgraft_providers::bedrock::file_secrets());
         found
     })
 }

@@ -22,7 +22,7 @@ Model strings are `provider/model`. Credentials come from environment variables.
 | Provider | Example | Key |
 |---|---|---|
 | Anthropic | `anthropic/claude-opus-5-5` (default when the key is set) | `ANTHROPIC_API_KEY` |
-| Claude on Amazon Bedrock | `bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0` | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`, or `AWS_BEARER_TOKEN_BEDROCK`; `AWS_REGION` |
+| Claude on Amazon Bedrock | `bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0` | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`, `AWS_BEARER_TOKEN_BEDROCK`, or a profile in `~/.aws/credentials`; `AWS_REGION` |
 | Claude on Google Vertex AI | `vertex/claude-sonnet-4-5@20250929` | `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`; token from `gcloud` or `GOOGLE_OAUTH_ACCESS_TOKEN` |
 | OpenAI | `openai/<model>` | `OPENAI_API_KEY` |
 | OpenRouter | `openrouter/<vendor>/<model>` | `OPENROUTER_API_KEY` |
@@ -50,13 +50,21 @@ export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…   # plus AWS_SESSION_TOKE
 oxgraft run --model bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0 "…"
 ```
 
-- Credentials come only from the environment: the access key pair (and
-  session token), or a Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK`, which
-  wins when set. Oxgraft signs requests itself (SigV4, no AWS SDK) and does
-  not read `~/.aws/config` profiles, SSO or instance roles; with those, export
-  the current credentials first:
-  `eval "$(aws configure export-credentials --format env)"`.
-- The region is `AWS_REGION`, else `AWS_DEFAULT_REGION`. A gateway or VPC
+- Credentials: a Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK` wins when set,
+  then the access key pair (and session token) in the environment. With
+  neither, Oxgraft reads the static keys (`aws_access_key_id`,
+  `aws_secret_access_key`, `aws_session_token`) of profile `AWS_PROFILE` (or
+  `default`) from `~/.aws/credentials` (`AWS_SHARED_CREDENTIALS_FILE`), then
+  `~/.aws/config` (`AWS_CONFIG_FILE`, where the profile is
+  `[profile NAME]`); the credentials file wins for the same setting. Oxgraft
+  signs requests itself (SigV4, no AWS SDK). SSO (`sso_*`),
+  `credential_process`, assumed roles (`role_arn`), web identity and instance
+  roles are not read: a profile that uses them is an error naming the setting
+  (`credential_process` is never run). Export the current credentials first:
+  `eval "$(aws configure export-credentials --profile NAME --format env)"`.
+  An `AWS_PROFILE` that is in neither file is an error.
+- The region is `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the profile's
+  `region` in the config file. A gateway or VPC
   endpoint goes in `ANTHROPIC_BEDROCK_BASE_URL` (or
   `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`).
 - Streaming, tools, images, prompt caching and adaptive thinking work as with
@@ -65,7 +73,8 @@ oxgraft run --model bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0 "…"
   profile ARN hides the model, so neither is sent and images are refused.
 - Throttling (429) and service errors (5xx) are retried; a bad signature or
   expired token (403) is not, and the error says what to check. The secret key,
-  session token and Bedrock API key are masked in tool output.
+  session token and Bedrock API key are masked in tool output, including keys
+  read from the AWS files.
 
 ### Claude on Google Vertex AI
 

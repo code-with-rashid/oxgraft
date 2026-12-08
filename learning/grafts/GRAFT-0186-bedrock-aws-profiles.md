@@ -1,0 +1,95 @@
+---
+id: GRAFT-0186
+title: Read static keys and region from AWS profiles for Bedrock
+kind: adopt
+status: trial
+seam: provider
+donor: claude-code
+donor_version: "v2.1.339"
+license: proprietary
+origin: clean-room
+strategy: ""
+opened: 2026-12-08
+decided: ""
+---
+
+## Observation
+
+Claude Code on Amazon Bedrock honours `AWS_PROFILE` and the standard AWS
+config and credentials files, not only the environment variables
+([Claude Code on Amazon Bedrock](https://code.claude.com/docs/en/amazon-bedrock),
+credentials section). The file format, the file locations
+(`AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `~/.aws/…`), the
+`[profile NAME]` section form of the config file and the per-profile
+precedence (assumed role and web identity before static keys, static keys
+before SSO and `credential_process`) are AWS's public documentation ("Shared
+config and credentials files" in the AWS SDKs and Tools Reference Guide).
+
+Claude Code's policy is `reference`: only public docs were used, so the
+origin is clean-room. No harness code was read.
+
+Oxgraft (verified in `bedrock.rs` `from_env` before this change) read only the
+environment and said "profiles, SSO and instance roles are not read", so a
+user whose keys live in `~/.aws/credentials`, the AWS CLI's default after
+`aws configure`, had to export them by hand first.
+
+## Why it matters
+
+`aws configure` writes the keys to `~/.aws/credentials` and the region to
+`~/.aws/config`; most AWS users never set the variables. Failing with "no AWS
+credentials" when `aws s3 ls` works is the first thing a Bedrock user hits.
+
+## Hypothesis
+
+Users with keys in the shared files start a Bedrock run without exporting
+anything, and profiles Oxgraft can't honour (SSO, `credential_process`,
+assumed roles) fail before any request with an error naming the setting and
+the export command, never a request signed as another identity. Measured by
+the unit tests (SPEC-0001 AC87-AC92) and, with an AWS account, a run with
+only `~/.aws/credentials` set up.
+
+## Implementation
+
+Provider change only (SPEC-0001 AC87-AC92); no seam, core or dependency
+change, so no ADR.
+
+- `crates/oxgraft-providers/src/awsfiles.rs`: a strict parser for the AWS
+  file format (sections, `key = value`, `#`/`;` comments whole-line or after
+  whitespace, case-insensitive keys, indented continuation lines skipped;
+  errors name the file and line, never the line's text) and profile lookup:
+  `AWS_PROFILE` else `default`, `[NAME]` in the credentials file,
+  `[profile NAME]`/`[default]` in the config file, credentials file winning
+  per setting; `~` in the path variables is expanded.
+- `bedrock.rs`: `from_env` goes through `from_lookup` (an environment
+  closure, so tests use temp files without touching the process
+  environment). With no keys in the environment it takes the profile's
+  static keys and session token; the region falls back to the profile's
+  `region` in the config file. `role_arn`/`web_identity_token_file` are
+  refused even beside keys (the AWS tools would use the role); `sso_*`,
+  `credential_process` and `login_session` without keys are refused by name;
+  `credential_process` is never run. A missing named profile is an error; a
+  missing default profile keeps the "no AWS credentials" error, which now also
+  names the files. The auth hint names the profile the keys came from.
+- Secret masking: keys and session tokens read from the files are recorded
+  (`bedrock::file_secrets`) and added to the CLI's masked set
+  (`oxgraft-cli/src/secrets.rs`), as fetched Vertex tokens are.
+- `oxgraft models` footnote and docs/usage.md "Claude on Amazon Bedrock".
+
+Not supported (refused with the export hint): SSO, `credential_process`,
+assumed roles, web identity, instance and container roles. `AWS_DEFAULT_PROFILE`
+is not read.
+
+## Evaluation
+
+| Profile | Tasks | Pass rate | Tokens | Wall time | Notes |
+|---|---|---|---|---|---|
+| baseline | | | | | |
+| default (before) | | | | | |
+| with this graft | | | | | |
+
+Not yet run against Bedrock: needs an AWS account with model access. Unit
+tests: `cargo test -p oxgraft-providers -- bedrock awsfiles`.
+
+## Decision
+
+Pending.

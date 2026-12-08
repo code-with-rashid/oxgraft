@@ -4,6 +4,7 @@
 //! `mock:<script.json>`, ...
 
 pub mod anthropic;
+mod awsfiles;
 pub mod bedrock;
 mod crypto;
 pub mod eventstream;
