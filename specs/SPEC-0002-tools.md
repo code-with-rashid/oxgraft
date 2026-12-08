@@ -193,3 +193,6 @@ tools beat many overlapping ones) that is safe by default.
   (AC23) reports its exit (exit notice, `bash_output`) only once the pipes
   still open when it moved reach end of file, or after the same grace period
   as a command started with `background: true` (AC24).
+- **AC66** The lines a refused line edit reveals (AC53) stay within the tool
+  output limit (`max_output_chars`) as well as the 200-line cap; only the lines
+  shown count as seen, and the reply says how many unseen lines were left out.

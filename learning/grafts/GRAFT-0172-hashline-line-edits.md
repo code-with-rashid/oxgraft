@@ -110,3 +110,12 @@ node scripts/eval.mjs --profiles baseline,default,hashline --graft hashline \
 ## Decision
 
 Pending: benchmark first.
+
+## Review fix (iteration 275)
+
+A refused edit could reveal 200 lines of up to 2,000 characters each, about
+400 KB in one tool result, ignoring `max_output_chars` (core doesn't cap tool
+results; the tools do). The reveal now also stops at the output budget (less
+room for the message); lines not shown stay unseen and the reply counts them
+("N more unseen lines not shown (output limit)"). SPEC-0002 AC66; test
+`revealed_lines_stay_within_the_output_limit`.

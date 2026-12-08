@@ -42,6 +42,8 @@ pub const ID: &str = "hashline";
 const MAX_REVEAL: usize = 200;
 /// Lines longer than this can't be shown in full, so the guard keeps them unseen.
 const MAX_REVEAL_CHARS: usize = 2_000;
+/// Room kept for the refusal's own wording within `max_output_chars`.
+const REVEAL_MESSAGE_ROOM: usize = 400;
 /// At most this many changed lines are echoed after a successful edit.
 const MAX_ECHO: usize = 40;
 /// Earlier tags remembered per file, to tell "stale" from "wrong tag".
@@ -610,19 +612,31 @@ impl Wrapped {
         unseen.sort_unstable();
         unseen.dedup();
         if !unseen.is_empty() {
-            let mut shown_rows = Vec::new();
+            // At most MAX_REVEAL lines and the tool output budget (review fix
+            // 275): only the lines shown count as seen.
+            let budget = ctx.max_output_chars.saturating_sub(REVEAL_MESSAGE_ROOM);
+            let (mut shown_rows, mut used) = (Vec::new(), 0);
             for &n in unseen.iter().take(MAX_REVEAL) {
                 let line = lines[n - 1];
-                if line.chars().count() <= MAX_REVEAL_CHARS {
-                    snap.seen[n - 1] = true;
-                    shown_rows.push(format!("{n:>6}\t{line}"));
+                let (row, seen) = if line.chars().count() <= MAX_REVEAL_CHARS {
+                    (format!("{n:>6}\t{line}"), true)
                 } else {
-                    shown_rows.push(format!("{n:>6}\t(line too long to show; edit it with `old_string`/`new_string`)"));
+                    (format!("{n:>6}\t(line too long to show; edit it with `old_string`/`new_string`)"), false)
+                };
+                let cost = row.chars().count() + 1;
+                if used + cost > budget {
+                    break;
                 }
+                used += cost;
+                snap.seen[n - 1] |= seen;
+                shown_rows.push(row);
             }
-            let more = unseen.len().saturating_sub(MAX_REVEAL);
-            let more =
-                if more > 0 { format!("\n… {more} more unseen lines; read them first") } else { String::new() };
+            let more = unseen.len() - shown_rows.len();
+            let more = if more > 0 {
+                format!("\n… {more} more unseen lines not shown (output limit); read them first")
+            } else {
+                String::new()
+            };
             return fail(
                 ToolErrorKind::NotRead,
                 format!(

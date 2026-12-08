@@ -178,6 +178,7 @@ struct Ws {
     tools: Vec<Box<dyn Tool>>,
     snapshots: Mutex<Vec<oxgraft_seams::FileSnapshot>>,
     cancel: AtomicBool,
+    max_output_chars: usize,
 }
 
 impl Ws {
@@ -188,7 +189,7 @@ impl Ws {
         let mut tools: Vec<Box<dyn Tool>> =
             vec![Box::new(Fake("read")), Box::new(Fake("write")), Box::new(Fake("edit"))];
         wrap_tools(&mut tools);
-        Ws { dir, tools, snapshots: Mutex::default(), cancel: AtomicBool::new(false) }
+        Ws { dir, tools, snapshots: Mutex::default(), cancel: AtomicBool::new(false), max_output_chars: 10_000 }
     }
 
     fn call(&self, tool: &str, input: Value) -> ToolOutput {
@@ -197,7 +198,7 @@ impl Ws {
             edit_format: &Hashline,
             sandbox: &NoSandbox,
             snapshots: &self.snapshots,
-            max_output_chars: 10_000,
+            max_output_chars: self.max_output_chars,
             save_outputs: false,
             cancel: &self.cancel,
         };
@@ -312,6 +313,28 @@ fn edits_to_unseen_lines_are_refused_and_revealed() {
     assert_eq!(out.error_kind, Some(ToolErrorKind::NotRead), "{}", out.content);
     assert!(out.content.contains("a very long line that the read clips"), "{}", out.content);
     assert!(!ws.edit(&tag, "insert after 8\n+y").is_error);
+}
+
+// SPEC-0002 AC66 (review fix 275): the lines a refused edit reveals stay within
+// the tool output limit; only the lines shown count as seen, and the reply says
+// how many were left out.
+#[test]
+fn revealed_lines_stay_within_the_output_limit() {
+    let mut ws = Ws::new("reveal-cap");
+    ws.max_output_chars = 3_000;
+    let long = |i: usize| format!("{i:04} {}\n", "x".repeat(1_500));
+    let text: String = (1..=150).map(long).collect();
+    std::fs::write(ws.dir.join("f.txt"), &text).unwrap();
+    let (tag, _) = ws.read(json!({"path": "f.txt", "offset": 1, "limit": 1}));
+    let out = ws.edit(&tag, "replace 2-150\n+x");
+    assert_eq!(out.error_kind, Some(ToolErrorKind::NotRead));
+    assert!(out.content.chars().count() <= 3_000, "{} chars", out.content.chars().count());
+    assert!(out.content.contains("0002 x") && !out.content.contains("0003 x"), "one line fits");
+    assert!(out.content.contains("148 more unseen lines not shown (output limit)"), "{}", &out.content[..200]);
+    // Only line 2 was shown: the edit is still refused, now revealing line 3.
+    let out = ws.edit(&tag, "replace 2-150\n+x");
+    assert!(out.content.contains("148 line(s)") && out.content.contains("0003 x"), "{}", &out.content[..200]);
+    assert_eq!(ws.file(), text, "nothing written");
 }
 
 // SPEC-0002 AC54: an edit before any read in this session is refused; numbers
