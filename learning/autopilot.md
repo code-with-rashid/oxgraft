@@ -56,7 +56,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Offline evaluation runner: task suite + `oxgraft run --json` driver that
       records pass/fail, turns, tokens per profile; runs with any provider,
       smoke-tested with `mock:`
-- [ ] Results page on the docs site generated from graft records
+- [x] Results page on the docs site generated from graft records (iteration 219; `/learning/results/`, built from the records at site build)
 
 ### Proposed, not started (from the 2026-12-08 reviews; details in the harness profiles)
 - [x] (GRAFT-0139) Resumed sessions keep their restrictions (`--mode`, `--deny-tool`, `--plan`) (pi P3) — security
