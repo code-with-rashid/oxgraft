@@ -73,12 +73,12 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (337) images: no request-wide count (100) or pixel-size limits (8000 px; 2000 px past 20 images); 5 MB measured on decoded bytes
   - [x] (338) sandbox expansion: a repository whose `HEAD` is a symlink isn't recognised
   - [x] (339) sandbox expansion: an outside-home `XDG_CONFIG_HOME`/`XDG_DATA_HOME` is protected only at its `oxgraft` subfolder
-- [ ] Independent review of iterations 335–343: nothing serious, 2 correctness, 5 minor findings (fixes in flight as iterations 344–348):
-  - [ ] (344) pre_tool hook: non-UTF-8 stdout and a legacy `decision` beside `hookSpecificOutput.permissionDecision: "deny"` let the call run; malformed JSON is ignored
-  - [ ] (345) Vertex: a snap-installed `gcloud` runs as `/usr/bin/snap` (canonical path, wrong argv[0])
-  - [ ] (346) hooks: a backgrounded child holding stdout/stderr blocks past the timeout
-  - [ ] (347) `report_changed_files` and the stale-file guard compare mtime only (coarse timestamps)
-  - [ ] (348) sandbox expansion: outside-home `XDG_CACHE_HOME` unprotected; Windows `gcloud` trust is location-only (document)
+- [x] Independent review of iterations 335–343: nothing serious, 2 correctness, 5 minor findings (fixed as iterations 344–348):
+  - [x] (344) pre_tool hook: non-UTF-8 stdout and a legacy `decision` beside `hookSpecificOutput.permissionDecision: "deny"` let the call run; malformed JSON is ignored
+  - [x] (345) Vertex: a snap-installed `gcloud` runs as `/usr/bin/snap` (canonical path, wrong argv[0])
+  - [x] (346) hooks: a backgrounded child holding stdout/stderr blocks past the timeout
+  - [x] (347) `report_changed_files` and the stale-file guard compare mtime only (coarse timestamps)
+  - [x] (348) sandbox expansion: outside-home `XDG_CACHE_HOME` unprotected; Windows `gcloud` trust is location-only (document)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
   - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
@@ -297,5 +297,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: review of 322–334 done (1 serious, 2 correctness, 2 minor; the hand-written crypto matched 274 vectors); fixes 335–339 started (R22). Watcher: 4 harnesses have new releases; triage started.
 - 2026-12-08: fixes 335–339 merged (one spec criterion renumbered to SPEC-0003 AC99); PR #4 body updated; independent review of 335–343 started.
 - 2026-12-08: review of 335–343 done (nothing serious; 2 correctness: hook deny fail-open on odd stdout, snap gcloud; 5 minor); fixes 344–348 started (R23).
+- 2026-12-08: fixes 344–348 merged.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
