@@ -43,3 +43,26 @@ so core would be parsing model-controlled text to decide what to offer.
   offered. The checks refuse protected and over-broad paths and invalid
   hosts, and the prompt shows exactly what would be allowed; the person
   decides.
+
+## Amendment (review fixes 313-319)
+
+- Path checks are allowlist-shaped where that is clean, since a denylist of
+  persistence locations kept missing some. Under the home directory only
+  plain paths may be granted: every hidden component, `~/Library` and
+  `~/AppData` are refused. Every `PATH` directory, system directories
+  (`/etc`, `/usr`, `/lib*`, `/opt/homebrew`, cron spools, package
+  databases), other users' homes, and Oxgraft's data and config directories
+  in every platform location are refused, with anything holding them.
+  Caches such as `~/.cache/pip` can no longer be granted: later installs
+  trust them, so they are code-run locations too.
+- The sandbox protects `.git` and the other protected names only at the top
+  of each writable root, so a directory grant must not hold one anywhere
+  below it: core walks it (no symlinks followed, at most 10,000 entries,
+  unreadable directories refuse) and refuses on any match. We chose this
+  over re-protecting nested names in the sandbox: it needs no change to the
+  sandbox seam or to each backend, and it fails closed.
+- Every comparison folds macOS's `/System/Volumes/Data` and `/private`
+  firmlink prefixes.
+- Expansion decisions use approval ids of their own
+  (`<call id>:expansion-<n>`, the re-run's checks `<call id>:rerun`), so one
+  id gets one `approval_resolved`; no event or field is renamed.

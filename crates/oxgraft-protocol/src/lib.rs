@@ -73,7 +73,7 @@ pub enum Event {
         risk: Option<String>,
         /// Set when the question is whether to re-run a command the sandbox
         /// refused with the sandbox expanded (GRAFT-0178): exactly what would
-        /// be allowed, e.g. `write /home/me/.cache/pip` or `network pypi.org`.
+        /// be allowed, e.g. `write /srv/data` or `network pypi.org`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expansion: Option<String>,
     },

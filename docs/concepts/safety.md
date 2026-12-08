@@ -250,8 +250,8 @@ write outside the writable roots, or a host the network refused, gets one more
 question in an interactive session:
 
 ```text
-  ! the sandbox refused /home/me/.cache/pip/x.whl for: pip install requests
-  re-run it with write access to /home/me/.cache/pip? [y]es, this command only / [a]lways for this session / [n]o:
+  ! the sandbox refused /srv/data/out.csv for: python export.py
+  re-run it with write access to /srv/data? [y]es, this command only / [a]lways for this session / [n]o:
 ```
 
 - It names exactly what would be allowed: the refused path if it exists (a
@@ -260,28 +260,48 @@ question in an interactive session:
   Control, bidi and invisible characters are escaped as in every prompt.
 - `y` re-runs that one command with the sandbox expanded; `a` also keeps the
   expansion for the rest of the session (not saved: `/clear`, a new run or a
-  resumed session starts without it); `n` leaves the failure as it was.
+  resumed session starts without it), but only if the re-run actually runs;
+  `n` leaves the failure as it was.
 - The re-run goes through every check again (rules, hooks, risk rails, and
-  the command's own approval prompt when its rule asks).
+  the command's own approval prompt when its rule asks), except the loop
+  guard, which already counted the call.
 - Only a person can say yes. `--yes`, `--yes-risky` and headless runs never
   expand the sandbox: the result says what was refused and that no one could
   approve it.
 - Some paths are refused before anyone is asked, with the reason in the
-  result: a path with `.git`, `.oxgraft`, `.agents`, `.claude`, `.codex`,
-  `.gemini`, `.aws`, `.ssh`, `.gnupg`, `.github/workflows`, `AGENTS.md`,
-  `CLAUDE.md`, `GEMINI.md` or `.mcp.json` among its parts; `/`, top-level directories
-  (`/etc`, `/usr`, …) and `/proc`, `/sys`, `/dev`; your home directory and
-  anything holding it or the workspace; paths inside the workspace (what is
-  read-only there is protected on purpose); shell startup files, git and
-  Oxgraft config, `~/.local/bin` and `~/.cargo/bin` and anything holding them;
-  paths that are already writable. Hosts must be names (no IP addresses,
-  `localhost` or metadata names) and not already allowed.
+  result (fail closed: when in doubt, nothing is offered):
+  - a path with `.git`, `.github`, `.oxgraft`, `.agents`, `.claude`,
+    `.codex`, `.gemini`, `.aws`, `.ssh`, `.gnupg`, `AGENTS.md`, `CLAUDE.md`,
+    `GEMINI.md` or `.mcp.json` among its parts, and a directory holding any
+    of them anywhere below it (another repository's hooks, workflows or agent
+    config would become writable); a directory too big (over 10,000 entries)
+    or unreadable to check is refused too;
+  - `/`, top-level directories, and system directories: `/proc`, `/sys`,
+    `/dev`, `/etc`, `/usr` (so `/usr/local`), `/bin`, `/sbin`, `/lib*`,
+    `/boot`, `/opt/homebrew`, `/nix`, `/snap`, `/var/spool`, `/var/lib`,
+    `/var/db`, `/Library`, `/System`, `/Applications`;
+  - your home directory and anything holding it or the workspace, and under
+    it every hidden path (startup files, `~/.config`, `~/.local`, `~/.npmrc`,
+    caches) and `~/Library` / `~/AppData`: only plain directories such as
+    `~/Downloads` or `~/data` can be offered;
+  - other users' home directories (`/home/*`, `/Users/*`, `/root`);
+  - every directory on `PATH` and anything holding one;
+  - Oxgraft's data directory (memory notes, checkpoints) and config
+    directory, wherever they are, and anything holding them;
+  - paths inside the workspace (what is read-only there is protected on
+    purpose) and paths that are already writable.
+
+  macOS's `/System/Volumes/Data/...` and `/private/...` forms are checked
+  like the plain paths. Hosts must be names (no IP addresses, `localhost` or
+  metadata names) and not already allowed.
 - The refused path or host is read from the command's own error output, so a
   command can choose what it names: read the prompt. Only `bash` calls of the
   main agent are offered (not subagents), and only one expansion per call.
 
 Approval events carry an `expansion` field (`write <path>` or
-`network <host>`) for these questions; see [headless](../headless.md).
+`network <host>`, refusals included) for these questions, under ids of their
+own (`<call id>:expansion-<n>`, and `<call id>:rerun` for the re-run's
+checks); see [headless](../headless.md).
 
 ## Limits worth knowing
 
