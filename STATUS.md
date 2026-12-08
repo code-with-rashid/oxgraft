@@ -155,6 +155,11 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
+- **Review of iterations 222–245** found 2 serious problems (a symlinked
+  protected name such as `CLAUDE.md -> AGENTS.md` can be replaced inside the
+  sandbox; deny rules are beaten by shell quoting such as `"git" push`, both
+  older than this range) plus 6 correctness and 6 minor ones; fixes in flight
+  as iterations 248–261 (`learning/autopilot.md`).
 - **Review of iterations 200–221** found 15 problems; all are fixed
   (228–241). Leftovers: `.oxgraft/placeholders.lock` stays in the workspace;
   with overlapping sessions an empty placeholder can stay until removed by
