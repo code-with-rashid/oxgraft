@@ -444,6 +444,8 @@ mod tests {
     // system directories, the home directory and its ancestors, anything
     // holding the workspace, paths inside it, protected home paths and paths
     // already writable are refused, each with a reason.
+    // Unix paths: there is no OS sandbox (so nothing to expand) on Windows.
+    #[cfg(unix)]
     #[test]
     fn unsafe_paths_are_refused_with_a_reason() {
         let t = Ws::new("refuse");
