@@ -10,6 +10,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, cpSync } from "node:fs";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadRecords, renderResults } from "../../../scripts/graft-results.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../../..");
@@ -59,13 +60,18 @@ for (const p of pages) {
   writeFileSync(join(out, p.dest, p.slug + ".md"), toPage(text, p));
 }
 
+// The graft results page is generated from the records on every build, so it
+// is never checked in and cannot drift from them.
+mkdirSync(join(out, "learning"), { recursive: true });
+writeFileSync(join(out, "learning", "results.md"), renderResults(loadRecords(join(root, "learning/grafts"))));
+
 // Images referenced by docs (docs/images/*) are served from /images/.
 if (existsSync(join(root, "docs/images"))) {
   rmSync(join(pub, "images"), { recursive: true, force: true });
   mkdirSync(pub, { recursive: true });
   cpSync(join(root, "docs/images"), join(pub, "images"), { recursive: true });
 }
-console.log(`sync-content: ${pages.length} pages`);
+console.log(`sync-content: ${pages.length + 1} pages`);
 
 function toPage(text, page) {
   let fm = "";
