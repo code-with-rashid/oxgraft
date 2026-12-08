@@ -67,6 +67,15 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (241) edited-command note claims it ran when it was refused; edits feed the loop guard twice
 - [x] (263) `git -c x=y push`, `git -C . push` slip past a `git push*` deny rule; program-running `-c` keys ask (env-var git config such as `GIT_SSH_COMMAND` still out of scope)
 - [x] (264) `approval_resolved` says `decided_by: "user"` when `--yes` answered: no change; docs/headless.md defines `user` as "the approver was asked (with `--yes`, the automatic yes)" and documented filters rely on it. A person-vs-automatic distinction would be a new optional field (protocol is append-only); left for the maintainer
+- [x] Independent review of GRAFT-0178 (iteration 311): 2 serious, 3 correctness, 3 minor findings (fixes in flight as iterations 313–320):
+  - [ ] (313) a granted directory can hold protected names further down (`~/code/other/.git/hooks`, `<repo>/.github/workflows`)
+  - [ ] (314) Oxgraft's data directory (memory notes, checkpoints) can be offered
+  - [ ] (315) persistence and code-run locations offered (`~/.config/systemd/user`, `~/.config/autostart`, `~/Library/LaunchAgents`, `~/.zlogin`, `~/.npmrc`, PATH dirs, other users' homes as root)
+  - [ ] (316) macOS `/System/Volumes/Data` prefix not normalised for the home, workspace and protected-path checks
+  - [ ] (317) the re-run is blocked by the loop guard after no, no, yes, yet reported as allowed
+  - [ ] (318) "always for this session" kept when the re-run is declined or blocked
+  - [ ] (319) policy refusals put a bare path in `expansion`; one id gets both allow and deny events
+  - [ ] (320) missing tests: four-entry cap, subagents never offered, host grant reaching the proxy
 - [x] Independent review of iterations 282–296: 3 serious, 6 correctness, 5 minor findings (all fixed: 297–310):
   - [x] (297) deny rules: a redirection attached to the command word (`git>out push`, `git<<<x push`) or `>|`
   - [x] (298) deny rules: `parallel` `{1}`/`{.}` replacement strings; `find push -exec git {} \;` puts the start path in `{}`
@@ -247,3 +256,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: started sandbox expansion on denial (GRAFT-0178, iteration 311; opt-in trial, interactive yes only). PR #4 body updated through 310.
 - 2026-12-08: sandbox expansion on denial merged (GRAFT-0178, iteration 311, ADR 0015, trial `sandbox_expansion`). ROADMAP backlog item 12 done as a trial.
 - 2026-12-08: started an independent review of GRAFT-0178 (sandbox expansion, safety-sensitive) and the pre-finish checklist (GRAFT-0179, iteration 312, ROADMAP item 7).
+- 2026-12-08: review of GRAFT-0178 done (2 serious, 3 correctness, 3 minor; none lets --yes or headless approve); fixes 313–320 started (R19). CI fixes for the feature on macOS (/private/etc) and Windows (unix-path test).
