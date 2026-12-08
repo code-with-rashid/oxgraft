@@ -25,7 +25,7 @@ const sections = [
     dir: "docs/concepts",
     files: ["how-it-works.md", "safety.md", "sessions-and-undo.md", "configuration.md", "subagents.md", "seams-and-strategies.md"],
   },
-  { dest: "reference", dir: "docs", files: ["usage.md", "headless.md"] },
+  { dest: "reference", dir: "docs", files: ["usage.md", "headless.md", "evaluation.md"] },
   { dest: "guides", files: ["AGENTS.md", "ROADMAP.md", "STATUS.md", "CONTRIBUTING.md"] },
   { dest: "learning", dir: "learning", files: ["README.md", "capability-matrix.md"] },
   { dest: "learning/harnesses", dir: "learning/harnesses" },
