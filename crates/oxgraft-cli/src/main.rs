@@ -1111,10 +1111,7 @@ fn commit_with_message(
             .filter(|f| !f.is_empty())
             .map(str::to_string)
             .collect::<Vec<_>>();
-        let ours: Vec<&String> = untracked
-            .iter()
-            .filter(|f| session_files.iter().any(|p| p.ends_with(f.as_str()) || ws.join(f.as_str()) == *p))
-            .collect();
+        let ours: Vec<&String> = untracked.iter().filter(|f| created_by_session(ws, f, session_files)).collect();
         left_out = untracked.iter().filter(|f| !ours.contains(f)).cloned().collect();
         git(&["add", "-u"])?;
         if !ours.is_empty() {
@@ -1137,6 +1134,15 @@ fn commit_with_message(
         ));
     }
     Ok(summary)
+}
+
+/// Whether `rel` (relative to the workspace, as `git ls-files` prints it) is one
+/// of the session's files. Exact paths only (review fix): `sub/.env` must not
+/// match an untracked root `.env` the way `Path::ends_with` did.
+fn created_by_session(ws: &Path, rel: &str, session_files: &[PathBuf]) -> bool {
+    let norm = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let target = norm(&ws.join(rel));
+    session_files.iter().any(|p| norm(&ws.join(p)) == target)
 }
 
 fn commit_staged(
