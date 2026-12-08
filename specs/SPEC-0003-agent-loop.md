@@ -232,3 +232,8 @@ trips. Every step is an event on the protocol stream.
   makes a path holding or inside the workspace writable, `isolation` is not
   offered, a call with it is refused with an error naming the reason and
   starting nothing, and `run`/`chat` warn at start.
+- **AC73** Language servers (SPEC-0002 AC40, AC70) belong to the workspace
+  they were configured for: a call from another one, such as a writing
+  subagent's worktree, gets no diagnostics after its edits and a `diagnostics`
+  error, and starts no server and sends it no file, so a server is never
+  rooted in a worktree that is later removed nor sent files outside its root.

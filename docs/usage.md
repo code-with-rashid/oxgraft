@@ -313,6 +313,9 @@ src/main.rs:12:17 error mismatched types [E0308]
   confinement (inside the sandbox in the `sandboxed` profile). Set it in your
   user config, or in a trusted workspace's `.oxgraft/config.toml`. A rule that
   denies `diagnostics` turns it off. `oxgraft config` shows whether it is on.
+- Servers run for your workspace only. A writing subagent's edits in its
+  worktree get no diagnostics, so no server is rooted in a worktree that is
+  later removed.
 
 ### Approval rules
 

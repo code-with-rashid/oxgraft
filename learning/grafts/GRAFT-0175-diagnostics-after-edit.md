@@ -124,3 +124,12 @@ a second Ctrl-C, SIGTERM or SIGHUP stops their process groups too (`exit` runs
 no destructors; Unix, AC81). A server that fails to start or to answer
 `initialize` is no longer respawned by every later edit; a successful
 `diagnostics` call clears the mark (AC82).
+
+## Review fix (iteration 308)
+
+Language servers were keyed by config index only, so a writing subagent's
+first edit could root the shared server in its worktree (removed afterwards),
+or send worktree files to the workspace's server. The servers now belong to
+the workspace they were registered for: calls from any other workspace (a
+writer's worktree) get no diagnostics after edits and start no server
+(SPEC-0003 AC73). Test: lsp `edits_in_another_workspace_get_no_diagnostics`.

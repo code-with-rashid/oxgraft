@@ -576,6 +576,11 @@ struct Configured {
 /// edits; dropping the last handle stops them.
 pub struct Lsp {
     servers: Vec<Configured>,
+    /// The workspace the servers are rooted in (canonical). Calls from any
+    /// other one, a writing subagent's worktree, get no diagnostics: a shared
+    /// server would otherwise be rooted in a worktree that is later removed,
+    /// or be sent files outside its root (review fix C5 of iterations 282-296).
+    root: PathBuf,
     running: Mutex<HashMap<usize, Server>>,
     /// Servers that failed to start or initialize; edits don't retry them
     /// (SPEC-0002 AC82). A successful `diagnostics` call clears the mark.
@@ -604,6 +609,11 @@ fn extension(path: &Path) -> String {
 }
 
 impl Lsp {
+    /// Whether `ctx` is the workspace these servers are for (SPEC-0003 AC73).
+    fn serves(&self, ctx: &ToolContext<'_>) -> bool {
+        ctx.workspace.canonicalize().unwrap_or_else(|_| ctx.workspace.to_path_buf()) == self.root
+    }
+
     fn server_for(&self, ext: &str) -> Option<usize> {
         self.servers.iter().position(|s| s.extensions.iter().any(|e| e == ext))
     }
@@ -702,6 +712,13 @@ impl Lsp {
 
     fn check(&self, input: &Value, ctx: &ToolContext<'_>) -> Result<String, String> {
         let rel = crate::util::str_field(input, "path")?;
+        if !self.serves(ctx) {
+            return Err(format!(
+                "language servers run for the workspace {} only; no diagnostics in {}",
+                self.root.display(),
+                ctx.workspace.display()
+            ));
+        }
         let path = crate::util::resolve(ctx.workspace, rel)?;
         let index = self
             .server_for(&extension(&path))
@@ -734,6 +751,10 @@ impl Lsp {
     /// kept, so later edits get results.
     pub fn after_edit(&self, rel: &str, ctx: &ToolContext<'_>, wait: Duration) -> Option<String> {
         let deadline = Instant::now() + wait;
+        // A writing subagent's worktree: no server is started or sent its files (SPEC-0003 AC73).
+        if !self.serves(ctx) {
+            return None;
+        }
         let path = crate::util::resolve(ctx.workspace, rel).ok()?;
         let index = self.server_for(&extension(&path))?;
         // A server that already failed is not respawned on every edit (AC82).
@@ -887,7 +908,9 @@ pub fn register_shared(
         return (None, warnings);
     }
     let all: Vec<String> = configured.iter().flat_map(|c| c.extensions.clone()).collect();
-    let lsp = Arc::new(Lsp { servers: configured, running: Mutex::new(HashMap::new()), failed: Mutex::default() });
+    let root = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let lsp =
+        Arc::new(Lsp { servers: configured, root, running: Mutex::new(HashMap::new()), failed: Mutex::default() });
     if !workspace_has(workspace, &all) {
         return (Some(lsp), warnings);
     }

@@ -286,6 +286,30 @@ fn errors_are_appended_after_edits() {
     assert_eq!(edit.action(&json!({"path": "a.rs"})), Action { tool: "edit".into(), resource: "a.rs".into() });
 }
 
+// SPEC-0003 AC73 (review fix C5 of iterations 282-296): the servers belong to
+// the workspace they were registered for. A writing subagent's edits in its
+// worktree get no diagnostics: no server is started there or sent its files,
+// and the workspace's server keeps serving the workspace.
+#[test]
+fn edits_in_another_workspace_get_no_diagnostics() {
+    let f = Fixture::new("lsp-own-root");
+    f.file("a.rs", "fn main() {}\n");
+    let lsp = lsp_with_fixture(&f);
+    let (write, _) = wrapped(&lsp, Duration::from_secs(5));
+    let worktree = Fixture::new("lsp-own-root-worktree");
+    let content = "fn main() {\n    x ERROR: cannot find `x`\n}\n";
+    let o = worktree.run(write.as_ref(), json!({"path": "a.rs", "content": content}));
+    assert!(!o.is_error && !o.content.contains("diagnostics after edit"), "{}", o.content);
+    assert_eq!(worktree.read("a.rs"), content, "the edit itself still happens");
+    let o = worktree.run(&Diagnostics { lsp: lsp.clone() }, json!({"path": "a.rs"}));
+    assert!(o.is_error && o.content.contains("for the workspace"), "{}", o.content);
+    assert!(lsp.failed.lock().unwrap().is_empty(), "not counted as a failure");
+    assert_eq!(lsp.running.lock().unwrap().len(), 1);
+    // The workspace's own edits are still checked by its server.
+    let o = f.run(write.as_ref(), json!({"path": "a.rs", "content": content}));
+    assert!(o.content.contains("[diagnostics after edit: 1 error]"), "{}", o.content);
+}
+
 // SPEC-0002 AC73: a server that stays silent for the file doesn't hold the edit
 // past the bound, and the server is kept for later edits.
 #[test]
