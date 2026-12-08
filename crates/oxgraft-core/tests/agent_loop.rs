@@ -2249,3 +2249,32 @@ fn compact_at_caps_the_compaction_point() {
     assert_eq!(status, Status::Done);
     assert_eq!(session.compactions, 1);
 }
+
+// SPEC-0003 AC27 (GRAFT-0171): the verify-from-clean-state block is added only
+// when asked for and only when no verify_command checks the work.
+#[test]
+fn verify_prompt_appears_only_without_a_verify_command() {
+    let system_with = |configure: &dyn Fn(&mut AgentConfig)| {
+        let ws = Ws::new("verify-prompt");
+        let script: Script = serde_json::from_value(json!({"turns": [{"text": "done"}]})).unwrap();
+        let provider = PromptSpy { inner: Mock::new(script), seen: Default::default() };
+        let toolkit = toolkit("allow_all");
+        let approver = Fixed(Answer::Yes);
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        configure(&mut config);
+        let agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+        let mut session = Session::new("mock", "test", &ws.0);
+        agent.run(&mut session, "task", &mut |_| {});
+        let seen = provider.seen.lock().unwrap();
+        seen[0].0.clone()
+    };
+    assert!(!system_with(&|_| {}).contains("VERIFYING YOUR WORK"));
+    assert!(system_with(&|c| c.verify_prompt = true).contains("restore them first"));
+    assert!(
+        !system_with(&|c| {
+            c.verify_prompt = true;
+            c.verify_command = Some("true".into());
+        })
+        .contains("VERIFYING YOUR WORK")
+    );
+}

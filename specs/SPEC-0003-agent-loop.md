@@ -126,3 +126,9 @@ trips. Every step is an event on the protocol stream.
   verdict is asked for once more; if it is still invalid, or the grader
   request fails, the run stops (it never finishes as done). The rubric comes
   only from the command line, never from workspace config.
+- **AC27** With `verify_prompt = true` (off by default) and no
+  `verify_command`, the top-level system prompt asks the model to check its
+  work empirically before claiming success: run the tests, build or program,
+  restore any inputs it changed to experiment and re-run from that clean
+  state, and say what it could not check. Subagents and runs with a
+  `verify_command` don't get it.

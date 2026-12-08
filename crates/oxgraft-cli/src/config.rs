@@ -51,6 +51,9 @@ pub struct FileConfig {
     /// Compact at this many tokens even when 80% of the window is further away
     /// (GRAFT-0168, trial; 0 or unset: 80% of the window only).
     pub compact_at: Option<u64>,
+    /// Ask the model to verify from a clean state when no verify_command is
+    /// set (GRAFT-0171, trial; default false).
+    pub verify_prompt: Option<bool>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -97,6 +100,7 @@ pub struct Config {
     pub pin_system_prompt: bool,
     pub defer_mcp_tools: bool,
     pub compact_at: Option<u64>,
+    pub verify_prompt: bool,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -168,6 +172,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         pin_system_prompt: false,
         defer_mcp_tools: false,
         compact_at: None,
+        verify_prompt: false,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -437,6 +442,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.compact_at {
             cfg.compact_at = (v > 0).then_some(v);
+            used = true;
+        }
+        if let Some(v) = layer.verify_prompt {
+            cfg.verify_prompt = v;
             used = true;
         }
         if let Some(v) = layer.bell {

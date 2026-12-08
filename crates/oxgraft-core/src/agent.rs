@@ -123,6 +123,10 @@ pub struct AgentConfig {
     /// window is further away (GRAFT-0168, after Claude Code's ~400K point on
     /// 1M-token models: compact for quality, not only to fit). `None`: 80% only.
     pub compact_at: Option<u64>,
+    /// Ask the model to verify by running things from a clean state before it
+    /// claims success, when no `verify_command` checks its work (GRAFT-0171,
+    /// after deepagents). Off by default (trial; needs an A/B).
+    pub verify_prompt: bool,
 }
 
 impl AgentConfig {
@@ -154,6 +158,7 @@ impl AgentConfig {
             pin_system_prompt: false,
             defer_mcp_tools: false,
             compact_at: None,
+            verify_prompt: false,
         }
     }
 
@@ -393,6 +398,15 @@ fn repeating_cycle<T: PartialEq>(recent: &[T], next: &T) -> Option<usize> {
         periodic && !one_call
     })
 }
+/// The verify-from-clean-state block (GRAFT-0171, after deepagents' finalize
+/// nudge: its trace analysis found confident "verified" summaries that were
+/// wrong, often because the check ran against inputs the agent had changed).
+const VERIFY_PROMPT: &str = "\n\nVERIFYING YOUR WORK: nothing checks your work automatically here, so before you say \
+     the task is done, check it empirically: run the tests, the build or the program itself and read the output. \
+     If you changed inputs, fixtures or data files to try something out, restore them first and run the check \
+     again from that clean state. Report what you ran and what it printed; if you could not check something, say \
+     so instead of calling it verified.";
+
 /// Tool calls executed per model turn; extra calls get an error result (stability).
 const MAX_CALLS_PER_TURN: usize = 32;
 /// Consecutive failing verify rounds before automatic checks pause (Aider uses 3).
@@ -679,6 +693,9 @@ impl<'a> Agent<'a> {
         }
         if let Some(note) = sandbox_note(self.toolkit.sandbox.as_ref()) {
             p.push_str(&note);
+        }
+        if self.config.verify_prompt && self.config.verify_command.is_none() && depth == 0 {
+            p.push_str(VERIFY_PROMPT);
         }
         if let Some(extra) = &self.config.append_system {
             p.push_str("\n\n");

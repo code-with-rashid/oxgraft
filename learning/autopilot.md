@@ -101,7 +101,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0159) Deterministic trace compaction as a profile and as fallback when the summary fails (forgecode P1; ADR 0012; needs long real-model evals)
 - [x] (GRAFT-0163) `run --rubric FILE` finish-time grader (deepagents A; the open "model-based verifier")
 - [x] (GRAFT-0164) `oxgraft approvals suggest` from approval history, rails excluded (hermes C)
-- [ ] Verify-from-clean-state prompt block when no verify_command (deepagents B; A/B first)
+- [x] (GRAFT-0171) Verify-from-clean-state prompt block when no verify_command (deepagents B; opt-in `verify_prompt`, A/B still needed)
 - [x] (GRAFT-0162) verify_gate after K unverified mutations (vtcode C; opt-in `verify_gate = K`)
 - [x] (GRAFT-0161) Edit a shell command at the approval prompt, re-checked by the full chain (warp P6; core Answer variant)
 - [ ] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi A/B; benchmark first)
