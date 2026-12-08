@@ -67,3 +67,16 @@ pasting the proposals, on a real workspace's history.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 258)
+
+Review 222 (C6): every `bash` call that ran was counted as "approved by
+hand", including calls run under `--yes`, an earlier "always" answer or an
+allow rule, and session files were read from the workspace with no trust
+check, so a cloned repository could commit made-up sessions that the output
+presented as the user's own approvals. Sessions now record the ids of calls a
+person approved at an interactive prompt (`approved_by_hand`, optional and
+append-only; `Approver::is_person` is true only for the terminal prompt),
+only those are counted, and an untrusted workspace's sessions are not read.
+SPEC-0004 AC40, AC41; tests `only_calls_approved_at_a_prompt_count`,
+`approvals_suggest_proposes_rules_from_approved_commands` (e2e).

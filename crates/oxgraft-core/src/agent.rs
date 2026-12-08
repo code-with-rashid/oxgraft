@@ -39,6 +39,12 @@ pub enum Answer {
 /// Asks the user about actions the approval policy marks `ask`.
 pub trait Approver {
     fn approve(&self, tool: &str, action: &Action, input: &Value) -> Answer;
+    /// Whether a person answers (an interactive prompt), not a fixed rule such
+    /// as `--yes`. Only a person's approvals are recorded as "by hand"
+    /// (GRAFT-0164, C6 review fix). Additive default: not a person.
+    fn is_person(&self) -> bool {
+        false
+    }
 }
 
 /// An `approval_resolved` event naming who decided (GRAFT-0158).
@@ -2290,6 +2296,11 @@ impl<'a> Agent<'a> {
                     Answer::Yes => {}
                 }
                 emit(&resolved(id, "allow", "user"));
+                // Recorded so `approvals suggest` counts only calls a person
+                // approved at a prompt (GRAFT-0164, C6 review fix).
+                if self.approver.is_person() {
+                    session.approved_by_hand.push(id.to_string());
+                }
             }
             // Report what ran without asking, and why (GRAFT-0158).
             Decision::Allow => emit(&resolved(id, "allow", by)),

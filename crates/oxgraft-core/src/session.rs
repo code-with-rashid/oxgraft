@@ -72,6 +72,11 @@ pub struct Session {
     /// updates sent since); the next update is a diff against this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown_instructions: Option<String>,
+    /// Ids of tool calls the user approved at a prompt (yes or always), so
+    /// `oxgraft approvals suggest` counts only those (GRAFT-0164, C6 review
+    /// fix). Empty in sessions saved before it existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_by_hand: Vec<String>,
 }
 
 fn now_ms() -> u64 {
@@ -165,6 +170,7 @@ impl Session {
             restrictions: Default::default(),
             pinned_prompt: None,
             shown_instructions: None,
+            approved_by_hand: Vec::new(),
             run_start: None,
             ephemeral: false,
         }

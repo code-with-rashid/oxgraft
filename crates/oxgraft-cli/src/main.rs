@@ -439,7 +439,18 @@ fn approvals_suggest(common: &Common, min: usize) -> CliResult {
     let mut rules = mode_rules(&cfg.approval_mode).map_err(usage)?;
     rules.extend(cfg.rules.clone());
     let toolkit = Toolkit::assemble(profile, available_with(rules)).map_err(usage)?;
-    let commands: Vec<String> = Session::list(&ws).iter().flat_map(|s| suggest::ran_commands(&s.messages)).collect();
+    // Session files in an untrusted workspace may have come with the repository,
+    // so their "approvals" prove nothing (C6 review fix, as for other workspace files).
+    if !cfg.trusted {
+        eprintln!(
+            "oxgraft: no suggestions: this workspace is not trusted, so its saved sessions are not read (a cloned \
+             repository could include made-up ones). Trust it with `oxgraft trust` first."
+        );
+        return Ok(0);
+    }
+    let sessions = Session::list(&ws);
+    let commands: Vec<String> =
+        sessions.iter().flat_map(|s| suggest::approved_commands(&s.messages, &s.approved_by_hand)).collect();
     let secrets = oxgraft_core::Secrets::fixed(secrets::values(std::env::vars(), &cfg.mcp_servers));
     let found = suggest::suggest(
         &commands,
@@ -453,8 +464,9 @@ fn approvals_suggest(common: &Common, min: usize) -> CliResult {
     if found.is_empty() {
         eprintln!(
             "no suggestions: no shell command prefix was approved by hand at least {min} time(s) in {} \
-             saved session(s) that the current rules still ask about",
-            Session::list(&ws).len()
+             saved session(s) that the current rules still ask about (only answers at an interactive prompt \
+             count, and only in sessions that recorded them)",
+            sessions.len()
         );
         return Ok(0);
     }
@@ -2112,6 +2124,10 @@ impl Approver for Unattended {
 struct TerminalApprover;
 
 impl Approver for TerminalApprover {
+    fn is_person(&self) -> bool {
+        true
+    }
+
     fn approve(&self, tool: &str, action: &Action, input: &Value) -> Answer {
         let detail = approval_detail(tool, action, input);
         let shown = render::escape_for_display(tool);

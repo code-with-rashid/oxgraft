@@ -1679,27 +1679,63 @@ fn pinned_prompt_sends_instruction_changes_as_a_diff() {
 }
 
 // SPEC-0004 AC33 (GRAFT-0164): commands approved by hand become rule proposals;
-// nothing is applied, and risky ones are never proposed.
+// nothing is applied, and risky ones are never proposed. SPEC-0004 AC40, AC41
+// (C6 review fix): only answers at an interactive prompt count (not `--yes`),
+// and an untrusted workspace's sessions are not read.
 #[test]
 fn approvals_suggest_proposes_rules_from_approved_commands() {
+    use std::io::Write as _;
     let ws = Ws::new("suggest");
+    let bash = |c: &str| json!({"tool_calls": [{"name": "bash", "input": {"command": c}}]});
     let script = json!([
-        {"tool_calls": [{"name": "bash", "input": {"command": "mkdir -p d1"}}]},
-        {"tool_calls": [{"name": "bash", "input": {"command": "mkdir -p d2"}}]},
-        {"tool_calls": [{"name": "bash", "input": {"command": "mkdir -p d3"}}]},
-        {"tool_calls": [{"name": "bash", "input": {"command": "rm -rf d1"}}]},
-        {"tool_calls": [{"name": "bash", "input": {"command": "rm -rf d2"}}]},
-        {"tool_calls": [{"name": "bash", "input": {"command": "rm -rf d3"}}]},
+        bash("mkdir -p d1"),
+        bash("mkdir -p d2"),
+        bash("mkdir -p d3"),
+        bash("rm -rf d1"),
+        bash("rm -rf d2"),
+        bash("rm -rf d3"),
         {"text": "done"}
     ]);
-    let model = ws.script(script);
+    // Under --yes nothing is approved by hand.
+    let model = ws.script(script.clone());
     let out = ws.oxgraft(&["run", "--json", "--yes", "--yes-risky", "--model", &model, "make dirs"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    // Untrusted: the sessions are not read at all.
+    let out = ws.oxgraft(&["approvals", "suggest"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not trusted"), "{}", String::from_utf8_lossy(&out.stderr));
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("config.toml"), format!("trusted_workspaces = [{:?}]\n", ws.0.display().to_string()))
+        .unwrap();
+    let out = ws.oxgraft(&["approvals", "suggest", "--min", "1"]);
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "--yes runs don't count");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no suggestions"));
+
+    // Approved at the prompt, one by one.
+    let model = ws.script(script);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["chat", "--model", &model])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"make dirs\ny\ny\ny\ny\ny\ny\n/exit\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let config_before = std::fs::read_to_string(ws.0.join(".oxgraft/config.toml")).ok();
     let out = ws.oxgraft(&["approvals", "suggest"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("[[rules]]") && stdout.contains("mkdir"), "{stdout}");
+    assert!(stdout.contains("approved 3 time(s) by hand"), "{stdout}");
     assert!(!stdout.contains("rm "), "risky commands are never proposed: {stdout}");
     assert_eq!(std::fs::read_to_string(ws.0.join(".oxgraft/config.toml")).ok(), config_before, "nothing applied");
     let out = ws.oxgraft(&["approvals", "suggest", "--min", "4"]);

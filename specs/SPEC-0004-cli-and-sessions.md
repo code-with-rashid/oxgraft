@@ -148,3 +148,10 @@ otherwise an error explaining how to choose one.
   `#` headings ignored, at most 50); a missing file or one with no criteria is
   a usage error (exit 2) before the run starts. Each verdict is a
   `rubric_graded` event in `--json`; a run stopped by the grader exits 3.
+- **AC40** A session records the ids of the tool calls a person approved at
+  an interactive prompt (an optional, append-only `approved_by_hand` field).
+  `oxgraft approvals suggest` (AC33) counts only those calls: commands run by
+  a rule, a mode, `--yes` or an earlier "always" answer are not "approved by
+  hand", and sessions saved before the field existed contribute nothing.
+- **AC41** In an untrusted workspace `oxgraft approvals suggest` reads no
+  saved sessions (they may have come with the repository) and says so.
