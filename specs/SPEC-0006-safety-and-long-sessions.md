@@ -122,6 +122,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   where bubblewrap can't protect a symlink, sandboxed commands are refused
   with a message naming the link. A protected name listed explicitly as
   writable is exempt.
+- **AC45** Every placeholder of AC31 is recorded in `.oxgraft/placeholders`
+  when created. Whenever a guard of any Oxgraft process gets the lock
+  exclusively, it removes every recorded placeholder that is still empty (and
+  is a path between a writable root and a protected path), not only its own,
+  so placeholders left while processes overlapped, or by a crash, don't stay.
+  A file or directory Oxgraft did not create is never removed.
 - **AC34** The network rail of AC14 finds the fetcher after leading
   redirections (`2>/dev/null curl …`, `>/dev/null curl …`, `</dev/null wget …`,
   `&>f`, `2>&1`, `{fd}>f`, with the target attached or as the next word) and

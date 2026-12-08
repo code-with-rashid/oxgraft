@@ -194,9 +194,8 @@ fn protected_ancestors(read_only: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf>
 /// GRAFT-0133). bubblewrap can only mount over a path that exists, and inside the
 /// writable workspace bind any mount point it created would land on the host
 /// anyway; so Oxgraft creates an empty directory (or, for the protected file
-/// names, an empty file) itself, mounts it read-only, and removes it again when
-/// this guard drops, if it is still empty and no other sandboxed command uses
-/// it. A crash can leave such empty placeholders behind.
+/// names, an empty file) itself, mounts it read-only, and removes it again once
+/// no sandboxed command may still use it, if it is still empty.
 ///
 /// Other Oxgraft processes in the same workspace (review S2): removing a
 /// directory that another process's sandbox has mounted detaches that mount, so
@@ -208,25 +207,30 @@ fn protected_ancestors(read_only: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf>
 /// removing them at all was the alternative, but it would leave empty
 /// `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `.mcp.json` files behind for good,
 /// which `git add -A` commits and an empty `.mcp.json` is not valid JSON.
+///
+/// "For later" (review C1 of iterations 222-245): every placeholder created is
+/// appended to `.oxgraft/placeholders` (read-only inside the sandbox), and
+/// whichever guard, in any process, is next to find itself alone removes every
+/// recorded placeholder that is still empty, not only its own. So placeholders
+/// left by overlapping processes, or by a crash, don't stay for good.
 #[derive(Debug, Default)]
 pub struct Placeholders {
-    /// Paths this guard holds a reference to, parents before children.
-    paths: Vec<PathBuf>,
+    /// The paths this guard may remove when recorded: every directory or file
+    /// between a writable root and a protected path, so a tampered record can't
+    /// name anything else.
+    candidates: Vec<PathBuf>,
+    /// `.oxgraft/placeholders`, the record of placeholders created (Unix only).
+    record: Option<PathBuf>,
     /// The shared lock on `.oxgraft/placeholders.lock` (Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     lock: Option<std::fs::File>,
 }
 
-type Registry = std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>;
-
-/// Placeholders in use in this process, with how many live guards hold each.
-fn placeholder_registry() -> &'static Registry {
-    static R: std::sync::OnceLock<Registry> = std::sync::OnceLock::new();
-    R.get_or_init(Default::default)
-}
-
 /// How long to wait for another process that is removing its placeholders.
 const PLACEHOLDER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The record of created placeholders, next to the lock (review C1).
+const PLACEHOLDER_RECORD: &str = "placeholders";
 
 /// Open `.oxgraft/placeholders.lock` in the workspace and take a shared lock on
 /// it, waiting up to `wait` while another process holds it exclusively (S2).
@@ -275,6 +279,43 @@ fn placeholder_lock(_ws: &Path, _wait: std::time::Duration) -> Result<Option<std
     Ok(None)
 }
 
+/// Append `p` to the record in one `write` (O_APPEND, so lines from several
+/// processes don't mix). A path with a newline can't be recorded.
+#[cfg(unix)]
+fn record_placeholder(record: &Path, p: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let bytes = p.as_os_str().as_bytes();
+    if bytes.contains(&b'\n') {
+        return Err(std::io::Error::other("the path contains a newline"));
+    }
+    let line = [bytes, b"\n"].concat();
+    std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(record)?.write_all(&line)
+}
+
+#[cfg(not(unix))]
+fn record_placeholder(_record: &Path, _p: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// The recorded placeholders, in the order they were created.
+#[cfg(unix)]
+fn recorded_placeholders(record: &Path) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = std::fs::read(record).unwrap_or_default();
+    bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| PathBuf::from(std::ffi::OsStr::from_bytes(l)))
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn recorded_placeholders(_record: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
 impl Placeholders {
     /// Make every path in `read_only` exist, creating empty placeholders for the
     /// missing ones. Paths under a writable root that doesn't exist are skipped
@@ -295,9 +336,12 @@ impl Placeholders {
             Some(ws) => placeholder_lock(ws, wait)?,
             None => None,
         };
-        let mut reg = placeholder_registry().lock().unwrap_or_else(|e| e.into_inner());
-        // Dropped on an early return: releases what was taken so far.
-        let mut guard = Placeholders { paths: Vec::new(), lock };
+        let record = match (&lock, roots.first()) {
+            (Some(_), Some(ws)) => Some(ws.join(".oxgraft").join(PLACEHOLDER_RECORD)),
+            _ => None,
+        };
+        // Dropped on an early return: removes what was made so far, when alone.
+        let mut guard = Placeholders { candidates: Vec::new(), record, lock };
         for p in read_only {
             // The innermost root: a nested one that doesn't exist yet must not be created.
             let Some(root) = roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.components().count()) else {
@@ -311,38 +355,43 @@ impl Placeholders {
             chain.reverse();
             for (i, part) in chain.iter().enumerate() {
                 let last = i + 1 == chain.len();
-                if let Some(count) = reg.get_mut(*part) {
-                    *count += 1;
-                    guard.paths.push(part.to_path_buf());
-                    continue;
-                }
-                if std::fs::symlink_metadata(part).is_ok() {
-                    let Ok(meta) = std::fs::metadata(part) else {
-                        drop(reg);
-                        return Err(format!("{} is a dangling symlink, so it can't be kept read-only", part.display()));
-                    };
-                    if !last && !meta.is_dir() {
-                        drop(reg);
-                        return Err(format!(
-                            "{} is not a directory, so {} can't be kept read-only",
-                            part.display(),
-                            p.display()
-                        ));
-                    }
-                    continue;
+                if !guard.candidates.iter().any(|c| c == part) {
+                    guard.candidates.push(part.to_path_buf());
                 }
                 let file = last && p.file_name().is_some_and(|n| READ_ONLY_FILES.iter().any(|f| n == *f));
-                let made = if file {
-                    std::fs::OpenOptions::new().write(true).create_new(true).open(part).map(drop)
-                } else {
-                    std::fs::create_dir(part)
-                };
-                if let Err(e) = made {
-                    drop(reg);
-                    return Err(format!("cannot create a read-only placeholder at {}: {e}", part.display()));
+                if std::fs::symlink_metadata(part).is_err() {
+                    let made = if file {
+                        std::fs::OpenOptions::new().write(true).create_new(true).open(part).map(drop)
+                    } else {
+                        std::fs::create_dir(part)
+                    };
+                    match made {
+                        Ok(()) => {
+                            if let Some(record) = &guard.record
+                                && let Err(e) = record_placeholder(record, part)
+                            {
+                                let _ = if file { std::fs::remove_file(part) } else { std::fs::remove_dir(part) };
+                                return Err(format!("cannot record a placeholder in {}: {e}", record.display()));
+                            }
+                            continue;
+                        }
+                        // Another process made it just now: check it as an existing path.
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            return Err(format!("cannot create a read-only placeholder at {}: {e}", part.display()));
+                        }
+                    }
                 }
-                reg.insert(part.to_path_buf(), 1);
-                guard.paths.push(part.to_path_buf());
+                let Ok(meta) = std::fs::metadata(part) else {
+                    return Err(format!("{} is a dangling symlink, so it can't be kept read-only", part.display()));
+                };
+                if !last && !meta.is_dir() {
+                    return Err(format!(
+                        "{} is not a directory, so {} can't be kept read-only",
+                        part.display(),
+                        p.display()
+                    ));
+                }
             }
         }
         Ok(guard)
@@ -364,23 +413,27 @@ impl Placeholders {
 
 impl Drop for Placeholders {
     fn drop(&mut self) {
-        let mut reg = placeholder_registry().lock().unwrap_or_else(|e| e.into_inner());
-        let mut free: Vec<&PathBuf> = Vec::new();
-        for p in self.paths.iter().rev() {
-            let Some(count) = reg.get_mut(p) else { continue };
-            *count -= 1;
-            if *count == 0 {
-                reg.remove(p);
-                free.push(p);
-            }
-        }
-        // Another guard, here or in another process, may have this path mounted:
-        // leave the placeholders. The lock is held until the guard is gone.
-        if free.is_empty() || !self.sole_user() {
+        let Some(record) = &self.record else { return };
+        // Another guard, here or in another process, may have a placeholder
+        // mounted: leave them all for the next guard that is alone. The lock is
+        // held until the guard is gone.
+        if !self.sole_user() {
             return;
         }
-        for p in free {
-            // Only while still an empty placeholder: anything put there since stays.
+        let recorded = recorded_placeholders(record);
+        if recorded.is_empty() {
+            return;
+        }
+        let mut kept: Vec<&PathBuf> = Vec::new();
+        // Children before parents: `.github/workflows`, then `.github`.
+        for p in recorded.iter().rev() {
+            // Recorded under other writable roots: left for a guard that has them.
+            if !self.candidates.contains(p) {
+                kept.push(p);
+                continue;
+            }
+            // Only while still an empty placeholder: anything put there since stays,
+            // and is no longer a placeholder.
             match std::fs::symlink_metadata(p) {
                 Ok(m) if m.is_dir() => {
                     let _ = std::fs::remove_dir(p);
@@ -390,6 +443,11 @@ impl Drop for Placeholders {
                 }
                 _ => {}
             }
+        }
+        kept.reverse();
+        let _ = std::fs::remove_file(record);
+        for p in kept {
+            let _ = record_placeholder(record, p);
         }
     }
 }
@@ -693,6 +751,33 @@ mod tests {
         std::fs::remove_dir(ws.join(".claude")).unwrap();
         drop(Placeholders::ensure(&ro, &roots).unwrap());
         assert!(!ws.join(".claude").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // Review C1 of iterations 222-245, SPEC-0006 AC45: placeholders made by one
+    // process and left because another was running are removed by whichever guard
+    // is next alone, in any process; a user's own empty file never is.
+    #[cfg(unix)]
+    #[test]
+    fn placeholders_left_by_an_overlap_are_removed_later() {
+        use rustix::fs::{FlockOperation, flock};
+        let ws = temp_ws("ro-overlap");
+        let roots = writable_roots(&ws, &[]);
+        let ro = read_only_paths(&roots);
+        let a = Placeholders::ensure(&ro, &roots).unwrap();
+        // Process B: its guard is alive while A ends, and B made no placeholder.
+        let other = std::fs::OpenOptions::new().write(true).open(ws.join(".oxgraft/placeholders.lock")).unwrap();
+        flock(&other, FlockOperation::LockShared).unwrap();
+        drop(a);
+        assert!(ws.join("AGENTS.md").is_file() && ws.join(".github/workflows").is_dir());
+        drop(other);
+        // A user's own empty file next to them stays, even if the record names it.
+        std::fs::write(ws.join("notes.md"), "").unwrap();
+        record_placeholder(&ws.join(".oxgraft/placeholders"), &ws.join("notes.md")).unwrap();
+        drop(Placeholders::ensure(&ro, &roots).unwrap());
+        let mut left: Vec<_> = std::fs::read_dir(&ws).unwrap().flatten().map(|e| e.file_name()).collect();
+        left.sort();
+        assert_eq!(left, [std::ffi::OsString::from(".oxgraft"), "notes.md".into()]);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

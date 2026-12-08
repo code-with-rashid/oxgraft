@@ -173,6 +173,23 @@ SPEC-0006 AC44. Tests: `symlinked_protected_names_are_refused_by_bwrap_when_avai
 `symlinked_protected_names_are_found_and_denied_by_seatbelt`,
 `symlinked_claude_md_cannot_be_replaced_under_seatbelt` (macOS only).
 
+Review fix (iteration 249, review C1 of iterations 222-245): only the process
+that created a placeholder tracked it, so when two Oxgraft processes overlapped
+(`chat` plus `run`, or the LSP server's long-lived guard) the creator left its
+placeholders for "later" and nobody ever removed them: empty `AGENTS.md`,
+`CLAUDE.md`, `.mcp.json` and directories stayed for good. Now each placeholder
+is appended to `.oxgraft/placeholders` (one `O_APPEND` write, read-only inside
+the sandbox) right after it is created, and any guard that drops while alone
+(exclusive lock, so no guard in any process is alive) removes every recorded
+placeholder that is still empty, children first, then rewrites the record. A
+recorded path is removed only if it lies between one of that guard's writable
+roots and a protected path, so a damaged record can't name anything else; a
+user's own empty file is never recorded. The in-process reference count is
+gone: the lock alone decides. A placeholder another process created at the
+same moment (`AlreadyExists`) is now taken as existing instead of refusing the
+command. Leftovers from a crash are cleaned up the same way. SPEC-0006 AC45.
+Test: `placeholders_left_by_an_overlap_are_removed_later`.
+
 ## Decision
 
 Pending maintainer review.
