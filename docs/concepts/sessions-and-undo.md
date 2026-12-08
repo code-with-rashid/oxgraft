@@ -78,7 +78,9 @@ flowchart LR
 
 Sessions are JSON files in `.oxgraft/sessions/`. If a run was killed
 mid-turn, the next resume repairs the history (closing tool calls that never
-got a result) and says so.
+got a result) and says so. "Latest" and `last` mean the session saved most
+recently, so resuming an older session makes it the latest; `sessions` lists
+them in that order and `prune` keeps the most recently saved ones.
 
 ## Long sessions: compaction
 

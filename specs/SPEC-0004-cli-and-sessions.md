@@ -37,7 +37,9 @@ otherwise an error explaining how to choose one.
 - **AC2** Exit codes: 0 done, 1 error, 2 usage/config error, 3 stopped by a
   guard (max turns, refusal).
 - **AC3** Sessions are saved under `.oxgraft/sessions/<id>.json` after every
-  turn with an atomic write; `--resume` continues with the same history.
+  turn with an atomic write; `--resume` continues with the same history. `last` (for `--resume`,
+  `/resume` and the commands that default to it) is the most recently saved
+  session, and `sessions` lists them in that order (GRAFT-0116).
 - **AC4** `undo` restores every file the session wrote to its pre-session
   content (deleting files the session created) and reports what it did.
 - **AC5** Profiles resolve by name from `profiles/` in the workspace, then the
@@ -85,7 +87,7 @@ otherwise an error explaining how to choose one.
 - **AC15** `--plan` runs in read-only mode with an instruction to return a
   numbered plan instead of changing anything; it cannot be combined with
   `--mode`.
-- **AC16** `oxgraft prune [--keep N] [--dry-run]` deletes all but the newest N
+- **AC16** `oxgraft prune [--keep N] [--dry-run]` deletes all but the N most recently saved
   sessions (default 50) and their undo backups; other files are untouched.
 - **AC17** `run --quiet` prints only the final answer on stdout (warnings and the
   stop reason on stderr); `--output-last-message FILE` also writes it to FILE;

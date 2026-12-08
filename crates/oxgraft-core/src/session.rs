@@ -55,6 +55,45 @@ pub struct Session {
     /// The session this one was forked from (GRAFT-0049).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
+    /// When the session was last saved, in Unix milliseconds (GRAFT-0116): `last`,
+    /// listings and `prune` go by this, not by when the session started. 0 in
+    /// sessions saved before it existed; the file's modification time stands in.
+    #[serde(default)]
+    pub updated: u64,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// When a session was last saved: its `updated` stamp, else its file's mtime.
+fn last_saved(session: &Session, file: &Path) -> u64 {
+    if session.updated > 0 {
+        return session.updated;
+    }
+    std::fs::metadata(file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Sessions read from `dir` with their last-save time, most recently saved first
+/// (ties by id, newest first).
+fn by_recency(dir: &Path) -> Vec<(u64, Session)> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut sessions: Vec<(u64, Session)> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| {
+            let s = serde_json::from_str::<Session>(&std::fs::read_to_string(&p).ok()?).ok()?;
+            // The id must name the file, or prune would delete the wrong one.
+            (p.file_stem()? == s.id.as_str()).then(|| (last_saved(&s, &p), s))
+        })
+        .collect();
+    sessions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
+    sessions
 }
 
 /// Sessions hold prompts, file contents and command output: on Unix, make the
@@ -110,6 +149,7 @@ impl Session {
             elided_outputs: Default::default(),
             checkpoints: Vec::new(),
             forked_from: None,
+            updated: 0,
             run_start: None,
             ephemeral: false,
         }
@@ -145,7 +185,10 @@ impl Session {
             }
         }
         let tmp = path.with_extension("json.tmp");
-        let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        // Stamp the save time without needing `&mut self` (GRAFT-0116).
+        let mut value = serde_json::to_value(self).map_err(std::io::Error::other)?;
+        value["updated"] = serde_json::json!(now_ms().max(self.updated));
+        let json = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, json)?;
         let _ = private(&tmp, path.parent()); // best effort: some filesystems refuse chmod
         std::fs::rename(&tmp, &path)
@@ -158,24 +201,12 @@ impl Session {
         serde_json::from_str(&text).map_err(|e| std::io::Error::other(format!("session {id} is corrupt: {e}")))
     }
 
-    /// All sessions in a workspace, newest first.
-    /// Delete all but the `keep` newest sessions (and their undo backups) in a
+    /// Delete all but the `keep` most recently saved sessions (and their undo backups) in a
     /// workspace (GRAFT-0074). Files that aren't sessions are left alone. Returns
     /// the ids removed (or that would be, with `dry_run`).
     pub fn prune(workspace: &Path, keep: usize, dry_run: bool) -> std::io::Result<Vec<String>> {
         let dir = Self::dir(workspace);
-        let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(Vec::new()) };
-        let mut ids: Vec<String> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .filter(|p| {
-                std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Session>(&t).ok()).is_some()
-            })
-            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
-            .collect();
-        ids.sort_by(|a, b| b.cmp(a));
-        let old: Vec<String> = ids.into_iter().skip(keep).collect();
+        let old: Vec<String> = by_recency(&dir).into_iter().skip(keep).map(|(_, s)| s.id).collect();
         if !dry_run {
             for id in &old {
                 std::fs::remove_file(dir.join(format!("{id}.json")))?;
@@ -188,18 +219,15 @@ impl Session {
         Ok(old)
     }
 
+    /// All sessions in a workspace, most recently saved first (GRAFT-0116), so
+    /// `last` is the session the user worked in last, not the newest-started one.
     pub fn list(workspace: &Path) -> Vec<Session> {
-        let Ok(entries) = std::fs::read_dir(Self::dir(workspace)) else { return Vec::new() };
-        let mut sessions: Vec<Session> = entries
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-            .filter_map(|t| serde_json::from_str::<Session>(&t).ok())
+        by_recency(&Self::dir(workspace))
+            .into_iter()
+            .map(|(_, s)| s)
             // Subagent runs are internal; `last` must mean the user's session.
             .filter(|s| s.profile != "subagent")
-            .collect();
-        sessions.sort_by(|a, b| b.id.cmp(&a.id));
-        sessions
+            .collect()
     }
 
     /// Count tokens used by `model` in this session.
@@ -457,6 +485,39 @@ mod prune_tests {
         assert_eq!(left, vec![ids[3].clone(), ids[2].clone()]);
         assert!(!Session::dir(&ws).join(&ids[0]).exists(), "backups go too");
         assert!(Session::dir(&ws).join("notes.json").exists(), "non-session files stay");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0004 AC3, AC16 (GRAFT-0116): `last`, listings and prune follow the most recent save, not the start time.
+    #[test]
+    fn most_recently_saved_session_comes_first() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-recency-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut older = Session::new("m", "default", &ws);
+        older.id = "20261201-000000-aaaa".into();
+        let mut newer = Session::new("m", "default", &ws);
+        newer.id = "20261202-000000-aaaa".into();
+        older.save().unwrap();
+        newer.save().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // The older session is resumed and saved again: it is now `last`.
+        older.save().unwrap();
+        let ids: Vec<String> = Session::list(&ws).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![older.id.clone(), newer.id.clone()]);
+        assert!(Session::load(&ws, &older.id).unwrap().updated > 0);
+        assert_eq!(Session::prune(&ws, 1, true).unwrap(), vec![newer.id.clone()]);
+        // A session saved before `updated` existed falls back to its file's mtime.
+        let legacy = Session::dir(&ws).join("20261203-000000-aaaa.json");
+        let newer_file = Session::dir(&ws).join(format!("{}.json", newer.id));
+        let mut text: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(newer_file).unwrap()).unwrap();
+        text["id"] = "20261203-000000-aaaa".into();
+        text.as_object_mut().unwrap().remove("updated");
+        std::fs::write(&legacy, text.to_string()).unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&legacy).unwrap().set_modified(old_time).unwrap();
+        let ids: Vec<String> = Session::list(&ws).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids.last().map(String::as_str), Some("20261203-000000-aaaa"), "{ids:?}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
