@@ -57,6 +57,13 @@ pub struct FileConfig {
     /// Archive compacted history and offer the `recall` tool (GRAFT-0169,
     /// trial; default false).
     pub recall: Option<bool>,
+    /// Offer the `remember` tool: the model proposes short notes, the user
+    /// approves each one, and saved notes open later sessions (GRAFT-0170,
+    /// trial; default false). User config or trusted workspaces only.
+    pub memory: Option<bool>,
+    /// Where notes are kept: "workspace" (default, one list per workspace) or
+    /// "global" (one list for every workspace).
+    pub memory_scope: Option<String>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -105,6 +112,10 @@ pub struct Config {
     pub compact_at: Option<u64>,
     pub verify_prompt: bool,
     pub recall: bool,
+    /// GRAFT-0170: the `remember` tool and saved notes.
+    pub memory: bool,
+    /// Notes are kept in one global list rather than per workspace.
+    pub memory_global: bool,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -178,6 +189,8 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         compact_at: None,
         verify_prompt: false,
         recall: false,
+        memory: false,
+        memory_global: false,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -320,6 +333,14 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
             cfg.warnings
                 .push(format!("ignoring `subagent_model = \"{m}\"` in {}: workspace not trusted", ws_path.display()));
         }
+        // GRAFT-0170: notes are the user's; a cloned repo doesn't decide whether
+        // the model may propose them, or which list they go to.
+        if !is_trusted && (c.memory.take().is_some() | c.memory_scope.take().is_some()) {
+            cfg.warnings.push(format!(
+                "ignoring `memory` settings in {}: workspace not trusted (set them in the user config)",
+                ws_path.display()
+            ));
+        }
         if !is_trusted && c.instructions.take().is_some() {
             cfg.warnings.push(format!(
                 "ignoring `instructions` in {}: workspace not trusted (put repository guidance in AGENTS.md)",
@@ -455,6 +476,18 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.recall {
             cfg.recall = v;
+            used = true;
+        }
+        if let Some(v) = layer.memory {
+            cfg.memory = v;
+            used = true;
+        }
+        if let Some(v) = layer.memory_scope {
+            cfg.memory_global = match v.as_str() {
+                "workspace" => false,
+                "global" => true,
+                other => return Err(format!("{source}: unknown memory_scope `{other}`: use workspace or global")),
+            };
             used = true;
         }
         if let Some(v) = layer.bell {
@@ -617,6 +650,27 @@ mod tests {
         assert_eq!(cfg.instructions.last().map(String::as_str), Some("Answer briefly."));
         assert!(!cfg.instructions.iter().any(|i| i == "Use tabs."));
         assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `instructions`")));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0005 AC37 (GRAFT-0170): an untrusted workspace can't turn memory on
+    // or pick its scope.
+    #[test]
+    fn untrusted_workspaces_cannot_turn_memory_on() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-memory-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        std::fs::write(ws.join(".oxgraft/config.toml"), "memory = true\nmemory_scope = \"global\"\n").unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(!cfg.trusted && !cfg.memory && !cfg.memory_global);
+        assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `memory` settings")), "{:?}", cfg.warnings);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

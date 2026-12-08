@@ -155,6 +155,15 @@ enum Command {
         #[command(subcommand)]
         action: ApprovalsAction,
     },
+    /// Notes saved with the `remember` tool (`memory = true`): list, forget or
+    /// clear them. They are kept in the user data dir, never in the workspace.
+    Memory {
+        /// The global list rather than the one configured for this workspace.
+        #[arg(long)]
+        global: bool,
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
     /// Delete old sessions in this workspace, keeping the newest ones.
     Prune {
         /// How many sessions to keep.
@@ -336,6 +345,17 @@ fn mode_rules(mode: &str) -> Result<Vec<oxgraft_strategies::approval::Rule>, Str
     })
 }
 
+/// `oxgraft memory` (GRAFT-0170).
+#[derive(Subcommand, Debug)]
+enum MemoryAction {
+    /// List saved notes, numbered as `forget` takes them.
+    List,
+    /// Remove note N.
+    Forget { number: usize },
+    /// Remove every note in this list.
+    Clear,
+}
+
 /// Strategies, with user-configured approval rules appended to the defaults.
 #[derive(Subcommand, Debug)]
 enum ApprovalsAction {
@@ -346,6 +366,57 @@ enum ApprovalsAction {
         #[arg(long, default_value_t = 3)]
         min: usize,
     },
+}
+
+/// GRAFT-0170: tell the user when saved notes will open the session.
+fn memory_notice(config: &AgentConfig) -> Option<String> {
+    let n = config.memory.as_ref()?.entries().ok()?.len();
+    (n > 0).then(|| format!("memory: {n} saved note(s) will be shown to the model (see `oxgraft memory list`)"))
+}
+
+/// `oxgraft memory list|forget N|clear` (GRAFT-0170): the user's side of the
+/// notes the model proposes. Uses the configured scope unless `--global`.
+fn memory_command(common: &Common, global: bool, action: MemoryAction) -> CliResult {
+    let ws = workspace(common)?;
+    let flags = config::Flags {
+        model: None,
+        profile: None,
+        effort: None,
+        max_turns: None,
+        approval_mode: None,
+        instructions: None,
+    };
+    let cfg = config::resolve(&ws, &flags).map_err(usage)?;
+    let memory =
+        oxgraft_core::memory::Memory::for_workspace(&ws, global || cfg.memory_global).map_err(|e| (EXIT_ERROR, e))?;
+    let failed = |e: String| (EXIT_ERROR, e);
+    match action {
+        MemoryAction::List => {
+            let entries = memory.entries().map_err(failed)?;
+            println!(
+                "{} note(s) of at most {} · {} · {}",
+                entries.len(),
+                oxgraft_core::memory::MAX_ENTRIES,
+                memory.scope(),
+                memory.path().display()
+            );
+            for (i, e) in entries.iter().enumerate() {
+                println!("{:>3}. {}  ({})", i + 1, render::escape_for_display(&e.text), e.saved);
+            }
+            if !cfg.memory {
+                println!("memory is off here: set `memory = true` in the user config to use these notes");
+            }
+        }
+        MemoryAction::Forget { number } => {
+            let gone = memory.forget(number).map_err(failed)?;
+            println!("forgot note {number}: {}", render::escape_for_display(&gone.text));
+        }
+        MemoryAction::Clear => {
+            let n = memory.clear().map_err(failed)?;
+            println!("removed {n} note(s) from {}", memory.scope());
+        }
+    }
+    Ok(0)
 }
 
 /// `oxgraft approvals suggest`: what the current rules would still ask about,
@@ -650,6 +721,7 @@ fn dispatch(cli: Cli) -> CliResult {
             Ok(0)
         }
         Some(Command::Approvals { action: ApprovalsAction::Suggest { min } }) => approvals_suggest(&common, min),
+        Some(Command::Memory { global, action }) => memory_command(&common, global, action),
         Some(Command::Prune { keep, dry_run }) => {
             let ws = workspace(&common)?;
             let removed = Session::prune(&ws, keep, dry_run).map_err(|e| (EXIT_ERROR, e.to_string()))?;
@@ -821,6 +893,13 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.compact_at = cfg.compact_at;
     config.verify_prompt = cfg.verify_prompt;
     config.recall = cfg.recall;
+    if cfg.memory {
+        match oxgraft_core::memory::Memory::for_workspace(&ws, cfg.memory_global) {
+            Ok(memory) => config.memory = Some(memory),
+            // Fail closed: no store we can trust, no memory.
+            Err(e) => eprintln!("oxgraft: warning: memory is off: {e}"),
+        }
+    }
     let (program, args) = oxgraft_tools::shell_program();
     config.shell = oxgraft_core::hooks::Shell { program, args };
     config.hooks = cfg.hooks.clone();
@@ -1061,6 +1140,13 @@ fn run(
     } else {
         Box::new(TerminalApprover)
     };
+    if !json
+        && !output.quiet
+        && session.messages.is_empty()
+        && let Some(notice) = memory_notice(&s.config)
+    {
+        eprintln!("{notice}");
+    }
     let mut agent = Agent::new(&s.toolkit, s.provider.as_ref(), s.tools, approver.as_ref(), s.config);
     agent.subagent = s.subagent.as_ref().map(|(p, m)| (p.as_ref(), m.clone()));
     let mut renderer = render::Human::default();
@@ -1252,6 +1338,15 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "compact_at", cfg.compact_at.map_or("off".to_string(), |v| v.to_string())),
         format!("{:<20} {}", "verify_prompt", cfg.verify_prompt),
         format!("{:<20} {}", "recall", cfg.recall),
+        format!(
+            "{:<20} {}",
+            "memory",
+            match (cfg.memory, cfg.memory_global) {
+                (false, _) => "off",
+                (true, false) => "on (this workspace's notes)",
+                (true, true) => "on (global notes)",
+            }
+        ),
         format!("{:<20} {}", "bell", cfg.bell),
         format!("{:<20} {}", "max_turns", cfg.max_turns),
         format!("{:<20} {}", "max_tokens", cfg.max_tokens),
@@ -1598,6 +1693,11 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
         s.toolkit.profile.name,
         s.ws.display()
     );
+    if session.messages.is_empty()
+        && let Some(notice) = memory_notice(&agent.config)
+    {
+        eprintln!("{notice}");
+    }
     let stdin = std::io::stdin();
     let mut last = 0;
     // Output of `!command` lines, passed to the model with the next message.
@@ -1980,7 +2080,15 @@ struct Unattended {
 }
 
 impl Approver for Unattended {
-    fn approve(&self, _tool: &str, action: &Action, _input: &Value) -> Answer {
+    fn approve(&self, tool: &str, action: &Action, _input: &Value) -> Answer {
+        // GRAFT-0170: a note shapes every later session, so only a person saves it.
+        if tool == oxgraft_core::memory::TOOL {
+            return Answer::NoWith(
+                "not saved: --yes (and --yes-risky) never approve memory notes; only the user can, in an \
+                 interactive session. Do not say the note was saved."
+                    .into(),
+            );
+        }
         // `action.tool`, not the tool name: custom tools (GRAFT-0166) are judged as `bash`.
         let risk =
             if action.tool == "bash" { oxgraft_strategies::approval::shell_risk(&action.resource) } else { None };
@@ -2004,10 +2112,16 @@ impl Approver for TerminalApprover {
         for line in preview_lines(tool, input, 40) {
             eprintln!("    │ {}", printable(&line));
         }
-        // Risk rails (GRAFT-0042): say why, and don't offer "always".
-        // `action.tool`, not the tool name: custom tools (GRAFT-0166) are judged as `bash`.
-        let risk =
-            if action.tool == "bash" { oxgraft_strategies::approval::shell_risk(&action.resource) } else { None };
+        // Risk rails (GRAFT-0042): say why, and don't offer "always". Memory
+        // notes (GRAFT-0170) are asked about every time too. `action.tool`, not the
+        // tool name: custom tools (GRAFT-0166) are judged as `bash`.
+        let risk = if tool == oxgraft_core::memory::TOOL {
+            Some(oxgraft_core::memory::RISK)
+        } else if action.tool == "bash" {
+            oxgraft_strategies::approval::shell_risk(&action.resource)
+        } else {
+            None
+        };
         if let Some(why) = risk {
             eprintln!("  ! risky: {why}. This is asked every time.");
         }

@@ -52,8 +52,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (214) compaction accepts a reply with a tool call as the summary
 - [x] Independent review of iterations 200–221: 4 serious, 4 correctness, 7 minor findings (fixes in flight as iterations 228–241):
   - [x] (228) renaming `.github` escapes the read-only `.github/workflows` (bwrap and Seatbelt)
-  - [ ] (229) another Oxgraft process can remove a placeholder a running sandbox relies on
-  - [ ] (230) bash spill files: no total cap; pruning can unlink files still being written
+  - [x] (229) another Oxgraft process can remove a placeholder a running sandbox relies on
+  - [x] (230) bash spill files: no total cap; pruning can unlink files still being written
   - [x] (231) network rail misses fetchers after a leading redirect or inside a function body
   - [x] (232) deny rules bypassed by process substitution, leading redirects, functions and `case` arms
   - [x] (233) PowerShell network rail misses backslash paths
@@ -105,7 +105,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0162) verify_gate after K unverified mutations (vtcode C; opt-in `verify_gate = K`)
 - [x] (GRAFT-0161) Edit a shell command at the approval prompt, re-checked by the full chain (warp P6; core Answer variant)
 - [ ] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi A/B; benchmark first)
-- [ ] Bounded memory applied next session, user data dir only (hermes D, letta P4)
+- [x] Bounded memory applied next session, user data dir only (hermes D, letta P4; done as opt-in trial, GRAFT-0170, iteration 244)
 - [x] (GRAFT-0165) LSP diagnostics tool, user-config servers only (oh-my-pi C)
 - [x] (GRAFT-0156) Quota/billing errors fail fast; HTTP-date Retry-After; a server wait longer than max_wait is reported, not retried early (codewhale 1)
 - [x] (GRAFT-0157) Hidden Unicode in a shell command is a risk rail (codewhale 3; extends GRAFT-0130)
@@ -148,4 +148,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: review fixes 228, 231–241 logged (sandbox ancestors, git
   signing includes, Gemini quota 429s, trust-store lock takeover, fenced saved
   output, frontmatter `#`); opt-in `recall` over compacted history (0169,
-  iteration 243). Still in flight: review fixes 229–230, bounded memory (0170).
+  iteration 243). Then review fixes 229 (cross-process placeholder lock) and
+  230 (saved-output byte cap) and opt-in bounded memory (0170, iteration 244):
+  every finding of the 200–221 review is fixed.

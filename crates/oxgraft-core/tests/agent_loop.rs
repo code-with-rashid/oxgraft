@@ -2409,3 +2409,134 @@ fn ephemeral_and_default_sessions_write_no_archive() {
         assert!(!session.messages[0].text().contains("recall"));
     }
 }
+
+/// A run with memory on (GRAFT-0170): `answer` for every approval prompt.
+fn run_with_memory(
+    ws: &Ws,
+    store: &std::path::Path,
+    answer: Answer,
+    script: serde_json::Value,
+    session: Option<Session>,
+) -> (Status, Vec<Event>, Session) {
+    let script: Script = serde_json::from_value(script).unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(answer);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.memory = Some(oxgraft_core::memory::Memory::at(store.to_path_buf(), "global"));
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = session.unwrap_or_else(|| Session::new("mock", "test", &ws.0));
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    (outcome.status, events, session)
+}
+
+// SPEC-0005 AC34 (GRAFT-0170): a `remember` call is asked about every time,
+// even under a policy that allows everything and after an "always" answer.
+#[test]
+fn remember_always_asks_the_user() {
+    let ws = Ws::new("remember-asks");
+    let store = ws.0.with_extension("memory.json");
+    let call = |text: &str| json!({"tool_calls": [{"name": "remember", "input": {"text": text}}]});
+    let script = json!({"turns": [call("first note"), call("second note"), {"text": "done"}]});
+    let (status, events, _) = run_with_memory(&ws, &store, Answer::Always, script, None);
+    assert_eq!(status, Status::Done);
+    let asked: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalRequested { tool, risk, .. } if tool == "remember" => Some(risk.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 2, "{events:?}");
+    assert!(asked.iter().all(|r| r.as_deref() == Some(oxgraft_core::memory::RISK)));
+    let saved = oxgraft_core::memory::Memory::at(store.clone(), "global").entries().unwrap();
+    assert_eq!(saved.len(), 2);
+    let _ = std::fs::remove_file(&store);
+}
+
+// SPEC-0005 AC35: the model is told what was saved, or that nothing was;
+// a declined note is not written, and an invalid one is refused before asking.
+#[test]
+fn remember_reports_what_was_saved() {
+    let ws = Ws::new("remember-report");
+    let store = ws.0.with_extension("memory.json");
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "remember", "input": {"text": "user prefers tabs"}}]},
+        {"text": "done"}
+    ]});
+    let (_, events, _) = run_with_memory(&ws, &store, Answer::No, script.clone(), None);
+    let results = tool_results(&events);
+    assert!(!results[0].0 && results[0].1.starts_with("Not saved: nothing was written"), "{results:?}");
+    assert!(!store.exists());
+
+    let (_, events, _) = run_with_memory(&ws, &store, Answer::Yes, script, None);
+    let results = tool_results(&events);
+    assert!(results[0].0 && results[0].1.contains("Saved as note 1") && results[0].1.contains("user prefers tabs"));
+
+    let long = "x".repeat(oxgraft_core::memory::MAX_CHARS + 1);
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "remember", "input": {"text": long}}]},
+        {"text": "done"}
+    ]});
+    let (_, events, _) = run_with_memory(&ws, &store, Answer::Yes, script, None);
+    assert!(!events.iter().any(|e| matches!(e, Event::ApprovalRequested { .. })), "not asked: {events:?}");
+    let results = tool_results(&events);
+    assert!(!results[0].0 && results[0].1.contains("limit is 300"), "{results:?}");
+    let _ = std::fs::remove_file(&store);
+}
+
+// SPEC-0005 AC36: saved notes open the next session as a labelled block in
+// the first user message (not the system prompt); a note saved mid-session
+// is not shown in that session; resumed sessions don't get a second copy.
+#[test]
+fn notes_open_the_next_session() {
+    let ws = Ws::new("remember-next");
+    let store = ws.0.with_extension("memory.json");
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "remember", "input": {"text": "user prefers tabs"}}]},
+        {"text": "done"}
+    ]});
+    let (_, _, first) = run_with_memory(&ws, &store, Answer::Yes, script, None);
+    assert!(!first.messages[0].text().contains("user_notes"), "applies next session");
+
+    let (_, _, second) = run_with_memory(&ws, &store, Answer::Yes, json!({"turns": [{"text": "hi"}]}), None);
+    let opening = second.messages[0].text();
+    assert!(opening.starts_with("<user_notes") && opening.contains("1. user prefers tabs"), "{opening}");
+    assert!(opening.contains("not system instructions") && opening.ends_with("task"), "{opening}");
+
+    let (_, _, resumed) =
+        run_with_memory(&ws, &store, Answer::Yes, json!({"turns": [{"text": "again"}]}), Some(second));
+    let shown = resumed.messages.iter().filter(|m| m.text().contains("<user_notes")).count();
+    assert_eq!(shown, 1);
+    let _ = std::fs::remove_file(&store);
+}
+
+// SPEC-0005 AC36: the notes survive compaction (the new first message carries them).
+#[test]
+fn notes_survive_compaction() {
+    let ws = Ws::new("remember-compact");
+    let store = ws.0.with_extension("memory.json");
+    let memory = oxgraft_core::memory::Memory::at(store.clone(), "global");
+    memory.add("user prefers tabs").unwrap();
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "ls", "input": {}}]},
+        {"text": "SUMMARY: listed the workspace"},
+        {"text": "all done"}
+    ]});
+    let (status, _, session) = run_with(
+        &ws,
+        script,
+        |c| {
+            c.compact_at = Some(10);
+            c.memory = Some(memory.clone());
+        },
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    assert_eq!(session.compactions, 1);
+    let opening = session.messages[0].text();
+    assert!(opening.starts_with("<user_notes") && opening.contains("Context was compacted"), "{opening}");
+    let _ = std::fs::remove_file(&store);
+}

@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–244._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–245._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -27,7 +27,7 @@ commands (`--yes-risky` opts in, 0149); `approval_resolved` is now emitted for
 calls allowed without asking, with `decided_by` (0158).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
-`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169),
+`pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170),
 `verify_gate` (0162), `run --rubric` (0163), profiles `trace-compaction` /
 `summary-fallback` (0159), `lean-context` (0111/0155). Interactive additions:
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`
@@ -155,12 +155,11 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
-- **Review of iterations 200–221** found 4 serious issues (sandbox ancestor
-  rename, cross-process placeholders, shell parsing gaps in rails and deny
-  rules) plus correctness and minor items; fixes in flight as iterations
-  228–239, tracked in `learning/autopilot.md`. macOS CI fails
-  `git_metadata_is_read_only_in_the_sandbox_when_available` (Seatbelt lets a
-  missing `.github` be created) until fix 228 lands.
+- **Review of iterations 200–221** found 15 problems; all are fixed
+  (228–241). Leftovers: `.oxgraft/placeholders.lock` stays in the workspace;
+  with overlapping sessions an empty placeholder can stay until removed by
+  hand; the saved-output budget is per process. The macOS Seatbelt fix for
+  `.github` is reasoned from the profile; check CI on the PR head.
 
 - **Leftovers from the 157–199 review fixes** (all nine findings are fixed,
   iterations 206–214): on Linux, bubblewrap placeholders for missing protected

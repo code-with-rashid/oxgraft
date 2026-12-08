@@ -131,6 +131,10 @@ pub struct AgentConfig {
     /// tool to search them (GRAFT-0169, after Hermes Agent and Codewhale). A
     /// failed archive write cancels the compaction. Off by default (trial).
     pub recall: bool,
+    /// Bounded, reviewed memory (GRAFT-0170): offers the `remember` tool (every
+    /// call needs the user's explicit yes) and shows saved notes at the start of
+    /// new sessions. `None`: off (the default).
+    pub memory: Option<crate::memory::Memory>,
 }
 
 impl AgentConfig {
@@ -164,6 +168,7 @@ impl AgentConfig {
             compact_at: None,
             verify_prompt: false,
             recall: false,
+            memory: None,
         }
     }
 
@@ -471,7 +476,7 @@ struct RunState {
 
 /// Tools that can't change the workspace, so a turn using only these needs no checkpoint.
 const READ_ONLY_TOOLS: &[&str] =
-    &["read", "ls", "glob", "grep", "map", "skill", "todo", "task", "web_fetch", "bash_output", "recall"];
+    &["read", "ls", "glob", "grep", "map", "skill", "todo", "task", "web_fetch", "bash_output", "recall", "remember"];
 
 /// What the model is told about shell confinement (GRAFT-0147, after Codex): a
 /// sandboxed command that fails with "permission denied" or a network error is
@@ -540,6 +545,16 @@ impl<'a> Agent<'a> {
         approver: &'a dyn Approver,
         config: AgentConfig,
     ) -> Self {
+        let mut tools = tools;
+        // GRAFT-0170: the `remember` tool, when memory is on (top level only:
+        // subagents never see it).
+        if let Some(memory) = &config.memory {
+            tools.retain(|t| t.spec(toolkit.edit_format.as_ref()).name != crate::memory::TOOL);
+            tools.push(Box::new(crate::memory::RememberTool {
+                memory: memory.clone(),
+                secrets: config.secrets.clone(),
+            }));
+        }
         Self { toolkit, provider, tools, approver, config, sleep: std::thread::sleep, subagent: None }
     }
 
@@ -796,6 +811,15 @@ impl<'a> Agent<'a> {
         let mut user = Message::user(task_text);
         if let Some(update) = update {
             user.content.insert(0, Block::text(update));
+        }
+        // GRAFT-0170: saved notes open a new session, as a labelled block in the
+        // user's message (not the system prompt). Notes saved during a session
+        // apply from the next one.
+        if depth == 0
+            && session.messages.is_empty()
+            && let Some(notes) = self.memory_notes(emit)
+        {
+            user.content.insert(0, Block::text(notes));
         }
         session.messages.push(user);
         self.save(session, emit);
@@ -1579,7 +1603,14 @@ impl<'a> Agent<'a> {
                  Continue the task from where you left off.{after}"
             )
         };
-        session.messages.push(Message::user(first));
+        let mut first = Message::user(first);
+        // GRAFT-0170: the notes opened the session; keep them past compaction.
+        if depth == 0
+            && let Some(notes) = self.memory_notes(emit)
+        {
+            first.content.insert(0, Block::text(notes));
+        }
+        session.messages.push(first);
         session.messages.extend(kept);
         let how = if by_model { "summarised" } else { "traced without a model call" };
         emit(&Event::Warning { message: format!("context compacted ({} messages {how})", old.len()) });
@@ -1658,6 +1689,28 @@ impl<'a> Agent<'a> {
     }
 
     fn execute(
+        &self,
+        session: &mut Session,
+        state: &mut RunState,
+        id: &str,
+        name: &str,
+        input: &Value,
+        emit: &mut dyn FnMut(&Event),
+    ) -> ToolOutput {
+        let mut output = self.execute_call(session, state, id, name, input, emit);
+        // GRAFT-0170: a `remember` call that failed for any reason (declined,
+        // denied, hook, loop guard) says plainly that nothing was saved.
+        if name == crate::memory::TOOL
+            && self.config.memory.is_some()
+            && output.is_error
+            && !output.content.starts_with("Not saved")
+        {
+            output.content = format!("Not saved: nothing was written to memory. {}", output.content);
+        }
+        output
+    }
+
+    fn execute_call(
         &self,
         session: &mut Session,
         state: &mut RunState,
@@ -1785,14 +1838,31 @@ impl<'a> Agent<'a> {
             }
         }
 
+        // GRAFT-0170: a note that could not be saved is refused before the user
+        // is asked about it.
+        let memory_write = name == crate::memory::TOOL && self.config.memory.is_some();
+        if memory_write
+            && let Some(memory) = &self.config.memory
+            && let Err(why) =
+                (crate::memory::RememberTool { memory: memory.clone(), secrets: self.config.secrets.clone() })
+                    .precheck(input)
+        {
+            return ToolOutput::error(format!("Not saved: {why}."));
+        }
         let action = tool.action(input);
         let protected = file.as_ref().is_some_and(|p| matches!(name, "edit" | "write") && self.is_protected(p));
-        let fresh = self.toolkit.approval.needs_fresh_yes(&action);
+        // Memory writes are asked about every time, like risk rails: no rule,
+        // mode or "always" answer saves a note without the user's yes.
+        let fresh = if memory_write {
+            Some(crate::memory::RISK.to_string())
+        } else {
+            self.toolkit.approval.needs_fresh_yes(&action)
+        };
         let mut by = "policy";
         let decision = match self.toolkit.approval.decide(&action) {
             // Protected paths (GRAFT-0040) always need an explicit yes: no rule or
             // "always" answer can fast-path changes to agent config, CI or git internals.
-            Decision::Allow | Decision::Ask if protected => Decision::Ask,
+            Decision::Allow | Decision::Ask if protected || memory_write => Decision::Ask,
             // Risky commands (GRAFT-0042) are asked about every time.
             Decision::Ask if fresh.is_none() && always_covers(&state.always, name, &action.resource) => {
                 by = "session";
@@ -1962,6 +2032,18 @@ impl<'a> Agent<'a> {
             }
         }
         output
+    }
+
+    /// The saved-notes block, when memory is on and has notes (GRAFT-0170). A
+    /// store that can't be read is a warning: the session goes on without notes.
+    fn memory_notes(&self, emit: &mut dyn FnMut(&Event)) -> Option<String> {
+        match self.config.memory.as_ref()?.notes_block() {
+            Ok(notes) => notes,
+            Err(e) => {
+                emit(&Event::Warning { message: format!("saved notes not shown: {e}") });
+                None
+            }
+        }
     }
 
     fn save(&self, session: &Session, emit: &mut dyn FnMut(&Event)) {

@@ -15,7 +15,7 @@ updates a harness profile or adds or promotes a strategy.
 | provider | Anthropic native, 10 OpenAI-compatible presets (GRAFT-0009), streaming (GRAFT-0045); prompt-cache key and cached-token reporting (0146); quota errors fail fast, HTTP-date Retry-After (0156) | mock | Bedrock/Vertex |
 | tools | read, write, edit, ls, glob, grep, map, bash (+ background, bash_output; bounded streamed output 0129), todo, web_fetch; known secrets masked in tool output and streamed text (0145); timed-out commands move to the background (0141), background exits noticed (0142), long Windows commands via env (0143); oversized results of any tool saved in full with a preview (0152); typed `error_kind` on failed results (0153); loop guard also catches 2–4 call cycles (0151); mixed-EOL-safe edit (0112), non-UTF-8 refusal (0113), `./`-anchored glob (0114) | skill, MCP, task; `diagnostics` from user-configured language servers, sandbox-confined, workspace can't choose the binary (0165) | semantic code navigation via LSP (crush/opencode) |
 | session | save/resume/repair, undo (GRAFT-0005, 0020), per-turn checkpoints (0046), fork (0049); resume by last save (0116), one process per session (0126); resume/fork keeps restrictions (0139) | budgets (0021); verify-from-clean-state prompt (0171, opt-in `verify_prompt`); model-graded rubric at finish (`run --rubric`, 0163); verify gate after K unverified changes (0162, opt-in `verify_gate`) | session tree UI (pi) |
-| extension | skills (0017), hooks (0018), MCP (0022), workspace trust (0019) bound to a content fingerprint, `oxgraft trust` (0118); MCP: unique names (0120), allowlisted stdio env (0135), HTTP session renewal (0136) | declarative custom shell tools `[[tools]]`, approved as the expanded `bash` command, trust-gated (0166); MCP schemas deferred behind `tool_search` (0167, opt-in `defer_mcp_tools`) | plugins (deepseek-harness), recipes (goose) |
+| extension | skills (0017), hooks (0018), MCP (0022), workspace trust (0019) bound to a content fingerprint, `oxgraft trust` (0118); MCP: unique names (0120), allowlisted stdio env (0135), HTTP session renewal (0136) | declarative custom shell tools `[[tools]]`, approved as the expanded `bash` command, trust-gated (0166); MCP schemas deferred behind `tool_search` (0167, opt-in `defer_mcp_tools`); bounded memory the user approves note by note, applied next session, stored in the user data dir (`remember`, `oxgraft memory`; 0170, opt-in `memory`) | plugins (deepseek-harness), recipes (goose) |
 | delegation | read-only `task` subagent (0026), named subagents from agent files (0106); subagents fail closed, never prompt (0144) | — | writing subagents in worktrees (claude-code) |
 
 ## By harness
@@ -41,8 +41,8 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | swe-agent | v1.1.0 | 0004, 0044, 0048, 0063 |
 | mini-swe-agent | v2.4.6 | 0007 |
 | crush | v0.105.0 (clean-room) | 0047, 0125 |
-| hermes-agent | v2026.9.24 | — |
-| deepagents | deepagents-code==0.2.18 | — |
+| hermes-agent | v2026.9.24 | 0169, 0170 |
+| deepagents | deepagents-code==0.2.18 | 0171 |
 | oh-my-pi | v19.4.9 | — |
 | vtcode | 0.188.5 | — |
 | forgecode | v2.14.0 | — |

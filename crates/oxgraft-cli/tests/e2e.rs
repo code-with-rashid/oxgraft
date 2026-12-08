@@ -1898,3 +1898,95 @@ fn recall_searches_history_compacted_in_an_earlier_run() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!archive.exists() && !copied.exists(), "prune deletes archives with their sessions");
 }
+
+// GRAFT-0170 (SPEC-0005 AC30-AC38): with `memory = true` in the user config,
+// a note the user approves in chat is saved outside the workspace (masked),
+// `--yes` never saves one, the next session opens with the notes, and
+// `oxgraft memory` lists and forgets them.
+#[test]
+fn memory_notes_are_approved_saved_and_shown_next_session() {
+    use std::io::Write as _;
+    let ws = Ws::new("memory");
+    let user_config = ws.0.join("no-user-config/oxgraft");
+    std::fs::create_dir_all(&user_config).unwrap();
+    std::fs::write(user_config.join("config.toml"), "memory = true\n").unwrap();
+
+    // `--yes` (even with --yes-risky) does not approve a note, and the model is told.
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "remember", "input": {"text": "user prefers pnpm"}}]},
+        {"text": "ok"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--yes-risky", "--model", &model, "note it"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let refused = events(&out).into_iter().any(|e| {
+        matches!(e, Event::ToolResult { ok: false, output, .. } if output.starts_with("Not saved") && output.contains("--yes"))
+    });
+    assert!(refused, "{}", String::from_utf8_lossy(&out.stdout));
+    let list = ws.oxgraft(&["memory", "list"]);
+    assert!(
+        String::from_utf8_lossy(&list.stdout).starts_with("0 note(s)"),
+        "{}",
+        String::from_utf8_lossy(&list.stdout)
+    );
+
+    // In chat the user says yes; a secret in the note is masked before saving.
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "remember", "input": {"text": "user prefers pnpm; key e2e-secret-value-123"}}]},
+        {"text": "saved"}
+    ]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["chat", "--model", &model])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("E2E_DEMO_API_KEY", "e2e-secret-value-123")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"remember that\ny\n/exit\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("asked every time"), "{err}");
+    let list = ws.oxgraft(&["memory", "list"]);
+    let listed = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        listed.starts_with("1 note(s)") && listed.contains("1. user prefers pnpm; key <secret-hidden>"),
+        "{listed}"
+    );
+    assert!(!listed.contains("e2e-secret-value-123"));
+    // Stored in the user data dir, nothing in the workspace.
+    let store = std::fs::read_dir(ws.data().join("memory")).unwrap().flatten().count();
+    assert_eq!(store, 1);
+
+    // The next session opens with the notes in its first user message.
+    let model = ws.script(json!([{"text": "hello"}]));
+    let out = ws.oxgraft(&["run", "--json", "--model", &model, "next task"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let id = events(&out)
+        .into_iter()
+        .find_map(|e| match e {
+            Event::SessionStarted { session_id, .. } => session_id,
+            _ => None,
+        })
+        .unwrap();
+    let saved = ws.read(&format!(".oxgraft/sessions/{id}.json"));
+    assert!(saved.contains("<user_notes") && saved.contains("1. user prefers pnpm"), "{saved}");
+
+    // The user manages the notes.
+    let out = ws.oxgraft(&["memory", "forget", "2"]);
+    assert_eq!(out.status.code(), Some(1));
+    let out = ws.oxgraft(&["memory", "forget", "1"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("forgot note 1"));
+    let list = ws.oxgraft(&["memory", "list"]);
+    assert!(String::from_utf8_lossy(&list.stdout).starts_with("0 note(s)"));
+    let out = ws.oxgraft(&["memory", "--global", "clear"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("removed 0 note(s) from global"));
+
+    std::fs::write(user_config.join("config.toml"), "memory = true\nmemory_scope = \"repo\"\n").unwrap();
+    let out = ws.oxgraft(&["config"]);
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+}

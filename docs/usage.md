@@ -118,6 +118,8 @@ stream = true                  # show replies as they are written (OXGRAFT_STREA
 checkpoints = true             # snapshot the workspace after changing turns (private git repo in your data dir; OXGRAFT_DATA_DIR overrides)
 pin_system_prompt = false      # trial: keep a session's system prompt byte-stable (prompt cache); AGENTS.md edits arrive as a diff with your next message
 defer_mcp_tools = false        # trial: MCP tool schemas stay out of requests until the model finds them with `tool_search` (saves context with big MCP servers)
+memory = false                 # trial: the model may propose short notes for later sessions; you approve each one (see "Memory")
+memory_scope = "workspace"     # where notes are kept: "workspace" (one list per workspace) or "global"
 
 # User config only: workspaces whose own hooks and MCP servers may run.
 trusted_workspaces = ["/home/me/code/my-repo"]
@@ -294,6 +296,35 @@ Named subagents: put `<name>.md` in `.agents/agents/` or `.claude/agents/`
 (front matter `description` and optional `tools`, body = instructions). The
 `task` tool can then start it by name. Subagents are always read-only; a
 repository's agents load only in trusted workspaces.
+
+## Memory
+
+Off by default (trial). With `memory = true` in your user config (a
+workspace's own config can't turn it on unless you trust it), the model gets a
+`remember` tool to propose a short note for future sessions, such as "the user
+prefers pnpm" or "integration tests need `docker compose up` first":
+
+- Every note is asked about, every time, and shows the exact text that would be
+  saved. No approval mode, rule or "always" answer saves one for you, and
+  `--yes` (even with `--yes-risky`) declines it: only you can approve a note,
+  in an interactive session.
+- Notes are short and few: at most 300 characters each and 20 in a list. A
+  longer note, a duplicate, or one more when the list is full is refused
+  before you are asked, and the model is told why.
+- Known secret values (provider keys, MCP tokens) and common token shapes
+  (`sk-…`, `ghp_…`, `AKIA…`) are masked before you see or save a note.
+- Notes are kept in your data dir (`memory/` under `OXGRAFT_DATA_DIR` or the
+  platform data dir), never in the workspace, so a cloned repository can't
+  plant them. There is one list per workspace, or one shared list with
+  `memory_scope = "global"`.
+- A new session starts with the saved notes in a labelled `<user_notes>`
+  block before your first message. They reach the model as notes from you,
+  not as system instructions. A note saved during a session is used from the
+  next session. The tool result tells the model exactly what was saved, or
+  that nothing was.
+
+Manage them with `oxgraft memory list`, `oxgraft memory forget <n>` and
+`oxgraft memory clear` (add `--global` for the global list).
 
 ## Custom commands
 

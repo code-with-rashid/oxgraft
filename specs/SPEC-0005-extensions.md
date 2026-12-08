@@ -2,7 +2,7 @@
 id: SPEC-0005
 title: Extensions - skills, hooks, MCP
 status: implemented
-grafts: [GRAFT-0017, GRAFT-0018, GRAFT-0019, GRAFT-0022, GRAFT-0043, GRAFT-0051, GRAFT-0062, GRAFT-0072, GRAFT-0079, GRAFT-0081, GRAFT-0093, GRAFT-0098]
+grafts: [GRAFT-0017, GRAFT-0018, GRAFT-0019, GRAFT-0022, GRAFT-0043, GRAFT-0051, GRAFT-0062, GRAFT-0072, GRAFT-0079, GRAFT-0081, GRAFT-0093, GRAFT-0098, GRAFT-0170]
 ---
 
 # SPEC-0005: Extensions
@@ -101,3 +101,32 @@ scripts) without letting a cloned repository run code unasked.
   later request of that run. A deferred tool already called in the session's
   history stays listed. Built-in tools are never deferred, and subagents are
   unaffected.
+- **AC30** Memory (`memory = true`, off by default) offers a `remember` tool
+  at the top level only. A note is at most 300 characters and a store holds
+  at most 20; an over-long note is refused (not cut), a duplicate is refused,
+  and a full store is refused with the current notes listed. Such a note is
+  refused before the user is asked.
+- **AC31** A note is saved as one line (whitespace collapsed); known secret
+  values and common token shapes are masked before it is shown for approval
+  or saved; a note with invisible or bidirectional-control characters is
+  refused.
+- **AC32** Notes are stored in the user data directory (`memory/` under
+  `OXGRAFT_DATA_DIR` or the platform data dir), one file per workspace or one
+  global file (`memory_scope = "global"`); a store that would be inside the
+  workspace is refused and memory stays off.
+- **AC33** `oxgraft memory list|forget <n>|clear` (with `--global` for the
+  global store) lists, removes one, or removes every note; a store that cannot
+  be parsed is never overwritten.
+- **AC34** Every `remember` call needs the user's explicit yes: it is asked
+  about with a risk note whatever the approval policy, mode or earlier
+  "always" answers say (a deny still denies), and `--yes` (even with
+  `--yes-risky`) declines it.
+- **AC35** The tool result states exactly what was saved (number, scope and
+  text), or starts with `Not saved` when nothing was written for any reason.
+- **AC36** At the start of a new top-level session, saved notes are put in a
+  labelled `<user_notes>` block before the task in the first user message
+  (information from the user, not system instructions; the system prompt is
+  unchanged). Notes saved during a session are shown from the next one; a
+  resumed session gets no second copy; compaction keeps the block.
+- **AC37** `memory` and `memory_scope` are ignored, with a warning, in an
+  untrusted workspace's config; an unknown `memory_scope` is a config error.

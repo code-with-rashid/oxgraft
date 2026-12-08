@@ -50,7 +50,7 @@ pub fn plain_path(path: &Path) -> PathBuf {
 }
 
 /// Canonicalize the longest existing prefix of `path` and re-append the rest.
-fn canonical_prefix(path: &Path) -> PathBuf {
+pub(crate) fn canonical_prefix(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
     while !existing.exists() {
@@ -70,7 +70,7 @@ fn canonical_prefix(path: &Path) -> PathBuf {
 }
 
 /// FNV-1a: a stable name for a workspace's checkpoint repo across runs and builds.
-fn fnv(text: &str) -> u64 {
+pub(crate) fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 

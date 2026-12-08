@@ -9,6 +9,7 @@ pub mod deferred;
 pub mod git;
 pub mod hooks;
 pub mod lock;
+pub mod memory;
 pub mod prompt;
 pub mod restrictions;
 pub mod retry;
