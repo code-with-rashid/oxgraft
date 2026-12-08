@@ -204,3 +204,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   run (deferred MCP tools found with `tool_search`, `recall` after a
   compaction): a cap is used while it is above the floor and ignored once it
   is below it. The warning is given at most once per run.
+- **AC71** Each placeholder of AC45 is recorded with the device and inode it
+  was created with, and is removed only while the path still has them: a
+  user's own empty file or directory with a protected name, named by a
+  tampered or committed record (another identity, or an entry without one), is
+  never removed, and such entries are dropped from the record.

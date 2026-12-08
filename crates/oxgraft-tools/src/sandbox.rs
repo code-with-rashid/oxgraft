@@ -280,10 +280,29 @@ fn placeholder_lock(_ws: &Path, _wait: std::time::Duration) -> Result<Option<std
     Ok(None)
 }
 
-/// Append `p` to the record in one `write` (O_APPEND, so lines from several
-/// processes don't mix). A path with a newline can't be recorded.
+/// A path's device and inode, without following a symlink (review fix 277):
+/// what a placeholder is recorded with, so only the file Oxgraft created is
+/// ever removed, not one put in its place.
 #[cfg(unix)]
-fn record_placeholder(record: &Path, p: &Path) -> std::io::Result<()> {
+fn identity(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(_p: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// One entry of the record: a placeholder and the device and inode it was
+/// created with.
+type Recorded = (PathBuf, (u64, u64));
+
+/// Append a placeholder to the record as `DEV INO PATH` in one `write`
+/// (O_APPEND, so lines from several processes don't mix). A path with a
+/// newline can't be recorded.
+#[cfg(unix)]
+fn record_placeholder(record: &Path, (p, (dev, ino)): (&Path, (u64, u64))) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -291,29 +310,37 @@ fn record_placeholder(record: &Path, p: &Path) -> std::io::Result<()> {
     if bytes.contains(&b'\n') {
         return Err(std::io::Error::other("the path contains a newline"));
     }
-    let line = [bytes, b"\n"].concat();
+    let line = [format!("{dev} {ino} ").as_bytes(), bytes, b"\n"].concat();
     std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(record)?.write_all(&line)
 }
 
 #[cfg(not(unix))]
-fn record_placeholder(_record: &Path, _p: &Path) -> std::io::Result<()> {
+fn record_placeholder(_record: &Path, _entry: (&Path, (u64, u64))) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The recorded placeholders, in the order they were created.
+/// The recorded placeholders, in the order they were created. A line that
+/// isn't `DEV INO PATH` (an older record without identities, or a damaged one)
+/// is dropped: what it names can't be shown to be Oxgraft's, so it is never
+/// removed (review fix 277).
 #[cfg(unix)]
-fn recorded_placeholders(record: &Path) -> Vec<PathBuf> {
+fn recorded_placeholders(record: &Path) -> Vec<Recorded> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = std::fs::read(record).unwrap_or_default();
     bytes
         .split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty())
-        .map(|l| PathBuf::from(std::ffi::OsStr::from_bytes(l)))
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, |b| *b == b' ');
+            let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse::<u64>().ok();
+            let (dev, ino) = (number()?, number()?);
+            let path = parts.next().filter(|p| !p.is_empty())?;
+            Some((PathBuf::from(std::ffi::OsStr::from_bytes(path)), (dev, ino)))
+        })
         .collect()
 }
 
 #[cfg(not(unix))]
-fn recorded_placeholders(_record: &Path) -> Vec<PathBuf> {
+fn recorded_placeholders(_record: &Path) -> Vec<Recorded> {
     Vec::new()
 }
 
@@ -369,7 +396,9 @@ impl Placeholders {
                     match made {
                         Ok(()) => {
                             if let Some(record) = &guard.record
-                                && let Err(e) = record_placeholder(record, part)
+                                && let Err(e) = identity(part)
+                                    .ok_or_else(|| std::io::Error::other("it can't be inspected"))
+                                    .and_then(|id| record_placeholder(record, (part, id)))
                             {
                                 let _ = if file { std::fs::remove_file(part) } else { std::fs::remove_dir(part) };
                                 return Err(format!("cannot record a placeholder in {}: {e}", record.display()));
@@ -425,12 +454,18 @@ impl Drop for Placeholders {
         if recorded.is_empty() {
             return;
         }
-        let mut kept: Vec<&PathBuf> = Vec::new();
+        let mut kept: Vec<&Recorded> = Vec::new();
         // Children before parents: `.github/workflows`, then `.github`.
-        for p in recorded.iter().rev() {
+        for entry @ (p, id) in recorded.iter().rev() {
             // Recorded under other writable roots: left for a guard that has them.
             if !self.candidates.contains(p) {
-                kept.push(p);
+                kept.push(entry);
+                continue;
+            }
+            // Only the file or directory Oxgraft created (review fix 277): one
+            // put in its place since, or named by a tampered or committed record,
+            // is not a placeholder, and its entry is dropped.
+            if identity(p) != Some(*id) {
                 continue;
             }
             // Only while still an empty placeholder: anything put there since stays,
@@ -447,8 +482,8 @@ impl Drop for Placeholders {
         }
         kept.reverse();
         let _ = std::fs::remove_file(record);
-        for p in kept {
-            let _ = record_placeholder(record, p);
+        for (p, id) in kept {
+            let _ = record_placeholder(record, (p, *id));
         }
     }
 }
@@ -786,11 +821,48 @@ mod tests {
         drop(other);
         // A user's own empty file next to them stays, even if the record names it.
         std::fs::write(ws.join("notes.md"), "").unwrap();
-        record_placeholder(&ws.join(".oxgraft/placeholders"), &ws.join("notes.md")).unwrap();
+        let notes = ws.join("notes.md");
+        record_placeholder(&ws.join(".oxgraft/placeholders"), (&notes, identity(&notes).unwrap())).unwrap();
         drop(Placeholders::ensure(&ro, &roots).unwrap());
         let mut left: Vec<_> = std::fs::read_dir(&ws).unwrap().flatten().map(|e| e.file_name()).collect();
         left.sort();
         assert_eq!(left, [std::ffi::OsString::from(".oxgraft"), "notes.md".into()]);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC71 (review fix 277): a recorded path is removed only if it is
+    // still the file or directory Oxgraft created (same device and inode). A
+    // user's own empty protected-name file or directory, named by a tampered or
+    // committed record (with another identity, or in the older format without
+    // one), stays, and its entry is dropped.
+    #[cfg(unix)]
+    #[test]
+    fn recorded_paths_are_removed_only_if_oxgraft_made_them() {
+        let ws = temp_ws("ro-identity");
+        let roots = writable_roots(&ws, &[]);
+        let ro = read_only_paths(&roots);
+        std::fs::write(ws.join("GEMINI.md"), "").unwrap();
+        std::fs::create_dir(ws.join(".claude")).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "").unwrap();
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        let record = ws.join(".oxgraft/placeholders");
+        let (dev, ino) = identity(&ws.join("GEMINI.md")).unwrap();
+        let lines = format!(
+            "{}\n{dev} {} {}\n{dev} {ino} {}\n",
+            ws.join("GEMINI.md").display(),
+            ino + 1,
+            ws.join(".claude").display(),
+            ws.join("AGENTS.md").display()
+        );
+        std::fs::write(&record, lines).unwrap();
+        let guard = Placeholders::ensure(&ro, &roots).unwrap();
+        assert!(ws.join("CLAUDE.md").is_file(), "a real placeholder is made");
+        drop(guard);
+        assert!(ws.join("GEMINI.md").is_file(), "an entry without identity removes nothing");
+        assert!(ws.join(".claude").is_dir(), "an entry with another inode removes nothing");
+        assert!(ws.join("AGENTS.md").is_file(), "another file's identity doesn't match");
+        assert!(!ws.join("CLAUDE.md").exists(), "Oxgraft's own placeholder is removed");
+        assert!(recorded_placeholders(&record).is_empty(), "the foreign entries are dropped");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

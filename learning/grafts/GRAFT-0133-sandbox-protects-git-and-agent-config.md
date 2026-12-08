@@ -206,3 +206,14 @@ Test: `sandboxed_commands_cannot_reach_the_placeholder_lock_when_available`
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 277)
+
+A tampered or committed `.oxgraft/placeholders` could delete a user's own
+empty `GEMINI.md` or `.claude`: any recorded path that was a removal candidate
+and empty was removed, contradicting AC45's "a file Oxgraft did not create is
+never removed". Entries are now `DEV INO PATH`, taken right after the
+placeholder is created, and a path is removed only while it still has that
+device and inode; entries that don't match, or are in the older format, are
+dropped without removing anything. SPEC-0006 AC71; test
+`recorded_paths_are_removed_only_if_oxgraft_made_them`.
