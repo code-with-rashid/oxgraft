@@ -155,3 +155,13 @@ otherwise an error explaining how to choose one.
   hand", and sessions saved before the field existed contribute nothing.
 - **AC41** In an untrusted workspace `oxgraft approvals suggest` reads no
   saved sessions (they may have come with the repository) and says so.
+- **AC42** In chat and in `run` without `--json` or `--quiet`, while a model
+  request has produced no event yet (waiting for the first token, or reasoning),
+  one line on stderr shows the elapsed time and "Ctrl-C to interrupt",
+  redrawn in place at most four times a second and erased before any other
+  output. It is shown only when stdout and stderr are both terminals that take
+  escape codes and `TERM` is not `dumb`; `NO_COLOR` drops the colour and the
+  spinner; `thinking_indicator = false` turns it off. With either stream not a
+  terminal, or with `--json`, output is the same as with it off.
+- **AC43** The line is never drawn while an approval prompt is open: it is
+  erased before the prompt is printed and stays off until it is answered.

@@ -3,6 +3,7 @@
 mod agents;
 mod commands;
 mod config;
+mod indicator;
 mod profiles;
 mod render;
 mod restrict;
@@ -876,6 +877,8 @@ struct Setup {
     tools: Vec<Box<dyn oxgraft_seams::Tool>>,
     /// Ring the terminal bell after long tasks.
     bell: bool,
+    /// Show the live "thinking" line on a terminal (GRAFT-0180).
+    thinking_indicator: bool,
     /// The configured compaction window, and whether it was left at the default
     /// (so `/model` can apply the local-model default).
     context_window: Option<u64>,
@@ -1089,6 +1092,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             oxgraft_tools::background::kill_all();
             std::process::exit(130);
         }
+        indicator::clear();
         eprintln!("\noxgraft: interrupting… (press Ctrl-C again to quit)");
     });
     let subagent = match &cfg.subagent_model {
@@ -1107,6 +1111,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         effort: cfg.effort.clone(),
         thinking: cfg.thinking,
         bell: cfg.bell,
+        thinking_indicator: cfg.thinking_indicator,
         context_window: cfg.context_window,
         context_window_default: cfg.context_window_default,
         subagent,
@@ -1294,7 +1299,11 @@ fn run(
     agent.subagent = s.subagent.as_ref().map(|(p, m)| (p.as_ref(), m.clone()));
     // Refused images stop the run before anything is sent (GRAFT-0177).
     let images = agent.attach_images(&output.images).map_err(usage)?;
-    let mut renderer = render::Human::default();
+    let mut renderer = render::Human::with_indicator(if json || output.quiet {
+        None
+    } else {
+        indicator::detect(s.thinking_indicator)
+    });
     let started = std::time::Instant::now();
     let before = session.checkpoints.len();
     let outcome = agent.run_with_images(&mut session, task.trim(), images, &mut |e: &Event| {
@@ -1505,6 +1514,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
             }
         ),
         format!("{:<20} {}", "bell", cfg.bell),
+        format!("{:<20} {}", "thinking_indicator", cfg.thinking_indicator),
         format!("{:<20} {}", "max_turns", cfg.max_turns),
         format!("{:<20} {}", "max_tokens", cfg.max_tokens),
         format!("{:<20} {}", "max_session_tokens", cfg.max_session_tokens.map_or("(none)".into(), |v| v.to_string())),
@@ -1856,6 +1866,8 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
         }
     };
     let (effort, thinking, bell) = (s.effort.clone(), s.thinking, s.bell);
+    // The live "thinking" line (GRAFT-0180): decided once, from the terminal and config.
+    let indicator_style = indicator::detect(s.thinking_indicator);
     let (context_window, context_window_default) = (s.context_window, s.context_window_default);
     let mut current_spec = s.model.clone();
     let mut mode = s.mode.clone();
@@ -2204,7 +2216,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
             _ => {}
         }
         agent.config.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
-        let mut renderer = render::Human::default();
+        let mut renderer = render::Human::with_indicator(indicator_style);
         let started = std::time::Instant::now();
         let before = session.checkpoints.len();
         // Custom commands (GRAFT-0057): `/name args` expands to the command's prompt.
@@ -2320,6 +2332,8 @@ impl Approver for TerminalApprover {
     ) -> oxgraft_core::sandbox_expansion::Answer {
         use oxgraft_core::sandbox_expansion::Answer as Expand;
         let (header, what) = expansion_prompt(request);
+        // Never draw the "thinking" line over a prompt (GRAFT-0180).
+        let _prompt = indicator::prompt();
         eprintln!("{header}");
         loop {
             eprint!("  re-run it with {what}? [y]es, this command only / [a]lways for this session / [n]o: ");
@@ -2340,6 +2354,8 @@ impl Approver for TerminalApprover {
     fn approve(&self, tool: &str, action: &Action, input: &Value) -> Answer {
         let detail = approval_detail(tool, action, input);
         let shown = render::escape_for_display(tool);
+        // Never draw the "thinking" line over a prompt (GRAFT-0180).
+        let _prompt = indicator::prompt();
         // Show what will change before asking (GRAFT-0029, as Cline and Claude Code do).
         for line in preview_lines(tool, input, 40) {
             eprintln!("    │ {}", printable(&line));

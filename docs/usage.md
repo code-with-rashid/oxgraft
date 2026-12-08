@@ -81,7 +81,10 @@ oxgraft run --allow-tool 'bash:cargo *' --deny-tool web_fetch "…"   # per-run 
 
 In chat: `"""` starts and ends a multi-line message; `!command` (run it yourself; the output goes with your next message), `/compact`, `/diff`, `/commit`, `/init`, `/mode X`, `/model M`, `/checkpoints`, `/restore N`, `/undo`, `/cost`, `/clear`, `/sessions`, `/resume ID`, `/export`,
 `/help`, `/exit`. Ctrl-C interrupts the current run (and any running command);
-press it again to quit.
+press it again to quit. While the model thinks, a terminal shows one live line on stderr
+(`thinking… 12s · Ctrl-C to interrupt`), erased before any output or approval prompt; it never
+appears when output is piped or with `--json`, `TERM=dumb` hides it, `NO_COLOR` makes it plain,
+and `thinking_indicator = false` turns it off.
 
 Exit codes: `0` done, `1` provider or internal failure, `2` usage/config error,
 `3` stopped by a guard (max turns, token budget, refusal, interrupt).
@@ -141,6 +144,7 @@ profile = "auto"               # auto (by model family), default, baseline, ci, 
 effort = "high"                # Anthropic effort: low, medium, high, xhigh, max, none
 thinking = true                # adaptive thinking on Anthropic models that support it
 bell = true                    # ring the terminal bell when a task of 30 s or more finishes
+thinking_indicator = true      # live "thinking… 12s · Ctrl-C to interrupt" line on a terminal
 subagent_model = "haiku"      # cheaper model for the read-only `task` subagent
 max_turns = 50
 max_tokens = 16000             # per response

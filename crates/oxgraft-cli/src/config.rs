@@ -33,6 +33,8 @@ pub struct FileConfig {
     pub thinking: Option<bool>,
     /// Ring the terminal bell when a task that took 30 s or more finishes (default true).
     pub bell: Option<bool>,
+    /// Show a live "thinking… 12s" line on a terminal while the model works (default true).
+    pub thinking_indicator: Option<bool>,
     /// How much runs without asking: read-only, suggest (default), auto-edit, full-auto.
     pub approval_mode: Option<String>,
     /// Extra standing instructions appended to the system prompt.
@@ -138,6 +140,7 @@ pub struct Config {
     pub stream: bool,
     pub thinking: bool,
     pub bell: bool,
+    pub thinking_indicator: bool,
     pub approval_mode: String,
     /// Instructions from every config layer, in order (user, workspace, flags).
     pub instructions: Vec<String>,
@@ -230,6 +233,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         stream: true,
         thinking: true,
         bell: true,
+        thinking_indicator: true,
         approval_mode: "suggest".into(),
         instructions: Vec::new(),
         subagent_model: None,
@@ -641,6 +645,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.bell {
             cfg.bell = v;
+            used = true;
+        }
+        if let Some(v) = layer.thinking_indicator {
+            cfg.thinking_indicator = v;
             used = true;
         }
         if let Some(v) = layer.thinking {

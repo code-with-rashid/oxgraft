@@ -7,8 +7,10 @@ pub struct Human {
     tools: std::collections::HashMap<String, String>,
     /// Text deltas have been printed for the reply in progress (ADR 0007).
     streaming: bool,
-    /// A "thinking…" line is on screen (only on a terminal).
-    waiting: bool,
+    /// Show the live "thinking" line, and how (GRAFT-0180); `None` off a terminal.
+    indicator: Option<crate::indicator::Style>,
+    /// When the current model request started, so a retry keeps counting.
+    turn_since: Option<std::time::Instant>,
 }
 
 /// Model text without terminal control sequences (GRAFT-0091, after goose 1.61
@@ -100,20 +102,22 @@ fn one_line(s: &str, max: usize) -> String {
 }
 
 impl Human {
+    /// A renderer that shows the live "thinking" line in `style` (GRAFT-0180).
+    pub fn with_indicator(style: Option<crate::indicator::Style>) -> Self {
+        Human { tools: Default::default(), streaming: false, indicator: style, turn_since: None }
+    }
+
     pub fn event(&mut self, event: &Event) {
-        use std::io::{IsTerminal, Write};
-        // Clear the "thinking…" line once anything else happens (GRAFT-0080).
-        if self.waiting {
-            self.waiting = false;
-            eprint!("\r\x1b[2K");
-            let _ = std::io::stderr().flush();
+        use std::io::Write;
+        // Erase the "thinking" line before anything else is printed (GRAFT-0080, GRAFT-0180).
+        if self.indicator.is_some() {
+            crate::indicator::clear();
         }
         if let Event::TurnStarted { .. } = event {
-            let ansi = !cfg!(windows) || std::env::var_os("WT_SESSION").is_some();
-            if std::io::stderr().is_terminal() && ansi && std::env::var_os("NO_COLOR").is_none() {
-                eprint!("\x1b[2m  … thinking\x1b[0m");
-                let _ = std::io::stderr().flush();
-                self.waiting = true;
+            let now = std::time::Instant::now();
+            self.turn_since = Some(now);
+            if let Some(style) = self.indicator {
+                crate::indicator::start(style, now);
             }
             return;
         }
@@ -149,7 +153,11 @@ impl Human {
                 }
             }
             Event::Retrying { attempt, wait_ms, message } => {
-                eprintln!("  … retry {attempt} in {:.1}s: {}", *wait_ms as f64 / 1000.0, one_line(message, 120))
+                eprintln!("  … retry {attempt} in {:.1}s: {}", *wait_ms as f64 / 1000.0, one_line(message, 120));
+                // Still waiting for the same turn: keep counting from its start.
+                if let (Some(style), Some(since)) = (self.indicator, self.turn_since) {
+                    crate::indicator::start(style, since);
+                }
             }
             Event::Warning { message } => eprintln!("  ! {message}"),
             // GRAFT-0179: say why the model keeps going after "done".
@@ -184,6 +192,15 @@ impl Human {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Drop for Human {
+    fn drop(&mut self) {
+        // Never leave the line behind (e.g. a run that ends without a final event).
+        if self.indicator.is_some() {
+            crate::indicator::clear();
         }
     }
 }

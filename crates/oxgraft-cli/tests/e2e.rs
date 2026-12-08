@@ -2538,3 +2538,54 @@ fn finish_checklist_reviews_once_before_finishing() {
     assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains("at most 4096"), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+// GRAFT-0180, SPEC-0004 AC42: the live "thinking" line never appears off a
+// terminal (as here, with stdout and stderr piped), and stdout, `--json` and the
+// stderr text are the same with `thinking_indicator` on (the default) or off.
+#[test]
+fn thinking_indicator_changes_no_output_off_a_terminal() {
+    let ws = Ws::new("thinking-indicator");
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let run = |args: &[&str]| {
+        let model = ws.script(json!([{"text": "Hello there."}]));
+        let mut all = vec!["run", "--yes", "--model", &model];
+        all.extend_from_slice(args);
+        all.push("say hello");
+        let out = ws.oxgraft(&all);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        out
+    };
+    let shape = |out: &Output| {
+        events(out)
+            .iter()
+            .map(|e| {
+                let v = serde_json::to_value(e).unwrap();
+                format!("{}:{}", v["type"], v.get("text").map(|t| t.to_string()).unwrap_or_default())
+            })
+            .collect::<Vec<_>>()
+    };
+    let strip = |s: &[u8]| {
+        // Session ids differ run to run; compare the rest.
+        String::from_utf8_lossy(s).lines().filter(|l| !l.contains("session")).collect::<Vec<_>>().join("\n")
+    };
+
+    let on = run(&[]);
+    let on_json = run(&["--json"]);
+    for out in [&on, &on_json] {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("thinking…") && !err.contains("\x1b[2K"), "{err}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("thinking…"));
+    }
+    assert_eq!(String::from_utf8_lossy(&on.stdout).trim(), "Hello there.");
+    assert!(shape(&on_json).iter().any(|e| e.starts_with("\"turn_started\"")), "{:?}", shape(&on_json));
+
+    std::fs::write(user_dir.join("config.toml"), "thinking_indicator = false\n").unwrap();
+    let config = String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
+    assert!(config.lines().any(|l| l.starts_with("thinking_indicator") && l.ends_with("false")), "{config}");
+    let off = run(&[]);
+    let off_json = run(&["--json"]);
+    assert_eq!(on.stdout, off.stdout);
+    assert_eq!(strip(&on.stderr), strip(&off.stderr));
+    assert_eq!(shape(&on_json), shape(&off_json));
+}
