@@ -69,6 +69,11 @@ Vertex; image input.
 
 ## M4: Evidence
 
+- [x] Offline evaluation runner: 8 tasks in `evals/tasks`, `scripts/eval.mjs`
+      (graft-template tables, isolated workspaces, "blocked" without a key),
+      `pnpm eval:smoke` with the mock model in `pnpm check` and CI (iteration 185)
+- [ ] First real-model runs: default vs baseline vs tolerant vs lean-context
+      (needs an API key; `run-evals` skill)
 - [ ] agentic-arena adapter for oxgraft (headless JSONL)
 - [ ] Evaluate GRAFT-0001, 0015, 0024 (edit formats) against baseline; record results
 - [ ] Results page on the docs site generated from graft records
