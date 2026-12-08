@@ -288,6 +288,29 @@ fn has_protected_name(path: &Path) -> Option<String> {
     path.components().find_map(|c| protected_name(c.as_os_str())).map(str::to_string)
 }
 
+/// Whether `dir` is a git directory by its content, whatever its name: a bare
+/// repository (`proj.git`), a `--separate-git-dir` or a linked worktree's
+/// git directory. Git's own test is a `HEAD` file beside `objects` and `refs`
+/// (or a `commondir` file); this is wider, failing closed: a `HEAD` file
+/// beside any of `objects/`, `refs/`, `commondir`, `gitdir` or `config`.
+/// Review fix S1 (iteration 325): such a directory holds hooks and a config
+/// (`core.hooksPath`, `core.fsmonitor`) that run code unconfined the next
+/// time git is used in it, and has no protected name to spot it by.
+fn is_git_dir(dir: &Path) -> bool {
+    let is_file = |n: &str| std::fs::symlink_metadata(dir.join(n)).is_ok_and(|m| m.is_file());
+    let is_dir = |n: &str| std::fs::symlink_metadata(dir.join(n)).is_ok_and(|m| m.is_dir());
+    is_file("HEAD")
+        && (is_dir("objects") || is_dir("refs") || is_file("commondir") || is_file("gitdir") || is_file("config"))
+}
+
+/// Why `dir` may not be granted because it is a git directory (S1).
+fn git_dir_refusal(dir: &Path) -> String {
+    format!(
+        "`{}` is a git repository's internals (HEAD, objects, refs, hooks, config), a protected path",
+        dir.display()
+    )
+}
+
 /// Most entries looked at below a directory before it is granted.
 const SCAN_LIMIT: usize = 10_000;
 
@@ -302,6 +325,11 @@ fn scan_for_protected(dir: &Path) -> Result<(), String> {
     let mut stack = vec![dir.to_path_buf()];
     let mut seen = 0usize;
     while let Some(d) = stack.pop() {
+        // Review fix S1 (iteration 325): a repository not named `.git` (a
+        // bare one, a separate git directory) is found by its content.
+        if is_git_dir(&d) {
+            return Err(git_dir_refusal(&d));
+        }
         let unreadable = |e: std::io::Error| format!("`{}` can't be read to check what it holds ({e})", d.display());
         for entry in std::fs::read_dir(&d).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
@@ -368,6 +396,11 @@ pub fn check_path(reported: &str, workspace: &Path, writable: &[String], setting
     let never: Vec<PathBuf> = settings.never().iter().map(|p| firm(p)).collect();
     let writable: Vec<PathBuf> = writable.iter().map(|w| resolved(Path::new(w))).collect();
     check_resolved(given, &target, &resolved(workspace), home.as_deref(), &never, &writable)?;
+    // Review fix S1 (iteration 325): nothing inside a git directory (its
+    // hooks, its config) either, whatever the directory is called.
+    if let Some(git) = target.ancestors().find(|a| is_git_dir(a)) {
+        return Err(git_dir_refusal(git));
+    }
     // `symlink_metadata`: `target` is canonical, so this is the directory itself.
     if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
         scan_for_protected(&target)?;
@@ -620,6 +653,47 @@ mod tests {
             std::fs::write(code.join(format!("f{i}")), "").unwrap();
         }
         assert!(check_path(&t.p("home/code/x"), &t.ws(), &[], &s).unwrap_err().contains("too many"));
+    }
+
+    // Review fix S1 (iteration 325, SPEC-0006 AC150): a git directory not
+    // named `.git` (a bare repository, a `--separate-git-dir`, a linked
+    // worktree's git directory) is found by its content: it, anything
+    // holding it and anything inside it (hooks, config) are refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_directory_is_refused_whatever_its_name() {
+        let t = Ws::new("bare");
+        let s = t.settings();
+        let code = t.0.join("home/code");
+        for d in ["proj.git/hooks", "proj.git/objects", "proj.git/refs/heads"] {
+            std::fs::create_dir_all(code.join(d)).unwrap();
+        }
+        std::fs::write(code.join("proj.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(code.join("proj.git/config"), "[core]\n\tbare = true\n").unwrap();
+        let refused = |rel: &str| {
+            let why = check_path(&t.p(rel), &t.ws(), &[], &s).unwrap_err();
+            assert!(why.contains("git repository's internals"), "{rel}: {why}");
+        };
+        refused("home/code/new.txt");
+        refused("home/code/proj.git");
+        refused("home/code/proj.git/hooks/post-receive");
+        refused("home/code/proj.git/hooks");
+        refused("home/code/proj.git/config");
+        refused("home/code/proj.git/objects/ab");
+        // A separate git directory (`git init --separate-git-dir`): `HEAD`
+        // and `config`; and a linked worktree's (`HEAD`, `commondir`).
+        std::fs::remove_dir_all(code.join("proj.git")).unwrap();
+        std::fs::create_dir_all(code.join("store/sep")).unwrap();
+        std::fs::write(code.join("store/sep/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(code.join("store/sep/config"), "[core]\n").unwrap();
+        refused("home/code/store/sep/config");
+        refused("home/code/store/x");
+        std::fs::remove_file(code.join("store/sep/config")).unwrap();
+        std::fs::write(code.join("store/sep/commondir"), "../..\n").unwrap();
+        refused("home/code/store/sep/x");
+        std::fs::remove_file(code.join("store/sep/commondir")).unwrap();
+        // A lone `HEAD` file is not a git directory.
+        assert_eq!(check_path(&t.p("home/code/x"), &t.ws(), &[], &s), Ok(Grant::Write(code.clone())));
     }
 
     // GRAFT-0178 (SPEC-0006 AC132): protected paths, `/`, top-level and

@@ -578,3 +578,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   was), and a host grant reaching the egress proxy on the re-run (the
   re-run's confinement proxies exactly that host, the next command's
   doesn't).
+- **AC150** (review fix 325, amends AC140) A git directory is protected
+  whatever it is called: a directory with a `HEAD` file beside `objects/`,
+  `refs/`, `commondir`, `gitdir` or `config` (a bare repository such as
+  `proj.git`, a `--separate-git-dir`, a linked worktree's git directory).
+  It, any directory holding it, and any path inside it (its hooks, its
+  config) are refused.

@@ -276,6 +276,10 @@ question in an interactive session:
     of them anywhere below it (another repository's hooks, workflows or agent
     config would become writable); a directory too big (over 10,000 entries)
     or unreadable to check is refused too;
+  - a git directory whatever its name (a bare repository such as
+    `proj.git`, recognised by a `HEAD` file beside `objects`, `refs` or
+    `config`), anything holding one and anything inside one (its hooks and
+    config);
   - `/`, top-level directories, and system directories: `/proc`, `/sys`,
     `/dev`, `/etc`, `/usr` (so `/usr/local`), `/bin`, `/sbin`, `/lib*`,
     `/boot`, `/opt/homebrew`, `/nix`, `/snap`, `/var/spool`, `/var/lib`,

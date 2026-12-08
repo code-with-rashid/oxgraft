@@ -175,3 +175,15 @@ reaches it unannotated; fails without the `depth`/`writer` gate), and
 proxies exactly that host; the next command's doesn't). The host test checks
 the confinement handed to `bash`, not a real proxy connection (no network
 here).
+
+## Review fix (iteration 325)
+
+The walk of AC140 found another repository only by an entry named `.git`, so
+a directory holding a bare repository (`proj.git` with `HEAD`, `objects`,
+`refs`, `hooks`, `config`) was offered, and so were its `hooks` and `config`
+directly; a hook or `core.fsmonitor` planted there runs unconfined the next
+time git is used in it. A git directory is now recognised by its content (a
+`HEAD` file beside `objects/`, `refs/`, `commondir`, `gitdir` or `config`;
+wider than git's own test, failing closed), and it, anything holding it and
+anything inside it are refused (SPEC-0006 AC150). Test:
+`a_git_directory_is_refused_whatever_its_name`.
