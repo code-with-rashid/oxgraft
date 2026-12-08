@@ -5,6 +5,7 @@ mod bash;
 pub mod custom;
 mod extra;
 mod files;
+pub mod lsp;
 pub mod mcp;
 mod repomap;
 mod sandbox;

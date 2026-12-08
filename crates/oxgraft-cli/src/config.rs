@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 
 use oxgraft_core::hooks::Hook;
+use oxgraft_tools::lsp::LspServerConfig;
 use oxgraft_tools::mcp::ServerConfig;
 
 use crate::trust;
@@ -55,6 +56,10 @@ pub struct FileConfig {
     /// MCP servers to start (name -> command). Workspace entries need trust.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, ServerConfig>,
+    /// Language servers for the `diagnostics` tool (GRAFT-0165). Read from the
+    /// user config only, never from a workspace, trusted or not.
+    #[serde(default)]
+    pub lsp_servers: BTreeMap<String, LspServerConfig>,
     /// Extra approval rules: `[[rules]] tool = "bash", resource = "cargo *", decision = "allow"`.
     #[serde(default)]
     pub rules: Vec<RuleConfig>,
@@ -94,6 +99,7 @@ pub struct Config {
     pub compact_at: Option<u64>,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
+    pub lsp_servers: BTreeMap<String, LspServerConfig>,
     pub rules: Vec<oxgraft_strategies::approval::Rule>,
     /// Validated custom tools from the user config and a trusted workspace.
     pub custom_tools: Vec<oxgraft_tools::custom::CustomTool>,
@@ -164,6 +170,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         compact_at: None,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
+        lsp_servers: BTreeMap::new(),
         rules: Vec::new(),
         custom_tools: Vec::new(),
         warnings: Vec::new(),
@@ -180,6 +187,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         trusted = c.trusted_workspaces.clone();
         cfg.hooks.extend(c.hooks.clone());
         cfg.mcp_servers.extend(c.mcp_servers.clone());
+        cfg.lsp_servers.extend(c.lsp_servers.clone());
         check_examples(&c.rules).map_err(|e| format!("{}: {e}", p.display()))?;
         cfg.rules.extend(convert_rules(&c.rules, &mut cfg.warnings));
         tool_defs.extend(c.tools.iter().map(|t| (p.display().to_string(), t.clone())));
@@ -249,6 +257,15 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                     ws_path.display()
                 ));
             }
+        }
+        // GRAFT-0165: a language server is a program Oxgraft starts by itself, so
+        // only the user's own config names one; trust doesn't change that.
+        if !c.lsp_servers.is_empty() {
+            cfg.warnings.push(format!(
+                "ignoring {} LSP server(s) in {}: language servers are read only from your user config",
+                c.lsp_servers.len(),
+                ws_path.display()
+            ));
         }
         if !c.rules.is_empty() {
             if is_trusted {

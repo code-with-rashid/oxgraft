@@ -208,6 +208,9 @@ enum Command {
     /// Run a tiny MCP server over stdio (for tests and MCP setup checks).
     #[command(name = "__mcp-fixture", hide = true)]
     McpFixture,
+    /// Run a tiny language server over stdio (for tests of the `diagnostics` tool).
+    #[command(name = "__lsp-fixture", hide = true)]
+    LspFixture,
 }
 
 const INIT_TASK: &str = "Study this repository and write AGENTS.md at its root: concise instructions for coding \
@@ -689,6 +692,10 @@ fn dispatch(cli: Cli) -> CliResult {
             oxgraft_tools::mcp::serve_fixture();
             Ok(0)
         }
+        Some(Command::LspFixture) => {
+            oxgraft_tools::lsp::serve_fixture();
+            Ok(0)
+        }
         Some(Command::Doctor { live }) => doctor(&common, live),
         // GRAFT-0032: Claude Code's and Codex's /init, as a preset task through the normal loop.
         Some(Command::Init { json }) => {
@@ -836,6 +843,10 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             // One broken server must not stop the session (stability over completeness).
             Err(e) => eprintln!("oxgraft: warning: {e}"),
         }
+    }
+    // GRAFT-0165: `diagnostics`, only for file types a user-configured language server handles.
+    for w in oxgraft_tools::lsp::register(&mut tools, &cfg.lsp_servers, &ws) {
+        eprintln!("oxgraft: warning: {w}");
     }
     // Standing instructions (GRAFT-0067) go before the skills list.
     let mut extra: Vec<String> = cfg.instructions.clone();
@@ -1249,6 +1260,15 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
                 "(none)".into()
             } else {
                 cfg.mcp_servers.keys().cloned().collect::<Vec<_>>().join(", ")
+            }
+        ),
+        format!(
+            "{:<20} {}",
+            "lsp_servers",
+            if cfg.lsp_servers.is_empty() {
+                "(none)".into()
+            } else {
+                cfg.lsp_servers.keys().cloned().collect::<Vec<_>>().join(", ")
             }
         ),
         format!("{:<20} {}", "rules", cfg.rules.len()),
@@ -2219,6 +2239,13 @@ fn doctor(common: &Common, live: bool) -> CliResult {
             match oxgraft_tools::mcp::connect(name, server, &ws) {
                 Ok(tools) => line(true, "mcp", format!("{name}: {} tools", tools.len())),
                 Err(e) => line(false, "mcp", e),
+            }
+        }
+        for (name, server) in &cfg.lsp_servers {
+            let path = std::env::var_os("PATH");
+            match oxgraft_tools::lsp::resolve_program(&server.command, &ws, path.as_deref()) {
+                Ok(p) => line(true, "lsp", format!("{name}: {}", p.display())),
+                Err(e) => line(false, "lsp", format!("{name}: {e}")),
             }
         }
     }

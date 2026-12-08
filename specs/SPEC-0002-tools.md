@@ -117,3 +117,29 @@ tools beat many overlapping ones) that is safe by default.
   (read-before-edit, changed since read or during the approval prompt),
   `denied` (deny rule, declined approval, pre_tool hook), `unknown_tool` and
   `loop_guard` (GRAFT-0153, ADR 0010).
+- **AC40** `diagnostics` (GRAFT-0165) talks LSP over stdio with
+  `Content-Length` framing (bodies over 16 MB, header lines over 1 KB and
+  malformed frames are errors): `initialize` (answering the server's
+  `workspace/configuration` and registration requests), `didOpen` of the file
+  (`didChange` with the full text on later calls), then collects
+  `publishDiagnostics` for that file until they settle or the deadline. It
+  returns a summary line, then `path:line:col severity message [code]` per
+  diagnostic, 1-based, sorted by position, one line each (200 characters), at
+  most 100 lines; no diagnostics before the deadline is an error.
+- **AC41** Language servers come only from `[lsp_servers.<name>]` in the user
+  config; one in a workspace's `.oxgraft/config.toml` is ignored with a warning,
+  even in a trusted workspace.
+- **AC42** The server program must be an absolute path or a bare name found on
+  `PATH`; relative paths, relative `PATH` entries, `PATH` entries inside the
+  workspace, and programs (or links to programs) inside the workspace are
+  refused. Its environment follows the MCP server allowlist plus `env_vars` and
+  `env`.
+- **AC43** The tool is offered only when a configured server handles an
+  extension present in the workspace; entries without a command or extensions,
+  and extensions claimed twice, are skipped with a warning.
+- **AC44** Each call has a deadline (`timeout_secs`, default 30, at most 120);
+  a server that doesn't answer is stopped. The server gets the shell's
+  confinement: when the sandbox restricts shell commands, it runs inside it, and
+  if the sandbox can't be applied it is not started. Dropping the tool stops the
+  server and everything it started (its process group on Unix, `taskkill /T` on
+  Windows) and reaps it.

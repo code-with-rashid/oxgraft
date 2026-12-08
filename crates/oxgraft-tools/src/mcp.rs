@@ -128,13 +128,17 @@ pub const WINDOWS_ENV: &[&str] = &[
 /// the server's `env_vars` taken from `parent`, then its configured `env` on top.
 /// Provider API keys and other secrets in Oxgraft's environment are not passed
 /// unless the user names them.
-fn server_env(config: &ServerConfig, parent: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+/// Also used for language servers (GRAFT-0165).
+pub(crate) fn server_env(
+    vars: &HashMap<String, String>,
+    pass: &[String],
+    parent: impl Iterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
     let same = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
     let extra = if cfg!(windows) { WINDOWS_ENV } else { &[] };
-    let allowed =
-        |k: &str| BASE_ENV.iter().chain(extra).any(|a| same(a, k)) || config.env_vars.iter().any(|a| same(a, k));
+    let allowed = |k: &str| BASE_ENV.iter().chain(extra).any(|a| same(a, k)) || pass.iter().any(|a| same(a, k));
     let mut env: Vec<(String, String)> = parent.filter(|(k, _)| allowed(k)).collect();
-    for (k, v) in &config.env {
+    for (k, v) in vars {
         env.retain(|(name, _)| !same(name, k));
         env.push((k.clone(), v.clone()));
     }
@@ -148,7 +152,7 @@ impl Client {
             .args(&config.args)
             // A clean environment: never hand provider keys to a third-party server.
             .env_clear()
-            .envs(server_env(config, parent))
+            .envs(server_env(&config.env, &config.env_vars, parent))
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -601,7 +605,7 @@ mod tests {
             env_vars: vec!["MY_TOKEN".into()],
             ..Default::default()
         };
-        let mut env = server_env(&config, parent.into_iter());
+        let mut env = server_env(&config.env, &config.env_vars, parent.into_iter());
         env.sort();
         let expect = [("EXTRA", "1"), ("HOME", "/h"), ("MY_TOKEN", "t"), ("PATH", "/custom")]
             .map(|(k, v)| (k.to_string(), v.to_string()));

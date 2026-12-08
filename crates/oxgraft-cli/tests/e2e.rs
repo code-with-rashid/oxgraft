@@ -304,6 +304,84 @@ fn mcp_tools_work_end_to_end() {
     );
 }
 
+fn tool_results(out: &Output) -> Vec<(bool, String)> {
+    events(out)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { ok, output, .. } => Some((ok, output)),
+            _ => None,
+        })
+        .collect()
+}
+
+// GRAFT-0165, SPEC-0002 AC40-AC44: the `diagnostics` tool talks LSP to a server
+// from the user config; workspace config can't name one, even when trusted; the
+// server and its children are gone when the run ends.
+#[test]
+fn lsp_diagnostics_from_user_configured_servers_only() {
+    let ws = Ws::new("lsp");
+    std::fs::create_dir_all(ws.0.join("src")).unwrap();
+    std::fs::write(ws.0.join("src/a.rs"), "fn main() {\n    let x: u8 = ERROR: mismatched types\n}\n").unwrap();
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let exe = env!("CARGO_BIN_EXE_oxgraft").replace('\\', "/");
+    let pids = ws.0.with_extension("lsp-pids");
+    let server = format!(
+        "command = \"{exe}\"\nargs = [\"__lsp-fixture\"]\nextensions = [\"rs\"]\ntimeout_secs = 20\n\
+         env = {{ OXGRAFT_LSP_FIXTURE_PIDFILE = \"{}\", OXGRAFT_LSP_FIXTURE_CHILD = \"1\" }}\n",
+        pids.display().to_string().replace('\\', "/")
+    );
+    std::fs::write(user_dir.join("config.toml"), format!("[lsp_servers.fixture]\n{server}")).unwrap();
+    let call = json!([{"tool_calls": [{"name": "diagnostics", "input": {"path": "src/a.rs"}}]}, {"text": "done"}]);
+    let model = ws.script(call.clone());
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "check it"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let results = tool_results(&out);
+    assert!(results[0].0, "{:?}", results[0]);
+    assert_eq!(results[0].1, "src/a.rs: 1 error, 0 warnings\nsrc/a.rs:2:17 error mismatched types [E1]");
+    // The run is over: the server and the child it started are stopped.
+    #[cfg(unix)]
+    for pid in std::fs::read_to_string(&pids).unwrap().lines() {
+        let alive = |pid: &str| {
+            let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            !stat.is_empty() && !stat.starts_with('Z')
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!alive(pid), "language server process {pid} outlived the run");
+    }
+    let _ = std::fs::remove_file(&pids);
+
+    // Under a sandbox profile the server is confined too, or not started at all (fail closed).
+    let model = ws.script(call.clone());
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--profile", "sandboxed", "--model", &model, "check it"]);
+    let results = tool_results(&out);
+    assert!(
+        (results[0].0 && results[0].1.contains("1 error"))
+            || (!results[0].0 && results[0].1.contains("sandbox unavailable, language server not started")),
+        "{:?}",
+        results[0]
+    );
+    let _ = std::fs::remove_file(&pids);
+
+    // A workspace's own config never names a language server, even when trusted.
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), format!("[lsp_servers.repo]\n{server}")).unwrap();
+    std::fs::write(user_dir.join("config.toml"), format!("trusted_workspaces = [{:?}]\n", ws.0.display().to_string()))
+        .unwrap();
+    let model = ws.script(call);
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "check it"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ignoring 1 LSP server(s)") && stderr.contains("user config"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(tool_results(&out).iter().all(|r| !r.0), "{stdout}");
+    assert!(stdout.contains("unknown tool `diagnostics`"), "{stdout}");
+    assert!(!pids.exists(), "a workspace-configured server was started");
+}
+
 #[test]
 fn doctor_reports_problems_and_readiness() {
     let ws = Ws::new("doctor");

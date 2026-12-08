@@ -198,6 +198,47 @@ Placeholders are quoted into the command rather than passed as environment
 variables so that the approval prompt, your rules and the risk rails judge the
 exact text the shell runs: with `$db` in the command they could not see the value.
 
+### Language-server diagnostics
+
+With a language server in your **user** config, the model gets a
+`diagnostics` tool: errors and warnings for one file, as a summary line and
+then `path:line:col severity message [code]` lines (at most 100, one line each).
+It is a quick check after an edit that doesn't need a full build.
+
+```toml
+[lsp_servers.rust]
+command = "rust-analyzer"          # absolute path, or a name found on PATH
+extensions = ["rs"]
+timeout_secs = 60                   # per call, start-up and indexing included (default 30, max 120)
+
+[lsp_servers.python]
+command = "/usr/local/bin/pyright-langserver"
+args = ["--stdio"]
+extensions = ["py", "pyi"]
+language_id = "python"              # optional; derived from the extension
+env_vars = ["VIRTUAL_ENV"]          # same environment rules as MCP servers
+```
+
+- The tool appears only when a configured server handles a file type present
+  in the workspace. A server starts on the first call and stays up for the
+  session; the file's current text is sent each time.
+- Language servers are read **only** from your user config. A workspace's
+  `.oxgraft/config.toml` can't name one, trusted or not, and the program must
+  live outside the workspace: relative paths, relative `PATH` entries and
+  anything under the workspace (such as `node_modules/.bin`) are refused. Install
+  servers globally.
+- The server runs with the same confinement as shell commands: in the
+  `sandboxed` profile it is inside the OS sandbox (writes only in the workspace,
+  no network), because language servers run project code (build scripts, proc
+  macros, plugins); where the sandbox isn't available the call fails instead of
+  running unconfined. Under the sandbox, a server that needs the network (to
+  fetch dependencies) or a writable cache in your home directory may fail.
+- When the session ends, the server and everything it started are stopped.
+- Like any tool that isn't read-only, `diagnostics` asks before each call in
+  `suggest` mode; allow it with a rule (`tool = "diagnostics"`, `resource = "*"`,
+  `decision = "allow"`) if you trust your servers. `oxgraft doctor` shows which
+  program each server resolves to.
+
 ### Approval rules
 
 The full decision order, as a flowchart: [Safety model](concepts/safety.md).
