@@ -227,3 +227,12 @@ refused as classes rather than as files: everything under
 `/etc/passwd` as it resolves (SPEC-0006 AC153). Test:
 `persistence_locations_outside_home_are_refused`; synthetic paths, not run
 on a real WSL machine.
+
+## Review fix (iteration 329)
+
+A `finish_checklist` file chosen in the user config outside the config
+directory (say `~/notes/review.md`) wasn't protected, so a grant on its
+directory let a sandboxed command rewrite the checklist that every later
+session sends as a user message. The CLI now protects the file and its
+directory like the config directory (SPEC-0006 AC154). Test:
+`the_finish_checklist_file_and_its_directory_are_protected`.

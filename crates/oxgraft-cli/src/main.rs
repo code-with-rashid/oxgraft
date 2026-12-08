@@ -988,11 +988,13 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.verify_prompt = cfg.verify_prompt;
     config.parallel_reads = cfg.parallel_reads;
     config.writing_subagents = cfg.writing_subagents;
-    // GRAFT-0178: the user config directory is never made writable either.
     if cfg.sandbox_expansion {
-        let mut settings = oxgraft_core::sandbox_expansion::Settings::for_current_user();
-        settings.protected.extend(config::user_config_path().and_then(|p| p.parent().map(Path::to_path_buf)));
-        config.sandbox_expansion = Some(settings);
+        let user_config_dir = config::user_config_path().and_then(|p| p.parent().map(Path::to_path_buf));
+        config.sandbox_expansion = Some(expansion_settings(
+            oxgraft_core::sandbox_expansion::Settings::for_current_user(),
+            user_config_dir,
+            cfg.finish_checklist_file.as_deref(),
+        ));
     }
     // SPEC-0003 AC72: writing subagents need an OS sandbox; say so at start.
     if cfg.writing_subagents
@@ -2828,10 +2830,67 @@ mod diagnostics_gate_tests {
     }
 }
 
+/// GRAFT-0178: what sandbox expansion never makes writable beyond `base`:
+/// the user config directory, and (review fix M1, iteration 329) the
+/// configured finish-checklist file and its directory, since the checklist
+/// is sent as a user message in every later session. Its directory is left
+/// out when it is the home directory, which is never granted anyway.
+fn expansion_settings(
+    mut base: oxgraft_core::sandbox_expansion::Settings,
+    user_config_dir: Option<PathBuf>,
+    checklist: Option<&Path>,
+) -> oxgraft_core::sandbox_expansion::Settings {
+    base.protected.extend(user_config_dir);
+    if let Some(file) = checklist {
+        base.protected.push(file.to_path_buf());
+        let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        if let Some(dir) = file.parent()
+            && base.home.as_deref().is_none_or(|h| canonical(h) != canonical(dir))
+        {
+            base.protected.push(dir.to_path_buf());
+        }
+    }
+    base
+}
+
 #[cfg(test)]
 mod expansion_prompt_tests {
     use super::*;
     use oxgraft_core::sandbox_expansion::{Grant, Request};
+
+    // Review fix M1 (iteration 329, SPEC-0006 AC154): the configured
+    // finish-checklist file and its directory are protected like the config
+    // directory, so no grant can rewrite what later sessions are sent.
+    #[cfg(unix)]
+    #[test]
+    fn the_finish_checklist_file_and_its_directory_are_protected() {
+        use oxgraft_core::sandbox_expansion::{Settings, check_path};
+        let root = std::env::temp_dir().join(format!("oxgraft-checklist-protect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["home/proj", "home/notes/sub", "home/other"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("home/notes/review.md"), "- check\n").unwrap();
+        let base = || Settings { home: Some(root.join("home")), protected: Vec::new() };
+        let ws = root.join("home/proj");
+        let p = |rel: &str| root.join(rel).display().to_string();
+        let file = root.join("home/proj/../notes/review.md");
+        let s = expansion_settings(base(), Some(root.join("home/cfg")), Some(&file));
+        for rel in ["home/notes/review.md", "home/notes/new.txt", "home/notes/sub/x"] {
+            let why = check_path(&p(rel), &ws, &[], &s).unwrap_err();
+            assert!(why.contains("protected"), "{rel}: {why}");
+        }
+        assert!(check_path(&p("home/other/x"), &ws, &[], &s).is_ok());
+        // Without it configured, the notes directory may be offered.
+        let s = expansion_settings(base(), None, None);
+        assert!(check_path(&p("home/notes/new.txt"), &ws, &[], &s).is_ok());
+        // A checklist in the home directory itself protects the file only.
+        let s = expansion_settings(base(), None, Some(&root.join("home/review.md")));
+        assert!(check_path(&p("home/other/x"), &ws, &[], &s).is_ok());
+        assert_eq!(s.protected, vec![root.join("home/review.md")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     // SPEC-0006 AC135 (GRAFT-0178): the prompt names exactly the path or
     // host:port to allow, with control, bidi and invisible characters escaped.

@@ -609,3 +609,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   and every other account's home directory from `/etc/passwd`, as it
   resolves, and anything holding one (top-level ones such as `/` and
   `/nonexistent` are left to the other checks).
+- **AC154** (review fix 329, amends AC141) The configured `finish_checklist`
+  file (GRAFT-0179) and its directory are protected like the user config
+  directory: never made writable, nor anything holding them (its directory
+  is left out when it is the home directory, which is never granted).

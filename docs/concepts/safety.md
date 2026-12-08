@@ -301,7 +301,8 @@ question in an interactive session:
     `Program Files` and the drive root;
   - every directory on `PATH` and anything holding one;
   - Oxgraft's data directory (memory notes, checkpoints) and config
-    directory, wherever they are, and anything holding them;
+    directory, wherever they are, the `finish_checklist` file you chose and
+    its directory, and anything holding them;
   - paths inside the workspace (what is read-only there is protected on
     purpose) and paths that are already writable;
   - paths you can't write to yourself (root-owned, a read-only mount): the
