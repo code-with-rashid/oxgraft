@@ -272,16 +272,13 @@ impl Tool for BashOutput {
             stop_all(&mut [p]);
         }
         let state = status(p);
-        let new = {
+        let (skipped, new) = {
             let Ok(out) = p.output.lock() else { return ToolOutput::error("output buffer poisoned") };
             let skipped = out.dropped.saturating_sub(p.shown);
             let start = p.shown.saturating_sub(out.dropped).min(out.data.len());
-            let mut text = String::from_utf8_lossy(&out.data[start..]).into_owned();
-            if skipped > 0 {
-                text = format!("[… {skipped} earlier bytes dropped]\n{text}");
-            }
+            let text = String::from_utf8_lossy(&out.data[start..]).into_owned();
             p.shown = out.dropped + out.data.len();
-            text
+            (skipped, text)
         };
         let new = match &filter {
             Some(re) => {
@@ -295,7 +292,11 @@ impl Tool for BashOutput {
             }
             None => new,
         };
-        let body = if new.trim().is_empty() { "(no new output)".to_string() } else { new };
+        let mut body = if new.trim().is_empty() { "(no new output)".to_string() } else { new };
+        // After filtering, so a filter can't hide it (review fix).
+        if skipped > 0 {
+            body = format!("[… {skipped} earlier bytes dropped]\n{body}");
+        }
         ToolOutput::ok(crate::util::truncate(&format!("[{id}: {state}]\n{body}"), ctx.max_output_chars))
     }
 }
@@ -350,6 +351,36 @@ mod tests {
         let got = f.run(&BashOutput, json!({"id": id, "filter": "ERROR"}));
         assert!(got.content.contains("ERROR two") && !got.content.contains("ok one"), "{}", got.content);
         assert!(f.run(&BashOutput, json!({"id": id, "filter": "("})).is_error);
+        f.run(&BashOutput, json!({"id": id, "kill": true}));
+    }
+
+    // Review fix: a filter keeps the "earlier bytes dropped" marker.
+    #[test]
+    fn filtered_output_still_reports_dropped_bytes() {
+        if !matches!(crate::shell_kind(), crate::ShellKind::Posix(_)) {
+            return;
+        }
+        let f = Fixture::new("background-filter-dropped");
+        let cmd = "head -c 1400000 /dev/zero | tr '\\0' x; echo; echo ERROR end; sleep 30";
+        let id: u64 = f
+            .run(&crate::Bash, json!({"command": cmd, "background": true}))
+            .content
+            .split_whitespace()
+            .nth(3)
+            .unwrap()
+            .trim_end_matches(';')
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut seen = false;
+        while !seen && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let r = registry().lock().unwrap();
+            let o = r.get(&(id as u32)).unwrap().output.lock().unwrap();
+            seen = o.data.ends_with(b"ERROR end\n");
+        }
+        let got = f.run(&BashOutput, json!({"id": id, "filter": "ERROR"}));
+        assert!(got.content.contains("earlier bytes dropped]") && got.content.contains("ERROR end"), "{}", got.content);
         f.run(&BashOutput, json!({"id": id, "kill": true}));
     }
 
