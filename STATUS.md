@@ -165,6 +165,15 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
+- **Review of iterations 282–296** found 14 problems (fixes 297–310). Fixed:
+  306–310. Behaviour change: writing subagents (trial `writing_subagents`)
+  now need an OS sandbox whose writable root is the worktree, i.e. `--profile
+  sandboxed` on Linux with bubblewrap or macOS; the default profile and
+  Windows can't use them. On macOS a process that starts its own session
+  (`setsid`) can outlive a writer's command. Images are capped at 20 MiB per
+  request. In flight: shell deny-rule fixes (297–301) and sandbox/proxy
+  fixes (302–305).
+
 - **Review of iterations 265–281** found 17 problems; all are fixed
   (283–295). The sandbox now blocks host unix sockets (seccomp on Linux;
   other Linux CPUs than x86_64/aarch64/riscv64 refuse the sandbox), and the
