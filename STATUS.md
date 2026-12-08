@@ -145,12 +145,13 @@ renders them (`pnpm site:dev`) and so does GitHub.
 
 ## Known problems
 
-- **Open findings from the review of iterations 157–199** (fixes in flight in
-  PR #4, tracked in `learning/autopilot.md`): commands piped into `sh` or
-  joined with a lone `&` slip past bash deny rules; the Linux sandbox doesn't
-  stop *creating* missing `.claude/`, `.mcp.json`, `AGENTS.md`… (existing ones
-  are protected); bash spill files are unbounded; `/commit` can run a repo's
-  textconv or signing program; trust-store and lock edge cases.
+- **Leftovers from the 157–199 review fixes** (all nine findings are fixed,
+  iterations 206–214): on Linux, bubblewrap placeholders for missing protected
+  paths (an empty `AGENTS.md`, `.claude/`) are visible while a sandboxed command
+  runs and are left behind by a crash; sandboxed `git init` fails in a
+  workspace with no `.git`; filters configured only in the repo (e.g.
+  `git lfs install --local`) are skipped by Oxgraft's own `git add`. The
+  bwrap path is covered by unit tests only (no bwrap in the dev container).
 
 - Checkpoints restore removes files that became tracked after `.gitignore`
   changed; the pre-restore checkpoint keeps them recoverable.

@@ -40,13 +40,13 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Backlog: parallel read-only tool calls
 - [ ] Backlog: sandbox network egress via an allowlisting proxy (needs graft + maybe ADR)
 - [x] Independent review of iterations 146–156: 2 serious, 2 correctness, 3 minor findings; fixes in flight (iterations 157–161)
-- [x] Independent review of iterations 157–199: 4 serious, 3 correctness, 2 minor findings (fixes in flight as iterations 206–214):
+- [x] Independent review of iterations 157–199: 4 serious, 3 correctness, 2 minor findings, all fixed (iterations 206–214):
   - [x] (206) shell piped/here-string into `sh`, lone `&`, busybox/script/flock/watch/coproc bypass bash deny rules
   - [x] (207) clustered short options (`env -iu`, `xargs -0n`, `sudo -nu`) misparsed by the wrapper unwrapper
-  - [ ] (208) bash spill file beyond 8 MiB is unbounded (filled a disk)
-  - [ ] (209) git hardening misses textconv and repo-configured signing programs
-  - [ ] (210) Linux sandbox doesn't stop *creating* missing protected paths (`--ro-bind-try`); the prompt note overstates it until fixed
-  - [ ] (211) stale session-lock takeover race
+  - [x] (208) bash spill file beyond 8 MiB is unbounded (filled a disk)
+  - [x] (209) git hardening misses textconv and repo-configured signing programs
+  - [x] (210) Linux sandbox doesn't stop *creating* missing protected paths (`--ro-bind-try`); the prompt note overstates it until fixed
+  - [x] (211) stale session-lock takeover race
   - [x] (212) trust fingerprint: profile-by-path not covered, corrupt store re-trusts, worktree checked against parent
   - [x] (213) raised max_tokens can 400 and fail the run
   - [x] (214) compaction accepts a reply with a tool call as the summary
