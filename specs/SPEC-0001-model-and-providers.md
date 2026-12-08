@@ -385,3 +385,7 @@ provider-neutral conversation model and a small `Provider` trait.
   `[DEFAULT]` section are configuration errors naming the file and line. Two
   config-file sections naming the same profile (`[default]` and
   `[profile default]`) are refused as ambiguous.
+- **AC101** (review fix 357, amends AC92) The masked set of secrets read
+  from the AWS files holds up to 64 values (it held 8), far more than the
+  profiles one process reads, so a secret still in use is never dropped from
+  it by reading others.

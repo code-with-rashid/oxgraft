@@ -129,3 +129,11 @@ AC100, amends AC88, whose "as the AWS CLI reads it" is now "refusing what it
 would read differently"). Keys mixed across the two files were fixed with
 iteration 352 (AC97). Test: `parsing_matches_botocore`; `parses_the_aws_file_format`
 and `comments_and_malformed_files` updated.
+
+## Review fix (iteration 357)
+
+The process-wide set of file secrets kept only the last 8, and the Bedrock
+tests read more than that in parallel, so the masking assertion in
+`a_named_profile_and_the_config_profile_form` could flake (and a long
+session reading many profiles could stop masking an older one still in use).
+The bound is now 64 (SPEC-0001 AC101). Test: `file_secrets_outlast_other_profiles`.

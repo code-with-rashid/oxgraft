@@ -114,7 +114,12 @@ oxgraft run --model vertex/claude-sonnet-4-5@20250929 "…"
   an error rather than trying another identity. Activate a service account in
   gcloud (`gcloud auth activate-service-account`) and unset the variable, or
   pass a token in `GOOGLE_OAUTH_ACCESS_TOKEN`. A well-known file of another
-  type is skipped and gcloud is used.
+  type, or one that is malformed, is skipped and gcloud is used.
+- A well-known application-default credentials file wins over gcloud's
+  logged-in account: a stale file left by
+  `gcloud auth application-default login` for another account makes Oxgraft
+  act as that account. Run `gcloud auth application-default revoke` (or
+  login again) when you switch accounts.
 - The project is `ANTHROPIC_VERTEX_PROJECT_ID` (or `GOOGLE_CLOUD_PROJECT`);
   the region `CLOUD_ML_REGION` is required. A proxy or private endpoint goes
   in `ANTHROPIC_VERTEX_BASE_URL`.

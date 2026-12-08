@@ -89,6 +89,10 @@ const PROCESS_SETTING: (&str, &str) = ("credential_process", "an external creden
 /// Secrets read from the shared AWS files, so tool output can mask them like
 /// the same keys in the environment (GRAFT-0145, GRAFT-0186).
 static FILE_SECRETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// A bound on the set, far above the profiles one process reads (each
+/// `/model` switch reads one), so a secret still in use is never dropped
+/// (review fix 357; it was 8, which the tests' parallel reads overran).
+const MAX_FILE_SECRETS: usize = 64;
 
 /// The secret access keys and session tokens this process read from the
 /// shared AWS files (not from the environment).
@@ -101,7 +105,7 @@ fn remember_secret(value: &str) {
         && !secrets.iter().any(|s| s == value)
     {
         secrets.push(value.to_string());
-        let excess = secrets.len().saturating_sub(8);
+        let excess = secrets.len().saturating_sub(MAX_FILE_SECRETS);
         secrets.drain(..excess);
     }
 }
@@ -738,6 +742,19 @@ mod tests {
         // The environment's region wins over the profile's.
         let home = home.set("AWS_REGION", "ap-south-1");
         assert_eq!(home.keys().3, "ap-south-1");
+    }
+
+    // Review fix 357, SPEC-0001 AC101: a secret read from the files stays
+    // masked while other profiles are read in the same process (the tests
+    // here read a dozen in parallel), so the masking assertions can't flake.
+    #[test]
+    fn file_secrets_outlast_other_profiles() {
+        remember_secret("keptFileSecret357");
+        for i in 0..20 {
+            remember_secret(&format!("otherFileSecret357-{i}"));
+        }
+        assert!(file_secrets().contains(&"keptFileSecret357".to_string()));
+        assert!(file_secrets().len() <= MAX_FILE_SECRETS);
     }
 
     // GRAFT-0186, SPEC-0001 AC87: AWS_PROFILE picks a profile; the config file

@@ -121,3 +121,10 @@ A token endpoint answering a huge `expires_in` (`u64::MAX`) panicked the
 provider (`Instant + Duration` overflow). `expires_in` is now capped at an
 hour, what Google issues for user credentials, and the cache deadline uses
 `checked_add` (SPEC-0001 AC99). Test: `vertex_adc_huge_expiry_is_capped`.
+
+## Review fix (iteration 357)
+
+Docs only: docs/usage.md now says a well-known ADC file wins over gcloud's
+logged-in account (a stale file for another account means acting as that
+account; revoke or log in again when switching) and that a malformed
+well-known file is skipped.
