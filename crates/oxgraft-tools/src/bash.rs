@@ -691,6 +691,7 @@ mod tests {
 
     /// Run without moving a timed-out command to the background, as when
     /// the registry is full or the command is sandboxed.
+    #[cfg(unix)]
     fn run_killing(f: &Fixture, input: Value) -> ToolOutput {
         let ctx = ToolContext {
             workspace: &f.dir,
