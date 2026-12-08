@@ -44,6 +44,16 @@ would keep both in step.
   can reach other sites served there (TLS SNI and `Host` are the client's).
   That is inherent to a host allowlist; plain HTTP is relayed one request per
   connection so it doesn't add the same hole.
+- Review fix C3 of iterations 282-296: a request head with a bare LF (or CR,
+  another control character, a folded or malformed header line) is refused,
+  since a server that splits lines on LF would otherwise see a second request
+  behind the proxy's `Connection: close`. And `CONNECT` goes to port 443
+  unless an entry names the port (`host:8443`): a tunnel carries whatever the
+  client sends, so `CONNECT allowed:80` carried pipelined plaintext requests
+  for other hosts at that address. Restricting tunnels to listed ports was
+  chosen over documenting the hole: package registries use 443, and an entry
+  can name another TLS port explicitly. A listed non-TLS port reopens the
+  hole for that host, which the docs say.
 - Private addresses (RFC 1918, ULA, CGNAT) are reachable through a listed
   name, on purpose (company registries). Loopback, link-local, metadata,
   multicast and broadcast addresses are not, also in IPv6 forms (NAT64, 6to4,

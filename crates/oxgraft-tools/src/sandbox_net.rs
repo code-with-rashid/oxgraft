@@ -73,13 +73,27 @@ fn is_metadata_name(name: &str) -> bool {
     matches!(name, "metadata.google.internal" | "metadata" | "instance-data")
 }
 
+/// The port `CONNECT` tunnels may reach on a listed host without naming it.
+const TLS_PORT: u16 = 443;
+
 /// Check one `sandbox_network` entry and return it normalized (lowercase, no
 /// trailing dot). An entry is a host name (`crates.io`) or `*.` and a host name
-/// (`*.npmjs.org`, any subdomain but not the name itself). No URLs, ports, IP
-/// addresses, other wildcards, `localhost` or metadata hosts.
+/// (`*.npmjs.org`, any subdomain but not the name itself), optionally with a
+/// port (`registry.corp:8443`) that `CONNECT` tunnels may also reach (review
+/// fix C3 of iterations 282-296: otherwise only 443). No URLs, IP addresses,
+/// other wildcards, `localhost` or metadata hosts.
 pub fn normalize_entry(entry: &str) -> Result<String, String> {
-    let e = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+    let e = entry.trim().to_ascii_lowercase();
     let bad = |why: &str| Err(format!("invalid `{CONFIG_KEY}` entry {entry:?}: {why}"));
+    let (e, port) = match e.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') && !h.starts_with('[') && p.chars().all(|c| c.is_ascii_digit()) => {
+            match p.parse::<u16>() {
+                Ok(n) if n > 0 => (h.trim_end_matches('.').to_string(), Some(n)),
+                _ => return bad("the port must be a number from 1 to 65535"),
+            }
+        }
+        _ => (e.trim_end_matches('.').to_string(), None),
+    };
     let name = e.strip_prefix("*.").unwrap_or(&e);
     if name.is_empty() {
         return bad("empty host name");
@@ -95,7 +109,7 @@ pub fn normalize_entry(entry: &str) -> Result<String, String> {
         return bad("IP addresses can't be allowed; list host names");
     }
     if name.contains(':') {
-        return bad("no ports: a listed host may be reached on any port");
+        return bad("give a host name, optionally with one `:port`");
     }
     if name.contains('*') {
         return bad("`*` is only allowed as a leading `*.`");
@@ -119,7 +133,18 @@ pub fn normalize_entry(entry: &str) -> Result<String, String> {
     if name == "localhost" || name.ends_with(".localhost") {
         return bad("the host's own services can't be allowed");
     }
-    Ok(e)
+    Ok(match port {
+        Some(p) => format!("{e}:{p}"),
+        None => e,
+    })
+}
+
+/// An entry's host pattern and its port, if it names one.
+fn split_entry(entry: &str) -> (&str, Option<u16>) {
+    match entry.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().ok()),
+        None => (entry, None),
+    }
 }
 
 /// The hosts sandboxed commands may reach.
@@ -148,12 +173,32 @@ impl Allowlist {
     }
 
     /// Exact names match themselves; `*.example.com` matches any name ending in
-    /// `.example.com` (not `example.com` itself, nor `badexample.com`).
+    /// `.example.com` (not `example.com` itself, nor `badexample.com`). An
+    /// entry's port doesn't matter here: plain HTTP goes to a listed host on any
+    /// port, one request per connection.
     pub fn allows(&self, host: &str) -> bool {
+        self.matching(host).next().is_some()
+    }
+
+    /// Whether a `CONNECT` tunnel may go to `host` at `port`: 443 on any listed
+    /// host, another port only where an entry for the host names it (review fix
+    /// C3 of iterations 282-296). A tunnel carries whatever the client sends,
+    /// so one to a plain-HTTP port could carry requests naming other hosts
+    /// served there.
+    pub fn tunnels(&self, host: &str, port: u16) -> bool {
+        self.matching(host).any(|p| port == TLS_PORT || p == Some(port))
+    }
+
+    /// The ports (`None`: none named) of the entries matching `host`.
+    fn matching<'a>(&'a self, host: &str) -> impl Iterator<Item = Option<u16>> + 'a {
         let h = host.trim_end_matches('.').to_ascii_lowercase();
-        self.entries.iter().any(|e| match e.strip_prefix("*.") {
-            Some(suffix) => h.ends_with(&format!(".{suffix}")),
-            None => *e == h,
+        self.entries.iter().filter_map(move |e| {
+            let (pattern, port) = split_entry(e);
+            let hit = match pattern.strip_prefix("*.") {
+                Some(suffix) => h.ends_with(&format!(".{suffix}")),
+                None => pattern == h,
+            };
+            hit.then_some(port)
         })
     }
 }
@@ -331,6 +376,35 @@ fn read_head(c: &mut dyn Conn, within: Duration) -> io::Result<(Vec<u8>, Vec<u8>
             return Err(io::Error::new(io::ErrorKind::InvalidData, "request head too large"));
         }
     }
+}
+
+/// Refuse a request head that a server could read differently from the proxy
+/// (review fix C3 of iterations 282-296): lines end in CRLF only (a bare LF
+/// is a line end to many servers, so it could carry a second request past
+/// the `Connection: close` the proxy adds), no other control characters
+/// (tabs only inside header values), no folded header lines, and every
+/// header line is `name: value` with a token for a name.
+fn check_head(head: &str) -> Result<(), Refusal> {
+    let mut lines = head.split("\r\n");
+    let request = lines.next().unwrap_or_default();
+    let control = |l: &str, tab_ok: bool| l.chars().any(|c| c.is_ascii_control() && !(tab_ok && c == '\t'));
+    if control(request, false) {
+        return Err(Refusal::new(400, "control characters (bare CR or LF, tabs) in the request line"));
+    }
+    let tchar = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+    for line in lines.filter(|l| !l.is_empty()) {
+        if control(line, true) {
+            return Err(Refusal::new(400, "control characters (a bare CR or LF) in a header line"));
+        }
+        if line.starts_with([' ', '\t']) {
+            return Err(Refusal::new(400, "folded header lines are not accepted"));
+        }
+        match line.split_once(':') {
+            Some((name, _)) if !name.is_empty() && name.chars().all(tchar) => {}
+            _ => return Err(Refusal::new(400, "malformed header line")),
+        }
+    }
+    Ok(())
 }
 
 /// Why a request was not relayed.
@@ -666,6 +740,7 @@ impl Proxy {
     /// Decide on a request head.
     fn plan(&self, head: &[u8]) -> Result<Plan, Refusal> {
         let head = std::str::from_utf8(head).map_err(|_| Refusal::new(400, "the request head is not valid UTF-8"))?;
+        check_head(head)?;
         let mut lines = head.split("\r\n");
         let request = lines.next().unwrap_or_default();
         let parts: Vec<&str> = request.split(' ').collect();
@@ -682,6 +757,17 @@ impl Proxy {
                 .ok_or_else(|| Refusal::new(400, format!("CONNECT needs host:port, got `{target}`")))?;
             let parsed = url::Host::parse(host).map_err(|_| Refusal::new(400, format!("invalid host `{host}`")))?;
             let host = self.check_host(parsed)?;
+            if !self.allow.tunnels(&host, port) {
+                return Err(Refusal {
+                    status: 403,
+                    message: format!(
+                        "the sandbox proxy opens tunnels (CONNECT) to port {TLS_PORT} only: a tunnel to `{host}:{port}` \
+                         could carry plain-HTTP requests for other sites served there. Use http:// URLs for plain \
+                         HTTP, or list `{host}:{port}` in `{CONFIG_KEY}` to allow that port."
+                    ),
+                    denied: Some(format!("{host}:{port}")),
+                });
+            }
             return Ok(Plan::Tunnel(self.connect(&host, port)?));
         }
         let url = url::Url::parse(target).map_err(|_| {
@@ -717,7 +803,13 @@ impl Proxy {
                 ));
             }
             if name == "content-length" {
-                let n = value.trim().parse::<u64>().map_err(|_| Refusal::new(400, "invalid Content-Length"))?;
+                let v = value.trim_matches([' ', '\t']);
+                let digits = !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+                let n = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|_| digits)
+                    .ok_or_else(|| Refusal::new(400, "invalid Content-Length"))?;
                 if body.is_some_and(|b| b != n) {
                     return Err(Refusal::new(400, "conflicting Content-Length headers"));
                 }
@@ -1211,7 +1303,11 @@ mod tests {
             "*.",
             "https://crates.io",
             "crates.io/api",
-            "crates.io:443",
+            "crates.io:0",
+            "crates.io:65536",
+            "crates.io:",
+            "crates.io:x",
+            "*:443",
             "127.0.0.1",
             "10.0.0.1",
             "[::1]",
@@ -1223,6 +1319,8 @@ mod tests {
             "a..b",
             "-x.com",
             "x y.com",
+            "127.0.0.1:443",
+            "localhost:8080",
         ] {
             assert!(normalize_entry(bad).is_err(), "{bad:?} should be refused");
         }
@@ -1428,6 +1526,65 @@ mod tests {
         // Chunked bodies can't be delimited without parsing them: refused.
         let chunked = ask(&s, "POST http://allowed.test/c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
         assert!(chunked.starts_with("HTTP/1.1 501"), "{chunked}");
+    }
+
+    // SPEC-0006 AC120 (review fix C3 of iterations 282-296): a head a server
+    // could split differently from the proxy is refused, so no second request
+    // rides behind the first one's `Connection: close`.
+    #[test]
+    fn malformed_heads_are_refused() {
+        let (up, seen) = keep_alive_upstream();
+        let p = test_proxy(&["allowed.test"], up, true);
+        let s = p.listen().unwrap();
+        for req in [
+            // The probe of the review: a bare LF ends the first request early.
+            "GET http://allowed.test/ HTTP/1.1\r\nX: y\n\nGET /secret HTTP/1.1\nHost: other.internal\r\n\r\n",
+            "GET http://allowed.test/ HTTP/1.1\r\nX: y\rGET /s HTTP/1.1\r\n\r\n",
+            "GET http://allowed.test/\nHost: x HTTP/1.1\r\n\r\n",
+            "GET http://allowed.test/\tx HTTP/1.1\r\n\r\n",
+            "GET http://allowed.test/ HTTP/1.1\r\nX: y\r\n z\r\n\r\n",
+            "GET http://allowed.test/ HTTP/1.1\r\nX: y\r\n\tz\r\n\r\n",
+            "GET http://allowed.test/ HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n",
+            "GET http://allowed.test/ HTTP/1.1\r\nno colon here\r\n\r\n",
+            "GET http://allowed.test/ HTTP/1.1\r\nX: a\u{0}b\r\n\r\n",
+            "POST http://allowed.test/ HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello",
+            "CONNECT allowed.test:443 HTTP/1.1\r\nX: y\n\r\n\r\n",
+        ] {
+            let out = ask(&s, req);
+            assert!(out.starts_with("HTTP/1.1 400"), "{req:?}: {out}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        // Tabs inside a header value are fine.
+        let ok = ask(&s, "GET http://allowed.test/ok HTTP/1.1\r\nX: a\tb\r\n\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    }
+
+    // SPEC-0006 AC121 (review fix C3 of iterations 282-296): tunnels go to 443,
+    // or to a port an entry names; a tunnel to a plain-HTTP port would carry
+    // requests naming any host served there.
+    #[test]
+    fn connect_goes_to_443_or_a_listed_port() {
+        let a = Allowlist::new(&hosts(&["allowed.test", "*.corp.test:8443", "Plain.Test:80"])).unwrap();
+        assert_eq!(a.entries(), ["allowed.test", "*.corp.test:8443", "plain.test:80"]);
+        assert!(a.allows("allowed.test") && a.allows("r.corp.test") && a.allows("plain.test"));
+        assert!(!a.allows("corp.test"));
+        assert!(a.tunnels("allowed.test", 443) && !a.tunnels("allowed.test", 80) && !a.tunnels("allowed.test", 8443));
+        assert!(a.tunnels("r.corp.test", 8443) && a.tunnels("r.corp.test", 443) && !a.tunnels("r.corp.test", 80));
+        assert!(a.tunnels("plain.test", 80) && !a.tunnels("other.test", 443));
+        let (up, seen) = keep_alive_upstream();
+        let p = test_proxy(&["allowed.test", "plain.test:80"], up, true);
+        let s = p.listen().unwrap();
+        // The probe of the review: two plaintext requests for other hosts through `CONNECT :80`.
+        let out = ask(
+            &s,
+            "CONNECT allowed.test:80 HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\nHost: other.internal\r\n\r\n\
+             GET /2 HTTP/1.1\r\nHost: third.internal\r\n\r\n",
+        );
+        assert!(out.starts_with("HTTP/1.1 403") && out.contains("`allowed.test:80`"), "{out}");
+        assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+        assert_eq!(s.take_denied(), ["allowed.test:80"]);
+        let out = ask(&s, "CONNECT plain.test:80 HTTP/1.1\r\n\r\nGET /listed HTTP/1.1\r\nHost: plain.test\r\n\r\n");
+        assert!(out.starts_with("HTTP/1.1 200 Connection established"), "{out}");
     }
 
     // SPEC-0006 AC103 (review fix C3): a proxy serves a bounded number of

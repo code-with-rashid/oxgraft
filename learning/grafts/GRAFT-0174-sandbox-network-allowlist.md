@@ -164,3 +164,17 @@ private ranges stay reachable on purpose (said in AC105 and ADR 0013).
 Non-ASCII entries ask for punycode. URL credentials get 400 instead of being
 dropped silently, and the request path and query are forwarded byte for byte.
 SPEC-0006 AC105; test `embedded_addresses_idn_credentials_and_paths`.
+
+## Review fix (iteration 302)
+
+AC101 was bypassable two ways (review C3 of iterations 282-296): a header
+line with a bare LF was forwarded verbatim, so a server that splits lines on
+LF saw a second request (for another `Host`) ahead of the proxy's
+`Connection: close`; and `CONNECT allowed:80` tunnelled pipelined plaintext
+requests naming other hosts. The proxy now refuses with 400 a head with bare
+LF or CR, other control characters, folded or malformed header lines, or a
+non-digit `Content-Length`; `CONNECT` goes to port 443 unless an entry names
+the port (`host:8443`, now accepted in `sandbox_network`), otherwise 403 and
+`host:port` is reported as refused. AC101 now says what is guaranteed.
+SPEC-0006 AC101, AC120, AC121; tests `malformed_heads_are_refused`,
+`connect_goes_to_443_or_a_listed_port` (both failed first).

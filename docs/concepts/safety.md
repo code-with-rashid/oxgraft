@@ -180,7 +180,9 @@ sandbox_network = ["crates.io", "static.crates.io", "index.crates.io", "*.npmjs.
 ```
 
 An entry is a host name, or `*.` and a host name for its subdomains
-(`*.npmjs.org` covers `registry.npmjs.org`, not `npmjs.org`). URLs, ports, IP
+(`*.npmjs.org` covers `registry.npmjs.org`, not `npmjs.org`). HTTPS
+(`CONNECT`) goes to port 443 only, unless an entry names another port
+(`registry.corp:8443`); plain `http://` URLs may use any port. URLs, IP
 addresses, `localhost` and cloud metadata names are refused when the config is
 read.
 
@@ -192,7 +194,11 @@ inherited from your environment that some tools prefer (`npm_config_*proxy`,
 `-Dhttps.proxyHost` in `JAVA_TOOL_OPTIONS`, …) are removed or replaced, so
 they can't bypass it. `GOPROXY` is a module mirror, not a proxy, and stays.
 The proxy relays `CONNECT` (HTTPS) and plain-HTTP requests to listed hosts
-only, one plain-HTTP request per connection. It resolves names itself and
+only, one plain-HTTP request per connection, and refuses request heads that a
+server could read differently (bare LF line ends, control characters, folded
+headers), so no second request can be smuggled behind the first. A tunnel to
+a port other than 443 needs that port in the entry, because a tunnel to a
+plain-HTTP port could carry requests for any site behind it. It resolves names itself and
 refuses IP literals and any name that resolves to loopback, link-local or
 metadata addresses (also in their IPv6 forms such as NAT64), so a listed name
 can't be pointed at your machine's own services. Private addresses (for

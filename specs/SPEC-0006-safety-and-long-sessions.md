@@ -276,7 +276,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   gains `allowed_hosts`); unconfined runs and the strategy id are unchanged.
 - **AC81** An entry is a host name or `*.` plus a host name (subdomains only,
   not the name itself, not lookalikes); case and a trailing dot are ignored.
-  URLs, ports, IP addresses, other wildcards, `localhost` and cloud metadata
+  An entry may end in `:port`, which only adds that port for `CONNECT`
+  (AC121). URLs, IP addresses, other wildcards, `localhost` and cloud metadata
   names are a config error.
 - **AC82** With a non-empty list, sandboxed commands get `HTTP_PROXY`,
   `HTTPS_PROXY`, `ALL_PROXY` (and lowercase) pointing at Oxgraft's proxy and
@@ -399,12 +400,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   allows no unix sockets (no mDNSResponder lookups either). The sandbox note in
   the system prompt says so.
 - **AC101** The proxy relays one plain-HTTP request per connection: the
-  rewritten head and exactly `Content-Length` body bytes, then only the
-  answer; nothing the client sends after it reaches the upstream, so a second
-  request can't name another `Host` at the same address. A request with
-  `Transfer-Encoding` gets `501`. (A `CONNECT` tunnel to a listed host can
-  still reach other sites on the same CDN through TLS SNI; that is inherent to
-  a host allowlist.)
+  rewritten head (AC120) and exactly `Content-Length` body bytes, then only
+  the answer; nothing the client sends after it reaches the upstream, so a
+  second plain-HTTP request can't name another `Host` at the same address. A
+  request with `Transfer-Encoding` gets `501`. A `CONNECT` tunnel carries
+  whatever the client sends: through one to a listed host on a shared CDN or
+  virtual-hosting front, TLS SNI (or plain HTTP, at a port listed with
+  `host:port`) can still name other sites served there; that is inherent to a
+  host allowlist, and AC121 keeps tunnels to TLS ports by default.
 - **AC102** In a proxied command, inherited proxy settings that tools prefer
   over `HTTPS_PROXY` are removed (names ending in `_proxy`, `-proxy` or
   `noproxy`, `CLOUDSDK_PROXY_*`, `GIT_PROXY_COMMAND`; not `GOPROXY` or
@@ -433,3 +436,16 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   commands are refused with a message saying so.
 - **AC107** The proxy creates no files: nothing of it is left in the temp
   directory after a session.
+- **AC120** The proxy refuses with `400`, before connecting anywhere, a
+  request head that a server could split differently from it: a line ending
+  other than CRLF (a bare LF or CR), any other control character (a tab only
+  inside a header value), a folded header line (starting with a space or
+  tab), a header line that isn't `name: value` with a token name (no space
+  before the colon), or a `Content-Length` that isn't plain digits. So no
+  second request can follow the first in the bytes the upstream gets.
+- **AC121** `CONNECT` goes to port 443 of a listed host; another port only
+  when an entry names it (`registry.corp:8443`, `*.corp.example:8443`).
+  Otherwise the tunnel gets `403` naming `host:port` and the config key, and
+  `host:port` is reported as refused, since a tunnel to a plain-HTTP port
+  (`CONNECT allowed:80`) would carry requests naming any host served there.
+  Plain `http://` requests go to a listed host on any port (AC101).

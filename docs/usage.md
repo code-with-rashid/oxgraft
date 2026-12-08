@@ -164,7 +164,8 @@ diagnostics_after_edit = false # trial: after edit/write, append the file's erro
 diagnostics_after_edit_ms = 2000  # how long an edit waits for them (100-10000)
 sandbox_network = []           # hosts sandboxed commands may reach over HTTP(S) through Oxgraft's proxy, e.g.
                                # ["crates.io", "static.crates.io", "index.crates.io", "*.npmjs.org"]; exact names or
-                               # "*." + name (subdomains only); empty = no network in the sandbox. User config, or a
+                               # "*." + name (subdomains only), optionally ":port" for HTTPS on a port other than 443;
+                               # empty = no network in the sandbox. User config, or a
                                # trusted workspace (adds to yours); see "The OS sandbox" in Safety
 writing_subagents = false      # trial: `task` may start subagents that edit and run commands in their own git worktree; needs an OS sandbox profile, e.g. `sandboxed` (see docs/concepts/subagents.md)
 
