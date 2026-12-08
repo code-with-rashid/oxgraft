@@ -232,7 +232,7 @@ pub(crate) fn retry_after_ms(value: &str, now: u64) -> Option<u64> {
         return secs.is_finite().then(|| (secs.max(0.0) * 1000.0) as u64);
     }
     let at = http_date_secs(value)?;
-    Some(at.saturating_sub(now) * 1000)
+    Some(at.saturating_sub(now).saturating_mul(1000))
 }
 
 /// Parse an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) to Unix seconds.
@@ -246,7 +246,14 @@ fn http_date_secs(value: &str) -> Option<u64> {
     let year: u64 = parts.next()?.parse().ok()?;
     let mut hms = parts.next()?.split(':').map(|n| n.parse::<u64>().ok());
     let (h, m, sec) = (hms.next()??, hms.next()??, hms.next()??);
-    if parts.next()? != "GMT" || !(1..=31).contains(&day) || h > 23 || m > 59 || sec > 60 || year < 1970 {
+    // RFC 9110 dates have four-digit years; a larger one would overflow below (M5 review fix).
+    if parts.next()? != "GMT"
+        || !(1..=31).contains(&day)
+        || h > 23
+        || m > 59
+        || sec > 60
+        || !(1970..=9999).contains(&year)
+    {
         return None;
     }
     // Days from civil date (Howard Hinnant's algorithm), year >= 1970.
@@ -255,8 +262,8 @@ fn http_date_secs(value: &str) -> Option<u64> {
     let yoe = y - era * 400;
     let doy = (153 * mo + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + h * 3600 + m * 60 + sec)
+    let days = (era * 146_097 + doe).checked_sub(719_468)?;
+    days.checked_mul(86_400)?.checked_add(h * 3600 + m * 60 + sec)
 }
 
 pub(crate) fn classify(status: u16) -> ErrorKind {
@@ -359,6 +366,17 @@ mod tests {
         assert_eq!(super::retry_after_ms("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_999), Some(0), "past dates wait 0");
         assert_eq!(super::retry_after_ms("soon", 0), None);
         assert_eq!(super::retry_after_ms("Sun, 06 Nov 1994 25:49:37 GMT", 0), None);
+    }
+
+    // M5 review fix (iteration 237): a huge year is rejected instead of
+    // overflowing (a debug build panicked; release wrapped to a nonsense wait).
+    #[test]
+    fn retry_after_with_a_huge_year_is_rejected() {
+        assert_eq!(super::http_date_secs("Fri, 31 Dec 9999 23:59:59 GMT"), Some(253_402_300_799));
+        assert_eq!(super::http_date_secs("Sun, 06 Nov 10000 08:49:37 GMT"), None);
+        assert_eq!(super::retry_after_ms("Sun, 06 Nov 600000000000 08:49:37 GMT", 0), None);
+        assert_eq!(super::retry_after_ms("Sun, 06 Nov 18446744073709551615 08:49:37 GMT", 0), None);
+        assert_eq!(super::retry_after_ms("Sun, 06 Nov 1969 08:49:37 GMT", 0), None);
     }
 
     // GRAFT-0156: quota and billing errors are recognised; DashScope-style
