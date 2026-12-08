@@ -20,6 +20,10 @@ const STREAM_BUDGET: usize = 8 << 20;
 /// Most bytes of one stream saved to its file (review fix): `yes` would
 /// otherwise fill the disk. Past it the stream is still drained and counted.
 const SPILL_CAP: u64 = 256 << 20;
+/// Bytes being written to stream copies by all commands of this process
+/// together, bounded by `util::SAVED_OUTPUTS_CAP` (review C4): twenty noisy
+/// background commands can't each write `SPILL_CAP` per stream.
+static LIVE_SPILL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How long to wait for the pipes once the shell has exited: a child it left
 /// running may hold them open.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
@@ -234,8 +238,10 @@ impl Bash {
             if let Some(mut pipe) = pipe {
                 let done = done_tx.clone();
                 let workspace = ctx.workspace.to_path_buf();
+                // `--ephemeral` writes nothing (ADR 0011): the output is only truncated.
+                let save = ctx.save_outputs;
                 std::thread::spawn(move || {
-                    let spill = || new_output_file(&workspace, &format!("-{name}"));
+                    let spill = || if save { new_output_file(&workspace, &format!("-{name}")) } else { None };
                     let mut buf = [0u8; 64 * 1024];
                     loop {
                         let n = match pipe.read(&mut buf) {
@@ -340,8 +346,9 @@ impl Bash {
             out.push_str(hint);
         }
         let mut out = if out.chars().count() > ctx.max_output_chars {
-            // Keep the whole output where the model can read or grep it (GRAFT-0060).
-            let saved = save_full_output(ctx.workspace, &out);
+            // Keep the whole output where the model can read or grep it (GRAFT-0060),
+            // unless the run is `--ephemeral` (ADR 0011).
+            let saved = if ctx.save_outputs { save_full_output(ctx.workspace, &out) } else { None };
             let mut short = truncate(&out, ctx.max_output_chars);
             if let Some(rel) = saved {
                 short.push_str(&format!("\n[full output saved to {rel}; use `read` or `grep` on it]\n"));
@@ -440,6 +447,19 @@ enum Spill {
     Failed,
 }
 
+impl Drop for Capture {
+    /// The stream ended (or its command was forgotten): give its bytes back to
+    /// the process-wide budget, close the copy, and apply the byte cap to the
+    /// saved outputs again now that it may be deleted (review C4).
+    fn drop(&mut self) {
+        LIVE_SPILL.fetch_sub(self.spill_written, std::sync::atomic::Ordering::AcqRel);
+        if let Spill::File(file, path, _) = std::mem::replace(&mut self.spill, Spill::Failed) {
+            drop(file);
+            crate::util::prune_saved_outputs(&path);
+        }
+    }
+}
+
 impl Capture {
     fn new(budget: usize) -> Self {
         Self::with_spill_cap(budget, SPILL_CAP)
@@ -491,9 +511,11 @@ impl Capture {
 
     fn spill_bytes(&mut self, bytes: &[u8], open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
         let (cap, written, dropped) = (self.spill_cap, &mut self.spill_written, &mut self.spill_dropped);
-        // Write what fits under the cap; count the rest.
+        // Write what fits under this stream's cap and the process-wide budget
+        // (review C4); count the rest.
         let mut write = |file: &mut std::fs::File, part: &[u8]| {
-            let room = cap.saturating_sub(*written).min(part.len() as u64) as usize;
+            let want = cap.saturating_sub(*written).min(part.len() as u64);
+            let room = crate::util::reserve_spill(&LIVE_SPILL, crate::util::SAVED_OUTPUTS_CAP, want) as usize;
             *dropped += (part.len() - room) as u64;
             *written += room as u64;
             room == 0 || file.write_all(&part[..room]).is_ok()
@@ -719,6 +741,43 @@ mod tests {
             assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
             let _ = std::fs::remove_dir_all(&elsewhere);
         }
+    }
+
+    // Review C4, SPEC-0002 AC50 (ADR 0011): `--ephemeral` makes bash write nothing
+    // either: neither the cut output nor a stream copy is saved.
+    #[test]
+    fn ephemeral_bash_writes_no_output_files() {
+        if !matches!(shell_kind(), ShellKind::Posix(_)) {
+            return;
+        }
+        let f = Fixture::new("bash-ephemeral");
+        let ctx = ToolContext {
+            workspace: &f.dir,
+            edit_format: &oxgraft_strategies::edit::SearchReplace,
+            sandbox: &oxgraft_strategies::sandbox::NoSandbox,
+            snapshots: &f.snapshots,
+            max_output_chars: 2_000,
+            cancel: &f.cancel,
+            save_outputs: false,
+        };
+        // Past the in-memory budget, so a stream copy would be started.
+        let size = STREAM_BUDGET + 100_000;
+        let out = Bash.run_with(&json!({"command": format!("yes | head -c {size}")}), &ctx, false);
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("truncated") && !out.content.contains("saved to"), "{}", out.content);
+        assert!(!f.dir.join(".oxgraft").exists());
+    }
+
+    // Review C4, SPEC-0002 AC50: stream copies of all commands together share one
+    // budget; a stream gets only what is left of it.
+    #[test]
+    fn live_stream_copies_share_one_budget() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let live = AtomicU64::new(0);
+        assert_eq!(crate::util::reserve_spill(&live, 100, 60), 60);
+        assert_eq!(crate::util::reserve_spill(&live, 100, 60), 40, "only what is left");
+        assert_eq!(crate::util::reserve_spill(&live, 100, 1), 0);
+        assert_eq!(live.load(Ordering::Acquire), 100);
     }
 
     // GRAFT-0094

@@ -50,6 +50,9 @@ session, which tools never see.
 - `bash` keeps its own spill (GRAFT-0060, GRAFT-0129) unchanged, including
   writing in `--ephemeral` runs; making it honour `save_outputs` is a separate
   change because its streaming capture writes while the command runs.
+  (Done later, as the fix for review C4: `bash` now honours `save_outputs` and
+  writes nothing in `--ephemeral` runs. Saved outputs are also capped at 512 MiB
+  in total, and files still being written are never pruned. See SPEC-0002 AC50.)
 - Saved files hold the raw output. Known secret values are masked by core in
   what the model sees (GRAFT-0145), and again when a saved file is read back,
   but not on disk — the same as `bash` logs today.

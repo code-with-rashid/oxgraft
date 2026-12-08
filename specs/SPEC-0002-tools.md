@@ -145,3 +145,10 @@ tools beat many overlapping ones) that is safe by default.
   if the sandbox can't be applied it is not started. Dropping the tool stops the
   server and everything it started (its process group on Unix, `taskkill /T` on
   Windows) and reaps it.
+- **AC50** Saved outputs in `.oxgraft/outputs/` use at most 512 MiB together
+  once written: beyond it the oldest are deleted, as are all but the 20 newest
+  of each kind. Copies that `bash` streams while commands run share one 512
+  MiB budget per process; past it, bytes are only counted. A file still open
+  for writing (for example a background command's stream copy), in this or
+  another Oxgraft process, is never deleted. `--ephemeral` runs make `bash`
+  write no output files either.

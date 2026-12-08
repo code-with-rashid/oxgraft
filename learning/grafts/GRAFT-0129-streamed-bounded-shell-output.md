@@ -68,6 +68,23 @@ the background at its timeout (GRAFT-0141) keeps writing that copy, under the
 same cap; commands started with `background: true` never write to disk (their
 in-memory buffer was already capped at ~1.25 MB).
 
+Review fix (iteration 230, review C4): the 256 MiB limit applied to each
+stream, and 20 `bash-*.log` files were kept, so about 5 GiB could stay on
+disk. Pruning could also unlink the copy that a background command was still
+writing. Now the stream copies of all commands in a process share one
+512 MiB budget (`reserve_spill`), and bytes past it are only counted. Saved
+outputs of every kind together are pruned, oldest first, to 512 MiB once
+written, both when a file is created and when a stream copy is finished.
+A file still open for writing is never pruned. On Unix it holds an exclusive
+`flock`, and the pruner skips any file whose lock it can't take, so other
+Oxgraft processes' files are protected too. On Windows, a file that another
+handle can read or write can't be opened with delete-only sharing. Its size
+still counts toward the cap. `bash` now honours `--ephemeral` (ADR 0011 gap):
+no stream copy and no cut-output file are written. Bound: under 512 MiB at
+rest and under 1 GiB per process while commands run. Tests:
+`saved_outputs_are_capped_in_bytes_and_files_in_use_are_kept`,
+`live_stream_copies_share_one_budget`, `ephemeral_bash_writes_no_output_files`.
+
 ## Decision
 
 Pending maintainer review.

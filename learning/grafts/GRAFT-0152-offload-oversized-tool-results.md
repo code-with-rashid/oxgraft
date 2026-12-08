@@ -57,6 +57,13 @@ does not depend on tools. SPEC-0002 AC26. Tests:
 (oxgraft-tools) and `oversized_tool_results_are_saved_unless_ephemeral` (e2e,
 main session and subagent).
 
+Review fix (iteration 230, review C4): saved outputs of every kind
+(`<stamp>-<tool>.txt` and `bash-*.log`) now share one 512 MiB total cap. Above
+it the oldest files are deleted, but never a file that is still open for
+writing (in this process or another one). The limit of 20 per kind is
+unchanged. `bash` also honours `save_outputs`, so `--ephemeral` runs write no
+files at all. See GRAFT-0129 and SPEC-0002 AC50.
+
 ## Evaluation
 
 | Profile | Tasks | Pass rate | Tokens | Wall time | Notes |

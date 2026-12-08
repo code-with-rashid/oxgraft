@@ -213,17 +213,135 @@ fn save_output(workspace: &Path, tool: &str, text: &str) -> Option<String> {
     Some(rel)
 }
 
+/// How many saved outputs of one kind (`bash-*.log`, `<stamp>-<tool>.txt`) are kept.
+const KEEP: usize = 20;
+
+/// Bytes all saved outputs together may use once written (review C4): older
+/// files are deleted beyond it. Copies still being written are counted but
+/// never deleted; `bash` also bounds those, together, to this many bytes per
+/// process ([`reserve_spill`]), so the directory stays under twice this while
+/// commands run and under it once they end.
+pub const SAVED_OUTPUTS_CAP: u64 = 512 << 20;
+
+/// Whether `name` is a file Oxgraft saved in `.oxgraft/outputs/`.
+fn is_saved_output(name: &str) -> bool {
+    (name.starts_with("bash-") && name.ends_with(".log"))
+        || (name.ends_with(".txt") && name.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Mark a saved output as being written: other Oxgraft processes (and this one)
+/// then won't delete it while it is open (review C4). On Unix an exclusive
+/// `flock`; on Windows the open handle itself is enough ([`claim_for_removal`]).
+fn hold_open(file: &std::fs::File) {
+    #[cfg(unix)]
+    let _ = rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive);
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
+/// A handle to `path` if nobody is writing it, held while it is deleted; `None`
+/// while some process still has it open for writing (review C4).
+fn claim_for_removal(path: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::open(path).ok()?;
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).ok()?;
+        Some(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Share only deletion: fails while another handle can read or write it.
+        const FILE_SHARE_DELETE: u32 = 4;
+        std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_DELETE).open(path).ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::File::open(path).ok()
+    }
+}
+
+/// Take up to `want` bytes from a budget of `cap` shared through `live`;
+/// returns how many were granted (review C4).
+pub fn reserve_spill(live: &std::sync::atomic::AtomicU64, cap: u64, want: u64) -> u64 {
+    use std::sync::atomic::Ordering;
+    let mut granted = 0;
+    let _ = live.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        granted = want.min(cap.saturating_sub(used));
+        Some(used + granted)
+    });
+    granted
+}
+
+/// Delete saved outputs in `dir`: beyond the [`KEEP`] newest of the kind
+/// `same_kind` selects (if any), then the oldest until all of them, counting
+/// the files still open for writing first, fit in `cap` bytes. A file still
+/// open for writing (here or in another process) is
+/// never deleted, but its size counts; nor is `keep`.
+fn prune_outputs(dir: &Path, keep: Option<&Path>, same_kind: Option<&dyn Fn(&str) -> bool>, cap: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(PathBuf, String, u64)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            is_saved_output(&name).then(|| (e.path(), name, meta.len()))
+        })
+        .collect();
+    let remove = |path: &Path| match claim_for_removal(path) {
+        Some(_held) => std::fs::remove_file(path).is_ok(),
+        None => false,
+    };
+    if let Some(same_kind) = same_kind {
+        // Names of one kind sort by age.
+        let mut kind: Vec<&(PathBuf, String, u64)> = files.iter().filter(|f| same_kind(&f.1)).collect();
+        kind.sort_by(|a, b| a.1.cmp(&b.1));
+        let gone: Vec<PathBuf> = kind
+            .iter()
+            .take(kind.len().saturating_sub(KEEP))
+            .filter(|f| Some(f.0.as_path()) != keep && remove(&f.0))
+            .map(|f| f.0.clone())
+            .collect();
+        files.retain(|f| !gone.contains(&f.0));
+    }
+    // Newest first across kinds, by modification time.
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mut dated: Vec<_> = files.into_iter().map(|f| (modified(&f.0), f)).collect();
+    dated.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.1.cmp(&a.1.1)));
+    // Files still being written can't go, so they count first.
+    let (busy, idle): (Vec<_>, Vec<_>) = dated
+        .into_iter()
+        .map(|(_, f)| f)
+        .partition(|(path, ..)| Some(path.as_path()) == keep || claim_for_removal(path).is_none());
+    let mut total = busy.iter().fold(0u64, |sum, f| sum.saturating_add(f.2));
+    for (path, _, len) in idle {
+        if total.saturating_add(len) > cap && remove(&path) {
+            continue;
+        }
+        total = total.saturating_add(len);
+    }
+}
+
+/// Re-apply the byte cap to the saved outputs next to `file` (a saved output
+/// that was just finished): copies written while a command ran can push the
+/// directory over [`SAVED_OUTPUTS_CAP`] (review C4).
+pub fn prune_saved_outputs(file: &Path) {
+    if let Some(dir) = file.parent() {
+        prune_outputs(dir, None, None, SAVED_OUTPUTS_CAP);
+    }
+}
+
 /// Create `.oxgraft/outputs/<name>` in the workspace, then delete all but the
-/// 20 newest files whose names pass `same_kind` (names sort by age). Refuses a
-/// planted `.oxgraft` or `outputs` symlink and anything resolving outside the
-/// workspace (GRAFT-0060). Returns the file, its path and its
-/// workspace-relative path.
+/// 20 newest files whose names pass `same_kind` (names sort by age), and the
+/// oldest saved outputs beyond [`SAVED_OUTPUTS_CAP`] bytes in all; files still
+/// being written are kept. Refuses a planted `.oxgraft` or `outputs` symlink and
+/// anything resolving outside the workspace (GRAFT-0060). Returns the file (held
+/// open as in use until dropped), its path and its workspace-relative path.
 pub fn new_output_file(
     workspace: &Path,
     name: &str,
     same_kind: impl Fn(&str) -> bool,
 ) -> Option<(std::fs::File, PathBuf, String)> {
-    const KEEP: usize = 20;
     let dir = workspace.join(".oxgraft").join("outputs");
     // A repository could make these symlinks to elsewhere: refuse to follow them.
     for p in [workspace.join(".oxgraft"), dir.clone()] {
@@ -238,18 +356,8 @@ pub fn new_output_file(
     }
     let path = dir.join(name);
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
-    let mut logs: Vec<_> = std::fs::read_dir(&dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(&same_kind))
-        .collect();
-    logs.sort();
-    for old in logs.iter().take(logs.len().saturating_sub(KEEP)) {
-        if *old != path {
-            let _ = std::fs::remove_file(old);
-        }
-    }
+    hold_open(&file);
+    prune_outputs(&dir, Some(&path), Some(&same_kind), SAVED_OUTPUTS_CAP);
     Some((file, path, format!(".oxgraft/outputs/{name}")))
 }
 
@@ -423,6 +531,53 @@ mod tests {
         let out = cap_output(&ctx(&f, false), "web_fetch", &text);
         assert!(out.contains("characters truncated") && !out.contains("saved to"), "{out}");
         assert!(!f.dir.join(".oxgraft").exists());
+    }
+
+    // Review C4, SPEC-0002 AC50: saved outputs are capped in bytes as well as in
+    // count, oldest first, and a file still open for writing (a background
+    // command's stream copy, here or in another process) is never deleted.
+    #[test]
+    fn saved_outputs_are_capped_in_bytes_and_files_in_use_are_kept() {
+        let f = crate::testing::Fixture::new("spill-cap");
+        let dir = f.dir.join(".oxgraft/outputs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let kind = |n: &str| n.starts_with("bash-") && n.ends_with(".log");
+        let write = |name: &str, len: usize| {
+            let p = dir.join(name);
+            std::fs::write(&p, vec![b'x'; len]).unwrap();
+            // Distinct modification times, oldest first.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            p
+        };
+        // The oldest file is still being written (held open, as `new_output_file` does).
+        let busy = write("bash-0100-stdout.log", 400);
+        let held = std::fs::OpenOptions::new().append(true).open(&busy).unwrap();
+        hold_open(&held);
+        let old = write("bash-0200.log", 400);
+        let tool = write("00000000000000000300-grep.txt", 400);
+        let new = write("bash-0400.log", 400);
+        std::fs::write(dir.join("notes.md"), vec![b'y'; 5_000]).unwrap();
+        prune_outputs(&dir, None, Some(&kind), 1_000);
+        assert!(busy.exists(), "a file in use is never deleted");
+        assert!(new.exists() && !old.exists() && !tool.exists(), "the oldest unused go first");
+        assert!(dir.join("notes.md").exists(), "only saved outputs are touched");
+        drop(held);
+        prune_outputs(&dir, None, None, 500);
+        assert!(!busy.exists() && new.exists(), "once closed it can go");
+
+        // The count limit skips files in use too.
+        let held: Vec<_> = (0..KEEP + 2)
+            .map(|i| {
+                let p = dir.join(format!("bash-{}.log", 1_000 + i));
+                let file = std::fs::File::create(&p).unwrap();
+                hold_open(&file);
+                file
+            })
+            .collect();
+        prune_outputs(&dir, None, Some(&kind), SAVED_OUTPUTS_CAP);
+        assert!(dir.join("bash-1000.log").exists() && dir.join("bash-1001.log").exists());
+        assert!(!new.exists(), "beyond the newest {KEEP}, a closed file goes");
+        drop(held);
     }
 
     // GRAFT-0152: a planted `.oxgraft/outputs` symlink is never followed.
