@@ -415,6 +415,7 @@ fn the_loop_guard_never_blocks_the_rerun() {
 
 /// Every approval id with its `approval_resolved` count, and the
 /// `approval_requested` ids.
+#[cfg(unix)]
 fn resolutions(events: &[Event]) -> (std::collections::BTreeMap<String, usize>, Vec<String>) {
     let mut resolved = std::collections::BTreeMap::new();
     let mut requested = Vec::new();
@@ -499,10 +500,17 @@ fn a_host_grant_reaches_the_proxy_on_the_rerun() {
     assert_eq!(person.asked.lock().unwrap()[0].grant, Grant::Host("pypi.org".into()));
     assert_eq!(r.writable, vec![vec![], vec!["pypi.org".to_string()], Vec::<String>::new()]);
     assert!(r.results[0].0 && r.results[0].1.contains("network pypi.org"), "{:?}", r.results[0]);
+    // The model saw the re-run's result, not the refusal.
+    assert!(
+        r.requests[1].contains("network pypi.org") && !r.requests[1].contains("proxy refused"),
+        "{}",
+        r.requests[1]
+    );
 }
 
 /// A git repository in `d`'s workspace (writing subagents need one), or
-/// `None` without git.
+/// false without git.
+#[cfg(unix)]
 fn git_init(d: &Dirs) -> bool {
     let git = |args: &[&str]| {
         std::process::Command::new("git")
@@ -523,6 +531,7 @@ fn git_init(d: &Dirs) -> bool {
 // offered an expansion (its sandbox is its worktree): a writing subagent's
 // refused write is reported as it is, no one is asked, and no expansion
 // event is emitted.
+#[cfg(unix)] // Writing subagents need an OS sandbox (none on Windows).
 #[test]
 fn subagents_are_never_offered_an_expansion() {
     let d = Dirs::new("subagent");
