@@ -607,10 +607,8 @@ fn an_edit_at_the_reruns_prompt_opens_no_second_expansion() {
     let other = d.0.join("other");
     std::fs::create_dir_all(&other).unwrap();
     let edited = touch(&other, "y");
-    let person = Person::new(
-        vec![Answer::Yes, Answer::Edit(edited.clone()), Answer::Yes],
-        vec![Expand::Once, Expand::Session],
-    );
+    let person =
+        Person::new(vec![Answer::Yes, Answer::Edit(edited.clone()), Answer::Yes], vec![Expand::Once, Expand::Session]);
     let mut session = Session::new("mock", "test", &d.ws());
     session.ephemeral = true;
     let r = run(&d, "ordered_rules", &person, true, &mut session, &[touch(&d.outside(), "a")]);

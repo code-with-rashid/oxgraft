@@ -598,3 +598,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   expansion is ever offered inside a re-run. Nothing is kept, and the result
   says the user edited the command at the re-run's prompt and that it ran
   (or was refused) without the expansion.
+- **AC153** (review fix 328, amends AC142) Persistence locations outside the
+  home directory are refused by class: everything under a Windows drive's
+  `Users` as WSL mounts it (`/mnt/<letter>/Users/*`, the user's own profile
+  included: startup folder, `AppData`, `.gitconfig`, PowerShell profiles),
+  `/mnt/<letter>/Windows`, `ProgramData` and `Program Files*`, and the drive
+  root itself (case-folded); `/run` and `/var/run` (so `/run/user/<uid>`)
+  and `$XDG_RUNTIME_DIR` wherever it is; `/var/home/*` and every directory
+  holding users' homes, each also as it resolves (`/home` → `/var/home`);
+  and every other account's home directory from `/etc/passwd`, as it
+  resolves, and anything holding one (top-level ones such as `/` and
+  `/nonexistent` are left to the other checks).

@@ -66,6 +66,10 @@ const SYSTEM_DIRS: &[&str] = &[
     "/var/lib",
     "/var/db",
     "/var/root",
+    // Review fix C5 (iteration 328): runtime state, `/run/user/<uid>`
+    // (`$XDG_RUNTIME_DIR`: systemd user units, sockets) included.
+    "/run",
+    "/var/run",
     "/Library",
     "/System",
     "/Applications",
@@ -78,7 +82,10 @@ const HOME_DIRS: &[&str] = &["Library", "AppData"];
 
 /// Directories holding users' home directories: another user's home is
 /// never made writable (its startup files run code when that user logs in).
-const HOMES: &[&str] = &["/home", "/Users"];
+/// Each is also checked as it resolves (Fedora Silverblue's `/home` is
+/// `/var/home`), and nothing holding one is granted (review fix C5,
+/// iteration 328).
+const HOMES: &[&str] = &["/home", "/Users", "/var/home"];
 
 /// The `sandbox_expansion` trial's settings (off when `AgentConfig` has none).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -111,6 +118,9 @@ impl Settings {
         let home = var("HOME").or_else(|| var("USERPROFILE"));
         let mut protected: Vec<PathBuf> = Vec::new();
         protected.extend(var("OXGRAFT_DATA_DIR"));
+        // Review fix C5 (iteration 328): the runtime directory holds systemd
+        // user units and sockets, wherever it is.
+        protected.extend(var("XDG_RUNTIME_DIR"));
         for base in [var("XDG_DATA_HOME"), var("XDG_CONFIG_HOME"), var("LOCALAPPDATA"), var("APPDATA")] {
             protected.extend(base.map(|b| b.join("oxgraft")));
         }
@@ -421,6 +431,7 @@ pub fn check_path(reported: &str, workspace: &Path, writable: &[String], setting
     let never: Vec<PathBuf> = settings.never().iter().map(|p| firm(p)).collect();
     let writable: Vec<PathBuf> = writable.iter().map(|w| resolved(Path::new(w))).collect();
     check_resolved(given, &target, &resolved(workspace), home.as_deref(), &never, &writable)?;
+    other_account_home(&target, home.as_deref(), &account_homes())?;
     // Review fix S1 (iteration 325): nothing inside a git directory (its
     // hooks, its config) either, whatever the directory is called.
     if let Some(git) = target.ancestors().find(|a| is_git_dir(a)) {
@@ -482,7 +493,16 @@ fn check_resolved(
             }
         }
     }
-    for homes in HOMES.iter().map(Path::new).chain([Path::new("/root")]) {
+    if let Some(why) = windows_refusal(target) {
+        return Err(why.into());
+    }
+    // Every directory of HOMES as written and as it resolves.
+    let homes_dirs: Vec<PathBuf> =
+        HOMES.iter().map(Path::new).flat_map(|h| [h.to_path_buf(), firm(&canonical_or_lexical(h))]).collect();
+    for homes in homes_dirs.iter().map(PathBuf::as_path).chain([Path::new("/root")]) {
+        if homes != Path::new("/root") && homes.starts_with(target) {
+            return Err(format!("it holds users' home directories (`{}`)", homes.display()));
+        }
         // `/home/<user>` (or `/root`) holding the target.
         let user = if homes == Path::new("/root") {
             target.starts_with(homes).then(|| homes.to_path_buf())
@@ -502,6 +522,69 @@ fn check_resolved(
     }
     if writable.iter().any(|w| target.starts_with(w)) {
         return Err("it is already writable in the sandbox, so the failure has another cause".into());
+    }
+    Ok(())
+}
+
+/// Review fix C5 (iteration 328): Windows drives as WSL mounts them
+/// (`/mnt/<letter>`). Every user profile under `Users` is refused, the
+/// user's own included (its startup folder, `AppData`, `.gitconfig` and
+/// PowerShell profiles run code), as are Windows' system directories and
+/// the drive's root (it holds both). Case-folded, as NTFS is.
+fn windows_refusal(target: &Path) -> Option<&'static str> {
+    let mut parts = target.components().filter_map(|c| match c {
+        Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
+        _ => None,
+    });
+    if parts.next().as_deref() != Some("mnt") {
+        return None;
+    }
+    let drive = parts.next()?;
+    if drive.len() != 1 || !drive.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    match parts.next().as_deref() {
+        None => Some("it is a Windows drive's root, which holds user profiles and Windows"),
+        Some("users") => Some(
+            "Windows user profiles (`/mnt/<drive>/Users`) are protected: their startup folders, AppData, Git and \
+             PowerShell config run code",
+        ),
+        Some("windows" | "programdata" | "program files" | "program files (x86)") => {
+            Some("it is a Windows system path")
+        }
+        _ => None,
+    }
+}
+
+/// Review fix C5 (iteration 328): every account's home directory (from
+/// `/etc/passwd`), as it resolves; top-level ones (`/`, `/nonexistent`) are
+/// left to the other checks.
+fn account_homes() -> Vec<PathBuf> {
+    if !cfg!(unix) {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string("/etc/passwd") else { return Vec::new() };
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split(':').nth(5))
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+        .map(|p| firm(&canonical_or_lexical(p)))
+        .filter(|p| !is_top_level(p))
+        .collect()
+}
+
+/// Another account's home directory holding `target` or held by it; `home`
+/// (in [`firm`] form) and any account home holding it are the user's own.
+fn other_account_home(target: &Path, home: Option<&Path>, accounts: &[PathBuf]) -> Result<(), String> {
+    let target = firm(target);
+    for other in accounts {
+        if home.is_some_and(|h| h.starts_with(other)) {
+            continue;
+        }
+        if target.starts_with(other) || other.starts_with(&target) {
+            return Err(format!("`{}` is another account's home directory", other.display()));
+        }
     }
     Ok(())
 }
@@ -794,6 +877,67 @@ mod tests {
         {
             std::os::unix::fs::symlink(t.0.join("home/.ssh"), t.0.join("home/cache/keys")).unwrap();
             refused(&t.p("home/cache/keys"), &[], "protected");
+        }
+    }
+
+    // Review fix C5 (iteration 328, SPEC-0006 AC153): persistence locations
+    // outside the home directory are refused: WSL's Windows profiles (every
+    // one, the user's own included), Windows' system directories and drive
+    // roots, `/run` (`/run/user/<uid>`: runtime systemd units), the runtime
+    // directory wherever it is, `/var/home/*` and anything holding it, and
+    // every other account's home directory as it resolves. Synthetic paths.
+    #[cfg(unix)]
+    #[test]
+    fn persistence_locations_outside_home_are_refused() {
+        let home = Path::new("/home/me");
+        let ws = Path::new("/home/me/proj");
+        let check = |target: &str| {
+            let p = Path::new(target);
+            check_resolved(p, p, ws, Some(home), &[], &[])
+        };
+        let refused = |target: &str, want: &str| {
+            let why = check(target).unwrap_err();
+            assert!(why.contains(want), "{target}: {why}");
+        };
+        for t in [
+            "/mnt/c/Users/me/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+            "/mnt/c/Users/me/.gitconfig",
+            "/mnt/c/Users/me/Documents/WindowsPowerShell",
+            "/mnt/c/Users/me/Downloads",
+            "/mnt/c/Users/other/x",
+            "/mnt/d/users/me/x",
+            "/mnt/c/Users",
+        ] {
+            refused(t, "Windows user profiles");
+        }
+        refused("/mnt/c/Windows/System32", "Windows system path");
+        refused("/mnt/c/ProgramData/Microsoft/Windows/Start Menu/Programs/StartUp", "Windows system path");
+        refused("/mnt/c/Program Files/x", "Windows system path");
+        refused("/mnt/c", "drive's root");
+        refused("/run/user/1000/systemd/user", "system path");
+        refused("/var/run/user/1000/x", "system path");
+        refused("/var/home/other/x", "another user's home");
+        refused("/var/home", "holds users' home directories");
+        assert_eq!(check("/mnt/c/data/x"), Ok(()));
+        assert_eq!(check("/mnt/data/x"), Ok(()));
+        assert_eq!(check("/home/me/code"), Ok(()));
+        // The runtime directory, wherever it is, is protected.
+        let env = [("XDG_RUNTIME_DIR", "/tmp/runtime-me"), ("HOME", "/home/me")];
+        let s = Settings::from_env(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).into()));
+        assert!(s.protected.contains(&PathBuf::from("/tmp/runtime-me")), "{:?}", s.protected);
+        // Other accounts' homes, as they resolve (from /etc/passwd), and
+        // anything holding one; the user's own is not another's.
+        let accounts = [PathBuf::from("/var/www"), PathBuf::from("/srv/other"), PathBuf::from("/home/me")];
+        let other = |t: &str| other_account_home(Path::new(t), Some(home), &accounts);
+        assert!(other("/var/www/html").unwrap_err().contains("another account's home"));
+        assert!(other("/srv/other").unwrap_err().contains("/srv/other"));
+        assert!(other("/var/cache").is_ok());
+        assert!(other("/home/me/code").is_ok());
+        assert!(other("/opt/data").is_ok());
+        // Every account home this machine has (other than the user's) is refused.
+        for a in account_homes().iter().filter(|a| a.is_dir()) {
+            let r = other_account_home(&a.join("x"), Some(Path::new("/nowhere/me")), &account_homes());
+            assert!(r.is_err(), "{}", a.display());
         }
     }
 

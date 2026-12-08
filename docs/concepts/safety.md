@@ -290,7 +290,15 @@ question in an interactive session:
     it every hidden path (startup files, `~/.config`, `~/.local`, `~/.npmrc`,
     caches) and `~/Library` / `~/AppData`: only plain directories such as
     `~/Downloads` or `~/data` can be offered;
-  - other users' home directories (`/home/*`, `/Users/*`, `/root`);
+  - other users' home directories (`/home/*`, `/Users/*`, `/var/home/*`,
+    `/root`, and every other account's home in `/etc/passwd`), each also as
+    it resolves (`/home` may be a link to `/var/home`), and anything holding
+    one;
+  - `/run`, `/var/run` and `$XDG_RUNTIME_DIR` (runtime systemd units);
+  - under WSL, every Windows user profile (`/mnt/<drive>/Users/*`, yours
+    included: its Startup folder, `AppData`, `.gitconfig` and PowerShell
+    profiles run code), `/mnt/<drive>/Windows`, `ProgramData`,
+    `Program Files` and the drive root;
   - every directory on `PATH` and anything holding one;
   - Oxgraft's data directory (memory notes, checkpoints) and config
     directory, wherever they are, and anything holding them;

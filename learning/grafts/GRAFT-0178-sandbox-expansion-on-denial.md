@@ -212,3 +212,18 @@ re-run now marks the call: a command edited there runs as a new call without
 the expansion and is never offered one, and the note says it was edited at
 the re-run's prompt and that nothing was kept (SPEC-0006 AC152). Test:
 `an_edit_at_the_reruns_prompt_opens_no_second_expansion`.
+
+## Review fix (iteration 328)
+
+AC142's refusals missed persistence locations outside `$HOME`: WSL's Windows
+profile (`/mnt/c/Users/<me>`: the Startup folder, Git for Windows'
+`.gitconfig`, PowerShell profiles; and other users' profiles),
+`/run/user/<uid>` (runtime systemd user units), and, where `/home` is a link
+to `/var/home` (Fedora Silverblue), other users' homes. These are now
+refused as classes rather than as files: everything under
+`/mnt/<letter>/Users`, Windows' system directories and drive roots, `/run`,
+`/var/run` and `$XDG_RUNTIME_DIR`, `/var/home/*`, the directories holding homes
+(each also as it resolves), and every other account's home from
+`/etc/passwd` as it resolves (SPEC-0006 AC153). Test:
+`persistence_locations_outside_home_are_refused`; synthetic paths, not run
+on a real WSL machine.
