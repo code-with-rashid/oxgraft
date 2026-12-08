@@ -246,3 +246,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: review fixes 297–305 merged (shell deny rules: attached redirections, parallel/find/xargs replacement, git variables set without assignment, per-program free-text options, jq/yq filters; proxy refuses ambiguous heads and CONNECT to unlisted ports; unix-socket refusal explained; bwrap version check; sandbox descriptors never inheritable). All 14 findings of the 282–296 review are fixed.
 - 2026-12-08: started sandbox expansion on denial (GRAFT-0178, iteration 311; opt-in trial, interactive yes only). PR #4 body updated through 310.
 - 2026-12-08: sandbox expansion on denial merged (GRAFT-0178, iteration 311, ADR 0015, trial `sandbox_expansion`). ROADMAP backlog item 12 done as a trial.
+- 2026-12-08: started an independent review of GRAFT-0178 (sandbox expansion, safety-sensitive) and the pre-finish checklist (GRAFT-0179, iteration 312, ROADMAP item 7).
