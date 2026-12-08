@@ -666,11 +666,15 @@ fn sandbox_note(sandbox: &dyn oxgraft_seams::Sandbox) -> Option<String> {
         proxied.as_str()
     };
     // Review fix S2 of iterations 265-281: the host's unix sockets are out of
-    // reach too, so an ssh-agent `git push` or a `docker` call fails.
-    let local = if network {
+    // reach too, so an ssh-agent `git push` or a `docker` call fails. Review
+    // C4 of iterations 282-296: so are a command's own (Linux, with or without
+    // network: the seccomp filter can't tell them apart).
+    let local = if network && !cfg!(target_os = "linux") {
         ""
     } else {
-        " The host's local services (unix sockets: ssh agent, docker, D-Bus) can't be reached either."
+        " Unix sockets can't be used at all: neither the host's local services (unix sockets: ssh agent, \
+         docker, D-Bus) nor ones a command makes itself (a server on a socket file, Python multiprocessing's \
+         `forkserver` start method; use pipes or the `spawn` start method)."
     };
     Some(format!(
         "\nSandbox: bash commands run in an OS sandbox. They can write only to {}; .git, agent config \

@@ -165,6 +165,18 @@ On macOS a sandbox without network allows no unix sockets, which also stops
 DNS lookups through mDNSResponder. Tools that need such a socket (`docker`,
 `ssh` with an agent, some `gpg` uses) fail inside the sandbox.
 
+This refuses **every** unix socket, including ones a command creates for
+itself: a test server listening on a socket file (postgres or redis in a test
+suite, `net.createServer(path)` in Node) and Python multiprocessing's
+`forkserver` start method (the default on Linux from Python 3.14) fail with
+"Address family not supported by protocol", and the bash result says the
+sandbox caused it. Pipes and socket pairs work, so Python's `spawn` start
+method (`multiprocessing.set_start_method("spawn")`) does. A filter can't see
+which path a socket connects to, and host sockets also live in your home
+directory (ssh `ControlMaster`, `~/.gnupg`) and elsewhere under the read-only
+`/`, so hiding a few directories wouldn't be enough; run such commands
+outside the sandbox.
+
 On Windows there is no OS sandbox yet; use `read-only` or
 `suggest` there, or run inside a container with the `ci` profile.
 

@@ -394,7 +394,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   docker.sock, ssh and gpg agents), with or without network. Linux: bubblewrap
   loads a seccomp filter (`--seccomp`) for the forwarder and the command that
   refuses `socket(AF_UNIX)` and `socketpair(AF_UNIX)` other than stream and
-  seqpacket pairs with `EACCES`, and `io_uring_setup` and other ABIs' calls
+  seqpacket pairs with `EAFNOSUPPORT` (AC122), and `io_uring_setup` and other ABIs' calls
   with `ENOSYS`; where its system-call numbers aren't known (not x86_64,
   aarch64 or riscv64) the sandbox is refused. macOS: a profile without network
   allows no unix sockets (no mDNSResponder lookups either). The sandbox note in
@@ -449,3 +449,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `host:port` is reported as refused, since a tunnel to a plain-HTTP port
   (`CONNECT allowed:80`) would carry requests naming any host served there.
   Plain `http://` requests go to a listed host on any port (AC101).
+- **AC122** The unix-socket refusal of AC100 covers a command's own sockets
+  too (one bound in the sandbox's private `/tmp`, Python multiprocessing's
+  `forkserver` start method), since the filter can't see paths and the
+  host's sockets can be anywhere under the read-only `/`; stream socket pairs
+  and pipes (multiprocessing's `spawn`) work. On Linux the refusal is
+  `EAFNOSUPPORT` ("Address family not supported"), not a permission error, and
+  a failed bash command whose stderr says so ends with a note naming the
+  sandbox's unix-socket refusal and pipes or `spawn` as the way out. The
+  sandbox note in the system prompt says no unix socket can be used, the
+  host's or a command's own (also with network on Linux).

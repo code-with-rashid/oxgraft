@@ -278,13 +278,22 @@ impl Placeholders {
 /// reachable and a read-only mount doesn't stop `connect()`, so without it a
 /// sandboxed command could talk to the D-Bus session bus (and have systemd run
 /// anything outside the sandbox), docker.sock, or an ssh or gpg agent. It
-/// refuses, with `EACCES`, `socket(AF_UNIX, …)` and `socketpair(AF_UNIX, …)`
+/// refuses, with `EAFNOSUPPORT`, `socket(AF_UNIX, …)` and `socketpair(AF_UNIX, …)`
 /// other than stream and seqpacket pairs (connected for good, so they can't be
 /// pointed at a path; libuv and asyncio need them). `io_uring_setup` gets
 /// `ENOSYS`, since io_uring opens and connects sockets without these system
 /// calls; calls of another ABI (x32, i386) get `ENOSYS` too. Everything else is
 /// allowed. `None` where the system-call numbers aren't known: then the
 /// sandbox is refused (fail closed).
+///
+/// This also refuses sockets a command makes for itself (review C4 of
+/// iterations 282-296: Python's `forkserver`, a test server on a socket file
+/// in the private `/tmp`). seccomp can't see the path a socket connects to,
+/// and hiding the host's socket directories with mounts can't be complete:
+/// sockets also live in `$HOME` (ssh `ControlMaster`, `~/.gnupg`), the
+/// workspace and `/var/lib`, all visible through the read-only `/`, and with
+/// network the abstract namespace is the host's. So the filter stays, and the
+/// prompt note and the bash result's hint say that all unix sockets are refused.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn seccomp_program(arch: &str) -> Option<Vec<u8>> {
     // (audit arch, socket, socketpair, x32 bit)
@@ -299,7 +308,9 @@ pub(crate) fn seccomp_program(arch: &str) -> Option<Vec<u8>> {
     const SOCK_STREAM: u32 = 1;
     const SOCK_SEQPACKET: u32 = 5;
     const ALLOW: u32 = 0x7fff_0000;
-    const EACCES: u32 = 0x0005_0000 | 13;
+    // "Address family not supported", not "Permission denied" (review fix C4
+    // of iterations 282-296), which reads as a file permission problem.
+    const EAFNOSUPPORT: u32 = 0x0005_0000 | 97;
     const ENOSYS: u32 = 0x0005_0000 | 38;
     // Offsets in `struct seccomp_data`: nr, arch, then the u64 args from 16.
     let low = if cfg!(target_endian = "big") { 4 } else { 0 };
@@ -327,7 +338,7 @@ pub(crate) fn seccomp_program(arch: &str) -> Option<Vec<u8>> {
         Ret(ALLOW),
         Label("socket"),
         Ld(arg0),
-        If(true, AF_UNIX, "eacces"),
+        If(true, AF_UNIX, "refuse"),
         Ret(ALLOW),
         Label("pair"),
         Ld(arg0),
@@ -336,8 +347,8 @@ pub(crate) fn seccomp_program(arch: &str) -> Option<Vec<u8>> {
         And(0xf),
         If(true, SOCK_STREAM, "allow"),
         If(true, SOCK_SEQPACKET, "allow"),
-        Label("eacces"),
-        Ret(EACCES),
+        Label("refuse"),
+        Ret(EAFNOSUPPORT),
         Label("enosys"),
         Ret(ENOSYS),
         Label("allow"),
@@ -1226,7 +1237,7 @@ mod tests {
                     assert!(i + 1 + usize::from(*jt.max(jf)) < ins.len(), "{arch}: jump {i} out of range");
                 }
             }
-            assert!(ins.contains(&(0x06, 0, 0, 0x0005_000d)), "{arch}: refuses with EACCES");
+            assert!(ins.contains(&(0x06, 0, 0, 0x0005_0061)), "{arch}: refuses with EAFNOSUPPORT");
         }
         assert!(seccomp_program("powerpc64").is_none());
         assert!(seccomp_program("x86").is_none());
@@ -1580,6 +1591,42 @@ mod tests {
                 assert!(stdout.contains("PAIR-OK") && !stdout.contains("DGRAM-OK"), "{out:?}");
             }
         }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC122 (review C4 of iterations 282-296): the filter refuses a
+    // command's own unix sockets too (one bound in the private /tmp, Python's
+    // forkserver), with "Address family not supported" rather than "Permission
+    // denied", and the bash result's hint says why; the `spawn` start method,
+    // which uses pipes, works.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_unix_sockets_are_refused_with_a_clear_error_when_available() {
+        if !Path::new("/usr/bin/python3").exists() {
+            eprintln!("skipping: no python3");
+            return;
+        }
+        let ws = temp_ws("own-sock");
+        let cmd = "python3 -c 'import socket\ntry:\n socket.socket(socket.AF_UNIX).bind(\"/tmp/own.sock\")\n \
+                   print(\"BOUND\")\nexcept OSError as e:\n print(\"ERRNO\", e.errno)'; \
+                   python3 -c 'import multiprocessing as m\nif __name__ == \"__main__\":\n \
+                   print(\"SPAWN\", m.get_context(\"spawn\").Pool(2).map(abs, [-1, -2]))' 2>&1; \
+                   python3 -c 'import multiprocessing as m\nif __name__ == \"__main__\":\n \
+                   m.get_context(\"forkserver\").Pool(2)'";
+        let (mut c, mut held) = match confined(cmd, &ws, &[], false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping: {e}");
+                return;
+            }
+        };
+        let out = held.output(c.current_dir(&ws)).unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains("ERRNO 97") && !stdout.contains("BOUND"), "{out:?}");
+        assert!(stdout.contains("SPAWN [1, 2]"), "{out:?}");
+        assert!(!out.status.success() && stderr.contains("Address family not supported"), "{out:?}");
+        let hint = crate::bash::sandbox_hint(&stderr, false).unwrap_or_default();
+        assert!(hint.contains("unix sockets") && hint.contains("spawn"), "{hint}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

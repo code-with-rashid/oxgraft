@@ -660,6 +660,15 @@ pub fn sandbox_hint(stderr: &str, network: bool) -> Option<&'static str> {
         ]
         .iter()
         .any(|p| s.contains(p));
+    // The seccomp filter's errno (review fix C4 of iterations 282-296).
+    if s.contains("address family not supported") {
+        return Some(
+            "[note: this command ran in the sandbox, which refuses all unix sockets, the host's and the command's \
+             own (socket files, Python multiprocessing's `forkserver` start method); the failure above is likely \
+             the sandbox. Use pipes instead where you can (multiprocessing: the `spawn` start method); otherwise \
+             don't retry, tell the user what needs to run outside the sandbox.]\n",
+        );
+    }
     if net_denied {
         Some(
             "[note: this command ran in the sandbox, which has no network access; the failure above is likely the \
@@ -926,6 +935,11 @@ mod tests {
         assert!(sandbox_hint("curl: (6) Could not resolve host: x.dev", false).unwrap().contains("no network"));
         assert!(sandbox_hint("curl: (6) Could not resolve host: x.dev", true).is_none(), "network allowed");
         assert!(sandbox_hint("error[E0425]: cannot find value", false).is_none());
+        // SPEC-0006 AC122: a refused unix socket is named as such, with or without network.
+        let unix = "OSError: [Errno 97] Address family not supported by protocol";
+        for network in [false, true] {
+            assert!(sandbox_hint(unix, network).unwrap().contains("refuses all unix sockets"));
+        }
     }
 
     // SPEC-0002 AC4

@@ -238,3 +238,20 @@ note says local services are unreachable. Sandboxed commands start through
 `HOST-SERVICE`), `seccomp_program_is_well_formed`,
 `seatbelt_without_network_allows_no_unix_sockets`,
 `proxied_commands_cannot_reach_host_unix_sockets`.
+
+## Review fix (iteration 303)
+
+Review C4 of iterations 282-296: the seccomp filter refuses every
+`socket(AF_UNIX)`, so a command's own sockets (one bound in the private
+`/tmp`, Python multiprocessing's `forkserver`, the Linux default from 3.14)
+failed with "Permission denied", which the bash hint and the model read as a
+write problem, while the prompt only mentioned the host's sockets. The block
+stays (a filter can't see paths, and host sockets live in `$HOME`, the
+workspace and elsewhere under the read-only `/`, so hiding directories can't
+be complete; see ADR 0013), but the refusal is now `EAFNOSUPPORT`, a failed
+command's result gets a note naming the unix-socket refusal and pipes or the
+`spawn` start method, and the prompt note says no unix socket can be used
+(on Linux also with network). SPEC-0006 AC100, AC122; tests
+`own_unix_sockets_are_refused_with_a_clear_error_when_available` (failed
+first: errno 13), `sandbox_failures_get_a_hint`, the prompt assertion in
+`agent_loop.rs`.

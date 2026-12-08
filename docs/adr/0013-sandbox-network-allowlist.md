@@ -62,3 +62,26 @@ would keep both in step.
   as stdin, not a socket file, so the sandbox's seccomp filter can refuse all
   unix sockets (GRAFT-0133) and every command has its own channel for
   attributing refusals.
+
+## Unix sockets (review C4 of iterations 282-296)
+
+The seccomp filter that keeps host unix sockets out of reach (AC100) also
+refuses the sandbox's own: a socket bound in its private `/tmp`, Python's
+`forkserver` multiprocessing. Options considered:
+
+- Allow `AF_UNIX` and hide the host's sockets by mounts (tmpfs over `/run`,
+  `/var/run`, `$XDG_RUNTIME_DIR`), relying on `--unshare-net` for the abstract
+  namespace. Rejected: it can't be complete. The sandbox sees the whole `/`
+  read-only, a read-only mount doesn't stop `connect()`, and sockets also live
+  in `$HOME` (ssh `ControlMaster` sockets, which run commands on remote hosts
+  with the user's credentials; `~/.gnupg`), in the workspace and under
+  `/var/lib`. A sandbox with network shares the host's abstract namespace too.
+  A missed path is a silent escape, which isn't fail closed.
+- Landlock: path-socket `connect()` isn't covered by the ABI available to us,
+  and it needs system calls `rustix` doesn't wrap (no `unsafe` here).
+- Keep the filter and say so. Chosen. The refusal is now `EAFNOSUPPORT`
+  ("Address family not supported"), which reads as "not available here"
+  rather than as a file permission problem; the bash result adds a note
+  naming the sandbox's unix-socket refusal and pipes or `spawn` as the way
+  out, and the prompt note says no unix socket can be used, the host's or a
+  command's own (SPEC-0006 AC122).
