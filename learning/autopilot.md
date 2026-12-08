@@ -74,10 +74,10 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [ ] (328) sandbox expansion: persistence locations outside $HOME (WSL Windows profile and Startup, /run/user/<uid>/systemd, /var/home homes)
   - [ ] (329) sandbox expansion: a checklist file outside the config directory isn't protected
   - [ ] (330) sandbox expansion: a session-granted directory isn't re-checked when a repository appears in it later
-  - [ ] (331) finish checklist sent with one turn left turns a successful run into "reached max turns"
-  - [ ] (332) finish checklist: an exhausted budget or Ctrl-C after it turns Done into Stopped and leaves a dangling message
-  - [ ] (333) thinking line erased for the whole request by the "elided older tool outputs" warning
-  - [ ] (334) untested ACs: checklist never sent to subagents (SPEC-0003 AC83); approval prompts hide the thinking line (SPEC-0004 AC43)
+  - [x] (331) finish checklist sent with one turn left turns a successful run into "reached max turns"
+  - [x] (332) finish checklist: an exhausted budget or Ctrl-C after it turns Done into Stopped and leaves a dangling message
+  - [x] (333) thinking line erased for the whole request by the "elided older tool outputs" warning
+  - [x] (334) untested ACs: checklist never sent to subagents (SPEC-0003 AC83); approval prompts hide the thinking line (SPEC-0004 AC43)
 - [x] Independent review of GRAFT-0178 (iteration 311): 2 serious, 3 correctness, 3 minor findings (all fixed: 313–320):
   - [x] (313) a granted directory can hold protected names further down (`~/code/other/.git/hooks`, `<repo>/.github/workflows`)
   - [x] (314) Oxgraft's data directory (memory notes, checkpoints) can be offered
@@ -274,3 +274,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: images in tool results merged (GRAFT-0181, iteration 322, ADR 0016, trial `read_images`). CI green on f35016c.
 - 2026-12-08: started Bedrock and Vertex providers (GRAFT-0182/0183, iterations 323–324); independent review of 312–321 running.
 - 2026-12-08: review of 312–321 done (1 serious, 5 correctness, 4 minor); fixes 325–334 started (R20 sandbox expansion, R21 checklist and thinking line).
+- 2026-12-08: review fixes 331–334 merged (checklist needs two turns left and never turns a finished answer into stopped; thinking line survives notices; missing AC tests added). In flight: 325–330.
