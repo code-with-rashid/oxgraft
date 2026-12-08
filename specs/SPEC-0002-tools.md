@@ -118,7 +118,8 @@ tools beat many overlapping ones) that is safe by default.
   `non_utf8` (also `write`); the loop reports `not_read` and `stale_file`
   (read-before-edit, changed since read or during the approval prompt),
   `denied` (deny rule, declined approval, pre_tool hook), `unknown_tool` and
-  `loop_guard` (GRAFT-0153, ADR 0010).
+  `loop_guard` (GRAFT-0153, ADR 0010); `bash` reports `sandbox_unavailable`
+  when the OS sandbox can't be set up and the command did not run (ADR 0015).
 - **AC40** `diagnostics` (GRAFT-0165) talks LSP over stdio with
   `Content-Length` framing (bodies over 16 MB, header lines over 1 KB and
   malformed frames are errors): `initialize` (answering the server's

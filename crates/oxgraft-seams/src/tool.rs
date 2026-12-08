@@ -90,6 +90,9 @@ pub enum ToolErrorKind {
     UnknownTool,
     /// The loop guard blocked a repeated call or cycle.
     LoopGuard,
+    /// The OS sandbox could not be set up, so the command did not run
+    /// (GRAFT-0178 review fix C1, ADR 0015).
+    SandboxUnavailable,
 }
 
 impl ToolErrorKind {
@@ -106,6 +109,7 @@ impl ToolErrorKind {
             Self::Denied => "denied",
             Self::UnknownTool => "unknown_tool",
             Self::LoopGuard => "loop_guard",
+            Self::SandboxUnavailable => "sandbox_unavailable",
         }
     }
 }

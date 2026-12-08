@@ -2531,7 +2531,11 @@ impl<'a> Agent<'a> {
                 let widened = Expanded::new(self.toolkit.sandbox.as_ref(), grants);
                 let env = ToolEnv { sandbox: &widened, ..self.tool_env(session) };
                 let ran = run_tool(ready.tool, name, input, ready.file.as_deref(), &env);
-                (true, self.complete_call(session, state, name, ready, ran, emit))
+                // Review fix C1 (iteration 326, SPEC-0006 AC151): a sandbox
+                // that couldn't be set up with the grant means the command
+                // never ran.
+                let output = self.complete_call(session, state, name, ready, ran, emit);
+                (output.error_kind != Some(ToolErrorKind::SandboxUnavailable), output)
             }
         };
         // Review fix M1 (SPEC-0006 AC145): "always for this session" is kept
@@ -2543,6 +2547,11 @@ impl<'a> Agent<'a> {
             format!(
                 "[The sandbox refused `{denied}`. The user allowed re-running the command with the sandbox \
                  expanded ({described}) {scope}. Result of the re-run:]\n"
+            )
+        } else if output.error_kind == Some(ToolErrorKind::SandboxUnavailable) {
+            format!(
+                "[The sandbox refused `{denied}`. The user allowed expanding the sandbox ({described}), but the \
+                 sandbox could not be set up with it, so the command did not run and nothing was kept:]\n"
             )
         } else {
             format!(

@@ -187,3 +187,17 @@ time git is used in it. A git directory is now recognised by its content (a
 wider than git's own test, failing closed), and it, anything holding it and
 anything inside it are refused (SPEC-0006 AC150). Test:
 `a_git_directory_is_refused_whatever_its_name`.
+
+## Review fix (iteration 326)
+
+A re-run whose sandbox couldn't be set up (bwrap can't make its read-only
+placeholders in a directory the user can't write to) counted as having run,
+so "always" kept the grant, the result said "Result of the re-run", and every
+later `bash` call of the session failed. `bash` now reports a setup failure
+with its own error kind, `sandbox_unavailable` (ADR 0015 amendment); the
+re-run then keeps nothing and says the command did not run. Paths the user
+can't write to outside the sandbox are refused before asking (a file created
+and removed in a directory, a file opened for appending) (SPEC-0006 AC151).
+Tests: `a_rerun_whose_sandbox_cant_be_set_up_keeps_nothing`,
+`a_path_the_user_cant_write_is_never_offered` (the permission case runs only
+as an ordinary user: root writes anyway).

@@ -80,6 +80,14 @@ impl Tool for FakeBash {
             Confinement::None => vec!["/".into()],
         };
         self.0.lock().unwrap().push(writable.clone());
+        // A root the sandbox can't be set up with (as when it can't make its
+        // read-only placeholders there): nothing runs.
+        if writable.iter().any(|w| w.ends_with("nosetup")) {
+            return ToolOutput::failed(
+                oxgraft_seams::ToolErrorKind::SandboxUnavailable,
+                "sandbox unavailable, command not run: cannot create a read-only placeholder",
+            );
+        }
         if writable.iter().any(|w| Path::new(target).starts_with(w)) {
             std::fs::write(target, "").unwrap();
             return ToolOutput::ok("exit code: 0");
@@ -556,4 +564,34 @@ fn subagents_are_never_offered_an_expansion() {
     assert!(child.contains("Read-only file system") && !child.contains("expanded"), "{child}");
     assert!(!d.outside().join("a").exists());
     assert!(session.sandbox_grants.is_empty());
+}
+
+// Review fix C1 (iteration 326, SPEC-0006 AC151): when the sandbox can't be
+// set up with the grant, the re-run never ran: "always" keeps nothing, the
+// result says the command did not run (not "Result of the re-run"), and the
+// next command runs with the sandbox as it was.
+#[test]
+fn a_rerun_whose_sandbox_cant_be_set_up_keeps_nothing() {
+    let d = Dirs::new("nosetup");
+    let dir = d.0.join("nosetup");
+    std::fs::create_dir_all(&dir).unwrap();
+    let person = Person::new(vec![], vec![Expand::Session]);
+    let mut session = Session::new("mock", "test", &d.ws());
+    session.ephemeral = true;
+    let cmds = [touch(&dir, "a"), touch(&d.outside(), "b")];
+    let r = run(&d, "allow_all", &person, true, &mut session, &cmds);
+    assert!(session.sandbox_grants.is_empty(), "{:?}", session.sandbox_grants);
+    let first = &r.results[0];
+    assert!(!first.0, "{first:?}");
+    assert!(
+        first.1.contains("could not be set up with it, so the command did not run and nothing was kept"),
+        "{first:?}"
+    );
+    assert!(
+        !first.1.contains("Result of the re-run") && !first.1.contains("for the rest of this session"),
+        "{first:?}"
+    );
+    // The next command's confinement has no grant.
+    assert_eq!(r.writable[2], Vec::<String>::new(), "{:?}", r.writable);
+    assert!(!dir.join("a").exists());
 }

@@ -66,3 +66,11 @@ so core would be parsing model-controlled text to decide what to offer.
 - Expansion decisions use approval ids of their own
   (`<call id>:expansion-<n>`, the re-run's checks `<call id>:rerun`), so one
   id gets one `approval_resolved`; no event or field is renamed.
+
+## Amendment (review fixes 325-330)
+
+- `ToolErrorKind` gains `SandboxUnavailable` (`sandbox_unavailable`, a new
+  value of the existing `error_kind` field; ADR 0010 allows new kinds):
+  `bash` fails with it when the OS sandbox can't be set up, so core knows the
+  command never ran and keeps no expansion for it. A path the user can't
+  write to outside the sandbox is not offered at all.

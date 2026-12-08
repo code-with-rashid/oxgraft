@@ -584,3 +584,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `proj.git`, a `--separate-git-dir`, a linked worktree's git directory).
   It, any directory holding it, and any path inside it (its hooks, its
   config) are refused.
+- **AC151** (review fix 326, amends AC132 and AC145) A path the user can't
+  write to outside the sandbox (root-owned, a read-only mount, immutable) is
+  refused before anyone is asked: a directory is tested by creating and
+  removing a file in it, a file by opening it for appending. When the
+  re-run's sandbox still can't be set up, `bash` fails with `error_kind`
+  `sandbox_unavailable`; the command did not run, so no grant is kept and
+  the result says the sandbox could not be set up with the expansion, not
+  "Result of the re-run".

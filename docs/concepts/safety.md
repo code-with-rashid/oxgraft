@@ -293,7 +293,10 @@ question in an interactive session:
   - Oxgraft's data directory (memory notes, checkpoints) and config
     directory, wherever they are, and anything holding them;
   - paths inside the workspace (what is read-only there is protected on
-    purpose) and paths that are already writable.
+    purpose) and paths that are already writable;
+  - paths you can't write to yourself (root-owned, a read-only mount): the
+    sandbox couldn't be set up with them. If the re-run's sandbox still
+    can't be set up, the command did not run and nothing is kept.
 
   macOS's `/System/Volumes/Data/...` and `/private/...` forms are checked
   like the plain paths. Hosts must be names (no IP addresses, `localhost` or

@@ -351,6 +351,31 @@ fn scan_for_protected(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Review fix C1 (iteration 326): a path the user can't write to themselves
+/// (root-owned, a read-only mount, immutable) is never offered: the sandbox
+/// couldn't be set up with it (it makes read-only placeholders at the top of
+/// each writable root), and the re-run would fail anyway. A directory is
+/// tested by creating and removing a file in it; a file by opening it for
+/// appending, which changes nothing.
+fn check_writable(target: &Path) -> Result<(), String> {
+    let tested = if target.is_dir() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let probe = target.join(format!("oxgraft-write-check-{}-{nanos}", std::process::id()));
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).map(|f| {
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+        })
+    } else {
+        std::fs::OpenOptions::new().append(true).open(target).map(drop)
+    };
+    tested.map_err(|e| {
+        format!(
+            "`{}` isn't writable outside the sandbox either ({e}), so expanding the sandbox can't help",
+            target.display()
+        )
+    })
+}
+
 /// `path` with a macOS firmlink prefix folded away: `/private/etc` is
 /// `/etc` and `/System/Volumes/Data/Users/me` is `/Users/me` (macOS's
 /// `realpath` keeps both forms). Review fix C2 (iteration 316): every
@@ -405,6 +430,7 @@ pub fn check_path(reported: &str, workspace: &Path, writable: &[String], setting
     if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
         scan_for_protected(&target)?;
     }
+    check_writable(&target)?;
     Ok(Grant::Write(target))
 }
 
@@ -694,6 +720,33 @@ mod tests {
         std::fs::remove_file(code.join("store/sep/commondir")).unwrap();
         // A lone `HEAD` file is not a git directory.
         assert_eq!(check_path(&t.p("home/code/x"), &t.ws(), &[], &s), Ok(Grant::Write(code.clone())));
+    }
+
+    // Review fix C1 (iteration 326, SPEC-0006 AC151): a directory or file
+    // the user can't write to themselves is never offered (the sandbox
+    // couldn't be set up with it), and the write test leaves nothing behind.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_the_user_cant_write_is_never_offered() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = Ws::new("ro");
+        let s = t.settings();
+        let ro = t.0.join("home/ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::write(ro.join("f"), "x").unwrap();
+        assert_eq!(check_path(&t.p("home/ro/new"), &t.ws(), &[], &s), Ok(Grant::Write(ro.clone())));
+        assert_eq!(std::fs::read_dir(&ro).unwrap().count(), 1, "the write test left nothing behind");
+        std::fs::set_permissions(ro.join("f"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes anyway: only checkable as an ordinary user (as in CI).
+        let as_root = std::fs::write(ro.join("probe"), "").is_ok();
+        if !as_root {
+            for rel in ["home/ro/new", "home/ro", "home/ro/f"] {
+                let why = check_path(&t.p(rel), &t.ws(), &[], &s).unwrap_err();
+                assert!(why.contains("isn't writable outside the sandbox"), "{rel}: {why}");
+            }
+        }
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     // GRAFT-0178 (SPEC-0006 AC132): protected paths, `/`, top-level and

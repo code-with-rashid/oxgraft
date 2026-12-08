@@ -51,7 +51,8 @@ pub enum Event {
         output: String,
         /// Why a failed call failed, when known (GRAFT-0153, ADR 0010): `no_match`,
         /// `ambiguous_match`, `malformed_edit`, `stale_file`, `not_read`, `non_utf8`,
-        /// `no_change`, `denied`, `unknown_tool`, `loop_guard`. Omitted otherwise.
+        /// `no_change`, `denied`, `unknown_tool`, `loop_guard`, `sandbox_unavailable`
+        /// (ADR 0015). Omitted otherwise.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error_kind: Option<String>,
     },

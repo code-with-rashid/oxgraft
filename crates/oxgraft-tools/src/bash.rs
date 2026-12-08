@@ -5,7 +5,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use oxgraft_seams::{Action, Confinement, EditFormat, SandboxDenial, Tool, ToolContext, ToolOutput, ToolSpec};
+use oxgraft_seams::{
+    Action, Confinement, EditFormat, SandboxDenial, Tool, ToolContext, ToolErrorKind, ToolOutput, ToolSpec,
+};
 use serde_json::{Value, json};
 use wait_timeout::ChildExt;
 
@@ -194,7 +196,14 @@ impl Bash {
                         c
                     }
                     // Fail closed: never fall back to running unconfined.
-                    Err(e) => return ToolOutput::error(format!("sandbox unavailable, command not run: {e}")),
+                    // Its own kind, so core knows the command never ran (GRAFT-0178
+                    // review fix C1: no sandbox expansion is kept for it).
+                    Err(e) => {
+                        return ToolOutput::failed(
+                            ToolErrorKind::SandboxUnavailable,
+                            format!("sandbox unavailable, command not run: {e}"),
+                        );
+                    }
                 }
             }
         };
