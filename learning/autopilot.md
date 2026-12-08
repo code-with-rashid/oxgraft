@@ -113,3 +113,9 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   GRAFT-0111 (context seam prunes old tool output, ADR 0008), 0119 (reliable
   compaction), 0131 (overflow → compact and retry), 0132 (OpenAI usage/error);
   worktree agents implementing review fixes and GRAFT-0112..0136; eval runner in flight.
+- 2026-12-08 (afternoon, UTC): merged GRAFT-0112..0149 (iterations 162–199), the eval
+  runner (185) and first reviews of 8 discovered harnesses (25 watched). An
+  independent review of 157–199 found 9 problems (4 serious); fixes in flight
+  as 206–214. In flight: GRAFT-0150..0155, first review of Codewhale. CI on
+  Windows: fixed an unused import and a path-quoting test. Next: merge fixes,
+  then an independent review of 200+.
