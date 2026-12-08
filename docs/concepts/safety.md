@@ -152,7 +152,20 @@ outside the sandbox; `git status` and `git diff` work, `git commit` does not
 refused, not run unconfined. On Linux Oxgraft only uses a `bwrap` that a
 non-root user can't replace (`/usr/bin/bwrap` first; never one inside the
 workspace or in a user-writable directory on PATH); `oxgraft doctor` shows
-which one. On Windows there is no OS sandbox yet; use `read-only` or
+which one.
+
+A sandboxed command can't reach the host's unix sockets either: no D-Bus
+session bus (through which `systemd-run --user` would start a process outside
+the sandbox), no `docker.sock`, no ssh or gpg agent. On Linux, where an empty
+network namespace doesn't cover socket files, bubblewrap loads a small seccomp
+filter that refuses to create unix sockets (socket pairs between processes
+still work) and refuses io_uring; on CPUs other than x86_64, aarch64 and
+riscv64 Oxgraft doesn't know the system-call numbers and refuses the sandbox.
+On macOS a sandbox without network allows no unix sockets, which also stops
+DNS lookups through mDNSResponder. Tools that need such a socket (`docker`,
+`ssh` with an agent, some `gpg` uses) fail inside the sandbox.
+
+On Windows there is no OS sandbox yet; use `read-only` or
 `suggest` there, or run inside a container with the `ci` profile.
 
 ### Network allowlist
@@ -173,21 +186,32 @@ read.
 
 With a non-empty list, Oxgraft runs a small HTTP proxy and points sandboxed
 commands at it (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and their lowercase
-forms; `NO_PROXY` empty). The proxy relays `CONNECT` (HTTPS) and plain-HTTP
-requests to listed hosts only. It resolves names itself and refuses IP
-literals and any name that resolves to loopback, link-local or metadata
-addresses, so a listed name can't be pointed at your machine's own services.
+forms, npm's and Yarn's proxy settings; `NO_PROXY` empty). Proxy settings
+inherited from your environment that some tools prefer (`npm_config_*proxy`,
+`PIP_PROXY`, `CARGO_HTTP_PROXY`, `GIT_PROXY_COMMAND`, Java's
+`-Dhttps.proxyHost` in `JAVA_TOOL_OPTIONS`, …) are removed or replaced, so
+they can't bypass it. `GOPROXY` is a module mirror, not a proxy, and stays.
+The proxy relays `CONNECT` (HTTPS) and plain-HTTP requests to listed hosts
+only, one plain-HTTP request per connection. It resolves names itself and
+refuses IP literals and any name that resolves to loopback, link-local or
+metadata addresses (also in their IPv6 forms such as NAT64), so a listed name
+can't be pointed at your machine's own services. Private addresses (for
+example a company registry on `10.x`) stay reachable through a listed name.
 Everything else gets `403 Forbidden` with a body naming the host and
-`sandbox_network`, and the bash result notes which hosts were refused.
-Programs that ignore proxy variables, and non-HTTP protocols (git over ssh,
-raw sockets, DNS), still have no network.
+`sandbox_network`, and the bash result notes which hosts were refused for that
+command (a background command gets the note in its own output). Programs that
+ignore proxy variables, and non-HTTP protocols (git over ssh, raw sockets,
+DNS), still have no network. A listed host on a shared CDN can be used, over
+HTTPS, to reach other sites on that CDN: list hosts you trust, not just hosts
+you need.
 
 - Linux: the sandbox keeps its own empty network namespace (`--unshare-net`).
-  The proxy listens on a unix socket that is bound into the sandbox, and the
-  command runs under a small forwarder (the `oxgraft` binary itself) listening
-  on `127.0.0.1` inside the sandbox.
-- macOS: the proxy listens on `127.0.0.1`, and the Seatbelt profile allows
-  outbound connections to that one port.
+  The command runs under a small forwarder (the `oxgraft` binary itself, as
+  opened at startup, so upgrading Oxgraft mid-session doesn't break it)
+  listening on `127.0.0.1` inside the sandbox; it hands each connection to the
+  proxy over a socket pair, so no socket file is involved.
+- macOS: the proxy listens on a `127.0.0.1` port for each command, and the
+  Seatbelt profile allows outbound connections to that one port.
 
 If the proxy or the forwarder can't be started, sandboxed commands are
 refused; they never fall back to the host's network. `oxgraft doctor` lists

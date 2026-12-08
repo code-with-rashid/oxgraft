@@ -81,6 +81,19 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [ ] (293) NAT64 forms of metadata addresses; unclear error for non-ASCII host entries; path normalized and URL credentials dropped
   - [x] (294) diagnostics after edits ignores `ask` rules and `/mode` switches
   - [x] (295) language servers survive a second Ctrl-C or SIGTERM; a server that never initializes is respawned on every edit
+  - [ ] (283) deny-rule bypasses: redirection before the subcommand (`git 2>&1 push`), `/usr/lib/git-core/git-push`, `find -exec`, exported git config earlier on the line, `unshare -r`, `parallel`
+  - [ ] (284) regression from 268: `cat '.env'`, `cat .e''nv` beat the default `*.env` deny
+  - [ ] (285) verify gate: `test -d sub && exit 0; cargo test` counts as verification
+  - [x] (286) the Linux sandbox can connect to host unix sockets (D-Bus, docker.sock, agents); macOS `(local unix)`
+  - [x] (287) proxy: only the first plain-HTTP request on a connection is checked
+  - [x] (288) host proxy settings (`npm_config_https_proxy`, `JAVA_TOOL_OPTIONS` …) leak into the sandbox and override Oxgraft's
+  - [x] (289) proxy: unbounded threads, slowloris, a failed spawn kills the proxy
+  - [x] (290) proxy refusal notes land on the wrong (next foreground) command
+  - [x] (291) proxy socket directories are never removed
+  - [x] (292) proxied commands fail after the binary is upgraded mid-session
+  - [x] (293) NAT64 forms of metadata addresses; unclear error for non-ASCII host entries; path normalized and URL credentials dropped
+  - [ ] (294) diagnostics after edits ignores `ask` rules and `/mode` switches
+  - [ ] (295) language servers survive a second Ctrl-C or SIGTERM; a server that never initializes is respawned on every edit
 - [x] Independent review of iterations 246–263: 3 serious, 6 correctness, 6 minor findings (all fixed, iterations 265–279):
   - [x] (265) unmodelled shell forms beat deny rules: `$'…'`, `$"…"`, `${X}`, `${IFS}`, brace lists, globs in the command word
   - [x] (266) a path-qualified command word (`/usr/bin/git push`) skips deny rules

@@ -37,3 +37,18 @@ would keep both in step.
   sessions and the event protocol need nothing new; `doctor` shows the list.
 - The CLI binary gains a hidden `__sandbox-net-forward` mode, used only inside
   the Linux sandbox.
+
+## Limits and review fixes (iterations 286-293)
+
+- A `CONNECT` tunnel to a listed host on a shared CDN or virtual-hosting front
+  can reach other sites served there (TLS SNI and `Host` are the client's).
+  That is inherent to a host allowlist; plain HTTP is relayed one request per
+  connection so it doesn't add the same hole.
+- Private addresses (RFC 1918, ULA, CGNAT) are reachable through a listed
+  name, on purpose (company registries). Loopback, link-local, metadata,
+  multicast and broadcast addresses are not, also in IPv6 forms (NAT64, 6to4,
+  IPv4-compatible).
+- On Linux the forwarder reaches the proxy through a socket pair given to it
+  as stdin, not a socket file, so the sandbox's seccomp filter can refuse all
+  unix sockets (GRAFT-0133) and every command has its own channel for
+  attributing refusals.

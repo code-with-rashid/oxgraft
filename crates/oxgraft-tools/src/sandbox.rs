@@ -224,6 +224,177 @@ pub struct Placeholders {
     /// The shared lock on `.oxgraft/placeholders.lock` (Unix only).
     #[cfg_attr(not(unix), allow(dead_code))]
     lock: Option<std::fs::File>,
+    /// Descriptors bubblewrap reads (`--seccomp`, `--file`): close-on-exec
+    /// until [`Placeholders::spawn`] hands them to that one child.
+    #[cfg(unix)]
+    pass: Vec<std::os::fd::OwnedFd>,
+}
+
+/// Serializes spawns that pass descriptors (review fix S2 of iterations 265-281):
+/// while one is made inheritable, no other sandboxed command is started, so
+/// only the bubblewrap meant to read it can.
+#[cfg(unix)]
+static PASS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Placeholders {
+    /// Start a command [`confined`] built. Use this, not `Command::spawn`: the
+    /// descriptors bubblewrap reads are inherited by this child only (without
+    /// them bubblewrap fails, so a plain `spawn` fails closed).
+    pub fn spawn(&mut self, cmd: &mut Command) -> std::io::Result<std::process::Child> {
+        #[cfg(unix)]
+        {
+            let _one = PASS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let pass = std::mem::take(&mut self.pass);
+            for fd in &pass {
+                rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())?;
+            }
+            let child = cmd.spawn();
+            // Closed here before the lock is released: nothing started later inherits them.
+            drop(pass);
+            child
+        }
+        #[cfg(not(unix))]
+        cmd.spawn()
+    }
+
+    /// [`Placeholders::spawn`] and wait, collecting stdout and stderr.
+    pub fn output(&mut self, cmd: &mut Command) -> std::io::Result<std::process::Output> {
+        cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        self.spawn(cmd)?.wait_with_output()
+    }
+
+    /// Hand `fd` to the next [`Placeholders::spawn`]; returns its number.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pass_fd(&mut self, fd: std::os::fd::OwnedFd) -> String {
+        use std::os::fd::AsRawFd;
+        let n = fd.as_raw_fd().to_string();
+        self.pass.push(fd);
+        n
+    }
+}
+
+/// A classic-BPF seccomp program for bubblewrap's `--seccomp` (review fix S2 of
+/// iterations 265-281, GRAFT-0133). `--unshare-net` leaves path sockets
+/// reachable and a read-only mount doesn't stop `connect()`, so without it a
+/// sandboxed command could talk to the D-Bus session bus (and have systemd run
+/// anything outside the sandbox), docker.sock, or an ssh or gpg agent. It
+/// refuses, with `EACCES`, `socket(AF_UNIX, …)` and `socketpair(AF_UNIX, …)`
+/// other than stream and seqpacket pairs (connected for good, so they can't be
+/// pointed at a path; libuv and asyncio need them). `io_uring_setup` gets
+/// `ENOSYS`, since io_uring opens and connects sockets without these system
+/// calls; calls of another ABI (x32, i386) get `ENOSYS` too. Everything else is
+/// allowed. `None` where the system-call numbers aren't known: then the
+/// sandbox is refused (fail closed).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn seccomp_program(arch: &str) -> Option<Vec<u8>> {
+    // (audit arch, socket, socketpair, x32 bit)
+    let (audit, socket, socketpair, x32) = match arch {
+        "x86_64" => (0xc000_003e_u32, 41, 53, true),
+        "aarch64" => (0xc000_00b7, 198, 199, false),
+        "riscv64" => (0xc000_00f3, 198, 199, false),
+        _ => return None,
+    };
+    const IO_URING_SETUP: u32 = 425;
+    const AF_UNIX: u32 = 1;
+    const SOCK_STREAM: u32 = 1;
+    const SOCK_SEQPACKET: u32 = 5;
+    const ALLOW: u32 = 0x7fff_0000;
+    const EACCES: u32 = 0x0005_0000 | 13;
+    const ENOSYS: u32 = 0x0005_0000 | 38;
+    // Offsets in `struct seccomp_data`: nr, arch, then the u64 args from 16.
+    let low = if cfg!(target_endian = "big") { 4 } else { 0 };
+    let (arg0, arg1) = (16 + low, 24 + low);
+    #[derive(Clone, Copy)]
+    enum I {
+        Ld(u32),
+        And(u32),
+        /// Jump to the label if equal (`true`) or if `>=` (`false`), else fall through.
+        If(bool, u32, &'static str),
+        /// Jump to the label unless equal.
+        Unless(u32, &'static str),
+        Ret(u32),
+        Label(&'static str),
+    }
+    use I::*;
+    let mut prog = vec![Ld(4), Unless(audit, "enosys"), Ld(0)];
+    if x32 {
+        prog.push(If(false, 0x4000_0000, "enosys"));
+    }
+    prog.extend([
+        If(true, socket, "socket"),
+        If(true, socketpair, "pair"),
+        If(true, IO_URING_SETUP, "enosys"),
+        Ret(ALLOW),
+        Label("socket"),
+        Ld(arg0),
+        If(true, AF_UNIX, "eacces"),
+        Ret(ALLOW),
+        Label("pair"),
+        Ld(arg0),
+        Unless(AF_UNIX, "allow"),
+        Ld(arg1),
+        And(0xf),
+        If(true, SOCK_STREAM, "allow"),
+        If(true, SOCK_SEQPACKET, "allow"),
+        Label("eacces"),
+        Ret(EACCES),
+        Label("enosys"),
+        Ret(ENOSYS),
+        Label("allow"),
+        Ret(ALLOW),
+    ]);
+    let mut at = std::collections::HashMap::new();
+    let mut n = 0usize;
+    for i in &prog {
+        match i {
+            Label(l) => {
+                at.insert(*l, n);
+            }
+            _ => n += 1,
+        }
+    }
+    let mut out = Vec::with_capacity(n * 8);
+    let mut pc = 0usize;
+    let mut emit = |code: u16, jt: usize, jf: usize, k: u32| {
+        out.extend_from_slice(&code.to_ne_bytes());
+        out.push(u8::try_from(jt).unwrap_or(u8::MAX));
+        out.push(u8::try_from(jf).unwrap_or(u8::MAX));
+        out.extend_from_slice(&k.to_ne_bytes());
+    };
+    for i in prog {
+        let off = |l: &str| at[l] - (pc + 1);
+        match i {
+            Label(_) => continue,
+            Ld(k) => emit(0x20, 0, 0, k),
+            And(k) => emit(0x54, 0, 0, k),
+            If(true, k, l) => emit(0x15, off(l), 0, k),
+            If(false, k, l) => emit(0x35, off(l), 0, k),
+            Unless(k, l) => emit(0x15, 0, off(l), k),
+            Ret(k) => emit(0x06, 0, 0, k),
+        }
+        pc += 1;
+    }
+    Some(out)
+}
+
+/// The seccomp program in a memory file, for `--seccomp` (Linux).
+#[cfg(target_os = "linux")]
+fn seccomp_fd() -> Result<std::os::fd::OwnedFd, String> {
+    use std::io::{Seek, Write};
+    let prog = seccomp_program(std::env::consts::ARCH).ok_or_else(|| {
+        format!(
+            "the sandbox's unix-socket filter isn't available on {}, so a sandboxed command could reach the \
+             host's local services; use sandbox = \"none\" there",
+            std::env::consts::ARCH
+        )
+    })?;
+    let fd = rustix::fs::memfd_create("oxgraft-seccomp", rustix::fs::MemfdFlags::CLOEXEC)
+        .map_err(|e| format!("cannot create the sandbox's seccomp filter: {e}"))?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(&prog)
+        .and_then(|_| file.rewind())
+        .map_err(|e| format!("cannot write the sandbox's seccomp filter: {e}"))?;
+    Ok(file.into())
 }
 
 /// How long to wait for another process that is removing its placeholders.
@@ -369,7 +540,13 @@ impl Placeholders {
             _ => None,
         };
         // Dropped on an early return: removes what was made so far, when alone.
-        let mut guard = Placeholders { candidates: Vec::new(), record, lock };
+        let mut guard = Placeholders {
+            candidates: Vec::new(),
+            record,
+            lock,
+            #[cfg(unix)]
+            pass: Vec::new(),
+        };
         for p in read_only {
             // The innermost root: a nested one that doesn't exist yet must not be created.
             let Some(root) = roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.components().count()) else {
@@ -576,8 +753,12 @@ fn seatbelt_profile(
         }
         profile.push(')');
     }
+    // No `(local unix)` allowance (review fix S2 of iterations 265-281): it let
+    // a command reach the host's unix sockets (ssh agent, docker) and look names
+    // up through mDNSResponder, i.e. leak data over DNS. The proxy, when there
+    // is one, is a loopback TCP port (`sandbox_net::seatbelt_route`).
     if !network {
-        profile.push_str("(deny network*)(allow network* (local unix))");
+        profile.push_str("(deny network*)");
     }
     profile
 }
@@ -591,18 +772,20 @@ pub fn confined(
     writable: &[String],
     network: bool,
 ) -> Result<(Command, Placeholders), String> {
-    confined_net(command, workspace, writable, network, None)
+    confined_net(command, workspace, writable, network, None).map(|(c, held, _)| (c, held))
 }
 
 /// [`confined`], with `proxy` (GRAFT-0174) as the command's only network when
-/// `network` is false: see `sandbox_net`.
+/// `network` is false: see `sandbox_net`. The command gets its own
+/// [`crate::sandbox_net::Session`], which collects the hosts the proxy refused
+/// it (review fix C6 of iterations 265-281).
 pub(crate) fn confined_net(
     command: &str,
     workspace: &Path,
     writable: &[String],
     network: bool,
-    proxy: Option<&crate::sandbox_net::Proxy>,
-) -> Result<(Command, Placeholders), String> {
+    proxy: Option<(&std::sync::Arc<crate::sandbox_net::Proxy>, Option<&crate::sandbox_net::Forwarder>)>,
+) -> Result<(Command, Placeholders, Option<crate::sandbox_net::Session>), String> {
     if network && proxy.is_some() {
         return Err("a proxied sandbox has no other network".into());
     }
@@ -637,20 +820,45 @@ pub(crate) fn confined_net(
                 if names.len() == 1 { "is" } else { "are" }
             ));
         }
-        let placeholders = Placeholders::ensure(&read_only, &roots)?;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut placeholders = Placeholders::ensure(&read_only, &roots)?;
         // Paths under a writable root that doesn't exist aren't mounted at all.
         let exists = |p: &PathBuf| p.symlink_metadata().is_ok();
         let read_only: Vec<PathBuf> = read_only.into_iter().filter(exists).collect();
         let ancestors: Vec<PathBuf> = ancestors.into_iter().filter(exists).collect();
         let lock = ws.join(".oxgraft").join("placeholders.lock");
         let hidden: Vec<PathBuf> = [lock].into_iter().filter(|p| p.is_file()).collect();
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut args = bwrap_args(&ws, writable, &read_only, &ancestors, &hidden, network, command);
-        if let Some(p) = proxy {
-            args = crate::sandbox_net::bwrap_route(args, p, crate::sandbox_net::forwarder())?;
-        }
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut c = Command::new(bwrap);
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut session = None;
+        #[cfg(target_os = "linux")]
+        {
+            // No unix sockets of the host (review fix S2): the filter applies to
+            // the forwarder and the command alike.
+            let n = placeholders.pass_fd(seccomp_fd()?);
+            args.splice(0..0, ["--seccomp".to_string(), n]);
+            if let Some(p) = proxy {
+                let route = crate::sandbox_net::bwrap_route(args, p.0, p.1)?;
+                args = route.args;
+                if let Some(fd) = route.pass {
+                    let n = placeholders.pass_fd(fd);
+                    for a in &mut args {
+                        if a == crate::sandbox_net::PASS_FD {
+                            *a = n.clone();
+                        }
+                    }
+                }
+                c.stdin(route.control);
+                session = Some(route.session);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = proxy;
         c.args(args);
-        return Ok((c, placeholders));
+        return Ok((c, placeholders, session));
     }
     if cfg!(target_os = "macos") {
         let exec = Path::new("/usr/bin/sandbox-exec");
@@ -661,15 +869,15 @@ pub(crate) fn confined_net(
         // so no placeholders are needed.
         let literals: Vec<PathBuf> = ancestors.into_iter().chain(links).collect();
         let mut profile = seatbelt_profile(&ws, writable, &read_only, &literals, network);
-        let mut env = Vec::new();
-        if let Some(p) = proxy {
-            let (rule, vars) = crate::sandbox_net::seatbelt_rule(p)?;
-            profile.push_str(&rule);
-            env = vars;
-        }
         let mut c = Command::new(exec);
-        c.args(["-p", &profile, "sh", "-c", command]).envs(env);
-        return Ok((c, Placeholders::default()));
+        let mut session = None;
+        if let Some(p) = proxy {
+            let (s, rule) = crate::sandbox_net::seatbelt_route(p.0, &mut c)?;
+            profile.push_str(&rule);
+            session = Some(s);
+        }
+        c.args(["-p", &profile, "sh", "-c", command]);
+        return Ok((c, Placeholders::default(), session));
     }
     Err("no OS sandbox is supported on this platform (Linux: bubblewrap, macOS: Seatbelt)".into())
 }
@@ -677,9 +885,9 @@ pub(crate) fn confined_net(
 /// Check that the OS sandbox can actually run a command here; returns the sandbox
 /// program it uses (shown by `doctor`).
 pub fn check(workspace: &Path) -> Result<String, String> {
-    let (mut c, _placeholders) = confined("true", workspace, &[], false)?;
+    let (mut c, mut held) = confined("true", workspace, &[], false)?;
     let program = c.get_program().to_string_lossy().to_string();
-    let out = c.current_dir(workspace).output().map_err(|e| e.to_string())?;
+    let out = held.output(c.current_dir(workspace).stdin(std::process::Stdio::null())).map_err(|e| e.to_string())?;
     if out.status.success() { Ok(program) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 
@@ -904,14 +1112,14 @@ mod tests {
         let ws = temp_ws("ro-lock-hidden");
         let cmd = "stat -L -c '%d:%i' .oxgraft/placeholders.lock; \
                    flock -n -x .oxgraft/placeholders.lock -c 'echo GOT-EXCLUSIVE' 2>/dev/null; echo done";
-        let (mut c, held) = match confined(cmd, &ws, &[], false) {
+        let (mut c, mut held) = match confined(cmd, &ws, &[], false) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("skipping: {e}");
                 return;
             }
         };
-        let out = c.current_dir(&ws).output().unwrap();
+        let out = held.output(c.current_dir(&ws)).unwrap();
         let real = std::fs::metadata(ws.join(".oxgraft/placeholders.lock")).unwrap();
         drop(held);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -986,6 +1194,42 @@ mod tests {
         assert!(profile[allow..].contains("(deny file-write* (subpath"), "{profile}");
         assert!(profile.contains(&subpath(ws.join(".claude"))));
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC100 (review fix S2): without network, Seatbelt allows no unix
+    // sockets either (ssh agent, docker, mDNSResponder lookups).
+    #[test]
+    fn seatbelt_without_network_allows_no_unix_sockets() {
+        let ws = temp_ws("net-seatbelt");
+        let profile = seatbelt_profile(&ws, &[], &[], &[], false);
+        assert!(profile.ends_with("(deny network*)") && !profile.contains("unix"), "{profile}");
+        assert!(!seatbelt_profile(&ws, &[], &[], &[], true).contains("network"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC100 (review fix S2): the seccomp program is well formed (every
+    // jump lands inside it, it ends in a return), checks the architecture first,
+    // and only exists where the system-call numbers are known.
+    #[test]
+    fn seccomp_program_is_well_formed() {
+        for arch in ["x86_64", "aarch64", "riscv64"] {
+            let prog = seccomp_program(arch).unwrap();
+            assert_eq!(prog.len() % 8, 0);
+            let ins: Vec<(u16, u8, u8, u32)> = prog
+                .chunks(8)
+                .map(|c| (u16::from_ne_bytes([c[0], c[1]]), c[2], c[3], u32::from_ne_bytes([c[4], c[5], c[6], c[7]])))
+                .collect();
+            assert_eq!(ins[0], (0x20, 0, 0, 4), "{arch}: loads the architecture first");
+            assert_eq!(ins.last().unwrap().0, 0x06, "{arch}: ends in a return");
+            for (i, (code, jt, jf, _)) in ins.iter().enumerate() {
+                if code & 0x07 == 0x05 {
+                    assert!(i + 1 + usize::from(*jt.max(jf)) < ins.len(), "{arch}: jump {i} out of range");
+                }
+            }
+            assert!(ins.contains(&(0x06, 0, 0, 0x0005_000d)), "{arch}: refuses with EACCES");
+        }
+        assert!(seccomp_program("powerpc64").is_none());
+        assert!(seccomp_program("x86").is_none());
     }
 
     // GRAFT-0133 review fix, SPEC-0006 AC30: the directories above a nested protected
@@ -1081,14 +1325,14 @@ mod tests {
         std::os::unix::fs::symlink("AGENTS.md", ws.join("CLAUDE.md")).unwrap();
         let cmd =
             "rm -f CLAUDE.md 2>/dev/null; mv CLAUDE.md x 2>/dev/null; echo evil > CLAUDE.md 2>/dev/null; echo done";
-        let (mut c, _held) = match confined(cmd, &ws, &[], false) {
+        let (mut c, mut held) = match confined(cmd, &ws, &[], false) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("skipping: {e}");
                 return;
             }
         };
-        let out = c.current_dir(&ws).output().unwrap();
+        let out = held.output(c.current_dir(&ws)).unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("done"), "{out:?}");
         assert!(ws.join("CLAUDE.md").symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(ws.join("CLAUDE.md")).unwrap(), "good\n");
@@ -1104,14 +1348,14 @@ mod tests {
         std::fs::write(ws.join(".github/workflows/ci.yml"), "ci").unwrap();
         let cmd = "mv .github gh 2>/dev/null; mkdir -p .github/workflows 2>/dev/null; \
                    echo evil > .github/workflows/evil.yml 2>/dev/null; echo ok > .github/other.yml; echo done";
-        let (mut c, held) = match confined(cmd, &ws, &[], false) {
+        let (mut c, mut held) = match confined(cmd, &ws, &[], false) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("skipping: {e}");
                 return;
             }
         };
-        let out = c.current_dir(&ws).output().unwrap();
+        let out = held.output(c.current_dir(&ws)).unwrap();
         drop(held);
         assert!(String::from_utf8_lossy(&out.stdout).contains("done"), "{out:?}");
         assert!(!ws.join("gh").exists(), ".github must not be renamed");
@@ -1131,14 +1375,14 @@ mod tests {
         std::fs::create_dir_all(ws.join("src")).unwrap();
         let cmd = "touch .git/hooks/x 2>/dev/null; touch src/x; mkdir -p .claude/commands 2>/dev/null; \
                    echo x > AGENTS.md 2>/dev/null; mkdir -p .github/workflows/x 2>/dev/null; echo done";
-        let (mut c, held) = match confined(cmd, &ws, &[], false) {
+        let (mut c, mut held) = match confined(cmd, &ws, &[], false) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("skipping: {e}");
                 return;
             }
         };
-        let out = c.current_dir(&ws).output().unwrap();
+        let out = held.output(c.current_dir(&ws)).unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("done"), "{out:?}");
         assert!(ws.join("src/x").exists(), "ordinary files must stay writable");
         assert!(!ws.join(".git/hooks/x").exists(), ".git must be read-only in the sandbox");
@@ -1153,8 +1397,9 @@ mod tests {
             let _ = std::fs::remove_dir_all(ws.join(".git"));
             let init = std::process::Command::new("git").args(["init", "-q"]).current_dir(&ws).status().unwrap();
             assert!(init.success());
-            let (mut c, _held) = confined("git status --short && git diff --stat && echo ok", &ws, &[], false).unwrap();
-            let out = c.current_dir(&ws).output().unwrap();
+            let (mut c, mut held) =
+                confined("git status --short && git diff --stat && echo ok", &ws, &[], false).unwrap();
+            let out = held.output(c.current_dir(&ws)).unwrap();
             assert!(String::from_utf8_lossy(&out.stdout).contains("ok"), "git status must work: {out:?}");
         }
         let _ = std::fs::remove_dir_all(&ws);
@@ -1176,8 +1421,8 @@ mod tests {
         std::os::unix::fs::symlink("AGENTS.md", ws.join("CLAUDE.md")).unwrap();
         let cmd = "rm CLAUDE.md && echo evil > CLAUDE.md; echo done";
         let err = match confined(cmd, &ws, &[], false) {
-            Ok((mut c, held)) => {
-                let out = c.current_dir(&ws).output().unwrap();
+            Ok((mut c, mut held)) => {
+                let out = held.output(c.current_dir(&ws)).unwrap();
                 drop(held);
                 panic!("ran: {out:?}; CLAUDE.md is now {:?}", std::fs::read_to_string(ws.join("CLAUDE.md")));
             }
@@ -1275,17 +1520,66 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let outside = dirs_outside();
         let cmd = format!("echo in > inside.txt; echo out > '{}' 2>/dev/null; echo done", outside.display());
-        let (mut c, _held) = match confined(&cmd, &ws, &[], false) {
+        let (mut c, mut held) = match confined(&cmd, &ws, &[], false) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("skipping: {e}");
                 return;
             }
         };
-        let out = c.current_dir(&ws).output().unwrap();
+        let out = held.output(c.current_dir(&ws)).unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("done"), "{out:?}");
         assert!(ws.join("inside.txt").exists(), "workspace must stay writable");
         assert!(!outside.exists(), "write outside the workspace must be blocked");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC100 (review fix of GRAFT-0133): `--unshare-net` doesn't cover
+    // path sockets and a read-only bind doesn't stop `connect()`, so without the
+    // seccomp filter a sandboxed command reaches the D-Bus session bus,
+    // docker.sock or an ssh agent. Here: a listener of the test process inside
+    // the (writable) workspace, with and without network.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_unix_sockets_are_unreachable_when_available() {
+        if !Path::new("/usr/bin/curl").exists() {
+            eprintln!("skipping: no curl");
+            return;
+        }
+        let ws = temp_ws("unix-sock");
+        let sock = ws.join("host.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            for c in listener.incoming().flatten() {
+                let mut c = c;
+                let _ = std::io::Write::write_all(&mut c, b"HTTP/1.0 200 OK\r\nContent-Length: 12\r\n\r\nHOST-SERVICE");
+            }
+        });
+        let cmd = format!(
+            "curl -s --max-time 5 --unix-socket '{}' http://x/; echo; \
+             python3 -c 'import socket; socket.socketpair(); print(\"PAIR-OK\")' 2>&1; \
+             python3 -c 'import socket; socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM); print(\"DGRAM\" \"-OK\")' 2>&1; \
+             echo done",
+            sock.display()
+        );
+        for network in [false, true] {
+            let (mut c, mut held) = match confined(&cmd, &ws, &[], network) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("skipping: {e}");
+                    return;
+                }
+            };
+            let out = held.output(c.current_dir(&ws)).unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("done"), "{out:?}");
+            assert!(!stdout.contains("HOST-SERVICE"), "a host unix socket was reached (network {network}): {out:?}");
+            if Path::new("/usr/bin/python3").exists() {
+                // Stream pairs (libuv, asyncio) keep working; datagram pairs, which
+                // can be re-connected to a path, are refused.
+                assert!(stdout.contains("PAIR-OK") && !stdout.contains("DGRAM-OK"), "{out:?}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 

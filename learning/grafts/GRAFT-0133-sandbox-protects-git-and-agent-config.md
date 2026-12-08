@@ -217,3 +217,24 @@ placeholder is created, and a path is removed only while it still has that
 device and inode; entries that don't match, or are in the older format, are
 dropped without removing anything. SPEC-0006 AC71; test
 `recorded_paths_are_removed_only_if_oxgraft_made_them`.
+
+## Review fix (iteration 286)
+
+The Linux sandbox could `connect()` to any unix socket on the host
+(`--unshare-net` doesn't cover socket files and a read-only bind doesn't stop
+`connect`): the D-Bus session bus (`systemd-run --user` runs anything outside
+the sandbox), docker.sock, ssh and gpg agents. bubblewrap now loads a seccomp
+filter (`--seccomp`, a hand-built classic BPF program in a memfd handed only
+to that bubblewrap, no `unsafe`) that refuses `socket(AF_UNIX)` and datagram
+`socketpair(AF_UNIX)` with `EACCES` and `io_uring_setup` and other ABIs' calls
+with `ENOSYS`; stream and seqpacket pairs still work. Unknown architectures
+(not x86_64, aarch64, riscv64) refuse the sandbox. The network forwarder
+(GRAFT-0174) no longer opens a unix socket, so the filter covers it too.
+macOS: a profile without network no longer has `(allow network* (local
+unix))`, which also allowed DNS through mDNSResponder. The GRAFT-0147 prompt
+note says local services are unreachable. Sandboxed commands start through
+`Placeholders::spawn`. SPEC-0006 AC100; tests
+`host_unix_sockets_are_unreachable_when_available` (failed first: it printed
+`HOST-SERVICE`), `seccomp_program_is_well_formed`,
+`seatbelt_without_network_allows_no_unix_sockets`,
+`proxied_commands_cannot_reach_host_unix_sockets`.

@@ -166,8 +166,10 @@ impl Bash {
         let mut sandboxed = None;
         // Read-only placeholders for missing protected paths: held until the command ends.
         let mut placeholders = None;
-        // The egress proxy, when the sandbox allows some hosts (GRAFT-0174).
-        let mut proxy = None;
+        // This command's way to the egress proxy, when the sandbox allows some
+        // hosts (GRAFT-0174): it collects the hosts refused to this command
+        // only (review fix C6 of iterations 265-281).
+        let mut proxy: Option<crate::sandbox_net::Session> = None;
         let mut cmd = match ctx.sandbox.confinement(&parts) {
             Confinement::None => shell(command),
             Confinement::Restricted { writable, network, allowed_hosts } => {
@@ -192,8 +194,12 @@ impl Bash {
                 }
             }
         };
+        // A proxied command's stdin is the forwarder's channel to the proxy
+        // (Linux); the forwarder gives the command `/dev/null`.
+        if proxy.is_none() || !cfg!(target_os = "linux") {
+            cmd.stdin(Stdio::null());
+        }
         cmd.current_dir(ctx.workspace)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // Keep tools non-interactive and output plain (lesson shared by Codex, Claude Code, SWE-agent).
@@ -219,15 +225,31 @@ impl Bash {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let mut child = match cmd.spawn() {
+        // Sandboxed: through the placeholders guard, which hands bubblewrap the
+        // descriptors it reads (the seccomp filter, review fix S2).
+        let spawned = match placeholders.as_mut() {
+            Some(held) => held.spawn(&mut cmd),
+            None => cmd.spawn(),
+        };
+        let mut child = match spawned {
             Ok(c) => c,
             Err(e) => return ToolOutput::error(format!("could not start shell: {e}")),
         };
         if background && input.get("background").and_then(Value::as_bool).unwrap_or(false) {
             return match crate::background::start(child, command, placeholders) {
-                Ok(id) => ToolOutput::ok(format!(
-                    "started background command {id}; read its output with bash_output {{\"id\": {id}}} (it is stopped when the run ends)"
-                )),
+                Ok(id) => {
+                    // Hosts refused to it show in its own output (review fix C6).
+                    if let Some(session) = proxy {
+                        session.forward_denied(move |host| {
+                            crate::background::note(id, &crate::sandbox_net::denied_note(&[host.to_string()]))
+                        });
+                        crate::background::keep(id, Box::new(session));
+                    }
+                    ToolOutput::ok(format!(
+                        "started background command {id}; read its output with bash_output {{\"id\": {id}}} (it is \
+                         stopped when the run ends)"
+                    ))
+                }
                 Err(e) => ToolOutput::error(e),
             };
         }

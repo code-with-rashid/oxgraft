@@ -287,9 +287,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
 - **AC83** The proxy refuses IP literals in any spelling, cloud metadata
   names, names that resolve only to loopback, link-local, unspecified,
   multicast or metadata addresses, and requests that are not proxy requests.
-- **AC84** On Linux the sandbox keeps `--unshare-net`; the proxy's unix socket
-  and the forwarder are bound in after every other mount, and the command runs
-  under the forwarder, which listens on 127.0.0.1 inside the sandbox. In the
+- **AC84** On Linux the sandbox keeps `--unshare-net`; the forwarder is bound
+  in read-only after every other mount, and the command runs under the
+  forwarder, which listens on 127.0.0.1 inside the sandbox and hands each
+  connection to the proxy over a socket pair it gets as stdin. In the
   real sandbox, `curl` reaches a listed host over HTTP and through `CONNECT`, a
   non-listed host gets 403, and bypassing the proxy reaches nothing. On macOS
   the Seatbelt profile allows outbound connections only to the proxy's
@@ -340,3 +341,47 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`-m`, `--message`, `--grep`, `-e`, `--format` …) and the pattern operand of
   `grep`, `rg`, `sed`, `awk` and the like, so the commands of AC57 stay
   allowed.
+- **AC100** A sandboxed command can't reach the host's unix sockets (D-Bus,
+  docker.sock, ssh and gpg agents), with or without network. Linux: bubblewrap
+  loads a seccomp filter (`--seccomp`) for the forwarder and the command that
+  refuses `socket(AF_UNIX)` and `socketpair(AF_UNIX)` other than stream and
+  seqpacket pairs with `EACCES`, and `io_uring_setup` and other ABIs' calls
+  with `ENOSYS`; where its system-call numbers aren't known (not x86_64,
+  aarch64 or riscv64) the sandbox is refused. macOS: a profile without network
+  allows no unix sockets (no mDNSResponder lookups either). The sandbox note in
+  the system prompt says so.
+- **AC101** The proxy relays one plain-HTTP request per connection: the
+  rewritten head and exactly `Content-Length` body bytes, then only the
+  answer; nothing the client sends after it reaches the upstream, so a second
+  request can't name another `Host` at the same address. A request with
+  `Transfer-Encoding` gets `501`. (A `CONNECT` tunnel to a listed host can
+  still reach other sites on the same CDN through TLS SNI; that is inherent to
+  a host allowlist.)
+- **AC102** In a proxied command, inherited proxy settings that tools prefer
+  over `HTTPS_PROXY` are removed (names ending in `_proxy`, `-proxy` or
+  `noproxy`, `CLOUDSDK_PROXY_*`, `GIT_PROXY_COMMAND`; not `GOPROXY` or
+  `GONOPROXY`); `npm_config_proxy`, `npm_config_https_proxy`,
+  `YARN_HTTP(S)_PROXY` point at the proxy and `npm_config_noproxy` is empty;
+  Java proxy properties in `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` and
+  `JDK_JAVA_OPTIONS` are replaced with the proxy's.
+- **AC103** A proxy serves at most 64 connections at once (more get `503`),
+  a request head must arrive within 30 s in all, a relay with no bytes either
+  way for 5 minutes is closed, and a connection whose thread can't start is
+  closed without stopping the proxy.
+- **AC104** Each proxied command has its own way to the proxy (Linux: a socket
+  pair; macOS: a loopback port); the hosts refused through it are noted in
+  that command's result only. A background command's refusals are added to
+  its own output as they happen.
+- **AC105** The proxy also refuses IPv6 forms of blocked IPv4 addresses
+  (IPv4-compatible, NAT64 `64:ff9b::/96` and the whole `64:ff9b:1::/48`, 6to4)
+  and broadcast; private ranges (RFC 1918, ULA, CGNAT) stay reachable through
+  a listed name. A non-ASCII `sandbox_network` entry is a config error asking
+  for its punycode form. Credentials in an absolute URI get `400` (send an
+  `Authorization` header); the request path and query are forwarded byte for
+  byte.
+- **AC106** The forwarder is the `oxgraft` binary opened at startup: when the
+  file at its path is replaced or removed during a session, the sandbox gets a
+  copy of the opened one (`--file`); when it can't be opened at all, proxied
+  commands are refused with a message saying so.
+- **AC107** The proxy creates no files: nothing of it is left in the temp
+  directory after a session.

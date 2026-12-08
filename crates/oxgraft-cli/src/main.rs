@@ -561,9 +561,8 @@ fn main() -> ExitCode {
     if args.get(1).is_some_and(|a| a == oxgraft_tools::sandbox_net::FORWARD_ARG) {
         std::process::exit(oxgraft_tools::sandbox_net::forward_main(&args[2..]));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        oxgraft_tools::sandbox_net::set_forwarder(exe);
-    }
+    // Opened now, so an upgrade during the session can't take it away (review fix 292).
+    oxgraft_tools::sandbox_net::set_current_forwarder();
     let cli = parse_cli(args).unwrap_or_else(|e| e.exit());
     #[cfg(unix)]
     stop_on_termination();

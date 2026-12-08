@@ -96,3 +96,71 @@ Needs eval tasks that add a dependency (cargo, npm, pip) under the
 ## Decision
 
 Pending.
+
+## Review fix (iteration 287)
+
+Only the first plain-HTTP request head on a connection was checked; later ones
+went upstream raw, so a listed host on a shared CDN reached any other `Host`
+there. The proxy now relays one request per connection: the rewritten head
+and exactly `Content-Length` body bytes (on their own thread, for `Expect:
+100-continue`), then only the answer; `Transfer-Encoding` gets 501. ADR 0013
+and the docs state the remaining CONNECT/SNI limit. SPEC-0006 AC101; tests
+`plain_http_relays_one_request_per_connection`,
+`plain_http_carries_one_request_per_connection` (real sandbox).
+
+## Review fix (iteration 288)
+
+Host proxy settings leaked into the sandbox and won over Oxgraft's
+(`npm_config_https_proxy`, `npm_config_noproxy`, `YARN_HTTPS_PROXY`,
+`JAVA_TOOL_OPTIONS -Dhttps.proxyHost`, …), so `npm install` failed behind any
+corporate proxy. Variables ending in `_proxy`/`-proxy`/`noproxy`,
+`CLOUDSDK_PROXY_*` and `GIT_PROXY_COMMAND` are removed (not `GOPROXY`,
+`GONOPROXY`); npm's and Yarn's are set to the proxy; Java proxy properties are
+replaced with the proxy's. SPEC-0006 AC102; tests
+`host_proxy_variables_are_replaced`,
+`host_proxy_settings_are_replaced_in_the_sandbox`.
+
+## Review fix (iteration 289)
+
+One unbounded thread per connection in the Oxgraft process, a per-read head
+timeout (one byte every 29 s kept a connection), no relay timeout, and a
+failed `thread::spawn` panicked the accept loop. Now: at most 64 connections
+per proxy (503 beyond), a 30 s deadline for the whole head, relays closed after
+5 minutes without bytes either way, and `thread::Builder` errors close only
+that connection. SPEC-0006 AC103; test `proxy_connections_are_bounded`.
+
+## Review fix (iteration 290)
+
+Refused hosts were taken from the shared per-allowlist proxy after each
+foreground command, so a background command's refusals showed on the next
+command and hid its own sandbox hint. Each command now has its own way in (a
+socket pair on Linux, a loopback port on macOS) with its own sink; a
+background command's refusals are added to its own output. SPEC-0006 AC104;
+tests `refusals_go_to_the_session_that_caused_them`,
+`sandboxed_curl_reaches_only_listed_hosts`.
+
+## Review fix (iteration 291)
+
+`/tmp/oxgraft-net-<pid>-<n>/proxy.sock` directories were never removed. The
+Linux forwarder now gets its channel to the proxy as stdin and passes each
+connection with `SCM_RIGHTS`, so there is no socket file at all. SPEC-0006
+AC107; checked in `sandboxed_curl_reaches_only_listed_hosts`.
+
+## Review fix (iteration 292)
+
+After the `oxgraft` binary was replaced mid-session, binding `current_exe()`
+failed and every proxied command failed unexplained. The CLI opens the binary
+at startup (`/proc/self/exe`); while the file at its path is the one opened it
+is bound read-only, otherwise bubblewrap gets a copy of the opened one
+(`--perms 0555 --file`); one that can't be opened fails closed saying so.
+SPEC-0006 AC106; tests `a_replaced_binary_still_forwards`,
+`bwrap_route_runs_the_command_under_the_forwarder`.
+
+## Review fix (iteration 293)
+
+NAT64 (`64:ff9b::/96`; `64:ff9b:1::/48` whole), IPv4-compatible and 6to4 forms
+of loopback, link-local and metadata addresses, and broadcast, are refused;
+private ranges stay reachable on purpose (said in AC105 and ADR 0013).
+Non-ASCII entries ask for punycode. URL credentials get 400 instead of being
+dropped silently, and the request path and query are forwarded byte for byte.
+SPEC-0006 AC105; test `embedded_addresses_idn_credentials_and_paths`.

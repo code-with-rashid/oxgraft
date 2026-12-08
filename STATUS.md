@@ -150,7 +150,10 @@ renders them (`pnpm site:dev`) and so does GitHub.
 - `sandbox_network` (0174): the macOS path has never run (no Mac in the dev
   container; CI covers only its unit tests). SOCKS, git over ssh and programs
   that ignore proxy variables still get no network; language servers get no
-  network; proxy refusals aren't reported for background commands.
+  network. A listed host on a shared CDN lets HTTPS reach other sites there
+  (SNI; ADR 0013). Sandboxed commands can't use host unix sockets (docker,
+  ssh/gpg agents; fix 286), and the Linux sandbox is refused on CPUs other
+  than x86_64, aarch64 and riscv64.
 
 ## Next up
 

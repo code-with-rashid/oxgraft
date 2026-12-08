@@ -189,7 +189,7 @@ struct Server {
 impl Server {
     fn start(config: &LspServerConfig, workspace: &Path, confinement: &Confinement) -> Result<Server, String> {
         let program = resolve_program(&config.command, workspace, std::env::var_os("PATH").as_deref())?;
-        let (mut cmd, held) = match confinement {
+        let (mut cmd, mut held) = match confinement {
             Confinement::None => {
                 let mut c = Command::new(&program);
                 c.args(&config.args);
@@ -221,7 +221,11 @@ impl Server {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start `{}`: {e}", program.display()))?;
+        let spawned = match held.as_mut() {
+            Some(h) => h.spawn(&mut cmd),
+            None => cmd.spawn(),
+        };
+        let mut child = spawned.map_err(|e| format!("cannot start `{}`: {e}", program.display()))?;
         // `kill_all` (second Ctrl-C, SIGTERM, SIGHUP) stops its group too: `exit`
         // runs no destructors (SPEC-0002 AC81). Untracked again in `kill_tree`.
         crate::background::track_foreground(child.id(), true);

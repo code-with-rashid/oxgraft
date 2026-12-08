@@ -39,6 +39,8 @@ struct Process {
     /// Read-only placeholders the OS sandbox made for this command; removed
     /// when the process is forgotten (after it was stopped).
     _placeholders: Option<crate::sandbox::Placeholders>,
+    /// Kept alive with the process: its way to the sandbox proxy (review fix C6).
+    kept: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 impl Process {
@@ -194,6 +196,7 @@ pub fn start(
             notified: false,
             exit_seen: None,
             _placeholders: placeholders,
+            kept: Vec::new(),
         },
     );
     Ok(id)
@@ -229,9 +232,29 @@ pub(crate) fn adopt(
         notified: false,
         exit_seen: None,
         _placeholders: placeholders.take(),
+        kept: Vec::new(),
     };
     reg.insert(id, process);
     Ok((id, output))
+}
+
+/// Add `text` to the output of background command `id`, as if it printed it.
+pub(crate) fn note(id: u32, text: &str) {
+    if let Ok(reg) = registry().lock()
+        && let Some(p) = reg.get(&id)
+        && let Ok(mut o) = p.output.lock()
+    {
+        o.push(text.as_bytes());
+    }
+}
+
+/// Keep `value` until background command `id` is forgotten.
+pub(crate) fn keep(id: u32, value: Box<dyn std::any::Any + Send>) {
+    if let Ok(mut reg) = registry().lock()
+        && let Some(p) = reg.get_mut(&id)
+    {
+        p.kept.push(value);
+    }
 }
 
 /// Process groups of foreground commands now running (GRAFT-0141: they lead
@@ -670,6 +693,7 @@ mod tests {
             notified: false,
             exit_seen: None,
             _placeholders: None,
+            kept: Vec::new(),
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while p.exit_seen.is_none() {
@@ -708,6 +732,7 @@ mod tests {
                 notified: false,
                 exit_seen: None,
                 _placeholders: None,
+                kept: Vec::new(),
             }
         };
         let mut reg = BTreeMap::new();

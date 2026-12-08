@@ -665,10 +665,17 @@ fn sandbox_note(sandbox: &dyn oxgraft_seams::Sandbox) -> Option<String> {
         );
         proxied.as_str()
     };
+    // Review fix S2 of iterations 265-281: the host's unix sockets are out of
+    // reach too, so an ssh-agent `git push` or a `docker` call fails.
+    let local = if network {
+        ""
+    } else {
+        " The host's local services (unix sockets: ssh agent, docker, D-Bus) can't be reached either."
+    };
     Some(format!(
         "\nSandbox: bash commands run in an OS sandbox. They can write only to {}; .git, agent config \
          (.agents, .claude, .oxgraft, .github/workflows, AGENTS.md, .mcp.json …) and everything outside are \
-         read-only, so `git commit` from bash fails. Network access is {net}. If a command fails because of \
+         read-only, so `git commit` from bash fails. Network access is {net}.{local} If a command fails because of \
          these limits, do not retry it or look for a way around them: finish what you can and say what needs \
          to be run outside the sandbox.\n",
         places.join(", ")

@@ -1664,6 +1664,8 @@ fn the_sandbox_note_names_the_proxied_hosts() {
     assert!(prompt.contains("Network access is limited to HTTP(S) through a proxy"), "{prompt}");
     assert!(prompt.contains("`crates.io`, `*.npmjs.org`"), "{prompt}");
     assert!(!prompt.contains("Network access is blocked"), "{prompt}");
+    // SPEC-0006 AC100: the host's unix sockets are named as unreachable too.
+    assert!(prompt.contains("unix sockets: ssh agent, docker, D-Bus"), "{prompt}");
 }
 
 /// Says yes, but first changes files on disk as if another process did while
