@@ -1958,3 +1958,59 @@ fn a_failed_summary_falls_back_to_a_trace() {
     assert_eq!(session.compactions, 0, "without the fallback the failed summary compacts nothing");
     assert!(events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("compaction failed"))));
 }
+
+/// A stand-in MCP tool for the deferral test.
+struct FakeMcp;
+
+impl oxgraft_seams::Tool for FakeMcp {
+    fn spec(&self, _: &dyn oxgraft_seams::EditFormat) -> oxgraft_seams::ToolSpec {
+        oxgraft_seams::ToolSpec {
+            name: "mcp__gh__create_issue".into(),
+            description: "Create a GitHub issue".into(),
+            input_schema: json!({"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}),
+        }
+    }
+    fn action(&self, _: &serde_json::Value) -> oxgraft_seams::Action {
+        oxgraft_seams::Action { tool: "mcp__gh__create_issue".into(), resource: "gh".into() }
+    }
+    fn run(&self, input: &serde_json::Value, _: &oxgraft_seams::ToolContext<'_>) -> oxgraft_seams::ToolOutput {
+        oxgraft_seams::ToolOutput::ok(format!("created {}", input["title"]))
+    }
+}
+
+// SPEC-0005 AC20 (GRAFT-0167): with defer_mcp_tools, MCP schemas are sent only
+// after tool_search finds them, and stay listed once used.
+#[test]
+fn deferred_mcp_tools_are_found_with_tool_search() {
+    let ws = Ws::new("deferred");
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"tool_calls": [{"name": "tool_search", "input": {"query": "github issue"}}]},
+        {"tool_calls": [{"name": "mcp__gh__create_issue", "input": {"title": "bug"}}]},
+        {"text": "done"},
+        {"text": "second turn"}
+    ]}))
+    .unwrap();
+    let provider = Recording { inner: Mock::new(script), seen: Default::default() };
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.defer_mcp_tools = true;
+    let mut tools = oxgraft_tools::builtin();
+    tools.push(Box::new(FakeMcp));
+    let mut agent = Agent::new(&toolkit, &provider, tools, &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "file a bug", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.status, Status::Done);
+    let results = tool_results(&events);
+    assert!(results[0].0 && results[0].1.contains("mcp__gh__create_issue"), "{:?}", results[0]);
+    assert!(results[1].0 && results[1].1.contains("created"), "{:?}", results[1]);
+    // The next user turn still lists the tool: it is in the history.
+    agent.run(&mut session, "again", &mut |e| events.push(e.clone()));
+    let seen = provider.seen.lock().unwrap();
+    let has = |i: usize, name: &str| seen[i].1.iter().any(|n| n == name);
+    assert!(!has(0, "mcp__gh__create_issue") && has(0, "tool_search") && has(0, "read"));
+    assert!(has(1, "mcp__gh__create_issue") && !has(1, "tool_search"));
+    assert!(has(3, "mcp__gh__create_issue"));
+}

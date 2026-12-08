@@ -112,6 +112,7 @@ stream = true                  # show replies as they are written (OXGRAFT_STREA
                                  # a stalled stream is retried once; OXGRAFT_STREAM_MAX_SECS (default 1800) caps a stream's total time
 checkpoints = true             # snapshot the workspace after changing turns (private git repo in your data dir; OXGRAFT_DATA_DIR overrides)
 pin_system_prompt = false      # trial: keep a session's system prompt byte-stable (prompt cache); AGENTS.md edits arrive as a diff with your next message
+defer_mcp_tools = false        # trial: MCP tool schemas stay out of requests until the model finds them with `tool_search` (saves context with big MCP servers)
 
 # User config only: workspaces whose own hooks and MCP servers may run.
 trusted_workspaces = ["/home/me/code/my-repo"]

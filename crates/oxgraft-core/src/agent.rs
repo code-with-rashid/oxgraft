@@ -111,6 +111,9 @@ pub struct AgentConfig {
     /// in the session; changed project instructions arrive as a `<context_update>`
     /// diff at the start of the next user turn. Off by default (trial).
     pub pin_system_prompt: bool,
+    /// Keep MCP tool schemas out of requests until `tool_search` finds them
+    /// (GRAFT-0167, after Hermes Agent and VT Code). Off by default (trial).
+    pub defer_mcp_tools: bool,
 }
 
 impl AgentConfig {
@@ -138,6 +141,7 @@ impl AgentConfig {
             subagent_types: Vec::new(),
             secrets: crate::secrets::Secrets::default(),
             pin_system_prompt: false,
+            defer_mcp_tools: false,
         }
     }
 
@@ -424,6 +428,8 @@ struct RunState {
     tools: Option<Vec<String>>,
     /// A call the user just rewrote at the approval prompt (GRAFT-0161).
     user_edited: Option<Value>,
+    /// Deferred tools `tool_search` has found this run (GRAFT-0167).
+    found_tools: HashSet<String>,
 }
 
 /// Tools that can't change the workspace, so a turn using only these needs no checkpoint.
@@ -755,6 +761,7 @@ impl<'a> Agent<'a> {
             todo_reminded: false,
             tools,
             user_edited: None,
+            found_tools: HashSet::new(),
         };
         // Attached files count as read, so the model can edit them straight away.
         for path in attached {
@@ -812,7 +819,13 @@ impl<'a> Agent<'a> {
                 model: self.backend(depth).1.to_string(),
                 system: system.clone(),
                 messages: crate::context::view(&session.messages, &session.elided_outputs),
-                tools: specs.clone(),
+                tools: if depth == 0 && self.config.defer_mcp_tools {
+                    let mut found = crate::deferred::used_in(&session.messages);
+                    found.extend(state.found_tools.iter().cloned());
+                    crate::deferred::visible(&specs, &found)
+                } else {
+                    specs.clone()
+                },
                 max_tokens,
                 // Keeps this session on one provider prompt cache (GRAFT-0146).
                 session_id: Some(session.id.clone()),
@@ -903,7 +916,13 @@ impl<'a> Agent<'a> {
             let mut requeries = 0;
             while requeries < MAX_REQUERIES && completion.stop != StopReason::MaxTokens {
                 let bad = Message::assistant(completion.content.clone());
-                let errors = malformed_calls(&bad, &specs);
+                let errors = if depth == 0 && self.config.defer_mcp_tools {
+                    let mut checked = specs.clone();
+                    checked.push(crate::deferred::search_spec(0));
+                    malformed_calls(&bad, &checked)
+                } else {
+                    malformed_calls(&bad, &specs)
+                };
                 if errors.is_empty() {
                     break;
                 }
@@ -1504,6 +1523,10 @@ impl<'a> Agent<'a> {
         let edit = self.toolkit.edit_format.as_ref();
         if name == "task" && state.depth == 0 && self.config.subagents {
             return self.subagent(session, input);
+        }
+        if name == crate::deferred::TOOL_SEARCH && state.depth == 0 && self.config.defer_mcp_tools {
+            let all = self.specs(0, None);
+            return ToolOutput::ok(crate::deferred::search(&all, input, &mut state.found_tools));
         }
         let visible = state.depth == 0 || subagent_may_use(name, state.tools.as_deref());
         let Some(tool) = self.tools.iter().find(|t| visible && t.spec(edit).name == name) else {

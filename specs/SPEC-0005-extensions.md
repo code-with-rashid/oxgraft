@@ -67,3 +67,10 @@ scripts) without letting a cloned repository run code unasked.
 - **AC13** `session_start` hooks run once, before the first task of a new
   session; their stdout is added to that task as context and exit 2 stops the
   run.
+- **AC20** With `defer_mcp_tools = true` (off by default), MCP tool schemas are
+  left out of model requests and a `tool_search` tool is offered instead; it
+  matches query words against deferred tools' names and descriptions, and the
+  best matches (up to 5) are listed with their schemas and sent with every
+  later request of that run. A deferred tool already called in the session's
+  history stays listed. Built-in tools are never deferred, and subagents are
+  unaffected.

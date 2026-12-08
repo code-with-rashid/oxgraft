@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod checkpoint;
 pub mod context;
+pub mod deferred;
 pub mod git;
 pub mod hooks;
 pub mod lock;

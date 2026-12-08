@@ -72,7 +72,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (GRAFT-0137) Stalled stream inside tool arguments retried only once, plus a lifetime cap (qwen-code)
 - [x] (GRAFT-0138) Reasoning used the whole output budget: warn and retry with more (goose; update GRAFT-0090)
 - [x] (GRAFT-0144, SPEC-0003 AC20) Subagents fail closed without an approver: spec + test before writing subagents (openhands)
-- [ ] Deferred tool schemas behind `tool_search` (qwen-code, vtcode)
+- [x] (GRAFT-0167) Deferred tool schemas behind `tool_search` (qwen-code, vtcode, hermes; MCP only, opt-in `defer_mcp_tools`)
 - [ ] Declarative shell-backed custom tools, trust-gated (crush)
 - [ ] Compaction threshold cap on 1M-token windows (claude-code; needs evaluation)
 - [x] (GRAFT-0149) `--yes` must not auto-approve risk-rail commands; `--yes-risky` opt-out (kimi-code P5, warp) — security
