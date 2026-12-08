@@ -201,6 +201,93 @@ notes = "FSL-1.1-MIT: source-available; Competing Use excluded, so clean-room on
 # workflow): GitHub searches for harnesses we don't watch yet. Triage each
 # candidate: add it above with a first review, or add it to `ignore` with a
 # reason so it stops being reported.
+[[harness]]
+id = "hermes-agent"
+name = "Hermes Agent"
+repo = "NousResearch/hermes-agent"
+license = "MIT"
+language = "Python"
+policy = "adapt"
+last_reviewed = "v2026.9.24"
+tag_pattern = '^v\d{4}\.\d+\.\d+$'
+focus = ["compaction_recall", "tool_deferral", "memory", "evals"]
+
+[[harness]]
+id = "deepagents"
+name = "Deep Agents"
+repo = "langchain-ai/deepagents"
+license = "MIT"
+language = "Python"
+policy = "adapt"
+last_reviewed = "deepagents-code==0.2.18"
+tag_pattern = '^deepagents-code==\d+\.\d+\.\d+$'
+focus = ["rubric_grader", "tool_result_offload", "compaction"]
+
+[[harness]]
+id = "oh-my-pi"
+name = "oh-my-pi"
+repo = "can1357/oh-my-pi"
+license = "MIT"
+language = "TypeScript"
+policy = "adapt"
+last_reviewed = "v19.4.9"
+focus = ["hashline_edits", "lsp", "subagent_isolation"]
+
+[[harness]]
+id = "vtcode"
+name = "VT Code"
+repo = "vinhnx/vtcode"
+license = "MIT OR Apache-2.0"
+spdx = "Apache-2.0"   # what the GitHub API reports for this dual license
+language = "Rust"
+policy = "adapt"
+last_reviewed = "0.188.5"
+tag_pattern = '^\d+\.\d+\.\d+$'
+focus = ["tool_surface", "context_pruning", "verification", "sandbox"]
+
+[[harness]]
+id = "forgecode"
+name = "Forge Code"
+repo = "tailcallhq/forgecode"
+license = "Apache-2.0"
+language = "Rust"
+policy = "adapt"
+last_reviewed = "v2.14.0"
+focus = ["compaction", "loop_detection", "multi_patch"]
+
+[[harness]]
+id = "letta-code"
+name = "Letta Code"
+repo = "letta-ai/letta-code"
+license = "Apache-2.0"
+language = "TypeScript"
+policy = "adapt"
+last_reviewed = "v0.34.97"
+focus = ["memory", "secrets", "compaction"]
+
+[[harness]]
+id = "kimi-code"
+name = "Kimi Code"
+repo = "MoonshotAI/kimi-code"
+license = "MIT"
+language = "TypeScript"
+policy = "adapt"
+last_reviewed = "@moonshot-ai/kimi-code@2.9.1"
+tag_pattern = '^@moonshot-ai/kimi-code@\d+\.\d+\.\d+$'
+focus = ["permission_policy", "modes", "workspace_trust"]
+
+[[harness]]
+id = "warp"
+name = "Warp"
+repo = "warpdotdev/warp"
+license = "AGPL-3.0-only"
+spdx = "AGPL-3.0"
+language = "Rust"
+policy = "clean-room"
+last_reviewed = "master@fe7a4cc"
+status = "manual"  # releases untagged since 2026-06; reviewed at a master commit
+focus = ["approval_ux", "hosting_other_agents"]
+
 [discover]
 active_days = 60
 queries = [

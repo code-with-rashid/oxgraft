@@ -12,7 +12,9 @@
 // several products (SDKs, editor extensions, nightlies). The newest tag that
 // matches it, by version order, counts as "latest". Without a pattern the API
 // mode uses the repo's latest release and git mode uses DEFAULT_TAG.
-// Harnesses with `status = "archived"` are listed but never counted as stale.
+// Harnesses with `status = "archived"` are listed but never counted as stale; so
+// are `status = "manual"` ones (no usable release tags, e.g. reviewed at a
+// branch commit): re-review those on demand.
 //
 // --discover appends a list of candidate harnesses not yet watched: GitHub
 // repository searches from [discover] in watch.toml, minus watched repos and
@@ -141,8 +143,10 @@ function inspectGit(h) {
   return { ...summary(h, latest, `https://github.com/${h.repo}/releases/tag/${latest}`), archived: h.status === "archived" };
 }
 
+export const neverStale = (h) => h.status === "archived" || h.status === "manual";
+
 function summary(h, latest, url) {
-  const archived = h.status === "archived";
+  const archived = neverStale(h);
   return {
     id: h.id,
     repo: h.repo,
@@ -160,6 +164,10 @@ async function main() {
   const results = [];
   for (const h of watch.harness) {
     try {
+      if (h.status === "manual") {
+        results.push({ id: h.id, repo: h.repo, last_reviewed: h.last_reviewed ?? "", latest: "manual review", url: `https://github.com/${h.repo}/commits`, stale: false });
+        continue;
+      }
       results.push(gitMode ? inspectGit(h) : await inspectApi(h));
     } catch (err) {
       results.push({ id: h.id, repo: h.repo, error: err.message.split("\n")[0] });

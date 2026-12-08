@@ -20,24 +20,32 @@ updates a harness profile or adds or promotes a strategy.
 
 ## By harness
 
-Every watched harness except Roo Code (archived) was reviewed at a pinned tag on 2026-11-25; the per-seam detail, strengths and limitations with sources are in `learning/harnesses/<id>.md`, and the ideas not yet taken are ranked in ROADMAP.md ("Backlog from reviews"). Grafts per donor:
+All 17 originally watched harnesses were re-reviewed at their latest tags on 2026-12-08 (Roo Code is archived), and eight harnesses found by `pnpm watch --discover` got first reviews the same day. Per-seam detail, strengths and limitations with sources are in `learning/harnesses/<id>.md`; ideas not yet taken are in ROADMAP.md ("Backlog from reviews") and `learning/autopilot.md`. Grafts per donor (generated from the graft records' `donor` field):
 
 | Harness | Reviewed at | Grafts taken into Oxgraft |
 |---|---|---|
-| codex | rust-v0.172.0 | 0006, 0008, 0010, 0024, 0025, 0030, 0032, 0034, 0043, 0051, 0052, 0073, 0075, 0089, 0094, 0095, 0101, 0108 |
-| claude-code | v2.1.332 (docs) | 0012, 0013, 0016, 0017, 0018, 0028, 0031, 0036, 0056, 0057, 0062, 0067, 0069, 0070, 0071, 0076, 0077, 0078, 0080, 0081, 0085, 0092, 0093, 0096, 0097, 0098, 0099, 0100, 0102, 0104, 0107, 0109 |
-| opencode | v1.19.6 | 0002, 0003, 0009, 0014, 0026, 0038, 0045, 0059, 0060, 0061, 0066, 0074, 0086, 0087, 0105, 0106, 0110 |
-| gemini-cli | v0.71.1 | 0027, 0037, 0058 |
-| aider | v0.86.0 | 0001, 0011, 0015, 0035, 0039, 0053, 0064, 0065, 0079, 0082, 0083, 0088, 0103 |
-| goose | v1.61.0 | 0019, 0022, 0033, 0055, 0072, 0090, 0091 |
-| pi | v1.6.0 | 0023, 0049, 0050 |
-| cline | v4.1.27 | 0005, 0020, 0029, 0041, 0046, 0084 |
-| openhands | v1.45.0 (sdk v1.64.0) | 0021, 0042 |
+| codex | rust-v0.174.0 | 0006, 0008, 0010, 0024, 0025, 0030, 0032, 0034, 0043, 0051, 0052, 0073, 0075, 0089, 0094, 0095, 0101, 0108, 0133, 0134, 0135, 0136, 0147 |
+| goose | v1.62.0 | 0019, 0022, 0033, 0055, 0072, 0090, 0091, 0138 |
+| opencode | v2.4.6 | 0002, 0003, 0009, 0014, 0026, 0038, 0045, 0059, 0060, 0061, 0066, 0074, 0086, 0087, 0105, 0106, 0110, 0111 |
+| claude-code | v2.1.339 (docs) | 0012, 0013, 0016, 0017, 0018, 0028, 0031, 0036, 0056, 0057, 0062, 0067, 0069, 0070, 0071, 0076, 0077, 0078, 0080, 0081, 0085, 0092, 0093, 0096, 0097, 0098, 0099, 0100, 0102, 0104, 0107, 0109, 0112, 0113, 0114, 0115, 0119 |
+| gemini-cli | v0.72.1 | 0027, 0037, 0058, 0116, 0117, 0118 |
+| pi | v1.8.0 | 0023, 0049, 0050, 0131, 0132 |
+| deepseek-harness | dsh-v0.2.3-alpha.4 | — |
+| aider | v0.86.2 | 0001, 0011, 0015, 0035, 0039, 0053, 0064, 0065, 0079, 0082, 0083, 0088, 0103 |
+| cline | v4.1.28 | 0005, 0020, 0029, 0041, 0046, 0084 |
+| kilocode | v7.8.44 | 0126, 0127, 0128, 0129, 0130, 0148 |
+| roo-code | not reviewed (archived) | — |
+| continue | v2.0.0-vscode (archived) | — |
+| qwen-code | v0.29.6 | 0040, 0054, 0137 |
+| openhands | v1.50.0 | 0021, 0042, 0120, 0144 |
 | swe-agent | v1.1.0 | 0004, 0044, 0048, 0063 |
 | mini-swe-agent | v2.4.6 | 0007 |
-| qwen-code | v0.28.4 | 0040, 0054 |
-| kilocode | v7.8.32 | — |
-| continue | v2.0.0-vscode (archived) | — |
-| deepseek-harness | dsh-v0.2.3-alpha.2 | — |
-| crush | v0.102.0 (FSL, clean-room) | 0047 |
-| roo-code | not reviewed (archived) | — |
+| crush | v0.105.0 (clean-room) | 0047, 0125 |
+| hermes-agent | v2026.9.24 | — |
+| deepagents | deepagents-code==0.2.18 | — |
+| oh-my-pi | v19.4.9 | — |
+| vtcode | 0.188.5 | — |
+| forgecode | v2.14.0 | — |
+| letta-code | v0.34.97 | — |
+| kimi-code | @moonshot-ai/kimi-code@2.9.1 | — |
+| warp | master@fe7a4cc (manual review, clean-room) | — |

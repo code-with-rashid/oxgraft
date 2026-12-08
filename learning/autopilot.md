@@ -30,8 +30,9 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Graft proposals from that review: implemented directly where the gap was verified (GRAFT-0111..0136); the rest are listed under **Proposed, not started**
 - [x] Discovery: `--discover` in the watcher (new/fast-growing open source
       coding harnesses not in watch.toml), shown in the weekly issue
-- [ ] Discovery pass: first reviews of hermes-agent, deepagents, oh-my-pi, vtcode,
-      forgecode, letta-code, kimi-code, warp (in flight); then codewhale-hq/Codewhale
+- [x] Discovery pass: first reviews of hermes-agent, deepagents, oh-my-pi, vtcode,
+      forgecode, letta-code, kimi-code, warp (added to watch.toml; warp `status = "manual"`)
+- [ ] First review of codewhale-hq/Codewhale
 
 ### Improve the harness
 - [ ] Implement the highest-value proposed grafts as trial strategies (implement-graft skill)
@@ -64,6 +65,23 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Deferred tool schemas behind `tool_search` (qwen-code, vtcode)
 - [ ] Declarative shell-backed custom tools, trust-gated (crush)
 - [ ] Compaction threshold cap on 1M-token windows (claude-code; needs evaluation)
+- [ ] `--yes` must not auto-approve risk-rail commands; `--yes-risky` opt-out (kimi-code P5, warp) — security
+- [ ] curl/wget/nc always ask, never covered by "always"; hint web_fetch (vtcode A) — security
+- [ ] Loop guard catches repeating cycles of length 2–4 (forgecode P2)
+- [ ] Offload any oversized tool result to `.oxgraft/outputs/` with paging hint (deepagents C; extends GRAFT-0060)
+- [ ] `error_kind` on tool_result events, counted in `stats` (oh-my-pi D) — helps M4
+- [ ] `context_compacted` protocol event instead of matching warning text (eval runner finding)
+- [ ] lean-context refinement: protect the last 2 whole tool batches, keep inputs ≤1 KiB (vtcode B; GRAFT-0111)
+- [ ] `recall` tool over pre-compaction history + anchor index in summaries (hermes A; needs evaluation)
+- [ ] Deterministic trace compaction as a profile and as fallback when the summary fails (forgecode P1)
+- [ ] `run --rubric FILE` finish-time grader (deepagents A; the open "model-based verifier")
+- [ ] `oxgraft approvals suggest` from approval history, rails excluded (hermes C)
+- [ ] Verify-from-clean-state prompt block when no verify_command (deepagents B; A/B first)
+- [ ] verify_gate after K unverified mutations (vtcode C)
+- [ ] Edit a shell command at the approval prompt, re-checked by the full chain (warp P6; core Answer variant)
+- [ ] Line-anchored (hashline) edit strategy + seen-line guard (oh-my-pi A/B; benchmark first)
+- [ ] Bounded memory applied next session, user data dir only (hermes D, letta P4)
+- [ ] LSP diagnostics tool, user-config servers only (oh-my-pi C)
 
 ## Needs a maintainer
 

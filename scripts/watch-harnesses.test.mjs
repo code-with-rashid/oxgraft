@@ -34,3 +34,10 @@ test("discovery skips watched, ignored, archived, forks and stale repos", () => 
   const out = candidates(items, ["OpenAI/Codex"], ["some/list"], { now });
   assert.deepEqual(out.map((r) => r.full_name), ["b/bigger", "a/new"]);
 });
+
+test("archived and manual harnesses are never stale", async () => {
+  const { neverStale } = await import("./watch-harnesses.mjs");
+  assert.equal(neverStale({ status: "archived" }), true);
+  assert.equal(neverStale({ status: "manual" }), true);
+  assert.equal(neverStale({}), false);
+});
