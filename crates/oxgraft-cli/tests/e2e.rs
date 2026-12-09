@@ -3357,3 +3357,16 @@ fn a_refused_key_skips_every_model_behind_it() {
     assert!(ev.iter().any(|e| matches!(e, Event::Message { text, .. } if text == "answer from c")));
     assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1, "gpt-b shares the refused key");
 }
+
+// SPEC-0005 AC65 (GRAFT-0203): `defer_mcp_tools_eager_bytes` is read from
+// config and shown by `oxgraft config`; the default is 8192.
+#[test]
+fn eager_mcp_bytes_are_configured_and_shown() {
+    let ws = Ws::new("eager-mcp-config");
+    let shown = |ws: &Ws| String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
+    assert!(shown(&ws).contains("defer_mcp_tools_eager_bytes 8192"), "{}", shown(&ws));
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "defer_mcp_tools = true\ndefer_mcp_tools_eager_bytes = 0\n")
+        .unwrap();
+    assert!(shown(&ws).contains("defer_mcp_tools_eager_bytes 0"), "{}", shown(&ws));
+}

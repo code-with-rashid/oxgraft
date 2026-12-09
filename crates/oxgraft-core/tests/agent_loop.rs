@@ -2293,6 +2293,8 @@ fn deferred_mcp_tools_are_found_with_tool_search() {
     let approver = Fixed(Answer::Yes);
     let mut config = AgentConfig::new("mock", ws.0.clone());
     config.defer_mcp_tools = true;
+    // One small tool would be sent eagerly (GRAFT-0203); 0 always defers.
+    config.defer_mcp_tools_eager_bytes = 0;
     let mut tools = oxgraft_tools::builtin();
     tools.push(Box::new(FakeMcp));
     let mut agent = Agent::new(&toolkit, &provider, tools, &approver, config);
@@ -2311,6 +2313,113 @@ fn deferred_mcp_tools_are_found_with_tool_search() {
     assert!(!has(0, "mcp__gh__create_issue") && has(0, "tool_search") && has(0, "read"));
     assert!(has(1, "mcp__gh__create_issue") && !has(1, "tool_search"));
     assert!(has(3, "mcp__gh__create_issue"));
+}
+
+/// Top-level requests' tool names for one run on `session`, with
+/// `defer_mcp_tools` on and `mcp` small MCP tools named `mcp__s__t<i>`.
+fn tools_sent(ws: &Ws, session: &mut Session, mcp: usize, eager_bytes: Option<u64>) -> Vec<Vec<String>> {
+    struct Small(usize);
+    impl oxgraft_seams::Tool for Small {
+        fn spec(&self, _: &dyn oxgraft_seams::EditFormat) -> oxgraft_seams::ToolSpec {
+            oxgraft_seams::ToolSpec {
+                name: format!("mcp__s__t{}", self.0),
+                description: "A small MCP tool".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn action(&self, _: &serde_json::Value) -> oxgraft_seams::Action {
+            oxgraft_seams::Action { tool: format!("mcp__s__t{}", self.0), resource: "s".into() }
+        }
+        fn run(&self, _: &serde_json::Value, _: &oxgraft_seams::ToolContext<'_>) -> oxgraft_seams::ToolOutput {
+            oxgraft_seams::ToolOutput::ok(format!("ran t{}", self.0))
+        }
+    }
+    let script: Script = serde_json::from_value(json!({"turns": [{"text": "done"}]})).unwrap();
+    let provider = Recording { inner: Mock::new(script), seen: Default::default() };
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.defer_mcp_tools = true;
+    if let Some(bytes) = eager_bytes {
+        config.defer_mcp_tools_eager_bytes = bytes;
+    }
+    let mut tools = oxgraft_tools::builtin();
+    for i in 0..mcp {
+        tools.push(Box::new(Small(i)));
+    }
+    let mut agent = Agent::new(&toolkit, &provider, tools, &approver, config);
+    agent.sleep = |_| {};
+    agent.run(session, "use the tool", &mut |_| {});
+    provider.seen.lock().unwrap().iter().map(|(_, names, _)| names.clone()).collect()
+}
+
+// SPEC-0005 AC62, AC63 (GRAFT-0203, after Deep Agents' Talon): with
+// `defer_mcp_tools`, a small MCP catalog is sent whole from the first request,
+// with no `tool_search`; a large one is deferred as before.
+#[test]
+fn small_mcp_catalogs_are_sent_eagerly() {
+    let ws = Ws::new("eager-mcp");
+    let mut session = Session::new("mock", "test", &ws.0);
+    let seen = tools_sent(&ws, &mut session, 2, None);
+    assert_eq!(session.mcp_tools_eager, Some(true));
+    assert!(!seen.is_empty());
+    for names in &seen {
+        assert!(names.iter().any(|n| n == "mcp__s__t0") && names.iter().any(|n| n == "mcp__s__t1"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "tool_search"), "{names:?}");
+    }
+    let saved = serde_json::to_value(&session).unwrap();
+    assert_eq!(saved["mcp_tools_eager"], json!(true), "saved, so a resume keeps it");
+
+    let ws = Ws::new("eager-mcp-large");
+    let mut session = Session::new("mock", "test", &ws.0);
+    let seen = tools_sent(&ws, &mut session, oxgraft_core::deferred::EAGER_MAX_TOOLS + 1, None);
+    assert_eq!(session.mcp_tools_eager, Some(false));
+    assert!(seen[0].iter().any(|n| n == "tool_search") && !seen[0].iter().any(|n| n.starts_with("mcp__")));
+}
+
+// SPEC-0005 AC64, AC65 (GRAFT-0203): the choice is made once per session, so
+// the tool list doesn't flip when the catalog changes (servers reconnecting,
+// a resume, a fork); `defer_mcp_tools_eager_bytes = 0` always defers.
+#[test]
+fn the_eager_choice_is_kept_for_the_session() {
+    let ws = Ws::new("eager-mcp-kept");
+    let mut session = Session::new("mock", "test", &ws.0);
+    tools_sent(&ws, &mut session, 2, None);
+    let seen = tools_sent(&ws, &mut session, oxgraft_core::deferred::EAGER_MAX_TOOLS + 5, None);
+    assert_eq!(session.mcp_tools_eager, Some(true));
+    assert!(seen.iter().all(|names| !names.iter().any(|n| n == "tool_search")), "{seen:?}");
+    assert_eq!(session.fork(None).unwrap().mcp_tools_eager, Some(true), "a fork sends the same list");
+
+    let mut session = Session::new("mock", "test", &ws.0);
+    tools_sent(&ws, &mut session, 2, Some(0));
+    assert_eq!(session.mcp_tools_eager, Some(false), "0 always defers");
+    let seen = tools_sent(&ws, &mut session, 1, None);
+    assert!(seen[0].iter().any(|n| n == "tool_search"), "deferred stays deferred: {seen:?}");
+
+    // No MCP tool yet: nothing decided, so a server that connects later is judged then.
+    let mut session = Session::new("mock", "test", &ws.0);
+    tools_sent(&ws, &mut session, 0, None);
+    assert_eq!(session.mcp_tools_eager, None);
+}
+
+// SPEC-0005 AC66 (GRAFT-0203): with `defer_mcp_tools` off (the default),
+// nothing is decided and every tool is sent, as before.
+#[test]
+fn without_deferral_nothing_changes() {
+    let ws = Ws::new("eager-mcp-off");
+    assert!(!AgentConfig::new("mock", ws.0.clone()).defer_mcp_tools);
+    let script: Script = serde_json::from_value(json!({"turns": [{"text": "done"}]})).unwrap();
+    let provider = Recording { inner: Mock::new(script), seen: Default::default() };
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut tools = oxgraft_tools::builtin();
+    tools.push(Box::new(FakeMcp));
+    let agent = Agent::new(&toolkit, &provider, tools, &approver, AgentConfig::new("mock", ws.0.clone()));
+    let mut session = Session::new("mock", "test", &ws.0);
+    agent.run(&mut session, "x", &mut |_| {});
+    assert_eq!(session.mcp_tools_eager, None);
+    let seen = provider.seen.lock().unwrap();
+    assert!(seen[0].1.iter().any(|n| n == "mcp__gh__create_issue") && !seen[0].1.iter().any(|n| n == "tool_search"));
 }
 
 // SPEC-0003 AC24 (GRAFT-0162): after `verify_gate` unverified changes the model is

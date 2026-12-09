@@ -234,3 +234,18 @@ scripts) without letting a cloned repository run code unasked.
   not skills and are not named): `oxgraft doctor` prints a `warn` line
   `skipped <path>: <reason>` under `skills`, `commands` or `agents`, and a
   session prints `oxgraft: warning: skill skipped: <path>: <reason>` at start.
+- **AC62** (GRAFT-0203, iteration 491, amends AC20) With
+  `defer_mcp_tools = true`, a catalog of at most 10 MCP tools whose schemas
+  (serialized `name`, `description`, `input_schema`) total at most
+  `defer_mcp_tools_eager_bytes` (default 8192) is sent whole from the first
+  request, with no `tool_search`.
+- **AC63** A larger catalog (more tools, or more bytes) is deferred behind
+  `tool_search` as in AC20.
+- **AC64** The choice is made once per session, at its first top-level
+  request that has MCP tools, and saved with the session: later requests,
+  resumes and forks send the same kind of tool list even if MCP servers
+  connect, drop or change their tools. Selections never expire.
+- **AC65** `defer_mcp_tools_eager_bytes = 0` always defers; the value is
+  shown by `oxgraft config`.
+- **AC66** With `defer_mcp_tools` off (the default) nothing is decided and
+  every tool is sent, as before.

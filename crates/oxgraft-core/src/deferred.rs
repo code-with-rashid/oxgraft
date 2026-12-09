@@ -31,6 +31,30 @@ pub fn used_in(messages: &[Message]) -> HashSet<String> {
         .collect()
 }
 
+/// At most this many deferred tools are sent eagerly (GRAFT-0203, after Deep
+/// Agents' Talon, whose traces showed deferring catalogs of up to 10 tools was
+/// a net loss).
+pub const EAGER_MAX_TOOLS: usize = 10;
+
+/// Default for `defer_mcp_tools_eager_bytes` (GRAFT-0203): a deferred catalog
+/// whose schemas serialize to at most this many bytes (about 2,000 tokens) is
+/// sent whole. A `tool_search` step re-sends the whole context and adds its own
+/// schema, so hiding less than this costs more than it saves.
+pub const EAGER_MAX_BYTES: u64 = 8 * 1024;
+
+/// Whether to send every deferred tool eagerly, decided from the catalog
+/// (GRAFT-0203): `None` while there is nothing to defer (decide later);
+/// otherwise eager when at most [`EAGER_MAX_TOOLS`] tools whose serialized
+/// schemas total at most `max_bytes`. `max_bytes == 0` always defers.
+pub fn eager(all: &[ToolSpec], max_bytes: u64) -> Option<bool> {
+    let deferred: Vec<&ToolSpec> = all.iter().filter(|s| is_deferred(&s.name)).collect();
+    if deferred.is_empty() {
+        return None;
+    }
+    let bytes: u64 = deferred.iter().map(|s| serde_json::to_string(s).map_or(u64::MAX, |j| j.len() as u64)).sum();
+    Some(max_bytes > 0 && deferred.len() <= EAGER_MAX_TOOLS && bytes <= max_bytes)
+}
+
 /// What to send: every tool except deferred ones not yet found or used, plus
 /// `tool_search` while anything is still deferred.
 pub fn visible(all: &[ToolSpec], found: &HashSet<String>) -> Vec<ToolSpec> {
@@ -120,6 +144,26 @@ mod tests {
         assert_eq!(names(&visible(&all, &found)), ["read", "mcp__gh__create_issue", "mcp__db__query"]);
         let none = search(&all, &json!({"query": "weather"}), &mut HashSet::new());
         assert!(none.contains("No tool matched") && none.contains("mcp__db__query"), "{none}");
+    }
+
+    // GRAFT-0203, SPEC-0005 AC62, AC64: a small catalog is sent eagerly; one
+    // over the count or byte limit is deferred; 0 always defers; with no MCP
+    // tool there is nothing to decide yet.
+    #[test]
+    fn small_catalogs_are_eager() {
+        let mcp = |n: usize, description: &str| -> Vec<ToolSpec> {
+            (0..n).map(|i| spec(&format!("mcp__s__t{i}"), description)).collect()
+        };
+        assert_eq!(eager(&[spec("read", "Read a file")], EAGER_MAX_BYTES), None);
+        assert_eq!(eager(&mcp(2, "small"), EAGER_MAX_BYTES), Some(true));
+        assert_eq!(eager(&mcp(EAGER_MAX_TOOLS, "small"), EAGER_MAX_BYTES), Some(true));
+        assert_eq!(eager(&mcp(EAGER_MAX_TOOLS + 1, "small"), EAGER_MAX_BYTES), Some(false), "count cap");
+        let big = "x".repeat(EAGER_MAX_BYTES as usize);
+        assert_eq!(eager(&mcp(1, &big), EAGER_MAX_BYTES), Some(false), "byte limit");
+        let exact = serde_json::to_string(&spec("mcp__s__t0", "small")).unwrap().len() as u64;
+        assert_eq!(eager(&mcp(1, "small"), exact), Some(true), "at the limit");
+        assert_eq!(eager(&mcp(1, "small"), exact - 1), Some(false));
+        assert_eq!(eager(&mcp(1, "small"), 0), Some(false), "0 always defers");
     }
 
     #[test]

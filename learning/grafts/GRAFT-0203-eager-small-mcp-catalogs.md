@@ -2,7 +2,7 @@
 id: GRAFT-0203
 title: Bind small MCP catalogs eagerly when MCP schemas are deferred
 kind: adopt
-status: proposed
+status: trial
 seam: tools
 donor: deepagents
 donor_version: "deepagents-code==0.2.19"
@@ -61,20 +61,37 @@ rate drops on the small fixture.
 
 ## Implementation
 
-`oxgraft-core/src/deferred.rs` only; no seam change.
+Done in iteration 491 (SPEC-0005 AC62-AC66). No seam change; `oxgraft-core`
+plus one config key.
 
-- `visible(all, found, eager_limit)`: when the total serialized size (or count)
-  of deferred specs is at or below the limit, return every tool and no
-  `tool_search`.
-- Decide once per session from the catalog at the first request, so the tool
-  list (and the cache prefix) does not flip as MCP servers reconnect.
-- Config: `defer_mcp_tools_min_bytes` (or count), shown in `oxgraft config`;
-  `0` always defers.
-- Tests (SPEC-0005, new AC next to AC20): below the limit no `tool_search` and
-  all schemas sent; above it unchanged; `0` always defers; the decision does not
-  change mid-session.
+- `deferred::eager(all, max_bytes)` (`crates/oxgraft-core/src/deferred.rs`):
+  `None` while no MCP tool exists; otherwise eager when the deferred specs are
+  at most `EAGER_MAX_TOOLS` (10, Talon's limit) **and** their serialized JSON
+  (`name`, `description`, `input_schema`) totals at most `max_bytes`. Both
+  must hold, so ten huge schemas are still deferred. `0` always defers.
+- The byte budget is `defer_mcp_tools_eager_bytes` (config, default
+  `EAGER_MAX_BYTES` = 8192, about 2,000 tokens), shown by `oxgraft config`.
+  8 KiB rather than the ~2 KiB first guessed here: a `tool_search` step
+  re-sends the whole context plus its own schema, so on any real history it
+  costs more than a few KiB of schemas; Talon's ten-tool cap bounds it too.
+- `Agent::deferring` decides once per session, at the first top-level
+  request that has MCP tools (counting only tools the profile offers), and
+  saves it as `Session::mcp_tools_eager`; resumes and forks keep it, so the
+  tool list and the cache prefix never flip as servers reconnect. Deferred
+  sessions stay deferred. Selections never expire (Talon's three-turn expiry,
+  #8269, is not taken: it would change the prefix).
+- When eager, `tool_search` is neither offered nor run; with
+  `defer_mcp_tools` off nothing is decided or changed.
+- Tests: `deferred::tests::small_catalogs_are_eager` (count cap, byte limit
+  at and over the edge, `0`), and in `crates/oxgraft-core/tests/agent_loop.rs`
+  `small_mcp_catalogs_are_sent_eagerly`,
+  `the_eager_choice_is_kept_for_the_session`,
+  `without_deferral_nothing_changes`; e2e
+  `eager_mcp_bytes_are_configured_and_shown`. The GRAFT-0167 test
+  `deferred_mcp_tools_are_found_with_tool_search` now sets the budget to `0`
+  (its one small tool would otherwise be sent eagerly).
 
-Default: follows `defer_mcp_tools` (opt-in today). Recommended as part of the
+Default: follows `defer_mcp_tools` (opt-in). Evaluate together with the
 change that proposes `defer_mcp_tools` for the default profile.
 
 ## Evaluation

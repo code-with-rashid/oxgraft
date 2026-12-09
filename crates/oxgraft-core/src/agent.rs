@@ -155,6 +155,11 @@ pub struct AgentConfig {
     /// Keep MCP tool schemas out of requests until `tool_search` finds them
     /// (GRAFT-0167, after Hermes Agent and VT Code). Off by default (trial).
     pub defer_mcp_tools: bool,
+    /// With `defer_mcp_tools`: a catalog of at most
+    /// [`crate::deferred::EAGER_MAX_TOOLS`] MCP tools whose schemas total at
+    /// most this many bytes is sent whole, without `tool_search`, decided once
+    /// per session (GRAFT-0203, after Deep Agents' Talon). 0 always defers.
+    pub defer_mcp_tools_eager_bytes: u64,
     /// Let `read` return PNG, JPEG, GIF and WebP files as images the model sees
     /// (GRAFT-0181, ADR 0016, after Claude Code's Read). Core still checks each
     /// image against the caps and the model; a refused one becomes a text note.
@@ -257,6 +262,7 @@ impl AgentConfig {
             secrets: crate::secrets::Secrets::default(),
             pin_system_prompt: false,
             defer_mcp_tools: false,
+            defer_mcp_tools_eager_bytes: crate::deferred::EAGER_MAX_BYTES,
             read_images: false,
             compact_at: None,
             verify_prompt: false,
@@ -921,6 +927,22 @@ impl<'a> Agent<'a> {
     /// The tools this agent runs: its own, or its parent's for a writing subagent.
     fn all_tools(&self) -> &[Box<dyn Tool>] {
         self.lent.unwrap_or(&self.tools)
+    }
+
+    /// Whether this top-level request defers MCP schemas behind `tool_search`
+    /// (GRAFT-0167). With `defer_mcp_tools`, the first request that has MCP
+    /// tools decides, once per session, whether the catalog is small enough to
+    /// send whole (GRAFT-0203); the decision is saved, so the tool list (and
+    /// the prompt cache prefix) doesn't flip as servers reconnect or on resume.
+    fn deferring(&self, session: &mut Session, specs: &[ToolSpec], depth: u32) -> bool {
+        if depth > 0 || !self.config.defer_mcp_tools {
+            return false;
+        }
+        if session.mcp_tools_eager.is_none() {
+            let offered: Vec<ToolSpec> = specs.iter().filter(|s| self.offered(&s.name, depth)).cloned().collect();
+            session.mcp_tools_eager = crate::deferred::eager(&offered, self.config.defer_mcp_tools_eager_bytes);
+        }
+        session.mcp_tools_eager != Some(true)
     }
 
     /// Whether a model may use the tool `name` (GRAFT-0199): the profile's
@@ -1655,12 +1677,13 @@ impl<'a> Agent<'a> {
             if tool_images && !self.backend(depth).0.accepts_images(self.backend(depth).1) {
                 messages = crate::context::tool_images_as_text(messages);
             }
+            let deferring = self.deferring(session, &specs, depth);
             let request = CompletionRequest {
                 model: self.backend(depth).1.to_string(),
                 system: system.clone(),
                 messages,
                 tools: {
-                    let mut tools = if depth == 0 && self.config.defer_mcp_tools {
+                    let mut tools = if deferring {
                         let mut found = crate::deferred::used_in(&session.messages);
                         found.extend(state.found_tools.iter().cloned());
                         crate::deferred::visible(&specs, &found)
@@ -1798,7 +1821,7 @@ impl<'a> Agent<'a> {
             while requeries < MAX_REQUERIES && completion.stop != StopReason::MaxTokens {
                 let bad = Message::assistant(completion.content.clone());
                 let mut checked = specs.clone();
-                if depth == 0 && self.config.defer_mcp_tools {
+                if deferring {
                     checked.push(crate::deferred::search_spec(0));
                 }
                 if self.recall_listed(session, depth) {
@@ -3238,7 +3261,11 @@ impl<'a> Agent<'a> {
         if name == "task" && state.depth == 0 && self.config.subagents {
             return Prepared::Done(self.subagent(session, input, emit));
         }
-        if name == crate::deferred::TOOL_SEARCH && state.depth == 0 && self.config.defer_mcp_tools {
+        if name == crate::deferred::TOOL_SEARCH
+            && state.depth == 0
+            && self.config.defer_mcp_tools
+            && session.mcp_tools_eager != Some(true)
+        {
             let all = self.specs(0, None, false);
             return Prepared::Done(ToolOutput::ok(crate::deferred::search(&all, input, &mut state.found_tools)));
         }

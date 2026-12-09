@@ -73,6 +73,11 @@ pub struct Session {
     /// updates sent since); the next update is a diff against this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shown_instructions: Option<String>,
+    /// With `defer_mcp_tools`: whether this session sends its (small) MCP
+    /// catalog whole instead of behind `tool_search` (GRAFT-0203), decided at
+    /// its first request with MCP tools and kept, so the tool list is stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tools_eager: Option<bool>,
     /// Ids of tool calls the user approved at a prompt (yes or always), so
     /// `oxgraft approvals suggest` counts only those (GRAFT-0164, C6 review
     /// fix). Empty in sessions saved before it existed.
@@ -198,6 +203,7 @@ impl Session {
             restrictions: Default::default(),
             pinned_prompt: None,
             shown_instructions: None,
+            mcp_tools_eager: None,
             approved_by_hand: Vec::new(),
             sandbox_grants: Default::default(),
             cache_misses: 0,
@@ -394,6 +400,8 @@ impl Session {
         fork.compactions = self.compactions;
         fork.archived_messages = self.archived_messages;
         fork.forked_from = Some(self.id.clone());
+        // GRAFT-0203: the fork sends the same tool list as its source.
+        fork.mcp_tools_eager = self.mcp_tools_eager;
         // GRAFT-0202 (after OpenCode's instruction state at a fork boundary):
         // keep the pinned system prompt, so the fork's first request reuses
         // the cached prefix. The instruction snapshot is the one the model saw

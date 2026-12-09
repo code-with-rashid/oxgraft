@@ -53,6 +53,10 @@ pub struct FileConfig {
     /// Keep MCP tool schemas out of requests until the model finds them with
     /// `tool_search` (GRAFT-0167, trial; default false).
     pub defer_mcp_tools: Option<bool>,
+    /// With `defer_mcp_tools`: send a catalog of at most 10 MCP tools whose
+    /// schemas total at most this many bytes whole, without `tool_search`
+    /// (GRAFT-0203, trial; default 8192; 0 always defers).
+    pub defer_mcp_tools_eager_bytes: Option<u64>,
     /// Let `read` return PNG, JPEG, GIF and WebP files as images the model sees
     /// (GRAFT-0181, trial; default false).
     pub read_images: Option<bool>,
@@ -185,6 +189,7 @@ pub struct Config {
     pub checkpoints: bool,
     pub pin_system_prompt: bool,
     pub defer_mcp_tools: bool,
+    pub defer_mcp_tools_eager_bytes: u64,
     pub read_images: bool,
     pub compact_at: Option<u64>,
     pub verify_prompt: bool,
@@ -289,6 +294,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         checkpoints: true,
         pin_system_prompt: false,
         defer_mcp_tools: false,
+        defer_mcp_tools_eager_bytes: oxgraft_core::deferred::EAGER_MAX_BYTES,
         read_images: false,
         compact_at: None,
         verify_prompt: false,
@@ -635,6 +641,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.defer_mcp_tools {
             cfg.defer_mcp_tools = v;
+            used = true;
+        }
+        if let Some(v) = layer.defer_mcp_tools_eager_bytes {
+            cfg.defer_mcp_tools_eager_bytes = v;
             used = true;
         }
         if let Some(v) = layer.read_images {
