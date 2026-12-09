@@ -731,7 +731,12 @@ fn an_expansion_over_an_unpinned_hook_file_is_refused() {
     let hook = oxgraft_core::hooks::Hook {
         event: oxgraft_core::hooks::HookEvent::PostTool,
         tools: vec!["bash".into()],
-        command: format!("sh {}", d.outside().join("lint.sh").display()),
+        // As a Windows user writes it for `sh` (where `\` is an escape): no
+        // `\\?\` prefix, forward slashes.
+        command: format!(
+            "sh {}",
+            d.outside().join("lint.sh").display().to_string().trim_start_matches(r"\\?\").replace('\\', "/")
+        ),
         timeout_secs: 5,
         start_in: None,
         cwd: None,
