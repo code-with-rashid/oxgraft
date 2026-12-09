@@ -4446,17 +4446,21 @@ mod tests {
     fn files(command: &str) -> Vec<String> {
         let out = scan_in(command, None);
         assert!(out.unreadable.is_empty(), "{command}: {:?}", out.unreadable);
-        let all: Vec<String> = out
-            .files
+        shown(&out.files)
+    }
+
+    /// `files` as `/`-joined strings without the Windows `C:` root. On
+    /// Windows a program named by path also pins its `.exe`, `.com`, `.bat`
+    /// and `.cmd` variants (AC142, tested on its own); they are dropped so
+    /// the expectations stay platform-neutral.
+    fn shown(files: &[PathBuf]) -> Vec<String> {
+        let all: Vec<String> = files
             .iter()
             .map(|p| {
                 let p = p.to_string_lossy().replace('\\', "/");
                 p.strip_prefix(ROOT).unwrap_or(&p).to_string()
             })
             .collect();
-        // On Windows a program named by path also pins its `.exe`, `.com`,
-        // `.bat` and `.cmd` variants (AC142, tested on its own); drop them
-        // so the expectations below stay platform-neutral.
         let variant = |p: &String| {
             cfg!(windows)
                 && [".exe", ".com", ".bat", ".cmd"]
@@ -4998,14 +5002,7 @@ mod tests {
 
     /// The files `command` runs, whatever else it reports.
     fn any_files(command: &str) -> Vec<String> {
-        scan_in(command, None)
-            .files
-            .iter()
-            .map(|p| {
-                let p = p.to_string_lossy().replace('\\', "/");
-                p.strip_prefix(ROOT).unwrap_or(&p).to_string()
-            })
-            .collect()
+        shown(&scan_in(command, None).files)
     }
 
     // SPEC-0005 AC136 (review-regress6 finding 1, iteration 760): an

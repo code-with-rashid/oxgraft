@@ -568,3 +568,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-09 23:04: hook_scan strict mode is an allowlist (760–763): one `unmodelled()` choke point, the reviewed bypasses pinned or refused, common hooks still run (regression test), 3M fuzz iterations without a panic. Queued: PowerShell hooks scanned as sh, ETXTBSY flaky test, review-regress7.
 - 2026-12-09 23:14: Windows CI fix: hook_scan tests now ignore the `.exe/.com/.bat/.cmd` variants pinned for a program named by path (AC142 keeps its own test of them).
 - 2026-12-09 23:20: 774–775: strict mode refuses hooks that would run through PowerShell (scan and runner share one shell lookup); executed test scripts are written by a child `sh` so no forked sibling holds a write handle (ETXTBSY); renaming into place would not have helped.
+- 2026-12-09 23:21: Windows CI fix 2: `any_files` shares the helper that drops the exe variants.
