@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745 and 750–758 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749 and 759 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758 and 768–772 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -184,6 +184,16 @@ question above: run hooks from the hashed bytes (private copy) and/or put hooks
 themselves in the sandbox. Question: which `/bin/sh` is the threat model? (macOS
 and Fedora are bash in POSIX mode, where aliases and arithmetic evaluation are
 live.)
+Review-regress6 fixes 768–772: under Seatbelt, directories above a hidden
+store in a temp dir or writable root can't be renamed; `~/.config/git/
+credentials`, `$XDG_CONFIG_HOME/git/credentials`, `AZURE_CONFIG_DIR` and `NETRC`
+stores are hidden; a relative `XDG_CONFIG_HOME` is ignored; `.env` directories
+are allowed again under Seatbelt via a `vnode-type DIRECTORY` allowance
+(untested on a Mac); named-agent `tools:` reads quoted keys and flow maps and
+fails closed on anything unparsable; keycap emoji are no longer "hidden".
+Questions: keep the `vnode-type` allowance or only document it until tested on
+a Mac? should `tools: {}` mean every tool (current) or none? should a `Tools:`
+key with other capitalisation fail closed (today it is ignored, so every tool)?
 Review-regress5 fixes 750–757 (sandbox and text): with credential hiding on,
 Seatbelt also denies writes to `.env` names and hidden stores (so `mv .env x`
 and creating a `.env` fail; hard links made in the session are still not
