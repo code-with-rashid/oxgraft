@@ -187,7 +187,7 @@ fn chat_expands_for_the_session_and_clear_ends_it() {
         {"text": "not done"}
     ]));
     let mut child = s
-        .command(&["chat", "--profile", "sandboxed", "--model", &model])
+        .command(&["chat", "--approvals-from-stdin", "--profile", "sandboxed", "--model", &model])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
