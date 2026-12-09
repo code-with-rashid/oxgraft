@@ -1624,6 +1624,57 @@ fn sigterm_stops_running_hooks() {
     assert!(gone, "the hook's background process {bg} outlived oxgraft");
 }
 
+// Review fix 363, SPEC-0003 AC108: process groups are stopped with `kill`
+// at a fixed system path, so a `kill` earlier on PATH can't keep a hook's
+// leftover running.
+#[cfg(unix)]
+#[test]
+fn a_kill_on_path_is_not_used_to_stop_hooks() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ws = Ws::new("kill-on-path");
+    let fake_bin = ws.0.join("fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    std::fs::write(fake_bin.join("kill"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(fake_bin.join("kill"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    // The leftover holds the hook's stderr past its timeout, so the hook's
+    // group is killed when it ends (SPEC-0005 AC54).
+    std::fs::write(
+        user_dir.join("config.toml"),
+        "[[hooks]]\nevent = \"post_tool\"\ncommand = \"sleep 5 & echo $! > bg.pid; exit 0\"\ntimeout_secs = 1\n",
+    )
+    .unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo hi"}}]},
+        {"text": "done"}
+    ]));
+    let path = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+    let status = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["run", "--yes", "--model", &model, "x"])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("PATH", path)
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let bg = std::fs::read_to_string(ws.0.join("bg.pid")).unwrap().trim().to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !process_gone(&bg) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let gone = process_gone(&bg);
+    if !gone {
+        let _ = Command::new("/bin/kill").args(["-KILL", &bg]).status();
+    }
+    assert!(gone, "the hook's leftover {bg} survived: the `kill` on PATH was used");
+}
+
 // SPEC-0002 AC81: a second Ctrl-C or SIGTERM stops language servers too
 // (`exit` runs no destructors), not only shell commands.
 #[cfg(unix)]

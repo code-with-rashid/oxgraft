@@ -383,3 +383,8 @@ trips. Every step is an event on the protocol stream.
   `GIT_TERMINAL_PROMPT` is left alone. Without a group of its own, only its
   shell is killed at its timeout or on an interrupt (AC104 still applies); on
   Windows it is ended as a check is.
+- **AC108** (review fix 363) Process trees of checks, hooks, the bash tool's
+  commands and language servers are stopped with `kill` at `/bin/kill` or
+  `/usr/bin/kill` (Unix) and `%SystemRoot%\System32\taskkill.exe` (Windows),
+  not a program of that name found earlier on `PATH`; `PATH` is searched only
+  where those don't exist.

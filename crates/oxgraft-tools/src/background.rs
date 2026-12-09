@@ -283,11 +283,29 @@ fn signal_group(child: &Child, signal: &str) {
 
 #[cfg(unix)]
 pub(crate) fn signal_pgid(pgid: u32, signal: &str) {
-    let _ = std::process::Command::new("kill")
+    let _ = std::process::Command::new(kill_program())
         .args(["-s", signal, "--", &format!("-{pgid}")])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+}
+
+/// The `kill` program at a fixed system path, so a `kill` earlier on `PATH`
+/// can't stand in for it (review fix 363); on `PATH` only where neither
+/// exists (NixOS). Checks and hooks find it the same way.
+#[cfg(unix)]
+fn kill_program() -> &'static str {
+    ["/bin/kill", "/usr/bin/kill"].into_iter().find(|p| std::path::Path::new(p).is_file()).unwrap_or("kill")
+}
+
+/// `%SystemRoot%\System32\taskkill.exe`, else `taskkill` on `PATH` (review
+/// fix 363).
+#[cfg(windows)]
+pub(crate) fn taskkill_program() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(|root| std::path::Path::new(&root).join("System32").join("taskkill.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "taskkill".into())
 }
 
 /// Stop background processes and everything they started (review fix): on Unix
@@ -313,7 +331,7 @@ fn stop_all(procs: &mut [&mut Process]) {
     #[cfg(windows)]
     for p in live.iter_mut() {
         if p.running() {
-            let _ = std::process::Command::new("taskkill")
+            let _ = std::process::Command::new(taskkill_program())
                 .args(["/T", "/F", "/PID", &p.child.id().to_string()])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

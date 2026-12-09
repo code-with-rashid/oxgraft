@@ -647,21 +647,40 @@ pub fn stop_running_checks() {
 
 /// Kill a check's process tree: its process group on Unix (with the `kill`
 /// command: no `unsafe`, as the bash tool does), the tree under its shell
-/// with `taskkill /T` on Windows.
+/// with `taskkill /T` on Windows. Both at a fixed system path (review fix 363).
 fn stop_check_tree(pid: u32) {
     #[cfg(unix)]
     let mut kill = {
-        let mut c = Command::new("kill");
+        let mut c = Command::new(kill_program());
         c.args(["-s", "KILL", "--", &format!("-{pid}")]);
         c
     };
     #[cfg(not(unix))]
     let mut kill = {
-        let mut c = Command::new("taskkill");
+        let mut c = Command::new(taskkill_program());
         c.args(["/T", "/F", "/PID", &pid.to_string()]);
         c
     };
     let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// The `kill` program at a fixed system path, so a `kill` earlier on `PATH`
+/// (a workspace `bin/`, say) can't stand in for it (review fix 363, SPEC-0003
+/// AC108). Looked up on `PATH` only where neither exists (NixOS). The bash
+/// tool finds it the same way.
+#[cfg(unix)]
+fn kill_program() -> &'static str {
+    ["/bin/kill", "/usr/bin/kill"].into_iter().find(|p| Path::new(p).is_file()).unwrap_or("kill")
+}
+
+/// `%SystemRoot%\System32\taskkill.exe`, else `taskkill` on `PATH` (review
+/// fix 363).
+#[cfg(not(unix))]
+fn taskkill_program() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(|root| Path::new(&root).join("System32").join("taskkill.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "taskkill".into())
 }
 
 #[cfg(test)]

@@ -486,7 +486,7 @@ fn kill_tree(child: &mut Child) {
     crate::background::signal_pgid(child.id(), "KILL");
     #[cfg(windows)]
     if matches!(child.try_wait(), Ok(None)) {
-        let _ = Command::new("taskkill")
+        let _ = Command::new(crate::background::taskkill_program())
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -114,3 +114,12 @@ macOS has no `setsid`: there such a check is stopped until its timeout or
 Ctrl-C, as documented (SPEC-0003 AC107). Tests: hooks
 `checks_and_hooks_never_wait_on_the_terminal`,
 `the_users_own_command_stays_in_the_foreground`.
+
+## Review fix (iteration 363)
+
+Groups were stopped with whatever `kill` (`taskkill` on Windows) came first
+on `PATH`, so a `kill` in a directory earlier on it could leave a check's
+leftovers running. Checks, hooks, the bash tool and language servers now use
+`/bin/kill` or `/usr/bin/kill` and `%SystemRoot%\System32\taskkill.exe`,
+falling back to `PATH` only where those don't exist (SPEC-0003 AC108). Test:
+e2e `a_kill_on_path_is_not_used_to_stop_hooks`.

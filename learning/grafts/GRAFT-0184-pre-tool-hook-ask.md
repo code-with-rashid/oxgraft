@@ -171,3 +171,9 @@ silently. Hooks now run like checks (GRAFT-0039): stdin from `/dev/null`,
 `GIT_TERMINAL_PROMPT=0`, and through `setsid` where installed, so they have
 no controlling terminal and `/dev/tty` fails at once (SPEC-0005 AC56). Test:
 hooks `checks_and_hooks_never_wait_on_the_terminal`.
+
+## Review fix (iteration 363)
+
+A hook's group is stopped with `kill` at a fixed system path, not the first
+on `PATH` (SPEC-0003 AC108). Test: e2e
+`a_kill_on_path_is_not_used_to_stop_hooks`.
