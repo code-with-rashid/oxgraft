@@ -150,3 +150,14 @@ around it is now refused with its file and line (SPEC-0001 AC103), and
 (SPEC-0001 AC102). Tests: `the_legacy_security_token_is_read`,
 `a_section_name_with_spaces_around_it_is_refused`; `parses_the_aws_file_format`
 updated.
+
+## Review fix (iteration 367)
+
+Fix 363 had `aws_session_token` win over the legacy `aws_security_token`, but
+botocore's shared-file providers look the token up in the order
+`aws_security_token`, `aws_session_token`, so the AWS CLI signs with the
+legacy one, while the other SDKs read only `aws_session_token`. With both set
+to different values there is no answer that matches every AWS tool, so the
+profile is now refused as ambiguous (fail closed), naming the two keys but not
+their values; the same value under both names is still used (SPEC-0001 AC104,
+AC102 amended). Test: `the_legacy_security_token_is_read` extended.

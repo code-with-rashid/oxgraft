@@ -151,6 +151,15 @@ fn profile_credentials(profile: &Profile) -> Result<Credentials, ProviderError> 
     if !keys.from_credentials_file && profile.get(PROCESS_SETTING.0).is_some() {
         return Err(refuse(PROCESS_SETTING));
     }
+    // botocore signs with `aws_security_token`, other SDKs with
+    // `aws_session_token`: differing values are ambiguous (review fix 367,
+    // SPEC-0001 AC104). Neither value is named in the error.
+    if keys.tokens_differ {
+        return Err(config_error(format!(
+            "{who} sets both aws_security_token and aws_session_token to different values, and the AWS \
+             tools disagree on which wins; keep only aws_session_token"
+        )));
+    }
     match (keys.id, keys.secret) {
         (Some(id), Some(secret)) => {
             let session_token = keys.token.map(str::to_string);
@@ -970,7 +979,9 @@ mod tests {
 
     // Review fix 363, SPEC-0001 AC102: as botocore, the legacy
     // `aws_security_token` is the session token when `aws_session_token` is
-    // absent (and is masked); `aws_session_token` wins when both are set.
+    // absent (and is masked). Review fix 367, SPEC-0001 AC104: when both are
+    // set they must agree (botocore takes the legacy one, other SDKs the new
+    // one): differing values are refused as ambiguous, never echoed.
     #[test]
     fn the_legacy_security_token_is_read() {
         let home = AwsHome::new(
@@ -994,7 +1005,29 @@ mod tests {
             ),
             Some("[default]\nregion = us-east-1\n"),
         );
-        assert_eq!(home.keys().2, Some("newToken363".into()));
+        let e = home.build().unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Config);
+        assert!(e.message.contains("aws_security_token") && e.message.contains("aws_session_token"), "{}", e.message);
+        assert!(!e.message.contains("oldToken363") && !e.message.contains("newToken363"), "{}", e.message);
+        // An empty legacy key still differs: botocore would sign with no token.
+        let home = AwsHome::new(
+            "emptylegacy",
+            Some(
+                "[default]\naws_access_key_id = AKIDEMPTY\naws_secret_access_key = emptySecret367\n\
+                 aws_security_token =\naws_session_token = newToken367\n",
+            ),
+            Some("[default]\nregion = us-east-1\n"),
+        );
+        assert_eq!(home.build().unwrap_err().kind, ErrorKind::Config);
+        let home = AwsHome::new(
+            "sametokens",
+            Some(
+                "[default]\naws_access_key_id = AKIDSAME\naws_secret_access_key = sameSecret367\n\
+                 aws_security_token = sameToken367\naws_session_token = sameToken367\n",
+            ),
+            Some("[default]\nregion = us-east-1\n"),
+        );
+        assert_eq!(home.keys().2, Some("sameToken367".into()), "the same token under both names is fine");
     }
 
     // Review fix 363, SPEC-0001 AC103: `[ default ]` is not the default

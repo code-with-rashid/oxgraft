@@ -121,6 +121,9 @@ pub(crate) struct Keys<'a> {
     pub id: Option<&'a str>,
     pub secret: Option<&'a str>,
     pub token: Option<&'a str>,
+    /// `aws_security_token` and `aws_session_token` are both in the file the
+    /// keys come from with different values (review fix 367): ambiguous.
+    pub tokens_differ: bool,
     /// From the credentials file (else the config file).
     pub from_credentials_file: bool,
 }
@@ -217,7 +220,10 @@ impl Profile {
     /// credentials file's `aws_access_key_id`, `aws_secret_access_key` and
     /// `aws_session_token` (else the legacy `aws_security_token`, review fix
     /// 363) when its section has a key, else the config
-    /// file's; the three never mix across files.
+    /// file's; the three never mix across files. botocore reads
+    /// `aws_security_token` first and other SDKs only `aws_session_token`, so
+    /// both set with different values (an empty one included) is flagged in
+    /// `tokens_differ` and refused (review fix 367).
     pub fn keys(&self) -> Keys<'_> {
         fn value<'a>(s: &'a Option<Section>, key: &str) -> Option<&'a str> {
             s.as_ref().and_then(|s| s.get(key)).map(|v| v.as_str()).filter(|v| !v.is_empty())
@@ -230,6 +236,9 @@ impl Profile {
             secret: value(file, "aws_secret_access_key"),
             // botocore still reads the legacy name (review fix 363, SPEC-0001 AC102).
             token: value(file, "aws_session_token").or_else(|| value(file, "aws_security_token")),
+            tokens_differ: file.as_ref().is_some_and(
+                |s| matches!((s.get("aws_security_token"), s.get("aws_session_token")), (Some(a), Some(b)) if a != b),
+            ),
             from_credentials_file: in_credentials,
         }
     }

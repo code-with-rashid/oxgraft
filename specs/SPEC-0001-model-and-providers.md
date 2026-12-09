@@ -391,10 +391,16 @@ provider-neutral conversation model and a small `Provider` trait.
   it by reading others.
 - **AC102** (review fix 363, amends AC97) As in botocore, the legacy
   `aws_security_token` is a profile's session token when `aws_session_token`
-  is absent from the file its keys come from (`aws_session_token` wins when
-  both are set); it is masked like the other secrets.
+  is absent from the file its keys come from; it is masked like the other
+  secrets. When both are set, AC104 applies.
 - **AC103** (review fix 363, amends AC100) A section header with spaces
   inside its brackets around the name (`[ default ]`, `[profile dev ]`) is a
   configuration error naming the file and line: botocore does not trim
   section names, so to the AWS tools it is not the profile it looks like.
   Spaces between `profile` and the name are still allowed.
+- **AC104** (review fix 367, amends AC102) When the file a profile's keys
+  come from sets both `aws_security_token` and `aws_session_token` with
+  different values (one of them empty included), it is a configuration error
+  naming both keys but neither value: botocore reads `aws_security_token`
+  first while the other AWS SDKs read only `aws_session_token`, so which
+  token is meant is ambiguous. The same value under both names is used.
