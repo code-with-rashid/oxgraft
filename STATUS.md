@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–415._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–399 and 414–415 (400–413 in progress)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
