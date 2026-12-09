@@ -504,3 +504,9 @@ provider-neutral conversation model and a small `Provider` trait.
   retry hint, so AC5 retries on its usual backoff (as without a chain). Only
   a server's `Retry-After` becomes a retry hint, so a wait past AC5's
   longest is never reported as one the server asked for when it didn't.
+- **AC122** (review fix 432, amends AC115) A restarted answer streams
+  afresh: when the chain moves a request to the next model, or the loop
+  retries a stream that broke off (AC5), the text the secret masker
+  (GRAFT-0145) still held of the failed attempt is dropped, never joined to
+  the new answer's first `text_delta`. With no chain, streaming is as before
+  apart from that dropped tail.

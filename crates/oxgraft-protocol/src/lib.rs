@@ -191,7 +191,9 @@ pub enum Event {
     /// `auth` or `rejected` (a fallback model refused this request, e.g. with a
     /// client error); `from` is not asked again for `rest_secs` (with `auth`, nor is
     /// any model using the same key). `text_delta`s since the last
-    /// `turn_started` belonged to the failed attempt and are superseded.
+    /// `turn_started` belonged to the failed attempt and are superseded; every
+    /// `text_delta` of the new answer comes after this event, none of it joined
+    /// to the failed attempt's text.
     ProviderFallback {
         from: String,
         to: String,

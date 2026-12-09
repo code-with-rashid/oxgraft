@@ -177,3 +177,16 @@ error carries no hint, so the loop's backoff paces them. Only a server's
 Retry-After becomes a hint (SPEC-0001 AC121). Tests:
 `rests_without_a_server_hint_leave_retries_to_the_caller`,
 `server_errors_on_every_model_are_retried_promptly`.
+
+## Review fix (iteration 432)
+
+The cut-off attempt's text was merged into the next model's answer:
+with any secret in the environment (an API key), the stream masker holds
+back a tail, and that tail of "half an ans" was emitted joined to the next
+model's first chunk (`{"type":"text_delta","text":"half an ansanswer from
+b"}`), after `provider_fallback`. Core now has a `stream_restart` flag the
+CLI sets from the chain's switch notice; the loop drops the masker's held
+text at a restart, and at its own retries of a broken stream too (the same
+merge happened there without a chain). Streaming stays live with or without
+a chain (SPEC-0001 AC122). Tests: `a_restarted_answer_streams_afresh`,
+`a_cut_off_answer_is_not_merged_into_the_next_models`.

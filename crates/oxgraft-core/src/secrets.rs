@@ -155,6 +155,12 @@ impl StreamMasker {
         out
     }
 
+    /// Drop the text held back so far: it belonged to an answer that was
+    /// abandoned and will be sent again from the start (SPEC-0001 AC122).
+    pub fn discard(&mut self) {
+        self.pending.clear();
+    }
+
     /// The rest of the text, masked.
     pub fn finish(&mut self) -> String {
         mask_with(&std::mem::take(&mut self.pending), &self.values)

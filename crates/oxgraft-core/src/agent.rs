@@ -110,6 +110,11 @@ pub struct AgentConfig {
     pub append_system: Option<String>,
     /// Set by the UI (e.g. Ctrl-C) to interrupt the current run.
     pub cancel: Arc<AtomicBool>,
+    /// Set by whoever restarts a streamed answer inside one provider call (the
+    /// `[provider] fallback` chain, GRAFT-0200, when it moves a request to the
+    /// next model): the text the secret masker still holds belonged to the
+    /// abandoned attempt and is dropped before the next text (SPEC-0001 AC122).
+    pub stream_restart: Arc<AtomicBool>,
     /// Stop when input + output tokens for one run exceed this.
     pub max_session_tokens: Option<u64>,
     pub hooks: Vec<Hook>,
@@ -234,6 +239,7 @@ impl AgentConfig {
             retry: RetryPolicy::default(),
             append_system: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            stream_restart: Arc::new(AtomicBool::new(false)),
             max_session_tokens: None,
             hooks: Vec::new(),
             context_window: Some(200_000),
@@ -1659,12 +1665,17 @@ impl<'a> Agent<'a> {
                 let emit_cell = std::cell::RefCell::new(&mut *emit);
                 // Streamed text is masked too, holding back a possibly split secret (GRAFT-0145).
                 let masker = std::cell::RefCell::new(self.config.secrets.stream());
+                // A restarted answer (a retry, or a fallback model taking over)
+                // starts afresh: what the masker held of the failed attempt was
+                // never shown and is not merged into the new one (SPEC-0001 AC122).
+                self.config.stream_restart.store(false, Ordering::Relaxed);
                 let result = stream_with_retries(
                     self.backend(depth).0,
                     &request,
                     &self.config.retry,
                     &|d| (self.sleep)(d),
                     &mut |attempt, wait, err| {
+                        masker.borrow_mut().discard();
                         (emit_cell.borrow_mut())(&Event::Retrying {
                             attempt,
                             wait_ms: wait.as_millis() as u64,
@@ -1672,12 +1683,18 @@ impl<'a> Agent<'a> {
                         })
                     },
                     &mut |text| {
+                        if self.config.stream_restart.swap(false, Ordering::Relaxed) {
+                            masker.borrow_mut().discard();
+                        }
                         let text = masker.borrow_mut().push(text);
                         if !text.is_empty() {
                             (emit_cell.borrow_mut())(&Event::TextDelta { text })
                         }
                     },
                 );
+                if self.config.stream_restart.swap(false, Ordering::Relaxed) {
+                    masker.borrow_mut().discard();
+                }
                 let rest = masker.borrow_mut().finish();
                 if !rest.is_empty() {
                     (emit_cell.borrow_mut())(&Event::TextDelta { text: rest });

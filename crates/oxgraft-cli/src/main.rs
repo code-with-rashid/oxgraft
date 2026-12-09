@@ -1194,6 +1194,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         provider
     } else {
         let queue = fallbacks.clone();
+        let restart = config.stream_restart.clone();
         let mut warnings = Vec::new();
         let chain = oxgraft_providers::with_fallback(
             &model_ref,
@@ -1205,6 +1206,8 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
                 workspace: Some(ws.clone()),
             },
             std::sync::Arc::new(move |n: &oxgraft_providers::fallback::Notice| {
+                // The next model's answer starts afresh (SPEC-0001 AC122).
+                restart.store(true, std::sync::atomic::Ordering::Relaxed);
                 queue.0.lock().unwrap_or_else(|e| e.into_inner()).push(Event::ProviderFallback {
                     from: n.from.clone(),
                     to: n.to.clone(),

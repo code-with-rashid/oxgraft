@@ -3222,6 +3222,37 @@ fn a_rejecting_fallback_still_lets_the_run_retry() {
     assert!(ev.iter().any(|e| matches!(e, Event::Message { text, .. } if text == "a after a wait")));
 }
 
+// GRAFT-0200 review fix, SPEC-0001 AC122: with a secret to mask (the masker
+// holds back a tail), the cut-off attempt's text is not merged into the next
+// model's: every `text_delta` after `provider_fallback` is the new answer.
+#[test]
+fn a_cut_off_answer_is_not_merged_into_the_next_models() {
+    let ws = Ws::new("fallback-deltas");
+    let a =
+        named_script(&ws, "a.json", json!([{"text": "half an ans", "error": "rate_limit", "retry_after_ms": 90_000}]));
+    let b = named_script(&ws, "b.json", json!([{"text": "answer from b"}]));
+    user_config(&ws, &format!("[provider]\nfallback = [{b:?}]\n"));
+    let out = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["run", "--json", "--model", &a, "hi"])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OXGRAFT_MODEL")
+        .env("OPENAI_API_KEY", "sk-test-0123456789abcdefghijklmnopqrstuvwxyz")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let ev = events(&out);
+    let fell = ev.iter().position(|e| matches!(e, Event::ProviderFallback { .. })).unwrap();
+    let after: String = ev[fell..]
+        .iter()
+        .filter_map(|e| if let Event::TextDelta { text } = e { Some(text.as_str()) } else { None })
+        .collect();
+    assert_eq!(after, "answer from b", "{ev:?}");
+}
+
 // GRAFT-0200 review fix, SPEC-0001 AC121: a 5xx on every model is retried on
 // the usual backoff (about a second), not stopped as a 5-minute server hint.
 #[test]

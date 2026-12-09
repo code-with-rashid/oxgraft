@@ -4910,3 +4910,68 @@ fn a_base_prompt_replaces_the_base_instructions() {
     let pinned = session.pinned_prompt.expect("pinned");
     assert!(pinned.starts_with("You are a coding agent with one tool, bash.") && pinned.contains("Use tabs."));
 }
+
+// GRAFT-0200 review fix, SPEC-0001 AC122: with a secret to mask, the tail the
+// masker held of an attempt that broke off is not merged into the retry's
+// text, and a provider that restarts an answer inside one call (the fallback
+// chain) has its held text dropped too.
+#[test]
+fn a_restarted_answer_streams_afresh() {
+    use oxgraft_seams::{Block, Completion, CompletionRequest, Provider, ProviderError, StopReason, Usage};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let ws = Ws::new("stream-restart");
+    let run = |provider: &dyn Provider, restart: Option<Arc<AtomicBool>>| {
+        let toolkit = toolkit("allow_all");
+        let approver = Fixed(Answer::Yes);
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.secrets = oxgraft_core::Secrets::fixed(vec!["sk-test-0123456789abcdefghijklmnopqrstuvwxyz".into()]);
+        if let Some(flag) = restart {
+            config.stream_restart = flag;
+        }
+        let mut agent = Agent::new(&toolkit, provider, oxgraft_tools::builtin(), &approver, config);
+        agent.sleep = |_| {};
+        let mut session = Session::new("mock", "test", &ws.0);
+        let mut events = Vec::new();
+        agent.run(&mut session, "x", &mut |e| events.push(e.clone()));
+        events
+    };
+    let deltas = |events: &[Event]| -> String {
+        events
+            .iter()
+            .filter_map(|e| if let Event::TextDelta { text } = e { Some(text.as_str()) } else { None })
+            .collect()
+    };
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"text": "half an ans", "error": "transient"},
+        {"text": "whole answer"}
+    ]}))
+    .unwrap();
+    let events = run(&Mock::new(script), None);
+    let retried = events.iter().position(|e| matches!(e, Event::Retrying { .. })).unwrap();
+    assert_eq!(deltas(&events[retried..]), "whole answer", "{events:?}");
+
+    // A provider that gives up on one answer and starts another in one call.
+    struct Restarting(Arc<AtomicBool>);
+    impl Provider for Restarting {
+        fn id(&self) -> &str {
+            "restarting"
+        }
+        fn complete(&self, _: &CompletionRequest) -> Result<Completion, ProviderError> {
+            Err(ProviderError::new("restarting", oxgraft_seams::ErrorKind::Config, "the loop streams"))
+        }
+        fn stream(&self, _: &CompletionRequest, on_text: &mut dyn FnMut(&str)) -> Result<Completion, ProviderError> {
+            on_text("half an ans");
+            self.0.store(true, Ordering::Relaxed);
+            on_text("whole answer");
+            Ok(Completion {
+                content: vec![Block::text("whole answer")],
+                stop: StopReason::EndTurn,
+                usage: Usage::default(),
+            })
+        }
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    let events = run(&Restarting(flag.clone()), Some(flag));
+    assert_eq!(deltas(&events), "whole answer", "{events:?}");
+}
