@@ -338,21 +338,43 @@ impl Checkpoints {
         let (mut agent, mut others) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for i in number + 1..records.len() {
             let changed = self.changed_files(&records[i - 1].commit, &records[i].commit)?;
-            if is_agent_label(&records[i].label) { &mut agent } else { &mut others }.extend(changed);
+            if !is_agent_label(&records[i].label) {
+                others.extend(changed);
+                continue;
+            }
+            // Within an agent interval, a path counts as only the agent's when
+            // one of the turn's file tools changed it or a tool that can
+            // change any path ran (a shell command, say). Any other path was
+            // changed by someone else while the turn ran, or the checkpoint
+            // doesn't say (recorded before this was tracked, or `rubric`):
+            // it counts for both sides, so it is a conflict (fail closed,
+            // review fix, SPEC-0004 AC60).
+            for path in changed {
+                let own = records[i].touched.as_ref().is_some_and(|t| t.any || t.paths.contains(&path));
+                if !own {
+                    others.insert(path.clone());
+                }
+                agent.insert(path);
+            }
         }
         let last = &records.last().ok_or("no checkpoints")?.commit;
         others.extend(self.changed_files(last, &safety)?);
         let conflicts: Vec<String> = agent.intersection(&others).cloned().collect();
         if !conflicts.is_empty() && !force {
             return Err(format!(
-                "{} path(s) were changed both by the agent and by someone else (between runs, or since the last \
-                 checkpoint): {}; nothing was restored. Pass --force to restore them too, or restore the whole \
-                 workspace without --only-agent",
+                "{} path(s) were changed both by the agent and by someone else (between runs, while the agent's \
+                 turn ran but not by its tools, or since the last checkpoint; or the checkpoint does not record \
+                 which tools ran): {}; nothing was restored. Pass --force to restore them too, or restore the \
+                 whole workspace without --only-agent",
                 conflicts.len(),
                 conflicts.join(", ")
             ));
         }
-        records.push(crate::session::CheckpointRecord { label: "pre-restore".into(), commit: safety.clone() });
+        records.push(crate::session::CheckpointRecord {
+            label: "pre-restore".into(),
+            commit: safety.clone(),
+            touched: None,
+        });
         let (restored, removed): (Vec<String>, Vec<String>) = agent.into_iter().partition(|p| in_target.contains(p));
         // Removals first: a file the agent turned into a directory comes back
         // once the files it made inside are gone.
@@ -549,6 +571,7 @@ fn same(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Touched;
 
     fn git_available() -> bool {
         Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success())
@@ -761,9 +784,85 @@ mod tests {
         assert!(err.contains("sub") && err.contains("nothing was restored"), "{err}");
     }
 
+    /// Record a checkpoint; a `turn N` one as a turn that ran a shell command.
     fn record(cp: &Checkpoints, records: &mut Vec<crate::session::CheckpointRecord>, label: &str) {
+        let touched = is_agent_label(label).then(|| Touched { paths: Vec::new(), any: true });
+        record_with(cp, records, label, touched);
+    }
+
+    fn record_with(
+        cp: &Checkpoints,
+        records: &mut Vec<crate::session::CheckpointRecord>,
+        label: &str,
+        touched: Option<Touched>,
+    ) {
         let commit = cp.snapshot(label).unwrap();
-        records.push(crate::session::CheckpointRecord { label: label.into(), commit });
+        if records.last().is_none_or(|r: &crate::session::CheckpointRecord| r.commit != commit) {
+            records.push(crate::session::CheckpointRecord { label: label.into(), commit, touched });
+        }
+    }
+
+    /// A turn whose only tools were file tools that changed `paths`.
+    fn named(paths: &[&str]) -> Option<Touched> {
+        Some(Touched { paths: paths.iter().map(|p| p.to_string()).collect(), any: false })
+    }
+
+    // SPEC-0004 AC60 (review fix R7): with a `pre-turn` checkpoint before the
+    // tools run, a user's edit made while the model was thinking is the
+    // user's; one made while the tools ran, to a path no file tool of the
+    // turn changed and with no shell command in the turn, is a conflict; a
+    // checkpoint that doesn't record its tools makes every path a conflict.
+    #[test]
+    fn user_edits_made_while_a_turn_runs_are_not_the_agents() {
+        if !git_available() {
+            return;
+        }
+        let setup = |name: &str| {
+            let (ws, git_dir) = (fresh(name), fresh(&format!("{name}-git")));
+            std::fs::write(ws.join("a.txt"), "a0\n").unwrap();
+            std::fs::write(ws.join("notes.txt"), "n0\n").unwrap();
+            let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+            let mut records = Vec::new();
+            record(&cp, &mut records, "start");
+            (ws, git_dir, cp, records)
+        };
+        let user = "n1: an hour of the user's work in their editor\n";
+        let cleanup = |ws: &Path, git_dir: &Path| {
+            let notes = std::fs::read_to_string(ws.join("notes.txt")).unwrap();
+            let a = std::fs::read_to_string(ws.join("a.txt")).unwrap();
+            let _ = std::fs::remove_dir_all(ws);
+            let _ = std::fs::remove_dir_all(git_dir);
+            (a, notes)
+        };
+
+        // While the model thinks: the pre-turn checkpoint takes the user's edit.
+        let (ws, git_dir, cp, mut records) = setup("r7-think");
+        std::fs::write(ws.join("notes.txt"), user).unwrap();
+        record_with(&cp, &mut records, "pre-turn 1", None);
+        std::fs::write(ws.join("a.txt"), "a1 agent\n").unwrap();
+        record_with(&cp, &mut records, "turn 1", named(&["a.txt"]));
+        let done = cp.restore_agent_changes(&mut records, 0, false).unwrap();
+        assert_eq!(done.restored, ["a.txt"]);
+        assert_eq!(cleanup(&ws, &git_dir), ("a0\n".to_string(), user.to_string()));
+
+        // While the tools run, with no shell command: a conflict, until --force.
+        let (ws, git_dir, cp, mut records) = setup("r7-tools");
+        std::fs::write(ws.join("notes.txt"), user).unwrap();
+        std::fs::write(ws.join("a.txt"), "a1 agent\n").unwrap();
+        record_with(&cp, &mut records, "turn 1", named(&["a.txt"]));
+        let err = cp.restore_agent_changes(&mut records, 0, false).unwrap_err();
+        assert!(err.contains("notes.txt") && !err.contains("a.txt"), "{err}");
+        assert_eq!(cleanup(&ws, &git_dir), ("a1 agent\n".to_string(), user.to_string()), "refused: unchanged");
+
+        // A checkpoint that doesn't record its tools: every path is a conflict.
+        let (ws, git_dir, cp, mut records) = setup("r7-legacy");
+        std::fs::write(ws.join("a.txt"), "a1 agent\n").unwrap();
+        record_with(&cp, &mut records, "turn 1", None);
+        let err = cp.restore_agent_changes(&mut records, 0, false).unwrap_err();
+        let forced = cp.restore_agent_changes(&mut records, 0, true).unwrap();
+        assert!(err.contains("a.txt") && err.contains("does not record"), "{err}");
+        assert_eq!(forced.forced, ["a.txt"]);
+        assert_eq!(cleanup(&ws, &git_dir).0, "a0\n");
     }
 
     // SPEC-0004 AC58 (GRAFT-0208): an agent-only restore puts back what the
@@ -888,7 +987,8 @@ mod tests {
         cp.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{blob},sub")]).unwrap();
         cp.git(&["commit", "-q", "-m", "old style"]).unwrap();
         let old = cp.git(&["rev-parse", "HEAD"]).unwrap();
-        let mut old_records = vec![crate::session::CheckpointRecord { label: "start".into(), commit: old }];
+        let mut old_records =
+            vec![crate::session::CheckpointRecord { label: "start".into(), commit: old, touched: None }];
         let err = cp.restore_agent_changes(&mut old_records, 0, false).unwrap_err();
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&git_dir);

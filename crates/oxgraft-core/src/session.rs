@@ -301,10 +301,30 @@ fn carries_instruction_update(message: &Message) -> bool {
 }
 
 /// One workspace checkpoint: the state after `label`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointRecord {
     pub label: String,
     pub commit: String,
+    /// For a `turn N` checkpoint: what the turn's tools could have changed
+    /// (SPEC-0004 AC60). Absent in checkpoints recorded before it existed,
+    /// and for any other label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touched: Option<Touched>,
+}
+
+/// What one turn's tool calls could have changed in the workspace, so an
+/// agent-only restore can tell the agent's changes from the user's made
+/// while the turn ran (review fix, SPEC-0004 AC60).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Touched {
+    /// Workspace-relative paths that a `write` or `edit` call of the turn
+    /// changed (its result was not an error).
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// A shell command, a hook, the verify command, or another tool whose
+    /// changes can't be named ran: any path may be the agent's.
+    #[serde(default)]
+    pub any: bool,
 }
 
 impl Session {

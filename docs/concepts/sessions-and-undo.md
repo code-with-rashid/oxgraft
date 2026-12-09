@@ -65,8 +65,15 @@ chat) puts back only the paths the agent's turns changed after checkpoint N,
 shell changes included, and leaves the paths only you changed (between
 messages, or since the last checkpoint) as they are. A path you both changed
 is a conflict: the restore lists it and changes nothing, unless you add
-`--force`. Who changed what comes from the checkpoints: turn checkpoints are
-the agent's, everything else is treated as yours.
+`--force`. Who changed what comes from the checkpoints: a checkpoint is taken
+just before a turn's tools run (`pre-turn N`) and just after (`turn N`), and
+only what changed in between can be the agent's. There, a path counts as the
+agent's when its `edit` or `write` calls changed it, or when a shell command,
+hook or other tool that can change any file ran in that turn (so an edit you
+save while the agent's shell command runs counts as the agent's). A path that
+changed while only file tools ran, and that none of them named, is a
+conflict, and so is every path of a turn checkpoint recorded before this
+tracking existed. A rename counts as a change to both names.
 
 Use `restore` by default. `undo` exists for machines without git and for
 sessions recorded with checkpoints off. It checks every record first and

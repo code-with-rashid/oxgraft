@@ -205,7 +205,8 @@ enum Command {
         #[arg(long, default_value = "last")]
         session: String,
         /// Put back only the paths the agent's turns changed after N (shell
-        /// changes included); leave the paths only you changed as they are.
+        /// changes included; a path changed while an agent's shell command
+        /// ran counts as the agent's); leave the other paths as they are.
         #[arg(long)]
         only_agent: bool,
         /// With --only-agent: also restore paths both you and the agent changed.
@@ -2334,10 +2335,24 @@ fn restore_checkpoint(
         // checkpoint is recorded by the restore once it goes ahead.
         let before = session.checkpoints.len();
         let done = cp.restore_agent_changes(&mut session.checkpoints, number, force);
-        if session.checkpoints.len() > before {
+        let started = session.checkpoints.len() > before;
+        if started {
             let _ = session.save();
         }
-        let done = done.map_err(|e| (EXIT_ERROR, render::escape_for_display(&e)))?;
+        // A restore that failed after it began (a removal refused, say) may
+        // have changed some paths already: say how to undo it (review fix,
+        // SPEC-0004 AC60).
+        let done = done.map_err(|e| {
+            let mut e = render::escape_for_display(&e);
+            if started {
+                e.push_str(&format!(
+                    "; some paths may already have been restored; undo with: oxgraft restore {} --session {}",
+                    session.checkpoints.len() - 1,
+                    session.id
+                ));
+            }
+            (EXIT_ERROR, e)
+        })?;
         let mut message = format!(
             "restored the agent's changes since checkpoint {number} ({}) of session {}",
             target.label, session.id
@@ -2355,14 +2370,19 @@ fn restore_checkpoint(
             message.push_str(&format!("\n  your changes overwritten (--force): {}", path_list(&done.forced)));
         }
         message.push_str(&format!(
-            "\npaths only you changed were left as they are; undo with: oxgraft restore {} --session {}",
+            "\nother paths were left as they are (a path changed while the agent ran a shell command, hook or \
+             other tool that can change any file counts as the agent's); undo with: oxgraft restore {} --session {}",
             session.checkpoints.len() - 1,
             session.id
         ));
         return Ok(message);
     }
     let safety = cp.restore(&target.commit).map_err(|e| (EXIT_ERROR, e))?;
-    session.checkpoints.push(oxgraft_core::session::CheckpointRecord { label: "pre-restore".into(), commit: safety });
+    session.checkpoints.push(oxgraft_core::session::CheckpointRecord {
+        label: "pre-restore".into(),
+        commit: safety,
+        touched: None,
+    });
     let _ = session.save();
     Ok(format!(
         "workspace restored to checkpoint {number} ({}) of session {}; undo with: oxgraft restore {} --session {}",

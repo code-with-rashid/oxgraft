@@ -136,3 +136,24 @@ not a conflict, so the restore resurrected the file the user had moved.
 sends the model), so a rename is a change to both paths (SPEC-0004 AC59).
 Tests: `checkpoint::tests::agent_only_restore_undoes_an_agent_rename`,
 `a_user_rename_of_an_agent_file_is_a_conflict`.
+
+## Review fix (iteration 600)
+
+The only checkpoint per turn was taken after its tools ran, so the interval
+ending at `turn N` also held the model's thinking time and earlier read-only
+turns: what the user saved in their editor meanwhile was counted as the
+agent's and reverted, while the message said "paths only you changed were left
+as they are". Now a `pre-turn N` checkpoint (not an agent label) is taken just
+before the tools of a turn that may change files, and the `turn N` record keeps
+the paths its `write`/`edit` calls changed plus whether a call that can change
+any path ran (shell, MCP or custom tools, tool hooks, the verify command). A
+path changed in a turn interval that no file tool named and with no such call,
+or in a turn checkpoint without that record (older sessions, `rubric`), is a
+conflict (fail closed). The message now says that a change made while an
+agent's shell command ran counts as the agent's, and a restore that fails
+after it began prints the undo hint. Cost: about 80 ms per extra snapshot on
+an unchanged 5,000-file, 69 MB workspace (release build), only for turns that
+already get a checkpoint (SPEC-0004 AC60). Tests:
+`checkpoint::tests::user_edits_made_while_a_turn_runs_are_not_the_agents`;
+e2e `restore_only_agent_keeps_edits_made_while_the_model_thinks`,
+`a_partly_done_agent_restore_says_how_to_undo_it`.

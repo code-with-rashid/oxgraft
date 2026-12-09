@@ -282,9 +282,10 @@ otherwise an error explaining how to choose one.
   it leaves empty; never through a symlink), and one deleted since comes
   back. Shell-made changes count, and files inside nested repositories are
   handled as by `restore` (AC47: a checkpoint holding one only as a commit
-  id is refused). Every other interval (ending at `start` or
+  id is refused). Every other interval (ending at `start`, `pre-turn N` or
   `pre-restore`) and the changes since the last checkpoint are the user's
-  and are left alone. A path changed in both is a conflict: without
+  and are left alone (within an agent interval, see AC60 for what counts
+  as the agent's). A path changed in both is a conflict: without
   `--force` the restore is refused with an error listing the paths, nothing
   changes and no checkpoint is recorded; with `--force` (which needs
   `--only-agent`) they are restored too and named. The safety checkpoint is
@@ -313,3 +314,22 @@ otherwise an error explaining how to choose one.
   agent's rename, plain or with an edit, is undone by `--only-agent`: the
   source comes back and the destination is removed. A rename by the user of
   a path the agent changed (or created by its own rename) is a conflict.
+- **AC60** (review fix, iteration 600; amends AC58) A turn that gets a
+  `turn N` checkpoint first gets one labelled `pre-turn N` just before its
+  tools run (recorded only if the workspace changed; not an agent
+  checkpoint), so the interval ending at `turn N` covers only the time its
+  tools, hooks and the verify command ran. The `turn N` record keeps the
+  workspace-relative paths its `write` and `edit` calls changed (results not
+  errors) and whether a call that can change any path ran (`bash` or any
+  tool other than the file and read-only tools, a `pre_tool` or `post_tool`
+  hook, or the verify command). In that interval a path is only the agent's
+  when one of its file tools changed it or such a call ran; any other path
+  (changed by someone else while the tools ran), and every path of a turn
+  checkpoint without that record (one saved before this, or `rubric`),
+  counts as changed by both: a conflict. So `--only-agent` keeps a change
+  the user made while the model was thinking, refuses one made while only
+  file tools ran, and counts one made while a shell command ran as the
+  agent's; the success message says that last case in place of "paths only
+  you changed were left as they are". When the restore fails after it began
+  (the `pre-restore` checkpoint is recorded, say a removal refused below a
+  symlink), the error ends with how to undo it.

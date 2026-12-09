@@ -1708,7 +1708,7 @@ impl<'a> Agent<'a> {
             match crate::checkpoint::Checkpoints::open(&self.config.workspace) {
                 Ok(cp) => {
                     state.checkpoints = Some(cp);
-                    self.checkpoint(session, &mut state, "start", emit);
+                    self.checkpoint(session, &mut state, "start", None, emit);
                     session.run_start = session.checkpoints.len().checked_sub(1);
                 }
                 Err(e) => emit(&Event::Warning { message: format!("checkpoints off: {e}") }),
@@ -2270,7 +2270,7 @@ impl<'a> Agent<'a> {
                     if interrupted {
                         return self.interrupted(session, emit, &mut checklist_answer, turn, usage, final_text);
                     }
-                    self.checkpoint(session, &mut state, "rubric", emit);
+                    self.checkpoint(session, &mut state, "rubric", None, emit);
                     rubric_rounds += 1;
                     let cp = state.checkpoints.as_ref();
                     match self.rubric_round(session, cp, task, &final_text, rubric_rounds, &mut usage, emit) {
@@ -2327,6 +2327,21 @@ impl<'a> Agent<'a> {
 
             let truncated = completion.stop == StopReason::MaxTokens;
             let may_change = calls.iter().any(|(_, name, _)| !READ_ONLY_TOOLS.contains(&name.as_str()));
+            // The state just before the tools run, so the `turn N` interval
+            // holds only what happened while they ran: what the user changed
+            // while the model was thinking stays the user's for an agent-only
+            // restore (review fix, SPEC-0004 AC60). Taken only for a turn that
+            // gets a `turn N` checkpoint; recorded only if something changed.
+            if may_change {
+                self.checkpoint(session, &mut state, &format!("pre-turn {turn}"), None, emit);
+            }
+            // Whether a call that can change any path ran (SPEC-0004 AC60).
+            let mut any_path = false;
+            let tool_hooks = self
+                .config
+                .hooks
+                .iter()
+                .any(|h| matches!(h.event, crate::hooks::HookEvent::PreTool | crate::hooks::HookEvent::PostTool));
             let mut results = Vec::with_capacity(calls.len());
             let auto_check = self.config.verify_command.is_some() && verify_failures < MAX_VERIFY_ROUNDS;
             // The model acted on the checklist: any call, even a check that
@@ -2350,6 +2365,7 @@ impl<'a> Agent<'a> {
                     // Reads change no files, so `changed_files` stays as it is.
                     let covered = auto_check && changed_files;
                     let batch = &calls[index..end];
+                    any_path |= tool_hooks;
                     for ((id, name, _), (events, mut output, ran)) in
                         batch.iter().zip(self.run_batch(session, &mut state, batch, &mut gate, &checks, covered))
                     {
@@ -2429,6 +2445,8 @@ impl<'a> Agent<'a> {
                     ToolOutput::error(why)
                 } else {
                     ran = true;
+                    any_path |= tool_hooks
+                        || !matches!(name.as_str(), "edit" | "write") && !READ_ONLY_TOOLS.contains(&name.as_str());
                     let output = self.execute(session, &mut state, &id, &name, &input, emit);
                     gate.record(kind, output.is_error, &output.content);
                     run_changed |= kind == crate::verify_gate::Kind::Mutation && !output.is_error;
@@ -2489,6 +2507,7 @@ impl<'a> Agent<'a> {
                     &self.config.cancel,
                 );
                 gate.verified();
+                any_path = true; // the verify command may change files (a formatter, say)
                 if ok {
                     verify_failures = 0;
                 } else {
@@ -2550,7 +2569,9 @@ impl<'a> Agent<'a> {
             let stop = consecutive_errors >= MISTAKE_STOP;
             session.messages.push(Message { role: Role::User, content: results });
             if may_change {
-                self.checkpoint(session, &mut state, &format!("turn {turn}"), emit);
+                let touched =
+                    crate::session::Touched { paths: self.changed_paths(&calls, &session.messages), any: any_path };
+                self.checkpoint(session, &mut state, &format!("turn {turn}"), Some(touched), emit);
             }
             self.save(session, emit);
             if interrupted {
@@ -2763,12 +2784,19 @@ impl<'a> Agent<'a> {
 
     /// Take a checkpoint and record it if the workspace changed. A failing checkpoint
     /// repo is reported once and switched off; it never stops the session.
-    fn checkpoint(&self, session: &mut Session, state: &mut RunState, label: &str, emit: &mut dyn FnMut(&Event)) {
+    fn checkpoint(
+        &self,
+        session: &mut Session,
+        state: &mut RunState,
+        label: &str,
+        touched: Option<crate::session::Touched>,
+        emit: &mut dyn FnMut(&Event),
+    ) {
         let Some(cp) = &state.checkpoints else { return };
         match cp.snapshot(&format!("{} {label}", session.id)) {
             Ok(commit) => {
                 if session.checkpoints.last().is_none_or(|c| c.commit != commit) {
-                    session.checkpoints.push(crate::session::CheckpointRecord { label: label.into(), commit });
+                    session.checkpoints.push(crate::session::CheckpointRecord { label: label.into(), commit, touched });
                 }
             }
             Err(e) => {
@@ -3045,6 +3073,21 @@ impl<'a> Agent<'a> {
         });
         self.save(session, emit);
         true
+    }
+
+    /// The workspace-relative paths this turn's `write` and `edit` calls
+    /// changed (results not errors), from the last message (the turn's
+    /// results) and `calls` (SPEC-0004 AC60).
+    fn changed_paths(&self, calls: &[(String, String, Value)], messages: &[Message]) -> Vec<String> {
+        let uses: Vec<Block> = calls
+            .iter()
+            .filter(|(_, name, _)| matches!(name.as_str(), "edit" | "write"))
+            .map(|(id, name, input)| Block::ToolUse { id: id.clone(), name: name.clone(), input: input.clone() })
+            .collect();
+        let call = Message { role: Role::Assistant, content: uses };
+        let results = messages.last().cloned().into_iter();
+        let both: Vec<Message> = std::iter::once(call).chain(results).collect();
+        crate::compaction_files::collect(&both, &self.config.workspace).1
     }
 
     /// Add to `session.compaction_files` the files the messages about to be

@@ -3655,3 +3655,80 @@ fn restore_only_agent_keeps_the_users_edits() {
     assert_eq!(ws.read("new.txt"), "user touched\n");
     assert!(ws.0.join("agent2.txt").exists());
 }
+
+// SPEC-0004 AC60 (review fix R7): a change made during a run but before a
+// turn's tools run (here by a stop hook, standing in for the user's editor
+// while the model thinks) is the user's: a `pre-turn` checkpoint takes it,
+// the `turn` checkpoint records the paths its file tools changed, and
+// `--only-agent` keeps it. The message says what counts as the agent's.
+#[cfg(unix)]
+#[test]
+fn restore_only_agent_keeps_edits_made_while_the_model_thinks() {
+    if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let ws = Ws::new("restore-agent-pre-turn");
+    std::fs::write(ws.0.join("notes.txt"), "n0\n").unwrap();
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let stop = "cd \"$OXGRAFT_WORKSPACE\" && { test -f stop-seen || { touch stop-seen; echo n1 > notes.txt; echo go on 1>&2; exit 2; }; }";
+    std::fs::write(user_dir.join("config.toml"), format!("[[hooks]]\nevent = \"stop\"\ncommand = '''{stop}'''\n"))
+        .unwrap();
+    let model = ws.script(json!([
+        {"text": "done"},
+        {"tool_calls": [{"name": "write", "input": {"path": "a.txt", "content": "agent\n"}}]},
+        {"text": "done now"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "work"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(ws.read("notes.txt"), "n1\n");
+    let listing = String::from_utf8_lossy(&ws.oxgraft(&["checkpoints"]).stdout).to_string();
+    assert!(listing.contains("pre-turn 2") && listing.contains("turn 2"), "{listing}");
+
+    let out = ws.oxgraft(&["restore", "0", "--only-agent"]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!ws.0.join("a.txt").exists(), "{said}");
+    assert_eq!(ws.read("notes.txt"), "n1\n", "the change made before the tools ran stays: {said}");
+    assert!(said.contains("removed (created by the agent): a.txt") && !said.contains("notes.txt"), "{said}");
+    assert!(said.contains("counts as the agent's") && !said.contains("only you changed"), "{said}");
+}
+
+// SPEC-0004 AC60 (review fix): an agent-only restore that fails after it
+// began (here a removal refused below a symlink, after an earlier removal)
+// says how to undo what it already did.
+#[cfg(unix)]
+#[test]
+fn a_partly_done_agent_restore_says_how_to_undo_it() {
+    if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let ws = Ws::new("restore-agent-partial");
+    let model = ws.script(json!([
+        {"tool_calls": [
+            {"name": "write", "input": {"path": "a.txt", "content": "agent\n"}},
+            {"name": "write", "input": {"path": "d/x.txt", "content": "agent\n"}}
+        ]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "work"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    // The user swaps the directory for a link to one of their own.
+    std::fs::create_dir_all(ws.0.join("mine")).unwrap();
+    std::fs::write(ws.0.join("mine/x.txt"), "the user's\n").unwrap();
+    std::fs::remove_dir_all(ws.0.join("d")).unwrap();
+    std::os::unix::fs::symlink("mine", ws.0.join("d")).unwrap();
+
+    let out = ws.oxgraft(&["restore", "0", "--only-agent", "--force"]);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("symbolic link") && err.contains("undo with: oxgraft restore "), "{err}");
+    assert!(!ws.0.join("a.txt").exists(), "the earlier removal happened");
+    assert_eq!(ws.read("mine/x.txt"), "the user's\n", "nothing removed through the link");
+    let undo = err.split("undo with: oxgraft restore ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap();
+    let out = ws.oxgraft(&["restore", undo]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(ws.read("a.txt"), "agent\n");
+}
