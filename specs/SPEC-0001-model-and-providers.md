@@ -597,3 +597,9 @@ provider-neutral conversation model and a small `Provider` trait.
   sends is cut to its first 500 characters (never inside a character)
   whatever its shape: a JSON error body's message as well as a plain body,
   and the message of an error event inside a stream.
+- **AC139** (iteration 715; GRAFT-0131, after oh-my-pi v19.4.10) An HTTP
+  400 whose message says `read body failed` (a gateway that could not take
+  in a request body that large) counts as a context overflow, so the run
+  compacts and retries once instead of failing; the same words with any
+  other status do not. An HTTP 429 or 402 is never a context overflow,
+  whatever its message says (a rate or billing limit).

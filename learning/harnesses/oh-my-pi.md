@@ -82,7 +82,8 @@ What matters to a coding harness, compared with Oxgraft:
   429/402 overflow wording is vetoed (**Verified** in
   [error/flags.ts](https://github.com/can1357/oh-my-pi/blob/v19.4.10/packages/ai/src/error/flags.ts), #22349).
   Oxgraft's `is_context_overflow` (GRAFT-0131, trial) already ignores rate-limit kinds but does not know this wording:
-  a one-line addition to GRAFT-0131's list, not a new graft.
+  a one-line addition to GRAFT-0131's list, not a new graft. Added in iteration 715 (HTTP 400 only), with 429/402 vetoed
+  as oh-my-pi does.
 - **Approval prompts pause the Bash timeout** while the user decides (#22214). Not applicable: Oxgraft asks before a
   command starts.
 - **Secret placeholders keep resolving after secrets are switched off or the session is branched**, instead of

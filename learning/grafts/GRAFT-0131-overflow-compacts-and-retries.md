@@ -75,3 +75,27 @@ limit was rejected (GRAFT-0138). Both retries now stay within the turn (each
 is still made at most once) (SPEC-0006 AC307; tests
 `an_overflow_on_the_last_turn_is_retried_within_it`,
 `a_rejected_raised_limit_on_the_last_turn_is_retried_within_it`).
+
+## Gap closed (iteration 715): gateway `400 … read body failed`, and 429/402 vetoed
+
+oh-my-pi v19.4.10 treats a gateway's `400 … read body failed` as an overflow
+and vetoes overflow wording on 429/402
+([error/flags.ts at v19.4.10](https://github.com/can1357/oh-my-pi/blob/v19.4.10/packages/ai/src/error/flags.ts),
+#22349; see `learning/harnesses/oh-my-pi.md`, release v19.4.10). Wording and
+the status rule only; no code taken (the list here is our own).
+
+Before: Oxgraft classifies HTTP 400 as `BadRequest`, which is never retried
+(`ProviderError::retryable` is `Transient` only; a gateway's
+`x-should-retry: true` is the one exception, and then the retry policy's
+attempt limit bounds it). So unlike oh-my-pi there was no endless retry here:
+the run failed at once with the gateway's message, with no compaction. Now an
+HTTP 400 whose message contains `read body failed` counts as an overflow, so
+the loop compacts and re-issues the request once, as for any other overflow;
+a second overflow fails the run as before. The same words with any other
+status, or a 400 kept `Transient` by `x-should-retry: true`, do not count.
+
+`is_context_overflow` also now refuses any HTTP 429 or 402, whatever the
+message says. Before, a 402 (classified `BadRequest`) or a non-retryable 429
+whose text matched an overflow phrase and none of the rate-limit words would
+have compacted the history for what is a billing or rate limit.
+SPEC-0001 AC139; test `gateway_read_body_failure_is_an_overflow_only_on_400`.

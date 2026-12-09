@@ -189,7 +189,8 @@ fn recent_batch_ids(messages: &[Message]) -> BTreeSet<&str> {
 
 /// Whether a provider error says the request is larger than the model's
 /// context window (GRAFT-0131, after pi, OpenCode and Qwen Code). Rate-limit
-/// look-alikes ("too many tokens per minute") don't count.
+/// look-alikes ("too many tokens per minute") don't count, nor does any
+/// HTTP 429 or 402: those are rate or billing limits whatever they say.
 pub fn is_context_overflow(err: &oxgraft_seams::ProviderError) -> bool {
     use oxgraft_seams::ErrorKind;
     if !matches!(err.kind, ErrorKind::BadRequest | ErrorKind::Protocol) && err.status != Some(413) {
@@ -198,9 +199,20 @@ pub fn is_context_overflow(err: &oxgraft_seams::ProviderError) -> bool {
     if err.status == Some(413) {
         return true;
     }
+    // Review of oh-my-pi v19.4.10 (its error flags): rate and billing limits
+    // are never an overflow, even when worded like one (SPEC-0001 AC139).
+    if matches!(err.status, Some(402 | 429)) {
+        return false;
+    }
     let m = err.message.to_lowercase();
     if ["per minute", "per day", "rate limit", "rate_limit", "quota", "tpm"].iter().any(|p| m.contains(p)) {
         return false;
+    }
+    // A gateway that cannot take in a request body this large answers
+    // `400 … read body failed` (after oh-my-pi v19.4.10). Only on a 400: the
+    // same words with another status are some other failure (SPEC-0001 AC139).
+    if err.status == Some(400) && m.contains("read body failed") {
+        return true;
     }
     [
         "prompt is too long",
@@ -459,6 +471,30 @@ mod tests {
         too_large.status = Some(413);
         assert!(is_context_overflow(&too_large));
         assert!(!is_context_overflow(&ProviderError::new("p", ErrorKind::Transient, "prompt is too long")));
+    }
+
+    // SPEC-0001 AC139: a gateway's `400 … read body failed` is an overflow, only
+    // as a 400; overflow wording on a 429 or 402 never is.
+    #[test]
+    fn gateway_read_body_failure_is_an_overflow_only_on_400() {
+        use oxgraft_seams::{ErrorKind, ProviderError};
+        let with = |kind, status: Option<u16>, m: &str| ProviderError { status, ..ProviderError::new("p", kind, m) };
+        let gateway = "HTTP 400: upstream: read body failed: http: request body too large";
+        assert!(is_context_overflow(&with(ErrorKind::BadRequest, Some(400), gateway)));
+        assert!(is_context_overflow(&with(ErrorKind::BadRequest, Some(400), "HTTP 400: Read Body Failed")));
+        for status in [None, Some(404), Some(422), Some(502)] {
+            let kind = if status == Some(502) { ErrorKind::Transient } else { ErrorKind::BadRequest };
+            assert!(!is_context_overflow(&with(kind, status, "read body failed")), "{status:?}");
+        }
+        for status in [402, 429] {
+            for kind in [ErrorKind::BadRequest, ErrorKind::Transient] {
+                for m in ["read body failed", "prompt is too long", "maximum context length exceeded"] {
+                    assert!(!is_context_overflow(&with(kind, Some(status), m)), "{status} {kind:?} {m}");
+                }
+            }
+        }
+        // A 400 with ordinary overflow wording still counts.
+        assert!(is_context_overflow(&with(ErrorKind::BadRequest, Some(400), "prompt is too long")));
     }
 
     #[test]
