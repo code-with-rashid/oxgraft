@@ -339,3 +339,7 @@ tools beat many overlapping ones) that is safe by default.
   place (overlapping matches count; `replace_all` does not widen it); two
   or more fail as the edit failed before (not found), and nothing is
   written.
+- **AC104** (review fix, iteration 602; amends AC100) When an `apply_patch`
+  hunk applies (any tier), each of its context lines (` ` or a bare empty
+  line) keeps the file's own text at the matched place: its typographic
+  punctuation and trailing whitespace stay; only `+` lines go in as given.

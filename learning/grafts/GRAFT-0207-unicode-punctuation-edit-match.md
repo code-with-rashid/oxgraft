@@ -120,3 +120,12 @@ SPEC-0002 AC100-AC101.
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 602)
+
+On a typographic match, `apply_patch` spliced the hunk's new lines as the
+model wrote them, context included, so lines the patch marked unchanged lost
+their curly quotes, dashes or NBSPs (and, in the exact tier, their trailing
+whitespace). Each hunk now remembers which new lines are context and takes
+those from the file at the matched place; only `+` lines go in as given
+(SPEC-0002 AC104). Test: `apply_patch::tests::context_lines_keep_the_files_text`.

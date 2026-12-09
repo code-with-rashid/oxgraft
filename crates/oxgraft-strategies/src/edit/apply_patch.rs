@@ -44,10 +44,21 @@ impl Strategy for ApplyPatch {
     }
 }
 
+#[derive(Clone)]
 struct Hunk {
     anchor: Option<String>,
     old: Vec<String>,
     new: Vec<String>,
+    /// For each line of `new`: the index in `old` of the same context line,
+    /// or `None` for an added line. A context line keeps the file's own text
+    /// when the hunk is applied (review fix, SPEC-0002 AC104).
+    context: Vec<Option<usize>>,
+}
+
+impl Hunk {
+    fn empty(anchor: Option<String>) -> Self {
+        Hunk { anchor, old: Vec::new(), new: Vec::new(), context: Vec::new() }
+    }
 }
 
 fn parse(edit: &str) -> Result<Vec<Hunk>, EditError> {
@@ -78,23 +89,24 @@ fn parse(edit: &str) -> Result<Vec<Hunk>, EditError> {
                 hunks.push(h);
             }
             let anchor = if unified_header(rest) { "" } else { rest.trim() };
-            current = Some(Hunk {
-                anchor: (!anchor.is_empty()).then(|| anchor.to_string()),
-                old: Vec::new(),
-                new: Vec::new(),
-            });
+            current = Some(Hunk::empty((!anchor.is_empty()).then(|| anchor.to_string())));
             continue;
         }
-        let hunk = current.get_or_insert(Hunk { anchor: None, old: Vec::new(), new: Vec::new() });
+        let hunk = current.get_or_insert_with(|| Hunk::empty(None));
         match line.chars().next() {
-            Some('+') => hunk.new.push(line[1..].to_string()),
+            Some('+') => {
+                hunk.new.push(line[1..].to_string());
+                hunk.context.push(None);
+            }
             Some('-') => hunk.old.push(line[1..].to_string()),
             Some(' ') => {
+                hunk.context.push(Some(hunk.old.len()));
                 hunk.old.push(line[1..].to_string());
                 hunk.new.push(line[1..].to_string());
             }
             None => {
                 // A bare empty line inside a hunk is an empty context line.
+                hunk.context.push(Some(hunk.old.len()));
                 hunk.old.push(String::new());
                 hunk.new.push(String::new());
             }
@@ -145,10 +157,14 @@ fn apply_tier(lines: &mut Vec<String>, hunk: &Hunk, typographic: bool) -> Result
         Err(EditError::NotFound(why)) => {
             // Trailing blank context lines are often added or kept by mistake
             // (a blank line before `*** End Patch`): match without them too.
-            let mut trimmed = Hunk { anchor: hunk.anchor.clone(), old: hunk.old.clone(), new: hunk.new.clone() };
-            while trimmed.old.last().is_some_and(String::is_empty) && trimmed.new.last().is_some_and(String::is_empty) {
+            let mut trimmed = hunk.clone();
+            while trimmed.old.last().is_some_and(String::is_empty)
+                && trimmed.new.last().is_some_and(String::is_empty)
+                && trimmed.context.last().is_some_and(|c| *c == Some(trimmed.old.len() - 1))
+            {
                 trimmed.old.pop();
                 trimmed.new.pop();
+                trimmed.context.pop();
             }
             if trimmed.old.len() == hunk.old.len() || trimmed.old.is_empty() {
                 return Err(EditError::NotFound(why));
@@ -182,7 +198,16 @@ fn apply_exact(lines: &mut Vec<String>, hunk: &Hunk, typographic: bool) -> Resul
         .collect();
     match found.as_slice() {
         [i] => {
-            lines.splice(*i..*i + n, hunk.new.iter().cloned());
+            // Context lines keep the file's own text (its typographic
+            // punctuation, its trailing whitespace); only added lines go in
+            // as given (review fix, SPEC-0002 AC104).
+            let new: Vec<String> = hunk
+                .new
+                .iter()
+                .zip(&hunk.context)
+                .map(|(line, ctx)| ctx.map_or_else(|| line.clone(), |j| lines[*i + j].clone()))
+                .collect();
+            lines.splice(*i..*i + n, new);
             Ok(())
         }
         [] => Err(EditError::NotFound(hunk.old.join("\n"))),
@@ -269,6 +294,21 @@ mod tests {
         assert_eq!(ApplyPatch.apply(file, patch), Ok("# “Setup” — notes\nRun it twice - then stop.\nend\n".into()));
         let twice = "‘a’\nx\n‘a’\n";
         assert!(matches!(ApplyPatch.apply(twice, "-'a'\n+b\n"), Err(EditError::NotFound(_))));
+    }
+
+    // SPEC-0002 AC104 (review fix R2): context lines keep the file's own
+    // text, typographic punctuation and trailing whitespace included; only
+    // the added lines go in as given.
+    #[test]
+    fn context_lines_keep_the_files_text() {
+        let file = "// It’s the “main” loop — keep it\nlet x = 1;\n";
+        let patch = " // It's the \"main\" loop - keep it\n-let x = 1;\n+let x = 2;\n";
+        assert_eq!(ApplyPatch.apply(file, patch).unwrap(), "// It’s the “main” loop — keep it\nlet x = 2;\n");
+        // The exact tier ignores trailing whitespace when matching, and keeps it.
+        let file = "a  \nb\nc\t\n";
+        assert_eq!(ApplyPatch.apply(file, " a\n-b\n+B\n c\n").unwrap(), "a  \nB\nc\t\n");
+        // A stray trailing blank context line is still dropped.
+        assert_eq!(ApplyPatch.apply("“a”\nb\n", " \"a\"\n-b\n+B\n\n"), Ok("“a”\nB\n".to_string()));
     }
 
     // A move is refused, not silently turned into an in-place edit (kilocode review).
