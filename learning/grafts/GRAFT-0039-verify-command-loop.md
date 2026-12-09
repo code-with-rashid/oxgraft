@@ -156,3 +156,10 @@ under the list's lock, before the shell is reaped (SPEC-0003 AC111). The
 sentinel also ignores HUP, INT, QUIT and TERM, so a check's `kill 0` no longer
 frees the id; `kill -9 0` still can, documented. Test:
 `a_listed_checks_group_stays_taken_while_the_list_is_held`.
+
+## Pipelines (iteration 371)
+
+A check whose pipeline hid a failing stage (`cargo test | tail -20`) passed.
+Checks now run with `set -o pipefail` where the shell has it, and warn once
+where it hasn't (dash as `sh`, PowerShell): see GRAFT-0193, SPEC-0003
+AC112-AC113.

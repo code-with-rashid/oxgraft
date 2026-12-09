@@ -549,6 +549,18 @@ a check does not keep running. On Windows the process tree is ended only at a
 timeout or interrupt; a process the check left running after it exited
 normally keeps running there.
 
+`verify_command`, `--until` and the finish check fail when any stage of a
+pipeline fails: they run with `set -o pipefail` where the shell has it (bash,
+zsh, ksh, BusyBox ash; macOS's `sh` and Git Bash's are bash), so
+`cargo test 2>&1 | tail -20` fails when the tests do. Oxgraft tries the option
+once per run rather than going by the shell's name. Where the shell lacks it
+(`sh` is dash 0.5.12 on Ubuntu 24.04; PowerShell and `cmd` on Windows) checks
+run as before, judged by a pipeline's last command, and the first check with a
+`|` prints a warning saying so. A stage that stops early makes the one before
+it fail with SIGPIPE under pipefail (`yes | head -1`, `cmd | grep -q x`); write
+such a check as `cmd > out.txt; grep -q x out.txt`, or start it with
+`set +o pipefail;`. Hooks and `!command` run as typed.
+
 Checks and hooks never wait on the terminal: their stdin is `/dev/null`, git
 gets `GIT_TERMINAL_PROMPT=0`, and where `setsid` is installed (most Linux
 systems) they run without a controlling terminal, so `sudo` or an ssh

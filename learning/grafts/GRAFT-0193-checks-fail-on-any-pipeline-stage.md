@@ -2,7 +2,7 @@
 id: GRAFT-0193
 title: Checks Oxgraft runs itself fail when any stage of a pipeline fails
 kind: avoid
-status: proposed
+status: trial
 seam: session
 donor: deepcode
 donor_version: "v2.4.0"
@@ -48,13 +48,38 @@ safe fallback (warning that the result can't be trusted) is acceptable.
 
 ## Implementation
 
-Not implemented. For checks only (not the model's `bash` tool, whose semantics
-stay POSIX): run the check line with pipefail where the shell supports it
-(bash, zsh, ksh; `set -o pipefail` in POSIX.1-2024 `sh`, present in recent
-dash and BusyBox ash), probing once per process; where it isn't supported
-(PowerShell, `cmd`, an old `sh`), warn once that a pipeline's earlier stages
-can't fail the check. Spec in SPEC-0003 next to the verify-command criteria;
-e2e tests through the mock provider.
+Iteration 371, default on for checks (not behind a profile): it is a
+correctness fix to an existing fail-closed feature, not a new strategy, and a
+check that passes while its tests fail is the bug GRAFT-0039 exists to catch.
+`run_check` (`crates/oxgraft-core/src/hooks.rs`) runs a `CheckKind::Check`
+(`verify_command`, `--until`, the finish check) as `set -o pipefail` on a
+line of its own, then the command, when `pipefail_supported(shell)`. Support
+is probed, once per process and shell, by running
+`set -o pipefail; (exit 7) | true` with the check shell and requiring exit 7
+(dash's `set` error exits 2; a shell that ignored the option would exit 0);
+`cmd`, `powershell` and `pwsh` are never probed. A probe that can't start or
+takes over 5 s counts as unsupported. Without support the check runs as before
+and the agent loop emits one warning per process for the first check with a
+`|` outside `||` (`pipeline_warning`). `!command` (`CheckKind::UserCommand`)
+and hooks are unchanged; the sentinel launcher (SPEC-0003 AC106-AC111) is
+untouched, as only the line it passes on changes. Spec: SPEC-0003 AC112-AC113.
+
+Behaviour change: under pipefail a stage killed by SIGPIPE when a later one
+exits early (`yes | head -1`, `cmd | grep -q x`) now fails the check; the
+usage docs give the workaround (`set +o pipefail;` or a temporary file).
+
+Platforms: bash (Linux, macOS `/bin/sh`, Git Bash's `sh.exe`) gets it. dash
+0.5.12, `/bin/sh` on Debian and Ubuntu 24.04, rejects the option, so there
+`sh -c` checks run as before and warn; that is the most common Linux setup,
+and choosing bash for checks there would change their shell, so it is left
+for a follow-up. PowerShell and `cmd` on Windows: unchanged, warned. zsh, ksh
+and BusyBox ash were not available to test; the probe decides at run time.
+
+Tests: hooks `a_failing_pipeline_stage_fails_a_check` (bash; fails before the
+fix: `false | cat` passed), `checks_without_pipefail_run_as_before_and_warn_once`;
+e2e `a_failing_pipeline_stage_never_passes_a_check_silently` (`--until
+"false | cat"` stops with exit 3 where `sh` has pipefail, else passes with one
+warning).
 
 ## Evaluation
 

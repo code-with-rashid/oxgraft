@@ -399,6 +399,11 @@ pub enum CheckKind {
 /// AC102-AC103). Its own group no longer gets the terminal's Ctrl-C, so
 /// `cancel` is polled instead. A [`CheckKind::UserCommand`] on Unix has no
 /// group of its own: at a timeout or cancel only its shell is killed.
+///
+/// A [`CheckKind::Check`] runs with `set -o pipefail` where the shell supports
+/// it ([`pipefail_supported`]), so a failing stage of a pipeline fails the
+/// check: `cargo test | tail -20` can't pass while tests fail (GRAFT-0193,
+/// SPEC-0003 AC112). A `!command` runs as typed.
 pub fn run_check(
     shell: &Shell,
     command: &str,
@@ -408,7 +413,10 @@ pub fn run_check(
     cancel: &AtomicBool,
 ) -> (bool, String) {
     let isolated = kind == CheckKind::Check;
-    let spawned = spawn_tracked(shell, command, isolated, |cmd| {
+    // On a line of its own, so the command's text is parsed as it was given.
+    let line =
+        if isolated && pipefail_supported(shell) { format!("set -o pipefail\n{command}") } else { command.to_string() };
+    let spawned = spawn_tracked(shell, &line, isolated, |cmd| {
         if isolated {
             for name in secret_env_names() {
                 cmd.env_remove(name);
@@ -456,6 +464,72 @@ pub fn run_check(
     let chars: Vec<char> = text.trim_end().chars().collect();
     let tail: String = chars[chars.len().saturating_sub(8_000)..].iter().collect();
     (ok, tail)
+}
+
+/// What [`pipefail_supported`] runs: a shell that applies `set -o pipefail`
+/// exits with the failing stage's 7; one that rejects it exits with its own
+/// error (`set` is a special builtin: dash exits 2), one that ignores it 0.
+const PIPEFAIL_PROBE: &str = "set -o pipefail; (exit 7) | true";
+
+/// Shells already probed for `set -o pipefail`, with the answer.
+static PIPEFAIL: Mutex<Vec<(Shell, bool)>> = Mutex::new(Vec::new());
+
+/// Whether `shell` runs `set -o pipefail` (bash, zsh, ksh, BusyBox ash;
+/// macOS's `/bin/sh` and Git Bash's `sh.exe` are bash), found
+/// by running [`PIPEFAIL_PROBE`] once per process and shell rather than from
+/// the shell's name, as `sh` is dash on Debian and Ubuntu (0.5.12 lacks it).
+/// `cmd` and PowerShell are never probed: they have no such option. A probe
+/// that can't start, or takes over 5 s, means no (GRAFT-0193, SPEC-0003 AC112).
+pub fn pipefail_supported(shell: &Shell) -> bool {
+    let mut known = PIPEFAIL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, supported)) = known.iter().find(|(s, _)| s == shell) {
+        return *supported;
+    }
+    let supported = probe_pipefail(shell);
+    known.push((shell.clone(), supported));
+    supported
+}
+
+fn probe_pipefail(shell: &Shell) -> bool {
+    let stem = shell.program.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or_default().to_ascii_lowercase();
+    if ["cmd", "powershell", "pwsh"].contains(&stem.as_str()) {
+        return false;
+    }
+    let mut probe = shell.command(PIPEFAIL_PROBE);
+    probe.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = probe.spawn() else { return false };
+    match child.wait_timeout(Duration::from_secs(5)) {
+        Ok(Some(status)) => status.code() == Some(7),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        }
+    }
+}
+
+/// Whether a warning that checks can't see a pipeline's earlier stages was given.
+static PIPELINE_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// A warning, given once per process, that `command`, a check Oxgraft runs
+/// itself, has a pipeline that `shell` can't make fail on an earlier stage
+/// (no `set -o pipefail`: [`pipefail_supported`]), so it passes or fails on
+/// its last command alone (GRAFT-0193, SPEC-0003 AC113).
+pub fn pipeline_warning(shell: &Shell, command: &str) -> Option<String> {
+    pipeline_warning_once(shell, command, &PIPELINE_WARNED)
+}
+
+fn pipeline_warning_once(shell: &Shell, command: &str, warned: &AtomicBool) -> Option<String> {
+    // `a || b` is no pipeline; a quoted `|` may warn needlessly, never wrongly pass.
+    let piped = command.replace("||", "").contains('|');
+    if !piped || pipefail_supported(shell) || warned.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    Some(format!(
+        "the check `{command}` has a pipeline, and `{}` has no `set -o pipefail`: the check passes or fails \
+         on the last command of a pipeline alone, so a failure earlier in it can go unnoticed",
+        shell.program.display()
+    ))
 }
 
 /// Why a tracked command was stopped before it exited.
@@ -868,6 +942,72 @@ mod tests {
         let mut h = hook("sleep 2 >/dev/null 2>&1 & exit 0");
         h.timeout_secs = 1;
         assert_eq!(h.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER), HookResult::Ok);
+    }
+
+    #[cfg(unix)]
+    fn bash() -> Shell {
+        Shell { program: "bash".into(), args: vec!["-c".into()] }
+    }
+
+    // GRAFT-0193, SPEC-0003 AC112: a check fails when any stage of a pipeline
+    // fails, where the shell has `set -o pipefail` (bash here, as `sh` may be
+    // dash without it); a `!command` and hooks run as typed.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_pipeline_stage_fails_a_check() {
+        let ws = std::env::temp_dir();
+        assert!(pipefail_supported(&bash()), "bash has pipefail");
+        let check = |command: &str| run_check(&bash(), command, &ws, 5, CheckKind::Check, &NEVER);
+        assert!(!check("false | cat").0);
+        assert!(!check("exit 1 | true").0);
+        assert!(!check("echo 'test result: FAILED'; exit 101").0);
+        assert!(!check("(echo 'test result: FAILED'; exit 101) 2>&1 | tail -20").0);
+        assert_eq!(check("true | cat"), (true, String::new()));
+        assert_eq!(check("printf 'a\\nb\\nc\\n' | tail -1"), (true, "c".into()));
+        // The command is parsed as given: a leading comment, a `!`, a here-doc.
+        assert!(check("# a comment\ntrue").0);
+        assert!(check("! false | cat").0);
+        assert_eq!(check("cat <<EOF | tr a b\naaa\nEOF"), (true, "bbb".into()));
+        // Messages name the command, not what Oxgraft added to it.
+        let (ok, text) = run_check(&bash(), "sleep 5 | cat", &ws, 1, CheckKind::Check, &NEVER);
+        assert!(!ok && text == "`sleep 5 | cat` timed out after 1s", "{text}");
+        // The user's own `!command` is unchanged.
+        assert!(run_check(&bash(), "false | cat", &ws, 5, CheckKind::UserCommand, &NEVER).0);
+        // So are hooks.
+        let mut h = hook("false | cat");
+        h.event = HookEvent::PostTool;
+        assert_eq!(h.run(&bash(), &ws, HookEvent::PostTool, "bash", "{}", Some(""), &NEVER), HookResult::Ok);
+    }
+
+    // GRAFT-0193, SPEC-0003 AC112-AC113: support is probed, not guessed; a shell
+    // without pipefail runs checks as before and is warned about once.
+    #[test]
+    fn checks_without_pipefail_run_as_before_and_warn_once() {
+        let missing = Shell { program: "/nonexistent/oxgraft-sh".into(), args: vec!["-c".into()] };
+        assert!(!pipefail_supported(&missing));
+        let pwsh = Shell { program: "pwsh".into(), args: vec!["-Command".into()] };
+        assert!(!pipefail_supported(&pwsh));
+        let warned = AtomicBool::new(false);
+        assert_eq!(pipeline_warning_once(&missing, "cargo test || exit 1", &warned), None);
+        let first = pipeline_warning_once(&missing, "cargo test | tail", &warned);
+        assert!(first.is_some_and(|w| w.contains("`cargo test | tail`") && w.contains("pipefail")));
+        assert_eq!(pipeline_warning_once(&missing, "cargo test | tail", &warned), None);
+        #[cfg(unix)]
+        {
+            assert_eq!(pipeline_warning_once(&bash(), "cargo test | tail", &AtomicBool::new(false)), None);
+            // dash 0.5.12 (Debian, Ubuntu `sh`) rejects the option: the check runs as before.
+            let dash = Shell { program: "dash".into(), args: vec!["-c".into()] };
+            if Command::new("dash")
+                .args(["-c", "set -o pipefail"])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| !s.success())
+            {
+                assert!(!pipefail_supported(&dash));
+                let ws = std::env::temp_dir();
+                assert_eq!(run_check(&dash, "false | cat", &ws, 5, CheckKind::Check, &NEVER), (true, String::new()));
+            }
+        }
     }
 
     // Review fix 349, SPEC-0003 AC101: a background process holding a check's

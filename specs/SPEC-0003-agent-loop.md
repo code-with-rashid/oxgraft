@@ -416,3 +416,17 @@ trips. Every step is an event on the protocol stream.
   does: once its shell is reaped the group's id may then be reused before the
   check ends, and an unrelated group that took it in that window could be
   signalled. That case is documented, not prevented.
+- **AC112** (GRAFT-0193, iteration 371) A check Oxgraft runs itself
+  (`verify_command`, `oxgraft run --until`, the finish check) fails when any
+  stage of a pipeline fails: it runs with `set -o pipefail`, on a line before
+  the command, where the check shell supports it, so `cargo test 2>&1 | tail
+  -20` fails when `cargo test` does and `false | cat` fails, while `true | cat`
+  passes and a check without a pipeline is judged as before. Support is found
+  by running `set -o pipefail; (exit 7) | true` with that shell once per
+  process (it must exit 7), never by its name, as `sh` may be bash, a dash with
+  or without the option, or BusyBox; `cmd` and PowerShell are taken as
+  unsupported. A shell without it runs checks as before. A `!command` typed in
+  chat and hooks run as typed. Messages name the command as configured.
+- **AC113** (GRAFT-0193, iteration 371) When a check has a `|` that is not
+  part of `||` and its shell has no pipefail (AC112), a warning, given once per
+  process, says the check is judged on a pipeline's last command alone.

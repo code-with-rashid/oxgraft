@@ -1841,6 +1841,10 @@ impl<'a> Agent<'a> {
                 if let Some(check) = &self.config.finish_check
                     && depth == 0
                 {
+                    // GRAFT-0193, SPEC-0003 AC113.
+                    if let Some(message) = crate::hooks::pipeline_warning(&self.config.shell, check) {
+                        emit(&Event::Warning { message });
+                    }
                     let (ok, out) = crate::hooks::run_check(
                         &self.config.shell,
                         check,
@@ -2036,6 +2040,10 @@ impl<'a> Agent<'a> {
                 && let Some(command) = &self.config.verify_command
                 && verify_failures < MAX_VERIFY_ROUNDS
             {
+                // GRAFT-0193, SPEC-0003 AC113.
+                if let Some(message) = crate::hooks::pipeline_warning(&self.config.shell, command) {
+                    emit(&Event::Warning { message });
+                }
                 let (ok, out) = crate::hooks::run_check(
                     &self.config.shell,
                     command,

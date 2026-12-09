@@ -724,6 +724,42 @@ fn run_until_a_check_passes() {
     assert!(ws.0.join("ok.txt").exists());
 }
 
+// GRAFT-0193, SPEC-0003 AC112-AC113: a check whose pipeline hides a failing
+// stage (`false | cat`) fails where the shell has pipefail; where it hasn't
+// (`sh` is dash on Debian and Ubuntu) the run says so instead of passing silently.
+#[cfg(unix)]
+#[test]
+fn a_failing_pipeline_stage_never_passes_a_check_silently() {
+    let ws = Ws::new("pipefail-check");
+    let model =
+        ws.script(json!([{"text": "done"}, {"text": "done"}, {"text": "done"}, {"text": "done"}, {"text": "done"}]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--until", "false | cat", "--model", &model, "x"]);
+    let warnings: Vec<String> = events(&out)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Warning { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    let noted = warnings.iter().filter(|w| w.contains("`false | cat`") && w.contains("pipefail")).count();
+    let pipefail = std::process::Command::new("sh")
+        .args(["-c", "set -o pipefail; (exit 7) | true"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.code() == Some(7));
+    if pipefail {
+        assert_eq!(out.status.code(), Some(3), "{warnings:?}");
+        assert_eq!(noted, 0, "{warnings:?}");
+    } else {
+        assert_eq!(out.status.code(), Some(0), "{warnings:?}");
+        assert_eq!(noted, 1, "warned once: {warnings:?}");
+    }
+    // A pipeline whose stages all pass passes either way.
+    let model = ws.script(json!([{"text": "done"}]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--until", "true | cat", "--model", &model, "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 // SPEC-0004 AC35 + SPEC-0003 AC26 (GRAFT-0163): `run --rubric` grades the finish,
 // sends failed criteria back, and reports each verdict as `rubric_graded`.
 #[test]
