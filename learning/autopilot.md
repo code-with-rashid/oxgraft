@@ -161,6 +161,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-core3 findings (569–576)
 - [x] Planted-workspace audit (report review-planted: 3 high — submodule filter runs at session start, user MCP servers run repo code via cwd, planted `core.worktree` leaks `~/.ssh` through `/commit` —, 2 medium — protected paths by spelling and nested `.git`, `.oxgraft` symlinks —, 2 low; trust gate itself sound)
 - [x] Fix review-planted findings (577–584)
+- [ ] Re-audit the planted-workspace fixes (577–584) for bypasses and regressions, plus protected paths for patch-carrying edit tools; fix confirmed bugs (585+)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
