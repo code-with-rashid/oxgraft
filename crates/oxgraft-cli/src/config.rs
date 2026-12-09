@@ -258,11 +258,25 @@ pub fn user_config_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("oxgraft").join("config.toml"))
 }
 
-fn read(path: &Path) -> Result<Option<FileConfig>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).map(Some).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+/// Largest config file (`config.toml`, `.mcp.json`) Oxgraft reads.
+pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// A config file's text: `None` when it doesn't exist, an error when it is not
+/// a regular file (a FIFO or device, which would block, SPEC-0004 AC55), is
+/// over [`MAX_CONFIG_BYTES`] or can't be read.
+pub(crate) fn read_text(path: &Path) -> Result<Option<String>, String> {
+    use oxgraft_tools::util::{ReadSkip, read_regular};
+    match read_regular(path, MAX_CONFIG_BYTES) {
+        Ok(text) => Ok(Some(text)),
+        Err(ReadSkip::Missing) => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn read(path: &Path) -> Result<Option<FileConfig>, String> {
+    match read_text(path)? {
+        Some(text) => toml::from_str(&text).map(Some).map_err(|e| format!("{}: {e}", path.display())),
+        None => Ok(None),
     }
 }
 
@@ -377,7 +391,11 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         );
     }
     // Claude Code-style project MCP file (.mcp.json), honoured only for trusted workspaces.
-    if let Ok(text) = std::fs::read_to_string(workspace.join(".mcp.json")) {
+    let mcp_json = read_text(&workspace.join(".mcp.json")).unwrap_or_else(|e| {
+        cfg.warnings.push(format!("ignoring {e}"));
+        None
+    });
+    if let Some(text) = mcp_json {
         #[derive(Deserialize)]
         struct McpJson {
             #[serde(rename = "mcpServers", default)]

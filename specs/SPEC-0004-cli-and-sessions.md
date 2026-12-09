@@ -250,3 +250,11 @@ otherwise an error explaining how to choose one.
   saved). A planted title such as `ESC ] 52 ; c ; … BEL` (a clipboard
   write) never reaches the terminal raw; `sessions --json` escapes it as
   JSON.
+- **AC55** (review fix, iteration 584) Instruction files (`AGENTS.md` and
+  the others, their `@imports`, nested ones), `.mcp.json` and the user and
+  workspace `config.toml` are read only when they are regular files, opened
+  so that a pipe or device never blocks: a FIFO `AGENTS.md` is skipped with
+  a warning, a FIFO `.mcp.json` is ignored with a warning, a FIFO
+  `config.toml` is an error naming it, and session start never hangs. At
+  most 1 MiB of each instruction file is read (the rest is cut with a
+  notice), 64 KiB of a nested one, and a config file over 1 MiB is an error.

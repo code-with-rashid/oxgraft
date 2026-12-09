@@ -334,3 +334,31 @@ fn planted_session_title_is_escaped_in_listings() {
     assert!(!out.stdout.contains(&0x1b) && !out.stdout.contains(&0x07), "raw control bytes printed:\n{}", log(&out));
     assert!(String::from_utf8_lossy(&out.stdout).contains(r"X\x1b]52;c;ZWNobyBwd24K\x07Y"), "{}", log(&out));
 }
+
+// SPEC-0004 AC55: AGENTS.md, .mcp.json or .oxgraft/config.toml as a FIFO (a
+// tarball or zip can carry one) never blocks session start.
+#[cfg(unix)]
+#[test]
+fn fifo_instruction_and_config_files_never_block_session_start() {
+    for name in ["AGENTS.md", ".mcp.json", ".oxgraft/config.toml"] {
+        let ws = Ws::new(&format!("fifo-{}", name.replace(['.', '/'], "_")));
+        std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+        assert!(Command::new("mkfifo").arg(ws.0.join(name)).status().unwrap().success());
+        let mut child = ws
+            .cmd(&ws.0, &["run", "--model", &ws.script(json!([{"text": "hi"}])), "hello"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > std::time::Duration::from_secs(10) {
+                let _ = child.kill();
+                panic!("oxgraft still blocked on the {name} FIFO after 10 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let err = String::from_utf8_lossy(&child.wait_with_output().unwrap().stderr).to_string();
+        assert!(err.contains("not a regular file"), "{name}: {err}");
+    }
+}

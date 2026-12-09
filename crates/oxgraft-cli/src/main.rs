@@ -1191,6 +1191,10 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     for s in &skipped_skills {
         eprintln!("oxgraft: warning: skill skipped: {}: {}", s.path.display(), s.reason);
     }
+    // SPEC-0004 AC55: an instruction file that is a FIFO or device is skipped, not read.
+    for w in oxgraft_core::prompt::skipped_instruction_files(&ws) {
+        eprintln!("oxgraft: warning: {w}");
+    }
     // GRAFT-0172: line-number edits need `read` to issue snapshot tags and
     // `edit` to know which lines the model was shown; the seam carries neither.
     if toolkit.edit_format.info().id == oxgraft_strategies::edit::hashline::ID {

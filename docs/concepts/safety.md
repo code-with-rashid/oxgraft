@@ -164,6 +164,16 @@ against a planted repository:
 - **Your own hooks and MCP servers** start outside the repository, with no
   `PATH` entry inside it, and an MCP server's program is never taken from it
   (see [configuration](configuration.md)).
+- **Oxgraft's own files** under `.oxgraft/` (sessions, locks, undo backups)
+  are never written through a symlink; a planted `.oxgraft` or
+  `.oxgraft/sessions` link makes the session unsaved, with a warning.
+- **Files Oxgraft reads at start** (`AGENTS.md` and the other instruction
+  files, `.mcp.json`, `.oxgraft/config.toml`) must be regular files: a named
+  pipe or device is skipped with a warning (a pipe `config.toml` is an
+  error) instead of hanging, and at most 1 MiB of an instruction file is read.
+- **Saved session text** (titles, ids, labels) is printed with control
+  characters escaped, so a planted title can't send escape sequences to
+  your terminal.
 
 ## The OS sandbox
 

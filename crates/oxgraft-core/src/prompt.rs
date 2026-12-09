@@ -263,6 +263,67 @@ fn git_summary_with(workspace: &Path, program: &std::ffi::OsStr, timeout: std::t
     Some(out)
 }
 
+/// Largest part of one instruction file that is read (SPEC-0004 AC55).
+pub const MAX_INSTRUCTION_FILE_BYTES: u64 = 1024 * 1024;
+
+/// An instruction file's text: a regular file only, cut at
+/// [`MAX_INSTRUCTION_FILE_BYTES`] with a notice.
+fn read_instruction_file(path: &Path) -> Result<String, String> {
+    let (mut text, more) = read_regular_prefix(path, MAX_INSTRUCTION_FILE_BYTES)?;
+    if more {
+        text.push_str("\n… [file cut at 1 MiB]");
+    }
+    Ok(text)
+}
+
+/// The first `cap` bytes of `path` as UTF-8 and whether the file has more,
+/// read only if it is a regular file: a named pipe, socket or device (which a
+/// tarball can carry) is refused before it is opened, and on Unix it is opened
+/// non-blocking and checked again, so it never blocks (review fix, SPEC-0004
+/// AC55). A character cut at the cap is dropped.
+pub fn read_regular_prefix(path: &Path, cap: u64) -> Result<(String, bool), String> {
+    use std::io::Read as _;
+    const SPECIAL: &str = "not a regular file (a pipe, socket or device)";
+    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+        return Err(SPECIAL.into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY).bits() as i32);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(SPECIAL.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let more = bytes.len() as u64 > cap;
+    bytes.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok((text, more)),
+        Err(e) if more && e.utf8_error().error_len().is_none() => {
+            let valid = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(valid);
+            Ok((String::from_utf8(bytes).unwrap_or_default(), more))
+        }
+        Err(_) => Err("not valid UTF-8".into()),
+    }
+}
+
+/// Instruction files at the workspace root that are skipped because they are
+/// not regular files, for a warning at session start (SPEC-0004 AC55).
+pub fn skipped_instruction_files(workspace: &Path) -> Vec<String> {
+    INSTRUCTION_FILES
+        .iter()
+        .filter(|name| std::fs::metadata(workspace.join(name)).is_ok_and(|m| !m.is_file()))
+        .map(|name| format!("{name} is not a regular file (a pipe, socket or device); not read"))
+        .collect()
+}
+
 /// Concatenate the instruction files that exist, resolving `@path` import lines
 /// (the Claude Code / Gemini CLI convention) one level deep and skipping duplicates.
 pub fn project_instructions(workspace: &Path) -> String {
@@ -278,7 +339,8 @@ pub fn project_instructions(workspace: &Path) -> String {
         if !inside {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(workspace.join(name)) else { continue };
+        // A regular file only, at most 1 MiB (SPEC-0004 AC55): a FIFO must not hang session start.
+        let Ok(text) = read_instruction_file(&workspace.join(name)) else { continue };
         let expanded = expand_imports(workspace, &text, &mut seen);
         if seen.contains(&name.to_string()) || expanded.trim().is_empty() {
             continue;
@@ -310,7 +372,7 @@ fn expand_imports(workspace: &Path, text: &str, seen: &mut Vec<String>) -> Strin
                 (Ok(file), Ok(root)) => file.starts_with(&root),
                 _ => false,
             };
-            match std::fs::read_to_string(workspace.join(&target)) {
+            match read_instruction_file(&workspace.join(&target)) {
                 Ok(content) if inside && !target.contains("..") => {
                     seen.push(target);
                     content
@@ -371,7 +433,8 @@ pub fn nested_instructions(
     }
     let mut out = String::new();
     for path in found.iter().rev() {
-        let text: String = std::fs::read_to_string(path).unwrap_or_default().chars().take(8_000).collect();
+        let text = read_regular_prefix(path, 64 * 1024).map(|(t, _)| t).unwrap_or_default();
+        let text: String = text.chars().take(8_000).collect();
         let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/");
         out.push_str(&format!("\n\n[Instructions from {rel} apply to files in its directory:]\n{}", text.trim()));
     }
@@ -635,5 +698,30 @@ mod mention_tests {
         let (text, paths) = expand_mentions(&ws, "see @diagram.svg.png", &|_| true);
         assert!(!text.contains("plain words") && paths.is_empty(), "{text}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // SPEC-0004 AC55: instruction files are read only as regular files, at
+    // most 1 MiB of each (with a notice); a FIFO is skipped and reported.
+    #[test]
+    fn instruction_files_are_regular_and_capped() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-instr-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let big = format!("start\n{}", "é".repeat(MAX_INSTRUCTION_FILE_BYTES as usize));
+        std::fs::write(ws.join("AGENTS.md"), &big).unwrap();
+        let text = read_instruction_file(&ws.join("AGENTS.md")).unwrap();
+        assert!(text.starts_with("start\n") && text.ends_with("… [file cut at 1 MiB]"), "{}", text.len());
+        assert!(text.len() as u64 <= MAX_INSTRUCTION_FILE_BYTES + 64);
+        assert!(project_instructions(&ws).contains("start"));
+        assert!(skipped_instruction_files(&ws).is_empty());
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(ws.join("AGENTS.md")).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(ws.join("AGENTS.md")).status().unwrap().success());
+            assert!(read_regular_prefix(&ws.join("AGENTS.md"), 10).unwrap_err().contains("not a regular file"));
+            assert_eq!(project_instructions(&ws), "");
+            assert_eq!(skipped_instruction_files(&ws).len(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

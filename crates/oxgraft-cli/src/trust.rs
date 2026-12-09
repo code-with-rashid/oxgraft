@@ -90,7 +90,7 @@ fn file_digest(path: &Path) -> Option<String> {
 /// Words of hook, MCP and verify commands from the workspace's own config files.
 fn referenced_words(workspace: &Path) -> Vec<String> {
     let mut commands: Vec<String> = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(workspace.join(".oxgraft/config.toml"))
+    if let Ok(Some(text)) = crate::config::read_text(&workspace.join(".oxgraft/config.toml"))
         && let Ok(v) = text.parse::<toml::Table>()
     {
         // Hooks, and custom tools (GRAFT-0166): `./scripts/migrate.sh {db}`.
@@ -105,7 +105,7 @@ fn referenced_words(workspace: &Path) -> Vec<String> {
         }
         commands.extend(v.get("verify_command").and_then(|c| c.as_str()).map(str::to_string));
     }
-    if let Ok(text) = std::fs::read_to_string(workspace.join(".mcp.json"))
+    if let Ok(Some(text)) = crate::config::read_text(&workspace.join(".mcp.json"))
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
     {
         for server in v.get("mcpServers").and_then(|s| s.as_object()).into_iter().flat_map(|o| o.values()) {
@@ -132,7 +132,7 @@ fn referenced_words(workspace: &Path) -> Vec<String> {
 /// is loaded as a file instead of a built-in or `profiles/<name>.toml`. The other
 /// config keys hold values inline; hook, MCP and verify commands are words above.
 fn profile_path(workspace: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(workspace.join(".oxgraft/config.toml")).ok()?;
+    let text = crate::config::read_text(&workspace.join(".oxgraft/config.toml")).ok()??;
     let v = text.parse::<toml::Table>().ok()?;
     let p = v.get("profile")?.as_str()?;
     // The same test `profiles::load` uses for "a path, not a name".
