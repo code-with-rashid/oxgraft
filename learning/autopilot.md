@@ -179,7 +179,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Hashline edit wrapper `current_text` reads by path (can block on a FIFO); open it through the workspace handle (650)
 - [x] Correctness review of oxgraft-cli (report review-cli: 2 serious — planted checkpoint `commit` strings reach git as options (`--output=` truncates or writes any file), a session `id` with `../` saves outside the workspace —, 2 correctness — `a` at a risky-command prompt records "always", untrusted workspace config loosens `verify_gate`/`stale_results_stop` and raises effort —, 4 minor)
 - [x] Fix review-cli 1, 2, 7 (session/checkpoint inputs; 655–657)
-- [ ] Fix review-cli 3, 4, 5, 6, 8 (660–664)
+- [x] Fix review-cli 3, 4, 5, 6, 8 (660–664)
 - [x] Fix review-tools 2, 3, 4, 6, 7 (645–649)
 - [x] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers: 3 correctness — Anthropic `model_context_window_exceeded` and OpenAI `length`/`content_filter` with tool calls lose the cut-off stop reason (cut-off calls execute), Anthropic in-stream `timeout_error`/`billing_error` not retried or classified —, 6 minor)
 - [x] Fix review-providers findings (615–623; finding 6 is proposed ADR 0022)
@@ -507,3 +507,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-10 04:40: review-tools 2–4, 6, 7 fixed (645–649): git works under env-provided config, custom tools' children killed with them, apply_patch anchors narrow and prefer whole lines, two output fixes. Finding 1 (write/edit race) in flight (640–644).
 - 2026-12-10 05:10: review-tools 1, 5, 8 fixed (640–642): write/edit open beneath a workspace handle with no symlink following (openat2, O_NOFOLLOW walk), links into protected paths refused, no FIFO hangs, clearer edit errors.
 - 2026-12-10 05:40: review-cli 1, 2, 7 fixed (655–657): planted checkpoint commits and session ids are refused at load and in every checkpoint API; `restore --session` no longer saves to the planted file's workspace.
+- 2026-12-10 06:10: review-cli 3–6, 8 fixed (660–664): "always" refused at risky prompts, untrusted config only tightens (every key classified), more terminal escaping, bad env numbers are errors, invalid UTF-8 on chat stdin no longer ends the chat.

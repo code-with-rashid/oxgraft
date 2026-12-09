@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650 and 655–657 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644 and 651–654 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657 and 660–664 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654 and 658–659 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -101,6 +101,12 @@ CLI sessions (655–657): a session file with a checkpoint `commit` that isn't a
 `forked_from` is refused (a planted `--output=` commit used to make `oxgraft
 diff` write any file); checkpoint diffs pass `--end-of-options`, so `diff` and
 `checkpoints` now need git 2.24+.
+CLI behaviour changes (660–664), for the maintainer to confirm: a repo's
+`.oxgraft/config.toml` in an untrusted workspace can no longer turn off
+`verify_gate`/`stale_results_stop` or turn on `wrap_up_on_limit`, `read_images`,
+`thinking`, or raise `effort` (each ignored key is named in a notice; AC78
+classifies every key); "always" at a risky/memory/hook prompt is re-asked;
+bad numeric `OXGRAFT_*` env values are usage errors (exit 2).
 Maintainer question (review-tools): workspace skills can shadow the user's own
 skills by name with no trust check (subagents have one). Not changed; decide
 whether untrusted workspaces may override user skills.
