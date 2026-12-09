@@ -314,3 +314,10 @@ relative path outside. No existing rail test changed. Caveat: like `cd`
 itself this is lexical, so a symlinked subdirectory (`cd link && rm -r
 ../x`) is judged by its name, not where it points (SPEC-0006 AC177). Test:
 `cds_inside_the_workspace_are_followed_lexically`.
+
+## Review fix (iteration 396)
+
+`sh -c 'shred -u "$0"' ~/.bashrc` passed: `$0` was a word only known when
+it runs, which is no rail for a single file. The words after a `sh -c`
+script now stand for its `$0`, `$1`… (and `"$@"`) when the script is walked
+(SPEC-0006 AC178). Test: `shell_script_arguments_are_its_positional_parameters`.

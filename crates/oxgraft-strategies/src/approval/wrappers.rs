@@ -2478,6 +2478,15 @@ fn code_options(toks: &[Token], short: &[&str], long: &[&str]) -> Unwrapped {
 /// `sh <<< …`, a here-doc): code we can't see, so opaque (review fix 206). A script
 /// file is opaque too, even though `./script.sh` (run directly) is not.
 fn unwrap_shell(toks: &[Token]) -> Unwrapped {
+    match shell_script(toks) {
+        Ok((_, script)) => Unwrapped::Payload(script),
+        Err(other) => other,
+    }
+}
+
+/// The script of `sh -c SCRIPT ARGS…` and the index of its word (`ARGS`
+/// follow it), or what [`unwrap`] reads the shell as when it has none.
+fn shell_script(toks: &[Token]) -> Result<(usize, String), Unwrapped> {
     let mut i = 1;
     let mut command = false;
     while let Some(t) = toks.get(i) {
@@ -2487,10 +2496,10 @@ fn unwrap_shell(toks: &[Token]) -> Unwrapped {
             break;
         }
         if let Some(cmd) = v.strip_prefix("--command=") {
-            return Unwrapped::Payload(cmd.to_string());
+            return Ok((i, cmd.to_string()));
         }
         if matches!(v, "--version" | "--help") && toks.len() == 2 {
-            return Unwrapped::Plain;
+            return Err(Unwrapped::Plain);
         }
         if v == "--command" {
             command = true;
@@ -2510,12 +2519,25 @@ fn unwrap_shell(toks: &[Token]) -> Unwrapped {
         i += 1;
     }
     if !command {
-        return Unwrapped::Opaque;
+        return Err(Unwrapped::Opaque);
     }
     match toks.get(i) {
-        Some(t) => Unwrapped::Payload(t.value.clone()),
-        None => Unwrapped::Opaque,
+        Some(t) => Ok((i, t.value.clone())),
+        None => Err(Unwrapped::Opaque),
     }
+}
+
+/// The words after the script of a `sh -c SCRIPT ARGS…` part, `$0` first
+/// (review fix 396), or `None` when `part` is no such shell call.
+pub(super) fn shell_script_args(part: &str) -> Option<Vec<String>> {
+    let toks = tokens(part)?;
+    let c = command_word(part, &toks);
+    let name = program(&toks.get(c)?.value);
+    if !SHELLS.contains(&name.as_str()) || name == "fish" {
+        return None;
+    }
+    let (i, _) = shell_script(&toks[c..]).ok()?;
+    Some(toks[c + i + 1..].iter().map(|t| t.value.clone()).collect())
 }
 
 /// `cmd /c …`; without `/c`, `/k` or `/r` cmd reads its commands from stdin.

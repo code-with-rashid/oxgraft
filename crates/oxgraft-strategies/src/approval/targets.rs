@@ -50,8 +50,8 @@
 //! or fails closed when that can't be read (review fix 388).
 
 use super::wrappers::{
-    ANY, PRINTERS, SHELLS, Sets, Unwrapped, command_args, here_strings, program, shell_sets, split_quoted, text_words,
-    unwrap,
+    ANY, PRINTERS, SHELLS, Sets, Unwrapped, command_args, here_strings, program, shell_script_args, shell_sets,
+    split_quoted, text_words, unwrap,
 };
 
 const DELETES: &str =
@@ -410,6 +410,13 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                     change_directory(&cd, &mut nested);
                 }
                 let mut nested_vars = vars.clone();
+                // `sh -c 'shred -u "$0"' ~/.bashrc`: the words after the
+                // script are `$0`, `$1`… (review fix 396).
+                if let Some(params) = shell_script_args(part) {
+                    let mut params = params.into_iter();
+                    nested_vars.zero = params.next();
+                    nested_vars.args = Some(params.collect());
+                }
                 if let Some(why) = walk(&inner, &mut nested, &mut nested_vars, depth + 1) {
                     return Some(why);
                 }
@@ -2150,6 +2157,25 @@ mod tests {
             "cd /home/me/ws/sub && rm -r ../..",
             "cd /tmp/x && rm -r ../y",
             "rm -r a/../*",
+        ]);
+    }
+
+    // Review fix 396, SPEC-0006 AC178: the words after a `sh -c` script are
+    // its `$0`, `$1`…
+    #[test]
+    fn shell_script_arguments_are_its_positional_parameters() {
+        assert_rails(&[
+            "sh -c 'shred -u \"$0\"' ~/.bashrc",
+            "bash -c 'rm \"$1\"' _ ~/.netrc",
+            "sh -c 'rm -r \"$@\"' _ build ~",
+            "timeout 5 sh -c 'truncate -s0 $0' /etc/hosts",
+            "bash -c 'rm \"$2\"' _ x ../y",
+        ]);
+        assert_not_rails(&[
+            "sh -c 'rm \"$0\"' build/x.o",
+            "bash -c 'rm -r \"$@\"' _ build dist",
+            "find . -name '*.o' -exec sh -c 'rm \"$1\"' _ {} \\;",
+            "set -- ~; sh -c 'rm \"$1\"' _ notes.txt",
         ]);
     }
 
