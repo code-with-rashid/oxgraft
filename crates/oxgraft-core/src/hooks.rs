@@ -614,6 +614,8 @@ fn end_tracked(t: Tracked, stop_group: bool) {
     if stop_group && t.own_tree {
         stop_check_tree(t.pid);
     }
+    #[cfg(not(unix))]
+    let _ = stop_group;
     track_check(t.pid, false);
     drop(t.sentinel);
 }
@@ -1042,7 +1044,7 @@ mod tests {
     #[cfg(unix)]
     fn group_exists(pgid: u32) -> bool {
         Command::new("kill")
-            .args(["-0", "--", &format!("-{pgid}")])
+            .args(["-s", "0", "--", &format!("-{pgid}")])
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
