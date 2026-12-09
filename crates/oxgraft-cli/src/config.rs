@@ -25,6 +25,9 @@ pub struct FileConfig {
     pub verify_command: Option<String>,
     /// After this many file changes with no test or build run, refuse more until the model verifies (0: off).
     pub verify_gate: Option<u32>,
+    /// Warn the model, then stop the run, after this many tool results in a row
+    /// that repeat results already seen in the run (GRAFT-0192, trial; 0: off).
+    pub stale_results_stop: Option<u32>,
     /// Model context window in tokens (compaction at 80%); 0 disables compaction.
     pub context_window: Option<u64>,
     /// Stream model output as it is written (default true).
@@ -147,6 +150,8 @@ pub struct Config {
     pub verify_command: Option<String>,
     /// GRAFT-0162: unverified file changes allowed before checks are required.
     pub verify_gate: Option<u32>,
+    /// GRAFT-0192: stale tool results in a row before the run stops.
+    pub stale_results_stop: Option<u32>,
     pub context_window: Option<u64>,
     /// No layer set `context_window` (so a provider-specific default may apply).
     pub context_window_default: bool,
@@ -247,6 +252,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         max_session_tokens: None,
         verify_command: None,
         verify_gate: None,
+        stale_results_stop: None,
         context_window: Some(200_000),
         context_window_default: true,
         stream: true,
@@ -574,6 +580,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.verify_gate {
             cfg.verify_gate = (v > 0).then_some(v);
+            used = true;
+        }
+        if let Some(v) = layer.stale_results_stop {
+            cfg.stale_results_stop = (v > 0).then_some(v);
             used = true;
         }
         if let Some(v) = layer.context_window {

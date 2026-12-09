@@ -203,6 +203,11 @@ pub struct AgentConfig {
     /// more, with no tool run, for a short wrap-up answer (GRAFT-0191, after
     /// DeepCode). The run stays stopped. Off by default (trial).
     pub wrap_up_on_limit: bool,
+    /// Warn the model, then stop the run, when this many tool results in a
+    /// row repeat results already seen in the run (GRAFT-0192, after
+    /// DeepCode's evidence ledger; see `stale_results`). Each run, subagents
+    /// included, has its own count. `None`: off (the default; trial).
+    pub stale_results_stop: Option<u32>,
 }
 
 impl AgentConfig {
@@ -245,6 +250,7 @@ impl AgentConfig {
             finish_checklist: None,
             plan_mode: false,
             wrap_up_on_limit: false,
+            stale_results_stop: None,
         }
     }
 
@@ -1485,6 +1491,7 @@ impl<'a> Agent<'a> {
         let mut stop_rounds = 0;
         let mut rubric_rounds = 0;
         let mut consecutive_errors = 0u32;
+        let mut stale = crate::stale_results::StaleResults::new(self.config.stale_results_stop);
         let mut final_text = String::new();
         let mut overflow_retried = false;
         let mut max_tokens = self.config.max_tokens;
@@ -1664,6 +1671,7 @@ impl<'a> Agent<'a> {
                             .into(),
                     });
                     if self.compact(session, task, &system, &specs, &mut usage, emit, depth, "overflow") {
+                        stale.forget();
                         continue;
                     }
                     let reason = format!("{e} (and compacting the context failed)");
@@ -2017,7 +2025,7 @@ impl<'a> Agent<'a> {
                     // Reads change no files, so `changed_files` stays as it is.
                     let covered = auto_check && changed_files;
                     let batch = &calls[index..end];
-                    for ((id, _, _), (events, output)) in
+                    for ((id, name, _), (events, output)) in
                         batch.iter().zip(self.run_batch(session, &mut state, batch, &mut gate, &checks, covered))
                     {
                         for event in &events {
@@ -2032,6 +2040,8 @@ impl<'a> Agent<'a> {
                             error_kind: output.error_kind.map(|k| k.as_str().to_string()),
                         });
                         consecutive_errors = if output.is_error { consecutive_errors + 1 } else { 0 };
+                        // GRAFT-0192: concurrent calls are pure reads, never changes.
+                        stale.record(name, &output.content, &output.images, output.is_error, false);
                         results.push(Block::ToolResult {
                             tool_use_id: id.clone(),
                             content: output.content,
@@ -2097,6 +2107,9 @@ impl<'a> Agent<'a> {
                     changed_files = true;
                 }
                 consecutive_errors = if output.is_error { consecutive_errors + 1 } else { 0 };
+                // GRAFT-0192: judged by what the model sees; a change starts over.
+                let changed = matches!(kind, crate::verify_gate::Kind::Mutation | crate::verify_gate::Kind::External);
+                stale.record(&name, &output.content, &output.images, output.is_error, changed);
                 results.push(Block::ToolResult {
                     tool_use_id: id,
                     content: output.content,
@@ -2147,6 +2160,19 @@ impl<'a> Agent<'a> {
                      check your assumptions, and try a different approach.]"
                 )));
             }
+            // Stale-results guard (GRAFT-0192, after DeepCode): warn, then stop a
+            // later turn, when results keep repeating ones already seen.
+            let stale_stop = match stale.end_turn() {
+                crate::stale_results::Verdict::Fine => None,
+                crate::stale_results::Verdict::Warn(note) => {
+                    emit(&Event::Warning {
+                        message: "tool results keep repeating; asking the model to change approach".into(),
+                    });
+                    results.push(Block::text(note));
+                    None
+                }
+                crate::stale_results::Verdict::Stop(reason) => Some(reason),
+            };
             // What happened between calls, e.g. a background command exited (GRAFT-0142).
             if depth == 0 {
                 results.extend(self.tools.iter().flat_map(|t| t.notices()).map(Block::text));
@@ -2161,6 +2187,9 @@ impl<'a> Agent<'a> {
                 let reason = format!("{MISTAKE_STOP} consecutive tool errors");
                 return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
             }
+            if let Some(reason) = stale_stop {
+                return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+            }
 
             let context_used = completion.usage.input_tokens + completion.usage.output_tokens;
             // Judged against the tools this turn sent, which grow during a run
@@ -2173,6 +2202,7 @@ impl<'a> Agent<'a> {
                 // is still full right after compacting, or compaction failing twice in a
                 // row, would cost a model call every turn for nothing.
                 if self.compact(session, task, &system, &specs, &mut usage, emit, depth, "threshold") {
+                    stale.forget();
                     failed_compactions = 0;
                     back_to_back = if last_compaction == Some(turn - 1) { back_to_back + 1 } else { 0 };
                     last_compaction = Some(turn);

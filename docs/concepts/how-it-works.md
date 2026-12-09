@@ -114,11 +114,21 @@ submit (GRAFT-0179); it is off by default until an evaluation shows it helps.
 | Calls per turn | extra calls fail | 32 |
 | Loop guard | blocks a repeated identical call | 4th in a row |
 | Mistake breaker | nudges, then stops | 6 / 12 consecutive errors |
+| Stale results (trial) | warns, then stops, when tool results keep repeating ones already seen | `stale_results_stop`, off by default |
 | Read before edit | refuses edits to files the model hasn't read, or that changed since | always |
 | Compaction | replaces history with a handover summary | 80% of `context_window` |
 | Ctrl-C | interrupts the turn and any running command; twice quits | always |
 
 A stopped run exits with code `3`, so scripts can tell "gave up" from "failed".
+
+With `stale_results_stop = N`, a model that varies its calls without learning
+anything (re-reading the same lines with shifted ranges, near-identical
+searches, the same tests with another filter) is caught by its results: once
+two thirds of `N` results in a row repeat results the same tool already
+returned this run, it is told to change approach; at `N`, a turn later at the
+earliest, the run stops. A new result, a file change or a compaction starts
+the count over; failed calls, `bash_output` and `todo` don't count. The idea
+comes from DeepCode's evidence ledger (GRAFT-0192).
 
 ### Wrap-up when a limit stops the run (trial)
 

@@ -2975,3 +2975,28 @@ fn wrap_up_on_limit_answers_but_the_run_stays_stopped() {
     let config = String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
     assert!(config.lines().any(|l| l.starts_with("wrap_up_on_limit") && l.ends_with("true")), "{config}");
 }
+
+// SPEC-0003 AC130 via the CLI (GRAFT-0192): `stale_results_stop` in the config
+// stops a run whose varied calls keep bringing back results already seen, with
+// its own reason and exit code 3 like the other guard stops; `oxgraft config`
+// shows the setting.
+#[test]
+fn stale_results_stop_ends_a_varied_loop() {
+    let ws = Ws::new("stale-results");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join("a.txt"), "alpha beta\n").unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "stale_results_stop = 3\n").unwrap();
+    let grep = |p: &str| json!({"tool_calls": [{"name": "grep", "input": {"pattern": p}}]});
+    let model =
+        ws.script(json!([grep("alpha"), grep("beta"), grep("alph"), grep("bet"), grep("a b"), {"text": "done"}]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "find it"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    let finished = events(&out).into_iter().find_map(|e| match e {
+        Event::SessionFinished { ok, reason, .. } => Some((ok, reason)),
+        _ => None,
+    });
+    assert_eq!(finished, Some((false, Some("3 tool results in a row brought nothing new".to_string()))));
+
+    let config = String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
+    assert!(config.lines().any(|l| l.starts_with("stale_results_stop") && l.ends_with('3')), "{config}");
+}

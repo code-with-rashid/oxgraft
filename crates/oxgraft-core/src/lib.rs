@@ -22,6 +22,7 @@ pub mod sandbox_expansion;
 pub mod schema;
 pub mod secrets;
 pub mod session;
+mod stale_results;
 mod tool_input;
 mod verify_gate;
 pub mod worktree;

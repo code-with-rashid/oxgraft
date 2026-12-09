@@ -2,7 +2,7 @@
 id: GRAFT-0192
 title: Warn, then stop, when tool results keep bringing nothing new
 kind: adopt
-status: proposed
+status: trial
 seam: core
 donor: deepcode
 donor_version: "v2.4.0"
@@ -55,14 +55,40 @@ eval set that can't be fixed by exempting a tool class.
 
 ## Implementation
 
-Not implemented. A core stability guard next to the loop guard in
-`crates/oxgraft-core/src/agent.rs` (same placement as GRAFT-0151, so no
-strategy): hash (tool, canonical input) and (tool, input, result text as sent
-to the model); keep a bounded window; warn via the existing reminder path and
-a `warning` event; stop as `Stopped("no new tool results in N calls")`.
-Exempt `background` waits/polls (GRAFT-0104, GRAFT-0142) and anything after a
-user message. Thresholds configurable; start at DeepCode's 8/12 and 30/40 and
-tune on the eval set.
+Iteration 381. Opt-in, off by default: `stale_results_stop = N` in the config
+(`AgentConfig::stale_results_stop`, `0` off, like `verify_gate`); a core
+stability guard next to the consecutive-mistake breaker (GRAFT-0041), not a
+strategy, in `crates/oxgraft-core/src/stale_results.rs` with small hooks in
+`agent.rs` (record after each result, check at the end of the turn, forget
+after a compaction). Simpler than DeepCode: one streak only, keyed on the
+result, not the call (the identical-call shapes are already blocked by
+GRAFT-0007/0151, and keying on (tool, result) is what catches varied
+arguments).
+
+Decisions:
+- Stale = the same tool already returned exactly this text (and these
+  images) in the run, as the model saw it after secret masking. No timing
+  normalisation: a differing duration makes a result new, so noise can only
+  delay the guard, never cause a false stop.
+- Warn at two thirds of `N` (rounded up, below `N`; DeepCode's 8 of 12),
+  once per streak, with a note appended to the turn's tool results
+  (append-only, never quoting output) and a `warning` event. Stop at `N`
+  only at the end of a later turn, so the model always reads the warning
+  first. Reason: "`N` tool results in a row brought nothing new" (exit 3).
+- Reset: any new result; a call that may have changed files (the verify
+  gate's `Mutation` or `External`, unless it failed) or a compaction also
+  forgets every result seen.
+- Neutral (neither counted nor resetting): failed calls (denied approvals,
+  refusals, loop-guard blocks, tool errors; GRAFT-0041 counts those) and
+  the polling tools `bash_output` and `todo` (DeepCode exempts waits too).
+- Subagents: same rules, each run with its own count (the setting is
+  inherited); a stopped subagent's reason goes to the parent as its result.
+  A new user message starts a new run and a new count.
+
+SPEC-0003 AC130; tests `stale_results::tests::*`,
+`stale_results_warn_then_stop_varied_calls` (core),
+`stale_results_stop_ends_a_varied_loop` (CLI e2e, mock provider).
+Suggested trial value: `stale_results_stop = 12`.
 
 ## Evaluation
 

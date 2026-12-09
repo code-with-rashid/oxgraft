@@ -287,6 +287,7 @@ recall = false                 # trial: archive what compaction replaces (.oxgra
 instructions = "Use British English. Prefer small commits."   # added to the system prompt (also --append-system-prompt)
 verify_command = "auto"       # or a command; after edits, failures go back to the model (trusted workspaces)
 verify_gate = 3                # trial, off by default: after 3 file changes with no test or build run, refuse more until one runs
+stale_results_stop = 12        # trial, off by default: after 8 tool results in a row that repeat ones already seen this run, warn the model; at 12, stop (exit 3)
 finish_checklist = false       # trial: true, or a checklist file (<= 4 KiB); once per message, a run that changed files is asked to check its work before finishing (see "How Oxgraft works")
 stream = true                  # show replies as they are written (OXGRAFT_STREAM=0 to turn off)
                                  # a stalled stream is retried once; OXGRAFT_STREAM_MAX_SECS (default 1800) caps a stream's total time

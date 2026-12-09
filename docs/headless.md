@@ -77,7 +77,7 @@ Ignore what you don't recognise.
 | `0` | done | the model finished and every finish check passed |
 | `1` | failed | provider error after retries, bad credentials, internal error |
 | `2` | usage or config error | unknown flag, bad model string, a rule's self-test failed |
-| `3` | stopped by a guard | max turns, token budget, refusal, mistake breaker, interrupt |
+| `3` | stopped by a guard | max turns, token budget, refusal, mistake breaker, stale results (`stale_results_stop`), interrupt |
 | `130` | interrupted twice | second Ctrl-C |
 
 ## Recipes

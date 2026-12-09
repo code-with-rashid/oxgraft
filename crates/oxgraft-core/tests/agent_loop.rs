@@ -4596,3 +4596,55 @@ fn no_cache_miss_without_cache_reads() {
     assert!(!events.iter().any(|e| matches!(e, Event::CacheMiss { .. })));
     assert_eq!(session.cache_misses, 0);
 }
+
+// SPEC-0003 AC130 (GRAFT-0192, after DeepCode): with `stale_results_stop`,
+// varied calls whose results bring nothing new (here: different grep patterns
+// that hit the same line, which the loop guards don't catch) get a warning,
+// then the run stops a turn later. A file change starts over. Off by default.
+#[test]
+fn stale_results_warn_then_stop_varied_calls() {
+    let grep = |p: &str| json!({"tool_calls": [{"name": "grep", "input": {"pattern": p}}]});
+    let patterns = ["alpha", "beta", "alpha beta", "alph", "bet", "a beta"];
+    let script = |extra: Vec<serde_json::Value>| {
+        let mut turns: Vec<serde_json::Value> = patterns.iter().map(|p| grep(p)).collect();
+        turns.splice(3..3, extra);
+        turns.push(json!({"text": "done"}));
+        json!({ "turns": turns })
+    };
+
+    // Off by default: every call runs, the run finishes.
+    let ws = Ws::new("stale-off");
+    std::fs::write(ws.0.join("a.txt"), "alpha beta\n").unwrap();
+    assert!(AgentConfig::new("mock", PathBuf::from(".")).stale_results_stop.is_none());
+    let (status, events, _) = run_with(&ws, script(vec![]), |_| {}, None);
+    assert_eq!(status, Status::Done);
+    let r = tool_results(&events);
+    assert_eq!(r.len(), 6);
+    assert!(r.iter().all(|(ok, out)| *ok && out == &r[0].1), "same hits each time: {r:?}");
+
+    // On (3: warn at 2): 1 new + 2 stale -> warning; the 3rd stale stops the run.
+    let ws = Ws::new("stale-on");
+    std::fs::write(ws.0.join("a.txt"), "alpha beta\n").unwrap();
+    let (status, events, session) = run_with(&ws, script(vec![]), |c| c.stale_results_stop = Some(3), None);
+    assert_eq!(status, Status::Stopped("3 tool results in a row brought nothing new".into()));
+    assert_eq!(tool_results(&events).len(), 4);
+    let warnings: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Warning { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings, ["tool results keep repeating; asking the model to change approach"]);
+    let texts: Vec<String> = session.messages.iter().map(|m| m.text()).collect();
+    let note = texts.iter().position(|t| t.contains("brought nothing new")).expect("warning note");
+    assert_eq!(note, 6, "appended to the third call's results: {texts:?}");
+    assert!(!texts[note].contains("alpha beta"), "the note never quotes tool output");
+
+    // A file change in between resets the count.
+    let ws = Ws::new("stale-reset");
+    std::fs::write(ws.0.join("a.txt"), "alpha beta\n").unwrap();
+    let write = json!({"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "x\n"}}]});
+    let (status, _, _) = run_with(&ws, script(vec![write]), |c| c.stale_results_stop = Some(3), None);
+    assert_eq!(status, Status::Done);
+}

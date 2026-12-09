@@ -1000,6 +1000,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     }
     config.verify_command = cfg.verify_command.clone();
     config.verify_gate = cfg.verify_gate;
+    config.stale_results_stop = cfg.stale_results_stop;
     config.stream = cfg.stream;
     config.todo_reminder = !common.plan;
     config.plan_mode = common.plan;
@@ -1576,6 +1577,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         ),
         format!("{:<20} {}", "verify_command", or(cfg.verify_command.clone(), "(none)")),
         format!("{:<20} {}", "verify_gate", cfg.verify_gate.map_or("off".into(), |v| v.to_string())),
+        format!("{:<20} {}", "stale_results_stop", cfg.stale_results_stop.map_or("off".into(), |v| v.to_string())),
         format!("{:<20} {}", "instructions", cfg.instructions.len()),
         format!("{:<20} {}", "hooks", cfg.hooks.len()),
         format!(

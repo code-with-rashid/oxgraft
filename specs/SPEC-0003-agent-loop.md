@@ -478,3 +478,18 @@ trips. Every step is an event on the protocol stream.
   runs, that the command before it can die of SIGPIPE (exit 141) and fail the
   check although it passed (`cargo test 2>&1 | head -50`), suggesting `tail`
   or a file instead. The check itself runs as AC112 says.
+- **AC130** (GRAFT-0192, iteration 381) With `stale_results_stop = N` (off by
+  default; `0` is off, `1` counts as 2), a tool result is stale when the same
+  tool already returned exactly the same text and images earlier in the run
+  (compared as the model sees it, after secret masking; timing noise is not
+  stripped). When the stale results in a row reach two thirds of `N` (rounded
+  up, below `N`), a note appended to that turn's tool results (it never quotes
+  tool output) tells the model to change approach, with a `warning` event, once
+  per streak; when they reach `N` at the end of a later turn, the run stops
+  with "`N` tool results in a row brought nothing new" (exit code 3, as other
+  guard stops). A new result resets the count; a call that may have changed
+  files (an edit, write, non-read-only shell command or MCP call that did not
+  fail) or a compaction also forgets the results seen. Failed calls (tool
+  errors, refusals, denied approvals, loop-guard blocks) and `bash_output` and
+  `todo` results neither count nor reset. Each run, a subagent's included, has
+  its own count; a new user message starts over.
