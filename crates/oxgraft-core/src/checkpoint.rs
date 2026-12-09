@@ -46,6 +46,15 @@ fn special(path: &Path) -> String {
     format!("{} is not a regular file (a pipe, socket or device)", path.display())
 }
 
+/// Whether a checkpoint with this label ends an interval of the agent's own
+/// work (a turn that may change files, or the state its final answer left
+/// for the rubric grader). Every other label (`start`, `pre-restore`, ...)
+/// ends an interval in which someone else may have changed the workspace.
+pub fn is_agent_label(label: &str) -> bool {
+    label == "rubric"
+        || label.strip_prefix("turn ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[derive(Debug, Clone)]
 pub struct Checkpoints {
     git_dir: PathBuf,
@@ -637,6 +646,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&git_dir);
         assert!(err.contains("sub") && err.contains("nothing was restored"), "{err}");
+    }
+
+    // SPEC-0006 AC299 (GRAFT-0209): only turn and
+    // rubric checkpoints end an interval of the agent's own work.
+    #[test]
+    fn agent_labels_are_turns_and_the_rubric() {
+        for label in ["turn 1", "turn 42", "rubric"] {
+            assert!(is_agent_label(label), "{label}");
+        }
+        for label in ["start", "pre-restore", "turn ", "turn x", "turn 1 ", "returned", ""] {
+            assert!(!is_agent_label(label), "{label}");
+        }
     }
 
     #[test]

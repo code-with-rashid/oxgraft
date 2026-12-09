@@ -3548,3 +3548,56 @@ fn already_applied_note_never_reveals_a_read_denied_file() {
     assert!(results[3].1.contains("The new text is already in `open.py` (line 1)"), "{results:?}");
     assert_eq!(ws.read("secret.py"), secret);
 }
+
+// SPEC-0006 AC299 (GRAFT-0209): with `compaction_file_lists = true`, every
+// compaction appends the files read and modified so far, built up across
+// compactions; failed calls are left out, and a file a shell command made
+// (seen in the checkpoints of the agent's turns) counts as modified. Off by
+// default: nothing is appended.
+#[test]
+fn compaction_carries_cumulative_file_lists() {
+    if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    for on in [true, false] {
+        let ws = Ws::new(&format!("compaction-files-{on}"));
+        std::fs::write(ws.0.join("a.txt"), "a\n").unwrap();
+        let user = ws.0.join("no-user-config/oxgraft");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("config.toml"), format!("context_window = 10\ncompaction_file_lists = {on}\n"))
+            .unwrap();
+        let model = ws.script(json!([
+            {"tool_calls": [
+                {"name": "read", "input": {"path": "a.txt"}},
+                {"name": "read", "input": {"path": "missing.txt"}}
+            ]},
+            {"text": "SUMMARY 1"},
+            {"tool_calls": [
+                {"name": "bash", "input": {"command": "echo shell > by_shell.txt"}},
+                {"name": "write", "input": {"path": "b.txt", "content": "b\n"}}
+            ]},
+            {"text": "SUMMARY 2"},
+            {"text": "done"}
+        ]));
+        let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "work"]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let compactions = events(&out).iter().filter(|e| matches!(e, Event::ContextCompacted { .. })).count();
+        assert_eq!(compactions, 2, "{}", String::from_utf8_lossy(&out.stdout));
+        let dir = ws.0.join(".oxgraft/sessions");
+        let file =
+            std::fs::read_dir(&dir).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "json"));
+        let session: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file.unwrap().path()).unwrap()).unwrap();
+        let first = session["messages"][0].to_string();
+        if !on {
+            assert!(!first.contains("modified-files") && !first.contains("read-files"), "{first}");
+            continue;
+        }
+        assert!(first.contains("SUMMARY 2"), "{first}");
+        assert!(first.contains(r"<modified-files>\nb.txt\nby_shell.txt\n</modified-files>"), "{first}");
+        assert!(first.contains(r"<read-files>\na.txt\n</read-files>"), "carried from the first compaction: {first}");
+        assert!(!first.contains("missing.txt"), "failed calls are left out: {first}");
+        assert_eq!(first.matches("<modified-files>").count(), 1, "{first}");
+    }
+}

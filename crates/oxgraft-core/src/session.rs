@@ -39,6 +39,10 @@ pub struct Session {
     pub compactions: u32,
     #[serde(default)]
     pub archived_messages: usize,
+    /// Files read and modified, carried across compactions (GRAFT-0209, opt-in
+    /// `compaction_file_lists`).
+    #[serde(default, skip_serializing_if = "crate::compaction_files::CompactionFiles::is_unused")]
+    pub compaction_files: crate::compaction_files::CompactionFiles,
     /// Tool results whose content is sent as a stub (ADR 0008, GRAFT-0111). The
     /// history itself keeps them in full; cleared when the context is compacted.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -315,6 +319,7 @@ impl Session {
             changed_files: Vec::new(),
             compactions: 0,
             archived_messages: 0,
+            compaction_files: Default::default(),
             elided_outputs: Default::default(),
             checkpoints: Vec::new(),
             forked_from: None,
@@ -566,6 +571,9 @@ impl Session {
         fork.messages = self.messages[..keep].to_vec();
         fork.compactions = self.compactions;
         fork.archived_messages = self.archived_messages;
+        // GRAFT-0209: the lists carry over; the fork has no checkpoints of its own yet.
+        fork.compaction_files =
+            crate::compaction_files::CompactionFiles { checkpoints_seen: 0, ..self.compaction_files.clone() };
         fork.forked_from = Some(self.id.clone());
         // GRAFT-0203: the fork sends the same tool list as its source.
         fork.mcp_tools_eager = self.mcp_tools_eager;
@@ -874,6 +882,25 @@ mod fork_tests {
         let err = s.fork(Some(2)).unwrap_err();
         assert!(err.contains("fork points") && err.contains("4, 6"), "{err}");
         assert_eq!(s.messages.len(), 6, "the original is unchanged");
+    }
+
+    // SPEC-0006 AC299 (GRAFT-0209): the file lists survive save/load and a
+    // fork; the fork starts its own checkpoint count.
+    #[test]
+    fn compaction_file_lists_survive_resume_and_fork() {
+        let mut s = Session::new("m", "default", &std::env::temp_dir());
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("compaction_files"), "left out while unused");
+        s.compaction_files.merge(&["r.txt".into()], &["m.txt".into()]);
+        s.compaction_files.checkpoints_seen = 3;
+        let back: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.compaction_files, s.compaction_files);
+        let f = s.fork(None).unwrap();
+        assert_eq!(
+            (f.compaction_files.read.clone(), f.compaction_files.modified.clone()),
+            (vec!["r.txt".to_string()], vec!["m.txt".to_string()])
+        );
+        assert_eq!(f.compaction_files.checkpoints_seen, 0);
     }
 
     // SPEC-0003 AC157, AC158 (GRAFT-0202): the pinned prompt and instruction

@@ -289,6 +289,7 @@ grep_symbols = false           # trial: grep puts `@@ in fn parse_header` (the e
 parallel_reads = false         # trial: run consecutive read/ls/glob/grep/map calls of one reply concurrently (up to 8) when none needs an approval prompt; results stay in call order
 compact_at = 0                 # trial: also compact once a request reaches this many tokens (e.g. 400000 on 1M-token models); 0 = off
 recall = false                 # trial: archive what compaction replaces (.oxgraft/sessions/<id>.archive.jsonl) and give the model a `recall` tool to search it
+compaction_file_lists = false  # trial: after each compaction, list the files modified (shell changes included, with checkpoints) and read so far, newest first, capped
 instructions = "Use British English. Prefer small commits."   # added to the system prompt (also --append-system-prompt)
 verify_command = "auto"       # or a command; after edits, failures go back to the model (trusted workspaces)
 verify_gate = 3                # trial, off by default: after 3 file changes with no test or build run, refuse more until one runs

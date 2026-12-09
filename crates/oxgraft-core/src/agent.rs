@@ -177,6 +177,11 @@ pub struct AgentConfig {
     /// tool to search them (GRAFT-0169, after Hermes Agent and Codewhale). A
     /// failed archive write cancels the compaction. Off by default (trial).
     pub recall: bool,
+    /// Carry cumulative lists of the files read and modified (shell changes
+    /// included, from the checkpoints of the agent's turns) across every
+    /// compaction, appended to the summary (GRAFT-0209, after Pi). Off by
+    /// default (trial).
+    pub compaction_file_lists: bool,
     /// Bounded, reviewed memory (GRAFT-0170): offers the `remember` tool (every
     /// call needs the user's explicit yes) and shows saved notes at the start of
     /// new sessions. `None`: off (the default).
@@ -292,6 +297,7 @@ impl AgentConfig {
             compact_at: None,
             verify_prompt: false,
             recall: false,
+            compaction_file_lists: false,
             memory: None,
             parallel_reads: false,
             report_changed_files: false,
@@ -2864,6 +2870,13 @@ impl<'a> Agent<'a> {
                 }
             },
         };
+        // GRAFT-0209: the files read and modified so far, built up over every compaction.
+        let summary = if self.config.compaction_file_lists {
+            self.track_compaction_files(session, keep_from, depth);
+            summary + &session.compaction_files.render()
+        } else {
+            summary
+        };
         // GRAFT-0170: the notes block the session opened with, carried forward
         // verbatim (C2 review fix): re-reading the store here would show notes
         // saved or forgotten during this session before the next one.
@@ -2924,6 +2937,35 @@ impl<'a> Agent<'a> {
         });
         self.save(session, emit);
         true
+    }
+
+    /// Add to `session.compaction_files` the files the messages about to be
+    /// replaced read and modified, and the paths the agent's own turns changed
+    /// in the workspace since the last compaction (from the checkpoints, so
+    /// shell-made changes count; the user's changes between runs do not).
+    /// GRAFT-0209.
+    fn track_compaction_files(&self, session: &mut Session, keep_from: usize, depth: u32) {
+        let (read, mut modified) =
+            crate::compaction_files::collect(&session.messages[..keep_from], &self.config.workspace);
+        let records = &session.checkpoints;
+        let seen = session.compaction_files.checkpoints_seen.min(records.len());
+        let mut by_shell = Vec::new();
+        if depth == 0
+            && self.config.checkpoints
+            && records.len() > seen.max(1)
+            && let Ok(cp) = crate::checkpoint::Checkpoints::open(&self.config.workspace)
+        {
+            for i in seen.max(1)..records.len() {
+                if crate::checkpoint::is_agent_label(&records[i].label)
+                    && let Ok(paths) = cp.changed_files(&records[i - 1].commit, &records[i].commit)
+                {
+                    by_shell.extend(paths);
+                }
+            }
+        }
+        session.compaction_files.checkpoints_seen = records.len();
+        by_shell.append(&mut modified);
+        session.compaction_files.merge(&read, &by_shell);
     }
 
     /// Ask the model for a handover summary of the whole history (GRAFT-0023, GRAFT-0119).

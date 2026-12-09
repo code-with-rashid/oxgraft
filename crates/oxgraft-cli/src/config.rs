@@ -82,6 +82,9 @@ pub struct FileConfig {
     /// Archive compacted history and offer the `recall` tool (GRAFT-0169,
     /// trial; default false).
     pub recall: Option<bool>,
+    /// Carry cumulative lists of the files read and modified across every
+    /// compaction (GRAFT-0209, trial; default false).
+    pub compaction_file_lists: Option<bool>,
     /// Offer the `remember` tool: the model proposes short notes, the user
     /// approves each one, and saved notes open later sessions (GRAFT-0170,
     /// trial; default false). User config or trusted workspaces only.
@@ -208,6 +211,8 @@ pub struct Config {
     /// GRAFT-0189: `grep` names the definition enclosing its hits.
     pub grep_symbols: bool,
     pub recall: bool,
+    /// GRAFT-0209: file lists carried across compactions.
+    pub compaction_file_lists: bool,
     /// GRAFT-0170: the `remember` tool and saved notes.
     pub memory: bool,
     /// Notes are kept in one global list rather than per workspace.
@@ -329,6 +334,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         argument_repair: false,
         grep_symbols: false,
         recall: false,
+        compaction_file_lists: false,
         memory: false,
         memory_global: false,
         diagnostics_after_edit: false,
@@ -754,6 +760,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.recall {
             cfg.recall = v;
+            used = true;
+        }
+        if let Some(v) = layer.compaction_file_lists {
+            cfg.compaction_file_lists = v;
             used = true;
         }
         if let Some(v) = layer.memory {

@@ -1777,3 +1777,17 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `.git/info/exclude`, that is not a regular file (a named pipe, socket or
   device, which git would open and wait on) refuses git there up front,
   with an error naming the file.
+- **AC299** (GRAFT-0209, iteration 597) With `compaction_file_lists = true`
+  (trial, default false), every compaction (model summary or model-free
+  trace) appends to the new first message a `<modified-files>` and a
+  `<read-files>` list, newest first, built up over every earlier compaction
+  of the session and kept in it (saved, resumed and forked; a fork starts
+  its own checkpoint count). Only file-tool calls whose result is not an
+  error count: `write` and `edit` modify, `read` of a file (not a
+  directory) and `grep` of one file read. With checkpoints on (top level),
+  the paths changed between checkpoints that end an agent turn (`turn N`,
+  `rubric`) count as modified too, so shell-made changes are listed; the
+  intervals that end at `start` or `pre-restore` (the user's) are not. A
+  modified path leaves the read list. Each list shows at most 100 paths and
+  2,800 characters, then `+N more`; control characters in a path show as
+  `?`. With the key off, nothing is appended and the session stores nothing.

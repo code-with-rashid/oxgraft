@@ -6,6 +6,7 @@ pub mod archive;
 pub mod cache_watch;
 mod changed_reads;
 pub mod checkpoint;
+pub mod compaction_files;
 pub mod context;
 pub mod deferred;
 pub mod finish_checklist;

@@ -1173,6 +1173,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         render::warn(format_args!("writing subagents are refused in this run: {why}"));
     }
     config.recall = cfg.recall;
+    config.compaction_file_lists = cfg.compaction_file_lists;
     if cfg.memory {
         match oxgraft_core::memory::Memory::for_workspace(&ws, cfg.memory_global) {
             Ok(memory) => config.memory = Some(memory),
@@ -1810,6 +1811,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
             ))
         ),
         format!("{:<20} {}", "recall", cfg.recall),
+        format!("{:<20} {}", "compaction_file_lists", cfg.compaction_file_lists),
         format!(
             "{:<20} {}",
             "memory",

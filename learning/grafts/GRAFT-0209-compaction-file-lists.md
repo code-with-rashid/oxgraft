@@ -2,7 +2,7 @@
 id: GRAFT-0209
 title: Carry cumulative read and modified file lists across compactions
 kind: adopt
-status: proposed
+status: trial
 seam: context
 donor: pi
 donor_version: "v1.8.0"
@@ -75,30 +75,41 @@ or changed.
 
 ## Implementation
 
-Not started. Seam: none changed (core compaction plus a `Session` field with
-`serde(default)`). An opt-in config `compaction_file_lists` first, as a trial.
+Trial, iteration 597. Opt-in config key `compaction_file_lists` (default
+false, shown by `oxgraft config`, documented in `docs/usage.md`), so
+`strategy` stays empty, as for `recall` (GRAFT-0169). No seam changed and no
+strategy: the context seam is not consulted on the model-summary path and
+has no session state, so this lives in core compaction (as the record
+proposed). Core still depends on no strategy, provider or tool crate.
 
-- In `compact`, before the history is replaced, collect paths from
-  `ToolUse` blocks in the replaced messages. `read` (and `grep` given a single
-  file) counts as read. `write` and `edit` (any edit format, batched `edits`
-  included) count as modified. Only results without `is_error` count.
-- Unlike pi, add paths changed by shell commands. Take them from the
-  checkpoint diff between the run's first checkpoint and now
-  (`Checkpoints::changed_files`) when checkpoints are on.
-- Merge with `session.compaction_files {read, modified}` from earlier
-  compactions. A modified path leaves the read list. Store the result back.
-- Append the lists to the new first message after the summary/trace, as
-  `[Files you modified so far: …]` and `[Files you read (not modified): …]`,
-  workspace-relative, sorted. Cap at about 100 paths per list, with "+N more"
-  (the recall anchors already show the format).
-- Subagents (depth > 0) compact too: their lists stay in their own session.
-- Interaction with read-before-edit (GRAFT-0028): the "read" list is advice
-  only and does not count as reading the file.
-- Tests: lists build up over two compactions. Failed calls are left out.
-  Bash-made changes appear when checkpoints are on. The cap is applied.
-  Fork/resume keep the field.
+- `crates/oxgraft-core/src/compaction_files.rs`: `collect` (file operations
+  in the replaced messages, from `ToolUse` blocks whose `ToolResult` is not
+  an error: `write`/`edit` modify, `read` of a non-directory and `grep` of a
+  single file read; paths made workspace-relative), `CompactionFiles::merge`
+  (newest first, a modified path leaves the read list) and `render`
+  (`<modified-files>` / `<read-files>` blocks after Pi's
+  `formatFileOperations`, capped at 100 paths and 2,800 characters each,
+  then `+N more`; control characters shown as `?`). Adapted from Pi
+  (`utils.ts` at v1.8.0, MIT): the read-minus-modified shape and the tag
+  format; attribution in `NOTICE`.
+- `Session::compaction_files` (`serde(default)`, left out while unused;
+  copied by `fork` with its checkpoint cursor reset).
+- `Agent::track_compaction_files` (`agent.rs`), called in `compact` after
+  the archive step and before the history is replaced; the rendered lists
+  are appended to the summary or trace. Unlike Pi, with checkpoints on (top
+  level) the paths changed in intervals that end at an agent checkpoint
+  (`checkpoint::is_agent_label`: `turn N`, `rubric`) are added as modified,
+  diffed incrementally (`checkpoints_seen`), so shell-made changes are
+  listed and the user's changes between runs (`start`, `pre-restore`
+  intervals) are not.
+- The read list is a reminder only: it does not count as a read for the
+  read-before-edit check, and the text says so.
 
-Attribution to pi (MIT) in `NOTICE` if any code shape is carried over.
+SPEC-0006 AC299. Tests: `compaction_files::tests::*`,
+`checkpoint::tests::agent_labels_are_turns_and_the_rubric`,
+`session::fork_tests::compaction_file_lists_survive_resume_and_fork`, e2e
+`compaction_carries_cumulative_file_lists` (two compactions, a failed read
+left out, a bash-made file listed as modified, off by default).
 
 ## Evaluation
 
