@@ -33,7 +33,9 @@ calls allowed without asking, with `decided_by` (0158); on Linux the
 sandbox refuses commands when a protected name is a symlink (e.g.
 `CLAUDE.md -> AGENTS.md`; make it a file containing `@AGENTS.md`, 248); a
 file named `.git` (as in a git worktree) is now a protected path, so writing it
-asks first (0176).
+asks first (0176); checks Oxgraft runs (`verify_command`, `--until`, finish
+check) use `set -o pipefail` where `sh` supports it, so a SIGPIPE-killed stage
+(`cmd | grep -q x`) now fails the check; dash as `sh` only warns (0193).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
 `pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013), `writing_subagents` (0176, `oxgraft worktree list|apply|discard`), `sandbox_expansion` (0178, ADR 0015), `finish_checklist` (0179), `read_images` (0181, ADR 0016), `report_changed_files` (0185), Bedrock AWS profiles (0186), Vertex ADC (0187),
