@@ -625,6 +625,86 @@ fn checkpoints_capture_shell_changes_and_restore() {
     assert_eq!(ws.oxgraft(&["restore", "99"]).status.code(), Some(2));
 }
 
+// SPEC-0004 AC72 (GRAFT-0210): a git lock file left in the checkpoint
+// repository (a git killed at its timeout, or a crash) no longer turns
+// checkpoints off in every later run; restore works too.
+#[test]
+fn a_stale_checkpoint_lock_does_not_turn_checkpoints_off() {
+    if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let ws = Ws::new("stale-cp-lock");
+    std::fs::write(ws.0.join("keep.txt"), "original\n").unwrap();
+    let model = ws.script(json!([{"text": "nothing to do"}]));
+    assert!(ws.oxgraft(&["run", "--json", "--model", &model, "look"]).status.success());
+    let repo = std::fs::read_dir(ws.data().join("checkpoints")).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(repo.join("index.lock"), "").unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "keep.txt", "content": "changed\n"}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "change it"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let warnings: Vec<_> = events(&out)
+        .into_iter()
+        .filter(|e| matches!(e, Event::Warning { message } if message.contains("checkpoint")))
+        .collect();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    std::fs::write(repo.join("index.lock"), "").unwrap();
+    let restore = ws.oxgraft(&["restore", "0"]);
+    assert_eq!(restore.status.code(), Some(0), "{}", String::from_utf8_lossy(&restore.stderr));
+    assert_eq!(ws.read("keep.txt"), "original\n");
+}
+
+// SPEC-0004 AC73 (GRAFT-0210): a failed checkpoint is reported and retried
+// at the next one; only three failures in a row turn checkpoints off for
+// the run. (A `.gitattributes` that is a pipe fails a snapshot at once.)
+#[cfg(unix)]
+#[test]
+fn checkpoints_survive_a_one_off_failure() {
+    if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let ws = Ws::new("cp-retry");
+    let warnings = |out: &Output| -> Vec<String> {
+        events(out)
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Warning { message } if message.contains("checkpoint") => Some(message),
+                _ => None,
+            })
+            .collect()
+    };
+    let bash = |command: &str| json!({"tool_calls": [{"name": "bash", "input": {"command": command}}]});
+    // `turn 1` and `pre-turn 2` fail; `turn 2` works again.
+    let model =
+        ws.script(json!([bash("mkfifo .gitattributes"), bash("rm .gitattributes; echo x > x.txt"), {"text": "done"}]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "one-off"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = warnings(&out);
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen[0].contains("`turn 1` failed (1 of 3"), "{seen:?}");
+    assert!(seen[1].contains("`pre-turn 2` failed (2 of 3"), "{seen:?}");
+    assert!(seen[2].contains("checkpoints working again: `turn 2`"), "{seen:?}");
+    let listing = String::from_utf8_lossy(&ws.oxgraft(&["checkpoints"]).stdout).to_string();
+    assert!(listing.contains("turn 2"), "{listing}");
+
+    // Three in a row: off for the rest of the run, as before.
+    let model = ws.script(json!([
+        bash("mkfifo .gitattributes"),
+        bash("true"),
+        bash("rm .gitattributes"),
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "three"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let seen = warnings(&out);
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen[2].contains("checkpoints off for this run after 3 failed checkpoints in a row"), "{seen:?}");
+}
+
 // SPEC-0004 AC8 (GRAFT-0048): a human-mode run ends with what changed and how to undo it.
 #[test]
 fn human_runs_end_with_a_change_summary() {

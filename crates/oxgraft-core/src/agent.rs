@@ -670,6 +670,12 @@ struct RunState {
     instructions: HashSet<PathBuf>,
     /// Checkpoint repo, when enabled and working.
     checkpoints: Option<crate::checkpoint::Checkpoints>,
+    /// Checkpoints that failed in a row since the last one that worked
+    /// (SPEC-0004 AC73): at [`CHECKPOINT_FAILURES_OFF`] they are switched off.
+    checkpoint_failures: u32,
+    /// The `start` checkpoint failed, so the run's first checkpoint that
+    /// works marks where the run started (SPEC-0004 AC73).
+    run_start_pending: bool,
     /// The model's latest `todo` list, for the unfinished-plan reminder (GRAFT-0059).
     todo: Vec<(String, String)>,
     todo_reminded: bool,
@@ -700,6 +706,11 @@ struct RunState {
     /// iteration 327).
     in_rerun: bool,
 }
+
+/// Failed checkpoints in a row that switch checkpoints off for the rest of
+/// a run (SPEC-0004 AC73): one failure (a git killed at its timeout, a
+/// stale lock) is retried at the next checkpoint instead.
+const CHECKPOINT_FAILURES_OFF: u32 = 3;
 
 /// Tools that can't change the workspace, so a turn using only these needs no checkpoint.
 const READ_ONLY_TOOLS: &[&str] =
@@ -1686,6 +1697,8 @@ impl<'a> Agent<'a> {
             seen: HashMap::new(),
             instructions: HashSet::new(),
             checkpoints: None,
+            checkpoint_failures: 0,
+            run_start_pending: false,
             todo: Vec::new(),
             todo_reminded: false,
             tools,
@@ -1709,7 +1722,14 @@ impl<'a> Agent<'a> {
                 Ok(cp) => {
                     state.checkpoints = Some(cp);
                     self.checkpoint(session, &mut state, "start", None, emit);
-                    session.run_start = session.checkpoints.len().checked_sub(1);
+                    if state.checkpoint_failures == 0 {
+                        session.run_start = session.checkpoints.len().checked_sub(1);
+                    } else {
+                        // Not the previous run's last checkpoint: what the
+                        // user changed between runs is not this run's.
+                        session.run_start = None;
+                        state.run_start_pending = true;
+                    }
                 }
                 Err(e) => emit(&Event::Warning { message: format!("checkpoints off: {e}") }),
             }
@@ -2782,8 +2802,17 @@ impl<'a> Agent<'a> {
         None
     }
 
-    /// Take a checkpoint and record it if the workspace changed. A failing checkpoint
-    /// repo is reported once and switched off; it never stops the session.
+    /// Take a checkpoint and record it if the workspace changed. A failing
+    /// checkpoint never stops the session: each failure is reported, the next
+    /// checkpoint is tried again (a stale git lock is cleared then, SPEC-0004
+    /// AC72), and only [`CHECKPOINT_FAILURES_OFF`] failures in a row switch
+    /// them off for the run (SPEC-0004 AC73, GRAFT-0210).
+    ///
+    /// The first checkpoint that works after a failure covers what happened
+    /// since the last one that worked, some of it possibly while the model
+    /// was thinking: it is recorded without the turn's tool list, so an
+    /// agent-only restore treats every path it changed as a conflict rather
+    /// than as only the agent's (fail closed, AC60).
     fn checkpoint(
         &self,
         session: &mut Session,
@@ -2795,13 +2824,38 @@ impl<'a> Agent<'a> {
         let Some(cp) = &state.checkpoints else { return };
         match cp.snapshot(&format!("{} {label}", session.id)) {
             Ok(commit) => {
+                let failed = std::mem::take(&mut state.checkpoint_failures);
+                let touched = if failed > 0 { None } else { touched };
                 if session.checkpoints.last().is_none_or(|c| c.commit != commit) {
                     session.checkpoints.push(crate::session::CheckpointRecord { label: label.into(), commit, touched });
                 }
+                if std::mem::take(&mut state.run_start_pending) {
+                    session.run_start = session.checkpoints.len().checked_sub(1);
+                }
+                if failed > 0 {
+                    emit(&Event::Warning {
+                        message: format!(
+                            "checkpoints working again: `{label}` was saved after {failed} failed checkpoint(s)"
+                        ),
+                    });
+                }
             }
             Err(e) => {
-                emit(&Event::Warning { message: format!("checkpoints off for this run: {e}") });
-                state.checkpoints = None;
+                state.checkpoint_failures += 1;
+                let n = state.checkpoint_failures;
+                if n >= CHECKPOINT_FAILURES_OFF {
+                    emit(&Event::Warning {
+                        message: format!("checkpoints off for this run after {n} failed checkpoints in a row: {e}"),
+                    });
+                    state.checkpoints = None;
+                } else {
+                    emit(&Event::Warning {
+                        message: format!(
+                            "checkpoint `{label}` failed ({n} of {CHECKPOINT_FAILURES_OFF} in a row before \
+                             checkpoints are switched off for this run; the next one is tried again): {e}"
+                        ),
+                    });
+                }
             }
         }
     }

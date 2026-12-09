@@ -272,8 +272,8 @@ otherwise an error explaining how to choose one.
   an error. Checkpoint git commands are bounded (15 s for listings, 10 min
   otherwise), and a `.gitignore` or `.gitattributes` that is a pipe or
   device in a directory the snapshot walks fails the snapshot at once; either
-  way the run's checkpoints are switched off with a warning and the session
-  goes on.
+  way the snapshot fails with a warning and the session goes on (AC73:
+  checkpoints are switched off for the run after 3 failures in a row).
 - **AC58** (GRAFT-0208, iteration 598) `oxgraft restore N --only-agent`
   and `/restore N --only-agent` (trial; plain `restore N` is unchanged)
   put back only the paths changed in the checkpoint intervals after N that
@@ -395,3 +395,26 @@ otherwise an error explaining how to choose one.
   that git prints NUL-separated (`-z`) are read exactly: a changed path that
   starts or ends with a space (` a`) is restored and reported as itself,
   not as `a`.
+- **AC72** (GRAFT-0210, iteration 631) Every checkpoint snapshot and
+  restore holds Oxgraft's exclusive advisory lock on the checkpoint
+  repository (`oxgraft-repo.flock` in its git dir). While holding it, git
+  lock files there (`*.lock` at the top of the git dir, such as
+  `index.lock` and `HEAD.lock`, and any below `refs/`) were left by a git
+  that was killed (a timeout, AC57) or crashed, and are removed before
+  the work starts and again when it fails, so a stale lock no longer fails
+  every later snapshot, `oxgraft restore` and `--only-agent`, in this run
+  or the next. Fail closed: a lock held by another Oxgraft process on the
+  same workspace is waited for (up to 60 s, then the snapshot or restore
+  fails) and its git's lock files are never removed; where file locks are
+  unavailable, no git lock file is ever removed. Known limit: an Oxgraft
+  older than this, or a git run by hand in the checkpoint repository, does
+  not take the lock.
+- **AC73** (GRAFT-0210, iteration 632; amends AC57) A failed checkpoint is
+  reported with a warning naming it and how many have failed in a row, and
+  the next checkpoint is tried again; checkpoints are switched off for the
+  run only after 3 failures in a row. The first one that works after a
+  failure is reported ("checkpoints working again") and recorded without
+  the turn's tool list, so `--only-agent` treats the paths it changed as
+  conflicts (AC60). When the `start` checkpoint failed, the run's first
+  checkpoint that works marks where the run started (for `files_changed`
+  and the rubric), not the previous run's last one.

@@ -25,9 +25,21 @@ const RAW_ATTRIBUTES: &str = "* -text -eol -ident -filter -working-tree-encoding
 
 /// How long a checkpoint git command that lists files (`ls-files`,
 /// `check-ignore`) may take, and how long any other may (SPEC-0004 AC57).
-/// On a timeout the run's checkpoints are switched off with a warning.
+/// On a timeout the snapshot fails with a warning (SPEC-0004 AC73) and the
+/// lock file the killed git left is removed (AC72).
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Oxgraft's own lock file in the checkpoint git dir (SPEC-0004 AC72,
+/// GRAFT-0210). Every snapshot and restore holds an exclusive advisory lock
+/// on it ([`try_lock_file`]), so while one is held no other Oxgraft git command can be running
+/// in the repository, and a git lock file found then was left by a git that
+/// was killed or crashed. Not named `*.lock`, so it is never taken for one.
+const REPO_LOCK: &str = "oxgraft-repo.flock";
+
+/// How long a snapshot or restore waits for another Oxgraft process's
+/// snapshot or restore of the same workspace to finish.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Directory in the checkpoint git dir holding one stat cache per nested
 /// repository (SPEC-0004 AC65).
@@ -275,19 +287,25 @@ impl Checkpoints {
         }
         if !cp.git_dir.join("HEAD").is_file() {
             std::fs::create_dir_all(&cp.git_dir).map_err(|e| format!("cannot create checkpoint repo: {e}"))?;
-            cp.git(&["init", "-q"])?;
-            for (key, value) in [
-                ("user.name", "oxgraft"),
-                ("user.email", "checkpoints@oxgraft.invalid"),
-                ("core.autocrlf", "false"),
-                ("commit.gpgsign", "false"),
-                ("gc.auto", "0"),
-            ] {
-                cp.git(&["config", key, value])?;
-            }
-            let info = cp.git_dir.join("info");
-            std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
-            std::fs::write(info.join("exclude"), EXCLUDES.join("\n") + "\n").map_err(|e| e.to_string())?;
+            cp.locked(|| {
+                // Another process may have made it while this one waited.
+                if cp.git_dir.join("HEAD").is_file() {
+                    return Ok(());
+                }
+                cp.git(&["init", "-q"])?;
+                for (key, value) in [
+                    ("user.name", "oxgraft"),
+                    ("user.email", "checkpoints@oxgraft.invalid"),
+                    ("core.autocrlf", "false"),
+                    ("commit.gpgsign", "false"),
+                    ("gc.auto", "0"),
+                ] {
+                    cp.git(&["config", key, value])?;
+                }
+                let info = cp.git_dir.join("info");
+                std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+                std::fs::write(info.join("exclude"), EXCLUDES.join("\n") + "\n").map_err(|e| e.to_string())
+            })?;
         }
         // Store and restore exact bytes: the workspace's own `.gitattributes`
         // (`* text=auto`, `eol=crlf`, `ident`, `working-tree-encoding`) must not
@@ -304,6 +322,75 @@ impl Checkpoints {
 
     fn git(&self, args: &[&str]) -> Result<String, String> {
         self.git_with_input(args, None)
+    }
+
+    /// Run `work` holding Oxgraft's lock on the checkpoint repository
+    /// (SPEC-0004 AC72, GRAFT-0210, after Freehand v0.1.5's changelog;
+    /// clean-room). With the lock held, no other Oxgraft git command runs in
+    /// the repository (every one that writes runs inside this), so a git
+    /// lock file present (`index.lock`, `HEAD.lock`, `refs/**.lock`) was left
+    /// by a git that was killed (a timeout, AC57) or crashed with the
+    /// process that ran it: it is removed before `work` runs, and again if
+    /// `work` fails, which is when a timed-out git was just killed.
+    ///
+    /// Fail closed: a lock held by another Oxgraft process is waited for (up
+    /// to [`LOCK_WAIT`]) and never cleared. Where the lock can't be taken
+    /// (no file locks on the platform or file system), `work` runs as
+    /// before and no git lock file is ever removed, since a live git may
+    /// own it.
+    fn locked<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let path = self.git_dir.join(REPO_LOCK);
+        let start = std::time::Instant::now();
+        #[cfg(test)]
+        let wait = tests::LOCK_WAIT_FOR.with(std::cell::Cell::get).unwrap_or(LOCK_WAIT);
+        #[cfg(not(test))]
+        let wait = LOCK_WAIT;
+        let lock = loop {
+            match try_lock_file(&path) {
+                Ok(Some(file)) => break Some(file),
+                Ok(None) if start.elapsed() < wait => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Ok(None) => {
+                    return Err(format!(
+                        "another oxgraft has been taking or restoring a checkpoint of this workspace for over {} s",
+                        wait.as_secs()
+                    ));
+                }
+                // No file lock here: go on as before, never clearing a git lock file.
+                Err(_) => break None,
+            }
+        };
+        let held = lock.is_some();
+        if held {
+            self.clear_stale_git_locks();
+        }
+        let out = work();
+        if held && out.is_err() {
+            self.clear_stale_git_locks();
+        }
+        drop(lock); // releases the lock, after any git it ran has been reaped
+        out
+    }
+
+    /// Remove the lock files git leaves in the checkpoint repository when it
+    /// is killed: `*.lock` at the top of the git dir (`index.lock`,
+    /// `HEAD.lock`, `config.lock`, the restore index's) and anywhere below
+    /// `refs/`. Only regular files; a symlink is never followed. Call only
+    /// while holding the repository lock ([`Self::locked`]).
+    fn clear_stale_git_locks(&self) {
+        fn sweep(dir: &Path, deep: bool) {
+            let Ok(entries) = std::fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else { continue };
+                let path = entry.path();
+                if kind.is_dir() && deep {
+                    sweep(&path, true);
+                } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(".lock") {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        sweep(&self.git_dir, false);
+        sweep(&self.git_dir.join("refs"), true);
     }
 
     /// Run git with `input` (if any) on its stdin.
@@ -371,6 +458,8 @@ impl Checkpoints {
         // (a tarball can carry one) would block it, and the session, for good.
         let command = args.first().copied().unwrap_or("");
         let timeout = if matches!(command, "ls-files" | "check-ignore") { LIST_TIMEOUT } else { TIMEOUT };
+        #[cfg(test)]
+        let timeout = tests::GIT_TIMEOUT.with(std::cell::Cell::get).unwrap_or(timeout);
         match crate::git::output_with_input(&mut cmd, input, timeout) {
             Ok(out) => Ok(out),
             Err(crate::git::RunError::Spawn(e)) => Err(format!("git is not available: {e}")),
@@ -384,6 +473,11 @@ impl Checkpoints {
     /// Record the current state of the workspace. Returns the commit id; if nothing
     /// changed since the last checkpoint, returns that checkpoint's id.
     pub fn snapshot(&self, message: &str) -> Result<String, String> {
+        self.locked(|| self.snapshot_locked(message))
+    }
+
+    /// [`Self::snapshot`], with the repository lock already held.
+    fn snapshot_locked(&self, message: &str) -> Result<String, String> {
         // `git add` treats a directory with its own `.git` as an embedded repo: it
         // fails on one with no commit yet and records only a commit id for one
         // with commits, so edits inside were never captured. Such directories
@@ -412,8 +506,12 @@ impl Checkpoints {
     /// ones) are left alone, and so are nested repositories the checkpoint
     /// holds only as a commit id (named in the result, SPEC-0004 AC64).
     pub fn restore(&self, commit: &str) -> Result<Restored, String> {
+        self.locked(|| self.restore_locked(commit))
+    }
+
+    fn restore_locked(&self, commit: &str) -> Result<Restored, String> {
         let (_, gitlinks) = self.restorable(commit)?;
-        let safety = self.snapshot("before restore")?;
+        let safety = self.snapshot_locked("before restore")?;
         let target =
             if gitlinks.is_empty() { commit.to_string() } else { self.keep_nested(commit, &safety, &gitlinks)? };
         self.git(&["reset", "-q", "--hard", &target])?;
@@ -484,6 +582,15 @@ impl Checkpoints {
         number: usize,
         force: bool,
     ) -> Result<AgentRestore, String> {
+        self.locked(|| self.restore_agent_changes_locked(records, number, force))
+    }
+
+    fn restore_agent_changes_locked(
+        &self,
+        records: &mut Vec<crate::session::CheckpointRecord>,
+        number: usize,
+        force: bool,
+    ) -> Result<AgentRestore, String> {
         let target = records.get(number).ok_or_else(|| format!("no checkpoint {number}"))?.commit.clone();
         let (in_target, mut gitlinks) = self.restorable(&target)?;
         let (mut agent, mut others) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
@@ -519,7 +626,7 @@ impl Checkpoints {
         }
         gitlinks.sort();
         gitlinks.dedup();
-        let safety = self.snapshot("before restore")?;
+        let safety = self.snapshot_locked("before restore")?;
         let last = &records.last().ok_or("no checkpoints")?.commit;
         others.extend(self.changed_files(last, &safety)?);
         agent.retain(|p| !gitlinks.iter().any(|link| under(p, link)));
@@ -911,6 +1018,40 @@ impl Checkpoints {
     }
 }
 
+/// One try at Oxgraft's lock on a checkpoint repository (SPEC-0004 AC72):
+/// `Ok(Some(file))` holds it until `file` is dropped (or the process ends,
+/// however it ends), `Ok(None)` means someone else holds it, and `Err` means
+/// it can't be taken here. On Unix an exclusive `flock`; on Windows the
+/// file opened with no sharing, which no other handle can open meanwhile.
+#[cfg(unix)]
+fn try_lock_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(Some(file)),
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn try_lock_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_lock_file(_: &Path) -> std::io::Result<Option<std::fs::File>> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(unix)]
 fn executable(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -939,6 +1080,12 @@ mod tests {
         pub(super) static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// A git argument (say a subcommand) whose commands fail on this thread.
         pub(super) static FAIL_GIT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+        /// A timeout for every git command on this thread, in place of the real ones.
+        pub(super) static GIT_TIMEOUT: std::cell::Cell<Option<std::time::Duration>> =
+            const { std::cell::Cell::new(None) };
+        /// How long a snapshot on this thread waits for the repository lock.
+        pub(super) static LOCK_WAIT_FOR: std::cell::Cell<Option<std::time::Duration>> =
+            const { std::cell::Cell::new(None) };
     }
 
     fn git_available() -> bool {
@@ -1938,5 +2085,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(&git_dir);
         assert_eq!(failed.unwrap(), ["vendor/lib/.gitignore", "vendor/lib/a", "vendor/lib/b"]);
         assert_eq!(next.unwrap(), ["vendor/lib/.gitignore", "vendor/lib/b"]);
+    }
+
+    /// Git lock files as a killed git leaves them, in `git_dir`.
+    fn plant_git_locks(git_dir: &Path) -> Vec<PathBuf> {
+        std::fs::create_dir_all(git_dir.join("refs/heads/feature")).unwrap();
+        let locks = ["index.lock", "HEAD.lock", "refs/heads/master.lock", "refs/heads/feature/x.lock"];
+        locks
+            .iter()
+            .map(|l| {
+                let path = git_dir.join(l);
+                std::fs::write(&path, "").unwrap();
+                path
+            })
+            .collect()
+    }
+
+    // SPEC-0004 AC72 (GRAFT-0210): git lock files a killed git left in the
+    // checkpoint repository no longer break every later snapshot and
+    // restore, in this run or the next.
+    #[test]
+    fn stale_git_locks_are_cleared_and_checkpoints_recover() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir) = (fresh("stale-lock"), fresh("stale-lock-git"));
+        std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let base = cp.snapshot("t0").unwrap();
+        let locks = plant_git_locks(&git_dir);
+        std::fs::write(ws.join("a.txt"), "two\n").unwrap();
+        let after = cp.snapshot("t1");
+        let left: Vec<_> = locks.iter().filter(|l| l.exists()).collect();
+        // The next run: a new handle on the same repository.
+        plant_git_locks(&git_dir);
+        let next = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let restored = next.restore(&base).map(|_| std::fs::read_to_string(ws.join("a.txt")).unwrap());
+        plant_git_locks(&git_dir);
+        let records =
+            &mut vec![crate::session::CheckpointRecord { label: "start".into(), commit: base, touched: None }];
+        let agent = next.restore_agent_changes(records, 0, false);
+        let own_lock = git_dir.join(REPO_LOCK).is_file();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert!(after.is_ok(), "{after:?}");
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(restored.unwrap(), "one\n");
+        assert!(agent.is_ok(), "{agent:?}");
+        assert!(own_lock, "Oxgraft's own lock file is kept");
+    }
+
+    // SPEC-0004 AC72: while another Oxgraft holds the repository (a second
+    // session in the same workspace), its git's lock is never removed: the
+    // snapshot waits, and fails if the other does not finish in time.
+    #[test]
+    fn a_git_lock_held_by_another_oxgraft_is_never_cleared() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir) = (fresh("live-lock"), fresh("live-lock-git"));
+        std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        cp.snapshot("t0").unwrap();
+        // The other process: holds the repository lock, its git holds index.lock.
+        let other = try_lock_file(&git_dir.join(REPO_LOCK)).unwrap().expect("free");
+        std::fs::write(git_dir.join("index.lock"), "").unwrap();
+        std::fs::write(ws.join("a.txt"), "two\n").unwrap();
+        LOCK_WAIT_FOR.with(|w| w.set(Some(std::time::Duration::from_millis(300))));
+        let busy = cp.snapshot("t1");
+        let kept = git_dir.join("index.lock").exists();
+        // It finishes (its git removed its lock) while this one waits.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            drop(other);
+        });
+        std::fs::remove_file(git_dir.join("index.lock")).unwrap();
+        LOCK_WAIT_FOR.with(|w| w.set(Some(std::time::Duration::from_secs(30))));
+        let waited = cp.snapshot("t1");
+        LOCK_WAIT_FOR.with(|w| w.set(None));
+        release.join().unwrap();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        let err = busy.unwrap_err();
+        assert!(err.contains("another oxgraft"), "{err}");
+        assert!(kept, "a lock a live git may hold is never removed");
+        assert!(waited.is_ok(), "{waited:?}");
+    }
+
+    // SPEC-0004 AC72: a git killed at its timeout (AC57) leaves `index.lock`
+    // behind; it is removed as soon as the failed command returns, so the
+    // next snapshot works.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_killed_at_its_timeout_leaves_no_lock() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir) = (fresh("killed"), fresh("killed-git"));
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        cp.snapshot("t0").unwrap();
+        // `git add` takes the index lock, then blocks on the pipe until killed.
+        assert!(Command::new("mkfifo").arg(ws.join("sub/.gitignore")).status().unwrap().success());
+        GIT_TIMEOUT.with(|t| t.set(Some(std::time::Duration::from_millis(500))));
+        let killed = cp.locked(|| cp.git(&["add", "-A", "--", "."]));
+        GIT_TIMEOUT.with(|t| t.set(None));
+        let left = git_dir.join("index.lock").exists();
+        std::fs::remove_file(ws.join("sub/.gitignore")).unwrap();
+        let next = cp.snapshot("t1");
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert!(killed.unwrap_err().contains("took longer"));
+        assert!(!left, "the killed git's index.lock is removed");
+        assert!(next.is_ok(), "{next:?}");
     }
 }
