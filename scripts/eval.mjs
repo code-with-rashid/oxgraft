@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TASKS_DIR = join(ROOT, "evals", "tasks");
@@ -255,7 +255,7 @@ function runOne(task, profile, profilePath, rep, opts, root) {
     git(ws, env, ["add", "-A"]);
     git(ws, env, ["commit", "-q", "--no-gpg-sign", "-m", "task setup"]);
   }
-  const model = opts.model === "mock" ? `mock:${task.mock}` : opts.model;
+  const model = opts.model === "mock" ? `mock:${mockFor(task, profile)}` : opts.model;
   const args = ["run", "--json", "--yes", "--profile", profilePath, "--model", model, "--max-turns", String(task.meta.max_turns)];
   const started = process.hrtime.bigint();
   const res = spawnSync(opts.bin, args, {
@@ -423,14 +423,15 @@ function main() {
   report.tasks = runnable.map((t) => t.id);
   const root = mkdtempSync(join(tmpdir(), "oxgraft-eval-"));
   const mockOnlyFor = (task, profile) =>
-    opts.model === "mock" && task.meta.mock_profiles && !task.meta.mock_profiles.includes(profile);
+    opts.model === "mock" && task.meta.mock_profiles && !task.meta.mock_profiles.includes(profile) &&
+    mockFor(task, profile) === task.mock;
   // A profile with a `tools` allowlist (GRAFT-0199) can't replay a mock that
   // calls other tools: skipped, like a mock written for another edit format.
   const allowlists = new Map(profiles.map(([p, path]) => [p, profileTools(path)]));
   const mockMissing = (task, profile) => {
     const allowed = allowlists.get(profile);
     if (opts.model !== "mock" || !allowed) return [];
-    return [...mockTools(task)].filter((t) => !allowed.includes(t));
+    return [...mockTools(task, profile)].filter((t) => !allowed.includes(t));
   };
   const skips = (t, p) => mockOnlyFor(t, p) || mockMissing(t, p).length > 0;
   const total = runnable.reduce((a, t) => a + profiles.filter(([p]) => !skips(t, p)).length, 0) * opts.repeat;
@@ -487,20 +488,57 @@ function main() {
   return 0;
 }
 
-/** A profile's `tools = [...]` allowlist (one line, as in profiles/), or null. */
+/** A profile's `tools = [...]` allowlist, or null. */
 function profileTools(path) {
-  const m = /^tools\s*=\s*(\[.*\])\s*$/m.exec(readFileSync(path, "utf8"));
-  if (!m) return null;
-  try {
-    return JSON.parse(m[1]);
-  } catch {
-    throw new UsageError(`${path}: write \`tools\` on one line as ["a", "b"]`);
-  }
+  return profileToolsFrom(readFileSync(path, "utf8"), path);
 }
 
-/** The tool names a task's mock.json calls. */
-function mockTools(task) {
-  const script = JSON.parse(readFileSync(task.mock, "utf8"));
+/**
+ * The top-level `tools = [...]` key of a profile's TOML text (one line, as in
+ * profiles/), or null. Lines inside a multi-line string (a `system_prompt`)
+ * or a table are not top-level keys (GRAFT-0199 review fix).
+ */
+export function profileToolsFrom(text, where) {
+  let open = null; // the delimiter of the multi-line string being read
+  for (const line of text.split(/\r?\n/)) {
+    if (open) {
+      if (line.includes(open)) open = null;
+      continue;
+    }
+    const key = line.trim();
+    if (key.startsWith("[")) return null; // a table: no more top-level keys
+    const delim = ['"""', "'''"].find((d) => line.includes(d));
+    if (delim && line.split(delim).length === 2) {
+      open = delim;
+      continue;
+    }
+    const m = /^tools\s*=\s*(.*)$/.exec(key);
+    if (!m) continue;
+    try {
+      const tools = JSON.parse(m[1]);
+      if (Array.isArray(tools)) return tools;
+    } catch {
+      // reported below
+    }
+    throw new UsageError(`${where}: write \`tools\` on one line as ["a", "b"]`);
+  }
+  return null;
+}
+
+/**
+ * The mock script a profile replays for a task: `mock.<profile>.json` when
+ * the task has one (e.g. a bash-only solution for `minimal`), else
+ * `mock.json`, so a profile with its own script doesn't change what the
+ * others cover (GRAFT-0199 review fix).
+ */
+export function mockFor(task, profile) {
+  const own = join(task.dir, `mock.${profile}.json`);
+  return existsSync(own) ? own : task.mock;
+}
+
+/** The tool names a profile's mock script for a task calls. */
+function mockTools(task, profile) {
+  const script = JSON.parse(readFileSync(mockFor(task, profile), "utf8"));
   return new Set(script.turns.flatMap((t) => (t.tool_calls ?? []).map((c) => c.name)));
 }
 
@@ -517,7 +555,7 @@ function checkPassesUntouched(task, root) {
 /** The mock runs are scripted: the runner must see exactly what the script does. */
 function smokeAssertions(task, run) {
   const where = `${task.id} / ${run.profile}`;
-  const script = JSON.parse(readFileSync(task.mock, "utf8"));
+  const script = JSON.parse(readFileSync(mockFor(task, run.profile), "utf8"));
   const calls = script.turns.reduce((a, t) => a + (t.tool_calls?.length ?? 0), 0);
   const problems = [];
   if (!run.pass) problems.push(`${where}: check failed: ${run.check_output || run.stderr}`);
@@ -530,10 +568,12 @@ function smokeAssertions(task, run) {
   return problems;
 }
 
-try {
-  process.exitCode = main();
-} catch (e) {
-  if (!(e instanceof UsageError)) throw e;
-  console.error(`eval: ${e.message}`);
-  process.exitCode = 2;
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    process.exitCode = main();
+  } catch (e) {
+    if (!(e instanceof UsageError)) throw e;
+    console.error(`eval: ${e.message}`);
+    process.exitCode = 2;
+  }
 }

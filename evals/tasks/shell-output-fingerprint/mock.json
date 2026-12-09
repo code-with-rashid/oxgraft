@@ -1,6 +1,6 @@
 {"turns": [
-  {"tool_calls": [{"name": "bash", "input": {"command": "sh fingerprint.sh"}}, {"name": "bash", "input": {"command": "cat RELEASE.md"}}]},
+  {"tool_calls": [{"name": "bash", "input": {"command": "sh fingerprint.sh"}}, {"name": "read", "input": {"path": "RELEASE.md"}}]},
   {"tool_calls": [{"name": "bash", "input": {"command": "fp=$(sh fingerprint.sh) && sed \"s/FINGERPRINT_HERE/$fp/\" RELEASE.md > RELEASE.md.new && mv RELEASE.md.new RELEASE.md"}}]},
-  {"tool_calls": [{"name": "bash", "input": {"command": "cat RELEASE.md"}}]},
+  {"tool_calls": [{"name": "read", "input": {"path": "RELEASE.md"}}]},
   {"text": "RELEASE.md now carries the fingerprint printed by fingerprint.sh."}
 ]}

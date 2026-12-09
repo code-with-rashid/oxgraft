@@ -72,6 +72,7 @@ Each task is a directory in `evals/tasks/`:
 | `check` | POSIX `sh` script run in the workspace afterwards; exit 0 = pass. `EVAL_TASK_DIR` points at the task, so it can compare against `setup/` |
 | `meta.toml` | `title`, `tags`, `timeout_secs`, `max_turns` (flat keys only); optional `mock_profiles = ["hashline"]` when `mock.json` is written in one profile's edit format, so mock runs use only those profiles (real-model runs use all) |
 | `mock.json` | optional `mock:` script that solves the task, for the smoke test |
+| `mock.<profile>.json` | optional: the script that profile replays instead of `mock.json` (e.g. `mock.minimal.json`, a bash-only solution for the `minimal` profile's tool allowlist), so the other profiles keep their coverage; it also runs where `mock_profiles` leaves that profile out |
 
 | Task | Tags | What it exercises |
 |---|---|---|

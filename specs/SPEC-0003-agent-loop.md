@@ -566,3 +566,9 @@ trips. Every step is an event on the protocol stream.
   again at its next turn with the current ones, with a warning that the
   prompt cache starts over once. A session resumed under the same base
   keeps its pinned prompt.
+- **AC154** (review fix 439, amends AC150) The eval runner reads a
+  profile's `tools` only as a top-level key (not a line inside a multi-line
+  `system_prompt` or a table); a `tools` list not written on one line is a
+  usage error. A task may carry `mock.<profile>.json`, which that profile
+  replays instead of `mock.json`, so a profile's own script never changes
+  what the other profiles cover.

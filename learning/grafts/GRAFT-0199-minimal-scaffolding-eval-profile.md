@@ -138,3 +138,15 @@ instructions, and a pin made before review fix 437 may lack the
 `<untrusted>` rule. The prompt is pinned again at the next turn, with a
 warning that the prompt cache starts over once; the same base keeps its pin
 (SPEC-0003 AC153). Test: `a_pinned_prompt_follows_the_profiles_base_on_resume`.
+
+## Review fix (iteration 439)
+
+`scripts/eval.mjs` found a profile's allowlist with a line regex that also
+matched `tools = [...]` inside a multi-line `system_prompt`, and the
+`shell-output-fingerprint` mock had been rewritten to bash-only for
+`minimal`, which took `read` out of the default profiles' smoke coverage.
+The runner now reads `tools` only as a top-level key (and rejects a list
+not on one line), and a task may carry `mock.<profile>.json`:
+`mock.json` is back to the original script and `minimal` replays
+`mock.minimal.json` (SPEC-0003 AC154). Tests: `scripts/eval.test.mjs`
+(run by `pnpm check:repo`) and the smoke run.
