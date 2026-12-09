@@ -162,7 +162,9 @@ fn commit_a_staged_submodule_bump() {
     git(&up, &["add", "."]);
     git(&up, &["commit", "-q", "-m", "v1"]);
     git(&ws.0, &["init", "-q"]);
-    git(&ws.0, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", up.to_str().unwrap(), "vendor/lib"]);
+    // git can't clone from a Windows verbatim path (`\\?\C:\...`); give it a plain one.
+    let up_url = up.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/");
+    git(&ws.0, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &up_url, "vendor/lib"]);
     std::fs::write(ws.0.join("a.txt"), "a\n").unwrap();
     git(&ws.0, &["add", "a.txt"]);
     git(&ws.0, &["commit", "-q", "-m", "init"]);
