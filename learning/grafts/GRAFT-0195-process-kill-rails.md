@@ -268,3 +268,14 @@ way (the six reproducers and two fuzz lines with a `>(`), no panics, none
 slow; against eafa1d0 the only rail-to-allowed changes are 507's intended
 ones and its `ls` parity (SPEC-0006 AC250). Test:
 `loop_headers_and_size_tools_with_outside_globs_are_no_signallers`.
+
+Review fix (iteration 513, review 513 older gap): past the walk's nesting
+limit (six levels of substitutions or `sh -c`/`eval` scripts) the fallback
+checked destructive verbs only, so `echo $(echo $(echo $(echo $(echo
+$(echo $(kill -9 -1))))))` and `/bin/kill`, `pkill` or a loop there were
+allowed. Any text past the limit is now a rail ("nests commands deeper than
+can be inspected"). On 54 140 corpus and fuzz commands (r59, r60, r61) no
+verdict went from rail to allowed; 108 went the other way, all deep-nesting
+reproducers or pathological fuzz (`$($($(…`, `{{{{…`, repeated `@(a|b)`),
+no panics, none slow (SPEC-0006 AC256). Test:
+`nesting_past_the_limit_is_a_rail`.

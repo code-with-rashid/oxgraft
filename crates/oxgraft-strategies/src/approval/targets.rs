@@ -65,6 +65,8 @@ const OVERWRITES: &str =
 const PERMISSIONS: &str = "it changes permissions or owners recursively outside the workspace or across all of it";
 const CLEAN_IGNORED: &str = "it deletes ignored files too (`git clean -x`), such as local settings and secrets";
 const UNINSPECTABLE: &str = "it deletes or overwrites files and can't be inspected";
+const TOO_DEEP: &str =
+    "it nests commands (substitutions, `sh -c`, `eval`) deeper than can be inspected, so what it runs is unknown";
 const TOO_LARGE: &str = "it expands to more text than can be inspected (variables, brace lists or printed text)";
 const ALIAS: &str = "it defines an alias, which changes what later commands run in ways that can't be inspected";
 const RUNS: &str = "it runs a command named in an option (a preprocessor or pager), which can't be inspected";
@@ -1861,8 +1863,12 @@ fn under_root<'v>(value: &'v str, pattern: &'v str, roots: &[String]) -> Option<
 /// the workspace, `CDPATH` set), which the caller carries on when `command`
 /// runs in the same shell (review fix 382).
 fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option<&'static str> {
+    // Past the depth limit nothing is read, so nothing is known about what
+    // runs: a rail whatever the text names (review fix, iteration 513: the
+    // old fallback checked destructive verbs only, so `kill -9 -1` six
+    // substitutions deep was allowed).
     if depth > 5 {
-        return mentions_verb(command).then_some(UNINSPECTABLE);
+        return Some(TOO_DEEP);
     }
     // A script run by `sh -c`, `eval`, `timeout` … is a line of its own: a
     // finder piped or captured there feeds its `kill` (`sh -c 'pgrep node |
@@ -5291,6 +5297,40 @@ mod tests {
         ]);
         // SPEC-0006 AC250: inert substitutions keep the loop allowed.
         assert_not_rails(&["for f in /tmp/*; do echo $(basename $f); done", "x=$(for f in /tmp/*; do echo $f; done)"]);
+    }
+
+    // Review fix (iteration 513), SPEC-0006 AC256: past the nesting the
+    // walk reads, a line is a rail whatever it names; before, only a
+    // destructive verb there was, so a signaller six levels deep ran.
+    #[test]
+    fn nesting_past_the_limit_is_a_rail() {
+        let nest = |n: usize, body: &str| format!("{}{body}{}", "echo $(".repeat(n), ")".repeat(n));
+        for body in
+            ["kill -9 -1", "/bin/kill -9 -1", "pkill node", "killall node", "for f in /bin/k*; do $f -9 -1; done"]
+        {
+            for n in 1..=8 {
+                assert!(in_ws(&nest(n, body)).is_some(), "{} should be a rail", nest(n, body));
+            }
+        }
+        assert_eq!(in_ws(&nest(6, "date")), Some(TOO_DEEP));
+        assert_eq!(in_ws(&nest(6, "kill -9 -1")), Some(TOO_DEEP));
+        // Six `sh -c` levels count the same way.
+        let mut cmd = "kill -9 -1".to_string();
+        for _ in 0..7 {
+            cmd = format!("sh -c {}", shell_quote(&cmd));
+        }
+        assert!(in_ws(&cmd).is_some(), "{cmd} should be a rail");
+        // Everyday nesting stays allowed.
+        assert_not_rails(&[
+            "echo $(date)",
+            "cd \"$(git rev-parse --show-toplevel)\" && ls",
+            "echo $(basename $(dirname $(pwd)))",
+            "x=$(echo $(echo $(echo $(echo $(echo hi)))))",
+        ]);
+    }
+
+    fn shell_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
 
     // Review fix 467, SPEC-0006 AC222: a glob that may name a judged program

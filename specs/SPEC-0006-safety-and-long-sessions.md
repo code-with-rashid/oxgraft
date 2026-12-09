@@ -1358,3 +1358,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   = "none"` the rails don't learn the scratchpad, so a delete there
   (`rm -r <scratchpad>/h/Documents`, where `h` may be a link planted by an
   earlier call) asks like any path outside the workspace.
+- **AC256** (GRAFT-0195, GRAFT-0042, review fix, iteration 513) A line
+  nested deeper than the rails read (more than five levels of command or
+  process substitution, `sh -c`, `eval` and similar runners together) is a
+  rail whatever it names: `echo $(echo $(echo $(echo $(echo $(echo $(kill
+  -9 -1))))))` asks, as does a deep `date`. Before, only a destructive
+  verb past the limit was, so a signaller there ran.
