@@ -1100,3 +1100,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   /home/me`, `uv run /usr/bin/pkil? node` and `X='/bin/r[m]'; uv run $X -r
   /home/me` are rails; `uv run python "$SCRIPT" ~/data`, `scp "$FILE"
   ~/backup/` and `npx eslint src/*.ts` are not.
+- **AC223** (review fix 468, amends AC169 and AC204) Text anywhere on the
+  line, quoted or not, that holds a command substitution (`$(` or a
+  backquote) in an array subscript (a `[` right after a name character,
+  up to its `]`), or `[$(`, is a rail: bash's arithmetic (`test -v`,
+  `[[ … -eq … ]]`, `$((X))` of such a value) runs it. A line that assigns
+  in arithmetic (`$((X=-1))`, `((i--))`, `let`) and names a program that
+  sends signals is a rail too. `test -v 'a[$(touch p)]'`,
+  `X='a[$(touch p)]'; echo $((X))` and `echo $((X=-1)); kill $X` are
+  rails; `[ -n "$(git status --porcelain)" ]` and `arr[0]=$(date)` are not.

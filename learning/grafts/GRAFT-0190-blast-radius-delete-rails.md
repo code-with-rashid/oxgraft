@@ -539,3 +539,14 @@ when it runs, judged like `${RM:-rm}` (SPEC-0006 AC222). Taking the first
 word after any runner's name instead made `scp "$FILE" ~/backup/` a rail,
 so only run verbs count there. Test:
 `globs_and_expansions_where_a_runner_expects_its_program_are_judged`.
+
+## Review fix (iteration 468)
+
+Bash's arithmetic runs a command substitution in an array subscript even
+from quoted text or a variable's value: `test -v 'a[$(touch p)]'`,
+`[[ 'a[$(touch p)]' -eq 1 ]]` and `X='a[$(touch p)]'; echo $((X))` ran
+`touch p` (or `rm -r ~`) unseen. Any text on the line with `$(` or a
+backquote inside a subscript (`name[…]`), or `[$(`, is now a rail; and,
+for the minor case `echo $((X=-1)); kill $X`, a line that assigns in
+arithmetic and names a signal sender is one too (SPEC-0006 AC223). Test:
+`substitutions_in_array_subscripts_are_rails`.

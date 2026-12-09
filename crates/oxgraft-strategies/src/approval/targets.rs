@@ -67,6 +67,7 @@ const CLEAN_IGNORED: &str = "it deletes ignored files too (`git clean -x`), such
 const UNINSPECTABLE: &str = "it deletes or overwrites files and can't be inspected";
 const TOO_LARGE: &str = "it expands to more text than can be inspected (variables, brace lists or printed text)";
 const ALIAS: &str = "it defines an alias, which changes what later commands run in ways that can't be inspected";
+const SUBSCRIPT: &str = "it hides a command in an array subscript, which arithmetic runs where it can't be inspected";
 const SPLIT: &str =
     "it changes how words are split (`IFS`) and expands variables unquoted, so its commands can't be inspected";
 
@@ -136,8 +137,58 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
     if vars.finds && signals::mentions_sender(command) {
         return Some(signals::SIGNALS);
     }
+    // `test -v 'a[$(rm -r ~)]'`, `X='a[$(…)]'; echo $((X))`: arithmetic runs
+    // a substitution in an array subscript, even in quoted text or a value
+    // (review fix 468).
+    if subscript_runs_code(command) {
+        return Some(SUBSCRIPT);
+    }
+    // `echo $((X=-1)); kill $X`, `let X=-1; kill $X`: a value arithmetic
+    // sets isn't followed, so a signal on the same line may get it (review
+    // fix 468).
+    if arithmetic_assigns(command) && signals::mentions_sender(command) {
+        return Some(signals::SIGNALS);
+    }
     let budget = std::cell::Cell::new(MAX_GENERATED);
     walk(command, &mut Cx { roots, budget: Some(&budget), ..Cx::default() }, &mut vars, 0)
+}
+
+/// Whether `command` has, anywhere in its text (quoted or not), an array
+/// subscript (`[` right after a name character) holding a command
+/// substitution (`$(` or a backquote) before its `]`, or `[$(`: bash's
+/// arithmetic (`test -v`, `[[ … -eq … ]]`, `$((X))` of such a value) runs it
+/// (review fix 468).
+fn subscript_runs_code(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    bytes.iter().enumerate().any(|(at, &b)| {
+        if b != b'[' {
+            return false;
+        }
+        let after = &command[at + 1..];
+        let inside = &after[..after.find(']').unwrap_or(after.len())];
+        let subscript = at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        after.starts_with("$(") || (subscript && (inside.contains("$(") || inside.contains('`')))
+    })
+}
+
+/// Whether `command` assigns in arithmetic (`$((X=-1))`, `((i++))`,
+/// `let X=1`), which the walk doesn't follow (review fix 468).
+fn arithmetic_assigns(command: &str) -> bool {
+    let assigns = |text: &str| {
+        let b = text.as_bytes();
+        text.contains("++")
+            || text.contains("--")
+            || b.iter().enumerate().any(|(k, &c)| {
+                c == b'='
+                    && b.get(k + 1) != Some(&b'=')
+                    && !(k > 0 && matches!(b[k - 1], b'=' | b'!' | b'<' | b'>') && !(k > 1 && b[k - 2] == b[k - 1]))
+            })
+    };
+    let arithmetic = command.match_indices("((").any(|(at, _)| {
+        let rest = &command[at + 2..];
+        assigns(&rest[..rest.find("))").unwrap_or(rest.len())])
+    });
+    arithmetic || command.split(|c: char| c.is_whitespace() || ";&|(){}".contains(c)).any(|w| w == "let")
 }
 
 /// Whether a word of `command` that holds text (quoted, an assignment, a
@@ -4556,5 +4607,30 @@ mod tests {
         assert!(!glob_matches(b"r[m", b"rm") && glob_matches(b"r[m", b"r[m") && !glob_matches(b"py*", b"rm"));
         let long = "*".repeat(3000) + "x";
         assert!(!glob_matches(long.as_bytes(), b"rm"));
+    }
+
+    // Review fix 468, SPEC-0006 AC223: a substitution in an array subscript
+    // anywhere in the text is a rail (arithmetic runs it), and so is a
+    // signal on a line that assigns in arithmetic.
+    #[test]
+    fn substitutions_in_array_subscripts_are_rails() {
+        assert_rails(&[
+            "test -v 'a[$(rm -r /home/me)]'",
+            "[[ 'a[$(touch p)]' -eq 1 ]]",
+            "X='a[$(rm -r /home/me)]'; echo $((X))",
+            "test -v 'a[`touch p`]'",
+            "echo $(( [$(touch p)] ))",
+            "echo $((X=-1)); kill $X",
+            "((X-=2)); kill $X",
+            "let X=-1; kill $X",
+        ]);
+        assert_not_rails(&[
+            "[ -n \"$(git status --porcelain)\" ] && echo dirty",
+            "[[ -n $(ls) ]] && echo some",
+            "arr[0]=$(date); echo \"${arr[0]}\"",
+            "echo $((1 + 2)); kill %1",
+            "for ((i = 0; i < 3; i++)); do echo $i; done",
+            "if (( x == 1 )); then kill %1; fi",
+        ]);
     }
 }
