@@ -557,3 +557,10 @@ provider-neutral conversation model and a small `Provider` trait.
   `model_context_window_exceeded` (the context window, not `max_tokens`,
   cut it off) has the stop reason `max_tokens`: core refuses its tool calls
   and asks for a continuation, as for any cut-off reply.
+- **AC132** (review fix, iteration 615, amends AC4) An OpenAI-compatible
+  reply (blocking or streamed) with `finish_reason` `length` has the stop
+  reason `max_tokens`, and one with `content_filter` the stop reason
+  `refusal`, even when it carries tool calls; with any other finish reason,
+  tool calls make it tool use. So core runs no call of a cut-off reply
+  (they are refused as possibly incomplete) and does not re-ask the model
+  about a cut-off call as malformed.

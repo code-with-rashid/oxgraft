@@ -285,12 +285,15 @@ pub fn parse_response(provider: &str, v: &Value) -> Result<Completion, ProviderE
             "the stream ended with finish_reason \"error\"",
         ));
     }
+    // A cut-off or filtered reply stays one even with tool calls: core must
+    // not run the calls of a reply the output limit cut (SPEC-0001 AC132).
+    // Other reasons with calls (some servers say `stop`) are tool use.
     let stop = match finish {
+        Some("length") => StopReason::MaxTokens,
+        Some("content_filter") => StopReason::Refusal,
         _ if has_calls => StopReason::ToolUse,
         Some("stop") | None => StopReason::EndTurn,
         Some("tool_calls") | Some("function_call") => StopReason::ToolUse,
-        Some("length") => StopReason::MaxTokens,
-        Some("content_filter") => StopReason::Refusal,
         Some(other) => StopReason::Other(other.to_string()),
     };
     let n = |p: &str| v.pointer(p).and_then(Value::as_u64).unwrap_or(0);
@@ -738,5 +741,26 @@ mod tests {
             "usage": {"prompt_tokens": 10, "completion_tokens": 25, "total_tokens": 35,
                       "completion_tokens_details": {"reasoning_tokens": 20}}});
         assert_eq!(parse_response("p", &included).unwrap().usage.output_tokens, 25);
+    }
+
+    // SPEC-0001 AC132 (review fix, iteration 615): `length` and
+    // `content_filter` win over tool calls, streamed or not; `stop` with
+    // calls is still tool use.
+    #[test]
+    fn a_cut_off_reply_with_calls_is_cut_off() {
+        let call = json!({"id": "a", "type": "function", "function": {"name": "read", "arguments": "{\"pa"}});
+        let reply = |finish: &str| json!({"choices": [{"message": {"tool_calls": [call]}, "finish_reason": finish}]});
+        assert_eq!(parse_response("p", &reply("length")).unwrap().stop, StopReason::MaxTokens);
+        assert_eq!(parse_response("p", &reply("content_filter")).unwrap().stop, StopReason::Refusal);
+        assert_eq!(parse_response("p", &reply("stop")).unwrap().stop, StopReason::ToolUse);
+        assert_eq!(parse_response("p", &reply("tool_calls")).unwrap().stop, StopReason::ToolUse);
+        let mut state = StreamState::default();
+        for c in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"pa"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+        ] {
+            state.apply("p", c, &mut |_| {}).unwrap();
+        }
+        assert_eq!(state.finish("p").unwrap().stop, StopReason::MaxTokens);
     }
 }
