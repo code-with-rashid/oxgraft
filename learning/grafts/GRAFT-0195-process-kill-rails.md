@@ -191,3 +191,13 @@ as a captured finder, and on a line that keeps a finder's output a `kill`
 of a loop or `read` variable is a kill of pids found by name (coarse: any
 such variable on the line), SPEC-0006 AC214. Test:
 `quoted_finders_and_loop_variables_fed_by_them_ask`.
+
+## Review fix (iteration 445)
+
+419 took the first word after an unknown runner that isn't an option as
+its subcommand, so an option's value read as one that takes names:
+`systemd-run --user --unit check pkill node`, `npx -p test pkill node`,
+`schroot -c test -- pkill node` and `foo --name update killall node` were
+allowed. A naming subcommand now counts only right after the runner's
+name; with options before it the runner runs a command (fail closed),
+SPEC-0006 AC215. Test: `options_before_a_naming_subcommand_run_a_command`.

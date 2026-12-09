@@ -1698,8 +1698,8 @@ const NAMING_SUBCOMMANDS: &[&str] = &[
 ];
 
 /// Whether an unknown runner may run a signaller (`pkill`, `killall` …) that
-/// follows the words `between`: always, unless the first of them that isn't
-/// an option is a subcommand that takes names (`cargo test killall`,
+/// follows the words `between`: always, unless the first of them (no option
+/// before it, review fix 445) is a subcommand that takes names (`cargo test killall`,
 /// `npm test -- pkill`, `brew install pkill`) and no run verb (`run`,
 /// `exec`, `x`, `dlx`) follows it, or the program a run verb starts is one
 /// whose words are names (`uv run pytest -k pkill`). Review fix 419: counting the words before it
@@ -1712,7 +1712,10 @@ fn runs_next(between: &[Word]) -> bool {
         // What the run verb starts decides (`npm test && npx exec pkill`
         // is not a test name).
         Some(at) => !first_word(&between[at + 1..]).is_some_and(|w| NOT_SIGNAL_RUNNERS.contains(&w.as_str())),
-        None => !first_word(between).is_some_and(|w| NAMING_SUBCOMMANDS.contains(&w.as_str())),
+        // Only right after the runner's name: an option before it may take
+        // it as its value (`npx -p test pkill`, `systemd-run --unit check
+        // pkill`), so that fails closed (review fix 445).
+        None => !between.first().is_some_and(|(v, _)| NAMING_SUBCOMMANDS.contains(&program(v).as_str())),
     }
 }
 

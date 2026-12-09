@@ -1036,3 +1036,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `pgrep node | while read p; do kill $p; done` are rails;
   `for p in 1 2; do kill $p; done` and
   `while read p; do kill $p; done < server.pids` are not.
+- **AC215** (review fix 445, amends AC205) A subcommand that takes names
+  counts only as the first word right after the command's name: an option
+  before it may take it as its value, so the command counts as running
+  what follows. `systemd-run --user --unit check pkill node`,
+  `npx -p test pkill node`, `schroot -c test -- pkill node` and
+  `foo --name update killall node` are rails; `cargo test killall`,
+  `npm test -- pkill` and `cargo build --bin pkill` are not.

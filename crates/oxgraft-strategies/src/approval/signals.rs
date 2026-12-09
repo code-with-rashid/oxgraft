@@ -515,4 +515,23 @@ mod tests {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }
     }
+
+    // Review fix 445, SPEC-0006 AC215: a subcommand that takes names counts
+    // only right after the runner's name; an option before it may take it
+    // as its value, so the runner may run the signaller.
+    #[test]
+    fn options_before_a_naming_subcommand_run_a_command() {
+        for cmd in [
+            "systemd-run --user --unit check pkill node",
+            "npx -p test pkill node",
+            "schroot -c test -- pkill node",
+            "foo --name update killall node",
+        ] {
+            assert!(signals(cmd), "{cmd} should be a rail");
+        }
+        for cmd in ["cargo test killall", "npm test -- pkill", "cargo build --bin pkill", "go test -run killall ./..."]
+        {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+    }
 }
