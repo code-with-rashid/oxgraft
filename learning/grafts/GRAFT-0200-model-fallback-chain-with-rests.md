@@ -207,3 +207,14 @@ subagent answered by the configured model sent its parent's next tool-loop
 request back to the configured model mid-loop (and the other way round).
 It is now kept per session id, bounded (SPEC-0001 AC124). Test:
 `a_subagent_does_not_move_the_parents_tool_loop`.
+
+## Review fix (iteration 435, documented, not fixed)
+
+Usage and cost after a fallback are attributed to the configured model
+(`usage_by_model`, the turn meter's `price`, the compaction window), and
+`Chain::id()`/`accepts_images` are the configured model's. The last two are
+deliberate (opaque blocks are told apart by their tag; with a text-only head
+the loop never sends images, so no fallback gets one) and now documented.
+Attributing usage to the serving model needs the provider seam to report
+which model served a completion: a seam change for a maintainer's ADR, not
+made in a review fix. Documented in SPEC-0001 AC125 and on `Chain`.

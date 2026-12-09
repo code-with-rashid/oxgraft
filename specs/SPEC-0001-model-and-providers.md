@@ -519,3 +519,11 @@ provider-neutral conversation model and a small `Provider` trait.
   previous request" is kept per conversation (the request's session id): a
   subagent's requests never move its parent's tool loop to another model,
   nor the parent's a subagent's.
+- **AC125** (review fix 435, documents a limit) The chain answers as the
+  configured model: its provider id and whether it takes images (when it
+  doesn't, images go as text or are refused as without a chain, so a
+  fallback model never gets one). The provider seam can't say which model
+  served a completion, so a fallback model's tokens are counted under the
+  configured model in `usage_by_model`, and the turn meter's cost (`price`)
+  and the compaction window stay the configured model's. Attributing them
+  to the serving model needs a seam change (an ADR), not done.

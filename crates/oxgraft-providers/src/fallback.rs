@@ -364,6 +364,12 @@ impl Chain {
     }
 }
 
+/// The chain answers as the configured model (SPEC-0001 AC125): its provider
+/// id (fallback models' opaque blocks are told apart by their tag), and
+/// whether it takes images (when it doesn't, the loop sends images as text or
+/// refuses them, and a fallback model never sees one). The seam has no way to
+/// say which model served a completion, so the loop counts usage, cost and
+/// the context window as the configured model's.
 impl Provider for Chain {
     fn id(&self) -> &str {
         self.members[0].provider.id()
