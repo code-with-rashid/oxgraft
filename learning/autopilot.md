@@ -189,7 +189,9 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-regress3 findings (692–699)
 - [x] (710–711) Sandbox gap (confirmed by the 692–699 agent): a workspace repo config `[include] path = ../shared.gitconfig` lets a sandboxed command set `core.fsmonitor`, which the user's next `git status` runs unconfined; keep config files included from inside the workspace read-only (and `includeIf` targets)
 - [ ] Independent regression review of 700–711 (hook pinning, writer hooks, internal-tool guard, config-include lookup): report review-regress4
-- [ ] Triage upstream releases: oh-my-pi v19.4.10, codewhale v0.10.5 (watcher --git 2026-12-09 20:20)
+- [x] (712–713) Triage upstream releases: oh-my-pi v19.4.10, codewhale v0.10.5 (watcher --git 2026-12-09 20:20)
+- [ ] (714–719) Small fixes and GRAFT-0213 from that triage: `bash_output` splits a multibyte character between polls; gateway `400 … read body failed` not seen as a context overflow (GRAFT-0131); type-ahead text answers an approval prompt (GRAFT-0213, trial)
+- [ ] (720–725) GRAFT-0212 (trial): sandbox denies reads of credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, workspace `.env*`); GRAFT-0211 (trial): stop processes the agent's commands left running when an interactive session ends
 - [x] Review of extension points (report review-extensions: 2 serious — a writing subagent's `verify_command` runs unsandboxed; hooks run workspace scripts the sandboxed model can rewrite, unconfined with every secret —, 3 correctness — `task` skips pre-call checks (`--deny-tool task` not enforced), `worktree apply` follows `diff.noprefix`/`diff.relative` into the wrong file, `session_end` fires per subagent —, 3 minor)
 - [x] Fix review-extensions findings (700–707)
 - [x] Fix review-sandbox 4, 7 (web_fetch; 690–691)
@@ -535,3 +537,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-09 19:50: review-extensions fixes (700–707): writer verify_command off, hook scripts pinned by SHA-256, writer hooks in the parent without secrets, task/tool_search/recall hooked and deniable, worktree patches immune to diff config, session_end once, memory notes refuse variation selectors, agent tool names mapped and fail closed, null hook decision is no decision. Maintainer questions in STATUS.md.
 - 2026-12-09 19:58: config `[include]` sandbox gap closed (710–711): included and `includeIf` config files inside writable roots are read-only (missing ones as empty placeholders), lookup fails closed; reproduced with bwrap before and after. Maintainer questions in STATUS.md.
 - 2026-12-09 20:17: CI green on Linux, macOS and Windows at abcc2cd (Windows failure in the new `session_end` hook test was a backslash path in a TOML basic string; test now uses a forward-slash literal path).
+- 2026-12-09 20:30: release triage (712–713): oh-my-pi v19.4.10 and codewhale v0.10.5 reviewed; proposed GRAFT-0211 (stop leftover processes at session end), GRAFT-0212 (sandbox hides credential stores), GRAFT-0213 (approval ignores type-ahead); found a `bash_output` UTF-8 split bug. Implementation queued (714–725).
