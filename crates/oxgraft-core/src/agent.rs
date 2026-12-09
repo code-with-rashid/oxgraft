@@ -4039,8 +4039,11 @@ impl<'a> Agent<'a> {
                         output.content = format!("{note}\n{command}\n\n{}", output.content);
                         return Err(output);
                     }
-                    // A hook's question is asked every time (GRAFT-0184).
-                    Answer::Always if hook_ask.is_none() => {
+                    // A hook's question is asked every time (GRAFT-0184), and so
+                    // are risk rails (GRAFT-0042) and memory notes (GRAFT-0170):
+                    // an "always" there is a plain yes and records nothing
+                    // (SPEC-0006 AC311).
+                    Answer::Always if hook_ask.is_none() && fresh.is_none() => {
                         state.always.extend(always_keys(always_tool, &action.resource));
                     }
                     Answer::Always => {}

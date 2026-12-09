@@ -143,7 +143,9 @@ but ignores everything that could run code or change what you agreed to:
 | named subagents in `.agents/agents/` | ignored | used |
 | `sandbox_network`, `sandbox_expansion`, `writing_subagents`, `scratchpad`, `memory`, `diagnostics_after_edit`, `[provider] fallback` | ignored | used |
 | `checkpoints = false`, `context_window`, `compact_at`, `price` | ignored | used |
-| `max_turns`, `max_tokens`, `max_session_tokens` | may only lower yours | used |
+| `max_turns`, `max_tokens`, `max_session_tokens`, `defer_mcp_tools_eager_bytes` | may only lower yours | used |
+| `verify_gate`, `stale_results_stop` | may only turn on or tighten yours | used |
+| `effort`, `thinking`, `wrap_up_on_limit`, `read_images` | may only lower or turn off yours | used |
 | saved sessions in `.oxgraft/sessions/` | resume keeps only what narrows | used |
 | `trusted_workspaces` | always ignored | always ignored |
 

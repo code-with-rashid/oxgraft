@@ -3187,7 +3187,10 @@ fn wrap_up_on_limit_answers_but_the_run_stays_stopped() {
     assert!(wrap_ups(&out).is_empty());
     assert!(!String::from_utf8_lossy(&out.stdout).contains(wrap));
 
-    std::fs::write(ws.0.join(".oxgraft/config.toml"), "wrap_up_on_limit = true\n").unwrap();
+    // The user's setting: an untrusted workspace may only turn it off (SPEC-0004 AC78).
+    let user_dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("config.toml"), "wrap_up_on_limit = true\n").unwrap();
     let model = script();
     let out = ws.oxgraft(&["run", "--json", "--yes", "--max-turns", "1", "--model", &model, "look"]);
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));

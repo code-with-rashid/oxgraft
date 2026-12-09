@@ -890,7 +890,7 @@ fn dispatch(cli: Cli) -> CliResult {
             let ws = workspace(&common)?;
             let session = load_session(&ws, id.as_deref().unwrap_or("last"))?;
             if session.changed_files.is_empty() {
-                println!("session {} changed no files", session.id);
+                println!("session {} changed no files", render::escape_for_display(&session.id));
             }
             // SPEC-0004 AC50: refused as a whole if any record leaves the workspace.
             for line in session.undo(&ws).map_err(|e| (EXIT_ERROR, e))? {
@@ -921,7 +921,15 @@ fn dispatch(cli: Cli) -> CliResult {
         Some(Command::Diff { id }) => {
             let ws = workspace(&common)?;
             let session = load_session(&ws, id.as_deref().unwrap_or("last"))?;
-            print!("{}", session_diff(&ws, &session).map_err(|e| (EXIT_ERROR, e))?);
+            let patch = session_diff(&ws, &session).map_err(|e| (EXIT_ERROR, e))?;
+            // The patch quotes repository files: on a terminal each line is
+            // escaped, as chat `/diff` shows it; piped, it is the patch as is
+            // (SPEC-0004 AC79).
+            if std::io::stdout().is_terminal() {
+                patch.lines().for_each(|l| println!("{}", printable(l)));
+            } else {
+                print!("{patch}");
+            }
             Ok(0)
         }
         Some(Command::Stats { json }) => {
@@ -940,7 +948,9 @@ fn dispatch(cli: Cli) -> CliResult {
                 println!("no sessions in {}", ws.display());
             }
             println!("{:<36} {:>8} {:>14} {:>14}", "MODEL", "SESSIONS", "INPUT TOKENS", "OUTPUT TOKENS");
+            // Model names come from session files (SPEC-0004 AC79).
             for (model, (sessions, input, output)) in &rows {
+                let model = render::escape_for_display(model);
                 println!("{model:<36} {sessions:>8} {input:>14} {output:>14}");
             }
             Ok(0)
@@ -959,7 +969,7 @@ fn dispatch(cli: Cli) -> CliResult {
             let verb = if dry_run { "would delete" } else { "deleted" };
             println!("{verb} {} session(s), keeping the newest {keep}", removed.len());
             for id in removed {
-                println!("  {id}");
+                println!("  {}", render::escape_for_display(&id.to_string()));
             }
             Ok(0)
         }
@@ -996,7 +1006,8 @@ fn dispatch(cli: Cli) -> CliResult {
                 (true, force) => RestoreScope::Agent { force },
             };
             let message = restore_checkpoint(&ws, &mut session, number, scope)?;
-            println!("{message}");
+            // It names the checkpoint's label, from the session file (AC79).
+            println!("{}", render::escape_lines(&message));
             Ok(0)
         }
         Some(Command::McpFixture) => {
@@ -1582,7 +1593,12 @@ fn open_session(s: &Setup, resume: Option<String>, fork: Option<String>) -> Resu
         let mut source = load_session(&s.ws, &id)?;
         adopt_workspace(&mut source, &s.ws);
         let fork = source.fork(keep).map_err(usage)?;
-        eprintln!("forked session {} from {} ({} messages)", fork.id, source.id, fork.messages.len());
+        eprintln!(
+            "forked session {} from {} ({} messages)",
+            render::escape_for_display(&fork.id),
+            render::escape_for_display(&source.id),
+            fork.messages.len()
+        );
         return Ok(fork);
     }
     match resume {
@@ -1745,11 +1761,17 @@ fn run(
         None => outcome.final_text.trim().to_string(),
     };
     if output.quiet {
+        // On a terminal without escape sequences, as `export` does; piped,
+        // the answer is written as the model gave it (SPEC-0004 AC79).
         if !answer.is_empty() {
-            println!("{answer}");
+            if std::io::stdout().is_terminal() {
+                println!("{}", render::plain(&answer));
+            } else {
+                println!("{answer}");
+            }
         }
         if let Status::Stopped(reason) | Status::Failed(reason) = &outcome.status {
-            eprintln!("oxgraft: stopped: {reason}");
+            eprintln!("oxgraft: stopped: {}", render::escape_lines(reason));
         }
     } else if !json {
         change_summary(&s.ws, &session, before);
@@ -1759,7 +1781,8 @@ fn run(
         } else {
             // The restriction flags too (GRAFT-0139); resuming keeps them anyway.
             let flags = restrict::flags(&session.restrictions);
-            eprintln!("session {} · resume with: oxgraft run --resume {}{flags} \"...\"", session.id, session.id);
+            let (id, flags) = (render::escape_for_display(&session.id), render::escape_for_display(&flags));
+            eprintln!("session {id} · resume with: oxgraft run --resume {id}{flags} \"...\"");
         }
     }
     if let Some(path) = &output.last_message {
@@ -1844,17 +1867,18 @@ fn preview_lines(tool: &str, input: &Value, max: usize) -> Vec<String> {
 
 /// Read one chat message (GRAFT-0082): a line; lines ending in `\\` continue; a
 /// line that is just `"""` starts a block that runs until the next `"""`. `None`
-/// at end of input.
+/// at end of input. Input that is not valid UTF-8 is decoded lossily (U+FFFD),
+/// with a warning, so one bad line never ends the chat (SPEC-0004 AC81).
 fn read_message(input: &mut dyn BufRead) -> std::io::Result<Option<String>> {
     let mut first = String::new();
-    if input.read_line(&mut first)? == 0 {
+    if read_line_lossy(input, &mut first)? == 0 {
         return Ok(None);
     }
     if first.trim() == "\"\"\"" {
         let mut text = String::new();
         loop {
             let mut line = String::new();
-            if input.read_line(&mut line)? == 0 || line.trim() == "\"\"\"" {
+            if read_line_lossy(input, &mut line)? == 0 || line.trim() == "\"\"\"" {
                 return Ok(Some(text.trim_end().to_string()));
             }
             text.push_str(&line);
@@ -1865,12 +1889,27 @@ fn read_message(input: &mut dyn BufRead) -> std::io::Result<Option<String>> {
         text.pop();
         text.push('\n');
         let mut line = String::new();
-        if input.read_line(&mut line)? == 0 {
+        if read_line_lossy(input, &mut line)? == 0 {
             break;
         }
         text.push_str(line.trim_end_matches(['\r', '\n']));
     }
     Ok(Some(text))
+}
+
+/// `read_line`, but bytes that are not UTF-8 become U+FFFD (with a warning)
+/// instead of an error that would end the chat (SPEC-0004 AC81).
+fn read_line_lossy(input: &mut dyn BufRead, line: &mut String) -> std::io::Result<usize> {
+    let mut bytes = Vec::new();
+    let n = input.read_until(b'\n', &mut bytes)?;
+    match String::from_utf8(bytes) {
+        Ok(text) => line.push_str(&text),
+        Err(e) => {
+            render::warn("a line of input was not valid UTF-8; its invalid bytes were replaced with U+FFFD");
+            line.push_str(&String::from_utf8_lossy(e.as_bytes()));
+        }
+    }
+    Ok(n)
 }
 
 /// Run a command the user typed with `!` in chat (GRAFT-0058): the user's own
@@ -2443,10 +2482,11 @@ fn change_summary(ws: &Path, session: &Session, before: usize) {
         return;
     }
     eprintln!("\nchanged in this run:");
+    // File names are the repository's (SPEC-0004 AC79).
     for line in stat.lines() {
-        eprintln!("  {}", line.trim());
+        eprintln!("  {}", render::escape_for_display(line.trim()));
     }
-    eprintln!("undo all of it with: oxgraft restore {start} --session {}", session.id);
+    eprintln!("undo all of it with: oxgraft restore {start} --session {}", render::escape_for_display(&session.id));
 }
 
 fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals_from_stdin: bool) -> CliResult {
@@ -2561,14 +2601,15 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
             "/exit" | "/quit" => break,
             "/undo" => {
                 match session.undo(&s.ws) {
+                    // Escaped as `oxgraft undo` prints them (SPEC-0004 AC54, AC79).
                     Ok(lines) => {
                         for l in lines {
-                            eprintln!("{l}");
+                            eprintln!("{}", render::escape_for_display(&l));
                         }
                         session.changed_files.clear();
                         let _ = session.save();
                     }
-                    Err(e) => eprintln!("{e}"),
+                    Err(e) => eprintln!("{}", render::escape_lines(&e.to_string())),
                 }
                 continue;
             }
@@ -2596,7 +2637,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                 let id = r.trim_start_matches("/resume").trim();
                 let id = if id.is_empty() { "last" } else { id };
                 match load_session(&s.ws, id) {
-                    Ok(other) if other.id == session.id => eprintln!("already in session {}", session.id),
+                    Ok(other) if other.id == session.id => {
+                        eprintln!("already in session {}", render::escape_for_display(&session.id))
+                    }
                     // A profile can carry a sandbox; this chat can't switch profiles (GRAFT-0139).
                     Ok(other)
                         if other.restrictions.profile.is_some()
@@ -2604,9 +2647,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                     {
                         eprintln!(
                             "resume: session {} was started with --profile {}; resume it with `oxgraft chat --resume {}`",
-                            other.id,
-                            other.restrictions.profile.as_deref().unwrap_or_default(),
-                            other.id
+                            render::escape_for_display(&other.id),
+                            render::escape_for_display(other.restrictions.profile.as_deref().unwrap_or_default()),
+                            render::escape_for_display(&other.id)
                         );
                     }
                     Ok(mut other) => {
@@ -2626,7 +2669,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                             match built {
                                 Ok(t) => Some(t),
                                 Err((_, e)) => {
-                                    eprintln!("resume: {e}");
+                                    eprintln!("resume: {}", render::escape_lines(&e));
                                     continue;
                                 }
                             }
@@ -2636,7 +2679,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                         match other.lock() {
                             Ok(lock) => _lock = lock,
                             Err(e) => {
-                                eprintln!("{e}");
+                                eprintln!("{}", render::escape_lines(&e.to_string()));
                                 continue;
                             }
                         }
@@ -2657,7 +2700,10 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                             sync_gate(gate_toolkits, i);
                         }
                         if merged != current {
-                            eprintln!("kept the session's restrictions:{}", restrict::flags(&merged));
+                            eprintln!(
+                                "kept the session's restrictions:{}",
+                                render::escape_for_display(&restrict::flags(&merged))
+                            );
                         }
                         restrictions = merged;
                         session.restrictions = restrictions.clone();
@@ -2679,14 +2725,14 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                             eprintln!("last reply: {}", render::plain(&last));
                         }
                     }
-                    Err((_, e)) => eprintln!("resume: {e}"),
+                    Err((_, e)) => eprintln!("resume: {}", render::escape_lines(&e)),
                 }
                 continue;
             }
             "/cost" | "/usage" => {
                 eprintln!(
                     "session {}: {} input + {} output tokens, {} messages, {} files changed, {} compactions",
-                    session.id,
+                    render::escape_for_display(&session.id),
                     session.usage.input_tokens,
                     session.usage.output_tokens,
                     session.messages.len(),
@@ -2706,15 +2752,16 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
             "/checkpoints" => {
                 match checkpoint_lines(&s.ws, &session) {
                     Ok(lines) => lines.iter().for_each(|l| eprintln!("{l}")),
-                    Err(e) => eprintln!("checkpoints: {e}"),
+                    Err(e) => eprintln!("checkpoints: {}", render::escape_lines(&e)),
                 }
                 continue;
             }
             restore if restore.starts_with("/restore") => {
+                // Messages name checkpoint labels from the session file (AC79).
                 match parse_restore(restore.trim_start_matches("/restore")) {
                     Some((n, scope)) => match restore_checkpoint(&s.ws, &mut session, n, scope) {
-                        Ok(message) => eprintln!("{message}"),
-                        Err((_, e)) => eprintln!("restore: {e}"),
+                        Ok(message) => eprintln!("{}", render::escape_lines(&message)),
+                        Err((_, e)) => eprintln!("restore: {}", render::escape_lines(&e)),
                     },
                     None => eprintln!("usage: /restore N [--only-agent [--force]] (see /checkpoints)"),
                 }
@@ -2800,8 +2847,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                 let session_files: Vec<PathBuf> = session.changed_files.iter().map(|r| r.path.clone()).collect();
                 let timeout = oxgraft_core::git::WORKSPACE_TIMEOUT;
                 match commit_with_message(&s.ws, agent.provider, &agent.config.model, &session_files, timeout) {
-                    Ok(summary) => eprintln!("{summary}"),
-                    Err(e) => eprintln!("commit: {e}"),
+                    // The model wrote the commit message (SPEC-0004 AC79).
+                    Ok(summary) => eprintln!("{}", render::escape_lines(&summary)),
+                    Err(e) => eprintln!("commit: {}", render::escape_lines(&e)),
                 }
                 continue;
             }
@@ -2813,10 +2861,14 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                             eprintln!("{}", printable(l));
                         }
                         if lines.len() > 400 {
-                            eprintln!("… {} more lines (oxgraft diff {} for all)", lines.len() - 400, session.id);
+                            eprintln!(
+                                "… {} more lines (oxgraft diff {} for all)",
+                                lines.len() - 400,
+                                render::escape_for_display(&session.id)
+                            );
                         }
                     }
-                    Err(e) => eprintln!("diff: {e}"),
+                    Err(e) => eprintln!("diff: {}", render::escape_lines(&e)),
                 }
                 continue;
             }
@@ -2898,7 +2950,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
         last = status_code(&outcome.status);
     }
     oxgraft_tools::background::kill_all();
-    eprintln!("session {} saved", session.id);
+    eprintln!("session {} saved", render::escape_for_display(&session.id));
     Ok(last)
 }
 
@@ -3111,8 +3163,11 @@ impl TerminalApprover {
         // Commands can be rewritten before they run (GRAFT-0161, after Warp).
         let command = input.get("command").and_then(Value::as_str);
         let edit = if command.is_some() { " / [e]dit" } else { "" };
+        // SPEC-0006 AC311: "always" is an answer only where the prompt offers it.
+        let offers_always = risk.is_none() && hook.is_none();
+        let not_offered = || eprintln!("    \"always\" is not offered here: this is asked every time. Answer y or n.");
         loop {
-            if risk.is_some() || hook.is_some() {
+            if !offers_always {
                 eprint!("  allow {shown}: {detail}? [y]es / [n]o{edit}, or say what to do instead: ");
             } else {
                 // Keyed on what runs (C5 review fix): a custom tool gets bash's prefixes.
@@ -3147,7 +3202,8 @@ impl TerminalApprover {
             match answer.trim().to_ascii_lowercase().as_str() {
                 "y" | "yes" => return Answer::Yes,
                 "n" | "no" | "" => return Answer::No,
-                "a" | "always" if hook.is_none() => return Answer::Always,
+                "a" | "always" if offers_always => return Answer::Always,
+                "a" | "always" => not_offered(),
                 "e" | "edit" if command.is_some() => {
                     eprintln!("    current: {}", printable(command.unwrap_or_default()));
                     eprint!("    run instead (empty to go back): ");
@@ -3162,6 +3218,7 @@ impl TerminalApprover {
                     }
                 }
                 text => match classify_answer(text, answer.trim()) {
+                    Some(Answer::Always) if !offers_always => not_offered(),
                     Some(a) => return a,
                     None => continue,
                 },
@@ -3540,6 +3597,17 @@ mod input_tests {
         assert_eq!(read_message(&mut input).unwrap().as_deref(), Some("first \nsecond"));
         assert_eq!(read_message(&mut input).unwrap().as_deref(), Some("block a\n\nblock b"));
         assert_eq!(read_message(&mut input).unwrap().as_deref(), Some("last"));
+        assert_eq!(read_message(&mut input).unwrap(), None);
+    }
+
+    // SPEC-0004 AC81: a line that isn't UTF-8 is decoded lossily, and the
+    // lines after it are still read.
+    #[test]
+    fn invalid_utf8_lines_are_decoded_lossily() {
+        let mut input = std::io::Cursor::new(b"hello\n\xff\xfe bad\nsecond\n".to_vec());
+        assert_eq!(read_message(&mut input).unwrap().as_deref(), Some("hello"));
+        assert_eq!(read_message(&mut input).unwrap().as_deref(), Some("\u{fffd}\u{fffd} bad"));
+        assert_eq!(read_message(&mut input).unwrap().as_deref(), Some("second"));
         assert_eq!(read_message(&mut input).unwrap(), None);
     }
 }

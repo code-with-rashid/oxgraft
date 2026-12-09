@@ -1857,3 +1857,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   line. Adding a compaction's paths takes time linear in the number of
   paths (one pass with a set), so 40,000 shell-made paths merge in well
   under a second.
+- **AC311** (review fix, iteration 660; amends AC6) An approval prompt
+  that offers no "always" (a risk rail, a memory note or a hook's ask) never
+  takes an answer as "always": `a`, `always` and replies starting with
+  "always" are refused with a note that the question is asked every time,
+  and the prompt is shown again. Core records no "always" key from such an
+  approval whatever the approver answers, so a later ordinary command with
+  the same prefix (`rm y` after a risky `rm -rf d`) is still asked about.

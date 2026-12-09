@@ -450,3 +450,61 @@ otherwise an error explaining how to choose one.
   running any git command, and the `git diff` calls put
   `--end-of-options` (git 2.24 or later; `--only-agent` already needs
   2.26) before their revisions.
+- **AC78** (review fix, iteration 661; amends AC52) An untrusted
+  workspace's config may only tighten what the defaults and the user config
+  set. Every config key has one of these treatments, and a new key must be
+  given one here when it is added:
+  - *Trust only* (ignored with a notice unless the workspace is trusted):
+    `model`, `profile`, `approval_mode`, `instructions`, `verify_command`,
+    `subagent_model`, `[provider] fallback`, `hooks`, `mcp_servers`,
+    `rules`, `tools`, `memory`, `memory_scope`, `diagnostics_after_edit`,
+    `diagnostics_after_edit_ms`, `sandbox_network`, `writing_subagents`,
+    `sandbox_expansion`, `scratchpad`, `context_window`, `compact_at`,
+    `price`; a `finish_checklist` file (`true`/`false` need no trust).
+  - *User config only* (never read from a workspace): `trusted_workspaces`,
+    `lsp_servers`.
+  - *Budgets and limits, lower only*: `max_turns`, `max_tokens`,
+    `max_session_tokens`, `defer_mcp_tools_eager_bytes`.
+  - *Safety checks, stricter only*: `verify_gate` and `stale_results_stop`
+    may be turned on when the user left them off, or given a lower nonzero
+    value, but never `0` (off) or a higher value; `checkpoints` may not be
+    turned off (AC48).
+  - *Cost-raising, lower or off only*: `effort` may be set only to a known
+    level (`low` < `medium` < `high` < `xhigh` < `max`; `none` counts as
+    `high`, the provider default) no higher than the current one, so an
+    unknown level is ignored; `thinking`, `wrap_up_on_limit` and
+    `read_images` may be turned off but not on.
+  - *Neither safety- nor cost-relevant, taken as written*: `stream`, `bell`,
+    `thinking_indicator`, `pin_system_prompt`, `defer_mcp_tools`,
+    `verify_prompt`, `parallel_reads`, `report_changed_files`,
+    `argument_repair`, `grep_symbols`, `recall`, `compaction_file_lists`,
+    `turn_meter`, `finish_checklist = true | false`.
+  Each ignored loosening is reported with a notice naming the key
+  ("ignoring `verify_gate` in …: workspace not trusted, …"), escaped
+  like every warning (AC56). Environment variables and flags still override
+  the result.
+- **AC79** (review fix, iteration 662; amends AC54) Every place that prints
+  model-, repository- or session-derived text to a terminal escapes
+  control, bidi and invisible characters (GRAFT-0091, GRAFT-0130): run
+  warnings (`Event::Warning`, such as a malformed call naming an unknown
+  tool), the run's stop reason, `oxgraft restore` and chat `/restore`
+  messages (checkpoint labels), `oxgraft stats` model names, chat `/undo`
+  lines and errors, `/commit` summaries, `/checkpoints`, `/diff` and
+  `/resume` errors, session ids in status lines, `sessions prune` ids, the
+  post-run change summary, and the restriction flags a resume keeps.
+  `run -q` prints its answer, and `oxgraft diff` its patch, without escape
+  sequences (escaped per line for `diff`) when stdout is a terminal, and as
+  given when piped. `--json` output is unchanged.
+- **AC80** (review fix, iteration 663) A numeric `OXGRAFT_*` environment
+  variable (`OXGRAFT_MAX_TURNS`, `OXGRAFT_MAX_TOKENS`,
+  `OXGRAFT_MAX_SESSION_TOKENS`, `OXGRAFT_CONTEXT_WINDOW`,
+  `OXGRAFT_STREAM_MAX_SECS`) whose value is not a whole number in range
+  (`200k`, `-5`, `1e6`), or an `OXGRAFT_STREAM` that is not a yes/no word,
+  is a usage error naming the variable and its value ("oxgraft:
+  OXGRAFT_MAX_SESSION_TOKENS=`200k` is not a whole number …", exit 2),
+  as a bad `OXGRAFT_APPROVAL_MODE` is; it is never silently ignored. An
+  empty value counts as unset.
+- **AC81** (review fix, iteration 664) `chat` reads its messages as bytes:
+  a line of input that is not valid UTF-8 is decoded lossily (invalid bytes
+  become U+FFFD) with a warning, and the chat goes on with the following
+  lines instead of ending with exit 2.

@@ -202,7 +202,9 @@ impl Human {
             Event::Retrying { attempt, wait_ms, message } => {
                 eprintln!("  … retry {attempt} in {:.1}s: {}", *wait_ms as f64 / 1000.0, one_line(message, 120));
             }
-            Event::Warning { message } => eprintln!("  ! {message}"),
+            // Warnings can quote model text (an unknown tool's name) or
+            // repository text: escaped like every prompt (SPEC-0004 AC79).
+            Event::Warning { message } => eprintln!("  ! {}", escape_lines(message).replace('\n', "\n    ")),
             // GRAFT-0200: say which model took over, and for how long the other rests.
             Event::ProviderFallback { from, to, reason, rest_secs } => eprintln!(
                 "  … {} failed ({}); continuing on {} ({} rests {})",
@@ -242,8 +244,11 @@ impl Human {
                 self.cache_misses.push((reason.clone(), *harness_caused))
             }
             Event::SessionFinished { ok, reason, turns, input_tokens, output_tokens, cached_input_tokens } => {
-                let status =
-                    if *ok { "done".to_string() } else { format!("stopped: {}", reason.as_deref().unwrap_or("?")) };
+                let status = if *ok {
+                    "done".to_string()
+                } else {
+                    format!("stopped: {}", escape_lines(reason.as_deref().unwrap_or("?")))
+                };
                 let cached =
                     if *cached_input_tokens > 0 { format!(" ({cached_input_tokens} cached)") } else { String::new() };
                 eprintln!("\n[{status} · {turns} turns · {input_tokens} in{cached} / {output_tokens} out tokens]");

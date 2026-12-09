@@ -43,9 +43,22 @@ are ignored (with a one-line notice each):
 `checkpoints = false` (only your user config or a trusted workspace can turn checkpoints off) ·
 `context_window` · `compact_at` · `price`.
 
-An untrusted workspace's `max_turns`, `max_tokens` and `max_session_tokens`
-may lower your values (or the defaults) but not raise them; a higher value
-is ignored with a notice.
+An untrusted workspace may tighten your settings but not loosen them; a
+loosening is ignored with a notice naming the key:
+
+- `max_turns`, `max_tokens`, `max_session_tokens` and
+  `defer_mcp_tools_eager_bytes` may lower your values (or the defaults),
+  not raise them;
+- `verify_gate` and `stale_results_stop` may be turned on, or set lower,
+  but not turned off (`0`) or raised;
+- `effort` may only go down (`low` < `medium` < `high` < `xhigh` < `max`),
+  and `thinking`, `wrap_up_on_limit` and `read_images` may be turned off
+  but not on.
+
+The full list of keys and how each is treated is SPEC-0004 AC78.
+
+A numeric `OXGRAFT_*` variable that isn't a whole number
+(`OXGRAFT_MAX_SESSION_TOKENS=200k`) is an error, not silently ignored.
 
 Saved sessions (`.oxgraft/sessions/`) are workspace content too: in an
 untrusted workspace, `--resume` and `--fork` ignore a saved approval mode
@@ -123,6 +136,7 @@ is to run the project's own checks, which run the project's code.
 | ``MCP server `fs` not started: its argument `.` is a relative path`` | the same, for a server given `.`: use an absolute path, `cwd = "workspace"`, or trust the workspace |
 | `verify_command = "auto"` does nothing | `auto` works only in trusted workspaces |
 | ``ignoring `max_turns` in …: workspace not trusted, and it may only lower the user's value`` | an untrusted workspace can tighten budgets, not raise them |
+| ``ignoring `verify_gate` in …: workspace not trusted, and it may only make the user's check stricter, never turn it off`` | an untrusted workspace can tighten checks and lower costs, not loosen or raise them |
 | `checkpoints = false` in the repo, yet checkpoints are taken | only your user config or a trusted workspace can turn them off |
 
 ## A typical setup

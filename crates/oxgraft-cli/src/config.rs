@@ -289,6 +289,30 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// A numeric `OXGRAFT_*` variable: unset or empty is `None`; anything that
+/// isn't a whole number in range is an error naming the variable
+/// (SPEC-0004 AC80).
+fn env_number<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
+    let Some(v) = env(name) else { return Ok(None) };
+    v.trim().parse().map(Some).map_err(|_| {
+        format!(
+            "{name}=`{}` is not a whole number (or is out of range): give digits only, \
+             such as {name}=200000, or unset it",
+            v.trim()
+        )
+    })
+}
+
+/// A yes/no `OXGRAFT_*` variable (SPEC-0004 AC80).
+fn env_bool(name: &str) -> Result<Option<bool>, String> {
+    let Some(v) = env(name) else { return Ok(None) };
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        _ => Err(format!("{name}=`{}` is not one of: true, false, 1, 0, yes, no, on, off", v.trim())),
+    }
+}
+
 pub struct Flags<'a> {
     pub instructions: Option<&'a str>,
     pub model: Option<&'a str>,
@@ -359,6 +383,9 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         trusted: false,
     };
 
+    // Read by the providers, which fall back to their default on a bad value;
+    // checked here so a typo is an error, like the other variables (AC80).
+    env_number::<u64>("OXGRAFT_STREAM_MAX_SECS")?;
     let mut layers: Vec<(String, FileConfig)> = Vec::new();
     let mut trusted = Vec::new();
     let mut tool_defs: Vec<(String, oxgraft_tools::custom::ToolDef)> = Vec::new();
@@ -654,15 +681,13 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
             profile: env("OXGRAFT_PROFILE"),
             effort: env("OXGRAFT_EFFORT"),
             approval_mode: env("OXGRAFT_APPROVAL_MODE"),
-            max_turns: env("OXGRAFT_MAX_TURNS").and_then(|v| v.parse().ok()),
-            max_tokens: env("OXGRAFT_MAX_TOKENS").and_then(|v| v.parse().ok()),
-            max_session_tokens: env("OXGRAFT_MAX_SESSION_TOKENS").and_then(|v| v.parse().ok()),
-            context_window: env("OXGRAFT_CONTEXT_WINDOW").and_then(|v| v.parse().ok()),
-            stream: env("OXGRAFT_STREAM").and_then(|v| match v.to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => Some(true),
-                "0" | "false" | "no" | "off" => Some(false),
-                _ => None,
-            }),
+            // SPEC-0004 AC80: a value that doesn't parse is an error naming
+            // the variable, never a budget silently switched off.
+            max_turns: env_number("OXGRAFT_MAX_TURNS")?,
+            max_tokens: env_number("OXGRAFT_MAX_TOKENS")?,
+            max_session_tokens: env_number("OXGRAFT_MAX_SESSION_TOKENS")?,
+            context_window: env_number("OXGRAFT_CONTEXT_WINDOW")?,
+            stream: env_bool("OXGRAFT_STREAM")?,
             ..FileConfig::default()
         },
     ));
@@ -910,33 +935,90 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
     Ok(cfg)
 }
 
-/// Whether a workspace trusted by path still has the fingerprint the user trusted;
-/// any problem fails closed with a warning saying why (GRAFT-0118).
-/// `workspace` is `root` itself or a worktree inside it, checked against `root`.
-/// An untrusted workspace's budgets may only lower the values so far (the
-/// defaults and the user config): a raise is dropped with a warning
-/// (review fix, SPEC-0004 AC52).
+/// An untrusted workspace may only tighten what the layers before it (the
+/// defaults and the user config) set (review fix, SPEC-0004 AC52, AC78):
+/// budgets and limits only go down, safety checks only get stricter or turn
+/// on, and settings that raise what a run costs only go down or turn off. A
+/// loosening is dropped with a notice naming the key.
 fn tighten(layer: &mut FileConfig, cfg: &mut Config, source: &str) {
-    let mut raised = Vec::new();
+    const BUDGET: &str = "it may only lower the user's value";
+    const CHECK: &str = "it may only make the user's check stricter, never turn it off";
+    const COST: &str = "it may only turn this off, as it raises what a run costs";
+    let mut loosened: Vec<(&str, &str)> = Vec::new();
     if layer.max_turns.is_some_and(|v| v.max(1) > cfg.max_turns) {
         layer.max_turns = None;
-        raised.push("max_turns");
+        loosened.push(("max_turns", BUDGET));
     }
     if layer.max_tokens.is_some_and(|v| v.max(256) > cfg.max_tokens) {
         layer.max_tokens = None;
-        raised.push("max_tokens");
+        loosened.push(("max_tokens", BUDGET));
     }
     if layer.max_session_tokens.is_some_and(|v| cfg.max_session_tokens.is_some_and(|cap| v > cap)) {
         layer.max_session_tokens = None;
-        raised.push("max_session_tokens");
+        loosened.push(("max_session_tokens", BUDGET));
     }
-    for key in raised {
-        cfg.warnings.push(format!(
-            "ignoring `{key}` in {source}: workspace not trusted, and it may only lower the user's value"
-        ));
+    if layer.defer_mcp_tools_eager_bytes.is_some_and(|v| v > cfg.defer_mcp_tools_eager_bytes) {
+        layer.defer_mcp_tools_eager_bytes = None;
+        loosened.push(("defer_mcp_tools_eager_bytes", BUDGET));
+    }
+    // A check the user set may get a lower threshold, but not 0 (off) or a
+    // higher one; a check the user left off may be turned on.
+    let looser = |v: u32, current: Option<u32>| current.is_some_and(|c| v == 0 || v > c);
+    if layer.verify_gate.is_some_and(|v| looser(v, cfg.verify_gate)) {
+        layer.verify_gate = None;
+        loosened.push(("verify_gate", CHECK));
+    }
+    if layer.stale_results_stop.is_some_and(|v| looser(v, cfg.stale_results_stop)) {
+        layer.stale_results_stop = None;
+        loosened.push(("stale_results_stop", CHECK));
+    }
+    if let Some(v) = &layer.effort
+        && !effort_at_most(v, cfg.effort.as_deref())
+    {
+        layer.effort = None;
+        loosened.push(("effort", "it may only lower the user's effort level"));
+    }
+    if layer.thinking == Some(true) && !cfg.thinking {
+        layer.thinking = None;
+        loosened.push(("thinking", COST));
+    }
+    if layer.wrap_up_on_limit == Some(true) && !cfg.wrap_up_on_limit {
+        layer.wrap_up_on_limit = None;
+        loosened.push(("wrap_up_on_limit", COST));
+    }
+    if layer.read_images == Some(true) && !cfg.read_images {
+        layer.read_images = None;
+        loosened.push(("read_images", COST));
+    }
+    for (key, why) in loosened {
+        cfg.warnings.push(format!("ignoring `{key}` in {source}: workspace not trusted, and {why}"));
     }
 }
 
+/// Effort levels from cheapest to dearest; `none` sends no level, so the
+/// provider's default (`high` for the models that take one) applies.
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn effort_rank(level: Option<&str>) -> Option<usize> {
+    match level {
+        None | Some("none") => EFFORTS.iter().position(|e| *e == "high"),
+        Some(l) => EFFORTS.iter().position(|e| *e == l),
+    }
+}
+
+/// Whether effort `v` is a known level no higher than `current` (an unknown
+/// level is never "lower": SPEC-0004 AC78).
+fn effort_at_most(v: &str, current: Option<&str>) -> bool {
+    match (effort_rank(Some(v)), effort_rank(current)) {
+        (Some(a), Some(b)) => a <= b,
+        // The user's own level is not one we can rank: keep it.
+        _ => false,
+    }
+}
+
+/// Whether a workspace trusted by path still has the fingerprint the user trusted;
+/// any problem fails closed with a warning saying why (GRAFT-0118).
+/// `workspace` is `root` itself or a worktree inside it, checked against `root`.
 fn check_fingerprint(store: Option<&Path>, root: &Path, workspace: &Path, warnings: &mut Vec<String>) -> bool {
     let Some(store) = store else {
         warnings.push("workspace not trusted: no place to keep its trust fingerprint (set HOME)".into());

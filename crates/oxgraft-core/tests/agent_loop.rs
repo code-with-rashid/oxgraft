@@ -477,6 +477,33 @@ fn risky_commands_ignore_always_answers() {
     assert!(asks[2].is_some());
 }
 
+// SPEC-0006 AC311 (review fix, iteration 660): an "always" given at a risky
+// command's prompt records nothing, so a later ordinary command with the same
+// prefix is still asked about.
+#[test]
+fn always_at_a_risky_prompt_records_no_always_key() {
+    let ws = Ws::new("rails-always-key");
+    let (_, events, _) = run(
+        &ws,
+        "ordered_rules",
+        Answer::Always,
+        json!({"turns": [
+            {"tool_calls": [{"name": "bash", "input": {"command": "rm -rf not_there"}}]},
+            {"tool_calls": [{"name": "bash", "input": {"command": "rm -f not_there_y"}}]},
+            {"text": "ok"}
+        ]}),
+        6,
+    );
+    let asked: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalRequested { resource, .. } => Some(resource.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, vec!["rm -rf not_there", "rm -f not_there_y"]);
+}
+
 // SPEC-0003 AC5 and the truncated-tool-call guard.
 #[test]
 fn handles_max_tokens() {
