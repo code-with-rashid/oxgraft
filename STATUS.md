@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–629 (412–413, 424–429, 450–459 and 484–485 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–630 (412–413, 424–429, 450–459 and 484–485 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -78,6 +78,9 @@ Checkpoint security (624–628): a nested-repo path starting with `"` could make
 snapshot read any file outside the workspace (since 567; fixed); nested names
 with CR/LF are no longer checkpointed; rule files are read no-follow, capped at 1 MiB.
 NUL-separated checkpoint git output is no longer trimmed (629).
+Upstream: freehand v0.1.5 reviewed (630, GRAFT-0210 proposed). qwen-code
+v0.29.8 is NOT reviewed: this session can't read QwenLM/qwen-code (release
+page 403, repo access refused); `last_reviewed` stays v0.29.7.
 Proposed and waiting for the maintainer: ADR 0017 (model-directed context
 pruning, GRAFT-0198; request-view stubs, stored history untouched), ADR 0018,
 ADR 0019 (reasoning-token count, GRAFT-0201; optional `Usage.reasoning_tokens`),

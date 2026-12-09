@@ -172,7 +172,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Regression review of 599–614 (report review-regress2: 1 high since 567 — `hash-object --stdin-paths` unquotes a nested path starting with `"`, so a snapshot reads any file outside the workspace —, 1 medium — symlinked `.gitignore` read whole every snapshot —, 1 low-medium — names ending in CR —, 1 low, 3 unconfirmed)
 - [x] Fix review-regress2 findings (624–628)
 - [x] `changed_files` and other `git()` callers trim `-z` output (leading space on the first path lost); reproduce and fix (629)
-- [ ] Triage upstream releases: qwen-code v0.29.8, freehand v0.1.5 (watcher `--git` run 2026-12-10)
+- [x] Triage upstream releases: freehand v0.1.5 (630, GRAFT-0210 proposed); qwen-code v0.29.8 blocked (repo not readable from this session)
+- [ ] GRAFT-0210: reproduce the stale checkpoint `index.lock` after a snapshot timeout; if confirmed, fix it
 - [ ] Correctness review of oxgraft-tools built-in tools and skills (report review-tools)
 - [x] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers: 3 correctness — Anthropic `model_context_window_exceeded` and OpenAI `length`/`content_filter` with tool calls lose the cut-off stop reason (cut-off calls execute), Anthropic in-stream `timeout_error`/`billing_error` not retried or classified —, 6 minor)
 - [x] Fix review-providers findings (615–623; finding 6 is proposed ADR 0022)
@@ -495,3 +496,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-10 01:50: review-regress 3–4 fixes (613–614): old gitlink checkpoints restore every other path and name the submodule dirs as NOT restored (`--only-agent` counts them as conflicts); nested-repo stat cache cuts an unchanged 16k-file snapshot from 1.14 s to 0.15 s. Regression queue empty.
 - 2026-12-10 02:40: review-providers fixes (615–623): cut-off replies (context window, `length`) no longer run their tool calls; in-stream provider errors classified by documented status; SSE line deadline and 16 MiB cap; BOM; object arguments; ADR 0022 proposed for unknown event types. review-regress2 fixes in flight (from 630).
 - 2026-12-10 03:10: review-regress2 fixes (624–628): nested-repo paths reach git literally (a `"`-prefixed path could read any file outside the workspace), rule fingerprint no-follow and capped, CR names skipped, cheaper `--only-agent` gitlink scan, failed check-ignore not cached.
+- 2026-12-10 03:40: freehand v0.1.5 triaged (630): GRAFT-0210 proposed (a SIGKILLed snapshot may leave `index.lock` and turn checkpoints off for good); qwen-code v0.29.8 can't be read here. Tools review running.
