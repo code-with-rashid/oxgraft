@@ -174,7 +174,9 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] `changed_files` and other `git()` callers trim `-z` output (leading space on the first path lost); reproduce and fix (629)
 - [x] Triage upstream releases: freehand v0.1.5 (630, GRAFT-0210 proposed); qwen-code v0.29.8 blocked (repo not readable from this session)
 - [ ] GRAFT-0210: reproduce the stale checkpoint `index.lock` after a snapshot timeout; if confirmed, fix it
-- [ ] Correctness review of oxgraft-tools built-in tools and skills (report review-tools)
+- [x] Correctness review of oxgraft-tools built-in tools and skills (report review-tools: 1 serious — check-then-open race lets a sandboxed background command redirect `write`/`edit` outside the workspace or into `.git/hooks` —, 3 correctness — secret filter drops `GIT_CONFIG_KEY_n` but keeps `GIT_CONFIG_COUNT` (every git call fails), custom tools leave children running, `apply_patch` `@@` anchors match substrings —, 4 minor)
+- [ ] Fix review-tools 1, 5, 8 (file opening; from 640)
+- [ ] Fix review-tools 2, 3, 4, 6, 7 (from 645)
 - [x] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers: 3 correctness — Anthropic `model_context_window_exceeded` and OpenAI `length`/`content_filter` with tool calls lose the cut-off stop reason (cut-off calls execute), Anthropic in-stream `timeout_error`/`billing_error` not retried or classified —, 6 minor)
 - [x] Fix review-providers findings (615–623; finding 6 is proposed ADR 0022)
 - [x] Adversarial review of the GRAFT-0206–0209 trials (report review-grafts206: 1 high — `restore --only-agent` loses a renamed file —, 4 medium — rename conflicts missed, whitespace-ambiguous edit falls through to the typographic tier, user edits during a turn attributed to the agent, apply_patch rewrites context lines —, 5 low)
