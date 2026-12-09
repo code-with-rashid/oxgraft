@@ -614,7 +614,10 @@ impl Session {
     pub fn last(workspace: &Path) -> Result<(Session, Vec<String>), String> {
         let (sessions, skipped) = by_recency(&Self::dir(workspace));
         let first = sessions.into_iter().find(|(_, s)| s.profile != "subagent");
-        let newer = |t: &u64| first.as_ref().is_none_or(|(at, _)| t > at);
+        // File times can lag a fine clock by a coarse tick, so a skipped file
+        // stamped within the slack of that session counts as newer (fail
+        // closed: when the order is unclear, nothing is resumed in its place).
+        let newer = |t: &u64| first.as_ref().is_none_or(|(at, _)| t.saturating_add(MTIME_SLACK_MS) >= *at);
         if let Some((_, why)) = skipped.iter().filter(|(t, _)| newer(t)).max_by_key(|(t, _)| *t) {
             return Err(format!(
                 "{why}; it was saved after every session that can be read, so no older session is resumed in its \
@@ -1258,8 +1261,20 @@ mod prune_tests {
         assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
         let err = Session::last(&ws).unwrap_err();
         assert!(err.contains("20991231-000000-newr.json") && err.contains("no older session is resumed"), "{err}");
-        // An older skipped file only warns.
+        // One stamped just before that session (a coarse file clock) still
+        // counts as newer.
         let _ = std::fs::remove_file(&pipe);
+        let tie = Session::dir(&ws).join("20991231-000000-tier.json");
+        let mut bad = stamp.clone();
+        bad["id"] = serde_json::json!("20991231-000000-tier");
+        bad["checkpoints"] = serde_json::json!([{"label": "start", "commit": "--output=x"}]);
+        std::fs::write(&tie, bad.to_string()).unwrap();
+        let just_before = back_then - std::time::Duration::from_millis(500);
+        std::fs::File::options().write(true).open(&tie).unwrap().set_modified(just_before).unwrap();
+        let err = Session::last(&ws).unwrap_err();
+        assert!(err.contains("20991231-000000-tier.json"), "{err}");
+        let _ = std::fs::remove_file(&tie);
+        // An older skipped file only warns.
         let older = Session::dir(&ws).join("20000101-000000-oldr.json");
         assert!(std::process::Command::new("mkfifo").arg(&older).status().unwrap().success());
         assert!(
