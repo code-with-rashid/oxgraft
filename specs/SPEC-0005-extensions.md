@@ -866,3 +866,20 @@ scripts) without letting a cloned repository run code unasked.
   Git Bash or trust the workspace; elsewhere each hook gets a warning. The
   CLI finds the shell once and derives both the shell hooks run in and the
   language they are scanned as from it, so the two can't disagree.
+- **AC160** (iteration 777; after Pi v1.9.0) A stdio MCP server starts
+  in its own process group (Unix), and stopping it (the session ends or
+  the client is dropped) stops the whole group, or on Windows the whole
+  process tree, so a wrapper's helpers (`npx` → `node`) don't outlive it;
+  the group is also stopped by the second Ctrl-C, SIGTERM and SIGHUP, as
+  a language server's is. On Unix a server that exits by itself is
+  noticed within about half a second while the session runs, even when a
+  helper still holds its output open, and the helpers left in its group
+  are stopped.
+- **AC161** (iteration 778; after Pi v1.9.0) An MCP tool with a
+  top-level parameter whose name model APIs refuse (Anthropic and Bedrock
+  accept `^[a-zA-Z0-9_.-]{1,64}$`; e.g. `$vectorSearch`, an empty name, a
+  space, a non-ASCII letter, 65 characters) is not added, since sending
+  its schema would make every request fail, not only its calls. Each
+  such tool gets a warning naming it and the parameter (at most 80
+  characters, escaped); `oxgraft doctor` reports it as a failure. The
+  server's other tools are added as before.

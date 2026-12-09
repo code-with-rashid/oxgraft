@@ -1401,7 +1401,10 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             }
         };
         match oxgraft_tools::mcp::connect(name, server, &ws, start_in) {
-            Ok(found) => oxgraft_tools::mcp::register(&mut tools, found).into_iter().for_each(render::warn),
+            Ok((found, left_out)) => {
+                left_out.into_iter().for_each(render::warn);
+                oxgraft_tools::mcp::register(&mut tools, found).into_iter().for_each(render::warn)
+            }
             // One broken server must not stop the session (stability over completeness).
             Err(e) => render::warn(e),
         }
@@ -3592,7 +3595,10 @@ fn doctor(common: &Common, live: bool) -> CliResult {
                 }
             };
             match oxgraft_tools::mcp::connect(name, server, &ws, start_in) {
-                Ok(tools) => line(true, "mcp", format!("{name}: {} tools", tools.len())),
+                Ok((tools, left_out)) => {
+                    line(true, "mcp", format!("{name}: {} tools", tools.len()));
+                    left_out.into_iter().for_each(|w| line(false, "mcp", w));
+                }
                 Err(e) => line(false, "mcp", e),
             }
         }

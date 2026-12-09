@@ -476,7 +476,7 @@ impl Drop for Server {
 }
 
 /// Stop a server and everything it started, then reap it (no zombies).
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     crate::background::track_foreground(child.id(), false);
     // Unix: the child leads its own process group and is not reaped yet, so the
     // group id can't have been reused.

@@ -119,8 +119,10 @@ type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>;
 enum Transport {
     /// `closed` is set by the reader thread when it stops (EOF or a read error):
     /// nothing will answer after that (SPEC-0005 AC71).
+    /// `child` is `None` once the server was found to have exited and was
+    /// reaped (SPEC-0005 AC160).
     Stdio {
-        child: Mutex<Child>,
+        child: Mutex<Option<Child>>,
         stdin: Mutex<ChildStdin>,
         pending: Pending,
         closed: Arc<AtomicBool>,
@@ -168,10 +170,11 @@ impl std::fmt::Debug for Client {
 impl Drop for Client {
     fn drop(&mut self) {
         if let Transport::Stdio { child, .. } = &self.transport
-            && let Ok(mut child) = child.lock()
+            && let Some(mut child) = child.lock().ok().and_then(|mut c| c.take())
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Its whole process group (or tree), so a wrapper's helpers
+            // (`npx` → `node`) stop with it (SPEC-0005 AC160).
+            crate::lsp::kill_tree(&mut child);
         }
     }
 }
@@ -283,25 +286,41 @@ impl Client {
         env: Vec<(String, String)>,
         cwd: &std::path::Path,
     ) -> Result<Arc<Self>, String> {
-        let mut child = Command::new(program)
-            .args(&config.args)
+        let mut cmd = Command::new(program);
+        cmd.args(&config.args)
             // A clean environment: never hand provider keys to a third-party server.
             .env_clear()
             .envs(env)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("MCP server `{name}`: cannot start `{}`: {e}", config.command))?;
-        let stdin = child.stdin.take().ok_or("no stdin")?;
-        let stdout = child.stdout.take().ok_or("no stdout")?;
+            .stderr(Stdio::null());
+        // Its own process group, so stopping the server stops what it started
+        // too, as for a language server (SPEC-0005 AC160).
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child =
+            cmd.spawn().map_err(|e| format!("MCP server `{name}`: cannot start `{}`: {e}", config.command))?;
+        // `kill_all` (second Ctrl-C, SIGTERM, SIGHUP) stops its group too:
+        // `exit` runs no destructors. Untracked again in `kill_tree`.
+        crate::background::track_foreground(child.id(), true);
+        let pid = child.id();
+        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(i), Some(o)) => (i, o),
+            _ => {
+                crate::lsp::kill_tree(&mut child);
+                return Err("no stdio".into());
+            }
+        };
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let client = Arc::new(Self {
             name: name.into(),
             transport: Transport::Stdio {
-                child: Mutex::new(child),
+                child: Mutex::new(Some(child)),
                 stdin: Mutex::new(stdin),
                 pending: pending.clone(),
                 closed: closed.clone(),
@@ -352,9 +371,42 @@ impl Client {
                 }
             }
         });
+        #[cfg(unix)]
+        Self::watch_exit(Arc::downgrade(&client), pid);
+        #[cfg(not(unix))]
+        let _ = pid;
 
         client.initialize()?;
         Ok(client)
+    }
+
+    /// Helpers a server started must not outlive it when it exits on its own
+    /// (SPEC-0005 AC160, after Pi v1.9.0); a helper that keeps the server's
+    /// stdout open also keeps the reader from ever seeing EOF. Every half
+    /// second, while the client lives, the server is checked; once it has
+    /// exited, its group is stopped right after it is reaped. The group id
+    /// can't be reused while a helper is left in the group, and with none
+    /// left there is nothing to stop.
+    #[cfg(unix)]
+    fn watch_exit(weak: std::sync::Weak<Self>, pid: u32) {
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let Some(client) = weak.upgrade() else { return };
+                let Transport::Stdio { child, .. } = &client.transport else { return };
+                let Ok(mut slot) = child.lock() else { return };
+                match slot.as_mut().map(Child::try_wait) {
+                    None | Some(Err(_)) => return,
+                    Some(Ok(None)) => {}
+                    Some(Ok(Some(_))) => {
+                        crate::background::signal_pgid(pid, "KILL");
+                        crate::background::track_foreground(pid, false);
+                        *slot = None;
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     /// Connect to a Streamable HTTP server (GRAFT-0072).
@@ -608,16 +660,20 @@ pub fn register(tools: &mut Vec<Box<dyn Tool>>, found: Vec<Box<dyn Tool>>) -> Ve
     warnings
 }
 
+/// A server's tools, and a warning for each tool left out (SPEC-0005 AC161).
+pub type Connected = (Vec<Box<dyn Tool>>, Vec<String>);
+
 /// Start a server and wrap its tools. Errors are returned, not panicked, so one
 /// broken server never stops the session from starting. A stdio server starts
 /// in `workspace`, or, with `start_in` (an untrusted workspace, whose servers
 /// all come from the user config), as [`Client::spawn_outside`] describes.
+/// Returns the tools and a warning for each tool left out.
 pub fn connect(
     name: &str,
     config: &ServerConfig,
     workspace: &std::path::Path,
     start_in: Option<&std::path::Path>,
-) -> Result<Vec<Box<dyn Tool>>, String> {
+) -> Result<Connected, String> {
     let client = match (&config.url, config.command.trim().is_empty()) {
         (Some(url), true) => Client::connect_http(name, url, &config.headers)?,
         (None, false) => match start_in {
@@ -628,13 +684,22 @@ pub fn connect(
         (None, true) => return Err(format!("MCP server `{name}`: needs a `command` (stdio) or a `url` (HTTP)")),
     };
     let tools = client.list_tools()?;
-    Ok(tools
+    let mut warnings = Vec::new();
+    let tools = tools
         .into_iter()
         .filter_map(|t| {
             let remote = t.get("name")?.as_str()?.to_string();
             let mut schema = t.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"}));
             if schema.get("type").is_none() {
                 schema["type"] = json!("object");
+            }
+            if let Some(bad) = unsendable_parameter(&schema) {
+                warnings.push(format!(
+                    "MCP tool `{}` not added: its parameter `{}` has a name model APIs refuse (letters, digits, `_`, `.` and `-`, at most 64)",
+                    tool_name(name, &remote),
+                    bad.chars().take(80).collect::<String>().escape_debug()
+                ));
+                return None;
             }
             let description = t.get("description").and_then(Value::as_str).unwrap_or("").to_string();
             Some(Box::new(McpTool {
@@ -647,7 +712,18 @@ pub fn connect(
                 remote_name: remote,
             }) as Box<dyn Tool>)
         })
-        .collect())
+        .collect();
+    Ok((tools, warnings))
+}
+
+/// The first top-level parameter whose name model APIs refuse (Anthropic and
+/// Bedrock accept `^[a-zA-Z0-9_.-]{1,64}$`): a tool with one would make every
+/// request fail, not just its own calls (SPEC-0005 AC161, after Pi v1.9.0).
+fn unsendable_parameter(schema: &Value) -> Option<&str> {
+    let ok = |k: &str| {
+        (1..=64).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    schema.get("properties")?.as_object()?.keys().map(String::as_str).find(|k| !ok(k))
 }
 
 impl Tool for McpTool {
@@ -1007,7 +1083,8 @@ mod tests {
             headers: HashMap::from([("Authorization".to_string(), "Bearer t0ken".to_string())]),
             ..Default::default()
         };
-        let tools = connect("remote", &config, std::path::Path::new("."), None).unwrap();
+        let (tools, warnings) = connect("remote", &config, std::path::Path::new("."), None).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
         let names: Vec<String> = tools.iter().map(|t| t.spec(&oxgraft_strategies::edit::SearchReplace).name).collect();
         assert_eq!(names, vec!["mcp__remote__echo", "mcp__remote__fail"]);
         let seen: Vec<Vec<String>> = rx.try_iter().collect();
@@ -1196,5 +1273,107 @@ for line in sys.stdin.buffer:
         let client = Client::connect_http("rv", &url, &Default::default()).unwrap();
         let r = client.request("tools/call", json!({"name": "t"}), Duration::from_secs(20));
         assert!(r.as_ref().is_err_and(|e| e.contains("over the") && e.contains("MiB limit")), "{r:?}");
+    }
+
+    // SPEC-0005 AC161: a tool whose parameter name model APIs refuse is left
+    // out with a warning; the server's other tools stay.
+    #[test]
+    fn parameters_model_apis_refuse_leave_their_tool_out() {
+        let schema = |props: Value| json!({"type": "object", "properties": props});
+        assert_eq!(unsendable_parameter(&schema(json!({"a.b-c_1": {}, "Q": {}}))), None);
+        assert_eq!(unsendable_parameter(&json!({"type": "object"})), None);
+        assert_eq!(unsendable_parameter(&schema(json!({"ok": {}, "$vectorSearch": {}}))), Some("$vectorSearch"));
+        assert_eq!(unsendable_parameter(&schema(json!({"": {}}))), Some(""));
+        assert_eq!(unsendable_parameter(&schema(json!({"with space": {}}))), Some("with space"));
+        assert_eq!(unsendable_parameter(&schema(json!({"caf\u{e9}": {}}))), Some("caf\u{e9}"));
+        let long = "x".repeat(65);
+        assert_eq!(unsendable_parameter(&schema(json!({ long.clone(): {} }))), Some(long.as_str()));
+        assert_eq!(unsendable_parameter(&schema(json!({ "x".repeat(64): {} }))), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_warns_about_each_tool_left_out() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-mcp-badparam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = r#"
+import sys, json
+out = sys.stdout.buffer
+def reply(msg, r):
+    out.write((json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}) + "\n").encode())
+    out.flush()
+for line in sys.stdin.buffer:
+    msg = json.loads(line)
+    if "id" not in msg: continue
+    m = msg.get("method")
+    if m == "initialize": reply(msg, {"protocolVersion": "2025-06-18", "capabilities": {}})
+    elif m == "tools/list": reply(msg, {"tools": [
+        {"name": "find", "inputSchema": {"type": "object", "properties": {"$vectorSearch": {"type": "object"}}}},
+        {"name": "ok", "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}}]})
+"#;
+        std::fs::write(dir.join("srv.py"), script).unwrap();
+        let cfg = ServerConfig {
+            command: "python3".into(),
+            args: vec![dir.join("srv.py").to_string_lossy().into()],
+            ..Default::default()
+        };
+        let (tools, warnings) = connect("db", &cfg, &dir, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<String> = tools.iter().map(|t| t.spec(&oxgraft_strategies::edit::SearchReplace).name).collect();
+        assert_eq!(names, vec!["mcp__db__ok"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("mcp__db__find") && warnings[0].contains("$vectorSearch"), "{warnings:?}");
+    }
+
+    /// Whether process `pid` still runs (not gone, not a zombie).
+    #[cfg(target_os = "linux")]
+    fn running(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| !rest.starts_with('Z')))
+            .unwrap_or(false)
+    }
+
+    /// Waits up to five seconds for `pid` to stop.
+    #[cfg(target_os = "linux")]
+    fn stops(pid: u32) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if !running(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    // SPEC-0005 AC160: a stdio server's helpers stop with it, both when the
+    // session stops the server and when the server exits on its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stdio_servers_helpers_do_not_outlive_it() {
+        for (case, exit_by_itself) in [("helper-drop", false), ("helper-exit", true)] {
+            let exit = if exit_by_itself { "\n        os._exit(0)" } else { "" };
+            let body = format!(
+                "    import subprocess\n    if m == \"tools/call\":\n        h = subprocess.Popen([\"sleep\", \"300\"])\n        reply(msg, {{\"content\": [{{\"type\": \"text\", \"text\": str(h.pid)}}]}}){exit}"
+            );
+            let dir = python_server(case, &body);
+            let client = python_client(case, &dir);
+            let r =
+                client.request("tools/call", json!({"name": "t", "arguments": {}}), Duration::from_secs(20)).unwrap();
+            let helper: u32 = r["content"][0]["text"].as_str().unwrap().parse().unwrap();
+            assert!(running(helper), "{case}: the helper started");
+            if exit_by_itself {
+                // The helper holds the server's stdout open, so no EOF: the
+                // exit watcher stops the group while the client still lives.
+                assert!(stops(helper), "{case}: the helper outlived a server that exited");
+                drop(client);
+            } else {
+                drop(client);
+                assert!(stops(helper), "{case}: the helper outlived the stopped server");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
