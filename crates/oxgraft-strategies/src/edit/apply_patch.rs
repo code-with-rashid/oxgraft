@@ -15,6 +15,11 @@ use oxgraft_seams::{EditError, EditFormat, Origin, Provenance, Seam, Strategy, S
 /// The envelope lines are optional (the `edit` tool already names the file).
 /// Each hunk's old text (context + removed lines) must match exactly one place,
 /// searching after the `@@` anchor line when one is given; trailing whitespace is ignored.
+/// A unified-diff header (`@@ -1,3 +1,3 @@`, with or without a section name
+/// after it) is taken as a plain `@@`: its line numbers and name are ignored.
+/// When a hunk ending in blank context lines (often a stray blank line before
+/// `*** End Patch`) matches nowhere, it is matched once more without them;
+/// either way it must match exactly one place (SPEC-0002 AC96).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ApplyPatch;
 
@@ -70,7 +75,7 @@ fn parse(edit: &str) -> Result<Vec<Hunk>, EditError> {
             {
                 hunks.push(h);
             }
-            let anchor = rest.trim();
+            let anchor = if unified_header(rest) { "" } else { rest.trim() };
             current = Some(Hunk {
                 anchor: (!anchor.is_empty()).then(|| anchor.to_string()),
                 old: Vec::new(),
@@ -105,7 +110,41 @@ fn parse(edit: &str) -> Result<Vec<Hunk>, EditError> {
     Ok(hunks)
 }
 
+/// Whether the text after `@@` is a unified-diff range header
+/// (`-1,3 +1,4 @@`, optionally followed by a section name).
+fn unified_header(rest: &str) -> bool {
+    let range = |r: &str, sign: char| {
+        r.strip_prefix(sign).is_some_and(|r| {
+            let mut parts = r.splitn(2, ',');
+            let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+            parts.next().is_some_and(digits) && parts.next().is_none_or(digits)
+        })
+    };
+    let mut words = rest.split_whitespace();
+    matches!((words.next(), words.next(), words.next()), (Some(old), Some(new), Some("@@"))
+        if range(old, '-') && range(new, '+'))
+}
+
 fn apply_hunk(lines: &mut Vec<String>, hunk: &Hunk) -> Result<(), EditError> {
+    match apply_exact(lines, hunk) {
+        Err(EditError::NotFound(why)) => {
+            // Trailing blank context lines are often added or kept by mistake
+            // (a blank line before `*** End Patch`): match without them too.
+            let mut trimmed = Hunk { anchor: hunk.anchor.clone(), old: hunk.old.clone(), new: hunk.new.clone() };
+            while trimmed.old.last().is_some_and(String::is_empty) && trimmed.new.last().is_some_and(String::is_empty) {
+                trimmed.old.pop();
+                trimmed.new.pop();
+            }
+            if trimmed.old.len() == hunk.old.len() || trimmed.old.is_empty() {
+                return Err(EditError::NotFound(why));
+            }
+            apply_exact(lines, &trimmed)
+        }
+        other => other,
+    }
+}
+
+fn apply_exact(lines: &mut Vec<String>, hunk: &Hunk) -> Result<(), EditError> {
     let start = match &hunk.anchor {
         Some(a) => lines
             .iter()
@@ -120,7 +159,6 @@ fn apply_hunk(lines: &mut Vec<String>, hunk: &Hunk) -> Result<(), EditError> {
         lines.splice(at..at, hunk.new.iter().cloned());
         return Ok(());
     }
-    // Trailing blank context lines are often dropped by models; match without them too.
     let eq = |a: &str, b: &str| a.trim_end() == b.trim_end();
     let n = hunk.old.len();
     let found: Vec<usize> = (start..=lines.len().saturating_sub(n))
@@ -181,6 +219,29 @@ mod tests {
         assert!(matches!(ApplyPatch.apply("a\n", "-zzz\n+y\n"), Err(EditError::NotFound(_))));
         assert!(matches!(ApplyPatch.apply("a\n", "*** Add File: n.rs\n+x\n"), Err(EditError::Malformed(_))));
         assert!(matches!(ApplyPatch.apply("a\n", "garbage line\n"), Err(EditError::Malformed(_))));
+    }
+
+    // SPEC-0002 AC96: a stray blank line before `*** End Patch` or at the
+    // end of the patch doesn't make the hunk fail.
+    #[test]
+    fn trailing_blank_context_lines_are_tolerated() {
+        let patch = "*** Begin Patch\n*** Update File: x\n@@\n a\n-b\n+B\n\n*** End Patch\n";
+        assert_eq!(ApplyPatch.apply("a\nb\nc\n", patch), Ok("a\nB\nc\n".to_string()));
+        assert_eq!(ApplyPatch.apply("a\nb\nc\n", "-b\n+B\n\n"), Ok("a\nB\nc\n".to_string()));
+        // When the blank line is really there it is matched as given.
+        assert_eq!(ApplyPatch.apply("a\nb\n\nc\n", "-b\n+B\n\n"), Ok("a\nB\n\nc\n".to_string()));
+        // Still exactly one place.
+        assert_eq!(ApplyPatch.apply("b\nx\nb\n", "-b\n+B\n\n"), Err(EditError::Ambiguous(2)));
+        assert!(matches!(ApplyPatch.apply("a\n", "-zzz\n+y\n\n"), Err(EditError::NotFound(_))));
+    }
+
+    // SPEC-0002 AC96: a unified-diff range header is a plain `@@`.
+    #[test]
+    fn unified_headers_are_plain_hunk_starts() {
+        assert_eq!(ApplyPatch.apply("a\nb\nc\n", "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n"), Ok("a\nB\nc\n".into()));
+        assert_eq!(ApplyPatch.apply("a\nb\nc\n", "@@ -2 +2 @@ fn x\n-b\n+B\n"), Ok("a\nB\nc\n".into()));
+        assert!(unified_header(" -1,3 +1,4 @@") && unified_header(" -0,0 +1 @@ main"));
+        assert!(!unified_header(" fn b() {") && !unified_header(" -1,x +1 @@") && !unified_header(" -1 +1"));
     }
 
     // A move is refused, not silently turned into an in-place edit (kilocode review).
