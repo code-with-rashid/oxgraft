@@ -1722,3 +1722,21 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   of `/compact` rounds with `trace_compaction` the first message holds the
   task twice (in front, and once inside the carried steps), and the earlier
   traces' steps and files are still there.
+- **AC293** (review fix, iteration 577) No git command Oxgraft
+  runs in the user's repository (the session-start status, `/diff` and
+  `--rubric` diffs, `/commit`, worktrees) looks inside a submodule: every
+  command carries `-c submodule.recurse=false -c diff.ignoreSubmodules=all`,
+  `status` and `diff` also `--ignore-submodules=all` (which beats a
+  repository's `submodule.<name>.ignore`), and `/commit` stages the
+  workspace's changed tracked files by name instead of `git add -u`. A
+  populated submodule whose own config names a clean filter runs nothing.
+- **AC294** (review fix, iteration 578) Oxgraft's git always works on the
+  repository that holds the workspace: `GIT_DIR`, `GIT_WORK_TREE`,
+  `GIT_INDEX_FILE` and the other location variables are removed from its
+  git commands, and when the repository's config sets `core.worktree` to
+  anything but the directory that holds its `.git` (an absorbed submodule's
+  own directory is fine), Oxgraft refuses to run git there with an error
+  naming `core.worktree` (the session gets no git summary, `/commit` and
+  worktrees fail). `/commit` stages only files inside the workspace, also
+  when it is a subdirectory of its repository, and refuses (sending nothing
+  to the model) when staged files lie outside it.

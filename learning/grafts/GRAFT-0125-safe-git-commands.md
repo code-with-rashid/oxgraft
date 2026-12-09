@@ -97,3 +97,33 @@ it in the repository directory in the same config call as the driver
 overrides, so `includeIf "gitdir:…"` applies too. Tests:
 `signing_config_in_an_included_file_is_honoured`,
 `signing_programs_come_from_global_config_only`.
+
+## Review fix (iteration 577): submodules
+
+`git status` recursed into every populated submodule, and the child git read
+the submodule's own config, which the per-repository driver overrides never
+covered: a submodule `filter.<x>.clean` ran at every session start. Every
+hardened command now carries `-c submodule.recurse=false -c
+diff.ignoreSubmodules=all` (plus `status.submoduleSummary=false`,
+`fetch.recurseSubmodules=false`), `status`/`diff` pass
+`--ignore-submodules=all` (`git::NO_SUBMODULES`), and `/commit` stages
+changed files by name instead of `git add -u` (which honours
+`submodule.<name>.ignore = none`). SPEC-0006 AC293; tests
+`submodule_config_runs_nothing`,
+`submodule_filter_never_runs_at_session_start`,
+`commit_never_runs_a_submodule_filter`.
+
+## Review fix (iteration 578): work tree pinned to the workspace's repository
+
+A planted `core.worktree` (absolute, or relative such as `../../..`) moved
+Oxgraft's own git onto the user's home: `/commit` staged `~/.ssh/id_rsa`,
+sent its diff to the model and committed it. `git::command` / `harden_in`
+now return a `Result`: they remove `GIT_DIR`, `GIT_WORK_TREE` and the other
+location variables, and when the repository config sets `core.worktree`
+(read in the same `git config` call as the driver overrides) they require
+`rev-parse --show-toplevel` to be the directory holding `.git`, otherwise
+git is refused with an error. `/commit` stages only inside the workspace
+(`diff --relative`) and refuses staged files outside it before anything
+reaches the model. SPEC-0006 AC294; tests
+`work_tree_must_be_the_directory_that_holds_the_repository`,
+`core_worktree_elsewhere_is_refused`, `commit_stages_only_the_workspace`.

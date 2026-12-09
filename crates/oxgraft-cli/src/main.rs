@@ -1861,6 +1861,8 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
     out
 }
 
+use oxgraft_core::git::NO_SUBMODULES;
+
 /// `/commit` (GRAFT-0103, after Aider's /commit): commit the staged changes, or
 /// when nothing is staged, changes to tracked files plus the new files this
 /// session created (other untracked files, such as a stray `.env`, are listed but
@@ -1875,7 +1877,8 @@ fn commit_with_message(
 ) -> Result<String, String> {
     let git = |args: &[&str]| -> Result<std::process::Output, String> {
         // Repo config can't run programs (GRAFT-0125); this also skips the repo's commit hooks.
-        oxgraft_core::git::command(&oxgraft_core::checkpoint::plain_path(ws))
+        // A repository whose work tree is not the workspace is refused (SPEC-0006 AC294).
+        oxgraft_core::git::command(&oxgraft_core::checkpoint::plain_path(ws))?
             .args(args)
             .output()
             .map_err(|e| format!("git: {e}"))
@@ -1890,7 +1893,8 @@ fn commit_with_message(
         _ => Err(format!("git diff failed: {}", String::from_utf8_lossy(&git_out.stderr).trim())),
     };
     let mut left_out: Vec<String> = Vec::new();
-    let we_staged = !has_staged(git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"])?)?;
+    let we_staged =
+        !has_staged(git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet", NO_SUBMODULES])?)?;
     if we_staged {
         let untracked = String::from_utf8_lossy(&git(&["ls-files", "--others", "--exclude-standard", "-z"])?.stdout)
             .split('\0')
@@ -1899,11 +1903,24 @@ fn commit_with_message(
             .collect::<Vec<_>>();
         let ours: Vec<&String> = untracked.iter().filter(|f| created_by_session(ws, f, session_files)).collect();
         left_out = untracked.iter().filter(|f| !ours.contains(f)).cloned().collect();
-        git(&["add", "-u"])?;
-        if !ours.is_empty() {
-            let mut args = vec!["add", "--"];
-            args.extend(ours.iter().map(|f| f.as_str()));
-            git(&args)?;
+        // The workspace's changed tracked files, named one by one (SPEC-0006 AC293-AC294):
+        // `add -u` would look inside a submodule the repository marks `ignore = none`, and
+        // `--relative` keeps a workspace that is a subdirectory of its repository to itself.
+        let changed = git(&["diff", "--name-only", "--relative", "--no-renames", "-z", NO_SUBMODULES])?;
+        if !changed.status.success() {
+            return Err(format!("git diff failed: {}", String::from_utf8_lossy(&changed.stderr).trim()));
+        }
+        let changed = String::from_utf8_lossy(&changed.stdout).into_owned();
+        let mut paths: Vec<&str> = changed.split('\0').filter(|f| !f.is_empty()).collect();
+        paths.extend(ours.iter().map(|f| f.as_str()));
+        for chunk in paths.chunks(200) {
+            let mut args = vec!["--literal-pathspecs", "add", "--"];
+            args.extend(chunk);
+            let out = git(&args)?;
+            if !out.status.success() {
+                let _ = git(&["reset", "-q"]);
+                return Err(format!("git add failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
         }
     }
     let result = commit_staged(&git, provider, model);
@@ -1937,18 +1954,48 @@ fn commit_staged(
     model: &str,
 ) -> Result<String, String> {
     use oxgraft_seams::{CompletionRequest, Message};
-    if git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"])?.status.code() == Some(0) {
+    if git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet", NO_SUBMODULES])?.status.code() == Some(0)
+    {
         return Err("nothing to commit".into());
     }
-    let files =
-        String::from_utf8_lossy(&git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only"])?.stdout)
-            .trim()
-            .to_string();
-    let diff: String =
-        String::from_utf8_lossy(&git(&["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"])?.stdout)
-            .chars()
-            .take(30_000)
-            .collect();
+    // Nothing outside the workspace is sent to the model or committed (SPEC-0006 AC294).
+    let prefix = git(&["rev-parse", "--show-prefix"])?;
+    if !prefix.status.success() {
+        return Err(format!("git rev-parse failed: {}", String::from_utf8_lossy(&prefix.stderr).trim()));
+    }
+    let prefix = String::from_utf8_lossy(&prefix.stdout).trim_end_matches(['\n', '\r']).to_string();
+    let staged = git(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        NO_SUBMODULES,
+    ])?;
+    let outside: Vec<String> = String::from_utf8_lossy(&staged.stdout)
+        .split('\0')
+        .filter(|f| !f.is_empty() && !f.starts_with(&prefix))
+        .map(str::to_string)
+        .collect();
+    if !outside.is_empty() {
+        return Err(format!(
+            "staged files outside the workspace ({}); commit them with git yourself",
+            outside.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let files = String::from_utf8_lossy(
+        &git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only", NO_SUBMODULES])?.stdout,
+    )
+    .trim()
+    .to_string();
+    let diff: String = String::from_utf8_lossy(
+        &git(&["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", NO_SUBMODULES])?.stdout,
+    )
+    .chars()
+    .take(30_000)
+    .collect();
     let request = CompletionRequest {
         model: model.to_string(),
         system: "Write a git commit message for the diff the user sends: a subject line under 72 characters in the \

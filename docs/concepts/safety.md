@@ -143,6 +143,21 @@ and Oxgraft lists the changed, added and removed files; review them, then run
 `oxgraft trust` in the workspace to trust it again. Workspaces trusted before
 fingerprints existed are fingerprinted on their next load.
 
+### What an untrusted repository still can't do
+
+Some things happen in every workspace, trusted or not, so Oxgraft hardens them
+against a planted repository:
+
+- **Oxgraft's own git commands** (the session-start `git status`, `/diff`,
+  `/commit`, `--rubric`, worktrees) run with the repository's hooks,
+  fsmonitor, pager, filter and diff drivers and signing programs switched
+  off, never look inside submodules (whose own config those switches don't
+  reach), and ignore `GIT_DIR` / `GIT_WORK_TREE` from your environment. A
+  repository whose config sets `core.worktree` somewhere other than its own
+  directory is refused: Oxgraft prints `refusing to run git here: … core.worktree …`
+  and skips its git features there. `/commit` only stages files inside the
+  workspace, even when the workspace is a subdirectory of its repository.
+
 ## The OS sandbox
 
 Rules decide *whether* a command runs; the sandbox limits *what it can do*

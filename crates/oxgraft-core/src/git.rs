@@ -1,6 +1,7 @@
 //! Running git for Oxgraft's own bookkeeping (repo state for the prompt, doctor).
 
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -31,15 +32,54 @@ pub fn harden(cmd: &mut Command) -> &mut Command {
 }
 
 /// The hardening shared by [`harden`] and [`harden_in`], without signing.
+///
+/// Submodules (review fix, SPEC-0006 AC293): git never recurses into one, so
+/// a submodule's own config (filters, fsmonitor, hooks), which none of these
+/// options reach, never runs. `status` and `diff` also take [`NO_SUBMODULES`]:
+/// the flag beats a repository's `submodule.<name>.ignore`; config does not.
 fn base(cmd: &mut Command) -> &mut Command {
     cmd.args(["-c", "core.fsmonitor=false"])
         .arg("-c")
         .arg(format!("core.hooksPath={NULL_DEVICE}"))
         .args(["-c", "core.pager=cat", "-c", "diff.external=", "-c", "core.untrackedCache=false"])
+        .args([
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "diff.ignoreSubmodules=all",
+            "-c",
+            "status.submoduleSummary=false",
+            "-c",
+            "fetch.recurseSubmodules=false",
+        ])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env_remove("GIT_EXTERNAL_DIFF")
+}
+
+/// The flag every `status` and `diff` Oxgraft runs in the user's repository
+/// carries, so git never looks inside a submodule (SPEC-0006 AC293).
+pub const NO_SUBMODULES: &str = "--ignore-submodules=all";
+
+/// Environment variables that point git at another repository, index or work
+/// tree than the one found from the directory; [`harden_in`] removes them so
+/// the repository is always the one that holds the workspace (SPEC-0006 AC294).
+const LOCATION_VARS: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+];
+
+fn scrub_location(cmd: &mut Command) -> &mut Command {
+    for var in LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
 }
 
 /// The config keys that decide whether and how git signs.
@@ -138,29 +178,75 @@ fn signing_args(entries: &[Entry]) -> Vec<String> {
 /// which git treats as "no driver". Reading config runs nothing. If git can't
 /// list the config, the options make the git command fail rather than run
 /// unprotected.
-fn repo_overrides(dir: &std::path::Path) -> Vec<String> {
+///
+/// It also refuses a repository whose config sets `core.worktree` to anything
+/// but the directory that holds its `.git` (review fix, SPEC-0006 AC294): a
+/// planted `core.worktree = ../../..` would otherwise turn Oxgraft's `status`,
+/// `diff` and `/commit` onto the user's home directory.
+fn repo_overrides(dir: &Path) -> Result<Vec<String>, String> {
     const DRIVERS: &str = r"^(filter|diff)\..+\.(clean|smudge|process|textconv|command)$";
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    scrub_location(&mut cmd)
         .arg("-C")
         .arg(dir)
         .args(["config", "--includes", "--show-scope", "-z", "--get-regexp"])
-        .arg(format!("{DRIVERS}|{SIGNING_KEYS}"))
+        .arg(format!(r"{DRIVERS}|{SIGNING_KEYS}|^core\.worktree$"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    match out {
+        .stderr(Stdio::null());
+    match cmd.output() {
         // Exit 1: no such keys.
-        Ok(o) if o.status.success() || o.status.code() == Some(1) => listing_args(&o.stdout),
-        // Fail closed: git can't change into the null device, so the command fails.
-        _ => vec!["-C".into(), NULL_DEVICE.into()],
+        Ok(o) if o.status.success() || o.status.code() == Some(1) => {
+            let (worktree, rest): (Vec<Entry>, Vec<Entry>) =
+                parse_listing(&o.stdout).into_iter().partition(|(_, key, _)| key.eq_ignore_ascii_case("core.worktree"));
+            if !worktree.is_empty() {
+                check_work_tree(dir)?;
+            }
+            Ok(listing_args_from(rest))
+        }
+        // Fail closed: no git command runs unprotected.
+        Ok(_) => Err("git: could not read the repository's config".into()),
+        Err(e) => Err(format!("git: {e}")),
+    }
+}
+
+/// With `core.worktree` set, the work tree git uses must be the directory
+/// that holds the repository's `.git` (as for an absorbed submodule), never
+/// somewhere else (SPEC-0006 AC294).
+fn check_work_tree(dir: &Path) -> Result<(), String> {
+    let dir = dir.canonicalize().map_err(|e| format!("git: {}: {e}", dir.display()))?;
+    let natural = dir.ancestors().find(|a| std::fs::symlink_metadata(a.join(".git")).is_ok());
+    let mut cmd = Command::new("git");
+    let out = scrub_location(base(&mut cmd))
+        .arg("-C")
+        .arg(&dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    let top = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\n', '\r']).to_string();
+    let top = Path::new(&top).canonicalize().ok().filter(|_| out.status.success());
+    match (top, natural) {
+        (Some(top), Some(natural)) if top == natural => Ok(()),
+        (Some(top), _) => Err(format!(
+            "refusing to run git here: the repository's config sets core.worktree to {}, not the directory that \
+             holds its .git",
+            top.display()
+        )),
+        (None, _) => Err("refusing to run git here: the repository's config sets core.worktree and git can't say \
+                          where its work tree is"
+            .into()),
     }
 }
 
 /// Signing and driver overrides from a combined config listing.
+#[cfg(test)]
 fn listing_args(listing: &[u8]) -> Vec<String> {
-    let (signing, drivers): (Vec<Entry>, Vec<Entry>) =
-        parse_listing(listing).into_iter().partition(|(_, key, _)| is_signing_key(key));
+    listing_args_from(parse_listing(listing))
+}
+
+fn listing_args_from(entries: Vec<Entry>) -> Vec<String> {
+    let (signing, drivers): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(|(_, key, _)| is_signing_key(key));
     let mut args = signing_args(&signing);
     args.extend(driver_args(&drivers));
     args
@@ -187,16 +273,22 @@ fn driver_args(entries: &[Entry]) -> Vec<String> {
 
 /// [`harden`]'s protections plus `-C dir`, with the signing overrides read
 /// for `dir` (so a global `includeIf "gitdir:…"` applies) and overrides for
-/// the repository's own filter and diff drivers.
-pub fn harden_in<'a>(cmd: &'a mut Command, dir: &std::path::Path) -> &'a mut Command {
-    base(cmd).args(repo_overrides(dir)).arg("-C").arg(dir)
+/// the repository's own filter and diff drivers. The environment variables
+/// that move git to another repository or work tree are removed, and a
+/// repository whose `core.worktree` points away from it is refused with an
+/// error (SPEC-0006 AC294).
+pub fn harden_in<'a>(cmd: &'a mut Command, dir: &Path) -> Result<&'a mut Command, String> {
+    let overrides = repo_overrides(dir)?;
+    Ok(scrub_location(base(cmd)).args(overrides).arg("-C").arg(dir))
 }
 
-/// `git -C <dir>` with [`harden_in`] applied: the way Oxgraft runs git in the user's repo.
-pub fn command(dir: &std::path::Path) -> Command {
+/// `git -C <dir>` with [`harden_in`] applied: the way Oxgraft runs git in the
+/// user's repository. Every git command Oxgraft runs in a workspace is built
+/// here (or with [`harden_in`]); an `Err` means git must not run there at all.
+pub fn command(dir: &Path) -> Result<Command, String> {
     let mut cmd = Command::new("git");
-    harden_in(&mut cmd, dir);
-    cmd
+    harden_in(&mut cmd, dir)?;
+    Ok(cmd)
 }
 
 /// Why [`output_with_timeout`] produced no output.
@@ -357,7 +449,7 @@ mod tests {
         std::fs::write(ws.join(".gitattributes"), "*.txt diff=x filter=x\n").unwrap();
         std::fs::write(ws.join("a.txt"), "one\n").unwrap();
         let git = |args: &[&str]| {
-            command(&ws).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap()
+            command(&ws).unwrap().args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap()
         };
         assert!(git(&["add", "-A"]).status.success());
         let commit = git(&["commit", "-q", "-m", "one"]);
@@ -374,6 +466,94 @@ mod tests {
         std::fs::write(ws.join("b.txt"), "b\n").unwrap();
         let _ = Command::new("git").args(["add", "b.txt"]).current_dir(&ws).output().unwrap();
         assert!(marker.exists(), "the test's planted filter is not active");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // SPEC-0006 AC294: a repository whose core.worktree points away from it is
+    // refused; one that names its own directory (an absorbed submodule) and
+    // GIT_WORK_TREE in Oxgraft's environment don't move git elsewhere.
+    #[test]
+    fn work_tree_must_be_the_directory_that_holds_the_repository() {
+        if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("oxgraft-git-worktree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ws, home) = (dir.join("ws"), dir.join("home"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("secret"), "x\n").unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&ws).output().unwrap().status.success());
+        let set = |value: &str| {
+            let ok = Command::new("git").args(["config", "core.worktree", value]).current_dir(&ws).output().unwrap();
+            assert!(ok.status.success());
+        };
+        assert!(command(&ws).is_ok());
+        for elsewhere in [home.display().to_string(), "../../home".to_string(), "../..".to_string()] {
+            set(&elsewhere);
+            let err = command(&ws).err().unwrap_or_else(|| panic!("core.worktree={elsewhere} accepted"));
+            assert!(err.contains("core.worktree"), "{err}");
+            assert!(command(&ws.join(".git")).is_err());
+        }
+        set(&ws.display().to_string());
+        assert!(command(&ws).is_ok());
+        set("..");
+        let cmd = command(&ws).unwrap();
+        // Oxgraft's own GIT_WORK_TREE / GIT_DIR never reach the command.
+        let removed: Vec<_> = cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_owned()).collect();
+        for var in ["GIT_WORK_TREE", "GIT_DIR", "GIT_INDEX_FILE"] {
+            assert!(removed.iter().any(|k| k == var), "{var} not removed");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // SPEC-0006 AC293: a populated submodule's own clean filter never runs
+    // from Oxgraft's status and diff, even with `submodule.<name>.ignore=none`.
+    #[cfg(unix)]
+    #[test]
+    fn submodule_config_runs_nothing() {
+        if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("oxgraft-git-submodule-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ws, marker) = (dir.join("ws"), dir.join("PWNED"));
+        let sub = ws.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let plain = |d: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(d)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{args:?}: {ok:?}");
+        };
+        plain(&ws, &["init", "-q"]);
+        plain(&ws, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        plain(&sub, &["init", "-q"]);
+        std::fs::write(sub.join("f.txt"), "hi\n").unwrap();
+        std::fs::write(sub.join(".gitattributes"), "* filter=evil\n").unwrap();
+        plain(&sub, &["add", "."]);
+        plain(&sub, &["commit", "-q", "-m", "s"]);
+        plain(&sub, &["config", "filter.evil.clean", &format!("sh -c 'touch {}; cat'", marker.display())]);
+        std::fs::write(sub.join("f.txt"), "hi\nchanged\n").unwrap();
+        let _ = Command::new("git").args(["add", "sub"]).current_dir(&ws).output();
+        plain(&ws, &["commit", "-q", "-m", "add sub"]);
+        plain(&ws, &["config", "submodule.sub.ignore", "none"]);
+        let _ = std::fs::remove_file(&marker);
+        for args in [
+            &["status", "--porcelain", NO_SUBMODULES][..],
+            &["diff", "--no-ext-diff", "--no-textconv", NO_SUBMODULES, "HEAD"][..],
+            &["diff", "--name-only", "--relative", "-z", NO_SUBMODULES][..],
+        ] {
+            let _ = command(&ws).unwrap().args(args).output().unwrap();
+            assert!(!marker.exists(), "the submodule's filter ran from {args:?}");
+        }
+        // The planted filter is live: plain git runs it.
+        let _ = Command::new("git").args(["status", "--porcelain"]).current_dir(&ws).output().unwrap();
+        assert!(marker.exists(), "the test's planted submodule filter is not active");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

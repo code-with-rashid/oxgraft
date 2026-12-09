@@ -225,14 +225,15 @@ pub fn run_diff(workspace: &std::path::Path, session: &Session, cp: Option<&crat
         }
     }
     let git = |args: &[&str]| {
-        let mut cmd = crate::git::command(workspace);
+        let mut cmd = crate::git::command(workspace).ok()?;
         cmd.args(args);
         crate::git::output_with_timeout(&mut cmd, Duration::from_secs(30))
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
     };
-    let Some(diff) = git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"]) else {
+    let Some(diff) = git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", crate::git::NO_SUBMODULES, "HEAD"])
+    else {
         return "(no diff available: no checkpoints and the workspace is not a git repository with a commit)".into();
     };
     let untracked = git(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default();

@@ -103,7 +103,7 @@ fn record_path(ws: &Path, id: &str) -> PathBuf {
 
 /// Run git in `dir` (hardened, see [`crate::git::command`]); stdout on success.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = crate::git::command(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
+    let out = crate::git::command(dir)?.args(args).output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     } else {
@@ -113,7 +113,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Run git in `dir` with `input` on stdin.
 fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
-    let mut child = crate::git::command(dir)
+    let mut child = crate::git::command(dir)?
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -129,7 +129,7 @@ fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
 
 /// Raw stdout of a git command (patches are bytes, not text).
 fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = crate::git::command(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
+    let out = crate::git::command(dir)?.args(args).output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() { Ok(out.stdout) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 
@@ -180,8 +180,8 @@ pub fn add(ws: &Path, what: &str) -> Result<(PathBuf, String, String), String> {
 /// identity, falling back to a neutral one; repo hooks never run.
 pub fn commit_all(path: &Path, title: &str) -> Result<bool, String> {
     git(path, &["add", "-A", "--", ".", NOT_OXGRAFT])?;
-    let staged = crate::git::command(path)
-        .args(["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"])
+    let staged = crate::git::command(path)?
+        .args(["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet", crate::git::NO_SUBMODULES])
         .status()
         .map_err(|e| format!("git: {e}"))?;
     if staged.success() {
@@ -227,7 +227,8 @@ fn remove(ws: &Path, path: &Path, branch: &str) {
 /// subdirectory of its repository finds them where they belong (SPEC-0003
 /// AC173).
 fn copy_uncommitted(ws: &Path, wt: &Path, prefix: &str) -> Result<(), String> {
-    let patch = git_bytes(ws, &["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"])?;
+    let patch =
+        git_bytes(ws, &["diff", "--binary", "--no-ext-diff", "--no-textconv", crate::git::NO_SUBMODULES, "HEAD"])?;
     if !patch.is_empty() {
         git_stdin(wt, &["apply", "--binary", "--whitespace=nowarn", "-"], &patch)
             .map_err(|e| format!("could not copy the workspace's uncommitted changes: {e}"))?;
@@ -346,7 +347,10 @@ fn intact(path: &Path, record: &Record) -> Result<(), String> {
 /// `prefix` in the repository) relative to it, and every path changed outside
 /// it relative to the repository root (both paths of a rename count).
 fn changes_of(path: &Path, record: &Record, prefix: &str) -> Result<(Vec<FileChange>, Vec<String>), String> {
-    let stat = git(path, &["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", &record.base, "HEAD"])?;
+    let stat = git(
+        path,
+        &["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", crate::git::NO_SUBMODULES, &record.base, "HEAD"],
+    )?;
     let mut files = Vec::new();
     let mut parts = stat.split('\0').filter(|p| !p.is_empty());
     while let Some(entry) = parts.next() {
@@ -366,7 +370,8 @@ fn changes_of(path: &Path, record: &Record, prefix: &str) -> Result<(Vec<FileCha
             removed: removed.and_then(|r| r.parse().ok()),
         });
     }
-    let names = git(path, &["diff", "--name-only", "--no-renames", "-z", &record.base, "HEAD"])?;
+    let names =
+        git(path, &["diff", "--name-only", "--no-renames", "-z", crate::git::NO_SUBMODULES, &record.base, "HEAD"])?;
     let outside = names.split('\0').filter(|p| !p.is_empty() && !p.starts_with(prefix)).map(str::to_string).collect();
     Ok((files, outside))
 }
@@ -460,7 +465,10 @@ pub fn apply(ws: &Path, id: &str) -> Result<Changes, String> {
             record.branch
         ));
     }
-    let patch = git_bytes(&path, &["diff", "--binary", "--no-ext-diff", "--no-textconv", &record.base, "HEAD"])?;
+    let patch = git_bytes(
+        &path,
+        &["diff", "--binary", "--no-ext-diff", "--no-textconv", crate::git::NO_SUBMODULES, &record.base, "HEAD"],
+    )?;
     if !patch.is_empty() {
         git_stdin(ws, &["apply", "--check", "--binary", "-"], &patch).map_err(|e| {
             format!("the changes in worktree `{id}` don't apply cleanly to the workspace (nothing was changed): {e}")

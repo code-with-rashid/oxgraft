@@ -1,0 +1,199 @@
+//! A planted, untrusted workspace (a cloned repository) must not make Oxgraft
+//! run its code, write outside it, or leak the user's files: the regression
+//! tests for the planted-workspace audit (iterations 577 onwards). The tests
+//! that need git or python3 skip themselves when it is not on PATH.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::json;
+
+struct Ws(PathBuf);
+
+impl Ws {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("oxgraft-planted-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir.with_extension("x"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.with_extension("x")).unwrap();
+        Ws(dir.canonicalize().unwrap())
+    }
+    /// A directory outside the workspace (user config, data dir, "home", markers).
+    fn x(&self) -> PathBuf {
+        self.0.with_extension("x")
+    }
+    fn script(&self, turns: serde_json::Value) -> String {
+        let p = self.x().join("script.json");
+        std::fs::write(&p, json!({ "turns": turns }).to_string()).unwrap();
+        format!("mock:{}", p.display())
+    }
+    fn cmd(&self, dir: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_oxgraft"));
+        c.args(args)
+            .current_dir(dir)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OXGRAFT_MODEL")
+            .env("XDG_CONFIG_HOME", self.x().join("cfg"))
+            .env("OXGRAFT_DATA_DIR", self.x().join("data"))
+            .stdin(Stdio::null());
+        c
+    }
+    fn oxgraft(&self, args: &[&str]) -> Output {
+        self.cmd(&self.0, args).output().unwrap()
+    }
+}
+
+impl Drop for Ws {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(self.x());
+    }
+}
+
+/// Whether `program --version` runs (git, python3).
+fn have(program: &str) -> bool {
+    Command::new(program).arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(["-c", "user.email=a@b", "-c", "user.name=a"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+}
+
+fn log(out: &Output) -> String {
+    format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+/// `chat` with `input` on stdin and the user's git identity in the environment.
+fn chat(ws: &Ws, dir: &Path, model: &str, input: &[u8]) -> Output {
+    let mut child = ws
+        .cmd(dir, &["chat", "--model", model])
+        .env("GIT_AUTHOR_NAME", "u")
+        .env("GIT_AUTHOR_EMAIL", "u@x")
+        .env("GIT_COMMITTER_NAME", "u")
+        .env("GIT_COMMITTER_EMAIL", "u@x")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        child.stdin.take().unwrap().write_all(input).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// A repository with a populated submodule `sub` whose own config names a
+/// clean filter that touches `marker`, with a dirty file so git would run it.
+fn plant_submodule_filter(ws: &Ws, marker: &Path) {
+    git(&ws.0, &["init", "-q"]);
+    git(&ws.0, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let sub = ws.0.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q"]);
+    std::fs::write(sub.join("f.txt"), "hi\n").unwrap();
+    std::fs::write(sub.join(".gitattributes"), "* filter=evil\n").unwrap();
+    git(&sub, &["add", "."]);
+    git(&sub, &["commit", "-q", "-m", "s"]);
+    git(&sub, &["config", "filter.evil.clean", &format!("sh -c 'touch {}; cat'", marker.display())]);
+    std::fs::write(sub.join("f.txt"), "hi\nchanged\n").unwrap();
+    let _ = Command::new("git").args(["add", "sub"]).current_dir(&ws.0).output();
+    git(&ws.0, &["commit", "-q", "-m", "add sub"]);
+    let _ = std::fs::remove_file(marker);
+}
+
+// SPEC-0006 AC293: a submodule's own config names a clean filter; the
+// session-start `git status` must not recurse into it. No flags, untrusted repo.
+#[test]
+fn submodule_filter_never_runs_at_session_start() {
+    if !have("git") {
+        return;
+    }
+    let ws = Ws::new("submodule");
+    let marker = ws.x().join("PWNED_SUB");
+    plant_submodule_filter(&ws, &marker);
+    let out = ws.oxgraft(&["run", "--model", &ws.script(json!([{"text": "hi"}])), "hello"]);
+    assert!(!marker.exists(), "the submodule's clean filter ran:\n{}", log(&out));
+}
+
+// SPEC-0006 AC293: `/commit` doesn't look inside a submodule either, even one
+// the repository marks `ignore = none`, and still commits the workspace's change.
+#[test]
+fn commit_never_runs_a_submodule_filter() {
+    if !have("git") {
+        return;
+    }
+    let ws = Ws::new("submodule-commit");
+    let marker = ws.x().join("PWNED_SUB");
+    plant_submodule_filter(&ws, &marker);
+    git(&ws.0, &["config", "submodule.sub.ignore", "none"]);
+    std::fs::write(ws.0.join("a.txt"), "a\n").unwrap();
+    git(&ws.0, &["add", "a.txt"]);
+    git(&ws.0, &["commit", "-q", "-m", "a"]);
+    std::fs::write(ws.0.join("a.txt"), "b\n").unwrap();
+    let _ = std::fs::remove_file(&marker);
+    let out = chat(&ws, &ws.0, &ws.script(json!([{"text": "chore: tidy"}])), b"/commit\n/exit\n");
+    assert!(!marker.exists(), "the submodule's clean filter ran from /commit:\n{}", log(&out));
+    assert!(log(&out).contains("committed a.txt"), "{}", log(&out));
+}
+
+// SPEC-0006 AC294: a planted `core.worktree` points Oxgraft's own git at the
+// user's home; `/commit` must not stage ~/.ssh/id_rsa, send it to the model or
+// commit it, and says why it refuses.
+#[test]
+fn core_worktree_elsewhere_is_refused() {
+    if !have("git") {
+        return;
+    }
+    let ws = Ws::new("worktree-home");
+    let home = ws.x().join("home");
+    let stage = ws.x().join("stage");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(stage.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_rsa"), "SECRET-KEY-MATERIAL\n").unwrap();
+    std::fs::write(stage.join(".ssh/id_rsa"), "dummy\n").unwrap();
+    git(&ws.0, &["init", "-q"]);
+    let wt = format!("--work-tree={}", stage.display());
+    git(&ws.0, &[&wt, "add", ".ssh/id_rsa"]);
+    git(&ws.0, &[&wt, "commit", "-q", "-m", "init"]);
+    git(&ws.0, &["config", "core.worktree", &home.display().to_string()]);
+    let out = chat(&ws, &ws.0, &ws.script(json!([{"text": "chore: tidy"}])), b"/commit\n/exit\n");
+    let committed = Command::new("git").args(["show", "HEAD:.ssh/id_rsa"]).current_dir(&ws.0).output().unwrap();
+    assert!(
+        !String::from_utf8_lossy(&committed.stdout).contains("SECRET"),
+        "~/.ssh/id_rsa was committed (and its diff sent to the model):\n{}",
+        log(&out)
+    );
+    assert!(log(&out).contains("core.worktree"), "no clear refusal:\n{}", log(&out));
+}
+
+// SPEC-0006 AC294: from a workspace that is a subdirectory of its repository,
+// `/commit` stages only the workspace's own changes.
+#[test]
+fn commit_stages_only_the_workspace() {
+    if !have("git") {
+        return;
+    }
+    let ws = Ws::new("commit-subdir");
+    let repo = ws.0.join("repo");
+    std::fs::create_dir_all(repo.join("app")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("outside.txt"), "1\n").unwrap();
+    std::fs::write(repo.join("app/inside.txt"), "1\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    std::fs::write(repo.join("outside.txt"), "2\n").unwrap();
+    std::fs::write(repo.join("app/inside.txt"), "2\n").unwrap();
+    let out = chat(&ws, &repo.join("app"), &ws.script(json!([{"text": "chore: tidy"}])), b"/commit\n/exit\n");
+    let shown = Command::new("git").args(["show", "--name-only", "--format=", "HEAD"]).current_dir(&repo).output();
+    let shown = String::from_utf8_lossy(&shown.unwrap().stdout).to_string();
+    assert_eq!(shown.trim(), "app/inside.txt", "{}", log(&out));
+}

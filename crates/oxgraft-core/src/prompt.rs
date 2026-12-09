@@ -226,7 +226,11 @@ fn git_summary_with(workspace: &Path, program: &std::ffi::OsStr, timeout: std::t
     let git = |args: &[&str]| -> Result<Option<String>, ()> {
         let mut cmd = std::process::Command::new(program);
         // Repo config can't run programs here (GRAFT-0125): this runs at every session start.
-        crate::git::harden_in(&mut cmd, workspace).args(args);
+        // A repository git must not run in (SPEC-0006 AC294) gets no summary.
+        if crate::git::harden_in(&mut cmd, workspace).is_err() {
+            return Ok(None);
+        }
+        cmd.args(args);
         match output_with_timeout(&mut cmd, timeout) {
             Ok(o) if o.status.success() => Ok(Some(String::from_utf8_lossy(&o.stdout).trim_end().to_string())),
             Ok(_) | Err(RunError::Spawn(_)) => Ok(None),
@@ -239,7 +243,7 @@ fn git_summary_with(workspace: &Path, program: &std::ffi::OsStr, timeout: std::t
         Err(()) => return Some(SKIPPED.to_string()),
     };
     let mut out = format!("- Git branch: {branch}\n");
-    let Ok(status) = git(&["status", "--porcelain"]) else {
+    let Ok(status) = git(&["status", "--porcelain", crate::git::NO_SUBMODULES]) else {
         out.push_str(SKIPPED);
         return Some(out);
     };
