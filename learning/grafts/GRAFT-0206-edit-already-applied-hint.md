@@ -108,3 +108,18 @@ it). SPEC-0002 AC97-AC99.
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 604)
+
+The note replaced the closest-match lines whenever the new text was anywhere
+in the file, so when it was there for an unrelated reason (a sibling function
+already had the body being copied) the model was told its edit "may already
+have been applied" and lost the one hint that its old text was stale: the
+case this record's reject criterion names. Of the two options (show both, or
+give the note only where it fits) the second is the clearer one: a replay
+puts the new text where the old text was, so the note is now given only when
+the file line most like the old text (character-pair similarity of at least
+one half) is in or next to a place holding the new text, or no line is that
+similar; otherwise the closest-match lines around that line are shown
+instead (SPEC-0002 AC106). Test: files
+`hints::an_unrelated_copy_is_not_reported_as_applied`.

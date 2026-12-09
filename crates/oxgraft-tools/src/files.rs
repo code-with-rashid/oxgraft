@@ -1395,6 +1395,14 @@ mod limits {
 /// line numbers are shown, never file content; the edit tool only runs on a
 /// file the session has read or written (GRAFT-0028), so a file the rules deny
 /// reading never gets here.
+///
+/// A replay leaves the new text where the old text was, so the note is given
+/// only when the line that most resembles the old text is in (or next to)
+/// one of those places, or no line resembles it. When it is elsewhere (the
+/// new text is there for another reason: a sibling function already has the
+/// body being copied), the closest-match lines around it are returned
+/// instead, so the model sees that its old text is stale (review fix,
+/// SPEC-0002 AC106).
 fn already_applied(file: &str, old: &str, new: &str, path: &str) -> Option<String> {
     let wanted = new.trim();
     let old = old.trim();
@@ -1403,6 +1411,14 @@ fn already_applied(file: &str, old: &str, new: &str, path: &str) -> Option<Strin
     }
     let line_of = |at: usize| file[..at].matches('\n').count() + 1;
     let found: Vec<usize> = file.match_indices(wanted).map(|(at, _)| line_of(at)).take(4).collect();
+    if found.len() < 4
+        && let Some(closest) = closest_line(file, old)
+    {
+        let height = wanted.lines().count();
+        if !found.iter().any(|&at| closest + 1 >= at && closest <= at + height) {
+            return Some(show_lines(file, closest - 1));
+        }
+    }
     let at = match found.as_slice() {
         [] | [_, _, _, _] => return None,
         [one] => format!("line {one}"),
@@ -1414,6 +1430,55 @@ fn already_applied(file: &str, old: &str, new: &str, path: &str) -> Option<Strin
         "The new text is already in `{path}` ({at}); this edit may already have been applied. Read those lines \
          before retrying."
     ))
+}
+
+/// The 1-based number of the file line that most resembles a line of `old`
+/// (trimmed; lines under 4 characters are skipped), by the share of
+/// character pairs they have in common; `None` when no line reaches half.
+fn closest_line(file: &str, old: &str) -> Option<usize> {
+    fn pairs(s: &str) -> Vec<(char, char)> {
+        let mut v: Vec<(char, char)> = s.chars().zip(s.chars().skip(1)).collect();
+        v.sort_unstable();
+        v
+    }
+    fn shared(a: &[(char, char)], b: &[(char, char)]) -> usize {
+        let (mut i, mut j, mut n) = (0, 0, 0);
+        while i < a.len() && j < b.len() {
+            match a[i].cmp(&b[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => (i, j, n) = (i + 1, j + 1, n + 1),
+            }
+        }
+        n
+    }
+    let wanted: Vec<(usize, Vec<(char, char)>)> =
+        old.lines().map(str::trim).filter(|l| l.chars().count() >= 4).map(|l| (l.len(), pairs(l))).collect();
+    let mut best: Option<(f64, usize)> = None;
+    for (n, line) in file.lines().enumerate() {
+        let line = line.trim();
+        for (len, want) in &wanted {
+            // Lines of very different length can't be close: skip the work.
+            if line.len() * 2 < *len || line.len() > len * 2 {
+                continue;
+            }
+            let have = pairs(line);
+            let score = 2.0 * shared(want, &have) as f64 / (want.len() + have.len()).max(1) as f64;
+            if score >= 0.5 && best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, n + 1));
+            }
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+/// File lines `at - 2 ..= at + 2` (0-based `at`), numbered, as the
+/// closest-match hint shows them.
+fn show_lines(file: &str, at: usize) -> String {
+    let lines: Vec<&str> = file.lines().collect();
+    let (start, end) = (at.saturating_sub(2), (at + 3).min(lines.len()));
+    let shown: Vec<String> = (start..end).map(|n| format!("{:>6}\t{}", n + 1, lines[n])).collect();
+    format!("Closest match in the file (copy these lines exactly):\n{}", shown.join("\n"))
 }
 
 /// The (old, new) text of each SEARCH/REPLACE block or patch hunk in an edit,
@@ -1485,10 +1550,7 @@ fn nearest_lines(file: &str, edit: &str) -> Option<String> {
             continue;
         }
         if let Some(i) = lines.iter().position(|l| l.trim() == wanted) {
-            let start = i.saturating_sub(2);
-            let end = (i + 3).min(lines.len());
-            let shown: Vec<String> = (start..end).map(|n| format!("{:>6}\t{}", n + 1, lines[n])).collect();
-            return Some(format!("Closest match in the file (copy these lines exactly):\n{}", shown.join("\n")));
+            return Some(show_lines(file, i));
         }
     }
     None
@@ -1557,6 +1619,31 @@ mod hints {
         let three = "return compute_total(items, tax_rate)\n".repeat(3);
         let note = already_applied(&three, "zzz", "return compute_total(items, tax_rate)", "a").unwrap();
         assert!(note.contains("(lines 1, 2 and 3)"), "{note}");
+    }
+
+    // SPEC-0002 AC106 (review fix R4): when the new text is in the file for
+    // another reason (a sibling already has it) and the line most like the
+    // old text is elsewhere, there is no "already applied" note: the closest
+    // match is shown, single and batched.
+    #[test]
+    fn an_unrelated_copy_is_not_reported_as_applied() {
+        let f = Fixture::new("r4");
+        let file = "def f():\n    return compute_total(items, tax_rate)\n\ndef g():\n    return compute(items, rate)\n";
+        f.file("a.py", file);
+        // g() should become like f(); the old text is stale (missing `, rate`).
+        let input = json!({"path": "a.py", "old_string": "    return compute(items)",
+            "new_string": "    return compute_total(items, tax_rate)"});
+        let out = f.run(&Edit, input);
+        assert_eq!(out.error_kind, Some(ToolErrorKind::NoMatch), "{}", out.content);
+        assert!(!out.content.contains(APPLIED), "g() was never changed, yet: {}", out.content);
+        assert!(out.content.contains("Closest match") && out.content.contains("     5\t"), "{}", out.content);
+        let out = f.run(
+            &Edit,
+            json!({"path": "a.py", "edits": [{"old_string": "    return compute(items)",
+                "new_string": "    return compute_total(items, tax_rate)"}]}),
+        );
+        assert!(!out.content.contains(APPLIED) && out.content.contains("     5\t"), "{}", out.content);
+        assert_eq!(f.read("a.py"), file);
     }
 
     // SPEC-0002 AC97 (GRAFT-0206): batched edits get the note per entry that

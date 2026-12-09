@@ -363,3 +363,10 @@ tools beat many overlapping ones) that is safe by default.
   for all entries of a batch) and maps a span back by walking the file,
   with no per-byte offset table. On a 10 MB ASCII file a failing edit
   spends less than half its time in this tier.
+- **AC106** (review fix, iteration 604; amends AC97) The AC97 note is given
+  only when the file line that most resembles a line of the old text
+  (trimmed, 4 characters or more; at least half of their character pairs in
+  common) lies within, or next to, a place where the new text was found, or
+  when no line resembles it that much. Otherwise the new text is there for
+  another reason, and the failure shows the closest-match lines around that
+  line (numbered, as GRAFT-0035's hint does) in place of the note.
