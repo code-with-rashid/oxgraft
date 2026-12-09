@@ -68,8 +68,15 @@ pub fn shell_kind() -> ShellKind {
 /// The program and leading arguments that run one command line in this shell.
 /// Hooks and `verify_command` use the same shell.
 pub fn shell_program() -> (std::path::PathBuf, Vec<String>) {
-    match shell_kind() {
-        ShellKind::Posix(sh) => (sh, vec!["-c".into()]),
+    shell_program_for(&shell_kind())
+}
+
+/// [`shell_program`] for a shell already found: a caller that also needs to
+/// know the shell's language (hook pinning, SPEC-0005 AC148) finds the kind
+/// once and derives both, so they can't disagree.
+pub fn shell_program_for(kind: &ShellKind) -> (std::path::PathBuf, Vec<String>) {
+    match kind {
+        ShellKind::Posix(sh) => (sh.clone(), vec!["-c".into()]),
         ShellKind::PowerShell => {
             ("powershell".into(), vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into()])
         }
@@ -102,7 +109,7 @@ fn invocation(
         }
         ShellKind::Posix(sh) => (sh.clone(), vec!["-c".into(), command.to_string()], None),
         ShellKind::PowerShell => {
-            let (program, mut args) = shell_program();
+            let (program, mut args) = shell_program_for(kind);
             args.push(command.to_string());
             (program, args, None)
         }

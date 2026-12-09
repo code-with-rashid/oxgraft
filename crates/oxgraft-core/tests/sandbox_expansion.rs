@@ -741,7 +741,7 @@ fn an_expansion_over_an_unpinned_hook_file_is_refused() {
         start_in: None,
         cwd: None,
     };
-    let pins = oxgraft_core::hooks::Pins::take(&[hook], &d.ws(), &[], true);
+    let pins = oxgraft_core::hooks::Pins::take(&[hook], &d.ws(), &[], true, oxgraft_core::hooks::ShellSyntax::Sh);
     for answer in [Expand::Once, Expand::Session] {
         let person = Person::new(vec![], vec![answer]);
         let mut session = Session::new("mock", "test", &d.ws());

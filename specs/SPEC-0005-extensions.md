@@ -856,3 +856,12 @@ scripts) without letting a cloned repository run code unasked.
   that is not a name, and a `tools` key given more than once. Only no
   `tools` key, an empty or null value, or a value of only comments still
   means every subagent tool (AC119, AC134).
+- **AC148** (review, iteration 774; amends AC120, AC121 and AC136) Hooks
+  are read as `sh` only when an `sh` runs them. On Windows with no `sh`
+  found (no `OXGRAFT_SHELL`, no `sh.exe` on `PATH`, no Git Bash in Program
+  Files) hooks run through PowerShell, and then no hook is modelled: where
+  hooks are strict every hook is refused, saying that hooks run through
+  PowerShell here, that strict mode can only check sh hooks, and to install
+  Git Bash or trust the workspace; elsewhere each hook gets a warning. The
+  CLI finds the shell once and derives both the shell hooks run in and the
+  language they are scanned as from it, so the two can't disagree.

@@ -62,6 +62,18 @@ impl Default for Shell {
     }
 }
 
+/// The language of the shell that runs hooks, as the CLI found it with the
+/// same call that picked [`Shell`] (SPEC-0005 AC148). Core can't look: the
+/// shell is chosen by `oxgraft-tools`. [`Pins::take`] models only `sh`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShellSyntax {
+    /// A POSIX `sh` (Git Bash's on Windows).
+    #[default]
+    Sh,
+    /// Windows PowerShell: no `sh` was found.
+    PowerShell,
+}
+
 impl Shell {
     pub fn command(&self, line: &str) -> Command {
         let mut c = Command::new(&self.program);
@@ -369,7 +381,20 @@ impl Pins {
     /// its path names ([`Roots::reach`], AC126). With `strict`, a path given
     /// to a program Oxgraft doesn't know that lies inside (and is not a
     /// directory) also makes the hook unreadable (AC132).
-    pub fn take(hooks: &[Hook], workspace: &Path, roots: &[std::path::PathBuf], strict: bool) -> Self {
+    ///
+    /// The scan reads commands as `sh` does. When hooks run through another
+    /// shell (`syntax`), no hook is modelled: each is refused with `strict`
+    /// and warned about otherwise (AC148).
+    pub fn take(
+        hooks: &[Hook],
+        workspace: &Path,
+        roots: &[std::path::PathBuf],
+        strict: bool,
+        syntax: ShellSyntax,
+    ) -> Self {
+        if syntax != ShellSyntax::Sh {
+            return Self::unmodelled_shell(hooks, strict);
+        }
         let roots = Roots::new(workspace, roots);
         // A secret-looking variable is hidden from a writing subagent's hooks,
         // so its value then is not the one seen now.
@@ -448,6 +473,37 @@ impl Pins {
                     "hook `{}`: Oxgraft can't tell which files it runs ({why}), so a change the agent makes to \
                      them is not caught",
                     hook.command
+                ));
+            }
+        }
+        out
+    }
+
+    /// Every hook unmodelled, as hooks run through PowerShell and the scan
+    /// reads only `sh` (SPEC-0005 AC148): read as `sh`, a PowerShell command
+    /// could pass the scan while it runs a file the agent wrote.
+    fn unmodelled_shell(hooks: &[Hook], strict: bool) -> Self {
+        let mut out = Self::default();
+        for hook in hooks {
+            let command = &hook.command;
+            if strict {
+                out.warnings.push(format!(
+                    "hook `{command}` is not run in this session: hooks run through PowerShell here, and strict \
+                     mode can only check sh hooks (which files a hook runs, so that the agent can't change them; \
+                     hooks run outside the sandbox). Install Git Bash (or set OXGRAFT_SHELL to an sh) or trust the \
+                     workspace"
+                ));
+                out.refused.push((
+                    command.clone(),
+                    format!(
+                        "hook `{command}` was not run: hooks run through PowerShell here; strict mode can only \
+                         check sh hooks; install Git Bash or trust the workspace"
+                    ),
+                ));
+            } else {
+                out.warnings.push(format!(
+                    "hook `{command}`: hooks run through PowerShell here and Oxgraft can only read sh hooks, so it \
+                     can't tell which files this one runs, and a change the agent makes to them is not caught"
                 ));
             }
         }
@@ -1663,7 +1719,7 @@ mod tests {
         std::fs::write(ws.join("hook.sh"), "exit 0\n").unwrap();
         let mut h = hook("sh ./hook.sh");
         let missing = Hook { command: "./later.sh".into(), ..hook("") };
-        let pins = Pins::take(&[h.clone(), missing.clone()], &ws, &[], false);
+        let pins = Pins::take(&[h.clone(), missing.clone()], &ws, &[], false, ShellSyntax::Sh);
         assert!(!pins.is_empty());
         let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
         let run = |h: &Hook| h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
@@ -1682,8 +1738,11 @@ mod tests {
         let other = std::env::temp_dir().join(format!("oxgraft-hook-other-{}", std::process::id()));
         std::fs::create_dir_all(&other).unwrap();
         h.start_in = Some(other.clone());
-        assert!(Pins::take(&[h.clone()], &ws, &[], false).is_empty());
-        assert!(!Pins::take(&[h], &ws, std::slice::from_ref(&other), false).is_empty(), "a writable root is pinned");
+        assert!(Pins::take(&[h.clone()], &ws, &[], false, ShellSyntax::Sh).is_empty());
+        assert!(
+            !Pins::take(&[h], &ws, std::slice::from_ref(&other), false, ShellSyntax::Sh).is_empty(),
+            "a writable root is pinned"
+        );
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&other);
     }
@@ -1719,7 +1778,7 @@ mod tests {
                 std::fs::write(ws.join(f), "exit 0\n").unwrap();
             }
             let h = Hook { command: command.into(), ..hook("") };
-            let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], false);
+            let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], false, ShellSyntax::Sh);
             for f in ["x.sh", "my x.sh", "scripts/x.sh"] {
                 std::fs::write(ws.join(f), "exit 0 # changed\n").unwrap();
             }
@@ -1753,7 +1812,7 @@ mod tests {
         std::os::unix::fs::symlink("../shared", ws.join("tools")).unwrap();
         std::os::unix::fs::symlink(base.join("shared/lint.sh"), ws.join("lint2.sh")).unwrap();
         let h = Hook { command: "sh ./tools/lint.sh".into(), ..hook("") };
-        let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], true);
+        let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], true, ShellSyntax::Sh);
         assert!(pins.warnings().is_empty(), "{:?}", pins.warnings());
         assert!(!pins.is_empty(), "the script behind the link is pinned");
         let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
@@ -1787,6 +1846,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // SPEC-0005 AC148 (iteration 774): hooks that run through PowerShell
+    // are not modelled. A command that passes as `sh` (and names a file the
+    // agent can write) is refused where hooks are strict, and warned about
+    // otherwise; no shell is run, so this holds on every platform.
+    #[test]
+    fn powershell_hooks_are_never_modelled() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-hook-pwsh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("lint.sh"), "exit 0\n").unwrap();
+        let hooks = [hook("sh ./lint.sh"), hook("cargo fmt --all"), hook("& ./lint.ps1")];
+        // As sh, the first two are modelled and pass strict mode.
+        let sh = Pins::take(&hooks[..2], &ws, &[], true, ShellSyntax::Sh);
+        assert!(sh.refused.is_empty() && sh.warnings().is_empty(), "{:?}", sh.warnings());
+        let strict = Pins::take(&hooks, &ws, &[], true, ShellSyntax::PowerShell);
+        assert_eq!(strict.refused.len(), hooks.len());
+        for h in &hooks {
+            let why = strict.check(h).unwrap_err();
+            assert!(why.contains("hooks run through PowerShell here"), "{why}");
+            assert!(why.contains("strict mode can only check sh hooks"), "{why}");
+            assert!(why.contains("install Git Bash or trust the workspace"), "{why}");
+        }
+        assert_eq!(strict.warnings().len(), hooks.len());
+        let loose = Pins::take(&hooks, &ws, &[], false, ShellSyntax::PowerShell);
+        assert!(loose.refused.is_empty());
+        assert!(loose.check(&hooks[0]).is_ok());
+        assert_eq!(loose.warnings().len(), hooks.len());
+        assert!(loose.warnings().iter().all(|w| w.contains("PowerShell")), "{:?}", loose.warnings());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     // SPEC-0005 AC132 (review-regress5, iteration 742): where hooks are
     // strict, a program Oxgraft doesn't know given a path the agent can
     // write (not a directory) is not run; common formatter and linter hooks
@@ -1805,7 +1895,7 @@ mod tests {
             std::fs::write(ws.join(f), "exit 0\n").unwrap();
         }
         let refused = |command: &str, strict: bool| {
-            let pins = Pins::take(&[Hook { command: command.into(), ..hook("") }], &ws, &[], strict);
+            let pins = Pins::take(&[Hook { command: command.into(), ..hook("") }], &ws, &[], strict, ShellSyntax::Sh);
             pins.refused.iter().any(|(c, _)| c == command)
         };
         for command in
@@ -1828,7 +1918,7 @@ mod tests {
         }
         // Outside every root: not refused, but kept for expansions (AC133).
         let outside = format!("uv run {}", base.join("out/x.py").display());
-        let pins = Pins::take(&[Hook { command: outside.clone(), ..hook("") }], &ws, &[], true);
+        let pins = Pins::take(&[Hook { command: outside.clone(), ..hook("") }], &ws, &[], true, ShellSyntax::Sh);
         assert!(pins.refused.is_empty());
         assert!(pins.unpinned_in(&base.join("out")).is_some_and(|(c, _)| c == outside));
         let _ = std::fs::remove_dir_all(&base);
@@ -1854,7 +1944,7 @@ mod tests {
         }
         let take = |commands: &[&str], strict: bool| {
             let hooks: Vec<Hook> = commands.iter().map(|c| Hook { command: c.to_string(), ..hook("") }).collect();
-            Pins::take(&hooks, &ws, &[], strict)
+            Pins::take(&hooks, &ws, &[], strict, ShellSyntax::Sh)
         };
         let common = [
             "npx lint-staged",
@@ -1947,7 +2037,8 @@ mod tests {
         std::fs::write(base.join("shared/lint.sh"), "exit 0\n").unwrap();
         std::os::unix::fs::symlink(base.join("shared"), base.join("other/link")).unwrap();
         let command = format!("sh {}", base.join("shared/lint.sh").display());
-        let pins = Pins::take(&[Hook { command: command.clone(), ..hook("") }], &base.join("ws"), &[], true);
+        let pins =
+            Pins::take(&[Hook { command: command.clone(), ..hook("") }], &base.join("ws"), &[], true, ShellSyntax::Sh);
         assert!(pins.is_empty(), "outside every root: not pinned");
         let (c, f) = pins.unpinned_in(&base.join("shared")).expect("named");
         assert_eq!((c, f), (command.as_str(), base.join("shared/lint.sh").as_path()));
@@ -1976,7 +2067,7 @@ mod tests {
             std::fs::write(ws.join("x.sh"), "exit 0\n").unwrap();
             std::fs::write(ws.join("swap.sh"), swap).unwrap();
             let h = Hook { command: "sh ./x.sh; sh ./swap.sh".into(), ..hook("") };
-            let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], false);
+            let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], false, ShellSyntax::Sh);
             let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
             let ran = h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
             assert!(

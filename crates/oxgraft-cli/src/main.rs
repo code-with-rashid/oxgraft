@@ -1320,8 +1320,10 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             Err(e) => render::warn(format_args!("memory is off: {e}")),
         }
     }
-    let (program, args) = oxgraft_tools::shell_program();
-    config.shell = oxgraft_core::hooks::Shell { program, args };
+    // SPEC-0005 AC148: the shell is found once; the pins are taken for the
+    // language of the shell the hooks will run in.
+    let (hook_shell, hook_syntax) = hook_shell(&oxgraft_tools::shell_kind());
+    config.shell = hook_shell;
     // SPEC-0005 AC75: in an untrusted workspace every hook and MCP server comes from
     // the user config; they start outside the repository so it can't supply their code:
     // in a private empty directory made for this run, never $HOME (AC76-AC78).
@@ -1351,7 +1353,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     // A hook whose files can't be read for sure is not run where the agent's
     // commands are confined or the workspace is untrusted (SPEC-0005 AC121).
     let strict = !cfg.trusted || confines_writes(toolkit.sandbox.as_ref());
-    let pins = oxgraft_core::hooks::Pins::take(&config.hooks, &ws, &writable_roots, strict);
+    let pins = oxgraft_core::hooks::Pins::take(&config.hooks, &ws, &writable_roots, strict, hook_syntax);
     for w in pins.warnings() {
         render::warn(w);
     }
@@ -1944,6 +1946,54 @@ fn read_line_lossy(input: &mut dyn BufRead, line: &mut String) -> std::io::Resul
         }
     }
     Ok(n)
+}
+
+/// The shell hooks run in, and its language for hook pinning, both from one
+/// [`oxgraft_tools::ShellKind`] (SPEC-0005 AC148): the scan models only `sh`,
+/// so it must know when hooks will run through PowerShell (Windows with no
+/// `sh` found) instead of guessing separately.
+fn hook_shell(kind: &oxgraft_tools::ShellKind) -> (oxgraft_core::hooks::Shell, oxgraft_core::hooks::ShellSyntax) {
+    let (program, args) = oxgraft_tools::shell_program_for(kind);
+    let syntax = match kind {
+        oxgraft_tools::ShellKind::Posix(_) => oxgraft_core::hooks::ShellSyntax::Sh,
+        oxgraft_tools::ShellKind::PowerShell => oxgraft_core::hooks::ShellSyntax::PowerShell,
+    };
+    (oxgraft_core::hooks::Shell { program, args }, syntax)
+}
+
+#[cfg(test)]
+mod hook_shell_tests {
+    use super::*;
+    use oxgraft_core::hooks::{Hook, HookEvent, Pins, ShellSyntax};
+    use oxgraft_tools::ShellKind;
+
+    // SPEC-0005 AC148 (iteration 774): the pins are taken for the shell the
+    // hooks run in; with PowerShell every hook is refused where hooks are
+    // strict, whatever the platform this test runs on.
+    #[test]
+    fn hooks_run_through_powershell_are_refused_in_strict_mode() {
+        let (shell, syntax) = hook_shell(&ShellKind::PowerShell);
+        assert_eq!(syntax, ShellSyntax::PowerShell);
+        assert_eq!(shell.program, PathBuf::from("powershell"));
+        let (shell, syntax) = hook_shell(&ShellKind::Posix("sh".into()));
+        assert_eq!(syntax, ShellSyntax::Sh);
+        assert_eq!(shell.args, vec!["-c".to_string()]);
+
+        let ws = std::env::temp_dir();
+        let hooks = [Hook {
+            event: HookEvent::PreTool,
+            tools: vec!["bash".into()],
+            command: "cargo fmt --all".into(),
+            timeout_secs: 5,
+            start_in: None,
+            cwd: None,
+        }];
+        let (_, syntax) = hook_shell(&ShellKind::PowerShell);
+        let why = Pins::take(&hooks, &ws, &[], true, syntax).check(&hooks[0]).unwrap_err();
+        assert!(why.contains("hooks run through PowerShell here"), "{why}");
+        let (_, syntax) = hook_shell(&ShellKind::Posix("sh".into()));
+        assert!(Pins::take(&hooks, &ws, &[], true, syntax).check(&hooks[0]).is_ok());
+    }
 }
 
 /// Run a command the user typed with `!` in chat (GRAFT-0058): the user's own
