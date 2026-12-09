@@ -133,7 +133,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review 400–416 fallback/profile findings: broken fallback member turns retryable into fatal, rests vs retries, merged cut-off text, chat fallback silent, allowlist and subagents, safety line in prompt overrides (430+)
 - [x] Review of iterations 417–439 (value sets in the rails, runner fail-closed, fallback chain fixes, profile allowlist/prompt fixes)
 - [x] Fix review 417–439 findings with coarse fail-closed rules (shift past the end, special-builtin prefix assignments, mix enumeration slow and noisy, quoted pid finders, runner option values) (440+)
-- [ ] Review of iterations 440–461 (coarse rails rules, per-conversation fallback rests, sentinel signal ignore, saved-output lock)
+- [x] Review of iterations 440–461 (coarse rails rules, per-conversation fallback rests, sentinel signal ignore, saved-output lock)
+- [ ] Fix review 440–461 findings with coarse rules: uncertain IFS, aliases, functions forwarding to kill, NOT_RUNNERS that run commands, same-line symlinks, `mv`/`rsync --delete` (462+)
 - [x] ADR 0019 (proposed): reasoning-token count on the thinking line (STATUS Next up 4); GRAFT-0201 proposed
 - [x] Discovery: first reviews of freehand (microsoft/FreeHand) and janus; 13 non-harnesses ignored; grafts started:
   - [x] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
@@ -398,5 +399,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 05:45: fixes 440–449 merged (100k fuzzed lines vs the previous tip: 0 ask→allow, 0 panics; 19 allow→ask, all intended).
 - 2026-12-09 05:55: flaky-test hunt: two hid product bugs, both fixed (460: a check's sentinel could be killed by `kill 0` before it ignored signals; 461: an in-use check on saved outputs kept its lock in a spawning child); one was a test-only lock issue. 450–459 unused.
 - 2026-12-09 06:20: ADR 0019 (reasoning-token count, proposed) and GRAFT-0201 written; needs maintainer acceptance (seam change: optional `Usage.reasoning_tokens`).
+- 2026-12-09 06:45: review of 440–461: no regressions from 440–449 (fallback LRU, sentinel and saved-output fixes held up), but 3 older structural gaps (uncertain IFS, aliases under dash `sh -c`, functions forwarding args to `kill`) that 443 exposed more widely; fixes 462+ with coarse fail-closed rules (R51).
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
