@@ -58,3 +58,12 @@ display safety fix; pending maintainer review.
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 583): stored session text
+
+Model output was already stripped, but session files are workspace content:
+a planted `title` printed by `oxgraft sessions` carried raw OSC 0 / OSC 52
+sequences (terminal title, clipboard write). Ids, titles, models, checkpoint
+and worktree labels and `undo` lines now go through `escape_for_display`
+wherever they are printed, and `oxgraft export` to a terminal through
+`plain`. SPEC-0004 AC54; test `planted_session_title_is_escaped_in_listings`.

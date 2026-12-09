@@ -241,3 +241,12 @@ otherwise an error explaining how to choose one.
   `.oxgraft/sessions` is a link, `run` and `chat` go on with an ephemeral
   session and a warning naming the link; `sessions prune` refuses; the OS
   sandbox refuses (fail closed).
+- **AC54** (review fix, iteration 583) Text read back from a saved session
+  or worktree record (ids, titles, models, checkpoint labels, `undo` lines)
+  is printed with control, bidi and invisible characters escaped (`\x1b`,
+  as approval prompts show them), in `oxgraft sessions`, chat `/sessions`
+  and `/resume`, `checkpoints`, `undo` and the worktree list; `oxgraft
+  export` to a terminal drops escape sequences (piped, it is written as
+  saved). A planted title such as `ESC ] 52 ; c ; … BEL` (a clipboard
+  write) never reaches the terminal raw; `sessions --json` escapes it as
+  JSON.

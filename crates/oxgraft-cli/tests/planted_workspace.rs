@@ -312,3 +312,25 @@ fn planted_oxgraft_symlinks_never_redirect_session_files() {
     assert!(out.status.success(), "{}", log(&out));
     assert!(log(&out).contains("symbolic link") && log(&out).contains("not saved"), "{}", log(&out));
 }
+
+// SPEC-0004 AC54: a planted session's title reaches the terminal escaped, not
+// as raw escape sequences (OSC 52 clipboard write, OSC 0 title).
+#[test]
+fn planted_session_title_is_escaped_in_listings() {
+    let ws = Ws::new("title-esc");
+    let first = ws.oxgraft(&["run", "--model", &ws.script(json!([{"text": "hi"}])), "hello"]);
+    let dir = ws.0.join(".oxgraft/sessions");
+    let file = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .unwrap_or_else(|| panic!("no session saved:\n{}", log(&first)));
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
+    v["id"] = json!("zz-planted");
+    v["model"] = json!("m\u{1b}[2J");
+    v["title"] = json!("X\u{1b}]52;c;ZWNobyBwd24K\u{7}Y");
+    std::fs::write(dir.join("zz-planted.json"), v.to_string()).unwrap();
+    let out = ws.oxgraft(&["sessions"]);
+    assert!(!out.stdout.contains(&0x1b) && !out.stdout.contains(&0x07), "raw control bytes printed:\n{}", log(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(r"X\x1b]52;c;ZWNobyBwd24K\x07Y"), "{}", log(&out));
+}

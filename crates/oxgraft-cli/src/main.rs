@@ -350,9 +350,11 @@ fn worktree_command(common: &Common, action: WorktreeAction) -> CliResult {
             for entry in all {
                 match entry {
                     Ok(c) => {
+                        // Worktree records are workspace content (SPEC-0004 AC54).
+                        let e = render::escape_for_display;
                         let label =
-                            if c.record.label.is_empty() { String::new() } else { format!(" {}", c.record.label) };
-                        println!("{} ({}){label}: {}", c.record.id, c.record.created, c.summary());
+                            if c.record.label.is_empty() { String::new() } else { format!(" {}", e(&c.record.label)) };
+                        println!("{} ({}){label}: {}", e(&c.record.id), e(&c.record.created), c.summary());
                     }
                     Err((id, e)) => println!("{id}: {e}"),
                 }
@@ -753,14 +755,16 @@ fn dispatch(cli: Cli) -> CliResult {
             if sessions.is_empty() {
                 println!("no sessions in {}", ws.display());
             }
+            // Session files are workspace content: a planted title must not reach
+            // the terminal as escape sequences (review fix, SPEC-0004 AC54).
             for s in sessions {
                 println!(
                     "{}  {:<28} {:>3} msgs  {:>6} files changed  {}",
-                    s.id,
-                    s.model,
+                    render::escape_for_display(&s.id),
+                    render::escape_for_display(&s.model),
                     s.messages.len(),
                     s.changed_files.len(),
-                    s.title
+                    render::escape_for_display(&s.title)
                 );
             }
             Ok(0)
@@ -773,7 +777,7 @@ fn dispatch(cli: Cli) -> CliResult {
             }
             // SPEC-0004 AC50: refused as a whole if any record leaves the workspace.
             for line in session.undo(&ws).map_err(|e| (EXIT_ERROR, e))? {
-                println!("{line}");
+                println!("{}", render::escape_for_display(&line));
             }
             Ok(0)
         }
@@ -851,6 +855,8 @@ fn dispatch(cli: Cli) -> CliResult {
                     std::fs::write(&path, text).map_err(|e| (EXIT_ERROR, format!("{}: {e}", path.display())))?;
                     eprintln!("wrote {}", path.display());
                 }
+                // On a terminal, without escape sequences (SPEC-0004 AC54); piped, as saved.
+                None if std::io::stdout().is_terminal() => print!("{}", render::plain(&text)),
                 None => print!("{text}"),
             }
             Ok(0)
@@ -2113,7 +2119,9 @@ fn checkpoint_lines(ws: &Path, session: &Session) -> Result<Vec<String>, String>
             .and_then(|p| cp.diff_stat(p, &c.commit).ok())
             .and_then(|s| s.lines().last().map(|l| l.trim().to_string()))
             .unwrap_or_default();
-        out.push(format!("  {n:>3}  {:<10} {}  {stat}", c.label, &c.commit[..c.commit.len().min(10)]));
+        let label = render::escape_for_display(&c.label);
+        let commit = render::escape_for_display(&c.commit[..c.commit.len().min(10)]);
+        out.push(format!("  {n:>3}  {label:<10} {commit}  {stat}"));
         previous = Some(&c.commit);
     }
     Ok(out)
@@ -2293,7 +2301,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
             }
             "/sessions" => {
                 for s in Session::list(&session.workspace) {
-                    eprintln!("{}  {}", s.id, s.title);
+                    eprintln!("{}  {}", render::escape_for_display(&s.id), render::escape_for_display(&s.title));
                 }
                 continue;
             }
@@ -2388,8 +2396,8 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                             .unwrap_or_default();
                         eprintln!(
                             "resumed session {}: {} ({} messages)",
-                            session.id,
-                            session.title,
+                            render::escape_for_display(&session.id),
+                            render::escape_for_display(&session.title),
                             session.messages.len()
                         );
                         if !last.is_empty() {
