@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772 and 774–775 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778 and 800–802 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -200,6 +200,19 @@ only the hook's own text? (2) should unknown programs keep running in strict
 mode with only path-looking arguments checked, or be refused unless listed?
 (3) which shells are in scope (dash, bash, bash --posix)? the fixes take the
 stricter reading where they differ.
+Upstream triage (776–778, watcher 23:24): OpenAI structured refusals end the
+turn as a refusal (opencode v2.5.1); stdio MCP servers run in their own process
+group and are stopped with their helpers; MCP tools whose parameter names model
+APIs refuse are left out with a warning (pi v1.9.0); GRAFT-0214 (provider
+headers helper, after claude-code v2.1.341) proposed. Questions: should the
+bash tool set `pipefail` (or report each stage's status) so `cargo test | tail`
+fails? GRAFT-0214: user config only, and also an `api_key_command`?
+Review-regress7 fixes 800–802: agent/command front matter after a BOM is read,
+and front matter that can't be read exactly gives the agent no tools (filed as
+SPEC-0006 AC393–394 because SPEC-0005 numbers were reserved; renumber?); a
+relative `XDG_CONFIG_HOME` now refuses sandboxed commands when credentials are
+hidden (question: resolve it against the workspace and set it absolute
+instead?).
 Review-regress6 fixes 768–772: under Seatbelt, directories above a hidden
 store in a temp dir or writable root can't be renamed; `~/.config/git/
 credentials`, `$XDG_CONFIG_HOME/git/credentials`, `AZURE_CONFIG_DIR` and `NETRC`
