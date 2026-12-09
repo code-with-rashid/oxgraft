@@ -2,7 +2,7 @@
 id: GRAFT-0208
 title: Restore only the paths the agent's turns changed, leaving the user's own edits alone
 kind: adopt
-status: proposed
+status: trial
 seam: session
 donor: opencode
 donor_version: "v2.5.0"
@@ -67,27 +67,52 @@ reports), or if it is noticeably slower than `reset --hard` on a large repo
 
 ## Implementation
 
-Not started. Seam: none changed (checkpoint module and CLI only).
+Trial, iteration 598. No seam changed; checkpoint module and CLI only, so
+`strategy` stays empty. Opt-in: `oxgraft restore N --only-agent [--force]`
+and `/restore N --only-agent [--force]` in chat. Plain `restore N` keeps its
+whole-tree `reset --hard` (the record proposed making attributed restore the
+default and adding `--all`; that is left to the evaluation, since defaults
+change only with evidence).
 
-- `Checkpoints::restore_paths(target, paths)`: for each path, run
-  `git checkout <target> -- <path>` if the target has it, or remove the
-  file if it did not exist at the target. Same bounded-git and gitattributes
-  rules as `restore`. Take the safety checkpoint first.
-- Attribution, in `oxgraft-cli` (`restore_checkpoint`): walk the session's
-  checkpoint records after N. For each agent interval (`start`→`turn i`,
-  `turn i`→`turn i+1`, `rubric`), collect `changed_files(from, to)`. Skip the
-  user intervals (last checkpoint of a run → next `start`, and
-  `pre-restore`).
-- Conflicts: a path also changed in a user interval, or changed on disk
-  since the last checkpoint, is listed and left alone unless `--force`.
-- Flags: attributed restore becomes the default for `restore` and
-  `/restore`. `--all` keeps today's whole-tree `reset --hard`. The message
-  lists restored, removed and skipped paths. The GRAFT-0048 summary hint
-  stays valid.
-- Tests (SPEC-0004 gets new acceptance criteria): user edit between runs
-  survives; agent-created file removed; bash-made change reverted; conflict
-  reported, then forced; `--all` matches old behaviour; nested-repo refusal
-  unchanged.
+- `Checkpoints::restore_agent_changes(records, n, force)`
+  (`crates/oxgraft-core/src/checkpoint.rs`): the target is checked exactly
+  as by `restore` (same gitlink refusal, now in `restorable`), a safety
+  snapshot is taken, then every interval after N is diffed. Intervals that
+  end at an agent checkpoint (`is_agent_label`: `turn N`, `rubric`) give the
+  agent's paths; every other interval (`start`, `pre-restore`, any unknown
+  label) and last checkpoint to now give the others' paths (fail closed:
+  what can't be attributed to the agent counts as the user's).
+- Conflicts (agent paths also in the others' set) refuse the restore with
+  the list, nothing changed and no record added, unless `force`.
+- Otherwise the safety commit is appended as `pre-restore`; paths absent
+  from the target are removed first (and the directories they leave empty;
+  never through a symlink or outside the workspace), then the rest are put
+  back in one `git checkout <target> --pathspec-from-file` with literal
+  pathspecs, so bytes stay exact under the workspace's `.gitattributes`
+  (raw `info/attributes`) and files inside nested repos (captured by
+  content) come back as with `restore`.
+- CLI (`crates/oxgraft-cli/src/main.rs`): `RestoreScope`, `parse_restore`
+  for chat, a message listing restored, removed and force-overwritten paths
+  (escaped, 20 each) and the undo command; `--force` requires
+  `--only-agent`.
+- Shared with GRAFT-0209: `is_agent_label` also decides which checkpoint
+  intervals feed its modified-files list.
+- Known limit: after any restore, the restore's own changes sit in a
+  non-agent interval, so a later `--only-agent` restore to before it may
+  report those paths as conflicts (safe direction).
+
+Adapted from OpenCode v2.5.0 (MIT): the attribution rule (restore only
+paths attributed to agent steps after the boundary, each to its state
+before the first reverted step, remove files those steps created, leave the
+rest alone), taken from its snapshot docs only: no OpenCode source was
+copied, so a `NOTICE` entry is a courtesy, not a requirement.
+
+SPEC-0004 AC58. Tests: `checkpoint::tests::agent_only_restore_keeps_the_users_changes`,
+`agent_only_restore_refuses_conflicts_unless_forced`,
+`agent_only_restore_handles_nested_repos`,
+`agent_labels_are_turns_and_the_rubric`,
+`restore_scope_tests::chat_restore_takes_the_agent_scope`, e2e
+`restore_only_agent_keeps_the_users_edits`.
 
 ## Evaluation
 

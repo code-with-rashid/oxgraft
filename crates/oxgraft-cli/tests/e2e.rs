@@ -3601,3 +3601,57 @@ fn compaction_carries_cumulative_file_lists() {
         assert_eq!(first.matches("<modified-files>").count(), 1, "{first}");
     }
 }
+
+// SPEC-0004 AC58 (GRAFT-0208): `restore N --only-agent` puts back what the
+// agent's turns changed (file tools and shell) and leaves the user's own edits
+// between runs alone; a path both changed is refused until `--force`; the
+// restore can itself be undone; `--force` alone is a usage error.
+#[test]
+fn restore_only_agent_keeps_the_users_edits() {
+    if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("git not installed; skipping");
+        return;
+    }
+    let ws = Ws::new("restore-agent");
+    std::fs::write(ws.0.join("keep.txt"), "original\n").unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "new.txt", "content": "from write\n"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo shell > made_by_shell.txt"}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "make files"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    // The user, between runs.
+    std::fs::write(ws.0.join("keep.txt"), "user edit\n").unwrap();
+    std::fs::write(ws.0.join("new.txt"), "user touched\n").unwrap();
+    std::fs::write(ws.0.join("user.txt"), "mine\n").unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo agent > agent2.txt"}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "--resume", "last", "more"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let refused = ws.oxgraft(&["restore", "0", "--only-agent"]);
+    let err = String::from_utf8_lossy(&refused.stderr).to_string();
+    assert_ne!(refused.status.code(), Some(0));
+    assert!(err.contains("new.txt") && err.contains("--force") && !err.contains("keep.txt"), "{err}");
+    assert!(ws.0.join("agent2.txt").exists() && ws.0.join("made_by_shell.txt").exists(), "refused: nothing changed");
+    assert_eq!(ws.oxgraft(&["restore", "0", "--force"]).status.code(), Some(2), "--force needs --only-agent");
+
+    let out = ws.oxgraft(&["restore", "0", "--only-agent", "--force"]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!ws.0.join("new.txt").exists() && !ws.0.join("made_by_shell.txt").exists());
+    assert!(!ws.0.join("agent2.txt").exists(), "a later run's shell change is reverted too");
+    assert_eq!(ws.read("keep.txt"), "user edit\n", "the user's own edit stays");
+    assert_eq!(ws.read("user.txt"), "mine\n");
+    assert!(said.contains("removed (created by the agent): agent2.txt, made_by_shell.txt, new.txt"), "{said}");
+    assert!(said.contains("overwritten (--force): new.txt"), "{said}");
+
+    let undo = said.split("undo with: oxgraft restore ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap();
+    let out = ws.oxgraft(&["restore", undo]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(ws.read("new.txt"), "user touched\n");
+    assert!(ws.0.join("agent2.txt").exists());
+}

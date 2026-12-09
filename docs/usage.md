@@ -167,6 +167,7 @@ oxgraft approvals suggest                 # allow rules for commands you keep ap
 oxgraft undo                              # restore files changed by the latest session
 oxgraft checkpoints                       # workspace snapshots of the latest session, one per changing turn
 oxgraft restore 2                         # put the workspace back to checkpoint 2 (undoable)
+oxgraft restore 2 --only-agent            # trial: only the paths the agent's turns changed since then; your own edits stay (--force for paths you both changed)
 oxgraft diff                              # everything the latest session changed, as a patch
 oxgraft config                            # settings in effect here, after every layer
 oxgraft --profile sandboxed run "…"       # shell commands confined to the workspace, offline

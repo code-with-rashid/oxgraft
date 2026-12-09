@@ -274,3 +274,20 @@ otherwise an error explaining how to choose one.
   device in a directory the snapshot walks fails the snapshot at once; either
   way the run's checkpoints are switched off with a warning and the session
   goes on.
+- **AC58** (GRAFT-0208, iteration 598) `oxgraft restore N --only-agent`
+  and `/restore N --only-agent` (trial; plain `restore N` is unchanged)
+  put back only the paths changed in the checkpoint intervals after N that
+  end at an agent checkpoint (`turn N`, `rubric`): each returns to its exact
+  bytes at N, a path that did not exist at N is removed (with directories
+  it leaves empty; never through a symlink), and one deleted since comes
+  back. Shell-made changes count, and files inside nested repositories are
+  handled as by `restore` (AC47: a checkpoint holding one only as a commit
+  id is refused). Every other interval (ending at `start` or
+  `pre-restore`) and the changes since the last checkpoint are the user's
+  and are left alone. A path changed in both is a conflict: without
+  `--force` the restore is refused with an error listing the paths, nothing
+  changes and no checkpoint is recorded; with `--force` (which needs
+  `--only-agent`) they are restored too and named. The safety checkpoint is
+  recorded as `pre-restore` once the restore goes ahead, and the message
+  lists restored, removed and overwritten paths (escaped, at most 20 each)
+  and how to undo it.

@@ -55,6 +55,19 @@ pub fn is_agent_label(label: &str) -> bool {
         || label.strip_prefix("turn ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// What [`Checkpoints::restore_agent_changes`] did (GRAFT-0208).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRestore {
+    /// The safety checkpoint taken first (recorded as `pre-restore`).
+    pub safety: String,
+    /// Paths put back to their state at the target checkpoint.
+    pub restored: Vec<String>,
+    /// Paths the agent created after the target checkpoint, removed.
+    pub removed: Vec<String>,
+    /// Paths someone else changed too, restored only because of `force`.
+    pub forced: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Checkpoints {
     git_dir: PathBuf,
@@ -269,6 +282,15 @@ impl Checkpoints {
     /// restore itself can be undone; returns that checkpoint's id. Files the
     /// checkpoints never saw (ignored ones) are left alone.
     pub fn restore(&self, commit: &str) -> Result<String, String> {
+        self.restorable(commit)?;
+        let safety = self.snapshot("before restore")?;
+        self.git(&["reset", "-q", "--hard", commit])?;
+        Ok(safety)
+    }
+
+    /// The paths in checkpoint `commit`, after checking it exists and can be
+    /// restored.
+    fn restorable(&self, commit: &str) -> Result<std::collections::HashSet<String>, String> {
         self.git(&["rev-parse", "-q", "--verify", &format!("{commit}^{{commit}}")])
             .map_err(|_| format!("no checkpoint `{commit}`"))?;
         // A checkpoint taken before nested repos were captured by content holds
@@ -287,9 +309,94 @@ impl Checkpoints {
                 gitlinks.join(", ")
             ));
         }
+        Ok(tree.split('\0').filter_map(|e| e.split_once('\t').map(|x| x.1.to_string())).collect())
+    }
+
+    /// Put back only the paths the agent's own turns changed after checkpoint
+    /// `number` of `records` (GRAFT-0208, after OpenCode's step-attributed
+    /// rollback): each returns to its state at that checkpoint, and one that
+    /// did not exist then is removed. Paths only the user changed (between
+    /// runs, before a restore, or since the last checkpoint) are left alone.
+    ///
+    /// Attribution comes from the checkpoints: the interval ending at a
+    /// `turn N` or `rubric` checkpoint is the agent's, any other interval, and
+    /// the changes since the last checkpoint, are not. A path changed in both
+    /// is a conflict: without `force` the restore is refused, listing them,
+    /// and nothing changes (fail closed). With it, conflicts are restored too.
+    ///
+    /// Takes a safety checkpoint first and, once it goes ahead, appends it to
+    /// `records` as `pre-restore`, so the restore can itself be undone.
+    pub fn restore_agent_changes(
+        &self,
+        records: &mut Vec<crate::session::CheckpointRecord>,
+        number: usize,
+        force: bool,
+    ) -> Result<AgentRestore, String> {
+        let target = records.get(number).ok_or_else(|| format!("no checkpoint {number}"))?.commit.clone();
+        let in_target = self.restorable(&target)?;
         let safety = self.snapshot("before restore")?;
-        self.git(&["reset", "-q", "--hard", commit])?;
-        Ok(safety)
+        let (mut agent, mut others) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        for i in number + 1..records.len() {
+            let changed = self.changed_files(&records[i - 1].commit, &records[i].commit)?;
+            if is_agent_label(&records[i].label) { &mut agent } else { &mut others }.extend(changed);
+        }
+        let last = &records.last().ok_or("no checkpoints")?.commit;
+        others.extend(self.changed_files(last, &safety)?);
+        let conflicts: Vec<String> = agent.intersection(&others).cloned().collect();
+        if !conflicts.is_empty() && !force {
+            return Err(format!(
+                "{} path(s) were changed both by the agent and by someone else (between runs, or since the last \
+                 checkpoint): {}; nothing was restored. Pass --force to restore them too, or restore the whole \
+                 workspace without --only-agent",
+                conflicts.len(),
+                conflicts.join(", ")
+            ));
+        }
+        records.push(crate::session::CheckpointRecord { label: "pre-restore".into(), commit: safety.clone() });
+        let (restored, removed): (Vec<String>, Vec<String>) = agent.into_iter().partition(|p| in_target.contains(p));
+        // Removals first: a file the agent turned into a directory comes back
+        // once the files it made inside are gone.
+        for path in &removed {
+            self.remove_file(path)?;
+        }
+        if !restored.is_empty() {
+            let list: Vec<u8> = restored.iter().flat_map(|p| format!(":(literal){p}\0").into_bytes()).collect();
+            self.git_with_input(
+                &["checkout", "-q", &target, "--pathspec-from-file=-", "--pathspec-file-nul"],
+                Some(&list),
+            )?;
+        }
+        Ok(AgentRestore { safety, restored, removed, forced: if force { conflicts } else { Vec::new() } })
+    }
+
+    /// Remove the workspace file at `rel` (a path from a checkpoint diff) and
+    /// the directories it leaves empty. Refuses a path through a symlink, so
+    /// nothing outside the workspace is ever removed.
+    fn remove_file(&self, rel: &str) -> Result<(), String> {
+        let path = self.workspace.join(rel);
+        let mut dir = path.parent();
+        if !path.starts_with(&self.workspace) || rel.split('/').any(|c| c == ".." || c.is_empty()) {
+            return Err(format!("{rel} is not a path inside the workspace; nothing was removed there"));
+        }
+        while let Some(d) = dir.filter(|d| *d != self.workspace) {
+            if std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("{rel} is below a symbolic link; nothing was removed there"));
+            }
+            dir = d.parent();
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot remove {rel}: {e}")),
+        }
+        let mut dir = path.parent();
+        while let Some(d) = dir.filter(|d| *d != self.workspace && d.starts_with(&self.workspace)) {
+            if std::fs::remove_dir(d).is_err() {
+                break; // not empty (or gone): stop
+            }
+            dir = d.parent();
+        }
+        Ok(())
     }
 
     /// Paths changed between two checkpoints, relative to the workspace.
@@ -648,7 +755,146 @@ mod tests {
         assert!(err.contains("sub") && err.contains("nothing was restored"), "{err}");
     }
 
-    // SPEC-0006 AC299 (GRAFT-0209): only turn and
+    fn record(cp: &Checkpoints, records: &mut Vec<crate::session::CheckpointRecord>, label: &str) {
+        let commit = cp.snapshot(label).unwrap();
+        records.push(crate::session::CheckpointRecord { label: label.into(), commit });
+    }
+
+    // SPEC-0004 AC58 (GRAFT-0208): an agent-only restore puts back what the
+    // agent's turns changed (edits, files it created or deleted, shell-made
+    // or not, exact bytes) and leaves what only the user changed, between
+    // runs or since the last checkpoint, alone.
+    #[test]
+    fn agent_only_restore_keeps_the_users_changes() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir) = (fresh("agent-only"), fresh("agent-only-git"));
+        std::fs::write(ws.join(".gitattributes"), "* text=auto\n").unwrap();
+        std::fs::write(ws.join("a.txt"), "a0\r\n").unwrap();
+        std::fs::write(ws.join("b.txt"), "b0\n").unwrap();
+        std::fs::write(ws.join("del.txt"), "del\n").unwrap();
+        std::fs::write(ws.join("u.txt"), "u0\n").unwrap();
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let mut records = Vec::new();
+        record(&cp, &mut records, "start");
+        // Run 1: the agent edits, creates (in a new directory) and deletes.
+        std::fs::write(ws.join("a.txt"), "a1\n").unwrap();
+        std::fs::create_dir_all(ws.join("made/deep")).unwrap();
+        std::fs::write(ws.join("made/deep/new.txt"), "new\n").unwrap();
+        std::fs::remove_file(ws.join("del.txt")).unwrap();
+        record(&cp, &mut records, "turn 1");
+        // Between runs: the user edits a file and adds one.
+        std::fs::write(ws.join("u.txt"), "u1 by the user\n").unwrap();
+        std::fs::write(ws.join("mine.txt"), "mine\n").unwrap();
+        record(&cp, &mut records, "start");
+        // Run 2: the agent edits again.
+        std::fs::write(ws.join("b.txt"), "b1\n").unwrap();
+        record(&cp, &mut records, "turn 1");
+        // After the last checkpoint: the user again.
+        std::fs::write(ws.join("late.txt"), "late\n").unwrap();
+
+        let done = cp.restore_agent_changes(&mut records, 0, false).unwrap();
+        let read = |p: &str| std::fs::read(ws.join(p)).map(|b| String::from_utf8_lossy(&b).to_string()).ok();
+        let got = (read("a.txt"), read("b.txt"), read("del.txt"), read("u.txt"), read("mine.txt"), read("late.txt"));
+        let made_gone = !ws.join("made").exists();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert_eq!(done.restored, ["a.txt", "b.txt", "del.txt"]);
+        assert_eq!(done.removed, ["made/deep/new.txt"]);
+        assert!(done.forced.is_empty());
+        assert_eq!(records.last().map(|r| (r.label.as_str(), r.commit.as_str())), Some(("pre-restore", &*done.safety)));
+        assert_eq!(got.0.as_deref(), Some("a0\r\n"), "exact bytes");
+        assert_eq!(got.1.as_deref(), Some("b0\n"));
+        assert_eq!(got.2.as_deref(), Some("del\n"), "a file the agent deleted comes back");
+        assert_eq!(got.3.as_deref(), Some("u1 by the user\n"), "the user's edit between runs is kept");
+        assert_eq!(got.4.as_deref(), Some("mine\n"));
+        assert_eq!(got.5.as_deref(), Some("late\n"), "changes since the last checkpoint are kept");
+        assert!(made_gone, "a file the agent created is removed, with the directories it leaves empty");
+    }
+
+    // SPEC-0004 AC58 (GRAFT-0208): a path changed by the agent and by the user
+    // (between runs, or since the last checkpoint) is a conflict: listed,
+    // nothing restored, no record added; `force` restores it too.
+    #[test]
+    fn agent_only_restore_refuses_conflicts_unless_forced() {
+        if !git_available() {
+            return;
+        }
+        for late in [false, true] {
+            let (ws, git_dir) = (fresh("agent-conflict"), fresh("agent-conflict-git"));
+            std::fs::write(ws.join("a.txt"), "a0\n").unwrap();
+            std::fs::write(ws.join("b.txt"), "b0\n").unwrap();
+            let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+            let mut records = Vec::new();
+            record(&cp, &mut records, "start");
+            std::fs::write(ws.join("a.txt"), "a1 agent\n").unwrap();
+            std::fs::write(ws.join("b.txt"), "b1 agent\n").unwrap();
+            record(&cp, &mut records, "turn 1");
+            std::fs::write(ws.join("a.txt"), "a2 user\n").unwrap();
+            if !late {
+                record(&cp, &mut records, "start");
+            }
+            let n = records.len();
+            let err = cp.restore_agent_changes(&mut records, 0, false).unwrap_err();
+            let untouched = (std::fs::read_to_string(ws.join("a.txt")).unwrap(), records.len());
+            let done = cp.restore_agent_changes(&mut records, 0, true).unwrap();
+            let forced = (
+                std::fs::read_to_string(ws.join("a.txt")).unwrap(),
+                std::fs::read_to_string(ws.join("b.txt")).unwrap(),
+            );
+            let _ = std::fs::remove_dir_all(&ws);
+            let _ = std::fs::remove_dir_all(&git_dir);
+            assert!(err.contains("a.txt") && !err.contains("b.txt") && err.contains("--force"), "{err}");
+            assert_eq!(untouched, ("a2 user\n".to_string(), n), "refused: nothing changed (late: {late})");
+            assert_eq!(done.forced, ["a.txt"]);
+            assert_eq!(forced, ("a0\n".to_string(), "b0\n".to_string()));
+        }
+    }
+
+    // SPEC-0004 AC58 (GRAFT-0208): files inside a nested repository are
+    // restored and removed like any others (its `.git` kept), and a checkpoint
+    // holding a nested repo only as a commit id is refused as by `restore`.
+    #[test]
+    fn agent_only_restore_handles_nested_repos() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir) = (fresh("agent-nested"), fresh("agent-nested-git"));
+        let lib = ws.join("vendor/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&lib).status().unwrap().success());
+        std::fs::write(lib.join("x.c"), "original\n").unwrap();
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let mut records = Vec::new();
+        record(&cp, &mut records, "start");
+        std::fs::write(lib.join("x.c"), "broken\n").unwrap();
+        std::fs::write(lib.join("new.c"), "new\n").unwrap();
+        record(&cp, &mut records, "turn 1");
+        let done = cp.restore_agent_changes(&mut records, 0, false).unwrap();
+        let got = (
+            std::fs::read_to_string(lib.join("x.c")).unwrap(),
+            lib.join("new.c").exists(),
+            lib.join(".git/HEAD").is_file(),
+        );
+
+        let blob = cp.git(&["rev-parse", "HEAD"]).unwrap();
+        cp.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{blob},sub")]).unwrap();
+        cp.git(&["commit", "-q", "-m", "old style"]).unwrap();
+        let old = cp.git(&["rev-parse", "HEAD"]).unwrap();
+        let mut old_records = vec![crate::session::CheckpointRecord { label: "start".into(), commit: old }];
+        let err = cp.restore_agent_changes(&mut old_records, 0, false).unwrap_err();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert_eq!(
+            (done.restored, done.removed),
+            (vec!["vendor/lib/x.c".to_string()], vec!["vendor/lib/new.c".to_string()])
+        );
+        assert_eq!(got, ("original\n".to_string(), false, true));
+        assert!(err.contains("nothing was restored") && old_records.len() == 1, "{err}");
+    }
+
+    // SPEC-0006 AC299, SPEC-0004 AC58 (GRAFT-0209, GRAFT-0208): only turn and
     // rubric checkpoints end an interval of the agent's own work.
     #[test]
     fn agent_labels_are_turns_and_the_rubric() {

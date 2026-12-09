@@ -204,6 +204,13 @@ enum Command {
         number: usize,
         #[arg(long, default_value = "last")]
         session: String,
+        /// Put back only the paths the agent's turns changed after N (shell
+        /// changes included); leave the paths only you changed as they are.
+        #[arg(long)]
+        only_agent: bool,
+        /// With --only-agent: also restore paths both you and the agent changed.
+        #[arg(long, requires = "only_agent")]
+        force: bool,
     },
     /// Check the setup: model and credentials, shell, sandbox, git, skills, MCP, config.
     Doctor {
@@ -870,10 +877,14 @@ fn dispatch(cli: Cli) -> CliResult {
             }
             Ok(0)
         }
-        Some(Command::Restore { number, session }) => {
+        Some(Command::Restore { number, session, only_agent, force }) => {
             let ws = workspace(&common)?;
             let mut session = load_session(&ws, &session)?;
-            let message = restore_checkpoint(&ws, &mut session, number)?;
+            let scope = match (only_agent, force) {
+                (false, _) => RestoreScope::All,
+                (true, force) => RestoreScope::Agent { force },
+            };
+            let message = restore_checkpoint(&ws, &mut session, number, scope)?;
             println!("{message}");
             Ok(0)
         }
@@ -2135,9 +2146,49 @@ fn checkpoint_lines(ws: &Path, session: &Session) -> Result<Vec<String>, String>
     Ok(out)
 }
 
+/// What a restore puts back: the whole workspace, or only the paths the
+/// agent's turns changed (GRAFT-0208).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreScope {
+    All,
+    Agent { force: bool },
+}
+
+/// `/restore N [--only-agent] [--force]` in chat.
+fn parse_restore(args: &str) -> Option<(usize, RestoreScope)> {
+    let (mut number, mut only_agent, mut force) = (None, false, false);
+    for word in args.split_whitespace() {
+        match word {
+            "--only-agent" => only_agent = true,
+            "--force" => force = true,
+            n if number.is_none() => number = Some(n.parse().ok()?),
+            _ => return None,
+        }
+    }
+    match (number?, only_agent, force) {
+        (_, false, true) => None,
+        (n, false, false) => Some((n, RestoreScope::All)),
+        (n, true, force) => Some((n, RestoreScope::Agent { force })),
+    }
+}
+
+/// Paths for a restore message: escaped, at most 20, then a count.
+fn path_list(paths: &[String]) -> String {
+    let mut shown: Vec<String> = paths.iter().take(20).map(|p| render::escape_for_display(p)).collect();
+    if paths.len() > 20 {
+        shown.push(format!("+{} more", paths.len() - 20));
+    }
+    shown.join(", ")
+}
+
 /// Put the workspace back to checkpoint `number`, recording a pre-restore
 /// checkpoint so the restore itself can be undone. Returns a message for the user.
-fn restore_checkpoint(ws: &Path, session: &mut Session, number: usize) -> Result<String, (u8, String)> {
+fn restore_checkpoint(
+    ws: &Path,
+    session: &mut Session,
+    number: usize,
+    scope: RestoreScope,
+) -> Result<String, (u8, String)> {
     let Some(target) = session.checkpoints.get(number).cloned() else {
         return Err(usage(format!(
             "session {} has {} checkpoint(s); run `oxgraft checkpoints {}`",
@@ -2147,6 +2198,38 @@ fn restore_checkpoint(ws: &Path, session: &mut Session, number: usize) -> Result
         )));
     };
     let cp = oxgraft_core::checkpoint::Checkpoints::open(ws).map_err(|e| (EXIT_ERROR, e))?;
+    if let RestoreScope::Agent { force } = scope {
+        // GRAFT-0208: only what the agent's turns changed; the safety
+        // checkpoint is recorded by the restore once it goes ahead.
+        let before = session.checkpoints.len();
+        let done = cp.restore_agent_changes(&mut session.checkpoints, number, force);
+        if session.checkpoints.len() > before {
+            let _ = session.save();
+        }
+        let done = done.map_err(|e| (EXIT_ERROR, render::escape_for_display(&e)))?;
+        let mut message = format!(
+            "restored the agent's changes since checkpoint {number} ({}) of session {}",
+            target.label, session.id
+        );
+        if done.restored.is_empty() && done.removed.is_empty() {
+            message.push_str(": the agent changed nothing after it");
+        }
+        if !done.restored.is_empty() {
+            message.push_str(&format!("\n  restored: {}", path_list(&done.restored)));
+        }
+        if !done.removed.is_empty() {
+            message.push_str(&format!("\n  removed (created by the agent): {}", path_list(&done.removed)));
+        }
+        if !done.forced.is_empty() {
+            message.push_str(&format!("\n  your changes overwritten (--force): {}", path_list(&done.forced)));
+        }
+        message.push_str(&format!(
+            "\npaths only you changed were left as they are; undo with: oxgraft restore {} --session {}",
+            session.checkpoints.len() - 1,
+            session.id
+        ));
+        return Ok(message);
+    }
     let safety = cp.restore(&target.commit).map_err(|e| (EXIT_ERROR, e))?;
     session.checkpoints.push(oxgraft_core::session::CheckpointRecord { label: "pre-restore".into(), commit: safety });
     let _ = session.save();
@@ -2446,12 +2529,12 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                 continue;
             }
             restore if restore.starts_with("/restore") => {
-                match restore.trim_start_matches("/restore").trim().parse::<usize>() {
-                    Ok(n) => match restore_checkpoint(&s.ws, &mut session, n) {
+                match parse_restore(restore.trim_start_matches("/restore")) {
+                    Some((n, scope)) => match restore_checkpoint(&s.ws, &mut session, n, scope) {
                         Ok(message) => eprintln!("{message}"),
                         Err((_, e)) => eprintln!("restore: {e}"),
                     },
-                    Err(_) => eprintln!("usage: /restore N (see /checkpoints)"),
+                    None => eprintln!("usage: /restore N [--only-agent [--force]] (see /checkpoints)"),
                 }
                 continue;
             }
@@ -2596,7 +2679,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
             "/help" => {
                 eprintln!(
                     "/undo      restore files changed in this session\n/checkpoints  list workspace checkpoints\n\
-                     /restore N  put the workspace back to checkpoint N\n/cost      token usage for this session\n/compact   summarise the conversation to free context\n/diff      everything this session changed, as a patch\n/commit    commit staged changes (or tracked + session files) with a model-written message\n/agents    list named subagents\n/init      write or improve AGENTS.md for this repository\n/mode X    switch approvals: read-only, suggest, auto-edit, full-auto\n/model M   switch model (provider/model or alias), keeping the conversation\n\
+                     /restore N  put the workspace back to checkpoint N (--only-agent: only what the agent changed)\n/cost      token usage for this session\n/compact   summarise the conversation to free context\n/diff      everything this session changed, as a patch\n/commit    commit staged changes (or tracked + session files) with a model-written message\n/agents    list named subagents\n/init      write or improve AGENTS.md for this repository\n/mode X    switch approvals: read-only, suggest, auto-edit, full-auto\n/model M   switch model (provider/model or alias), keeping the conversation\n\
                      /clear     start a new session (the old one stays saved)\n/sessions  list saved sessions\n/resume ID switch to a saved session (default: the latest)\n/export F  write this conversation as Markdown (default oxgraft-<id>.md)\n\
                      !cmd       run a shell command yourself; output goes with your next message\n\
                      \"\"\"        start or end a multi-line message (or end a line with \\ to continue)\n\
@@ -3561,5 +3644,24 @@ mod commit_bound_tests {
         assert!(err.contains("took longer than 1 s"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
         let _ = std::fs::remove_dir_all(&ws);
+    }
+}
+
+#[cfg(test)]
+mod restore_scope_tests {
+    use super::*;
+
+    // SPEC-0004 AC58 (GRAFT-0208): `/restore N [--only-agent [--force]]` in chat.
+    #[test]
+    fn chat_restore_takes_the_agent_scope() {
+        assert_eq!(parse_restore(" 3"), Some((3, RestoreScope::All)));
+        assert_eq!(parse_restore(" 3 --only-agent"), Some((3, RestoreScope::Agent { force: false })));
+        assert_eq!(parse_restore(" --only-agent 3 --force"), Some((3, RestoreScope::Agent { force: true })));
+        for bad in ["", " x", " 3 --force", " 3 4", " 3 --all"] {
+            assert_eq!(parse_restore(bad), None, "{bad:?}");
+        }
+        let many: Vec<String> = (0..25).map(|i| format!("f{i}")).collect();
+        assert!(path_list(&many).ends_with("f19, +5 more"));
+        assert_eq!(path_list(&["a\u{1b}b".to_string()]), "a\\x1bb");
     }
 }

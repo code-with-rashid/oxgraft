@@ -60,6 +60,14 @@ your user config or a trusted workspace's (an untrusted repository can't);
 | Needs git installed | yes | no |
 | In chat | `/checkpoints`, `/restore N` | `/undo` |
 
+`restore N --only-agent` (trial, GRAFT-0208; `/restore N --only-agent` in
+chat) puts back only the paths the agent's turns changed after checkpoint N,
+shell changes included, and leaves the paths only you changed (between
+messages, or since the last checkpoint) as they are. A path you both changed
+is a conflict: the restore lists it and changes nothing, unless you add
+`--force`. Who changed what comes from the checkpoints: turn checkpoints are
+the agent's, everything else is treated as yours.
+
 Use `restore` by default. `undo` exists for machines without git and for
 sessions recorded with checkpoints off. It checks every record first and
 refuses the whole undo, changing nothing, if the session was saved for
