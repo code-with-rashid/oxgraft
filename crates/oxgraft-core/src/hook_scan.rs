@@ -5230,11 +5230,12 @@ mod tests {
         assert_eq!(exe_variants("./tool", true), ["./tool", "./tool.exe", "./tool.com", "./tool.bat", "./tool.cmd"]);
         assert_eq!(exe_variants("./tool.EXE", true), ["./tool.EXE"]);
         assert_eq!(exe_variants("./tool", false), ["./tool"]);
-        let got = any_files("./tool");
+        // Raw files: `any_files` drops the variants to keep other tests neutral.
+        let got = scan_in("./tool", None).files;
         if cfg!(windows) {
             assert_eq!(got.len(), 5, "{got:?}");
         } else {
-            assert_eq!(got, ["/s/./tool"]);
+            assert_eq!(got, [PathBuf::from("/s/./tool")]);
         }
     }
 

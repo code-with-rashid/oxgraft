@@ -576,3 +576,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-09 23:21: macOS CI fix: the tools `write_script` test helper is Linux-only like its callers.
 - 2026-12-09 23:23: tick: watcher found opencode v2.5.1, claude-code v2.1.341, pi v1.9.0, qwen-code v0.29.8; triage agent started (R120). review-regress7 still running.
 - 2026-12-09 23:27: review-regress7 of 758–772: strict hook scanning's allowlist covers syntax but not shell-set variables, dash/bash reading differences, or programs with run-command options (git, xargs -I, jobs -x); 3 fix agents started (790–802, R121–R123). Three maintainer questions in STATUS.md.
+- 2026-12-09 23:34: Windows CI fix 3: the AC142 test counts the raw scan files (`any_files` now drops the variants it checks).
