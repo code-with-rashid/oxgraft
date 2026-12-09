@@ -219,6 +219,20 @@ data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n
     assert_eq!(err.kind, ErrorKind::Transient, "{err:?}");
 }
 
+// SPEC-0001 AC134 (review fix, iteration 615): a client error sent as a
+// chunk of a started stream is the answer, not a server refusing to
+// stream: no plain request follows (the fake serves one request; a second
+// would fail to connect and come back transient).
+#[test]
+fn openai_compatible_stream_error_chunks_are_not_re_sent_plain() {
+    let sse = "data: {\"error\":{\"code\":400,\"message\":\"maximum context length is 8192 tokens\"}}\n\n";
+    let (url, _rx) = serve_once(200, "", sse);
+    let preset = *PRESETS.iter().find(|p| p.id == "openrouter").unwrap();
+    let err = OpenAiCompatible::new(preset, &url, Some("k".into())).stream(&req("x/y"), &mut |_| {}).unwrap_err();
+    assert_eq!((err.kind, err.status), (ErrorKind::BadRequest, Some(400)), "{err:?}");
+    assert!(err.message.contains("maximum context length"), "{}", err.message);
+}
+
 // GRAFT-0146: the session id goes out as the preset's cache key, and cached
 // prompt tokens come back as part of usage.
 #[test]

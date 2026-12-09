@@ -572,3 +572,12 @@ provider-neutral conversation model and a small `Provider` trait.
   `billing_error` (402) is a quota error (not retried; the chain's quota
   rule applies); authentication and permission errors are auth errors. An
   unknown type stays a client error with no status.
+- **AC134** (review fix, iteration 615, amends AC8) An `error` chunk inside
+  an OpenAI-compatible stream is classified by its `code`: a numeric code
+  (or a numeric string) is treated as that HTTP status and carried as the
+  error's status (400 and context-length errors are client errors, not
+  retried; 429 and 5xx are transient and move a fallback chain), a code or
+  type naming a client error (`invalid_request_error`,
+  `context_length_exceeded`) is a client error, billing wording is a quota
+  error, and anything else stays transient. Such an error never makes the
+  provider re-send the request without streaming.

@@ -324,6 +324,42 @@ impl OpenAiCompatible {
     }
 }
 
+/// An `error` chunk inside a stream. Gateways (OpenRouter among them) pass
+/// an upstream failure on this way, with its HTTP status as a numeric
+/// `code`: classified like that status, so a client error such as an
+/// oversized prompt is not retried (SPEC-0001 AC134). Without a status, a
+/// code or type that names a client error is one; anything else is
+/// transient, as a broken stream is.
+fn stream_error(provider: &str, err: &Value, chunk: &str) -> ProviderError {
+    let message = err.get("message").and_then(Value::as_str).unwrap_or("stream error");
+    let mut e = ProviderError::new(provider, ErrorKind::Transient, format!("stream error: {message}"));
+    let code = err.get("code");
+    let status = code
+        .and_then(|c| c.as_u64().or_else(|| c.as_str()?.trim().parse().ok()))
+        .filter(|c| (400..600).contains(c))
+        .map(|c| c as u16);
+    if let Some(status) = status {
+        e.kind = crate::http::classify(status);
+        e.status = Some(status);
+    } else {
+        let names = [code, err.get("type")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>();
+        const CLIENT: &[&str] = &["invalid_request", "context_length", "bad_request", "invalid_prompt"];
+        if names.iter().any(|n| CLIENT.iter().any(|c| n.contains(c))) {
+            e.kind = ErrorKind::BadRequest;
+        }
+    }
+    // Out of quota or credit: waiting won't help (GRAFT-0156).
+    if e.kind == ErrorKind::Transient && crate::http::is_billing_error(provider, chunk, false) {
+        e.kind = ErrorKind::BadRequest;
+    }
+    e
+}
+
 /// Rebuilds a chat completion from its streamed chunks (ADR 0007), ending in the
 /// same `parse_response` as the blocking path.
 #[derive(Debug, Default)]
@@ -347,8 +383,7 @@ impl StreamState {
         let v: Value = serde_json::from_str(data)
             .map_err(|e| ProviderError::new(provider, ErrorKind::Protocol, format!("bad stream chunk: {e}")))?;
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-            let message = err.get("message").and_then(Value::as_str).unwrap_or("stream error").to_string();
-            return Err(ProviderError::new(provider, ErrorKind::Transient, format!("stream error: {message}")));
+            return Err(stream_error(provider, err, data));
         }
         if v.get("usage").is_some_and(Value::is_object) {
             self.usage = v["usage"].clone();
@@ -456,6 +491,9 @@ impl Provider for OpenAiCompatible {
         let url = format!("{}/chat/completions", self.base_url);
         let mut state = StreamState::default();
         let mut shown = false;
+        // Whether the stream started: an error chunk in it is the model's
+        // answer, not a rejection of streaming.
+        let mut started = false;
         let result = crate::http::post_sse(
             self.preset.id,
             &url,
@@ -463,6 +501,7 @@ impl Provider for OpenAiCompatible {
             &body,
             Duration::from_secs(600),
             &mut |_, data| {
+                started = true;
                 state.apply(self.preset.id, data, &mut |t| {
                     shown = true;
                     on_text(t)
@@ -471,7 +510,7 @@ impl Provider for OpenAiCompatible {
         );
         match result {
             // A server that rejects streaming (or its options) gets a plain request instead.
-            Err(e) if e.kind == ErrorKind::BadRequest && e.status.is_some() && !shown => {
+            Err(e) if e.kind == ErrorKind::BadRequest && e.status.is_some() && !shown && !started => {
                 let completion = self.complete(req)?;
                 let text: String = completion
                     .content
@@ -762,5 +801,28 @@ mod tests {
             state.apply("p", c, &mut |_| {}).unwrap();
         }
         assert_eq!(state.finish("p").unwrap().stop, StopReason::MaxTokens);
+    }
+
+    // SPEC-0001 AC134 (review fix, iteration 615): an error chunk is
+    // classified by its code: a client error (an oversized prompt) is not
+    // retried; a rate limit or server error is, with its status.
+    #[test]
+    fn stream_error_chunks_are_classified_by_code() {
+        let error = |chunk: &str| StreamState::default().apply("openrouter", chunk, &mut |_| {}).unwrap_err();
+        let too_long =
+            error(r#"{"error":{"code":400,"message":"This endpoint's maximum context length is 8192 tokens"}}"#);
+        assert_eq!((too_long.kind, too_long.status), (ErrorKind::BadRequest, Some(400)));
+        assert!(!too_long.retryable());
+        let named = error(r#"{"error":{"code":"context_length_exceeded","message":"too long"}}"#);
+        assert_eq!((named.kind, named.status), (ErrorKind::BadRequest, None));
+        let limited = error(r#"{"error":{"code":"429","message":"Rate limit exceeded"}}"#);
+        assert_eq!((limited.kind, limited.status), (ErrorKind::Transient, Some(429)));
+        let upstream = error(r#"{"error":{"code":502,"message":"Provider returned error"}}"#);
+        assert_eq!((upstream.kind, upstream.status), (ErrorKind::Transient, Some(502)));
+        let broke = error(r#"{"error":{"message":"overloaded"}}"#);
+        assert_eq!((broke.kind, broke.status), (ErrorKind::Transient, None));
+        assert_eq!(error(r#"{"error":{"code":401,"message":"no key"}}"#).kind, ErrorKind::Auth);
+        let credit = error(r#"{"error":{"code":429,"message":"Insufficient credit on this key"}}"#);
+        assert_eq!((credit.kind, credit.status), (ErrorKind::BadRequest, Some(429)));
     }
 }
