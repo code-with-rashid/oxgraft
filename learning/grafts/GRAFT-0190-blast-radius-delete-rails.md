@@ -592,3 +592,13 @@ of anything but a named inside path is a rail, so `rm -r build && ln -s
 `tar --remove-files` and `zip -m` are delete verbs for every non-option
 word. The out-of-scope list under iteration 377 is updated. Test:
 `links_moves_and_archivers_that_delete_outside_are_rails`.
+
+## Review fix (iteration 471)
+
+443's per-word check of the mixes of a command past 64 mixes charged the
+budget only for the text of known values, so words whose values were
+empty or unknown (`true && A= B= …; cargo build $A$B…$J`, 1,024 mixes a
+word) were free: 1.5 KB took 140 ms and 12 KB about a second in a release
+build. Each mix now costs the word's length and at most 4,096 are checked
+per command; past either the command is a rail (SPEC-0006 AC226). Test:
+`many_word_mixes_of_empty_values_are_judged_quickly`.

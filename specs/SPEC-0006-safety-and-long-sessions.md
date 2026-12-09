@@ -1139,3 +1139,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   -s ../shared/build build`, `mv ~/Downloads/data.csv data/`, `rsync -a
   --delete dist/ public/` and `tar --remove-files -cf logs.tar logs` are
   not.
+- **AC226** (review fix 471, amends AC212 and AC213) The mixes of word
+  values checked for a command read once past 64 mixes each cost the
+  line's budget the word's length, whether their values are empty, unknown
+  or not, and at most 4,096 are checked per command; past either it is a
+  rail. A 12 KB line of 600 words, each of 1,024 mixes of empty or unknown
+  values, is judged well under a second in a debug build (it took about a
+  second in a release build).

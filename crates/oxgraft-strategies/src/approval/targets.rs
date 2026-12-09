@@ -661,6 +661,10 @@ const READING_COST: usize = 128;
 /// fix 443); more is a rail.
 const MAX_WORD_MIXES: usize = 1024;
 
+/// The most mixes of word values one command's [`Vars::harmless_reading`]
+/// checks in all (review fix 471); more is a rail.
+const MAX_PART_MIXES: usize = 4096;
+
 /// Builtins that change the shell (directory, variables, parameters, code
 /// run later), beyond the [`SPECIAL_BUILTINS`]: a command of too many mixes
 /// that is one of them is a rail (review fix 443).
@@ -1111,10 +1115,18 @@ impl Vars {
         if mentions_judged(&reading) {
             return None;
         }
+        // Every mix read counts against the part's cap and the line's budget,
+        // even one whose values are empty or unknown (review fix 471: a
+        // 1.5 KB line of such words took 140 ms in a release build).
+        let mut read = 0usize;
         for word in &words {
             let forks = table.forks(word);
             let total =
                 forks.iter().try_fold(1usize, |acc, (_, n)| acc.checked_mul(*n).filter(|t| *t <= MAX_WORD_MIXES))?;
+            read += total;
+            if read > MAX_PART_MIXES || (total > 1 && !cx.spend(total.saturating_mul(word.len()))) {
+                return None;
+            }
             for mut combo in 0..total {
                 let pick: Vec<(&str, usize)> = forks
                     .iter()
@@ -4814,6 +4826,27 @@ mod tests {
             "tar --remove-files -cf logs.tar logs",
             "tar -czf src.tar.gz src",
             "zip -r site.zip dist",
+        ]);
+    }
+
+    // Review fix 471, SPEC-0006 AC226: the mixes of word values checked
+    // past 64 mixes count against the line's budget, empty and unknown
+    // values too, and at most 4,096 are checked per command.
+    #[test]
+    fn many_word_mixes_of_empty_values_are_judged_quickly() {
+        let names = "true && A= B= C= D= E= F= G= H= I= J=; ";
+        let word = "$A$B$C$D$E$F$G$H$I$J";
+        for n in [70, 600] {
+            let cmd = format!("{names}cargo build {}", vec![word; n].join(" "));
+            let (why, took) = timed(&cmd);
+            assert!(why.is_none() || why == Some(TOO_LARGE), "{why:?}");
+            // Before the fix 600 words took about a second in a release
+            // build and ten in a debug one.
+            assert!(took < std::time::Duration::from_millis(1500), "{n} words took {took:?}");
+        }
+        assert_not_rails(&[
+            "case \"$1\" in a) X=1 Y=2 Z=3 W=4;; b) X=5 Y=6 Z=7 W=8;; esac; cargo build --features $X$Y$Z$W",
+            "true && A= B= C= D= E= F= G= H= I= J=; cargo build $A$B$C$D$E$F$G$H$I$J",
         ]);
     }
 }
