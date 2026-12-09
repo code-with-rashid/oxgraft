@@ -832,24 +832,36 @@ fn inert(part: &str) -> bool {
         }
 }
 
-/// Whether every command of `command` (substitutions lifted; they are
-/// judged on their own) is a loop header (`for x in …`, `select x in …`),
-/// an assignment, a reserved word alone (`done`), `:`, `true`, `break`,
-/// `continue`, or [`inert`] (review fix M6, iteration 507).
+/// Whether every command of `command` is a loop header (`for x in …`,
+/// `select x in …`), an assignment, a reserved word alone (`done`), `:`,
+/// `true`, `break`, `continue`, or [`inert`] (review fix M6, iteration
+/// 507). The bodies of its command and process substitutions must be too,
+/// at every level (review fix S1, iteration 508): the flag also covers the
+/// loop headers inside them, so `echo $(for f in /bin/k*; do $f -9 -1;
+/// done)` is not inert. Nesting deeper than [`walk`] reads is not.
 fn only_inert_commands(command: &str) -> bool {
-    let (outer, _) = lift_substitutions(command, Cx::default());
-    split_quoted(&flatten_groups(&outer)).into_iter().all(|part| {
-        let words: Vec<&str> = part.split_ascii_whitespace().collect();
-        let skip = words.iter().take_while(|w| RESERVED.contains(w) && !matches!(**w, "for" | "select")).count();
-        let rest = &words[skip..];
-        match rest.first() {
-            None => true,
-            Some(&("for" | "select")) => true,
-            Some(&(":" | "true" | "break" | "continue")) => rest.len() == 1,
-            Some(_) if rest.iter().all(|w| assignment_name(w).is_some()) => true,
-            Some(_) => inert(part),
-        }
-    })
+    only_inert_at(command, 0)
+}
+
+fn only_inert_at(command: &str, depth: usize) -> bool {
+    if depth > 5 {
+        return false;
+    }
+    let (outer, inner) = lift_substitutions(command, Cx::default());
+    // `$(mktemp -d)` only makes a directory and prints its name.
+    inner.iter().all(|body| is_mktemp(body) || only_inert_at(body, depth + 1))
+        && split_quoted(&flatten_groups(&outer)).into_iter().all(|part| {
+            let words: Vec<&str> = part.split_ascii_whitespace().collect();
+            let skip = words.iter().take_while(|w| RESERVED.contains(w) && !matches!(**w, "for" | "select")).count();
+            let rest = &words[skip..];
+            match rest.first() {
+                None => true,
+                Some(&("for" | "select")) => true,
+                Some(&(":" | "true" | "break" | "continue")) => rest.len() == 1,
+                Some(_) if rest.iter().all(|w| assignment_name(w).is_some()) => true,
+                Some(_) => inert(part),
+            }
+        })
 }
 
 /// Whether the version control or manual program `name` with the words
@@ -5257,7 +5269,18 @@ mod tests {
             "for f in /tmp/*; do cat $f | sh; done",
             "du -sh ~/.cache/* | xargs rm -r",
             "fakeroot /tmp/* -9 -1",
+            // Review fix S1 (iteration 508), SPEC-0006 AC250: a loop inside
+            // a substitution is judged with its own body's commands.
+            "echo $(for f in /bin/k*; do $f -9 -1; done)",
+            "x=$(for f in /bin/k*; do $f -9 -1; done)",
+            "echo `for f in /bin/k*; do $f -9 -1; done`",
+            "cat <(for f in /bin/k*; do $f -9 -1; done)",
+            "echo \"$(for f in /bin/k*; do \"$f\" -9 -1; done)\"",
+            "for f in /bin/k*; do echo ${f:?$($f -9 -1)}; done",
+            "echo $(echo $(for f in /bin/k*; do $f -9 -1; done))",
         ]);
+        // SPEC-0006 AC250: inert substitutions keep the loop allowed.
+        assert_not_rails(&["for f in /tmp/*; do echo $(basename $f); done", "x=$(for f in /tmp/*; do echo $f; done)"]);
     }
 
     // Review fix 467, SPEC-0006 AC222: a glob that may name a judged program

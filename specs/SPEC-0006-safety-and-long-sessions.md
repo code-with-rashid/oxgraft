@@ -1324,3 +1324,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   anything else runs (`for f in /bin/k*; do $f -9 -1; done`, `eval`, `sh
   $f`, `| sh`) the header is judged as before; substitutions in it always
   are (`for x in $(pkill node)`).
+- **AC250** (GRAFT-0195, review fix S1, iteration 508) AC249's "every
+  other command" includes the commands inside the line's command and
+  process substitutions, at every level: a loop in one is judged with its
+  own body (`echo $(for f in /bin/k*; do $f -9 -1; done)`, `` `…` ``,
+  `x=$(…)`, `<(…)` and `${f:?$($f -9 -1)}` are rails), while inert ones
+  keep it allowed (`for f in /tmp/*; do echo $(basename $f); done`).

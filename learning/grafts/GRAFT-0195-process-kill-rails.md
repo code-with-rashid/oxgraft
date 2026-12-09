@@ -255,3 +255,16 @@ AC249). Left as is: an unknown program with an outside glob argument
 (`mytool /tmp/*`) still gives the signal reason, since the glob may name a
 signaller it runs. Test:
 `loop_headers_and_size_tools_with_outside_globs_are_no_signallers`.
+
+Review fix (iteration 508, review 508 S1): the "inert line" flag of 507 was
+computed from the outer line with substitutions lifted, then also used for
+loop headers *inside* those substitutions, so `echo $(for f in /bin/k*; do
+$f -9 -1; done)` (and the backtick, `x=$(…)`, `<(…)`, quoted and
+`${f:?$(…)}` forms) was allowed. `only_inert_commands` now also requires
+every lifted substitution body, recursively (six levels, like the walk;
+deeper is not inert), to pass, besides a bare `mktemp`. On 53 462 corpus
+commands no verdict went from rail to allowed against 507, 8 went the other
+way (the six reproducers and two fuzz lines with a `>(`), no panics, none
+slow; against eafa1d0 the only rail-to-allowed changes are 507's intended
+ones and its `ls` parity (SPEC-0006 AC250). Test:
+`loop_headers_and_size_tools_with_outside_globs_are_no_signallers`.
