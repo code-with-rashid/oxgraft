@@ -654,8 +654,10 @@ impl Wrapped {
         };
         let mut out = self.inner.run(input, ctx);
         if out.is_error {
-            // The search/replace "closest match" hint does not apply to line edits.
-            if let Some(i) = out.content.find("\nClosest match in the file") {
+            // The search/replace "closest match" and "already applied"
+            // (GRAFT-0206) hints do not apply to line edits.
+            let hints = ["\nClosest match in the file", "\nThe new text is already in"];
+            if let Some(i) = hints.iter().filter_map(|h| out.content.find(h)).min() {
                 out.content.truncate(i);
             }
             return out;

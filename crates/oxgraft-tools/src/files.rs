@@ -351,7 +351,7 @@ impl Tool for Edit {
         let crlf = original.contains("\r\n");
         let base = if crlf { original.replace("\r\n", "\n") } else { original.clone() };
         let result = if batch {
-            apply_batch(&base, &input["edits"])
+            apply_batch(&base, &input["edits"], path)
         } else if legacy {
             let old = try_tool!(str_field(input, "old_string")).replace("\r\n", "\n");
             let new = try_tool!(str_field(input, "new_string")).replace("\r\n", "\n");
@@ -389,7 +389,23 @@ impl Tool for Edit {
                 } else {
                     edit
                 };
-                let hint = nearest_lines(&base, probe).map(|h| format!("\n{h}")).unwrap_or_default();
+                // GRAFT-0206: a replayed edit is reported as probably applied
+                // already, in place of the closest-match lines. (Batched edits
+                // carry their own note per entry, from `apply_batch`.)
+                let applied = match kind {
+                    ToolErrorKind::NoMatch if legacy => already_applied(
+                        &base,
+                        &input["old_string"].as_str().unwrap_or("").replace("\r\n", "\n"),
+                        &input["new_string"].as_str().unwrap_or("").replace("\r\n", "\n"),
+                        path,
+                    ),
+                    ToolErrorKind::NoMatch if !batch => edit_pairs(&edit.replace("\r\n", "\n"))
+                        .iter()
+                        .find_map(|(old, new)| already_applied(&base, old, new, path)),
+                    _ => None,
+                };
+                let hint =
+                    applied.or_else(|| nearest_lines(&base, probe)).map(|h| format!("\n{h}")).unwrap_or_default();
                 return ToolOutput::failed(kind, format!("edit failed, `{path}` unchanged: {e}{hint}"));
             }
         };
@@ -566,25 +582,42 @@ fn repeats_from(base: &str, start: usize, old: &str) -> bool {
 }
 
 /// Apply `[{old_string, new_string}, ...]` to `base`: every `old_string` must occur
-/// exactly once in the original text and the matches must not overlap.
-fn apply_batch(base: &str, edits: &Value) -> Result<String, (ToolErrorKind, String)> {
+/// exactly once in the original text and the matches must not overlap. When
+/// some `old_string`s are not found, every such entry is reported, each with
+/// the GRAFT-0206 note when its new text is already in the file.
+fn apply_batch(base: &str, edits: &Value, path: &str) -> Result<String, (ToolErrorKind, String)> {
     use ToolErrorKind::{AmbiguousMatch, MalformedEdit, NoMatch};
     let Some(list) = edits.as_array().filter(|l| !l.is_empty()) else {
         return Err((MalformedEdit, "`edits` must be a non-empty list of {old_string, new_string}".into()));
     };
     let mut spans = Vec::with_capacity(list.len());
+    let mut missing: Vec<String> = Vec::new();
+    let not_found = |missing: Vec<String>| Err((NoMatch, missing.join("\n")));
     for (i, e) in list.iter().enumerate() {
         let n = i + 1;
         let (Some(old), Some(new)) = (e["old_string"].as_str(), e["new_string"].as_str()) else {
+            if !missing.is_empty() {
+                return not_found(missing);
+            }
             return Err((MalformedEdit, format!("edit {n}: needs string `old_string` and `new_string`")));
         };
         let old = old.replace("\r\n", "\n");
         if old.is_empty() {
+            if !missing.is_empty() {
+                return not_found(missing);
+            }
             return Err((MalformedEdit, format!("edit {n}: `old_string` is empty")));
         }
         let Some(start) = base.find(old.as_str()) else {
-            return Err((NoMatch, format!("edit {n}: `old_string` not found: {:?}", truncate(&old, 200))));
+            let note = already_applied(base, &old, &new.replace("\r\n", "\n"), path)
+                .map(|h| format!("\n  {h}"))
+                .unwrap_or_default();
+            missing.push(format!("edit {n}: `old_string` not found: {:?}{note}", truncate(&old, 200)));
+            continue;
         };
+        if !missing.is_empty() {
+            continue;
+        }
         if repeats_from(base, start, &old) {
             return Err((
                 AmbiguousMatch,
@@ -592,6 +625,9 @@ fn apply_batch(base: &str, edits: &Value) -> Result<String, (ToolErrorKind, Stri
             ));
         }
         spans.push((start, start + old.len(), new.replace("\r\n", "\n"), n));
+    }
+    if !missing.is_empty() {
+        return not_found(missing);
     }
     spans.sort_by_key(|s| s.0);
     for pair in spans.windows(2) {
@@ -1075,6 +1111,86 @@ mod limits {
     }
 }
 
+/// The note for an edit whose old text is missing but whose new text is
+/// already in the file (GRAFT-0206, after OpenCode's edit tool and Aider's
+/// "The REPLACE lines are already in" check): the edit was probably sent twice.
+/// Said only when the new text (trimmed) has at least 20 non-blank characters,
+/// is not part of the old text, occurs exactly (no whitespace or punctuation
+/// tolerance) in at most three places, and the old text does not occur. Only
+/// line numbers are shown, never file content; the edit tool only runs on a
+/// file the session has read or written (GRAFT-0028), so a file the rules deny
+/// reading never gets here.
+fn already_applied(file: &str, old: &str, new: &str, path: &str) -> Option<String> {
+    let wanted = new.trim();
+    let old = old.trim();
+    if wanted.chars().filter(|c| !c.is_whitespace()).count() < 20 || old.contains(wanted) || file.contains(old) {
+        return None;
+    }
+    let line_of = |at: usize| file[..at].matches('\n').count() + 1;
+    let found: Vec<usize> = file.match_indices(wanted).map(|(at, _)| line_of(at)).take(4).collect();
+    let at = match found.as_slice() {
+        [] | [_, _, _, _] => return None,
+        [one] => format!("line {one}"),
+        [rest @ .., last] => {
+            format!("lines {} and {last}", rest.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+        }
+    };
+    Some(format!(
+        "The new text is already in `{path}` ({at}); this edit may already have been applied. Read those lines \
+         before retrying."
+    ))
+}
+
+/// The (old, new) text of each SEARCH/REPLACE block or patch hunk in an edit,
+/// for the GRAFT-0206 check. Anything else (hashline edits, say) gives none.
+fn edit_pairs(edit: &str) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    if edit.lines().any(|l| l.trim_end() == "<<<<<<< SEARCH") {
+        let (mut old, mut new, mut part) = (Vec::new(), Vec::new(), 0);
+        for line in edit.lines() {
+            match (part, line.trim_end()) {
+                (_, "<<<<<<< SEARCH") => (old, new, part) = (Vec::new(), Vec::new(), 1),
+                (1, "=======") => part = 2,
+                (2, ">>>>>>> REPLACE") => {
+                    pairs.push((old.join("\n"), new.join("\n")));
+                    part = 0;
+                }
+                (1, _) => old.push(line),
+                (2, _) => new.push(line),
+                _ => {}
+            }
+        }
+        return pairs;
+    }
+    let (mut old, mut new): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    for line in edit.lines().chain(std::iter::once("@@")) {
+        if line.starts_with("***") {
+            continue;
+        }
+        if line.starts_with("@@") {
+            if !old.is_empty() {
+                pairs.push((old.join("\n"), new.join("\n")));
+            }
+            (old, new) = (Vec::new(), Vec::new());
+            continue;
+        }
+        match line.chars().next() {
+            Some('-') => old.push(&line[1..]),
+            Some('+') => new.push(&line[1..]),
+            Some(' ') => {
+                old.push(&line[1..]);
+                new.push(&line[1..]);
+            }
+            None => {
+                old.push("");
+                new.push("");
+            }
+            Some(_) => return Vec::new(),
+        }
+    }
+    pairs
+}
+
 /// "Did you mean" hint for a failed edit (GRAFT-0035, after Aider and goose): find the
 /// first line of the edit's search text that exists in the file (ignoring whitespace)
 /// and show it with surrounding lines and numbers.
@@ -1116,5 +1232,88 @@ mod hints {
         let out = f.run(&Edit, json!({"path": "a.py", "edit": edit}));
         assert!(out.is_error);
         assert!(out.content.contains("Closest match") && out.content.contains("     4\tdef g():"), "{}", out.content);
+    }
+
+    const APPLIED: &str = "this edit may already have been applied";
+    const FILE: &str = "def f():\n    return 1\n\ndef g():\n    return compute_total(items, tax_rate)\n";
+
+    // SPEC-0002 AC97 (GRAFT-0206): a replayed `old_string` edit says the change
+    // looks applied, with the line, instead of the closest-match lines.
+    #[test]
+    fn a_replayed_edit_says_it_looks_applied() {
+        let f = Fixture::new("applied");
+        f.file("a.py", FILE);
+        let input = json!({"path": "a.py", "old_string": "    return compute(items)",
+            "new_string": "    return compute_total(items, tax_rate)"});
+        let out = f.run(&Edit, input);
+        assert_eq!(out.error_kind, Some(ToolErrorKind::NoMatch), "{}", out.content);
+        assert!(
+            out.content.contains(&format!("The new text is already in `a.py` (line 5); {APPLIED}")),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("Closest match"), "{}", out.content);
+        assert_eq!(f.read("a.py"), FILE);
+    }
+
+    // SPEC-0002 AC98 (GRAFT-0206): the note is never given when the new text is
+    // not exactly in the file, is short, is part of the old text, or the old
+    // text is there too.
+    #[test]
+    fn no_applied_note_unless_the_new_text_is_exactly_there() {
+        let f = Fixture::new("applied-not");
+        f.file("a.py", FILE);
+        for (old, new) in [
+            // Whitespace differs: not exactly present.
+            ("    return compute(items)", "    return compute_total(items,  tax_rate)"),
+            // Fewer than 20 non-blank characters.
+            ("    return 2", "    return 1"),
+            // A deletion: the new text is part of the old text.
+            ("missing(); return compute_total(items, tax_rate)", "return compute_total(items, tax_rate)"),
+        ] {
+            let out = f.run(&Edit, json!({"path": "a.py", "old_string": old, "new_string": new}));
+            assert_eq!(out.error_kind, Some(ToolErrorKind::NoMatch), "{}", out.content);
+            assert!(!out.content.contains(APPLIED), "{old:?}: {}", out.content);
+        }
+        assert!(already_applied(FILE, "def f():", "    return compute_total(items, tax_rate)", "a.py").is_none());
+        // More than three places is not a plausible single replay.
+        let many = "return compute_total(items, tax_rate)\n".repeat(4);
+        assert!(already_applied(&many, "zzz", "return compute_total(items, tax_rate)", "a").is_none());
+        let three = "return compute_total(items, tax_rate)\n".repeat(3);
+        let note = already_applied(&three, "zzz", "return compute_total(items, tax_rate)", "a").unwrap();
+        assert!(note.contains("(lines 1, 2 and 3)"), "{note}");
+    }
+
+    // SPEC-0002 AC97 (GRAFT-0206): batched edits get the note per entry that
+    // was not found; SEARCH/REPLACE and apply_patch edits use the REPLACE side
+    // and the hunk's new lines.
+    #[test]
+    fn batched_and_format_edits_get_the_applied_note() {
+        let f = Fixture::new("applied-batch");
+        f.file("a.py", FILE);
+        let out = f.run(
+            &Edit,
+            json!({"path": "a.py", "edits": [
+                {"old_string": "def f():\n    return 0", "new_string": "def f():\n    return 1  # one, always one"},
+                {"old_string": "    return compute(items)", "new_string": "    return compute_total(items, tax_rate)"},
+                {"old_string": "def f():", "new_string": "def f0():"},
+            ]}),
+        );
+        assert_eq!(out.error_kind, Some(ToolErrorKind::NoMatch), "{}", out.content);
+        assert!(out.content.contains("edit 1: `old_string` not found"), "{}", out.content);
+        assert!(out.content.contains("edit 2: `old_string` not found"), "{}", out.content);
+        assert_eq!(out.content.matches(APPLIED).count(), 1, "{}", out.content);
+        assert!(out.content.contains("`a.py` (line 5)"), "{}", out.content);
+        assert!(!out.content.contains("edit 3"), "{}", out.content);
+        assert_eq!(f.read("a.py"), FILE);
+
+        let block = "<<<<<<< SEARCH\n    return compute(items)\n=======\n    return compute_total(items, tax_rate)\n>>>>>>> REPLACE";
+        let out = f.run(&Edit, json!({"path": "a.py", "edit": block}));
+        assert!(out.content.contains(APPLIED) && out.content.contains("(line 5)"), "{}", out.content);
+        let patch = "*** Begin Patch\n*** Update File: a.py\n@@\n def g():\n-    return compute(items)\n+    return compute_total(items, tax_rate)\n*** End Patch";
+        let out = f.run_with(&Edit, json!({"path": "a.py", "edit": patch}), &oxgraft_strategies::edit::ApplyPatch);
+        assert_eq!(out.error_kind, Some(ToolErrorKind::NoMatch), "{}", out.content);
+        assert!(out.content.contains(APPLIED) && out.content.contains("(line 4)"), "{}", out.content);
+        assert_eq!(f.read("a.py"), FILE);
     }
 }

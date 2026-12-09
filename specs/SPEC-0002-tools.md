@@ -305,3 +305,22 @@ tools beat many overlapping ones) that is safe by default.
   plain `@@`. A hunk that ends in blank context lines and matches nowhere is
   matched once more without them (a stray blank line before `*** End Patch`
   or at the end of the patch); it must still match exactly one place.
+- **AC97** (GRAFT-0206) When an edit fails because its old text is not
+  found, and its new text (trimmed, at least 20 non-blank characters, not
+  part of the old text) occurs exactly in the file in one to three places
+  while the old text does not, the failure says `The new text is already in
+  `<path>` (line N); this edit may already have been applied. Read those
+  lines before retrying.` in place of the closest-match lines. This holds for
+  `old_string` edits, for each not-found entry of batched `edits` (every
+  such entry is listed) and for SEARCH/REPLACE blocks and apply_patch hunks
+  (their REPLACE side and new lines). The `error_kind` stays `no_match`;
+  hashline edits do not get the note.
+- **AC98** (GRAFT-0206) The note is never given when the new text is not
+  exactly in the file (no whitespace or punctuation tolerance), is shorter
+  than 20 non-blank characters, is part of the old text, occurs in more than
+  three places, or when the old text is in the file. It holds line numbers
+  only, never file content.
+- **AC99** (GRAFT-0206) A file the approval rules deny reading never gets
+  the note: the edit is refused before the tool runs (the read-before-edit
+  guard, GRAFT-0028), so neither the note nor any of the file's lines reach
+  the model.

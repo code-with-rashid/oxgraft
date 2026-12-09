@@ -3510,3 +3510,41 @@ fn eager_mcp_bytes_are_configured_and_shown() {
         .unwrap();
     assert!(shown(&ws).contains("defer_mcp_tools_eager_bytes 0"), "{}", shown(&ws));
 }
+
+// SPEC-0002 AC99 (GRAFT-0206): a file the rules deny reading never gets the
+// "already applied" note (nor any of its lines): the edit is refused before
+// the tool runs, as the model could not read the file first. A readable file
+// does get it.
+#[test]
+fn already_applied_note_never_reveals_a_read_denied_file() {
+    let ws = Ws::new("applied-deny");
+    let secret = "API_TOKEN = load_token_from_vault(region)\n";
+    std::fs::write(ws.0.join("secret.py"), secret).unwrap();
+    std::fs::write(ws.0.join("open.py"), secret).unwrap();
+    let edit = |path: &str| {
+        json!({"name": "edit", "input": {"path": path, "old_string": "API_TOKEN = None",
+            "new_string": "API_TOKEN = load_token_from_vault(region)"}})
+    };
+    let turns = json!([
+        {"tool_calls": [{"name": "read", "input": {"path": "secret.py"}}]},
+        {"tool_calls": [edit("secret.py")]},
+        {"tool_calls": [{"name": "read", "input": {"path": "open.py"}}]},
+        {"tool_calls": [edit("open.py")]},
+        {"text": "done"}
+    ]);
+    let model = ws.script(turns);
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--deny-tool", "read:secret.py", "--model", &model, "x"]);
+    let results: Vec<(bool, String)> = events(&out)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { ok, output, .. } => Some((ok, output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 4, "{results:?}");
+    for (ok, output) in &results[..2] {
+        assert!(!ok && !output.contains("already") && !output.contains("load_token"), "{output}");
+    }
+    assert!(results[3].1.contains("The new text is already in `open.py` (line 1)"), "{results:?}");
+    assert_eq!(ws.read("secret.py"), secret);
+}

@@ -2,12 +2,12 @@
 id: GRAFT-0206
 title: Say so when a failed edit's new text is already in the file
 kind: adopt
-status: proposed
+status: trial
 seam: edit_format
 donor: opencode
 donor_version: "v2.5.0"
 license: MIT
-origin: adapted
+origin: clean-room
 strategy: ""
 opened: 2026-12-09
 decided: ""
@@ -65,27 +65,37 @@ edit had not been applied, e.g. a duplicated block) lowers the pass rate on
 
 ## Implementation
 
-Not started. Seam: none changed (tool output text only).
+Done in `crates/oxgraft-tools/src/files.rs` (the `edit` tool; no strategy,
+no seam or protocol change, so `strategy` stays empty and every profile gets
+it). SPEC-0002 AC97-AC99.
 
-- `crates/oxgraft-tools/src/files.rs`: on `NoMatch` for `old_string`/
-  `new_string`, and for each failed entry of batched `edits`, check whether
-  the new text (trimmed, at least 20 non-blank characters, not a substring of
-  the old text) occurs in the file. Use exact matching first, then the
-  GRAFT-0015 whitespace tolerance. If it does, append "the new text is
-  already in `{path}` (line N); this edit may already have been applied.
-  Read those lines before retrying." in place of the closest-match lines.
-- For SEARCH/REPLACE and apply_patch, use the REPLACE side or the `+` lines
-  of the failed hunk.
-- Keep the `error_kind` `no_match` (GRAFT-0153); add the note to the text
-  only, so the protocol doesn't change.
-- Show the hint only where `read` of the path would be allowed without
-  asking, as OpenCode does (no file contents behind a deny rule).
-- Tests: a duplicate edit gets the note, with its line number. A replacement
-  that is also in the old text gets no note. A short replacement (`}`) gets no
-  note. Batched edits get it per failed entry. A read-denied path gets no note.
-
-Adaptation is small, so attribution to OpenCode (MIT) goes in `NOTICE` if any
-code is carried over. Otherwise record it as a clean reimplementation.
+- `already_applied(file, old, new, path)`: when an edit fails with
+  `no_match`, the note `The new text is already in `{path}` (line N); this
+  edit may already have been applied. Read those lines before retrying.`
+  replaces GRAFT-0035's closest-match lines. Said only when the new text
+  (trimmed) has at least 20 non-blank characters, is not part of the old
+  text, the old text is not in the file, and the new text occurs **exactly**
+  in one to three places (lines listed). Unlike the plan above there is no
+  whitespace (GRAFT-0015) or punctuation tolerance: the note never claims a
+  change is there when it is not exactly there.
+- Single `old_string` edits; batched `edits` now report every entry whose
+  `old_string` is missing (not just the first), each with its own note;
+  SEARCH/REPLACE blocks and apply_patch hunks use their REPLACE side / new
+  lines (`edit_pairs`, a small parser in the tool, since tools may not
+  depend on strategies). `error_kind` stays `no_match`.
+- The hashline wrapper strips the note, as it strips the closest-match hint.
+- Read-deny rules: the note gives line numbers only, and the edit tool only
+  runs on a file the run has read or written (GRAFT-0028's read-before-edit
+  guard in core), so a file the rules deny reading is refused before the
+  tool runs. The e2e test `already_applied_note_never_reveals_a_read_denied_file`
+  pins this (OpenCode gates the hint on read permission for the same reason).
+- Origin: clean-room. No OpenCode or Aider code was carried over; the
+  behaviour was rebuilt from the observation above, so nothing goes in
+  `NOTICE`.
+- Tests: `a_replayed_edit_says_it_looks_applied`,
+  `no_applied_note_unless_the_new_text_is_exactly_there`,
+  `batched_and_format_edits_get_the_applied_note` (oxgraft-tools) and the
+  e2e test above.
 
 ## Evaluation
 
