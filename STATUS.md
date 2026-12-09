@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–614 (412–413, 424–429, 450–459 and 484–485 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–623 (412–413, 424–429, 450–459 and 484–485 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -69,10 +69,15 @@ Need an eval before any default change.
 Checkpoints (613–614): a checkpoint saved before 567 that holds a submodule
 as a gitlink now restores every other path and names the submodule dirs as
 NOT restored (it used to fail); nested repos are stat-cached between snapshots.
+Providers (615–622): a reply cut off by the context window or `length` no
+longer runs its tool calls (OpenAI `content_filter` + calls now stops as a
+refusal); in-stream provider errors carry their HTTP status, so they retry and
+move fallback chains (an in-stream 413 is a context overflow); one SSE line is
+capped at 16 MiB; stream error messages are cut to 500 characters.
 Proposed and waiting for the maintainer: ADR 0017 (model-directed context
 pruning, GRAFT-0198; request-view stubs, stored history untouched), ADR 0018,
 ADR 0019 (reasoning-token count, GRAFT-0201; optional `Usage.reasoning_tokens`),
-ADR 0020 (the OS sandbox as the safety boundary with advisory shell rails;
+ADR 0022 (event consumers skip unknown event types; 623), ADR 0020 (the OS sandbox as the safety boundary with advisory shell rails;
 answers the "target rails vs indirection" design question under Known problems),
 ADR 0021 (tools mask known secrets before they cut or save output: a
 `SecretMask` seam on `ToolContext`; until then a secret that straddles a
