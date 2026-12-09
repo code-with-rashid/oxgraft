@@ -81,3 +81,22 @@ process could open the session between the check and the delete. Prune now
 takes the session's lock (reclaiming a stale one) for the delete and releases
 it after, skipping a session whose lock it can't take (SPEC-0004 AC45). Test:
 session `prune_removes_stale_locks_and_keeps_sessions_in_use`.
+
+## Review fix (iteration 593): reused pids
+
+A lock counted as held whenever its pid was alive, and our own pid always
+was: after a crash the pid could go to an unrelated process and block the
+session for as long as that ran, and a container restarted with the same
+pids and hostname refused `--resume` with "in use by pid <self>" (and `prune`
+skipped those sessions for good). A lock naming our own pid is now held only
+if its nonce is one this process holds (a process-wide set, filled before
+the lock is published so no other thread judges it stale). On Linux the lock
+records the owner's start time (`/proc/<pid>/stat` field 22) and the boot
+id; a lock from another boot, or whose pid now runs a process with another
+start time, is stale. No clocks are compared, so a clock step can't make a
+live lock look stale. Elsewhere (macOS, Windows) and for locks written
+without these fields a live pid still holds the lock: fail closed, with the
+file to delete named in the message (SPEC-0006 AC305; tests
+`a_lock_with_our_pid_we_never_took_is_stale`,
+`a_reused_pid_does_not_hold_the_lock`,
+`the_store_lock_is_taken_over_only_from_a_dead_owner`).

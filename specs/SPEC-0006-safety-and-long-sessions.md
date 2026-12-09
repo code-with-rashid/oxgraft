@@ -1826,3 +1826,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   turn meter, the run's reported usage and the `session_finished` totals
   (and once only in the session's per-model totals). A subagent gets what is
   left of its parent run's budget, not a budget of its own.
+- **AC305** (review fix, iteration 593; GRAFT-0126) A session lock left by
+  a process that is gone is reclaimed also when its pid was reused. A lock
+  naming Oxgraft's own pid is held only if this process took it (its nonce
+  is one it holds): a container restarted with the same pids and hostname
+  finds its earlier lock stale. On Linux the lock also records the owner's
+  start time (clock ticks since boot) and the boot id, and a lock from
+  another boot, or whose pid now belongs to a process that started at
+  another time, is stale. Where that can't be told (macOS, Windows, a lock
+  written without them) a live pid still holds the lock (fail closed), and
+  the refusal names the file to delete if that process is gone.

@@ -515,15 +515,21 @@ mod tests {
         drop(lock);
         assert!(!path.exists(), "released on drop");
 
-        // An hour-old lock whose owner still runs (this process, as another
-        // thread or process might hold it) is not stolen.
-        let live = format!("{} {host} other\n", std::process::id());
-        std::fs::write(&path, &live).unwrap();
+        // An hour-old lock whose owner still runs (this process, holding it
+        // in another thread) is not stolen.
+        let held = oxgraft_core::lock::acquire(&base, "trust.json").unwrap();
+        let live = std::fs::read_to_string(&path).unwrap();
         age(&path);
         let err = lock_store_within(&store, short).unwrap_err();
         assert!(err.contains(&format!("locked by oxgraft process {}", std::process::id())), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), live, "left in place");
-        std::fs::remove_file(&path).unwrap();
+        drop(held);
+        assert!(!path.exists());
+        // SPEC-0006 AC305: one naming this process's pid that it never took
+        // (left before a container restart reused the pid) is stale.
+        std::fs::write(&path, format!("{} {host} other\n", std::process::id())).unwrap();
+        age(&path);
+        drop(lock_store_within(&store, short).unwrap());
 
         // A lock from an older version (empty) is left alone while fresh, then reclaimed.
         std::fs::write(&path, "").unwrap();

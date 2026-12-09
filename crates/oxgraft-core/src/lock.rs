@@ -2,12 +2,24 @@
 //! resuming the same session would each append to their own copy of the history
 //! and the last save would silently drop the other's turns.
 //!
-//! The lock is `<sessions dir>/<id>.lock`, holding `<pid> <host> <nonce>`,
-//! created whole and without clobbering (hard link of a finished temp file). It
-//! is removed when the [`SessionLock`] is dropped. A lock left by a process that
-//! died on this host is reclaimed, by one process at a time (review fix); a lock
-//! held by a live process, or by any process on another host (its pid can't be
-//! checked), is refused.
+//! The lock is `<sessions dir>/<id>.lock`, holding `<pid> <host> <nonce>`, and
+//! on Linux also `<start> <boot id>` (the process's start time in clock ticks
+//! since boot, and the kernel's boot id), created whole and without clobbering
+//! (hard link of a finished temp file). It is removed when the [`SessionLock`]
+//! is dropped. A lock left by a process that died on this host is reclaimed, by
+//! one process at a time (review fix); a lock held by a live process, or by any
+//! process on another host (its pid can't be checked), is refused.
+//!
+//! A pid can be reused once its process is gone (SPEC-0006 AC305):
+//! - a lock naming this process's own pid is held only if this process took it
+//!   (its nonce is one we hold): a container restarted with the same pids and
+//!   hostname finds its earlier lock stale;
+//! - on Linux, a lock from another boot, or whose pid now belongs to a process
+//!   that started at a different time, is stale.
+//!
+//! Where the start time can't be read (macOS, Windows, a lock written by an
+//! older version) a live pid still holds the lock: fail closed, and the
+//! message says which file to delete if that process is gone.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,7 +39,35 @@ impl Drop for SessionLock {
         if std::fs::read_to_string(&self.path).is_ok_and(|c| c == self.content) {
             let _ = std::fs::remove_file(&self.path);
         }
+        if let Some(nonce) = self.content.split_whitespace().nth(2) {
+            held_nonces().remove(nonce);
+        }
     }
+}
+
+/// The nonces of the locks this process holds or is taking: a lock naming our
+/// own pid with any other nonce was left by an earlier process (SPEC-0006 AC305).
+fn held_nonces() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static HELD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    HELD.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// When process `pid` started, in clock ticks since boot (field 22 of
+/// `/proc/<pid>/stat`): with the pid, it names one process for the whole boot.
+/// `None` where it can't be read (no `/proc`).
+fn start_of(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the parenthesised name, which may hold spaces: state is field 3.
+    let (_, rest) = stat.rsplit_once(')')?;
+    let start = rest.split_whitespace().nth(19)?;
+    start.parse::<u64>().ok().map(|_| start.to_string())
+}
+
+/// The kernel's boot id, which changes at every boot (Linux).
+fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = id.trim();
+    (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| id.to_string())
 }
 
 /// This machine's name, for telling our own locks from other hosts' (network drives).
@@ -66,16 +106,51 @@ pub fn pid_alive(pid: u32) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn read_owner(path: &Path) -> Option<(u32, String)> {
+/// What a lock file says about its owner.
+struct Owner {
+    pid: u32,
+    host: String,
+    nonce: Option<String>,
+    /// Start time and boot id, from a lock written on Linux.
+    start: Option<(String, String)>,
+}
+
+fn read_owner(path: &Path) -> Option<Owner> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut parts = text.split_whitespace();
-    Some((parts.next()?.parse().ok()?, parts.next()?.to_string()))
+    let pid = parts.next()?.parse().ok()?;
+    let host = parts.next()?.to_string();
+    let nonce = parts.next().map(str::to_string);
+    let start = parts.next().zip(parts.next()).map(|(s, b)| (s.to_string(), b.to_string()));
+    Some(Owner { pid, host, nonce, start })
+}
+
+/// Whether the owner a lock names still runs (SPEC-0006 AC305). Another
+/// host's can't be checked: it counts as running.
+fn owner_alive(owner: &Owner) -> bool {
+    if owner.host != hostname() {
+        return true;
+    }
+    // Our own pid: held only by a lock this process took.
+    if owner.pid == std::process::id() {
+        return owner.nonce.as_ref().is_some_and(|n| held_nonces().contains(n));
+    }
+    if !pid_alive(owner.pid) {
+        return false;
+    }
+    // The pid runs: is it still the process that wrote the lock? Only judged
+    // where both sides are known; otherwise it holds (fail closed).
+    match (&owner.start, boot_id()) {
+        (Some((_, lock_boot)), Some(boot)) if *lock_boot != boot => false,
+        (Some((start, _)), Some(_)) => start_of(owner.pid).is_none_or(|now| now == *start),
+        _ => true,
+    }
 }
 
 /// Who holds the lock at `path`, if a live process does (or one on another host).
 pub fn holder(path: &Path) -> Option<(u32, String)> {
-    let (pid, host) = read_owner(path)?;
-    (host != hostname() || pid_alive(pid)).then_some((pid, host))
+    let owner = read_owner(path)?;
+    owner_alive(&owner).then_some((owner.pid, owner.host))
 }
 
 /// What an existing lock means for us.
@@ -98,7 +173,8 @@ fn age(path: &Path) -> std::time::Duration {
 /// read counts as being opened (held), never as stale.
 fn judge(path: &Path, id: &str) -> Existing {
     match read_owner(path) {
-        Some((pid, host)) if host != hostname() || pid_alive(pid) => {
+        Some(owner) if owner_alive(&owner) => {
+            let Owner { pid, host, .. } = owner;
             let on = if host == hostname() { String::new() } else { format!(" on {host}") };
             Existing::Held(format!(
                 "session {id} is in use by pid {pid}{on}; use --fork {id} to continue in a copy \
@@ -189,9 +265,26 @@ pub fn acquire(dir: &Path, id: &str) -> Result<SessionLock, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let path = dir.join(format!("{id}.lock"));
     let nonce = nonce();
-    let content = format!("{} {} {nonce}\n", std::process::id(), hostname());
+    let me = std::process::id();
+    let content = match start_of(me).zip(boot_id()) {
+        Some((start, boot)) => format!("{me} {} {nonce} {start} {boot}\n", hostname()),
+        None => format!("{me} {} {nonce}\n", hostname()),
+    };
+    // Known as ours before it exists, so another thread never judges it stale;
+    // forgotten again unless the lock is taken (dropping it forgets it then).
+    held_nonces().insert(nonce.clone());
+    let taken = take(&path, id, &content, &nonce);
+    if taken.is_err() {
+        held_nonces().remove(&nonce);
+    }
+    taken
+}
+
+fn take(path: &Path, id: &str, content: &str, nonce: &str) -> Result<SessionLock, String> {
+    let path = path.to_path_buf();
+    let content = content.to_string();
     for _ in 0..3 {
-        match publish(&path, &content, &nonce) {
+        match publish(&path, &content, nonce) {
             // Re-read the owner: the lock is ours only while the file says so.
             Ok(()) if std::fs::read_to_string(&path).is_ok_and(|c| c == content) => {
                 return Ok(SessionLock { path, content });
@@ -246,6 +339,84 @@ mod tests {
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
         drop(acquire(&dir, "s1").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn aged(path: &Path) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+    }
+
+    // SPEC-0006 AC305: a lock naming our own pid that this process never took
+    // (a container restarted with the same pids and hostname) is stale; one
+    // this process holds, in any thread, is not.
+    #[test]
+    fn a_lock_with_our_pid_we_never_took_is_stale() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-lock-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.lock");
+        let me = std::process::id();
+        for left in [format!("{me} {}\n", hostname()), format!("{me} {} other-nonce\n", hostname())] {
+            std::fs::write(&path, left).unwrap();
+            aged(&path);
+            assert_eq!(holder(&path), None);
+            let lock = acquire(&dir, "s").unwrap();
+            // Taken by this process now: held against another thread.
+            let other = std::thread::spawn({
+                let dir = dir.clone();
+                move || acquire(&dir, "s").map(|_| ())
+            });
+            let err = other.join().unwrap().unwrap_err();
+            assert!(err.contains(&format!("in use by pid {}", std::process::id())), "{err}");
+            assert_eq!(holder(&path), Some((std::process::id(), hostname())));
+            drop(lock);
+            assert!(!path.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // SPEC-0006 AC305: on Linux the lock records its process's start time and
+    // the boot id; a live pid that started at another time, or a lock from
+    // another boot, doesn't hold it. A live pid with no start time recorded (an
+    // older version's lock) still does (fail closed).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_pid_does_not_hold_the_lock() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-lock-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.lock");
+        let lock = acquire(&dir, "s").unwrap();
+        let mine: Vec<String> = std::fs::read_to_string(&path).unwrap().split_whitespace().map(String::from).collect();
+        assert_eq!(mine.len(), 5, "{mine:?}");
+        assert_eq!(mine[3], start_of(std::process::id()).unwrap());
+        assert_eq!(mine[4], boot_id().unwrap());
+        drop(lock);
+
+        // An unrelated process now has the pid a crashed oxgraft wrote.
+        let mut unrelated = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = unrelated.id();
+        let start = start_of(pid).unwrap();
+        let (host, boot) = (hostname(), boot_id().unwrap());
+        let earlier = start.parse::<u64>().unwrap().saturating_sub(100);
+        let cases = [
+            (format!("{pid} {host} n {earlier} {boot}\n"), false),
+            (format!("{pid} {host} n {start} some-earlier-boot\n"), false),
+            (format!("{pid} {host} n {start} {boot}\n"), true),
+            (format!("{pid} {host} n\n"), true),
+        ];
+        for (content, held) in cases {
+            std::fs::write(&path, &content).unwrap();
+            aged(&path);
+            assert_eq!(holder(&path).is_some(), held, "{content}");
+            let got = acquire(&dir, "s");
+            assert_eq!(got.is_err(), held, "{content}: {got:?}");
+            drop(got);
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
