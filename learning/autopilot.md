@@ -166,6 +166,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] `/commit` git calls bounded like checkpoints (FIFO .gitattributes) (588)
 - [x] Fourth correctness review (report review-core4: 7 correctness — Ctrl-C ignored by retries and compaction, harness refusals feed the error breaker, parallel reads reset no checklist answer, subagent tokens escape the session budget, Ctrl-C with open todos, stale locks after PID reuse —, 2 minor)
 - [x] Fix review-core4 findings (589–594)
+- [ ] Regression review of today's non-rails fixes (553–594): did any fix break normal use or open a new hole? (599+)
+- [ ] Adversarial review of the GRAFT-0206–0209 trials (wrong edits applied, misleading hints, restore losing user work, list leaks)
 - [x] Capability-gap research: proposed GRAFT-0206 (edit already-applied hint, opencode), 0207 (typographic punctuation edit match, codex), 0208 (restore only agent-changed paths, opencode), 0209 (compaction file lists, pi)
 - [x] Implement GRAFT-0206, 0207, 0209 as trial strategies; 0208 behind an opt-in flag (595–598)
 - [x] Docs accuracy pass: docs/ and README claims checked against current behaviour after iterations 535–587; fix the docs
