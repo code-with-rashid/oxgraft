@@ -759,3 +759,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `echo 'rm -r build' | sh` is not). When what feeds it can't be read
   (`cat … | sh`, a wrapper between), it is a rail if a destructive verb
   appears anywhere on the line.
+- **AC171** (review fix 389, amends AC159) A command the wrapper reader
+  doesn't know is judged, from each later word that is a destructive verb
+  (`rm`, `unlink`, `shred`, `truncate`, `find`, `chmod`, `chown`, `chgrp`,
+  `dd`, `git`), as the command those words start, and each argument (or
+  `=` value) holding a command line that mentions one is judged as a
+  script: `uv run rm -r ~`, `npm exec -- rm -r ~`, `fakeroot rm -r ~`,
+  `xterm -e rm -r ~`, `nix-shell --run 'rm -r ~'`, `tmux new -d 'rm -r ~'`,
+  `expect -c 'spawn rm -r ~'` are rails. Printers, pattern tools and
+  version control (`echo`, `grep`, `rg`, `jq`, `git`, `gh` …) are not read
+  this way, so `git commit -m 'drop rm -r ~'` is not a rail.

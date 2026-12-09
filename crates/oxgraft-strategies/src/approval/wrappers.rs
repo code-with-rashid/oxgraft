@@ -1896,12 +1896,13 @@ fn at_file(word: &str) -> Option<&str> {
 }
 
 /// Programs whose arguments are text to print, not paths.
-const PRINTERS: &[&str] = &["echo", "printf", "print", "say", "write-host", "write-output", "banner", "figlet"];
+pub(super) const PRINTERS: &[&str] =
+    &["echo", "printf", "print", "say", "write-host", "write-output", "banner", "figlet"];
 
 /// Programs whose first operand is a pattern or script (unless one is given by
 /// an option), not a path.
 /// `jq`, `yq` and the like take a filter (`jq '.env' config.json`, review fix 301).
-const PATTERN_FIRST: &[&str] =
+pub(super) const PATTERN_FIRST: &[&str] =
     &["grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "sed", "awk", "gawk", "perl", "jq", "yq", "gojq", "jaq"];
 
 /// The words of the simple command `part` that may name a file, quotes removed

@@ -247,3 +247,15 @@ feeds it when that is an `echo`/`printf` (before the `|`, or in the
 substitution) or a here-string; anything else fails closed: a rail when a
 destructive verb is anywhere on the line (SPEC-0006 AC170). Test:
 `shells_fed_by_pipes_and_substitutions_run_what_feeds_them`.
+
+## Review fix (iteration 389)
+
+Wrappers the reader doesn't know returned `Plain` and were skipped:
+`uv run rm -r ~`, `npm exec -- rm -r ~`, `fakeroot`, `systemd-run`,
+`noglob`, `caffeinate -i`, `valgrind`, `nix-shell --run '…'`,
+`tmux new -d '…'`, `xterm -e`, `wsl`, `expect -c` and more had no rail. A
+recall fallback now judges, for an unknown command, the words from each
+later destructive verb as that command, and walks each argument that holds
+a command line mentioning one as a script. Printers, pattern tools and
+version control are left out so commit messages and searches stay quiet
+(SPEC-0006 AC171). Test: `unknown_wrappers_are_judged_from_their_destructive_words`.

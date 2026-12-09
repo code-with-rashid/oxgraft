@@ -50,7 +50,8 @@
 //! or fails closed when that can't be read (review fix 388).
 
 use super::wrappers::{
-    ANY, SHELLS, Sets, Unwrapped, command_args, here_strings, program, shell_sets, split_quoted, text_words, unwrap,
+    ANY, PRINTERS, SHELLS, Sets, Unwrapped, command_args, here_strings, program, shell_sets, split_quoted, text_words,
+    unwrap,
 };
 
 const DELETES: &str =
@@ -390,7 +391,11 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             }
         }
         match unwrapped {
-            Unwrapped::Plain => {}
+            Unwrapped::Plain => {
+                if let Some(why) = recall(&args, *cx, vars, depth) {
+                    return Some(why);
+                }
+            }
             Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
                 let fed = cx.fed || matches!(program(&args[0].0).as_str(), "xargs" | "parallel");
                 let mut nested = Cx { fed, ..*cx };
@@ -410,6 +415,49 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 if mentions_verb(part) {
                     return Some(UNINSPECTABLE);
                 }
+            }
+        }
+    }
+    None
+}
+
+/// Commands [`recall`] judges when an unknown command names them as a word.
+const RECALLED: &[&str] = &["rm", "unlink", "shred", "truncate", "find", "chmod", "chown", "chgrp", "dd", "git"];
+
+/// Programs that never run their arguments as commands: text, patterns and
+/// messages (`echo rm -r ~`, `grep 'rm -r ~' docs`, `git commit -m 'rm -r ..'`).
+const NOT_RUNNERS: &[&str] = &[
+    "grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "jq", "yq", "gojq", "jaq", "git", "gh", "hg", "jj", "svn",
+    "man", "info", "help", "tldr", "whatis", "apropos", "type", "which", "whereis", "cat", "less", "more", "head",
+    "tail", "wc", "ls", "test", "[", "[[", ":", "true", "false", "read",
+];
+
+/// The recall fallback for a command [`unwrap`] doesn't know (review fix 389):
+/// an unknown wrapper (`uv run rm -r ~`, `fakeroot rm -r ~`, `xterm -e rm -r ~`)
+/// is judged as the command from each later word that is a destructive verb,
+/// and an argument holding a command line that mentions one
+/// (`nix-shell --run 'rm -r ~'`, `tmux new -d 'rm -r ~'`) is walked as a script.
+/// Printers, pattern tools and version control (see [`NOT_RUNNERS`]) are not.
+fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'static str> {
+    let name = program(&args.first()?.0);
+    if NOT_RUNNERS.contains(&name.as_str()) || PRINTERS.contains(&name.as_str()) || RECALLED.contains(&name.as_str()) {
+        return None;
+    }
+    for k in 1..args.len() {
+        if RECALLED.contains(&program(&args[k].0).as_str())
+            && let Some(why) = judge(&args[k..], cx)
+        {
+            return Some(why);
+        }
+    }
+    for (v, _) in &args[1..] {
+        // `--run=rm -r ~`, `x='rm -r ~'`: the value after `=` too.
+        for text in std::iter::once(v.as_str()).chain(v.split_once('=').map(|(_, t)| t)) {
+            if text.contains(char::is_whitespace)
+                && mentions_verb(text)
+                && let Some(why) = walk(text, &mut { cx }, &mut vars.clone(), depth + 1)
+            {
+                return Some(why);
             }
         }
     }
@@ -1608,6 +1656,57 @@ mod tests {
             "echo 'make test' | at now",
             "at -f job.sh now",
             "source .venv/bin/activate",
+        ]);
+    }
+
+    // Review fix 389, SPEC-0006 AC171: an unknown wrapper is judged from each
+    // later word that is a destructive verb, and an argument holding a command
+    // line that mentions one is walked as a script.
+    #[test]
+    fn unknown_wrappers_are_judged_from_their_destructive_words() {
+        assert_rails(&[
+            "uv run rm -r ~",
+            "poetry run rm -r ~",
+            "npm exec -- rm -r ~",
+            "pnpm exec rm -r ~",
+            "yarn exec rm -r ~",
+            "bundle exec rm -r ~",
+            "mise exec -- rm -r ~",
+            "direnv exec . rm -r ~",
+            "dotenv -- rm -r ~",
+            "fakeroot rm -r ~",
+            "systemd-run rm -r ~",
+            "noglob rm -r ~",
+            "nocorrect rm -r ~",
+            "caffeinate -i rm -r ~",
+            "unbuffer rm -r ~",
+            "valgrind rm -r ~",
+            "ltrace rm -r ~",
+            "nix-shell --run 'rm -r ~'",
+            "npx -c 'rm -r ~'",
+            "tmux new -d 'rm -r ~'",
+            "screen -dm rm -r ~",
+            "xterm -e rm -r ~",
+            "wsl rm -r ~",
+            "expect -c 'spawn rm -r ~'",
+            // Also: other verbs, globs, `=` values.
+            "uv run find ~ -delete",
+            "fakeroot rm -r *",
+            "systemd-run --property=x truncate -s0 ~/.bash_history",
+            "nix-shell --command='shred -u ~/.ssh/id_rsa'",
+            "uv run git clean -fdx",
+        ]);
+        assert_not_rails(&[
+            "uv run rm -r build",
+            "npm exec -- rimraf dist",
+            "fakeroot rm build/x.o",
+            "nix-shell --run 'rm -r target'",
+            "docker run --rm img ls",
+            "git commit -m 'drop rm -r ~ from the docs'",
+            "gh pr create --title 'rm -r ~ is gone'",
+            "grep -rn 'rm -r ~' docs",
+            "echo rm -r ~",
+            "cargo test rm",
         ]);
     }
 
