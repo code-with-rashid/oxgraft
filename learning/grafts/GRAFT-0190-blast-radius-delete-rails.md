@@ -219,3 +219,19 @@ anything, and a workspace root that is (or holds) the home directory is not
 used, so absolute paths into home stay outside like `~` paths. A strict
 tightening (SPEC-0006 AC168). Test:
 `home_expansions_broad_find_names_and_home_roots_are_outside`.
+
+## Review fix (iteration 387)
+
+The review of 382–386 found that a command held in a variable got no rail at
+all (`x='rm -rf ~'; $x`, `set -- rm -r ~; "$@"`, `IFS=,; x=rm,-r,/etc; $x`),
+and single-file deletes through one passed (`f=~/.bashrc; rm "$f"`,
+`p=../x; rm $p`, `rm $OLDPWD/.bashrc`). The walk now records assignments
+(plain, `export`/`local`/`declare`/`typeset`/`readonly`) and `set --` and
+writes their values in place of later expansions (quoted or split on `IFS`),
+kept across same-shell wrappers like `cd` is; `$OLDPWD` is outside. Where
+that can't follow the value (arrays, `read`), a command word or `eval` word
+only known when it runs is a rail when a quoted word, here-string or
+assignment on the line mentions a destructive verb. A lone `$(mktemp …)` is a
+temp path, so the common `d=$(mktemp -d); rm -r "$d"` no longer asks
+(SPEC-0006 AC169). Tests: `variables_set_on_the_line_are_expanded`,
+`review_must_stay_safe_commands_are_not_rails`.

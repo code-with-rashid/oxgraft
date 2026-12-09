@@ -2021,6 +2021,57 @@ pub(super) fn command_args(part: &str) -> Option<Vec<(String, String)>> {
     Some(out)
 }
 
+/// What the simple command `part` sets in the shell for the commands after it
+/// (GRAFT-0190, review fix 387).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Sets {
+    /// Variables, name and value (quotes removed, expansions kept as text):
+    /// `x=1`, `export x=1`, `local x=1`, `declare -x x=1`, `readonly x=1`.
+    Vars(Vec<(String, String)>),
+    /// The positional parameters `$1`…: `set -- a b`, `set a b`.
+    Positional(Vec<String>),
+}
+
+/// [`Sets`] for `part`, or `None` when it sets nothing for later commands (a
+/// prefix assignment `X=1 cmd` only reaches `cmd`).
+pub(super) fn shell_sets(part: &str) -> Option<Sets> {
+    let toks = tokens(part)?;
+    let first = toks.first()?;
+    let pair = |t: &Token| {
+        let (name, value) = t.value.split_once('=')?;
+        is_assignment(&t.value).then(|| (name.to_string(), value.to_string()))
+    };
+    if toks.iter().all(|t| is_assignment(&t.value)) {
+        return Some(Sets::Vars(toks.iter().filter_map(pair).collect()));
+    }
+    match first.value.as_str() {
+        "export" | "local" | "declare" | "typeset" | "readonly" => {
+            let vars: Vec<_> = toks[1..].iter().filter_map(pair).collect();
+            (!vars.is_empty()).then_some(Sets::Vars(vars))
+        }
+        "set" => {
+            let rest = &toks[1..];
+            let from = match rest.iter().position(|t| t.value == "--") {
+                Some(k) => k + 1,
+                None if rest.first().is_some_and(|t| !t.value.starts_with(['-', '+'])) => 0,
+                None => return None,
+            };
+            Some(Sets::Positional(rest[from..].iter().map(|t| t.value.clone()).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// The values of the words of `part` that were quoted or are assignments
+/// (`x='rm -r ~'`, `<<< 'rm -r ~'`), or the whole part when a quote is left
+/// open: where a command held as text may hide (review fix 387).
+pub(super) fn text_words(part: &str) -> Vec<String> {
+    match tokens(part) {
+        Some(toks) => toks.into_iter().filter(|t| t.quoted || is_assignment(&t.value)).map(|t| t.value).collect(),
+        None => vec![part.to_string()],
+    }
+}
+
 /// Whether [`unwrap`] reads `name` as a command that runs another command.
 fn is_wrapper(name: &str) -> bool {
     PREFIXES.iter().any(|(n, _, _)| *n == name)

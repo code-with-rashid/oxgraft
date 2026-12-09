@@ -41,8 +41,13 @@
 //! the path lies under its root, where it is judged like the relative path it
 //! names (`cd /abs/ws && rm notes.txt`; review fix 376). Without the root, a
 //! false alarm costs one question.
+//!
+//! Variables and `set --` parameters set earlier on the line stand for their
+//! values (`x='rm -r ~'; $x`, `f=~/.bashrc; rm "$f"`); a command only known
+//! when it runs is a rail when text on the line names a destructive verb
+//! (review fix 387).
 
-use super::wrappers::{ANY, Unwrapped, command_args, program, split_quoted, unwrap};
+use super::wrappers::{ANY, Sets, Unwrapped, command_args, program, shell_sets, split_quoted, text_words, unwrap};
 
 const DELETES: &str =
     "it deletes files outside the workspace (home, root, `..`, an absolute or unresolved path) or a whole tree";
@@ -82,7 +87,149 @@ enum Reach {
 /// the command runs: an absolute path under one is judged like the relative
 /// path it names (review fix 376).
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
-    walk(command, &mut Cx { roots, ..Cx::default() }, 0)
+    let mut vars = Vars { mentions: line_mentions_verb(command), ..Vars::default() };
+    walk(command, &mut Cx { roots, ..Cx::default() }, &mut vars, 0)
+}
+
+/// Whether a word of `command` that holds text (quoted, an assignment, a
+/// here-string) mentions a destructive verb: a command only known when it runs
+/// may then be that text (review fix 387).
+fn line_mentions_verb(command: &str) -> bool {
+    split_quoted(&flatten_groups(command)).iter().any(|part| {
+        text_words(part).iter().any(|w| mentions_verb(w) || w.split_once('=').is_some_and(|(_, v)| mentions_verb(v)))
+    })
+}
+
+/// Shell variables and positional parameters set earlier on the line, put in
+/// place of their expansions in later commands (`x='rm -r ~'; $x`,
+/// `f=~/.bashrc; rm "$f"`, `set -- rm -r ~; "$@"`): review fix 387.
+#[derive(Debug, Clone, Default)]
+struct Vars {
+    /// Name and value (quotes removed, expansions kept as text), latest last.
+    names: Vec<(String, String)>,
+    /// `$0`, when known.
+    zero: Option<String>,
+    /// `$1`…, when known.
+    args: Option<Vec<String>>,
+    /// The line has a quoted word or assignment that mentions a destructive
+    /// verb (see [`line_mentions_verb`]).
+    mentions: bool,
+}
+
+/// Stands for the output of `mktemp`: a new path under a temp directory, so
+/// `rm -r "$(mktemp -d)"` and `d=$(mktemp -d); rm -r "$d"` are inside
+/// (review fix 387), while `$(mktemp -d)/..` still climbs out.
+const MKTEMP: &str = "/tmp/oxgraft-mktemp";
+
+impl Vars {
+    fn get(&self, name: &str) -> Option<&str> {
+        self.names.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    /// Learns what the simple command `part` sets.
+    fn learn(&mut self, part: &str) {
+        match shell_sets(part) {
+            Some(Sets::Vars(vars)) => self.names.extend(vars),
+            Some(Sets::Positional(args)) => self.args = Some(args),
+            None => {}
+        }
+    }
+
+    /// `value` written so the shell reads it back as the expansion gives it:
+    /// inside double quotes, or unquoted (split on `IFS`, globs kept).
+    fn render(&self, value: &str, double: bool) -> String {
+        let ifs = self.get("IFS").filter(|_| !double);
+        let mut out = String::with_capacity(value.len());
+        for c in value.chars() {
+            if ifs.is_some_and(|ifs| ifs.contains(c)) {
+                out.push(' ');
+                continue;
+            }
+            let special = if double { "\"`\\".contains(c) } else { "'\"`\\;&|<>()".contains(c) };
+            if special {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    /// What the expansion of `name` (`x`, `0`, `1`, `@`, `*`) is replaced by,
+    /// or `None` when it isn't known.
+    fn expansion(&self, name: &str, double: bool) -> Option<String> {
+        if matches!(name, "@" | "*") {
+            let args = self.args.as_ref()?;
+            let words: Vec<String> = args.iter().map(|a| self.render(a, double)).collect();
+            // `"$@"` is a word per argument; `"$*"` one word.
+            return Some(words.join(if double && name == "@" { "\" \"" } else { " " }));
+        }
+        let value = match name.parse::<usize>() {
+            Ok(0) => self.zero.as_deref()?,
+            Ok(n) => self.args.as_ref()?.get(n - 1).map_or("", String::as_str),
+            Err(_) => self.get(name)?,
+        };
+        Some(self.render(value, double))
+    }
+
+    /// `part` with each known expansion (`$x`, `${x}`, `$1`, `"$@"`) not in
+    /// single quotes replaced by its value.
+    fn expand(&self, part: &str) -> String {
+        if !part.contains('$') || (self.names.is_empty() && self.zero.is_none() && self.args.is_none()) {
+            return part.to_string();
+        }
+        let bytes = part.as_bytes();
+        let (mut single, mut double, mut escaped) = (false, false, false);
+        let mut out = String::with_capacity(part.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if !escaped
+                && !single
+                && b == b'$'
+                && let Some((name, len)) = reference(&part[i + 1..])
+                && let Some(text) = self.expansion(name, double)
+            {
+                out.push_str(&text);
+                i += 1 + len;
+                continue;
+            }
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && !single {
+                escaped = true;
+            } else if b == b'\'' && !double {
+                single = !single;
+            } else if b == b'"' && !single {
+                double = !double;
+            }
+            let ch = part[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+}
+
+/// The parameter a `$` just before `text` expands, and the length of its
+/// spelling: `x`, `{x}`, a digit, `@`, `*` (not `${x:-y}` and other operators).
+fn reference(text: &str) -> Option<(&str, usize)> {
+    let ident = |s: &str| {
+        let n = s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(s.len());
+        (n > 0 && !s.starts_with(|c: char| c.is_ascii_digit())).then_some(n)
+    };
+    if let Some(inner) = text.strip_prefix('{') {
+        let close = inner.find('}')?;
+        let name = &inner[..close];
+        let simple = matches!(name, "@" | "*")
+            || (!name.is_empty() && name.chars().all(|c| c.is_ascii_digit()))
+            || ident(name) == Some(name.len());
+        return simple.then_some((name, close + 2));
+    }
+    let c = text.chars().next()?;
+    if c.is_ascii_digit() || matches!(c, '@' | '*') {
+        return Some((&text[..1], 1));
+    }
+    ident(text).map(|n| (&text[..n], n))
 }
 
 /// The workspace root `root` as the rails compare it with absolute paths
@@ -162,7 +309,7 @@ fn under_root<'v>(value: &'v str, pattern: &'v str, roots: &[String]) -> Option<
 /// Judges `command`, leaving in `cx` what is known at its end (a `cd` out of
 /// the workspace, `CDPATH` set), which the caller carries on when `command`
 /// runs in the same shell (review fix 382).
-fn walk(command: &str, cx: &mut Cx<'_>, depth: usize) -> Option<&'static str> {
+fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option<&'static str> {
     if depth > 5 {
         return mentions_verb(command).then_some(UNINSPECTABLE);
     }
@@ -172,13 +319,16 @@ fn walk(command: &str, cx: &mut Cx<'_>, depth: usize) -> Option<&'static str> {
     // They run in a subshell, so what they learn stays there.
     let (outer, inner) = lift_substitutions(command, *cx);
     for inner in &inner {
-        if let Some(why) = walk(inner, &mut { *cx }, depth + 1) {
+        if let Some(why) = walk(inner, &mut { *cx }, &mut vars.clone(), depth + 1) {
             return Some(why);
         }
     }
     // Subshells and groups: `(cd / && rm -r etc)`, `{ cd ~; rm -r x; }`.
     for part in split_quoted(&flatten_groups(&outer)) {
         let part = part.trim().trim_start_matches('!').trim();
+        // Variables set earlier on the line stand for their values (review fix 387).
+        let expanded = vars.expand(part);
+        let part = expanded.as_str();
         let Some(args) = command_args(part) else {
             if mentions_verb(part) {
                 return Some(UNINSPECTABLE);
@@ -188,16 +338,27 @@ fn walk(command: &str, cx: &mut Cx<'_>, depth: usize) -> Option<&'static str> {
         // `CDPATH=/ cd etc`, `export CDPATH=/; cd etc`: a `cd` may go anywhere
         // from here on (review fix 382).
         cx.cdpath = cx.cdpath || part.contains("CDPATH");
+        // A command only known when it runs (`$x`, `eval "$x"` of a variable
+        // not set on the line) may be any text on the line that names a
+        // destructive verb (review fix 387).
+        let dynamic = |w: &Word| w.1.contains(ANY);
+        let unknown_command = args.first().is_some_and(dynamic)
+            || (args.first().is_some_and(|w| program(&w.0) == "eval") && args[1..].iter().any(dynamic));
+        if vars.mentions && unknown_command {
+            return Some(UNINSPECTABLE);
+        }
         if let Some(why) = judge(&args, *cx) {
             return Some(why);
         }
+        vars.learn(part);
         cx.away = cx.away || leaves_workspace(&args, *cx);
         match unwrap(part) {
             Unwrapped::Plain => {}
             Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
                 let fed = cx.fed || matches!(program(&args[0].0).as_str(), "xargs" | "parallel");
                 let mut nested = Cx { fed, ..*cx };
-                if let Some(why) = walk(&inner, &mut nested, depth + 1) {
+                let mut nested_vars = vars.clone();
+                if let Some(why) = walk(&inner, &mut nested, &mut nested_vars, depth + 1) {
                     return Some(why);
                 }
                 // `if cd ~`, `eval cd /`, `time cd /` move this shell; `sh -c`,
@@ -205,6 +366,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, depth: usize) -> Option<&'static str> {
                 if same_shell(&args) {
                     cx.away = cx.away || nested.away;
                     cx.cdpath = cx.cdpath || nested.cdpath;
+                    *vars = nested_vars;
                 }
             }
             Unwrapped::Opaque => {
@@ -305,7 +467,13 @@ fn lift_substitutions(command: &str, cx: Cx<'_>) -> (String, Vec<String>) {
             let end = if close == b'`' { closing_backtick(bytes, from) } else { closing_paren(bytes, from) };
             let text = &command[from..end.unwrap_or(bytes.len())];
             outer.push_str(&command[copied..i]);
-            outer.push_str(if names_outside(text, cx) { SUBST_OUT } else { SUBST });
+            outer.push_str(if is_mktemp(text) {
+                MKTEMP
+            } else if names_outside(text, cx) {
+                SUBST_OUT
+            } else {
+                SUBST
+            });
             inner.push(text.to_string());
             i = end.map_or(bytes.len(), |e| e + 1);
             copied = i;
@@ -373,6 +541,14 @@ fn names_outside(text: &str, cx: Cx<'_>) -> bool {
     })
 }
 
+/// Whether a substitution's text is a lone `mktemp` call, whose output is a
+/// new path under a temp directory (review fix 387).
+fn is_mktemp(text: &str) -> bool {
+    let parts = split_quoted(text);
+    parts.len() == 1
+        && command_args(parts[0]).is_some_and(|args| args.first().is_some_and(|(v, p)| v == p && v == "mktemp"))
+}
+
 fn mentions_verb(part: &str) -> bool {
     part.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}'))
         .map(|w| program(w.trim_matches(['"', '\''])))
@@ -423,10 +599,12 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
     if pattern.contains(ANY) && value.contains(['$', '`']) {
         // `$HOME.bak`, `${HOME:-x}`, `${HOME%/}`, `${HOME?}`: home whatever the
         // operator does to it (review fix 383); `$HOMEDIR` is another name.
+        // `$OLDPWD` is wherever the last `cd` came from (review fix 387).
         let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        let home =
-            ["$HOME", "${HOME"].iter().any(|h| value.strip_prefix(h).is_some_and(|rest| !rest.starts_with(ident)))
-                || value.strip_prefix(SUBST_OUT).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        let home = ["$HOME", "${HOME", "$OLDPWD", "${OLDPWD"]
+            .iter()
+            .any(|h| value.strip_prefix(h).is_some_and(|rest| !rest.starts_with(ident)))
+            || value.strip_prefix(SUBST_OUT).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
         return if home { Reach::Outside } else { unknown };
     }
     // A path under the workspace root is judged by what it names there
@@ -1196,6 +1374,88 @@ mod tests {
         assert!(roots_beside_home(std::path::Path::new("\\\\?\\C:\\Users\\me"), Some(windows)).is_empty());
         let roots = roots_beside_home(home, Some(home));
         assert!(super::super::shell_risk_in("rm -r /home/me/.ssh", &roots).is_some());
+    }
+
+    /// [`shell_risk_in`](super::super::shell_risk_in) for the workspace the
+    /// review of 382–386 probed: root `/home/me/ws`, home `/home/me`.
+    fn in_ws(cmd: &str) -> Option<&'static str> {
+        super::super::shell_risk_in(cmd, &["/home/me/ws".to_string()])
+    }
+
+    fn assert_rails(cmds: &[&str]) {
+        for cmd in cmds {
+            assert!(in_ws(cmd).is_some(), "{cmd} should be a rail");
+        }
+    }
+
+    fn assert_not_rails(cmds: &[&str]) {
+        for cmd in cmds {
+            assert_eq!(in_ws(cmd), None, "{cmd} should not be a rail");
+        }
+    }
+
+    // Review of 382–386: the commands it named as must-stay-safe add no rail
+    // whatever the later fixes do (SPEC-0006 AC169).
+    #[test]
+    fn review_must_stay_safe_commands_are_not_rails() {
+        assert_not_rails(&[
+            "rm -r node_modules",
+            "find . -name '*.pyc' -delete",
+            "git clean -fd",
+            "chmod -R +x bin",
+            "truncate -s 0 app.log",
+            "rm -r /home/me/ws/build",
+            "rm -r /tmp/x/",
+            "git clean -fdx -n",
+            "find . -type d -name __pycache__ -exec rm -r {} +",
+        ]);
+    }
+
+    // Review fix 387, SPEC-0006 AC169: variables and positional parameters
+    // set earlier on the line stand for their values; `$OLDPWD` is outside;
+    // `mktemp`'s output is a temp path; a command only known when it runs is a
+    // rail when text on the line names a destructive verb.
+    #[test]
+    fn variables_set_on_the_line_are_expanded() {
+        assert_rails(&[
+            // S2: commands held in variables.
+            "x='rm -rf ~'; $x",
+            "x=\"rm -rf $HOME\"; $x",
+            "x='rm -r ~'; eval \"$x\"",
+            "set -- rm -r ~; \"$@\"",
+            "IFS=,; x=rm,-r,/etc; $x",
+            "export x='rm -r ~'; $x",
+            "if true; then x='rm -r ~'; fi; $x",
+            // The fallback: not followed, but text on the line names a verb.
+            "x=(rm -r ~); \"${x[@]}\"",
+            "read -r x <<< 'rm -r ~'; $x",
+            "read -r x <<< 'rm -r ~'; eval \"$x\"",
+            // C2: single-file deletes through variables.
+            "f=~/.bashrc; rm \"$f\"",
+            "F=$HOME/.bashrc; rm $F",
+            "d=~; rm \"$d/.bashrc\"",
+            "p=/etc/passwd; shred \"$p\"",
+            "H=~; truncate -s0 $H/.bashrc",
+            "p=../x; rm $p",
+            "rm $OLDPWD/.bashrc",
+            "rm \"${OLDPWD}/x\"",
+            "local f=~/.netrc; rm \"$f\"",
+            "declare -r f=~/.netrc; rm ${f}",
+            // `mktemp` output with a climb is still outside.
+            "rm -r \"$(mktemp -d)/..\"",
+            "d=$(mktemp -d); rm -r \"$d/../..\"",
+        ]);
+        assert_not_rails(&[
+            "rm -r \"$(mktemp -d)\"",
+            "d=$(mktemp -d); rm -r \"$d\"",
+            "d=$(mktemp -d) && trap 'rm -r \"$d\"' EXIT",
+            "f=build/out.txt; rm \"$f\"",
+            "x='ls -la'; $x",
+            "x='rm -r build'; eval \"$x\"",
+            "set -- a b; echo \"$@\"",
+            "x='*'; rm -r \"$x\"",
+            "echo '$x'; rm build/x",
+        ]);
     }
 
     #[test]

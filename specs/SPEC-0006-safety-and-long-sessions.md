@@ -731,3 +731,20 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   -delete` are rails). A workspace root that is the home directory, or holds
   it, is not used as a root (AC166), so `/home/me/.ssh` is outside like
   `~/.ssh`.
+- **AC169** (review fix 387, amends AC159 and AC165) Variables set earlier on
+  the line (`x=…`, `export`/`local`/`declare`/`typeset`/`readonly x=…`) and
+  positional parameters set by `set -- …` stand for their values in later
+  commands, split on `IFS` when unquoted, in the same shell and in the
+  commands it runs: `x='rm -rf ~'; $x`, `x='rm -r ~'; eval "$x"`,
+  `set -- rm -r ~; "$@"`, `IFS=,; x=rm,-r,/etc; $x`, `f=~/.bashrc; rm "$f"`,
+  `p=../x; rm $p` are rails. `$OLDPWD` is outside. A substitution that is a
+  lone `mktemp` call is a new path under a temp directory, so
+  `rm -r "$(mktemp -d)"` and `d=$(mktemp -d); rm -r "$d"` are not rails
+  (`"$(mktemp -d)/.."` still is). A command word only known when it runs, or
+  `eval` of a word only known when it runs, is a rail when a quoted word,
+  here-string or assignment on the line mentions a destructive verb
+  (`x=(rm -r ~); "${x[@]}"`). The commands the review named as safe
+  (`rm -r node_modules`, `find . -name '*.pyc' -delete`, `git clean -fd`,
+  `chmod -R +x bin`, `truncate -s 0 app.log`, `rm -r /abs/ws/build`,
+  `rm -r /tmp/x/`, `git clean -fdx -n`, `find . -type d -name __pycache__
+  -exec rm -r {} +`) stay free of rails through AC185.
