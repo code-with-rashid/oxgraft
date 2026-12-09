@@ -366,3 +366,14 @@ the 13 distinct lines that turned allowed were all allowed before 513
 (checked against 1ac480b) and are junk of this kind. Test:
 `wrappers_count_apart_from_nesting_levels` (five script levels behind 30
 wrappers are read to the bottom in a debug test thread).
+
+Review fix (iteration 527, follow-up; review 522 C1 and the linear-scan
+rule): a growth test over the new scans (SPEC-0006 AC276) found that a word
+with many `=` was judged in quadratic time. `line_reaches` (519, extended in
+527) and `leaves_workspace` (475) re-split the text after each `=` for `..`
+components, so `awk '{ x = "|" y; … }'` with 4 000 statements took about
+1.3 s in release (also at the tip). Each suffix is now judged in constant
+time from facts gathered once per word, with the same verdicts (the r59–r61
+corpora are unchanged). Everyday build, test, xargs, find and loop commands
+are pinned as allowed. Tests: `review_522_checks_grow_linearly`,
+`everyday_commands_stay_allowed_beside_review_522_rails`.

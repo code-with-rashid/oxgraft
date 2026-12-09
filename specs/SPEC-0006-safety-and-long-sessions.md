@@ -1540,3 +1540,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   for sandboxed commands, though it is listed as writable. The opt-out of a
   path listed as writable doesn't apply to a gitdir that is the session's
   scratchpad.
+- **AC276** (GRAFT-0195, GRAFT-0190, review fixes 522–532) The checks
+  added for AC264–AC274 read each word a bounded number of times (judging
+  a line 16 times longer takes at most about 48 times as long), and
+  everyday commands stay allowed: `npm test`, `cargo build`, `pytest -q`,
+  `docker compose up -d`, `make -j4`, `. .venv/bin/activate`, `git ls-files
+  | xargs …`, `find . -name '*.rs' -exec rustfmt {} +`, `gh alias set co
+  'pr checkout'`, `git config alias.st status` and `for f in src/*.rs; do
+  …; done`. A word with many `=` (an awk program, `x=a=b=…`) is judged in
+  linear time: the text after each `=` is no longer split again.

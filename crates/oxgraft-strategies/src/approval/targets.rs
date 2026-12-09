@@ -339,8 +339,10 @@ fn line_mentions_verb(command: &str) -> bool {
 /// there may be one it lists, finds or globs (review fix 519: `ls /bin/k* |
 /// xargs -I{} {} -9 -1`).
 fn line_reaches(command: &str, roots: &[String]) -> bool {
-    let outside = |w: &str| {
-        let b = w.as_bytes();
+    // `word[from..]`, the whole word or the text after an `=` in it, judged
+    // in time linear in the word over all its `=` (review fix C1, iteration 527).
+    let outside = |word: &str, from: usize, last: Option<usize>, dollar: Option<usize>, glob: Option<usize>| {
+        let (w, b) = (&word[from..], &word.as_bytes()[from..]);
         let device = matches!(w, "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr" | "/dev/tty")
             || w.starts_with("/dev/fd/");
         let under_root = roots
@@ -350,8 +352,8 @@ fn line_reaches(command: &str, roots: &[String]) -> bool {
             && !under_root
             && (w.starts_with(['/', '\\', '~'])
                 || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
-                || w.split(['/', '\\']).any(|c| c == "..")
-                || (w.contains('$') && w.contains(['*', '?', '['])))
+                || dotdot_from(word, from, last)
+                || (dollar.is_some_and(|at| at >= from) && glob.is_some_and(|at| at >= from)))
     };
     // A `PATH` lookup (`which`, `command -v`, `compgen`) or home (`$HOME`,
     // a bare `cd`) finds programs outside too (review fix C1, iteration 527).
@@ -368,10 +370,12 @@ fn line_reaches(command: &str, roots: &[String]) -> bool {
         || bare_cd
         || words.iter().any(|w| lookup(w))
         || words.windows(2).any(|p| matches!(p[0], "command" | "type") && p[1].starts_with('-') && p[1].len() > 1)
-        || words
-            .iter()
-            .flat_map(|w| std::iter::once(*w).chain(w.match_indices('=').map(move |(at, _)| &w[at + 1..])))
-            .any(outside)
+        || words.iter().any(|w| {
+            let (last, dollar, glob) = (last_dotdot_component(w), w.rfind('$'), w.rfind(['*', '?', '[']));
+            std::iter::once(0)
+                .chain(w.match_indices('=').map(|(at, _)| at + 1))
+                .any(|from| outside(w, from, last, dollar, glob))
+        })
 }
 
 /// Whether `command` may change `IFS` for the commands after the change:
@@ -3243,16 +3247,42 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
 /// a `mktemp` output), the whole word or the text after any `=` in it
 /// (`--out=/bin/r*`): review fix 475.
 fn leaves_workspace(word: &str) -> bool {
-    let leaves = |w: &str| {
-        let b = w.as_bytes();
+    // Each suffix after an `=` is judged in constant time (review fix C1, iteration 527:
+    // re-splitting every suffix was quadratic in the number of `=`).
+    let last = last_dotdot_component(word);
+    let leaves = |from: usize| {
+        let (w, b) = (&word[from..], &word.as_bytes()[from..]);
         w.starts_with(['/', '\\', '~'])
             || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
-            || w.split(['/', '\\']).any(|c| c == "..")
+            || dotdot_from(word, from, last)
     };
     word.contains(['$', '`'])
         || word.contains(MKTEMP)
-        || leaves(word)
-        || word.match_indices('=').any(|(at, _)| leaves(&word[at + 1..]))
+        || leaves(0)
+        || word.match_indices('=').any(|(at, _)| leaves(at + 1))
+}
+
+/// Where the last `..` component of `word` (split at `/` and `\`) starts.
+fn last_dotdot_component(word: &str) -> Option<usize> {
+    let mut start = 0;
+    let mut last = None;
+    for (at, c) in word.char_indices() {
+        if matches!(c, '/' | '\\') {
+            if &word[start..at] == ".." {
+                last = Some(start);
+            }
+            start = at + 1;
+        }
+    }
+    (&word[start..] == "..").then_some(start).or(last)
+}
+
+/// Whether `word[from..]` has a `..` component, given `last` from
+/// [`last_dotdot_component`] and `from` just after an `=` (or 0): in constant
+/// time, its first component or a later one of the whole word.
+fn dotdot_from(word: &str, from: usize, last: Option<usize>) -> bool {
+    let rest = &word[from..];
+    rest == ".." || rest.starts_with("../") || rest.starts_with("..\\") || last.is_some_and(|at| at > from)
 }
 
 /// The judged programs (destructive verbs, `find`, `chmod` …, signallers)
@@ -6838,5 +6868,63 @@ mod tests {
             deep = format!("timeout 5 sh -c {}", shell_quote(&deep));
         }
         assert_eq!(in_ws(&deep), Some(TOO_DEEP));
+    }
+
+    // Review fixes 522–532, SPEC-0006 AC276: everyday build, test, xargs,
+    // find and loop commands stay allowed beside the new rails.
+    #[test]
+    fn everyday_commands_stay_allowed_beside_review_522_rails() {
+        assert_not_rails(&[
+            "npm install && npm test",
+            "npm run build",
+            "cargo build --release && cargo test",
+            "pytest -q tests/",
+            "python -m pytest -x",
+            "docker compose up -d",
+            "docker compose logs -f web",
+            "make -j4 && make check",
+            "python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt",
+            "git ls-files | xargs wc -l",
+            "git ls-files '*.rs' | xargs rustfmt --check",
+            "find . -name '*.rs' -exec rustfmt {} +",
+            "find . -name '*.py' -exec black {} \\;",
+            "gh alias set co 'pr checkout'",
+            "git config alias.st status",
+            "git config core.pager less",
+            "for f in src/*.rs; do wc -l \"$f\"; done",
+            "for t in tests/*.sh; do sh \"$t\"; done",
+            "for py in python3.11 python3.12; do $py -m pytest; done",
+            "cat script.sh | sh",
+            "awk '{print $1}' data.txt | sort | uniq -c",
+            "perl -ne 'print if /todo/' notes.md",
+            "timeout 60 nice -n 10 env FOO=1 cargo test",
+        ]);
+    }
+
+    // Review fixes 522–532, SPEC-0006 AC276: the new scans (loop names, git
+    // config from the environment, alias expansions, interpreter code,
+    // persistent git settings, redirections among wrapper options, find
+    // start points) read each word a bounded number of times.
+    #[test]
+    fn review_522_checks_grow_linearly() {
+        let shapes: [fn(usize) -> String; 10] = [
+            // Words with many `=` (review fix C1, iteration 527: each suffix was re-split).
+            |n| format!("rm -r x{}", "=a/b".repeat(n)),
+            |n| format!("ls src | xargs -I{{}} {{}} x{}", "=a/b".repeat(n)),
+            |n| format!("{}$x", "for x in a b; do true; done; ".repeat(n / 4)),
+            |n| {
+                let keys: String = (0..n).map(|i| format!("GIT_CONFIG_KEY_{i}=x ")).collect();
+                format!("GIT_CONFIG_COUNT=1 {keys}git log")
+            },
+            |n| format!("git config alias.x '!{}'", "a$b ".repeat(n)),
+            |n| format!("awk '{{ {} }}' f", "x = \"|\" y; ".repeat(n)),
+            |n| format!("git config {}core.pager less", "--global ".repeat(n)),
+            |n| format!("xargs {}-n1 echo", "2>/dev/null ".repeat(n)),
+            |n| format!("find ./a {}-exec {{}} \\;", "-name x ".repeat(n)),
+            |n| format!("ls | xargs -I{{}} {}", "sh {} ".repeat(n)),
+        ];
+        for shape in shapes {
+            assert_linear(shape, 250);
+        }
     }
 }
