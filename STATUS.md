@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–358._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–363._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -174,6 +174,18 @@ renders them (`pnpm site:dev`) and so does GitHub.
    count on the thinking line (needs a new ADR).
 
 ## Known problems
+
+- **Review of iterations 352–358** found one serious regression from the
+  new process groups (Ctrl-C waited out a check's timeout while a
+  background child held its output) and three correctness problems; all
+  fixed (359–363). Checks and hooks now start through a `/bin/sh` launcher
+  that keeps the group id reserved, get no terminal (stdin `/dev/null`,
+  `GIT_TERMINAL_PROMPT=0`, a new session via `setsid` where installed), and
+  are stopped on SIGTERM/SIGHUP; `kill`/`taskkill` come from fixed system
+  paths. The chat `!command` runs in the foreground again and can prompt.
+  Open: on macOS (no `setsid`) a check or hook that opens the terminal stays
+  stopped until its timeout or Ctrl-C; where pid 1 doesn't reap orphans
+  each check or hook leaves one zombie sentinel.
 
 - **Review of iterations 349–351** found nothing serious; all fixed
   (352–357). Behaviour changes: Bedrock refuses profiles whose identity the
