@@ -401,12 +401,17 @@ pub(crate) fn classify(status: u16) -> ErrorKind {
     }
 }
 
-/// Pull a human-readable message out of common error body shapes.
+/// The most characters of an error body kept in an error message.
+const ERROR_MESSAGE_CHARS: usize = 500;
+
+/// Pull a human-readable message out of common error body shapes, cut to
+/// [`ERROR_MESSAGE_CHARS`] characters whichever shape it came in: some
+/// gateways echo the request in their error text (SPEC-0001 AC138).
 pub(crate) fn error_message(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         for ptr in ["/error/message", "/message", "/Message", "/error", "/detail"] {
             if let Some(s) = v.pointer(ptr).and_then(Value::as_str) {
-                return s.to_string();
+                return cut_message(s);
             }
         }
     }
@@ -414,12 +419,19 @@ pub(crate) fn error_message(body: &str) -> String {
     if trimmed.is_empty() {
         return "(empty response body)".into();
     }
-    trimmed.chars().take(500).collect()
+    cut_message(trimmed)
+}
+
+/// `message` cut to [`ERROR_MESSAGE_CHARS`] characters, for error text a
+/// server sent (an error body or a stream's error event).
+pub(crate) fn cut_message(message: &str) -> String {
+    message.chars().take(ERROR_MESSAGE_CHARS).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     // SPEC-0001 AC5
     #[test]
@@ -489,6 +501,19 @@ mod tests {
         assert_eq!(error_message(r#"{"error":"nope"}"#), "nope");
         assert_eq!(error_message("  "), "(empty response body)");
         assert_eq!(error_message("plain"), "plain");
+    }
+
+    // SPEC-0001 AC138 (review fix, iteration 615): a message from a JSON
+    // error body is cut to 500 characters, on a character boundary.
+    #[test]
+    fn json_error_messages_are_cut() {
+        let long = "é".repeat(5_000);
+        let body = json!({"error": {"message": long}}).to_string();
+        let message = error_message(&body);
+        assert_eq!(message.chars().count(), 500);
+        assert!(message.chars().all(|c| c == 'é'));
+        assert_eq!(error_message(&json!({"detail": "x".repeat(600)}).to_string()).len(), 500);
+        assert_eq!(error_message(&"y".repeat(600)).len(), 500);
     }
 
     // GRAFT-0137: an idle read timeout is reported as a stalled stream.

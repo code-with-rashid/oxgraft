@@ -593,3 +593,7 @@ provider-neutral conversation model and a small `Provider` trait.
   OpenAI-compatible tool call whose `arguments` is a JSON object (or array)
   rather than a string keeps those arguments, as a blocking reply does; it
   is never replaced with `{}`.
+- **AC138** (review fix, iteration 615, amends AC5) Error text a server
+  sends is cut to its first 500 characters (never inside a character)
+  whatever its shape: a JSON error body's message as well as a plain body,
+  and the message of an error event inside a stream.

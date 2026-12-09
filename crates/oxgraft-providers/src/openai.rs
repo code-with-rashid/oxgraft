@@ -332,6 +332,7 @@ impl OpenAiCompatible {
 /// transient, as a broken stream is.
 fn stream_error(provider: &str, err: &Value, chunk: &str) -> ProviderError {
     let message = err.get("message").and_then(Value::as_str).unwrap_or("stream error");
+    let message = crate::http::cut_message(message);
     let mut e = ProviderError::new(provider, ErrorKind::Transient, format!("stream error: {message}"));
     let code = err.get("code");
     let status = code

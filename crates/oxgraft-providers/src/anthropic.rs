@@ -429,7 +429,9 @@ impl StreamState {
             }
             Some("message_stop") => self.done = true,
             Some("error") => {
-                let message = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("stream error");
+                let message = crate::http::cut_message(
+                    v.pointer("/error/message").and_then(Value::as_str).unwrap_or("stream error"),
+                );
                 let mut err =
                     ProviderError::new(self.provider, ErrorKind::BadRequest, format!("stream error: {message}"));
                 // An error event carries the error type Anthropic documents
@@ -825,6 +827,10 @@ mod tests {
         assert_eq!(crate::fallback::Cause::of(&billing), Some(crate::fallback::Cause::Quota));
         assert_eq!(error("authentication_error").kind, ErrorKind::Auth);
         assert_eq!(error("invalid_request_error").kind, ErrorKind::BadRequest);
+        // SPEC-0001 AC138: the message is cut like one from an error body.
+        let mut state = StreamState::default();
+        let long = json!({"type": "error", "error": {"type": "api_error", "message": "x".repeat(900)}}).to_string();
+        assert_eq!(state.apply(&long, &mut |_| {}).unwrap_err().message, format!("stream error: {}", "x".repeat(500)));
         let unknown = error("some_future_error");
         assert_eq!((unknown.kind, unknown.status), (ErrorKind::BadRequest, None));
     }
