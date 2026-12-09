@@ -256,6 +256,13 @@ pub fn parse_response(provider: &str, v: &Value) -> Result<Completion, ProviderE
     {
         content.push(Block::Text { text: text.to_string() });
     }
+    // A structured refusal (`message.refusal`, content null, finish_reason
+    // `stop`) is a refusal, not an empty end of turn: its text is kept and
+    // the stop reason says so (SPEC-0001 AC141, after OpenCode v2.5.1).
+    let refusal = message.get("refusal").and_then(Value::as_str).filter(|r| !r.trim().is_empty());
+    if let Some(r) = refusal {
+        content.push(Block::Text { text: r.to_string() });
+    }
     let mut has_calls = false;
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         for (i, call) in calls.iter().enumerate() {
@@ -291,6 +298,7 @@ pub fn parse_response(provider: &str, v: &Value) -> Result<Completion, ProviderE
     let stop = match finish {
         Some("length") => StopReason::MaxTokens,
         Some("content_filter") => StopReason::Refusal,
+        _ if refusal.is_some() => StopReason::Refusal,
         _ if has_calls => StopReason::ToolUse,
         Some("stop") | None => StopReason::EndTurn,
         Some("tool_calls") | Some("function_call") => StopReason::ToolUse,
@@ -366,6 +374,8 @@ fn stream_error(provider: &str, err: &Value, chunk: &str) -> ProviderError {
 #[derive(Debug, Default)]
 pub struct StreamState {
     text: String,
+    /// Streamed `delta.refusal` pieces (SPEC-0001 AC141).
+    refusal: String,
     calls: Vec<Value>,
     /// The call each server `index` currently continues (a new `id` at a
     /// known index starts a new call, SPEC-0001 AC130).
@@ -395,6 +405,12 @@ impl StreamState {
             && !t.is_empty()
         {
             self.text.push_str(t);
+            on_text(t);
+        }
+        if let Some(t) = delta.get("refusal").and_then(Value::as_str)
+            && !t.is_empty()
+        {
+            self.refusal.push_str(t);
             on_text(t);
         }
         for call in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
@@ -459,6 +475,9 @@ impl StreamState {
             return Err(ProviderError::new(provider, ErrorKind::Transient, "stream ended before the reply finished"));
         }
         let mut message = json!({"role": "assistant", "content": self.text});
+        if !self.refusal.is_empty() {
+            message["refusal"] = json!(self.refusal);
+        }
         if !self.calls.is_empty() {
             message["tool_calls"] = Value::Array(self.calls);
         }
@@ -807,6 +826,35 @@ mod tests {
             state.apply("p", c, &mut |_| {}).unwrap();
         }
         assert_eq!(state.finish("p").unwrap().stop, StopReason::MaxTokens);
+    }
+
+    // SPEC-0001 AC141 (iteration 776; after OpenCode v2.5.1): a structured
+    // refusal ends the step as a refusal with its text, streamed or not;
+    // an empty or null `refusal` field changes nothing.
+    #[test]
+    fn structured_refusals_are_refusals() {
+        let v = json!({"choices": [{"message": {"content": null, "refusal": "No, sorry."}, "finish_reason": "stop"}]});
+        let c = parse_response("p", &v).unwrap();
+        assert_eq!(c.stop, StopReason::Refusal);
+        assert!(matches!(&c.content[..], [Block::Text { text }] if text == "No, sorry."));
+        let plain = json!({"choices": [{"message": {"content": "hi", "refusal": null}, "finish_reason": "stop"}]});
+        assert_eq!(parse_response("p", &plain).unwrap().stop, StopReason::EndTurn);
+        let empty = json!({"choices": [{"message": {"content": "hi", "refusal": ""}, "finish_reason": "stop"}]});
+        assert_eq!(parse_response("p", &empty).unwrap().stop, StopReason::EndTurn);
+        let mut state = StreamState::default();
+        let mut shown = String::new();
+        for c in [
+            r#"{"choices":[{"delta":{"role":"assistant","content":null,"refusal":""}}]}"#,
+            r#"{"choices":[{"delta":{"refusal":"No, "}}]}"#,
+            r#"{"choices":[{"delta":{"refusal":"sorry."}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ] {
+            state.apply("p", c, &mut |t| shown.push_str(t)).unwrap();
+        }
+        let c = state.finish("p").unwrap();
+        assert_eq!(c.stop, StopReason::Refusal);
+        assert_eq!(shown, "No, sorry.");
+        assert!(matches!(&c.content[..], [Block::Text { text }] if text == "No, sorry."));
     }
 
     // SPEC-0001 AC134 (review fix, iteration 615): an error chunk is

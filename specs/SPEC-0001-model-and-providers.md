@@ -617,3 +617,10 @@ provider-neutral conversation model and a small `Provider` trait.
   for nothing; above it, a gateway's size limit is plausible and
   compaction is the one cure that can work. Overflow wording and HTTP 413
   count whatever the size, as before.
+- **AC141** (iteration 776; after OpenCode v2.5.1) An OpenAI-compatible
+  reply with a structured refusal (`message.refusal`, or `delta.refusal`
+  pieces in a stream, non-empty) ends the step as a refusal, whatever its
+  `finish_reason` (OpenAI sends `stop`): the refusal text is the reply's
+  text (shown as it streams), and the run stops with "the model refused"
+  instead of ending as an empty, successful turn. A null or empty
+  `refusal` field changes nothing.
