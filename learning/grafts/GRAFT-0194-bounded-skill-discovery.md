@@ -104,3 +104,13 @@ Repro used for the observation (any empty directory):
 ## Decision
 
 Pending.
+
+## Review fix (iteration 411)
+
+`open_regular` opened non-blocking but without `O_NOCTTY`: a terminal device
+swapped in between the type check and the open could become the process's
+controlling terminal (a session leader without one acquires the first it
+opens). It now opens with `O_NOCTTY` too (SPEC-0002 AC90). Not testable
+from outside: Linux drops the flag from the open file's flags, and
+acquiring a terminal needs a session leader without one; covered by the
+existing `a_pipe_named_skill_md_is_skipped_without_blocking` path only.

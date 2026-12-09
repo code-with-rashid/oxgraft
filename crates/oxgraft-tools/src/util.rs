@@ -430,7 +430,8 @@ impl std::fmt::Display for ReadSkip {
 /// Open `path` for reading only if it is a regular file, without ever blocking on
 /// a named pipe or device (GRAFT-0194): its type is checked before opening (through
 /// links), it is opened non-blocking on Unix, and the open handle is checked again
-/// in case the path was swapped in between.
+/// in case the path was swapped in between. A terminal swapped in there is not
+/// made the process's controlling terminal (`O_NOCTTY`, review fix 411).
 fn open_regular(path: &Path) -> Result<(std::fs::File, u64), ReadSkip> {
     let gone = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => ReadSkip::Missing,
@@ -444,7 +445,7 @@ fn open_regular(path: &Path) -> Result<(std::fs::File, u64), ReadSkip> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+        options.custom_flags((rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY).bits() as i32);
     }
     let file = options.open(path).map_err(gone)?;
     let meta = file.metadata().map_err(|e| ReadSkip::Unreadable(e.to_string()))?;

@@ -271,3 +271,7 @@ tools beat many overlapping ones) that is safe by default.
 - **AC89** (review fix 410, amends AC88) Only on Unix is an exit status of
   129-159 read as 128+N; on Windows, which has no signals, it is reported
   as the bare number (`exit code: 137`).
+- **AC90** (review fix 411, amends SPEC-0005 AC58) The tools open skill,
+  command and agent files that must be regular files with `O_NOCTTY` as
+  well as non-blocking on Unix, so a terminal swapped in between the type
+  check and the open never becomes Oxgraft's controlling terminal.
