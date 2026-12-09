@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–576 (412–413, 424–429, 450–459 and 484–485 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–584 (412–413, 424–429, 450–459 and 484–485 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -69,6 +69,12 @@ ADR 0021 (tools mask known secrets before they cut or save output: a
 `SecretMask` seam on `ToolContext`; until then a secret that straddles a
 tool's truncation point can reach the model partly unmasked, and saved full
 outputs under `.oxgraft/outputs/` are unmasked).
+Also for the maintainer (planted-workspace fixes 577–584): in an untrusted
+workspace the user's own hooks and MCP servers now start in the home
+directory with a filtered PATH (hooks get `OXGRAFT_WORKSPACE`; a formatter
+hook needs `cd "$OXGRAFT_WORKSPACE"`). `verify_command` still runs in the
+workspace by design; turning it off in untrusted workspaces is the
+fail-closed option if wanted.
 
 **Docs:** `docs/README.md` is the entry point: getting started, a no-key
 tutorial with the `mock:` model, six concept pages with Mermaid diagrams
