@@ -129,8 +129,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Review of iterations 387–399 (rails indirection fixes, kill rails, bounded skill discovery, incomplete grep)
 - [ ] Fix review 387–399 findings: exponential blowups and a panic in the rails, cd/variable tracking that ignores control flow, kill-rail false positives (400+)
 - [x] Discovery: first reviews of freehand (microsoft/FreeHand) and janus; 13 non-harnesses ignored; grafts started:
-  - [ ] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
-  - [ ] (415) GRAFT-0199 minimal-scaffolding eval profile (tool allowlist + system-prompt override)
+  - [x] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
+  - [x] (415) GRAFT-0199 minimal-scaffolding eval profile (tool allowlist + system-prompt override)
   - [ ] (416) GRAFT-0200 opt-in model fallback chain with rests
   - [ ] GRAFT-0198 model-directed context pruning (needs an ADR and 0199's results first)
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
