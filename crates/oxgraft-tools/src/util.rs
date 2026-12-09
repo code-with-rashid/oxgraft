@@ -241,23 +241,38 @@ fn hold_open(file: &std::fs::File) {
 
 /// A handle to `path` if nobody is writing it, held while it is deleted; `None`
 /// while some process still has it open for writing (review C4).
-fn claim_for_removal(path: &Path) -> Option<std::fs::File> {
+fn claim_for_removal(path: &Path) -> Option<Claim> {
     #[cfg(unix)]
     {
         let file = std::fs::File::open(path).ok()?;
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).ok()?;
-        Some(file)
+        Some(Claim(file))
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         // Share only deletion: fails while another handle can read or write it.
         const FILE_SHARE_DELETE: u32 = 4;
-        std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_DELETE).open(path).ok()
+        std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_DELETE).open(path).ok().map(Claim)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        std::fs::File::open(path).ok()
+        std::fs::File::open(path).ok().map(Claim)
+    }
+}
+
+/// A claim on a saved output ([`claim_for_removal`]). On Unix its lock is
+/// released explicitly when it drops: closing the descriptor alone leaves the
+/// lock held while a child being spawned in another thread still has a copy
+/// of it (until its `exec`): the removal that follows the check
+/// ([`prune_outputs`]) would then find the file in use and keep it, over the
+/// cap (review fix 461).
+struct Claim(#[cfg_attr(not(unix), allow(dead_code))] std::fs::File);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
     }
 }
 
@@ -629,6 +644,23 @@ mod tests {
         assert!(!f.dir.join(".oxgraft").exists());
     }
 
+    // Review fix 461, SPEC-0002 AC50: the check whether a saved output is in
+    // use lets its lock go when it ends, even while a copy of its descriptor
+    // lives on (a child being spawned in another thread, until its `exec`),
+    // so the removal that follows doesn't find the file in use.
+    #[cfg(unix)]
+    #[test]
+    fn checking_a_saved_output_leaves_it_free() {
+        let f = crate::testing::Fixture::new("spill-claim");
+        let p = f.dir.join("bash-0001.log");
+        std::fs::write(&p, "x").unwrap();
+        let claim = claim_for_removal(&p).expect("an unused file can be claimed");
+        let copy = claim.0.try_clone().unwrap();
+        drop(claim);
+        assert!(claim_for_removal(&p).is_some(), "a copy of the checker's descriptor kept the file locked");
+        drop(copy);
+    }
+
     // Review C4, SPEC-0002 AC50: saved outputs are capped in bytes as well as in
     // count, oldest first, and a file still open for writing (a background
     // command's stream copy, here or in another process) is never deleted.
@@ -658,6 +690,12 @@ mod tests {
         assert!(new.exists() && !old.exists() && !tool.exists(), "the oldest unused go first");
         assert!(dir.join("notes.md").exists(), "only saved outputs are touched");
         drop(held);
+        // Closing it frees the lock once no descriptor shares it: a child
+        // another test is spawning may still have a copy until its `exec`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while claim_for_removal(&busy).is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         prune_outputs(&dir, None, None, 500);
         assert!(!busy.exists() && new.exists(), "once closed it can go");
 
