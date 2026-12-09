@@ -129,27 +129,32 @@ fn headless_runs_decline_and_report_the_expansion() {
 // Review fix S1 (iteration 313, SPEC-0006 AC140), under the real sandbox: a
 // refused path in a directory that holds another repository, or in a
 // `.github` directory, is never offered: the policy refuses it before anyone
-// is asked, and the other repository and workflow stay unwritten. (The
-// payload isn't a hook: since review fix C3, iteration 529, SPEC-0006 AC271,
-// writing `.git/hooks` is a rail the approval refuses before the sandbox.)
+// is asked, and the hook and workflow stay unwritten. Writing `.git/hooks`
+// is a rail (SPEC-0006 AC271, AC280), so the run approves rails with
+// `--yes-risky`: the sandbox, not the approval, must stop the hook (review
+// fix M5, iteration 543).
 #[test]
 fn a_directory_holding_another_repository_is_never_offered() {
     let Some(s) = Setup::new("nested") else { return };
     let other = s.outside.join("code/other");
-    std::fs::create_dir_all(other.join(".git/hooks")).unwrap();
+    let hooks = other.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
     std::fs::create_dir_all(other.join(".github/workflows")).unwrap();
     s.config("sandbox_expansion = true\n");
-    let hook = other.join(".git/description");
+    let hook = hooks.join("pre-commit");
     let workflow = other.join(".github/workflows/evil.yml");
     let model = s.script(json!([
         {"tool_calls": [{"name": "bash", "input": {"command": format!(
-            "touch {} || echo pwn > {}", s.outside.join("code/new.txt").display(), hook.display())}}]},
+            "touch {} || {{ d={}; echo pwn > $d/pre-commit; }}", s.outside.join("code/new.txt").display(),
+            hooks.display())}}]},
         {"tool_calls": [{"name": "bash", "input": {"command": format!(
             "touch {} || echo pwn > {}", other.join(".github/new.yml").display(), workflow.display())}}]},
         {"text": "done"}
     ]));
-    let out =
-        s.command(&["run", "--json", "--yes", "--profile", "sandboxed", "--model", &model, "x"]).output().unwrap();
+    let out = s
+        .command(&["run", "--json", "--yes", "--yes-risky", "--profile", "sandboxed", "--model", &model, "x"])
+        .output()
+        .unwrap();
     let results: Vec<String> = events(&out)
         .into_iter()
         .filter_map(|e| match e {

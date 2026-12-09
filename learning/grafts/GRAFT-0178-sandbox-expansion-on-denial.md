@@ -286,3 +286,13 @@ names to the sandbox) is exempt; expansion grants are protected as before
 501, missing names included, so the result no longer depends on whether a
 name exists yet (SPEC-0006 AC253). Test:
 `sandbox::tests::an_expansion_keeps_its_protected_names_missing_or_not`.
+
+Review fix (iteration 543, review 534 M5): c8d19b4 had moved the CLI
+expansion test's payload from a hook to `.git/description` (a variable
+still named `hook`). The approval layer refused hook writes by then, so
+the sandbox's own refusal of another repository's hooks went untested.
+The test writes `$d/pre-commit` again, with `d` set to the other
+repository's `.git/hooks`, and the run approves rails with `--yes-risky`.
+The sandbox has to stop the write, and the directory is never offered for
+expansion. SPEC-0006 AC284. Test:
+`a_directory_holding_another_repository_is_never_offered`.

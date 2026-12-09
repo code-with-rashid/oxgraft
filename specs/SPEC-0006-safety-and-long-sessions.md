@@ -1656,3 +1656,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   over a second). `env X=1 cmd` keeps its assignments with the command it
   runs (`env GIT_WORK_TREE=$HOME git clean -fd` is AC281's rail). The
   rules (AC113) still count each wrapper as a level.
+- **AC284** (GRAFT-0178, GRAFT-0190, review fix M5, iteration 543) The
+  rails don't replace the sandbox: under the real OS sandbox, a write to
+  another repository's hooks that a run approves past the rails
+  (`--yes-risky`; `d=…/.git/hooks; echo pwn > $d/pre-commit` is AC280's
+  rail) is refused by the sandbox, and AC140 still never offers that
+  directory for expansion, so the hook stays unwritten.
