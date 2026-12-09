@@ -266,7 +266,7 @@ otherwise an error explaining how to choose one.
   `oxgraft doctor` and `oxgraft worktree list` errors. Line breaks in a
   message are kept.
 - **AC57** (review fix, iteration 587) Session files are read only when
-  they are regular files of at most 64 MiB, opened so that a pipe never
+  they are regular files of at most 256 MiB (64 MiB before AC63), opened so that a pipe never
   blocks: `oxgraft sessions`, `/sessions` and `--resume last` skip such
   a file with a warning naming it, and `--resume <id>` of one is
   an error. Checkpoint git commands are bounded (15 s for listings, 10 min
@@ -298,3 +298,12 @@ otherwise an error explaining how to choose one.
   `Subproject commit a..b`. Work-tree checks keep `--ignore-submodules=all`,
   and git still never looks inside the submodule (its filters and config
   never run).
+- **AC63** (review fix, iterations 611-612, amends AC57) Save and load agree on
+  one limit (256 MiB): a save that would write a larger session file is
+  refused and the previous save is kept, so the session stays resumable
+  from there; the loop warns once (not every turn) that later turns are not
+  saved and suggests `/compact` or a new session. `--resume` with no id, `-c`
+  and `/resume` with no id never resume an older session in place of a
+  session file that was skipped (AC57) and saved after it: that is an error
+  naming the skipped file and saying to pass an id. Skipped files older than
+  the chosen session are still only warnings.

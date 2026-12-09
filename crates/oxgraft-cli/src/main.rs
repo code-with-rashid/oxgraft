@@ -1051,9 +1051,10 @@ fn dispatch(cli: Cli) -> CliResult {
 
 fn load_session(ws: &Path, id: &str) -> Result<Session, (u8, String)> {
     if id == "last" {
-        let (sessions, skipped) = Session::list_reporting(ws);
+        // SPEC-0004 AC63: never an older session in place of a newer one that was skipped.
+        let (session, skipped) = Session::last(ws).map_err(usage)?;
         skipped.iter().for_each(render::warn);
-        return sessions.into_iter().next().ok_or_else(|| usage("no saved sessions in this workspace"));
+        return Ok(session);
     }
     Session::load(ws, id).map_err(usage)
 }

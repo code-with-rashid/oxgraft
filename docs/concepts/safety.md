@@ -194,7 +194,10 @@ against a planted repository:
   files, `.mcp.json`, `.oxgraft/config.toml`) must be regular files: a named
   pipe or device is skipped with a warning (a pipe `config.toml` is an
   error) instead of hanging, and at most 1 MiB of an instruction file is read.
-  The same goes for saved session files (skipped with a warning) and for
+  The same goes for saved session files (skipped with a warning; at most
+  256 MiB, the same limit Oxgraft saves to, so a saved session can always be
+  resumed; `--resume last` refuses to fall back to an older session when the
+  newest file was skipped) and for
   `.gitignore` / `.gitattributes` files: one that is a pipe switches
   checkpoints off for the run, with a warning, and `grep` and `glob` leave
   its directory out.

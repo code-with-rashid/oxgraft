@@ -135,3 +135,15 @@ regular files; and the sandbox reads `.git` and `commondir` with
 `fifo_rule_files_fail_the_snapshot_without_blocking`,
 `special_ignore_files_are_found`, `fifo_dot_git_never_blocks`,
 `config_that_includes_a_pipe_is_refused_in_time`.
+
+## Review fix (iterations 611-612): save and load agree on the session size limit
+
+review-regress 6: the 64 MiB read cap had no matching write cap, so a long
+session kept being saved past it and then could not be resumed, while
+`--resume last` quietly picked an older session. Now one limit (256 MiB)
+holds for both: a save that would exceed it is refused (the last save stays,
+resumable), with one warning per session suggesting `/compact`; and `last`
+is an error naming the skipped file when that file was saved after every
+readable session. SPEC-0004 AC63; tests
+`a_session_too_large_to_resume_is_not_saved_over_the_last_save`,
+`last_refuses_an_older_session_when_the_newest_was_skipped`.

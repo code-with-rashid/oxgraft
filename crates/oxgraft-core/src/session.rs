@@ -56,6 +56,10 @@ pub struct Session {
     /// Never written to disk (`run --ephemeral`, GRAFT-0108).
     #[serde(skip)]
     pub ephemeral: bool,
+    /// A save was refused because the session grew past
+    /// [`MAX_SESSION_FILE_BYTES`] and the user was told (once; SPEC-0004 AC63).
+    #[serde(skip)]
+    pub too_large_to_save: bool,
     /// The session this one was forked from (GRAFT-0049).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
@@ -136,8 +140,9 @@ fn last_saved(session: &Session, file: &Path) -> u64 {
 /// How far a session's `updated` stamp may be ahead of its file's mtime.
 const MTIME_SLACK_MS: u64 = 2_000;
 
-/// The largest session file Oxgraft reads (review fix, SPEC-0004 AC57).
-pub const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// The largest session file Oxgraft reads (review fix, SPEC-0004 AC57) and,
+/// so that every saved session can be resumed, writes (SPEC-0004 AC63).
+pub const MAX_SESSION_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// A session file's text, read only if it is a regular file of at most
 /// [`MAX_SESSION_FILE_BYTES`]: a named pipe or device (which a tarball can
@@ -149,11 +154,15 @@ fn read_session_file(path: &Path) -> Result<String, String> {
     }
 }
 
+/// Items with a time in milliseconds since the epoch.
+type Stamped<T> = Vec<(u64, T)>;
+
 /// Sessions read from `dir` with their last-save time, most recently saved first
 /// (ties by id, newest first), and a warning for each `*.json` that was not
-/// read because it is not a regular file or is too large (SPEC-0004 AC57).
+/// read because it is not a regular file or is too large (SPEC-0004 AC57),
+/// with that file's mtime (SPEC-0004 AC63).
 /// Files that don't parse as sessions are left out silently, as before.
-fn by_recency(dir: &Path) -> (Vec<(u64, Session)>, Vec<String>) {
+fn by_recency(dir: &Path) -> (Stamped<Session>, Stamped<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return (Vec::new(), Vec::new()) };
     let mut skipped = Vec::new();
     let mut sessions: Vec<(u64, Session)> = entries
@@ -164,7 +173,12 @@ fn by_recency(dir: &Path) -> (Vec<(u64, Session)>, Vec<String>) {
             let text = match read_session_file(&p) {
                 Ok(text) => text,
                 Err(e) if e.starts_with("not a regular file") || e.starts_with("larger than") => {
-                    skipped.push(format!("session file {} skipped: {e}", p.display()));
+                    let mtime = std::fs::symlink_metadata(&p)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_millis() as u64);
+                    skipped.push((mtime, format!("session file {} skipped: {e}", p.display())));
                     return None;
                 }
                 Err(_) => return None,
@@ -336,6 +350,7 @@ impl Session {
             cache_watch: Default::default(),
             run_start: None,
             ephemeral: false,
+            too_large_to_save: false,
         }
     }
 
@@ -354,6 +369,11 @@ impl Session {
 
     /// Atomic save: write a temp file, then rename over the old one.
     pub fn save(&self) -> std::io::Result<()> {
+        self.save_within(MAX_SESSION_FILE_BYTES)
+    }
+
+    /// [`Self::save`], refusing a file over `limit` bytes.
+    fn save_within(&self, limit: u64) -> std::io::Result<()> {
         if self.ephemeral {
             return Ok(());
         }
@@ -365,6 +385,21 @@ impl Session {
         let mut value = serde_json::to_value(self).map_err(std::io::Error::other)?;
         value["updated"] = serde_json::json!(now_ms().max(self.updated));
         let json = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
+        // Never write what `load` won't read (SPEC-0004 AC63): the last save stays
+        // on disk, so the session can still be resumed from there.
+        if json.len() as u64 > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!(
+                    "session {} would be {} MiB, over the {} MiB a session can be resumed from, so this turn and later \
+                     ones are not saved (the last save, which can be resumed, is kept); use /compact, or start a new \
+                     session",
+                    self.id,
+                    json.len() / (1024 * 1024),
+                    limit / (1024 * 1024)
+                ),
+            ));
+        }
         write_fresh(&tmp, &json)?;
         // Best effort: some filesystems refuse chmod. The folder is a real one (checked above).
         let _ = private(&tmp, path.parent());
@@ -478,7 +513,28 @@ impl Session {
             // Subagent runs are internal; `last` must mean the user's session.
             .filter(|s| s.profile != "subagent")
             .collect();
-        (sessions, skipped)
+        (sessions, skipped.into_iter().map(|(_, w)| w).collect())
+    }
+
+    /// The most recently saved session (`--resume` with no id, `-c`), with a
+    /// warning for each session file skipped (SPEC-0004 AC57). When a skipped
+    /// file was saved after that session, an older session is never resumed in
+    /// its place: that is an error naming the skipped file (SPEC-0004 AC63).
+    pub fn last(workspace: &Path) -> Result<(Session, Vec<String>), String> {
+        let (sessions, skipped) = by_recency(&Self::dir(workspace));
+        let first = sessions.into_iter().find(|(_, s)| s.profile != "subagent");
+        let newer = |t: &u64| first.as_ref().is_none_or(|(at, _)| t > at);
+        if let Some((_, why)) = skipped.iter().filter(|(t, _)| newer(t)).max_by_key(|(t, _)| *t) {
+            return Err(format!(
+                "{why}; it was saved after every session that can be read, so no older session is resumed in its \
+                 place: pass a session id to resume another one (`oxgraft sessions` lists them)"
+            ));
+        }
+        let warnings = skipped.into_iter().map(|(_, w)| w).collect();
+        match first {
+            Some((_, s)) => Ok((s, warnings)),
+            None => Err("no saved sessions in this workspace".into()),
+        }
     }
 
     /// Count tokens used by `model` in this session.
@@ -1070,6 +1126,60 @@ mod prune_tests {
             let _ = std::fs::set_permissions(stuck.join("locked"), std::fs::Permissions::from_mode(0o700));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // SPEC-0004 AC63: save never writes a file load won't read; the last save
+    // is kept, so the session can still be resumed from it.
+    #[test]
+    fn a_session_too_large_to_resume_is_not_saved_over_the_last_save() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-session-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut s = Session::new("m", "default", &ws);
+        s.messages.push(Message::user("small"));
+        s.save_within(64 * 1024).unwrap();
+        s.messages.push(Message::user("y".repeat(128 * 1024)));
+        let err = s.save_within(64 * 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge);
+        assert!(err.to_string().contains("not saved") && err.to_string().contains("/compact"), "{err}");
+        let back = Session::load(&ws, &s.id).unwrap();
+        assert_eq!(back.messages.len(), 1, "the last save is intact and resumable");
+        assert_eq!(MAX_SESSION_FILE_BYTES, 256 * 1024 * 1024, "save and load share one limit");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0004 AC63: `last` never resumes an older session when a newer
+    // session file was skipped (here a pipe planted under a session name).
+    #[cfg(unix)]
+    #[test]
+    fn last_refuses_an_older_session_when_the_newest_was_skipped() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-session-last-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let old = Session::new("m", "default", &ws);
+        old.save().unwrap();
+        // Saved an hour ago: its `updated` stamp is cleared so the file's mtime counts.
+        let back_then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let mut stamp = serde_json::to_value(&old).unwrap();
+        stamp["updated"] = serde_json::json!(0);
+        std::fs::write(old.path(), stamp.to_string()).unwrap();
+        std::fs::File::options().write(true).open(old.path()).unwrap().set_modified(back_then).unwrap();
+        assert_eq!(Session::last(&ws).unwrap().0.id, old.id);
+        let pipe = Session::dir(&ws).join("20991231-000000-newr.json");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let err = Session::last(&ws).unwrap_err();
+        assert!(err.contains("20991231-000000-newr.json") && err.contains("no older session is resumed"), "{err}");
+        // An older skipped file only warns.
+        let _ = std::fs::remove_file(&pipe);
+        let older = Session::dir(&ws).join("20000101-000000-oldr.json");
+        assert!(std::process::Command::new("mkfifo").arg(&older).status().unwrap().success());
+        assert!(
+            std::process::Command::new("touch").args(["-t", "200101010000"]).arg(&older).status().unwrap().success()
+        );
+        let (s, warnings) = Session::last(&ws).unwrap();
+        assert_eq!(s.id, old.id);
+        assert!(warnings.iter().any(|w| w.contains("20000101-000000-oldr.json")), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     // SPEC-0004 AC3, AC16 (GRAFT-0116): `last`, listings and prune follow the most recent save, not the start time.

@@ -4117,9 +4117,16 @@ impl<'a> Agent<'a> {
         }
     }
 
-    fn save(&self, session: &Session, emit: &mut dyn FnMut(&Event)) {
-        if let Err(e) = session.save() {
-            emit(&Event::Warning { message: format!("could not save session: {e}") });
+    fn save(&self, session: &mut Session, emit: &mut dyn FnMut(&Event)) {
+        match session.save() {
+            Ok(()) => session.too_large_to_save = false,
+            // Too large to resume: said once, not after every turn (SPEC-0004 AC63).
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                if !std::mem::replace(&mut session.too_large_to_save, true) {
+                    emit(&Event::Warning { message: format!("could not save session: {e}") });
+                }
+            }
+            Err(e) => emit(&Event::Warning { message: format!("could not save session: {e}") }),
         }
     }
 
