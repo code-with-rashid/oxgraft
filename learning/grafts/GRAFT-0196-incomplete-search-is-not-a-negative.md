@@ -2,7 +2,7 @@
 id: GRAFT-0196
 title: A search or command cut short is never reported as a clean negative
 kind: avoid
-status: proposed
+status: trial
 seam: tools
 donor: claude-code
 donor_version: "v2.1.340"
@@ -64,6 +64,31 @@ GRAFT-0114 and GRAFT-0189). Default on. Counters in `Grep::run` for each skip
 reason; `std::os::unix::process::ExitStatusExt::signal` in `bash.rs` for the
 signal name. The typed `error_kind` (GRAFT-0153) is unchanged: an incomplete
 search is not an error.
+
+Done (iteration 398, SPEC-0002 AC85-AC88). Output changes are additive; a
+search that skipped nothing and a normal exit status print exactly what they
+did before.
+
+- `grep` (`search.rs`): a `Skipped` counter for files over 5 MB, files
+  `std::fs::read` fails on, and walk errors that carry an I/O error (errors in
+  ignore files don't); binary files are not counted. With any skip, a final
+  line `(search incomplete: skipped 1 file over 5 MB, 1 unreadable file:
+  big.log; secret.txt)` (up to three paths, `; …` past that) follows the hits
+  or the `… N more matches` line, outside the output cap, and a search with no
+  hits says `no matches for <pattern> in the files searched`.
+- `bash` (`bash.rs`, `exit_description`): a signal exit reads `exit code:
+  signal 9 (SIGKILL): killed, output may be incomplete`; a status of 129-159
+  reads `exit code: 137 (128+9: probably killed by SIGKILL; output may be
+  incomplete)`. Names only for signals numbered alike on Linux and macOS
+  (otherwise `signal N`). The `exit code:` prefix is kept, so the
+  verification gate's check is unchanged. The proposal's "unless the output
+  already explains it" condition was dropped: the note is one parenthetical
+  and says "probably".
+- Tests: `grep_says_when_files_were_skipped` (a 6 MB file holding the only
+  match; a clean search unchanged; an unreadable file where not root; note
+  wording), `a_killed_command_names_the_signal` (`kill -9 $$`, `exit 137`,
+  `exit 150`, `exit 128`). A clean checkout of this repository has no file
+  over 5 MB, so a workspace grep prints no note.
 
 ## Evaluation
 

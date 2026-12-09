@@ -197,7 +197,20 @@ impl Tool for Grep {
         let mut shown_hits = 0usize;
         let mut full = false;
         let root = filter.as_ref().map_or_else(|| base.clone(), |g| walk_root(ctx.workspace, &base, g));
-        for entry in walker(&root).filter_map(Result::ok) {
+        let mut skipped = Skipped::default();
+        for entry in walker(&root) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                // GRAFT-0196: a directory the walk couldn't read leaves the search incomplete.
+                // (Errors in ignore files are not about files left unsearched.)
+                Err(e) => {
+                    if e.io_error().is_some() {
+                        skipped.unlisted += 1;
+                        skipped.example(e.to_string());
+                    }
+                    continue;
+                }
+            };
             if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 continue;
             }
@@ -210,9 +223,15 @@ impl Tool for Grep {
             }
             // Skip huge files (logs, data dumps) rather than loading them (stability).
             if entry.metadata().map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+                skipped.large += 1;
+                skipped.example(display(ctx.workspace, entry.path()));
                 continue;
             }
-            let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+            let Ok(bytes) = std::fs::read(entry.path()) else {
+                skipped.unreadable += 1;
+                skipped.example(display(ctx.workspace, entry.path()));
+                continue;
+            };
             if looks_binary(&bytes) {
                 continue;
             }
@@ -279,14 +298,62 @@ impl Tool for Grep {
                 }
             }
         }
+        let note = skipped.note();
         if total == 0 {
-            return ToolOutput::ok(format!("no matches for `{pattern}`"));
+            return ToolOutput::ok(match note {
+                // GRAFT-0196: not a clean negative when files were left unsearched.
+                Some(note) => format!("no matches for `{pattern}` in the files searched\n{note}"),
+                None => format!("no matches for `{pattern}`"),
+            });
         }
         let mut out = matches.join("\n");
         if total > shown_hits {
             out.push_str(&format!("\n… {} more matches; narrow the pattern or path", total - shown_hits));
         }
-        ToolOutput::ok(crate::util::cap_output(ctx, "grep", &out))
+        let mut out = crate::util::cap_output(ctx, "grep", &out);
+        if let Some(note) = note {
+            out.push('\n');
+            out.push_str(&note);
+        }
+        ToolOutput::ok(out)
+    }
+}
+
+/// Files `grep` did not search, by reason (GRAFT-0196). Binary files are not
+/// counted: skipping them is what `grep -I` does and what callers expect.
+#[derive(Debug, Default)]
+struct Skipped {
+    large: usize,
+    unreadable: usize,
+    unlisted: usize,
+    examples: Vec<String>,
+}
+
+impl Skipped {
+    fn example(&mut self, what: String) {
+        if self.examples.len() < 3 {
+            self.examples.push(what.chars().take(200).collect());
+        }
+    }
+
+    /// One line saying what was skipped, naming up to three paths, or `None`.
+    fn note(&self) -> Option<String> {
+        let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut parts = Vec::new();
+        if self.large > 0 {
+            parts.push(format!("{} over 5 MB", plural(self.large, "file", "files")));
+        }
+        if self.unreadable > 0 {
+            parts.push(plural(self.unreadable, "unreadable file", "unreadable files"));
+        }
+        if self.unlisted > 0 {
+            parts.push(plural(self.unlisted, "path the walk couldn't read", "paths the walk couldn't read"));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let more = if self.large + self.unreadable + self.unlisted > self.examples.len() { "; …" } else { "" };
+        Some(format!("(search incomplete: skipped {}: {}{more})", parts.join(", "), self.examples.join("; ")))
     }
 }
 
@@ -372,6 +439,45 @@ mod tests {
         let out = f.run(&Grep::default(), json!({"pattern": "main", "glob": "*.rs"}));
         assert!(!out.content.contains("a.py"));
         assert!(f.run(&Grep::default(), json!({"pattern": "("})).is_error);
+    }
+
+    // SPEC-0002 AC85, AC86 (GRAFT-0196)
+    #[test]
+    fn grep_says_when_files_were_skipped() {
+        let f = Fixture::new("grep-skipped");
+        f.file("small.txt", "nothing here\n");
+        let clean = f.run(&Grep::default(), json!({"pattern": "needle"}));
+        assert_eq!(clean.content, "no matches for `needle`", "nothing skipped: unchanged");
+        f.file("big.log", &format!("{}needle\n", "x\n".repeat(3 << 20)));
+        let out = f.run(&Grep::default(), json!({"pattern": "needle"}));
+        assert!(!out.is_error);
+        assert_eq!(
+            out.content,
+            "no matches for `needle` in the files searched\n(search incomplete: skipped 1 file over 5 MB: big.log)"
+        );
+        let out = f.run(&Grep::default(), json!({"pattern": "nothing"}));
+        assert_eq!(out.content, "small.txt:1: nothing here\n(search incomplete: skipped 1 file over 5 MB: big.log)");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.file("secret.txt", "needle\n");
+            let secret = f.dir.join("secret.txt");
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads it anyway; the case only exists for other users.
+            if std::fs::read(&secret).is_err() {
+                let out = f.run(&Grep::default(), json!({"pattern": "needle"}));
+                assert!(out.content.contains("skipped 1 file over 5 MB, 1 unreadable file: "), "{}", out.content);
+                assert!(out.content.contains("secret.txt"), "{}", out.content);
+            }
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let mut many = Skipped { large: 5, ..Default::default() };
+        for i in 0..5 {
+            many.example(format!("f{i}"));
+        }
+        assert_eq!(many.note().unwrap(), "(search incomplete: skipped 5 files over 5 MB: f0; f1; f2; …)");
+        let walk = Skipped { unlisted: 1, examples: vec!["x: denied".into()], ..Default::default() };
+        assert_eq!(walk.note().unwrap(), "(search incomplete: skipped 1 path the walk couldn't read: x: denied)");
     }
 
     // SPEC-0002 AC14 (GRAFT-0061)

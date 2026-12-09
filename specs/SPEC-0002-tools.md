@@ -2,7 +2,7 @@
 id: SPEC-0002
 title: Built-in tools
 status: implemented
-grafts: [GRAFT-0003, GRAFT-0004, GRAFT-0005, GRAFT-0047, GRAFT-0050, GRAFT-0053, GRAFT-0055, GRAFT-0060, GRAFT-0061, GRAFT-0073, GRAFT-0086, GRAFT-0092, GRAFT-0104, GRAFT-0105, GRAFT-0109, GRAFT-0110, GRAFT-0112, GRAFT-0113, GRAFT-0114, GRAFT-0141, GRAFT-0142, GRAFT-0143, GRAFT-0152, GRAFT-0153]
+grafts: [GRAFT-0003, GRAFT-0004, GRAFT-0005, GRAFT-0047, GRAFT-0050, GRAFT-0053, GRAFT-0055, GRAFT-0060, GRAFT-0061, GRAFT-0073, GRAFT-0086, GRAFT-0092, GRAFT-0104, GRAFT-0105, GRAFT-0109, GRAFT-0110, GRAFT-0112, GRAFT-0113, GRAFT-0114, GRAFT-0141, GRAFT-0142, GRAFT-0143, GRAFT-0152, GRAFT-0153, GRAFT-0196]
 ---
 
 # SPEC-0002: Built-in tools
@@ -251,3 +251,20 @@ tools beat many overlapping ones) that is safe by default.
   500 lines, a hit only together with the lines before it, and the closing
   `… N more matches` line counts the hits not shown (not output lines), so
   hits shown plus N is the number of matching lines.
+- **AC85** (GRAFT-0196) When `grep` left files unsearched (over 5 MB,
+  unreadable, or a directory the walk couldn't read), its result ends with one
+  line `(search incomplete: skipped <counts by reason>: <up to three paths>)`,
+  with `; …` when more were skipped, and a search with no hits says `no
+  matches for <pattern> in the files searched` instead of `no matches for
+  <pattern>`. It is not an error. Binary files and errors in ignore files are
+  not counted.
+- **AC86** (GRAFT-0196) A `grep` that skipped nothing returns exactly what it
+  did before; the note comes after any `… N more matches` line and is not
+  cut by the output cap.
+- **AC87** (GRAFT-0196) A `bash` command ended by a signal reports `exit code:
+  signal N (SIGNAME): killed, output may be incomplete` (the name for signals
+  numbered alike on Linux and macOS), instead of `exit code: signal`.
+- **AC88** (GRAFT-0196) A `bash` exit status of 129-159 is reported as
+  `exit code: <status> (128+N: probably killed by SIGNAME; output may be
+  incomplete)`, since that is how a shell reports a child killed by signal N;
+  other statuses are unchanged.

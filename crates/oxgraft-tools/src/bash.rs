@@ -404,7 +404,7 @@ impl Bash {
         let (stderr, stderr_file) = snapshot(&captures[1]);
         let mut out = String::new();
         match status {
-            Some(s) => out.push_str(&format!("exit code: {}\n", s.code().map_or("signal".into(), |c| c.to_string()))),
+            Some(s) => out.push_str(&format!("exit code: {}\n", exit_description(s))),
             None if interrupted => out.push_str("interrupted by the user; process killed\n"),
             None if let Some(id) = moved => out.push_str(&format!(
                 "still running after {timeout}s; moved to background id {id}: check it with bash_output \
@@ -546,6 +546,48 @@ fn unresolved_host(line: &str) -> Option<String> {
 }
 
 /// Where a stream's copy was saved, and whether the copy stopped at the cap.
+/// What follows `exit code: ` (GRAFT-0196, after Claude Code 2.1.340 reporting a
+/// killed `grep` as "No matches found"): a command ended by a signal names it and
+/// says its output may be incomplete, and a shell status of 129-159 (128+N, how a
+/// shell reports a child killed by signal N) says which signal it probably was.
+fn exit_description(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    if let Some(sig) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return format!(
+            "signal {sig}{}: killed, output may be incomplete",
+            signal_name(sig).map_or(String::new(), |n| format!(" ({n})"))
+        );
+    }
+    match status.code() {
+        Some(code @ 129..=159) => {
+            let n = code - 128;
+            let by = signal_name(n).map_or_else(|| format!("signal {n}"), str::to_string);
+            format!("{code} (128+{n}: probably killed by {by}; output may be incomplete)")
+        }
+        Some(code) => code.to_string(),
+        None => "signal".into(),
+    }
+}
+
+/// Signal numbers that are the same on Linux and macOS.
+fn signal_name(sig: i32) -> Option<&'static str> {
+    Some(match sig {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => return None,
+    })
+}
+
 fn saved_note(name: &str, rel: &str, kept: u64, dropped: u64) -> String {
     if dropped == 0 {
         format!("[full {name} saved to {rel}; use `read` or `grep` on it]\n")
@@ -1155,6 +1197,31 @@ mod tests {
         let out = f.run(&Bash, json!({"command": "exit 3"}));
         assert!(out.content.contains("exit code: 3"));
         assert!(f.run(&Bash, json!({"command": "  "})).is_error);
+    }
+
+    // SPEC-0002 AC87, AC88 (GRAFT-0196)
+    #[test]
+    fn a_killed_command_names_the_signal() {
+        let f = Fixture::new("bash-signal");
+        if let ShellKind::Posix(_) = shell_kind() {
+            let out = f.run(&Bash, json!({"command": "echo partial; kill -9 $$"}));
+            assert!(
+                out.content.starts_with("exit code: signal 9 (SIGKILL): killed, output may be incomplete\n"),
+                "{}",
+                out.content
+            );
+            assert!(out.content.contains("partial"));
+        }
+        let out = f.run(&Bash, json!({"command": "exit 137"}));
+        assert!(
+            out.content.starts_with("exit code: 137 (128+9: probably killed by SIGKILL; output may be incomplete)\n"),
+            "{}",
+            out.content
+        );
+        let out = f.run(&Bash, json!({"command": "exit 150"}));
+        assert!(out.content.contains("(128+22: probably killed by signal 22;"), "{}", out.content);
+        let out = f.run(&Bash, json!({"command": "exit 128"}));
+        assert!(out.content.starts_with("exit code: 128\n"), "{}", out.content);
     }
 
     /// Run without moving a timed-out command to the background, as when
