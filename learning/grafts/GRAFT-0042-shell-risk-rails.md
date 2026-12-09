@@ -57,3 +57,16 @@ linear measured 4.0 to 4.4 in a debug build. With the quadratic
 `subscript_runs_code` of before 473 put back, the `[a` shape measured 10.9
 and the test failed; restored after (SPEC-0006 AC254). Test:
 `pathological_expansions_finish_quickly_and_fail_closed`.
+
+Review fix (iteration 514, review 513 C1): the n-vs-4n growth check still
+flaked with four busy loops on four cores (1 run in 4), since linear shapes
+measured up to 6× and the best-of-three small and large runs were taken in
+sequence. It now compares n (1 250) with 16n, the fastest of three runs
+each interleaved small/large, bounds the ratio at 48 plus 20 ms, and takes
+a failed comparison once more before failing. Under load linear shapes
+measured up to 26× (debug) and 51× (release, where the 20 ms covers it);
+the quadratic `subscript_runs_code` of before 473 measured 80 to 127× and
+failed the test in debug and release builds (restored after). With four
+busy loops: 12 of 12 debug and 12 of 12 release runs of the strategies lib
+passed (SPEC-0006 AC257). Test:
+`pathological_expansions_finish_quickly_and_fail_closed`.

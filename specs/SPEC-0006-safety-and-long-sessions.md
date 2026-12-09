@@ -1364,3 +1364,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   rail whatever it names: `echo $(echo $(echo $(echo $(echo $(echo $(kill
   -9 -1))))))` asks, as does a deep `date`. Before, only a destructive
   verb past the limit was, so a signaller there ran.
+- **AC257** (GRAFT-0042, review fix C1, iteration 514) AC254's growth
+  check holds on a busy machine: each shape is judged at n and 16n, the
+  fastest of three runs each taken in turn (small, large, small, …), and
+  16n may take at most 48 times as long plus 20 ms (linear is about 16,
+  quadratic about 256); a failed comparison is taken once more before the
+  test fails. It passes with four busy loops on four cores (12 of 12 runs,
+  debug and release), and still fails with the quadratic subscript scan of
+  review fix 473 put back.

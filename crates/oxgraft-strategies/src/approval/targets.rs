@@ -4650,24 +4650,42 @@ mod tests {
     /// or minutes breaks, however slow the CI machine (review fix M5).
     const SLOW_CI_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-    /// The fastest of three judgements of `cmd`: noise (another test, a
-    /// busy CI machine) only ever adds time.
-    fn best_of_three(cmd: &str) -> std::time::Duration {
-        (0..3).map(|_| timed(cmd).1).min().unwrap_or_default()
+    /// The fastest of three judgements each of `small` and `large`, taken
+    /// in turn (small, large, small, …) so that a stretch of contention
+    /// slows both alike: noise (another test, a busy CI machine) only ever
+    /// adds time.
+    fn fastest_interleaved(small: &str, large: &str) -> (std::time::Duration, std::time::Duration) {
+        let mut fastest = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..3 {
+            fastest.0 = fastest.0.min(timed(small).1);
+            fastest.1 = fastest.1.min(timed(large).1);
+        }
+        fastest
     }
 
-    /// Judging `shape(4n)` takes at most about 6 times `shape(n)` (linear is
-    /// about 4, quadratic about 16; review fix C4, iteration 511, SPEC-0006
-    /// AC254), each the best of three, and under [`SLOW_CI_BOUND`]. The
-    /// ratio holds on a machine of any speed; the 20 ms only covers timer
-    /// noise when `shape(n)` takes a few milliseconds (a release build).
+    /// Judging `shape(16n)` takes at most 48 times `shape(n)` (linear is
+    /// about 16, quadratic about 256; review fix C4, iteration 511, and C1,
+    /// iteration 514, SPEC-0006 AC254 and AC257), each the fastest of three
+    /// interleaved runs, and under [`SLOW_CI_BOUND`]. A failed comparison is
+    /// taken again once before the test fails, so one burst of load can't
+    /// fail it while a quadratic fails both. The wide gap between the sizes
+    /// leaves room for what load and caches add to the long line (linear
+    /// shapes measured up to 51 times in a release build on a busy machine,
+    /// within the 20 ms), while the quadratic subscript scan of before 473
+    /// measured 80 to 127 times in debug and release builds.
     fn assert_linear(shape: fn(usize) -> String, n: usize) {
-        let (small_cmd, large_cmd) = (shape(n), shape(4 * n));
-        let small = best_of_three(&small_cmd);
-        let took = best_of_three(&large_cmd);
+        let (small_cmd, large_cmd) = (shape(n), shape(16 * n));
         let head = &large_cmd[..large_cmd.len().min(24)];
-        assert!(took < small * 6 + std::time::Duration::from_millis(20), "{head}… took {took:?} vs {small:?} at n/4");
-        assert!(took < SLOW_CI_BOUND, "{head}… took {took:?}");
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (small, took) = fastest_interleaved(&small_cmd, &large_cmd);
+            assert!(took < SLOW_CI_BOUND, "{head}… took {took:?}");
+            if took < small * 48 + std::time::Duration::from_millis(20) {
+                return;
+            }
+            seen.push(format!("{took:?} vs {small:?}"));
+        }
+        panic!("{head}… took {} at n/16", seen.join(", then "));
     }
 
     // Review fix 401, SPEC-0006 AC194: brace lists, extglobs, variables and
@@ -4695,9 +4713,9 @@ mod tests {
         }
         // Many unclosed brackets cost no scan each (harmless: no rail needed).
         // Judged by growth (review fix M5, iteration 506, as in fa35668; C4,
-        // iteration 511): four times the line takes at most about six times
-        // as long, where quadratic would take sixteen; the clock alone
-        // flaked on slow CI machines.
+        // iteration 511; C1, iteration 514, SPEC-0006 AC257): sixteen times
+        // the line takes at most 48 times as long, where quadratic would take
+        // 256; the clock alone flaked on slow CI machines.
         let shapes: [fn(usize) -> String; 7] = [
             |n| format!("rm -r {}a{}", "{".repeat(n), "}".repeat(n)),
             |n| format!("rm -r {}", "[a".repeat(n)),
@@ -4712,7 +4730,7 @@ mod tests {
             |n| format!("echo {}", "function ".repeat(n / 2)),
         ];
         for shape in shapes {
-            assert_linear(shape, 5_000);
+            assert_linear(shape, 1_250);
         }
         // A variable too long to follow is only known when it runs.
         let long = "a".repeat(MAX_VALUE + 1);
