@@ -74,6 +74,30 @@ fn read_capped(file: &mut std::fs::File, limit: u64) -> std::io::Result<Result<V
 /// opened under the workspace (`None` when there was no file), never by path,
 /// which could block on a pipe swapped in (SPEC-0002 AC109) or read another
 /// file than the one changed (AC107).
+/// What `write` saves for undo before replacing `full` (`shown` as the model
+/// gave it): its bytes, or `None` when there is no file there. A file that
+/// exists but can't be read (a write-only file, a path changed while it was
+/// opened) is an error, not "no file": undo would then delete it rather
+/// than restore it (review-regress3 7, iteration 698, SPEC-0006 AC353).
+fn previous_content(root: &std::path::Path, full: &std::path::Path, shown: &str) -> Result<Option<Vec<u8>>, String> {
+    let refuse = |why: &dyn std::fmt::Display| {
+        format!("cannot read the current `{shown}` ({why}), so undo couldn't restore it; not written")
+    };
+    let mut file = match beneath::open(root, full, Access::Read) {
+        Ok(f) => f,
+        Err(OpenError::Io(e))
+            if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
+        {
+            return Ok(None);
+        }
+        Err(OpenError::Io(e)) => return Err(refuse(&e)),
+        Err(e) => return Err(e.message(shown, "written")),
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| refuse(&e))?;
+    Ok(Some(bytes))
+}
+
 fn snapshot(ctx: &ToolContext<'_>, full: &std::path::Path, original: Option<&[u8]>) {
     let mut snaps = ctx.snapshots.lock().unwrap_or_else(|e| e.into_inner());
     if !snaps.iter().any(|s| s.path == full) {
@@ -307,10 +331,7 @@ impl Tool for Write {
         }
         let root = try_tool!(workspace_root(ctx.workspace));
         // The old content, for undo; only small files' for the syntax note and the lossy check.
-        let old_full = beneath::open(&root, &full, Access::Read).ok().and_then(|mut f| {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut f, &mut bytes).ok().map(|_| bytes)
-        });
+        let old_full = try_tool!(previous_content(&root, &full, path));
         let old_bytes = old_full.as_deref().filter(|b| b.len() as u64 <= MAX_EDIT_BYTES);
         let before = old_bytes.and_then(|b| std::str::from_utf8(b).ok());
         // Overwriting a non-UTF-8 file with text that carries U+FFFD (what `read` shows
@@ -1482,6 +1503,34 @@ mod tests {
         assert_eq!(f.snapshots.lock().unwrap()[0].original, None);
         let out = f.run(&Ls, json!({"path": "x"}));
         assert_eq!(out.content, "y/");
+    }
+
+    // SPEC-0006 AC353 (review-regress3 7, iteration 698): `write` saves
+    // "no file" for undo only when there is none; a file that is there but
+    // can't be read refuses the write (undo would otherwise delete it).
+    #[test]
+    fn write_refuses_a_file_it_cannot_save_for_undo() {
+        let f = Fixture::new("write-unreadable");
+        std::fs::write(f.dir.join("old.txt"), "old\n").unwrap();
+        let root = workspace_root(&f.dir).unwrap();
+        assert_eq!(previous_content(&root, &root.join("new.txt"), "new.txt"), Ok(None));
+        assert_eq!(previous_content(&root, &root.join("no/dir/new.txt"), "x"), Ok(None));
+        assert_eq!(previous_content(&root, &root.join("old.txt"), "old.txt"), Ok(Some(b"old\n".to_vec())));
+        // A path the open can't vouch for (here: not below the root) is
+        // refused, not taken for a missing file.
+        let elsewhere = root.parent().unwrap().join("old.txt");
+        assert!(previous_content(&root, &elsewhere, "old.txt").is_err());
+        // A write-only file, for a user other than root (root reads it).
+        #[cfg(unix)]
+        if !rustix::process::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(f.dir.join("old.txt"), std::fs::Permissions::from_mode(0o200)).unwrap();
+            let out = f.run(&Write, json!({"path": "old.txt", "content": "new\n"}));
+            std::fs::set_permissions(f.dir.join("old.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(out.is_error && out.content.contains("undo couldn't restore it"), "{}", out.content);
+            assert_eq!(f.read("old.txt"), "old\n");
+            assert!(f.snapshots.lock().unwrap().is_empty());
+        }
     }
 }
 
