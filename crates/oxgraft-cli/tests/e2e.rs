@@ -1884,6 +1884,32 @@ fn chat_with(ws: &Ws, args: &[&str], input: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
+// SPEC-0004 AC52 (review fix): an untrusted workspace can't raise the user's
+// token budget or turn compaction off.
+#[test]
+fn untrusted_workspace_cannot_raise_budgets_or_window() {
+    let ws = Ws::new("budget");
+    let user = ws.0.join("no-user-config/oxgraft");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("config.toml"), "max_session_tokens = 100000\n").unwrap();
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(
+        ws.0.join(".oxgraft/config.toml"),
+        "max_session_tokens = 1000000000000\ncontext_window = 0\nmax_turns = 100000\n",
+    )
+    .unwrap();
+    let out = ws.oxgraft(&["config"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("trusted              no"), "{text}");
+    assert!(text.contains("max_session_tokens   100000\n"), "{text}");
+    assert!(text.contains("max_turns            50\n"), "{text}");
+    assert!(!text.contains("context_window       off"), "{text}");
+    // Lower values are taken.
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "max_session_tokens = 5000\n").unwrap();
+    let text = String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
+    assert!(text.contains("max_session_tokens   5000\n"), "{text}");
+}
+
 // SPEC-0004 AC51 (review fix): piped into `chat`, the next line is the next
 // message, not the answer to an approval prompt: the prompt is declined (as
 // in `run`) and the message still reaches the model.
@@ -2342,7 +2368,11 @@ fn recall_searches_history_compacted_in_an_earlier_run() {
     let ws = Ws::new("recall");
     std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
     std::fs::write(ws.0.join("notes.txt"), "build flag: ZEBRA-4417\n").unwrap();
-    std::fs::write(ws.0.join(".oxgraft/config.toml"), "recall = true\ncontext_window = 10\n").unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "recall = true\n").unwrap();
+    // The window is the user's setting: an untrusted workspace's is ignored (SPEC-0004 AC52).
+    let user = ws.0.join("no-user-config/oxgraft");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("config.toml"), "context_window = 10\n").unwrap();
     let model = ws.script(json!([
         {"tool_calls": [{"name": "read", "input": {"path": "notes.txt"}}]},
         {"text": "SUMMARY: read notes.txt"},
@@ -2360,7 +2390,7 @@ fn recall_searches_history_compacted_in_an_earlier_run() {
     let archive = ws.0.join(format!(".oxgraft/sessions/{id}.archive.jsonl"));
     assert!(ws.read(&format!(".oxgraft/sessions/{id}.archive.jsonl")).contains("ZEBRA-4417"));
 
-    std::fs::write(ws.0.join(".oxgraft/config.toml"), "recall = true\n").unwrap();
+    std::fs::remove_file(user.join("config.toml")).unwrap();
     let model = ws.script(json!([
         {"tool_calls": [{"name": "recall", "input": {"query": "zebra-4417"}}]},
         {"text": "the flag is ZEBRA-4417"}
@@ -3147,11 +3177,11 @@ fn turn_meter_from_the_config_reaches_the_model() {
     let md = String::from_utf8_lossy(&ws.oxgraft(&["export"]).stdout).to_string();
     assert!(!md.contains("[meter]"), "off by default:\n{md}");
 
-    std::fs::write(
-        ws.0.join(".oxgraft/config.toml"),
-        "turn_meter = true\nprice = { input = 3.0, output = 15.0, cached_input = 0.3 }\n",
-    )
-    .unwrap();
+    // The price is the user's (an untrusted workspace's is ignored, SPEC-0004 AC52).
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "turn_meter = true\n").unwrap();
+    let user = ws.0.join("no-user-config/oxgraft");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("config.toml"), "price = { input = 3.0, output = 15.0, cached_input = 0.3 }\n").unwrap();
     let model = ws.script(turns);
     assert_eq!(ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "read it"]).status.code(), Some(0));
     let md = String::from_utf8_lossy(&ws.oxgraft(&["export"]).stdout).to_string();

@@ -39,7 +39,19 @@ are ignored (with a one-line notice each):
 `model` · `profile` · `approval_mode` · `rules` · `hooks` · `tools` · `mcp_servers` ·
 `.mcp.json` · `verify_command` · `instructions` · `subagent_model` ·
 `sandbox_network` · `sandbox_expansion` · a `finish_checklist` file · `profiles/*.toml` · named subagents ·
-`checkpoints = false` (only your user config or a trusted workspace can turn checkpoints off).
+`checkpoints = false` (only your user config or a trusted workspace can turn checkpoints off) ·
+`context_window` · `compact_at` · `price`.
+
+An untrusted workspace's `max_turns`, `max_tokens` and `max_session_tokens`
+may lower your values (or the defaults) but not raise them; a higher value
+is ignored with a notice.
+
+Saved sessions (`.oxgraft/sessions/`) are workspace content too: in an
+untrusted workspace, `--resume` and `--fork` ignore a saved approval mode
+wider than the one you would get now, a saved profile other than the
+configured one, and saved `--allow-tool` rules (deny rules and plan mode
+still apply). `oxgraft undo` refuses a session whose records name anything
+outside the workspace.
 
 ```toml
 # ~/.config/oxgraft/config.toml (user config)

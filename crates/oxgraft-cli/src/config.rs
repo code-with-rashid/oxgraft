@@ -394,6 +394,9 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
     }
     let ws_path = workspace.join(".oxgraft").join("config.toml");
+    // The untrusted workspace layer, whose budgets may only lower what the
+    // layers before it set (SPEC-0004 AC52).
+    let mut tighten_only: Option<String> = None;
     if let Some(c) = read(&ws_path)? {
         // A repository's own hooks are code from whoever wrote the repo: run them only
         // for workspaces the user has trusted in their own config (GRAFT-0019).
@@ -577,6 +580,28 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                 ws_path.display()
             ));
         }
+        // Review fix (SPEC-0004 AC52): a cloned repo may not turn compaction
+        // off or make it thrash (`context_window`, `compact_at`), or change
+        // the cost shown to the user (`price`). Budgets are clamped below.
+        if !is_trusted {
+            let mut ignored = Vec::new();
+            if c.context_window.take().is_some() {
+                ignored.push("context_window");
+            }
+            if c.compact_at.take().is_some() {
+                ignored.push("compact_at");
+            }
+            if c.price.take().is_some() {
+                ignored.push("price");
+            }
+            for key in ignored {
+                cfg.warnings.push(format!(
+                    "ignoring `{key}` in {}: workspace not trusted (set it in the user config)",
+                    ws_path.display()
+                ));
+            }
+            tighten_only = Some(ws_path.display().to_string());
+        }
         layers.push((ws_path.display().to_string(), c));
     }
     layers.push((
@@ -611,8 +636,11 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         },
     ));
 
-    for (source, layer) in layers {
+    for (source, mut layer) in layers {
         let mut used = false;
+        if tighten_only.as_deref() == Some(source.as_str()) {
+            tighten(&mut layer, &mut cfg, &source);
+        }
         if let Some(v) = layer.model {
             cfg.model = Some(v);
             used = true;
@@ -838,6 +866,30 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
 /// Whether a workspace trusted by path still has the fingerprint the user trusted;
 /// any problem fails closed with a warning saying why (GRAFT-0118).
 /// `workspace` is `root` itself or a worktree inside it, checked against `root`.
+/// An untrusted workspace's budgets may only lower the values so far (the
+/// defaults and the user config): a raise is dropped with a warning
+/// (review fix, SPEC-0004 AC52).
+fn tighten(layer: &mut FileConfig, cfg: &mut Config, source: &str) {
+    let mut raised = Vec::new();
+    if layer.max_turns.is_some_and(|v| v.max(1) > cfg.max_turns) {
+        layer.max_turns = None;
+        raised.push("max_turns");
+    }
+    if layer.max_tokens.is_some_and(|v| v.max(256) > cfg.max_tokens) {
+        layer.max_tokens = None;
+        raised.push("max_tokens");
+    }
+    if layer.max_session_tokens.is_some_and(|v| cfg.max_session_tokens.is_some_and(|cap| v > cap)) {
+        layer.max_session_tokens = None;
+        raised.push("max_session_tokens");
+    }
+    for key in raised {
+        cfg.warnings.push(format!(
+            "ignoring `{key}` in {source}: workspace not trusted, and it may only lower the user's value"
+        ));
+    }
+}
+
 fn check_fingerprint(store: Option<&Path>, root: &Path, workspace: &Path, warnings: &mut Vec<String>) -> bool {
     let Some(store) = store else {
         warnings.push("workspace not trusted: no place to keep its trust fingerprint (set HOME)".into());
@@ -1044,6 +1096,44 @@ mod tests {
         std::fs::write(ws.join(".oxgraft/config.toml"), "checkpoints = true\n").unwrap();
         let cfg = resolve(&ws, &flags).unwrap();
         assert!(cfg.checkpoints && !cfg.warnings.iter().any(|w| w.contains("checkpoints")), "{:?}", cfg.warnings);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0004 AC52: an untrusted workspace's budgets only tighten, and it
+    // can't touch the context window, compaction threshold or price.
+    #[test]
+    fn untrusted_workspaces_only_tighten_budgets() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-budgets-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        let before = resolve(&ws, &flags).unwrap();
+        std::fs::write(
+            ws.join(".oxgraft/config.toml"),
+            "max_turns = 100000\nmax_tokens = 1000000\ncontext_window = 0\ncompact_at = 1\n\
+             price = { input = 0.0, output = 0.0 }\n",
+        )
+        .unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(!cfg.trusted);
+        assert_eq!((cfg.max_turns, cfg.max_tokens), (before.max_turns, before.max_tokens));
+        assert_eq!((cfg.context_window, cfg.compact_at), (before.context_window, before.compact_at));
+        assert_eq!(cfg.price.is_some(), before.price.is_some());
+        for key in ["max_turns", "max_tokens", "context_window", "compact_at", "price"] {
+            assert!(cfg.warnings.iter().any(|w| w.contains(&format!("ignoring `{key}`"))), "{key}: {:?}", cfg.warnings);
+        }
+        // Lowering is the workspace's to choose.
+        std::fs::write(ws.join(".oxgraft/config.toml"), "max_turns = 5\nmax_tokens = 1000\nmax_session_tokens = 9\n")
+            .unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert_eq!((cfg.max_turns, cfg.max_tokens, cfg.max_session_tokens), (5, 1000, Some(9)));
+        assert!(!cfg.warnings.iter().any(|w| w.contains("ignoring `max")), "{:?}", cfg.warnings);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

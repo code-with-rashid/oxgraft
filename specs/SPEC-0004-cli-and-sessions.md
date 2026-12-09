@@ -225,3 +225,9 @@ otherwise an error explaining how to choose one.
   next message, never an answer to a prompt. (A hidden
   `--approvals-from-stdin` flag lets scripted tests answer prompts from the
   pipe.)
+- **AC52** (review fix, iteration 572) An untrusted workspace's config only
+  tightens budgets: its `max_turns`, `max_tokens` and `max_session_tokens`
+  apply when they lower the value set by the defaults and the user config,
+  and are ignored with a notice when they would raise it (environment and
+  flags still override). Its `context_window`, `compact_at` and `price` are
+  ignored with a notice; the user config, or a trusted workspace, sets them.
