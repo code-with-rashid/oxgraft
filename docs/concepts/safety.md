@@ -314,18 +314,21 @@ default, SPEC-0006 AC360-AC369) sandboxed commands can't read:
 
 - `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.azure`, `~/.kube`
   and `~/.config/gh` (each looks like an empty, read-only directory), and
-  `~/.docker/config.json`, `~/.netrc` and `~/.git-credentials` (they can't
-  be opened);
-- the same stores where environment variables move them: `$XDG_CONFIG_HOME/gh`
-  and `/gcloud`, `$GH_CONFIG_DIR`, `$CLOUDSDK_CONFIG`, every `$KUBECONFIG`
-  entry, `$AWS_SHARED_CREDENTIALS_FILE`, `$AWS_CONFIG_FILE`,
-  `$DOCKER_CONFIG/config.json` and `$GNUPGHOME`;
+  `~/.docker/config.json`, `~/.netrc`, `~/.git-credentials` and
+  `~/.config/git/credentials` (they can't be opened);
+- the same stores where environment variables move them: `$XDG_CONFIG_HOME/gh`,
+  `/gcloud` and `/git/credentials`, `$GH_CONFIG_DIR`, `$CLOUDSDK_CONFIG`,
+  every `$KUBECONFIG` entry, `$AWS_SHARED_CREDENTIALS_FILE`,
+  `$AWS_CONFIG_FILE`, `$DOCKER_CONFIG/config.json`, `$GNUPGHOME`,
+  `$AZURE_CONFIG_DIR` and `$NETRC` (a relative `XDG_CONFIG_HOME` is
+  ignored, as the XDG spec says; a relative value of the others refuses
+  the command);
 - the workspace's `.env` and `.env.<name>` files (any case), in any
   directory (they can't be opened, moved or removed); the committed
   templates `.env.example`, `.env.sample`, `.env.template`,
   `.env.defaults`, `.env.dist` and `.env.schema` stay readable, and a
   `.env` directory (a Python virtualenv) is left alone. On macOS a
-  sandboxed command can't create a `.env` either.
+  sandboxed command can't create a `.env` file either (SPEC-0006 AC391).
 
 Links are followed first, so `~/.aws -> ~/dotfiles/aws` or `settings -> .env`
 hide the real files. The `.env` files are found by the walk Oxgraft already

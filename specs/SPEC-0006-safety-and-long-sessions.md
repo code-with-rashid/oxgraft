@@ -2390,3 +2390,52 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   settings, a `--kubeconfig` flag in a script) and variables set only in a
   shell startup file Oxgraft didn't inherit are not seen; the variables are
   read from Oxgraft's environment when each command starts.
+- **AC387** (review fix, iteration 768; amends AC378; untested on macOS,
+  for want of a Mac) Under Seatbelt the directories above a hidden store
+  that a command could rename get the `literal` write deny wherever they
+  are writable: inside a writable root or inside one of Seatbelt's own
+  temporary directories (`/private/tmp`, `/private/var/folders`), a root
+  that lies inside another one included. Before, only directories below a
+  writable root were pinned, so with `KUBECONFIG=/tmp/kube/config` or
+  `GNUPGHOME=/tmp/gpg-x`, `mv /tmp/kube /tmp/k2; cat /tmp/k2/config` read
+  the store. Under bubblewrap nothing changes: a store in the host's
+  `/tmp` is not visible at all (each command's `/tmp` is a private tmpfs;
+  confirmed with bubblewrap), and a store inside a writable root is a
+  mount that moves with its directory when that is renamed, so it stays
+  hidden at the new path (confirmed with bubblewrap).
+- **AC388** (review fix, iteration 768; amends AC381) The paths the OS
+  sandbox makes writable of its own (Seatbelt's temporary directories on
+  macOS, none on Linux) count as writable roots for the "a store holds a
+  writable root" refusal (AC365, AC381).
+- **AC389** (review fix, iteration 769; amends AC360, AC380) git's
+  credential store is hidden where git reads it besides
+  `~/.git-credentials`: `~/.config/git/credentials` and
+  `$XDG_CONFIG_HOME/git/credentials`. `$AZURE_CONFIG_DIR` (the Azure CLI's
+  `~/.azure`) and `$NETRC` (the `.netrc` curl and other tools read) are
+  hidden as the other AC380 stores are.
+- **AC390** (review fix, iteration 769; amends AC381) A relative
+  `XDG_CONFIG_HOME` is ignored, as the XDG Base Directory spec says, and
+  treated as unset (the tools then use `~/.config`, whose stores are hidden
+  already), instead of refusing every sandboxed command. A relative value
+  of any other AC380 variable still refuses: those tools do use it,
+  relative to wherever they run.
+- **AC391** (review fix, iteration 770; amends AC378; untested on macOS)
+  Under Seatbelt a directory with a secrets name (`python -m venv .env`, a
+  virtualenv) is readable, listable and removable again, as bubblewrap
+  skips directories (AC362): right after each root's two `.env` denies,
+  `(allow file-read-data …)` and `(allow file-write* …)` with
+  `(require-all (regex …) (vnode-type DIRECTORY))`. An allowance for
+  directories rather than restricting the denies to regular files, so if
+  the filter never matches the names stay denied (fail closed) and a
+  regular `.env` (or a FIFO, link or anything else) is still unreadable
+  and can't be renamed (`mv .env x`), removed or replaced. Whether
+  Seatbelt gives `mkdir .env` the directory type it creates is
+  unconfirmed; if not, making the virtualenv still fails as before. The
+  stores' denies stay after it, so a store that is a directory named
+  `.env` stays hidden.
+- **AC392** (tests, iteration 770) bubblewrap end-to-end, with fake stores
+  only: a `KUBECONFIG` store in the host's `/tmp` reads as missing with
+  hiding off and unreadable with it on, also after `mv` of its directory;
+  a store inside an extra writable root stays unreadable after its
+  directory is renamed (the rename happens on the host); and `NETRC`,
+  `AZURE_CONFIG_DIR` and `$XDG_CONFIG_HOME/git/credentials` are hidden.
