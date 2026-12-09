@@ -279,3 +279,13 @@ scripts) without letting a cloned repository run code unasked.
   `into_string`), so large results reach the model as over stdio (spilled to
   `.oxgraft/outputs/` when oversized); a reply over the limit fails with an
   error that names the limit.
+- **AC74** (review fix, iteration 565, amends AC2) A hook's input, tool
+  output, prompt or final message is passed in its environment variable cut
+  by bytes on a char boundary (64 KiB; 16 KiB on Windows), under the OS
+  limit for one environment string, so a large multi-byte tool input never
+  keeps a hook from starting (which blocked every such pre_tool call). When a
+  value is cut, `<VAR>_FILE` (`OXGRAFT_TOOL_INPUT_FILE`,
+  `OXGRAFT_TOOL_OUTPUT_FILE`, `OXGRAFT_PROMPT_FILE`,
+  `OXGRAFT_FINAL_MESSAGE_FILE`) names a private temporary file with the whole
+  text, removed when the hook ends; if that file cannot be written the hook
+  fails (a pre_tool call is blocked, fail closed).

@@ -360,8 +360,11 @@ until you review the change and run `oxgraft trust`.
 
 A hook runs a command at a point in the session, in the workspace, with
 `OXGRAFT_HOOK_EVENT`, `OXGRAFT_TOOL` and `OXGRAFT_TOOL_INPUT` (the call as
-JSON) set; `post_tool` hooks also get `OXGRAFT_TOOL_OUTPUT`. A `pre_tool`
-hook decides whether a call goes ahead:
+JSON) set; `post_tool` hooks also get `OXGRAFT_TOOL_OUTPUT`. A value over
+64 KiB (16 KiB on Windows) is cut, and then `OXGRAFT_TOOL_INPUT_FILE` (or
+`OXGRAFT_TOOL_OUTPUT_FILE`) names a temporary file with the whole text: a hook
+that checks content should read the file when it is set. A `pre_tool` hook
+decides whether a call goes ahead:
 
 | The hook… | The call |
 |---|---|

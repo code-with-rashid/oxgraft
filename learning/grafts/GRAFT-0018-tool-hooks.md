@@ -37,3 +37,12 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+Review fix (iteration 565, review-core2 #4): hook variables were cut at
+100,000 characters, so 150 KB of CJK text passed the cut and failed `execve`
+with E2BIG; a pre_tool hook then blocked every such write. Values are now cut
+by bytes (64 KiB, 16 KiB on Windows) on a char boundary, and a cut value's
+whole text is in a temporary file named by `<VAR>_FILE`, so content-checking
+hooks can see past the cut (SPEC-0005 AC74). Tests:
+`large_multibyte_input_reaches_the_hook`,
+`hooks_get_the_full_input_in_a_file_when_the_variable_is_cut`.

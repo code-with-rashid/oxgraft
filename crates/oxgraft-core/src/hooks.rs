@@ -8,7 +8,11 @@
 //! ```
 //!
 //! The command runs in the workspace with `OXGRAFT_HOOK_EVENT`, `OXGRAFT_TOOL`,
-//! `OXGRAFT_TOOL_INPUT` (JSON) and, for post_tool, `OXGRAFT_TOOL_OUTPUT`.
+//! `OXGRAFT_TOOL_INPUT` (JSON) and, for post_tool, `OXGRAFT_TOOL_OUTPUT`. A
+//! value longer than 64 KiB (16 KiB on Windows) is cut on a char boundary and
+//! the whole text is in the file named by `OXGRAFT_TOOL_INPUT_FILE` /
+//! `OXGRAFT_TOOL_OUTPUT_FILE` (likewise `OXGRAFT_PROMPT_FILE`,
+//! `OXGRAFT_FINAL_MESSAGE_FILE`), removed when the hook ends.
 //! Exit code 2 is feedback for the model: a pre_tool hook blocks the call with its
 //! stderr as the reason; a post_tool hook's stderr is appended to the tool result.
 //! Other failures (non-zero exit, timeout, cannot start) of a pre_tool hook block the
@@ -139,6 +143,35 @@ impl Hook {
         // Decided before the hook starts, so an interrupt that comes while it
         // is starting (which can take a while on a busy machine) still counts.
         let cancel = (!cancel.load(Ordering::SeqCst)).then_some(cancel);
+        // Each text goes in a variable cut by bytes on a char boundary, well under
+        // the OS limit for one environment string (128 KiB on Linux; E2BIG kept
+        // pre_tool hooks from starting and blocked the call). When it is cut, the
+        // whole text is in a private temporary file named by `<VAR>_FILE`, removed
+        // when the hook is done (review fix, SPEC-0005 AC74).
+        let input_var = match event {
+            HookEvent::UserPrompt => "OXGRAFT_PROMPT",
+            HookEvent::Stop => "OXGRAFT_FINAL_MESSAGE",
+            _ => "OXGRAFT_TOOL_INPUT",
+        };
+        let mut spilled = Spilled::default();
+        let mut vars = Vec::new();
+        for (var, text) in [(input_var, Some(input)), ("OXGRAFT_TOOL_OUTPUT", output)] {
+            let Some(text) = text else { continue };
+            let cut = cut_at_bytes(text, MAX_HOOK_ENV_BYTES);
+            vars.push((var.to_string(), cut.to_string()));
+            if cut.len() < text.len() {
+                match spilled.write(text) {
+                    Ok(path) => vars.push((format!("{var}_FILE"), path.to_string_lossy().into_owned())),
+                    Err(e) => {
+                        return HookResult::Failed(format!(
+                            "hook `{}` could not start: cannot write its {} to a temporary file: {e}",
+                            self.command,
+                            if var == "OXGRAFT_TOOL_OUTPUT" { "tool output" } else { "input" }
+                        ));
+                    }
+                }
+            }
+        }
         // Its own process group, stopped at a timeout or interrupt, and after
         // exit only if something it left behind still held its output open
         // (review fix 358, SPEC-0005 AC54); never waiting on the terminal
@@ -148,16 +181,8 @@ impl Hook {
                 .stdout(if capture || decides { Stdio::piped() } else { Stdio::null() })
                 .stderr(Stdio::piped())
                 .env("OXGRAFT_HOOK_EVENT", event_name)
-                .env("OXGRAFT_TOOL", tool);
-            let text: String = input.chars().take(100_000).collect();
-            match event {
-                HookEvent::UserPrompt => cmd.env("OXGRAFT_PROMPT", text),
-                HookEvent::Stop => cmd.env("OXGRAFT_FINAL_MESSAGE", text),
-                _ => cmd.env("OXGRAFT_TOOL_INPUT", text),
-            };
-            if let Some(out) = output {
-                cmd.env("OXGRAFT_TOOL_OUTPUT", out.chars().take(100_000).collect::<String>());
-            }
+                .env("OXGRAFT_TOOL", tool)
+                .envs(vars);
         });
         let mut tracked = match spawned {
             Ok(c) => c,
@@ -339,6 +364,54 @@ fn wait_pipes(pipes: &mut [&mut PipeReader], deadline: Instant, cancel: Option<&
 
 /// Most hook output (stderr feedback) passed to the model.
 const MAX_HOOK_OUTPUT: usize = 20_000;
+
+/// The most bytes of one text passed in an environment variable (SPEC-0005
+/// AC74): well under Linux's 128 KiB per string, and under Windows' 32,767
+/// characters per variable.
+const MAX_HOOK_ENV_BYTES: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
+
+/// The longest prefix of `text` of at most `max` bytes that ends on a char boundary.
+fn cut_at_bytes(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Temporary files holding texts too long for a variable, removed on drop.
+#[derive(Default)]
+struct Spilled(Vec<std::path::PathBuf>);
+
+impl Spilled {
+    /// Write `text` to a new file only this user can read.
+    fn write(&mut self, text: &str) -> std::io::Result<std::path::PathBuf> {
+        use std::io::Write as _;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let path = std::env::temp_dir().join(format!("oxgraft-hook-{}-{n}-{nanos}.txt", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        self.0.push(path.clone());
+        file.write_all(text.as_bytes())?;
+        Ok(path)
+    }
+}
+
+impl Drop for Spilled {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 /// The last `max` characters of `text`, with a note when something was cut.
 fn keep_tail(text: &str, max: usize) -> String {
@@ -906,6 +979,49 @@ mod tests {
             hook("exit 1").run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER),
             HookResult::Failed(_)
         ));
+    }
+
+    // SPEC-0005 AC74: a large multi-byte input (150 KB of UTF-8, under the old
+    // 100,000-char cut but over Linux's 128 KiB limit for one environment
+    // string) still starts the hook; the variable is cut by bytes on a char
+    // boundary and the whole text is in the file `<VAR>_FILE` names, which is
+    // removed afterwards. A small input gets no file.
+    #[test]
+    fn large_multibyte_input_reaches_the_hook() {
+        let ws = std::env::temp_dir();
+        let content = "中".repeat(50_000);
+        let input = serde_json::json!({"path": "a.txt", "content": content}).to_string();
+        let ok = Hook { tools: vec![], ..hook(if cfg!(windows) { "exit 0" } else { "true" }) };
+        assert_eq!(ok.run(&Shell::default(), &ws, HookEvent::PreTool, "write", &input, None, &NEVER), HookResult::Ok);
+        let output = "é".repeat(100_000);
+        let post = ok.run(&Shell::default(), &ws, HookEvent::PostTool, "write", &input, Some(&output), &NEVER);
+        assert_eq!(post, HookResult::Ok);
+        assert_eq!(cut_at_bytes("a中b", 2), "a");
+        assert_eq!(cut_at_bytes("a中b", 4), "a中");
+        assert_eq!(cut_at_bytes("abc", 10), "abc");
+    }
+
+    // SPEC-0005 AC74 (Unix shell): what the hook sees.
+    #[cfg(unix)]
+    #[test]
+    fn hooks_get_the_full_input_in_a_file_when_the_variable_is_cut() {
+        let ws = std::env::temp_dir();
+        let input = serde_json::json!({"content": "中".repeat(50_000)}).to_string();
+        let probe = hook(
+            r#"{ wc -c < "$OXGRAFT_TOOL_INPUT_FILE"; printf '%s' "$OXGRAFT_TOOL_INPUT" | wc -c; echo "$OXGRAFT_TOOL_INPUT_FILE"; } 1>&2; exit 2"#,
+        );
+        let HookResult::Feedback(seen) =
+            probe.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", &input, None, &NEVER)
+        else {
+            panic!("the hook did not run");
+        };
+        let lines: Vec<&str> = seen.lines().map(str::trim).collect();
+        assert_eq!(lines[0].parse::<usize>().unwrap(), input.len(), "{seen}");
+        let cut: usize = lines[1].parse().unwrap();
+        assert!(cut <= MAX_HOOK_ENV_BYTES && cut > MAX_HOOK_ENV_BYTES - 4, "{seen}");
+        assert!(!Path::new(lines[2]).exists(), "the file is removed after the hook");
+        let small = hook(r#"[ -z "$OXGRAFT_TOOL_INPUT_FILE" ] || exit 1"#);
+        assert_eq!(small.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER), HookResult::Ok);
     }
 
     // GRAFT-0184, SPEC-0005 AC47: a pre_tool hook's decision on stdout.
