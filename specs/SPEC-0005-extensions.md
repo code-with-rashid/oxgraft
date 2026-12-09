@@ -651,22 +651,6 @@ scripts) without letting a cloned repository run code unasked.
   same rule decides which `PATH` entries a language server's or MCP
   server's bare program name is looked up in, and whether the program found
   (or given as an absolute path) is inside the workspace and refused.
-- **AC146** (review fix 12, iteration 771; amends AC119 and AC134) A
-  quoted top-level key (`"tools":` or `'tools':`) is the agent's `tools`
-  key as the bare one is; before, it was not seen and the agent got every
-  subagent tool. OpenCode's flow map (`tools: {write: false, bash: false}`)
-  is read as the block map of AC119 (every tool, those set to `false` off;
-  `{}` turns nothing off). A flow list or map that starts on the lines
-  below `tools:` is read as if it stood on the key's line.
-- **AC147** (review fix 12, iteration 771; amends AC117 and AC134) A
-  `tools` value that can't be read as a comma list, flow list, flow map or
-  block gives the agent no tools, with a warning saying why (fail closed),
-  never every tool: an unclosed `[` or `{`, a nested collection, a
-  `name: value` pair outside a map, a block scalar (`|`, `>`), an anchor,
-  alias or tag, an inline value with lines below it, a block list item
-  that is not a name, and a `tools` key given more than once. Only no
-  `tools` key, an empty or null value, or a value of only comments still
-  means every subagent tool (AC119, AC134).
 - **AC136** (review, iteration 760; amends AC120, AC121, AC126 and AC132)
   Strict mode is an allowlist: a hook is run only if every construct in it
   is modelled.
@@ -856,3 +840,19 @@ scripts) without letting a cloned repository run code unasked.
   - assignments before special builtins are handled as AC138 says;
   - `~` after `NAME=` and after a `:` in an assignment expands, as bash
     does.
+- **AC146** (review fix 12, iteration 771; amends AC119 and AC134) A
+  quoted top-level key (`"tools":` or `'tools':`) is the agent's `tools`
+  key as the bare one is; before, it was not seen and the agent got every
+  subagent tool. OpenCode's flow map (`tools: {write: false, bash: false}`)
+  is read as the block map of AC119 (every tool, those set to `false` off;
+  `{}` turns nothing off). A flow list or map that starts on the lines
+  below `tools:` is read as if it stood on the key's line.
+- **AC147** (review fix 12, iteration 771; amends AC117 and AC134) A
+  `tools` value that can't be read as a comma list, flow list, flow map or
+  block gives the agent no tools, with a warning saying why (fail closed),
+  never every tool: an unclosed `[` or `{`, a nested collection, a
+  `name: value` pair outside a map, a block scalar (`|`, `>`), an anchor,
+  alias or tag, an inline value with lines below it, a block list item
+  that is not a name, and a `tools` key given more than once. Only no
+  `tools` key, an empty or null value, or a value of only comments still
+  means every subagent tool (AC119, AC134).

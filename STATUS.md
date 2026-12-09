@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758 and 768–772 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763 and 768–772 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -177,8 +177,13 @@ strict mode? fail closed on mixed list/map `tools:` blocks? MCP and language-ser
 Hook pinning, design note (review-regress6, fixes 760–773 in flight): three
 reviews in a row found shell forms the hook scanner reported clean although
 they run a workspace file (unsplit `$CMD`, substitutions inside `${…}`, `${x:=…}`,
-aliases, bash arithmetic). Strict mode is moving to an allowlist: a hook runs
-only if every construct in it is modelled; anything else is refused. Static
+aliases, bash arithmetic). Strict mode is now an allowlist (760–763): a hook
+runs only if every construct in it is modelled (SPEC-0005 AC136 lists them);
+anything else is refused (aliases, functions, `trap`, arrays, `eval`/`read`-set
+variables, text arithmetic, most `git -c` keys, awk `system`, `rg --pre` and
+more; see docs/usage.md). Put hook logic in a script and call `sh ./x.sh`.
+Open: on Windows without Git Bash, hooks run through PowerShell but are scanned
+as sh (queued: refuse in strict mode). Static
 shell analysis can't be complete, so the stronger fix is still the maintainer
 question above: run hooks from the hashed bytes (private copy) and/or put hooks
 themselves in the sandbox. Question: which `/bin/sh` is the threat model? (macOS
