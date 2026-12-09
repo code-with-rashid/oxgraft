@@ -105,6 +105,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (370) GRAFT-0190 risk rails judge destructive commands by target (`find -delete`, `shred`, `truncate`, `git clean`, `chmod -R`, `rm -r ~`)
 - [x] (371) GRAFT-0193 checks Oxgraft runs fail when any pipeline stage fails (`cargo test | tail`)
 - [x] (372) GRAFT-0191 one tool-free wrap-up answer when the token budget or turn limit stops a run
+- [ ] Independent review of iterations 370–372 (target-aware rails, pipefail for checks, wrap-up answer)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
   - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
