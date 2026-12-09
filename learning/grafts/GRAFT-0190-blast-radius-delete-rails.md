@@ -192,3 +192,18 @@ when the strategy is built, so no ADR was needed. Tests:
 `absolute_paths_under_the_workspace_root_are_inside`,
 `policies_built_for_a_workspace_judge_paths_under_it_as_inside`,
 `unattended_approvals_know_the_workspace_root`.
+
+## Review fix (iteration 382)
+
+The review of 373–380 found that a `cd` the shell runs itself, but behind a
+reserved word, a brace group, `eval` or `time`, was missed, so the relative
+deletes after it read as inside: `if cd ~; then rm -r x; fi`,
+`{ cd /; } ; rm -r etc`, `eval cd /; rm -r etc`, `time cd /; rm -r etc` and
+five more passed. `leaves_workspace` now skips reserved words (and `time`)
+before the `cd`; `walk` returns what it learnt and the outer walk keeps a
+nested `away` when the wrapper runs in the same shell (reserved words,
+`eval`, `command`/`builtin` other than `-v`, `case` arms), not for `sh -c`,
+`xargs` or other new processes; brace group words are split like
+parentheses. Also: once `CDPATH` appears on the line, every `cd` leaves
+(`CDPATH=/ cd etc && rm -r x`). A strict tightening (SPEC-0006 AC167).
+Test: `cds_behind_keywords_groups_eval_and_time_leave_the_workspace`.

@@ -709,3 +709,15 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   && rm -r .` still do. A file system root (`/`, `C:\`) is never taken as
   the workspace root, and a policy built without one judges as before. The
   approval seam is unchanged: the root is given when the policy is built.
+- **AC167** (review fix 382, amends AC165) A `cd` leaves the workspace for
+  the rest of the line wherever it runs in the same shell: behind a reserved
+  word (`if`, `then`, `else`, `do`, `while`, `until`, `!`, `time` …), in a
+  brace group (`{ cd ~; rm -r x; }`, `{ cd /; } ; rm -r etc`), in `eval`
+  (`eval cd /; rm -r etc`), behind `command`/`builtin` or in a `case` arm.
+  `if cd ~; then rm -r x; fi`, `for d in a; do cd ~; rm -r x; done`,
+  `while cd /; do rm -r etc; done`, `until cd ~; do :; done; rm -r x`,
+  `else cd ~ && rm -r x` and `time cd /; rm -r etc` are rails. A `cd` in a
+  new process (`sh -c 'cd ~'`, behind `xargs` or `timeout`) or in a
+  substitution doesn't move the outer shell. Once `CDPATH` appears on the
+  line (`CDPATH=/ cd etc`, `export CDPATH=/; cd etc`), every `cd` counts as
+  leaving.

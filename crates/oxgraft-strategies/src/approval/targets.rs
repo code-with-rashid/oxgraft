@@ -82,7 +82,7 @@ enum Reach {
 /// the command runs: an absolute path under one is judged like the relative
 /// path it names (review fix 376).
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
-    walk(command, Cx { roots, ..Cx::default() }, 0)
+    walk(command, &mut Cx { roots, ..Cx::default() }, 0)
 }
 
 /// The workspace root `root` as the rails compare it with absolute paths
@@ -109,6 +109,9 @@ struct Cx<'a> {
     fed: bool,
     /// The workspace root (see [`target_risk`]).
     roots: &'a [String],
+    /// `CDPATH` was set earlier on the line, so a `cd` may go anywhere
+    /// (review fix 382).
+    cdpath: bool,
 }
 
 /// `value` and `pattern` below one of `roots` (a literal prefix ending at a
@@ -127,22 +130,25 @@ fn under_root<'v>(value: &'v str, pattern: &'v str, roots: &[String]) -> Option<
     })
 }
 
-fn walk(command: &str, mut cx: Cx<'_>, depth: usize) -> Option<&'static str> {
+/// Judges `command`, leaving in `cx` what is known at its end (a `cd` out of
+/// the workspace, `CDPATH` set), which the caller carries on when `command`
+/// runs in the same shell (review fix 382).
+fn walk(command: &str, cx: &mut Cx<'_>, depth: usize) -> Option<&'static str> {
     if depth > 5 {
         return mentions_verb(command).then_some(UNINSPECTABLE);
     }
     // Command and process substitutions start new commands: each is walked on
     // its own and stands for a word only known when it runs in the outer one
     // (review fix 373: flattening them left `rm -r $(echo ~)` the target `$`).
-    let (outer, inner) = lift_substitutions(command, cx);
+    // They run in a subshell, so what they learn stays there.
+    let (outer, inner) = lift_substitutions(command, *cx);
     for inner in &inner {
-        if let Some(why) = walk(inner, cx, depth + 1) {
+        if let Some(why) = walk(inner, &mut { *cx }, depth + 1) {
             return Some(why);
         }
     }
-    // Subshells and groups: `(cd / && rm -r etc)`.
-    let flat: String = outer.chars().map(|c| if matches!(c, '(' | ')') { ';' } else { c }).collect();
-    for part in split_quoted(&flat) {
+    // Subshells and groups: `(cd / && rm -r etc)`, `{ cd ~; rm -r x; }`.
+    for part in split_quoted(&flatten_groups(&outer)) {
         let part = part.trim().trim_start_matches('!').trim();
         let Some(args) = command_args(part) else {
             if mentions_verb(part) {
@@ -150,16 +156,26 @@ fn walk(command: &str, mut cx: Cx<'_>, depth: usize) -> Option<&'static str> {
             }
             continue;
         };
-        if let Some(why) = judge(&args, cx) {
+        // `CDPATH=/ cd etc`, `export CDPATH=/; cd etc`: a `cd` may go anywhere
+        // from here on (review fix 382).
+        cx.cdpath = cx.cdpath || part.contains("CDPATH");
+        if let Some(why) = judge(&args, *cx) {
             return Some(why);
         }
-        cx.away = cx.away || leaves_workspace(&args, cx);
+        cx.away = cx.away || leaves_workspace(&args, *cx);
         match unwrap(part) {
             Unwrapped::Plain => {}
             Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
                 let fed = cx.fed || matches!(program(&args[0].0).as_str(), "xargs" | "parallel");
-                if let Some(why) = walk(&inner, Cx { fed, ..cx }, depth + 1) {
+                let mut nested = Cx { fed, ..*cx };
+                if let Some(why) = walk(&inner, &mut nested, depth + 1) {
                     return Some(why);
+                }
+                // `if cd ~`, `eval cd /`, `time cd /` move this shell; `sh -c`,
+                // `xargs`, `timeout` and the like start a new process.
+                if same_shell(&args) {
+                    cx.away = cx.away || nested.away;
+                    cx.cdpath = cx.cdpath || nested.cdpath;
                 }
             }
             Unwrapped::Opaque => {
@@ -170,6 +186,61 @@ fn walk(command: &str, mut cx: Cx<'_>, depth: usize) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Shell reserved words: what follows one runs in the same shell.
+const RESERVED: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "in", "case", "esac", "select", "!",
+    "{", "}", "time",
+];
+
+/// Whether the simple command `args` runs its payload in the current shell (a
+/// reserved word, `eval`, `time`, `command`, `builtin`, a `case` arm), so a
+/// `cd` there moves this shell too (review fix 382).
+fn same_shell(args: &[Word]) -> bool {
+    let Some((first, _)) = args.first() else { return false };
+    // `command -v cd` only looks the name up.
+    let runs = || args[1..].iter().take_while(|(v, _)| v.starts_with('-')).all(|(v, _)| v == "-p" || v == "--");
+    RESERVED.contains(&first.as_str())
+        || first == "eval"
+        || (matches!(first.as_str(), "command" | "builtin") && runs())
+        || (!first.starts_with(['(', '$']) && first.contains(')'))
+}
+
+/// `command` with `(`, `)` and the brace group words `{` and `}` outside
+/// quotes (not `${…}`, `{a,b}` or `{}`) made `;`, so each command in a
+/// subshell or group is a part of its own (review fix 382).
+fn flatten_groups(command: &str) -> String {
+    let bytes = command.as_bytes();
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut out = String::with_capacity(command.len());
+    for (i, c) in command.char_indices() {
+        let quoted = single || double || escaped;
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && !single {
+            escaped = true;
+        } else if c == '\'' && !double {
+            single = !single;
+        } else if c == '"' && !single {
+            double = !double;
+        }
+        // A brace is a group word only on its own: after a separator, before a
+        // space (`{`) or a separator (`}`).
+        let separator = |b: Option<&u8>| b.is_none_or(|b| b.is_ascii_whitespace() || b";&|()".contains(b));
+        let before = i.checked_sub(1).and_then(|k| bytes.get(k));
+        let after = bytes.get(i + 1);
+        let group = match c {
+            // As before review fix 382, parentheses split even inside quotes:
+            // a quoted one stays inside its quoted part.
+            '(' | ')' => true,
+            '{' => !quoted && separator(before) && after.is_some_and(|b| b.is_ascii_whitespace()),
+            '}' => !quoted && separator(before) && separator(after),
+            _ => false,
+        };
+        out.push(if group { ';' } else { c });
+    }
+    out
 }
 
 /// Stands for a command or process substitution whose output is only known
@@ -281,12 +352,22 @@ fn mentions_verb(part: &str) -> bool {
 
 /// Whether `args` is a `cd` (or `pushd`, `Set-Location`) that leaves the workspace.
 fn leaves_workspace(args: &[Word], cx: Cx<'_>) -> bool {
-    // `builtin cd`, `command cd` (not `command -v cd`): review fix 377.
-    let skip = args.iter().take_while(|(v, _)| matches!(v.as_str(), "builtin" | "command" | "-p" | "--")).count();
+    // `builtin cd`, `command cd` (not `command -v cd`): review fix 377; behind
+    // a reserved word (`if cd ~`, `do cd /`, `{ cd ~`) or `time`: review fix 382.
+    let skip = args
+        .iter()
+        .take_while(|(v, _)| {
+            matches!(v.as_str(), "builtin" | "command" | "-p" | "--") || RESERVED.contains(&v.as_str())
+        })
+        .count();
     let args = &args[skip..];
     let Some((name, _)) = args.first() else { return false };
     if !matches!(program(name).as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl") {
         return false;
+    }
+    // With `CDPATH` set, even `cd sub` may land outside (review fix 382).
+    if cx.cdpath {
+        return true;
     }
     let (operands, _) = operands(&args[1..], "", &[]);
     match operands.first() {
@@ -978,6 +1059,55 @@ mod tests {
         for cmd in ["cd /abs/workspace && rm -r .", "rm -r /abs/workspace/.."] {
             assert_eq!(p.decide(&act(cmd)), Decision::Ask, "{cmd}");
             assert!(p.needs_fresh_yes(&act(cmd)).is_some(), "{cmd}");
+        }
+    }
+
+    // Review fix 382, SPEC-0006 AC167: a `cd` behind a reserved word, a brace
+    // group, `eval` or `time` leaves the workspace for the rest of the line,
+    // and so does any `cd` once `CDPATH` is set on the line.
+    #[test]
+    fn cds_behind_keywords_groups_eval_and_time_leave_the_workspace() {
+        for cmd in [
+            "if cd ~; then rm -r x; fi",
+            "{ cd ~; rm -r x; }",
+            "{ cd /; } ; rm -r etc",
+            "for d in a; do cd ~; rm -r x; done",
+            "while cd /; do rm -r etc; done",
+            "until cd ~; do :; done; rm -r x",
+            "else cd ~ && rm -r x",
+            "eval cd /; rm -r etc",
+            "time cd /; rm -r etc",
+            // Also: nested, quoted, behind `command`, in a `case` arm.
+            "eval 'cd /'; rm -r etc",
+            "if eval cd ~; then :; fi; rm -r x",
+            "command eval cd /; rm -r etc",
+            "time -p cd /; rm -r etc",
+            "! cd ~; rm -r x",
+            "{ eval cd ~; }; rm -r x",
+            "case x in x) cd ~;; esac; rm -r x",
+            "2>/dev/null eval cd /; rm -r etc",
+            // M1: `CDPATH` makes a relative `cd` go anywhere.
+            "CDPATH=/ cd etc && rm -r x",
+            "export CDPATH=/; cd etc && rm -r x",
+            "CDPATH=/; cd etc; rm x",
+        ] {
+            assert!(shell_risk(cmd).is_some(), "{cmd} should be a rail");
+        }
+        // A new process's `cd` stays there; a `cd` into the workspace is fine.
+        for cmd in [
+            "sh -c 'cd ~'; rm -r build",
+            "bash -c 'cd / && ls'; rm -r build",
+            "(cd sub; make); rm -r build",
+            "if cd sub; then rm -r build; fi",
+            "{ cd sub; rm -r build; }",
+            "eval cd sub; rm -r build",
+            "time cd sub; rm -r build",
+            "echo '{ cd ~; }'; rm -r build",
+            "rm -r {build,dist}",
+            "find . -name '*.o' -exec rm {} \\;",
+            "timeout 5 sh -c 'cd /'; rm -r build",
+        ] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }
     }
 
