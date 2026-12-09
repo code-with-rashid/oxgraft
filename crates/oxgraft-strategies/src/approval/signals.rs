@@ -166,12 +166,16 @@ fn kill(rest: &[(String, String)], fed: bool, finds: bool) -> bool {
         }
     }
     let beyond = |t: &str| {
-        let numeric = t.strip_prefix('-').unwrap_or(t);
-        let group = t.starts_with('-') || matches!(t, "0" | "1");
-        let shell = matches!(t, "$$" | "${$}" | "$PPID" | "${PPID}" | "$BASHPID" | "${BASHPID}");
+        // `-4321` is a process group, `-$PPID` the parent's (review fix 406);
+        // `00`, `01` are `0` and `1`.
+        let bare = t.strip_prefix('-').unwrap_or(t);
+        let numeric = !bare.is_empty() && bare.chars().all(|c| c.is_ascii_digit());
+        let group = t.starts_with('-') || matches!(bare.trim_start_matches('0'), "" | "1");
+        let shell = matches!(bare, "$$" | "${$}" | "$PPID" | "${PPID}" | "$BASHPID" | "${BASHPID}");
         let found = t.contains("${OXGRAFT_SUBST") && finds;
-        (group && !numeric.is_empty() && numeric.chars().all(|c| c.is_ascii_digit())) || shell || found
+        (group && numeric) || shell || found
     };
+
     targets.iter().any(|t| beyond(t)) || (fed && finds)
 }
 
@@ -382,6 +386,18 @@ mod tests {
             assert!(signals(cmd), "{cmd} should be a rail");
         }
         for cmd in ["nix-shell --run 'cargo test'", "tmux new -d 'kill %1'", "tmux new -d 'npm run dev'"] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+    }
+
+    // Review fix 406, SPEC-0006 AC199: the process group of the shell or its
+    // parent, and `0`/`1` written with leading zeros.
+    #[test]
+    fn kill_of_the_parents_process_group_asks() {
+        for cmd in ["kill -TERM -- -$PPID", "kill -9 -$PPID", "kill -- -$$", "kill -${PPID}", "kill 00", "kill -9 01"] {
+            assert!(signals(cmd), "{cmd} should be a rail");
+        }
+        for cmd in ["kill 0100", "kill -9 10", "kill -- 4321"] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }
     }

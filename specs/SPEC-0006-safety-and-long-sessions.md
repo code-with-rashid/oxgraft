@@ -905,3 +905,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   included) is walked as a script, like one naming a destructive verb:
   `nix-shell --run 'pkill node'`, `tmux new -d 'killall node'` and
   `nix-shell --run='kill -9 -1'` are rails; `tmux new -d 'kill %1'` is not.
+- **AC199** (review fix 406, amends AC186) `kill` of the process group of
+  the shell or its parent (`kill -TERM -- -$PPID`, `kill -9 -$PPID`,
+  `kill -- -$$`) is a risk rail, and `0` and `1` count however many leading
+  zeros they are written with (`kill 00`, `kill -9 01`); `kill 0100` is a
+  pid.

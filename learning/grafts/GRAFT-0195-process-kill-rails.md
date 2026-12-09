@@ -137,3 +137,10 @@ destructive verb, so `nix-shell --run 'pkill node'` and
 `tmux new -d 'killall node'` were allowed. It now walks one that names any
 signaller, `kill` included (SPEC-0006 AC198). Test:
 `signallers_in_runner_scripts_ask`.
+
+## Review fix (iteration 406)
+
+`kill -TERM -- -$PPID` and `kill -9 -$PPID` (the parent's whole process
+group) were allowed: the shell pids were matched only exactly. A leading
+`-` is now stripped first, and `00`/`01` read as `0`/`1` (SPEC-0006 AC199).
+Test: `kill_of_the_parents_process_group_asks`.
