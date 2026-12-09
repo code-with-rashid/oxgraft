@@ -157,6 +157,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-core findings (553–558; finding 3 needs a seam: proposed ADR 0021)
 - [x] Second correctness review outside the rails (report review-core2: 1 serious — `write` through a dangling symlink leaves the workspace —, 6 correctness — MCP invalid UTF-8 and CRLF SSE, hook env size, checkpoint line endings and nested repos, overlapping edit match —, 3 minor)
 - [x] Fix review-core2 findings (559–568)
+- [ ] Third correctness review: non-approval strategies (edit formats, context/compaction strategies, retry), protocol event stream and headless `--json`, CLI approvals UI and session commands, sandbox expansion; plus untrusted `context_window`/`max_session_tokens`; fix confirmed bugs (569+)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
