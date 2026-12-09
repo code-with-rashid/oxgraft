@@ -1470,3 +1470,16 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`system`, `exec`, backquotes, `qx`), `python -c` (`os.system`,
   `subprocess`), `node -e`/`-p` (`child_process`); a quoted `|` or a regex
   alternative in awk (`print $1 "|" $2`, `/a|b/`) is not a pipe.
+- **AC269** (GRAFT-0195, GRAFT-0042, review fixes S4 and C1, iteration
+  527) A command word (or a runner's program, `uv run $p`) that is a loop
+  or `read` variable whose values the line can't follow is a rail on any
+  line: `ls /bin/k* | while read p; do "$p" -9 -1; done`, `for p in $(ls
+  /bin/k*); do $p -9 -1; done`. A name only set by `for NAME in` plain
+  words or workspace path globs with a `/` (`for py in python3.11
+  python3.12; do $py -m pytest; done`, `for t in tests/*.sh; do $t; done`;
+  not on a line with `read`, `select`, `mapfile` or a `cd`) stays allowed.
+  `$_` as the command word is a rail on any line (AC261 needed a line that
+  reaches out; `compgen -c | grep ^kil; $_ -9 -1` named nothing outside);
+  history expansions keep AC261's condition, where a `PATH` lookup
+  (`which`, `command -v`, `compgen`), `$HOME` or a bare `cd` now count as
+  reaching out.

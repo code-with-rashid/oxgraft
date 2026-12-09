@@ -324,3 +324,15 @@ is a rail on any line, and so is interpreter code on the command line that
 starts commands (SPEC-0006 AC268). Corpus (54 224 commands): 0
 rail-to-allowed, 116 more `| sh` rails, all fuzz lines; the everyday
 corpora unchanged. Test: `generated_scripts_and_interpreter_commands_are_rails`.
+
+Review fixes (iteration 527, review 522 S4 and C1): a loop or `read`
+variable as the command word was followed only through what the walk could
+expand, so `ls /bin/k* | while read p; do "$p" -9 -1; done` and `for p in
+$(ls /bin/k*); do $p -9 -1; done` ran whatever the input named, and `$_`
+needed a line that "reaches out" (`compgen -c | grep ^kil; $_ -9 -1`
+didn't). Now such a variable (not one a `for` sets from plain words or
+workspace path globs) and `$_` are rails as a command word on any line;
+history expansions keep 520's condition, with `PATH` lookups, `$HOME` and
+a bare `cd` counting as reaching out (SPEC-0006 AC269). Corpus: the
+everyday corpora unchanged (`for t in tests/*.sh; do $t; done` stays
+allowed). Test: `loop_variables_and_last_words_as_command_words_are_rails`.

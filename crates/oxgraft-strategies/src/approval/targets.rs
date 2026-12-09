@@ -149,6 +149,8 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         reaches: line_reaches(command, roots),
         ..Vars::default()
     };
+    let literal = literal_loop_names(command);
+    vars.input_names = Rc::new(vars.bound.iter().filter(|n| !literal.contains(*n)).cloned().collect());
     // A line that keeps a finder's output and signals anything: the pids may
     // reach the signal through a copy, a function, `shift`, an array or a
     // generated script, which aren't followed (review fix 466: `for p in
@@ -338,13 +340,24 @@ fn line_reaches(command: &str, roots: &[String]) -> bool {
                 || w.split(['/', '\\']).any(|c| c == "..")
                 || (w.contains('$') && w.contains(['*', '?', '['])))
     };
+    // A `PATH` lookup (`which`, `command -v`, `compgen`) or home (`$HOME`,
+    // a bare `cd`) finds programs outside too (review fix C1, iteration 527).
+    let words: Vec<&str> = command
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>' | '`' | '"' | '\'')
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let lookup = |w: &str| matches!(w, "which" | "whereis" | "compgen" | "$HOME" | "${HOME}" | "hash");
+    let bare_cd = command.split(['\n', ';', '&', '|', '(', ')', '{', '}']).any(|p| p.trim() == "cd");
     mentions_verb(command)
         || signals::mentions_any_signaller(command)
-        || command
-            .split(|c: char| {
-                c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>' | '`' | '"' | '\'')
-            })
-            .flat_map(|w| std::iter::once(w).chain(w.match_indices('=').map(move |(at, _)| &w[at + 1..])))
+        || bare_cd
+        || words.iter().any(|w| lookup(w))
+        || words.windows(2).any(|p| matches!(p[0], "command" | "type") && p[1].starts_with('-') && p[1].len() > 1)
+        || words
+            .iter()
+            .flat_map(|w| std::iter::once(*w).chain(w.match_indices('=').map(move |(at, _)| &w[at + 1..])))
             .any(outside)
 }
 
@@ -511,6 +524,10 @@ struct Vars {
     /// The line names a path outside the workspace, a destructive verb or a
     /// signaller anywhere (see [`line_reaches`]): review fix 519.
     reaches: bool,
+    /// The [`Vars::bound`] names whose values the line can't follow: all
+    /// but those only set by `for NAME in` plain words (see
+    /// [`literal_loop_names`]): review fix S4, iteration 527.
+    input_names: Rc<HashSet<String>>,
 }
 
 /// How many names a copy of [`Names`] keeps apart from the shared ones
@@ -642,6 +659,58 @@ fn recalls_earlier_words(w: &Word) -> bool {
         v.len() > 1 && v.starts_with('!') && !v[1..].starts_with(|c: char| c.is_whitespace() || c == '=' || c == '(');
     let quick = v.starts_with('^') && v[1..].contains('^');
     last || history || quick
+}
+
+/// The names `command` only sets by `for NAME in WORDS` headers whose
+/// words are all plain (`for py in python3.11 python3.12`) or globs of
+/// paths in the workspace with a `/` (`for t in tests/*.sh`, which run as
+/// paths, not looked up in `PATH`): as a command word such a name is one
+/// of those words. None when the line has `read`, `mapfile`, `readarray` or
+/// `select` anywhere, or a header of the name with an expansion,
+/// substitution, quote or another glob (review fix S4, iteration 527). A
+/// header this scan misses leaves its name out, so it fails closed. A line
+/// with `cd`, `pushd` or `popd` has no workspace globs (`cd /bin; for t in
+/// ./k*`).
+fn literal_loop_names(command: &str) -> HashSet<String> {
+    let words: Vec<&str> =
+        command.split(|c: char| c.is_whitespace() || ";&|(){}".contains(c)).filter(|w| !w.is_empty()).collect();
+    let mut literal = HashSet::new();
+    let mut opaque = HashSet::new();
+    if words.iter().any(|w| matches!(*w, "read" | "mapfile" | "readarray" | "select")) {
+        return literal;
+    }
+    let moves = words.iter().any(|w| matches!(*w, "cd" | "pushd" | "popd"));
+    for (k, w) in words.iter().enumerate() {
+        if *w != "for" || words.get(k + 2) != Some(&"in") {
+            continue;
+        }
+        let name = words[k + 1].to_string();
+        let workspace_glob = |v: &str| {
+            !moves
+                && v.contains('/')
+                && !v.starts_with(['/', '-'])
+                && !v.split('/').any(|c| c == "..")
+                && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/+*?".contains(&b))
+        };
+        let plain = words[k + 3..]
+            .iter()
+            .take_while(|v| !matches!(**v, "do" | "for"))
+            .all(|v| plain_word(v) || workspace_glob(v));
+        if plain { &mut literal } else { &mut opaque }.insert(name);
+    }
+    literal.retain(|n| !opaque.contains(n));
+    literal
+}
+
+/// Whether the word `w` starts with `$_` (`${_}`, `"$_"`): in bash the
+/// previous command's last word, in dash whatever `_` held in the
+/// environment it inherited. Either way not text on the line, so as a
+/// command word it is a rail on any line (review fixes S4 and M1, iteration
+/// 527).
+fn recalls_last_word(w: &Word) -> bool {
+    let v = w.0.as_str();
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    v.strip_prefix("${_").or_else(|| v.strip_prefix("$_")).is_some_and(|r| !r.starts_with(ident))
 }
 
 /// The names set anywhere on `command` that a loop, a function body or
@@ -2358,8 +2427,15 @@ fn step(
         return Some(FROM_INPUT);
     }
     // `ls /bin/k*; $_ -9 -1`, `ls /bin/k*; !$ -9 -1`: a command word taken
-    // from an earlier command's words (review fix 520).
-    if vars.reaches && args.first().is_some_and(recalls_earlier_words) {
+    // from an earlier command's words (review fix 520); `$_` on any line
+    // (review fix S4, iteration 527: `compgen -c | grep ^kil; $_ -9 -1`
+    // reached nothing outside). `ls /bin/k* | while read p; do "$p" -9 -1;
+    // done`, `for p in $(ls /bin/k*); do $p -9 -1; done`: a loop or `read`
+    // variable the line can't follow as the command word (review fix S4,
+    // iteration 527).
+    if args.first().is_some_and(|w| {
+        (recalls_earlier_words(w) && (vars.reaches || recalls_last_word(w))) || bound_reference(&w.0, &vars.input_names)
+    }) {
         return Some(FROM_INPUT);
     }
     // `ls /bin/k* | awk '{system($0 " -9 -1")}'`, `python -c
@@ -2941,7 +3017,9 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         }
         // `… | xargs -I{} uv run {} -9 -1`: the program from the input (review
         // fix 519); `ls /bin/k*; uv run $_ -9 -1` (review fix 520).
-        if (((cx.fed || cx.input) && !cx.listed) || (recalls_earlier_words(word) && vars.reaches))
+        if (((cx.fed || cx.input) && !cx.listed)
+            || (recalls_earlier_words(word) && (vars.reaches || recalls_last_word(word)))
+            || bound_reference(&word.0, &vars.input_names))
             && glob_programs(word).is_empty()
         {
             return Some(FROM_INPUT);
@@ -6175,7 +6253,6 @@ mod tests {
             "mkdir -p build && cd $_",
             "mkdir -p ~/x && cd $_ && ls",
             "cp a.txt /tmp/b && cat $_",
-            "ls src; $_",
             "touch x.sh; chmod +x $_; ./x.sh",
             "! grep -q x /etc/hosts",
             "if ! test -f ~/.x; then echo; fi",
@@ -6431,5 +6508,48 @@ mod tests {
             "eval \"$(ssh-agent -s)\"",
             "source <(kubectl completion bash)",
         ]);
+    }
+
+    // Review fixes S4 and C1 (iteration 527), SPEC-0006 AC269: a loop or
+    // `read` variable the line can't follow, and `$_`, as the command word
+    // are rails on any line; a `PATH` lookup or home counts as reaching out
+    // for the history rails.
+    #[test]
+    fn loop_variables_and_last_words_as_command_words_are_rails() {
+        assert_eq!(in_ws("ls /bin/k* | while read p; do \"$p\" -9 -1; done"), Some(FROM_INPUT));
+        assert_eq!(in_ws("for p in $(ls /bin/k*); do $p -9 -1; done"), Some(FROM_INPUT));
+        assert_rails(&[
+            "for p in $(ls /bin/k*); do timeout 5 ${p} -9 -1; done",
+            "for p in `compgen -c`; do \"$p\" -9 -1; done",
+            "compgen -c | grep ^kil | while read -r p; do $p -9 -1; done",
+            "ls | while read p; do uv run $p -9; done",
+            "while read cmd; do $cmd; done < cmds.txt",
+            "for p in a b; do $p; done; for p in $(ls /bin/k*); do echo; done",
+            "sh -c 'for p in $(ls /bin/k*); do $p -9 -1; done'",
+            "compgen -c | grep ^kil; $_ -9 -1",
+            "which node && $_ --version",
+            "printf x; \"${_}\" -9 -1",
+            "which ls; !$ -9 -1",
+            "command -v ls; !! -9 -1",
+            "cd; ls; !$ -9 -1",
+            "cd /bin; for t in ./k*; do $t -9 -1; done",
+        ]);
+        assert_not_rails(&[
+            "for py in python3.11 python3.12; do $py -m pytest; done",
+            "for t in lint test; do npm run $t; done",
+            "for t in tests/*.sh; do $t; done",
+            "for t in ./scripts/check-*; do \"$t\" --quick; done",
+            "for f in src/*.rs; do rustfmt \"$f\"; done",
+            "for f in $(git ls-files '*.rs'); do rustfmt $f; done",
+            "while IFS= read -r f; do echo \"$f\"; done < files.txt",
+            "for d in packages/*; do (cd \"$d\" && npm test); done",
+            "mkdir -p build && cd $_",
+            "touch x.sh; chmod +x $_; ./x.sh",
+            "echo hi; !ls",
+        ]);
+        assert_eq!(
+            literal_loop_names("for a in x y; do $a; done; for b in $(z); do :; done"),
+            ["a".to_string()].into()
+        );
     }
 }
