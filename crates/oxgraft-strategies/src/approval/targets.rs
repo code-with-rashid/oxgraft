@@ -71,6 +71,8 @@ const TOO_LARGE: &str = "it expands to more text than can be inspected (variable
 const ALIAS: &str = "it defines an alias, which changes what later commands run in ways that can't be inspected";
 const RUNS: &str = "it runs a command named in an option (a preprocessor or pager), which can't be inspected";
 const SUBSCRIPT: &str = "it hides a command in an array subscript, which arithmetic runs where it can't be inspected";
+const FROM_INPUT: &str = "it runs a program named only by its input or an earlier command, on a line that names \
+     paths outside the workspace, signallers or destructive verbs, so what it runs can't be inspected";
 const SPLIT: &str =
     "it changes how words are split (`IFS`) and expands variables unquoted, so its commands can't be inspected";
 
@@ -138,6 +140,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
             functions(command).into_iter().chain(if quoted { functions(&plain) } else { HashSet::new() }).collect(),
         ),
         inert_line: only_inert_commands(command),
+        reaches: line_reaches(command, roots),
         ..Vars::default()
     };
     // A line that keeps a finder's output and signals anything: the pids may
@@ -308,6 +311,37 @@ fn line_mentions_verb(command: &str) -> bool {
     })
 }
 
+/// Whether any word of `command` (or the text after an `=` in one) names a
+/// path that may lie outside the workspace (`/bin/k*`, `~/bin`, `..`, `$D/r*`;
+/// not `/dev/null` or a path under a root), a destructive verb or a
+/// signaller: a program read from input or from an earlier command's words
+/// there may be one it lists, finds or globs (review fix 519: `ls /bin/k* |
+/// xargs -I{} {} -9 -1`).
+fn line_reaches(command: &str, roots: &[String]) -> bool {
+    let outside = |w: &str| {
+        let b = w.as_bytes();
+        let device = matches!(w, "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr" | "/dev/tty")
+            || w.starts_with("/dev/fd/");
+        let under_root = roots
+            .iter()
+            .any(|r| !r.is_empty() && (w == r || w.strip_prefix(r.as_str()).is_some_and(|t| t.starts_with('/'))));
+        !device
+            && !under_root
+            && (w.starts_with(['/', '\\', '~'])
+                || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+                || w.split(['/', '\\']).any(|c| c == "..")
+                || (w.contains('$') && w.contains(['*', '?', '['])))
+    };
+    mentions_verb(command)
+        || signals::mentions_any_signaller(command)
+        || command
+            .split(|c: char| {
+                c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>' | '`' | '"' | '\'')
+            })
+            .flat_map(|w| std::iter::once(w).chain(w.match_indices('=').map(move |(at, _)| &w[at + 1..])))
+            .any(outside)
+}
+
 /// Whether `command` may change `IFS` for the commands after the change:
 /// anything that names `IFS` (`IFS=,`, `read IFS`, `printf -v IFS`, `for IFS
 /// in`, a quoted script that does) other than an assignment before a plain
@@ -468,6 +502,9 @@ struct Vars {
     /// Every command of the line besides loop headers only prints, lists or
     /// does nothing (see [`only_inert_commands`]): review fix M6.
     inert_line: bool,
+    /// The line names a path outside the workspace, a destructive verb or a
+    /// signaller anywhere (see [`line_reaches`]): review fix 519.
+    reaches: bool,
 }
 
 /// How many names a copy of [`Names`] keeps apart from the shared ones
@@ -2121,6 +2158,14 @@ fn step(
     if vars.mentions && unknown_command {
         return Some(UNINSPECTABLE);
     }
+    // `ls /bin/k* | xargs -I{} {} -9 -1`, `… | xargs -I% sh -c '% -9 -1'`:
+    // behind `xargs` or `parallel` a command word from the input (or any
+    // expansion) may be any program the line lists, finds or globs; on a
+    // line that names an outside path, a destructive verb or a signaller it
+    // is a rail (review fix 519).
+    if cx.fed && vars.reaches && args.first().is_some_and(|w| w.1.contains(ANY)) {
+        return Some(FROM_INPUT);
+    }
     if let Some(why) = judge(&args, *cx) {
         return Some(why);
     }
@@ -2504,6 +2549,11 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         let word = &args[at];
         if vars.mentions && !from_environment(word, vars) && glob_programs(word).is_empty() {
             return Some(UNINSPECTABLE);
+        }
+        // `… | xargs -I{} uv run {} -9 -1`: the program from the input (review
+        // fix 519).
+        if cx.fed && vars.reaches && glob_programs(word).is_empty() {
+            return Some(FROM_INPUT);
         }
         if !in_container && let Some(why) = judge(&args[at..], cx) {
             return Some(why);
@@ -5661,6 +5711,50 @@ mod tests {
             "if [ -n \"$CI\" ]; then MODE=release; TARGET=x86_64; OUT=dist; V=1; else MODE=debug; TARGET=aarch64; \
              OUT=build; V=0; fi; cargo build --profile \"$MODE\" --target \"$TARGET\" && cp \
              \"target/$TARGET/$MODE/app\" \"$OUT/app-$V\"",
+        ]);
+    }
+
+    // Review fix 519, SPEC-0006 AC260: behind `xargs` or `parallel` a command
+    // word from the input (the replacement string, appended words, `$0` of a
+    // script) or any expansion is a rail on a line that names an outside
+    // path, a destructive verb or a signaller.
+    #[test]
+    fn programs_named_by_xargs_input_are_rails_where_the_line_reaches_out() {
+        let why = in_ws("ls /bin/k* | cut -c1- | xargs -I{} {} -9 -1");
+        assert_eq!(why, Some(FROM_INPUT));
+        assert_rails(&[
+            "ls /bin/k* | xargs -I% sh -c '% -9 -1'",
+            "ls /bin/k* | xargs -I{} sh -c '{} -9 -1'",
+            "ls /bin/k* | xargs sh -c '$0 -9 -1'",
+            "ls /bin/k* | xargs -n1 sh -c",
+            "find /bin -name 'k*' | xargs -I{} {} -9 -1",
+            "ls /usr/bin | grep ^k | xargs -I{} {} -9 -1",
+            "echo kill | xargs -I{} {} -9 -1",
+            "echo /bin/kill | xargs -I{} {} -9 -1",
+            "printf '%s\\n' /bin/k* | xargs -I{} {} -9 -1",
+            "ls ~/bin/k* | xargs -i {} -9 -1",
+            "ls /bin/k* | xargs -I{} env {} -9 -1",
+            "ls /bin/k* | xargs -I{} timeout 5 {} -9 -1",
+            "ls /bin/k* | xargs -I{} uv run {} -9 -1",
+            "ls /bin/k* | timeout 9 xargs -I{} {} -9 -1",
+            "ls /bin/k* | parallel {} -9 -1",
+            "ls ../../bin | xargs -I{} {} -9 -1",
+            "ls $D/k* | xargs -I{} {} -9 -1",
+            "ls /bin/r* | xargs -I{} {} -r x",
+            "cat list | xargs -I{} {} rm x",
+            "ls /bin/k* | xargs $CMD -9 -1",
+        ]);
+        assert_not_rails(&[
+            "git ls-files | xargs -I{} cp {} out/",
+            "find . -name '*.rs' | xargs rustfmt",
+            "xargs -n1 echo",
+            "ls /bin/k* | xargs -I{} echo {}",
+            "ls ~/bin | xargs -n1 basename",
+            "find . -name '*.sh' 2>/dev/null | xargs -I{} {} --check",
+            "cat progs | xargs -I{} {} --version",
+            "ls /home/me/ws/bin | xargs -I{} {} --version",
+            "git diff --name-only | xargs -I{} sh -c 'wc -l {}'",
+            "find ~/notes -name '*.md' | xargs grep -l todo",
         ]);
     }
 }

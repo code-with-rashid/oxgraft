@@ -1383,3 +1383,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   denies writes to that path as well as to the link (fail closed), so what
   the name protects is not writable through it; bubblewrap refuses such a
   link outright (AC252).
+- **AC260** (GRAFT-0042, GRAFT-0195, review fix, iteration 519) Behind
+  `xargs` or `parallel` a command word read from the input (the `-I`
+  replacement string, appended words, `$0` of an `sh -c` script) or any
+  expansion is a program only known when it runs: on a line that also
+  names a path that may lie outside the workspace (`/bin/k*`, `~/bin`,
+  `..`, `$D/k*`; not `/dev/null`), a destructive verb or a signaller, it is
+  a rail (`ls /bin/k* | cut -c1- | xargs -I{} {} -9 -1`). A literal program
+  (`git ls-files | xargs -I{} cp {} out/`, `find . -name '*.rs' | xargs
+  rustfmt`, `xargs -n1 echo`) and a program from a workspace list (`cat
+  progs | xargs -I{} {} --version`) stay allowed.

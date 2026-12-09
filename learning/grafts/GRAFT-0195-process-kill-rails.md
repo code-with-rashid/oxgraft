@@ -279,3 +279,14 @@ verdict went from rail to allowed; 108 went the other way, all deep-nesting
 reproducers or pathological fuzz (`$($($(…`, `{{{{…`, repeated `@(a|b)`),
 no panics, none slow (SPEC-0006 AC256). Test:
 `nesting_past_the_limit_is_a_rail`.
+
+Review fix (iteration 519, gap noted by reviews 508 and 513): behind
+`xargs` the program can come from the input (`ls /bin/k* | cut -c1- |
+xargs -I{} {} -9 -1`, `xargs -I% sh -c '% -9 -1'`), so no signaller was
+ever named and the line was allowed. A command word from xargs/parallel
+input (or any expansion there) is now a rail when the line names a path
+that may lie outside the workspace, a destructive verb or a signaller
+anywhere; literal programs and workspace lists stay allowed (SPEC-0006
+AC260). Corpus (54 140 commands): 0 rail-to-allowed, 27 allowed-to-rail
+(4 reproducers, the rest random fuzz with `xargs` before an expansion).
+Test: `programs_named_by_xargs_input_are_rails_where_the_line_reaches_out`.
