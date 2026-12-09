@@ -154,13 +154,15 @@ against a planted repository:
 
 - **Oxgraft's own git commands** (the session-start `git status`, `/diff`,
   `/commit`, `--rubric`, worktrees) run with the repository's hooks,
-  fsmonitor, pager, filter and diff drivers and signing programs switched
-  off, never look inside submodules (whose own config those switches don't
+  fsmonitor, pager, filter and diff drivers (whatever their names) and
+  signing programs switched off, never look inside submodules (whose own config those switches don't
   reach), and ignore `GIT_DIR` / `GIT_WORK_TREE` from your environment. A
   repository whose config sets `core.worktree` somewhere other than its own
   directory is refused: Oxgraft prints `refusing to run git here: … core.worktree …`
-  and skips its git features there. `/commit` only stages files inside the
-  workspace, even when the workspace is a subdirectory of its repository.
+  and skips its git features there, as it does when reading the repository's
+  config takes over 10 s (an include of a pipe). `/commit` only stages files
+  inside the workspace, even when the workspace is a subdirectory of its
+  repository.
 - **Your own hooks and MCP servers** start outside the repository, with no
   `PATH` entry inside it, and an MCP server's program is never taken from it
   (see [configuration](configuration.md)).
@@ -171,9 +173,14 @@ against a planted repository:
   files, `.mcp.json`, `.oxgraft/config.toml`) must be regular files: a named
   pipe or device is skipped with a warning (a pipe `config.toml` is an
   error) instead of hanging, and at most 1 MiB of an instruction file is read.
-- **Saved session text** (titles, ids, labels) is printed with control
-  characters escaped, so a planted title can't send escape sequences to
-  your terminal.
+  The same goes for saved session files (skipped with a warning) and for
+  `.gitignore` / `.gitattributes` files: one that is a pipe switches
+  checkpoints off for the run, with a warning, and `grep` and `glob` leave
+  its directory out.
+- **Saved session text** (titles, ids, labels) and other repository text
+  Oxgraft prints (config values in warnings, custom command and subagent
+  descriptions, file names) is printed with control characters escaped, so
+  a planted file can't send escape sequences to your terminal.
 
 ## The OS sandbox
 
