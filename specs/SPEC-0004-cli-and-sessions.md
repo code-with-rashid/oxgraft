@@ -258,3 +258,10 @@ otherwise an error explaining how to choose one.
   `config.toml` is an error naming it, and session start never hangs. At
   most 1 MiB of each instruction file is read (the rest is cut with a
   notice), 64 KiB of a nested one, and a config file over 1 MiB is an error.
+- **AC56** (review fix, iteration 586) Repository-sourced text shown on the
+  terminal is escaped (control, bidi and invisible characters as `\x1b`,
+  `\u{202e}`): every `oxgraft: warning:` line (config values echoed by
+  "ignoring …", skipped skill and instruction files), the error Oxgraft exits
+  with, `/help` rows for custom commands, `/agents` rows, `oxgraft config`,
+  `oxgraft doctor` and `oxgraft worktree list` errors. Line breaks in a
+  message are kept.

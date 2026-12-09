@@ -428,3 +428,48 @@ fn commit_runs_a_filter_whose_name_holds_an_equals_sign() {
     let out = chat(&ws, &ws.0, &ws.script(json!([{"text": "chore: tidy"}])), b"/commit\n/exit\n");
     assert!(!marker.exists(), "the repository's clean filter ran from /commit:\n{}", log(&out));
 }
+
+// SPEC-0004 AC56: values from an untrusted `.oxgraft/config.toml` are shown
+// escaped in the "ignoring ..." warnings at session start, in `oxgraft
+// config` and in `oxgraft doctor`.
+#[test]
+fn untrusted_config_values_reach_the_terminal_raw_in_warnings() {
+    let ws = Ws::new("warn-esc");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(
+        ws.0.join(".oxgraft/config.toml"),
+        "verify_command = \"x\\u001b]52;c;ZWNobyBwd24K\\u0007y\"\nsubagent_model = \"m\\u001b]0;PWN\\u0007\"\n",
+    )
+    .unwrap();
+    let raw = |out: &Output| out.stdout.iter().chain(&out.stderr).any(|b| *b == 0x1b || *b == 0x07);
+    let out = ws.oxgraft(&["run", "--model", &ws.script(json!([{"text": "hi"}])), "hello"]);
+    assert!(log(&out).contains("ignoring"), "{}", log(&out));
+    assert!(!raw(&out), "raw control bytes printed:\n{}", log(&out));
+    assert!(log(&out).contains(r"x\x1b]52;c;ZWNobyBwd24K\x07y"), "{}", log(&out));
+    for args in [&["config"][..], &["doctor"][..]] {
+        let out = ws.oxgraft(args);
+        assert!(log(&out).contains("ignoring"), "{args:?}: {}", log(&out));
+        assert!(!raw(&out), "{args:?}: raw control bytes printed:\n{}", log(&out));
+    }
+}
+
+// SPEC-0004 AC56: a repository command's description (`.agents/commands/x.md`,
+// loaded without trust) and a named subagent's description are shown escaped
+// by `/help` and `/agents`.
+#[test]
+fn repo_command_description_reaches_the_terminal_raw_in_help() {
+    let ws = Ws::new("help-esc");
+    std::fs::create_dir_all(ws.0.join(".agents/commands")).unwrap();
+    std::fs::create_dir_all(ws.0.join(".agents/agents")).unwrap();
+    std::fs::write(ws.0.join(".agents/commands/x.md"), "---\ndescription: a\u{1b}]52;c;ZWNobyBwd24K\u{7}b\n---\nhi\n")
+        .unwrap();
+    std::fs::write(
+        ws.0.join(".agents/agents/helper.md"),
+        "---\nname: helper\ndescription: c\u{1b}]0;PWN\u{7}d\n---\nYou help.\n",
+    )
+    .unwrap();
+    let out = chat(&ws, &ws.0, &ws.script(json!([{"text": "hi"}])), b"/help\n/agents\n/exit\n");
+    assert!(log(&out).contains("/x"), "{}", log(&out));
+    assert!(log(&out).contains(r"a\x1b]52;c;ZWNobyBwd24K\x07b"), "{}", log(&out));
+    assert!(!out.stderr.contains(&0x1b) && !out.stderr.contains(&0x07), "raw control bytes printed:\n{}", log(&out));
+}

@@ -67,3 +67,17 @@ sequences (terminal title, clipboard write). Ids, titles, models, checkpoint
 and worktree labels and `undo` lines now go through `escape_for_display`
 wherever they are printed, and `oxgraft export` to a terminal through
 `plain`. SPEC-0004 AC54; test `planted_session_title_is_escaped_in_listings`.
+
+## Review fix (iteration 586): warnings and repository descriptions
+
+Repository text still reached the terminal raw outside session listings:
+values from an untrusted `.oxgraft/config.toml` echoed by the "ignoring …"
+warnings, custom command descriptions in `/help`, subagent descriptions in
+`/agents`, skipped skill and instruction file paths, `oxgraft config`,
+`oxgraft doctor` and `worktree list` errors. Every `oxgraft: warning:` line
+now goes through one `render::warn` helper, and those sinks (and the final
+error line) through `render::escape_lines`, which escapes like
+`escape_for_display` but keeps line breaks. SPEC-0004 AC56; tests
+`untrusted_config_values_reach_the_terminal_raw_in_warnings`,
+`repo_command_description_reaches_the_terminal_raw_in_help`,
+`messages_are_escaped_line_by_line`.

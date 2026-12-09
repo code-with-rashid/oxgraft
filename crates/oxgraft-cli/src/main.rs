@@ -356,7 +356,7 @@ fn worktree_command(common: &Common, action: WorktreeAction) -> CliResult {
                             if c.record.label.is_empty() { String::new() } else { format!(" {}", e(&c.record.label)) };
                         println!("{} ({}){label}: {}", e(&c.record.id), e(&c.record.created), c.summary());
                     }
-                    Err((id, e)) => println!("{id}: {e}"),
+                    Err((id, e)) => println!("{}: {}", render::escape_for_display(&id), render::escape_lines(&e)),
                 }
             }
             Ok(0)
@@ -604,7 +604,7 @@ fn stop_on_termination() {
                 }
             });
         }
-        Err(e) => eprintln!("oxgraft: warning: cannot handle SIGTERM/SIGHUP: {e}"),
+        Err(e) => render::warn(format_args!("cannot handle SIGTERM/SIGHUP: {e}")),
     }
 }
 
@@ -623,7 +623,7 @@ fn main() -> ExitCode {
     match dispatch(cli) {
         Ok(code) => ExitCode::from(code),
         Err((code, message)) => {
-            eprintln!("oxgraft: {message}");
+            eprintln!("oxgraft: {}", render::escape_lines(&message));
             ExitCode::from(code)
         }
     }
@@ -793,7 +793,7 @@ fn dispatch(cli: Cli) -> CliResult {
             };
             let cfg = config::resolve(&ws, &flags).map_err(usage)?;
             for line in describe_config(&ws, &cfg) {
-                println!("{line}");
+                println!("{}", render::escape_lines(&line));
             }
             Ok(0)
         }
@@ -837,7 +837,7 @@ fn dispatch(cli: Cli) -> CliResult {
             let (removed, problems) =
                 Session::prune_in(&ws, keep, dry_run, scratch.as_ref()).map_err(|e| (EXIT_ERROR, e.to_string()))?;
             for p in problems {
-                eprintln!("oxgraft: warning: {p}");
+                render::warn(p);
             }
             let verb = if dry_run { "would delete" } else { "deleted" };
             println!("{verb} {} session(s), keeping the newest {keep}", removed.len());
@@ -1013,7 +1013,7 @@ impl FallbackQueue {
         )
         .map_err(|e| e.message)?;
         for warning in warnings {
-            eprintln!("oxgraft: warning: {warning}");
+            render::warn(warning);
         }
         Ok(chain)
     }
@@ -1084,7 +1084,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     )
     .map_err(usage)?;
     for warning in &cfg.warnings {
-        eprintln!("oxgraft: warning: {warning}");
+        render::warn(warning);
     }
     let model_spec = cfg.model.clone().ok_or_else(|| {
         usage(
@@ -1151,7 +1151,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
                 config.scratchpad_notify = Some(scratch_notify(confines_writes(toolkit.sandbox.as_ref())));
             }
             // Fail closed: nowhere outside the workspace to put it.
-            None => eprintln!("oxgraft: warning: scratchpad is off: no user data directory (set OXGRAFT_DATA_DIR)"),
+            None => render::warn(format_args!("scratchpad is off: no user data directory (set OXGRAFT_DATA_DIR)")),
         }
     }
     config.writing_subagents = cfg.writing_subagents;
@@ -1167,14 +1167,14 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     if cfg.writing_subagents
         && let Some(why) = oxgraft_core::worktree::sandbox_refusal(toolkit.sandbox.as_ref(), &ws)
     {
-        eprintln!("oxgraft: warning: writing subagents are refused in this run: {why}");
+        render::warn(format_args!("writing subagents are refused in this run: {why}"));
     }
     config.recall = cfg.recall;
     if cfg.memory {
         match oxgraft_core::memory::Memory::for_workspace(&ws, cfg.memory_global) {
             Ok(memory) => config.memory = Some(memory),
             // Fail closed: no store we can trust, no memory.
-            Err(e) => eprintln!("oxgraft: warning: memory is off: {e}"),
+            Err(e) => render::warn(format_args!("memory is off: {e}")),
         }
     }
     let (program, args) = oxgraft_tools::shell_program();
@@ -1189,11 +1189,11 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     let (mut tools, skills, skipped_skills) = oxgraft_tools::for_workspace(&ws);
     // GRAFT-0194: name the skill files that were not loaded (pipes, oversized frontmatter, …).
     for s in &skipped_skills {
-        eprintln!("oxgraft: warning: skill skipped: {}: {}", s.path.display(), s.reason);
+        render::warn(format_args!("skill skipped: {}: {}", s.path.display(), s.reason));
     }
     // SPEC-0004 AC55: an instruction file that is a FIFO or device is skipped, not read.
     for w in oxgraft_core::prompt::skipped_instruction_files(&ws) {
-        eprintln!("oxgraft: warning: {w}");
+        render::warn(w);
     }
     // GRAFT-0172: line-number edits need `read` to issue snapshot tags and
     // `edit` to know which lines the model was shown; the seam carries neither.
@@ -1216,17 +1216,15 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     }
     for (name, server) in &cfg.mcp_servers {
         match oxgraft_tools::mcp::connect(name, server, &ws, start_in.as_deref()) {
-            Ok(found) => oxgraft_tools::mcp::register(&mut tools, found)
-                .into_iter()
-                .for_each(|w| eprintln!("oxgraft: warning: {w}")),
+            Ok(found) => oxgraft_tools::mcp::register(&mut tools, found).into_iter().for_each(render::warn),
             // One broken server must not stop the session (stability over completeness).
-            Err(e) => eprintln!("oxgraft: warning: {e}"),
+            Err(e) => render::warn(e),
         }
     }
     // GRAFT-0165: `diagnostics`, only for file types a user-configured language server handles.
     let (lsp, warnings) = oxgraft_tools::lsp::register_shared(&mut tools, &cfg.lsp_servers, &ws);
     for w in warnings {
-        eprintln!("oxgraft: warning: {w}");
+        render::warn(w);
     }
     // GRAFT-0175: errors from the same servers after `edit`/`write`. Wrapped last,
     // so it also wraps the hashline wrappers and appends after their output.
@@ -1254,7 +1252,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
                 );
                 diagnostics_gate = Some(gate);
             }
-            None => eprintln!("oxgraft: warning: diagnostics_after_edit is on but no `[lsp_servers]` are configured"),
+            None => render::warn(format_args!("diagnostics_after_edit is on but no `[lsp_servers]` are configured")),
         }
     }
     // GRAFT-0199: name allowlist entries no tool answers to (a typo would
@@ -1262,7 +1260,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     if let Some(list) = &toolkit.profile.tools {
         let known: Vec<String> = tools.iter().map(|t| t.spec(toolkit.edit_format.as_ref()).name).collect();
         for name in list.iter().filter(|n| !known.contains(n) && !CORE_TOOLS.contains(&n.as_str())) {
-            eprintln!("oxgraft: warning: profile `{}` lists unknown tool `{name}`", toolkit.profile.name);
+            render::warn(format_args!("profile `{}` lists unknown tool `{name}`", toolkit.profile.name));
         }
     }
     // The skills list describes the `skill` tool: left out when it isn't offered.
@@ -1410,11 +1408,11 @@ fn resumed_common(common: &Common, resume: Option<&str>, fork: Option<&str>) -> 
     };
     let (r, widened) = restrict::merge(&stored, &flag_restrictions(common));
     if !widened.is_empty() {
-        eprintln!(
-            "oxgraft: warning: session {} was started with stricter settings; widened by this command: {}",
+        render::warn(format_args!(
+            "session {} was started with stricter settings; widened by this command: {}",
             source.id,
             widened.join("; ")
-        );
+        ));
     }
     let mut common = common.clone();
     common.mode = if r.plan { None } else { r.mode };
@@ -1470,7 +1468,7 @@ fn adopt_workspace(session: &mut Session, ws: &Path) {
 /// `recall` finds what the inherited summary points to (GRAFT-0169).
 fn inherit_archive(session: &Session) {
     if let Err(e) = oxgraft_core::archive::inherit(session) {
-        eprintln!("oxgraft: warning: could not copy the archived history of the forked session: {e}");
+        render::warn(format_args!("could not copy the archived history of the forked session: {e}"));
     }
 }
 
@@ -1549,7 +1547,7 @@ fn run(
     session.ephemeral = output.ephemeral;
     // A planted `.oxgraft` or `.oxgraft/sessions` symlink: run, but save nothing (SPEC-0004 AC53).
     if let Some(warning) = session.check_storage() {
-        eprintln!("oxgraft: warning: {warning}");
+        render::warn(warning);
     }
     inherit_archive(&session);
     session.restrictions = flag_restrictions(common);
@@ -1585,7 +1583,7 @@ fn run(
             let _ = std::io::stdout().flush();
         } else if output.quiet {
             if let Event::Warning { message } = e {
-                eprintln!("oxgraft: warning: {message}");
+                render::warn(message);
             }
         } else {
             renderer.event(e);
@@ -2187,7 +2185,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
     let mut session = open_session(&s, resume, fork)?;
     // A planted `.oxgraft` or `.oxgraft/sessions` symlink: chat, but save nothing (SPEC-0004 AC53).
     if let Some(warning) = session.check_storage() {
-        eprintln!("oxgraft: warning: {warning}");
+        render::warn(warning);
     }
     inherit_archive(&session);
     // One process per session (GRAFT-0126); swapped on /resume and /clear.
@@ -2561,10 +2559,10 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                 session = Session::new(&current_spec, &s.toolkit.profile.name, &s.ws);
                 session.restrictions = restrictions.clone();
                 if let Some(warning) = session.check_storage() {
-                    eprintln!("oxgraft: warning: {warning}");
+                    render::warn(warning);
                 }
                 _lock = session.lock().unwrap_or_else(|e| {
-                    eprintln!("oxgraft: warning: {e}");
+                    render::warn(e);
                     None
                 });
                 mode_told = mode.clone();
@@ -2582,7 +2580,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                 }
                 for t in types {
                     let tools = if t.tools.is_empty() { "all read-only tools".to_string() } else { t.tools.join(", ") };
-                    eprintln!("{:<16} {} [{tools}]", t.name, t.description);
+                    eprintln!("{}", render::escape_lines(&format!("{:<16} {} [{tools}]", t.name, t.description)));
                 }
                 continue;
             }
@@ -2596,7 +2594,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                      /exit      quit\nCtrl-C interrupts a running task; press it twice to quit."
                 );
                 for c in commands::discover(&s.ws) {
-                    eprintln!("/{:<10} {}", c.name, c.description);
+                    eprintln!("{}", render::escape_lines(&format!("/{:<10} {}", c.name, c.description)));
                 }
                 continue;
             }
@@ -2986,7 +2984,7 @@ fn doctor(common: &Common, live: bool) -> CliResult {
         if !ok {
             problems += 1;
         }
-        println!("{} {what:<14} {detail}", if ok { "ok  " } else { "FAIL" });
+        println!("{} {what:<14} {}", if ok { "ok  " } else { "FAIL" }, render::escape_lines(&detail));
     };
     println!("oxgraft {} · workspace {}", env!("CARGO_PKG_VERSION"), ws.display());
     let flags = config::Flags {
@@ -3002,7 +3000,7 @@ fn doctor(common: &Common, live: bool) -> CliResult {
             let sources = if c.sources.is_empty() { "defaults only".to_string() } else { c.sources.join(", ") };
             line(true, "config", sources);
             for w in &c.warnings {
-                println!("warn {:<14} {w}", "config");
+                println!("warn {:<14} {}", "config", render::escape_lines(w));
             }
             Some(c)
         }
@@ -3134,10 +3132,14 @@ fn doctor(common: &Common, live: bool) -> CliResult {
     line(true, "skills", format!("{} found", skills.len()));
     // GRAFT-0194: each skill file that was not loaded, with why.
     for s in &skipped {
-        println!("warn {:<14} skipped {}: {}", "skills", s.path.display(), s.reason);
+        println!(
+            "warn {:<14} {}",
+            "skills",
+            render::escape_lines(&format!("skipped {}: {}", s.path.display(), s.reason))
+        );
     }
     for (path, reason) in commands::skipped(&ws) {
-        println!("warn {:<14} skipped {}: {reason}", "commands", path.display());
+        println!("warn {:<14} {}", "commands", render::escape_lines(&format!("skipped {}: {reason}", path.display())));
     }
     if let Some(cfg) = &cfg {
         line(
@@ -3162,7 +3164,11 @@ fn doctor(common: &Common, live: bool) -> CliResult {
         }
         line(true, "agents", text);
         for (path, reason) in agents::skipped(&ws, cfg.trusted) {
-            println!("warn {:<14} skipped {}: {reason}", "agents", path.display());
+            println!(
+                "warn {:<14} {}",
+                "agents",
+                render::escape_lines(&format!("skipped {}: {reason}", path.display()))
+            );
         }
         match mode_rules(&cfg.approval_mode) {
             Ok(_) => line(true, "approvals", format!("mode `{}` (risky commands always ask)", cfg.approval_mode)),

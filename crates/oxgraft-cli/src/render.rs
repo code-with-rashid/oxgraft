@@ -96,6 +96,20 @@ pub fn escape_for_display(text: &str) -> String {
     out
 }
 
+/// [`escape_for_display`] line by line: line breaks are kept, every other
+/// control character is escaped. For messages that may carry
+/// repository-sourced text (paths, config values, descriptions) and may span
+/// lines (review fix, SPEC-0004 AC56).
+pub fn escape_lines(text: &str) -> String {
+    text.split('\n').map(|l| escape_for_display(l.strip_suffix('\r').unwrap_or(l))).collect::<Vec<_>>().join("\n")
+}
+
+/// Print `oxgraft: warning: <message>` on stderr, escaped with
+/// [`escape_lines`]: a warning can echo repository text (SPEC-0004 AC56).
+pub fn warn(message: impl std::fmt::Display) {
+    eprintln!("oxgraft: warning: {}", escape_lines(&message.to_string()));
+}
+
 fn one_line(s: &str, max: usize) -> String {
     let cleaned = escape_for_display(&plain(s).replace('\t', " "));
     let line = cleaned.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
@@ -398,6 +412,16 @@ pub fn strategies(json: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::failure_hint;
+
+    // SPEC-0004 AC56: multi-line messages keep their line breaks; every other
+    // control character, a lone carriage return included, is escaped.
+    #[test]
+    fn messages_are_escaped_line_by_line() {
+        use super::escape_lines as e;
+        assert_eq!(e("one\ntwo"), "one\ntwo");
+        assert_eq!(e("a\u{1b}]52;c;x\u{7}b\r\nc\rd"), "a\\x1b]52;c;x\\x07b\nc\\x0dd");
+        assert_eq!(e(""), "");
+    }
 
     // GRAFT-0130
     #[test]
