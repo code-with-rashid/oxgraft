@@ -14,7 +14,7 @@ flowchart TB
     subgraph percall["For every tool call"]
         guard["Loop guard · pre_tool hooks · read-before-edit"]
         rules["<b>Rules</b>: deny wins, else last match<br/>(built-ins → mode → your config → flags)"]
-        rails["<b>Risk rails</b>: pipe-to-shell, rm -rf,<br/>raw disk, mkfs, sudo,<br/>curl/wget/nc → always ask"]
+        rails["<b>Risk rails</b>: pipe-to-shell, rm -rf, deletes outside<br/>the workspace, raw disk, sudo, kill, git config,<br/>curl/wget/nc → always ask"]
         protected["<b>Protected paths</b>: .git, CI, agent config → always ask"]
         human["<b>You</b>: y / n / always / edit the command / say what to do instead"]
     end
@@ -60,7 +60,7 @@ flowchart TD
     askq -- "e: edited command" --> hook
 ```
 
-Two things to notice:
+Three things to notice:
 
 - **A deny always wins.** No mode, flag or "always" answer turns a deny into
   an allow. The built-in deny is reading or writing `*.env` and `.env.*`
@@ -82,8 +82,17 @@ Two things to notice:
   characters (bidi controls, zero-width characters, terminal escapes), which
   could make it run differently from how it reads. Shell fetches skip
   `web_fetch`'s guards (no cloud-metadata or link-local hosts, "always" per
-  host), so the model is pointed to `web_fetch` for reading URLs. Under
-  `--yes` these are declined.
+  host), so the model is pointed to `web_fetch` for reading URLs. Commands
+  are also judged by what they target: deleting, truncating or overwriting
+  files outside the workspace (`~`, `/`, `..`, a path only known when it
+  runs), a recursive delete or `chmod -R` of the whole workspace or a broad
+  glob, `git clean -x`, signalling processes other than the command's own
+  (`kill -9 -1`, `pkill`, a process group), writing git config or hooks
+  (`git config alias.x '!…'`, `> .git/hooks/pre-commit`), and commands whose
+  program or script can't be read before they run (`$(echo kill) -9 -1`,
+  `base64 -d | sh`, scripts nested too deep to inspect). Under `--yes` these are
+  declined. The rails are a question layer for mistakes, not a complete
+  parser of the shell: for untrusted work, use the OS sandbox below.
 
 ## Approval modes
 
@@ -132,6 +141,10 @@ but ignores everything that could run code or change what you agreed to:
 | `verify_command`, `instructions`, `subagent_model` | ignored | used |
 | `finish_checklist` file (`true` needs no trust) | built-in list used | used |
 | named subagents in `.agents/agents/` | ignored | used |
+| `sandbox_network`, `sandbox_expansion`, `writing_subagents`, `scratchpad`, `memory`, `diagnostics_after_edit`, `[provider] fallback` | ignored | used |
+| `checkpoints = false`, `context_window`, `compact_at`, `price` | ignored | used |
+| `max_turns`, `max_tokens`, `max_session_tokens` | may only lower yours | used |
+| saved sessions in `.oxgraft/sessions/` | resume keeps only what narrows | used |
 | `trusted_workspaces` | always ignored | always ignored |
 
 Oxgraft prints one line per ignored setting, so nothing is silently dropped.
@@ -160,9 +173,13 @@ against a planted repository:
   repository whose config sets `core.worktree` somewhere other than its own
   directory is refused: Oxgraft prints `refusing to run git here: … core.worktree …`
   and skips its git features there, as it does when reading the repository's
-  config takes over 10 s (an include of a pipe). `/commit` only stages files
+  config takes over 10 s (an include of a pipe) or when it names a driver
+  that git can't be told to switch off (an `=` in its name before git 2.31). `/commit` only stages files
   inside the workspace, even when the workspace is a subdirectory of its
   repository.
+- **File tools** resolve every symlink on a path, including one whose target
+  doesn't exist yet: reading or writing through a link that leads outside the
+  workspace is refused and nothing is created there.
 - **Your own hooks and MCP servers** start outside the repository, with no
   `PATH` entry inside it, and an MCP server's program is never taken from it
   (see [configuration](configuration.md)).

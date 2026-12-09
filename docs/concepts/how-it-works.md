@@ -63,7 +63,8 @@ sequenceDiagram
    reading them.
 4. **Turns.** Each turn is one model request. Replies stream as they are
    written. Provider errors are retried with backoff (6 attempts, honouring
-   `retry-after`).
+   `retry-after`), including a stream cut off mid-reply; a stream that
+   stalls is retried once.
 5. **Tool calls** pass through the [safety pipeline](safety.md) one by one.
    A call that names an unknown tool or has broken JSON is sent back to the
    model privately (up to twice) instead of polluting the history.

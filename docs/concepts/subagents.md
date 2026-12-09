@@ -103,7 +103,8 @@ sequenceDiagram
   its diff holds only its own work. It is refused, and nothing runs, outside a
   git repository, before the first commit, or when your changes can't be
   copied faithfully (an untracked symlink, over 2,000 untracked files or
-  64 MiB).
+  64 MiB). When your workspace is a subdirectory of the repository, the
+  subagent works in that same subdirectory of its worktree.
 - **What it may do:** `read`, `ls`, `glob`, `grep`, `map`, `skill`, `edit`,
   `write`, `bash` (foreground only), within its agent file's `tools` if it
   has one. It can't start subagents, use MCP or custom tools, or save memory
@@ -126,6 +127,11 @@ oxgraft worktree list            # kept worktrees and what changed in each
 oxgraft worktree apply ID        # apply its diff to your workspace (checked first: all or nothing), then remove it
 oxgraft worktree discard ID      # remove it and its branch
 ```
+
+`apply` also refuses, applying nothing and keeping the worktree and its
+branch, when the subagent changed files outside your workspace (elsewhere in
+the repository, from a subdirectory workspace); it names those paths, so you
+can merge the branch with git from the repository root or discard it.
 
 If `apply` reports that the changes don't apply cleanly (you changed the same
 lines since), nothing is changed and the worktree stays: review its last

@@ -41,8 +41,13 @@ checkpoints of session 20261129-145822-6eab (restore with: oxgraft restore N --s
 Where they live: `OXGRAFT_DATA_DIR`, else `~/.local/share/oxgraft`
 (Linux), `~/Library/Application Support/oxgraft` (macOS) or
 `%LOCALAPPDATA%\oxgraft` (Windows), under `checkpoints/`. Ignored files
-(per `.gitignore`) are not captured or touched. Turn checkpoints off with
-`checkpoints = false`; `run --ephemeral` takes none.
+(per `.gitignore`) are not captured or touched. Files inside a nested git
+repository (a vendored clone, a `git init` in a subfolder) are captured like
+any others; its `.git` is left alone. Files are stored byte for byte: the
+repository's `.gitattributes` (line endings, filters) don't change what
+`restore` writes back. Turn checkpoints off with `checkpoints = false` in
+your user config or a trusted workspace's (an untrusted repository can't);
+`run --ephemeral` takes none.
 
 ## Restore or undo?
 
@@ -56,7 +61,9 @@ Where they live: `OXGRAFT_DATA_DIR`, else `~/.local/share/oxgraft`
 | In chat | `/checkpoints`, `/restore N` | `/undo` |
 
 Use `restore` by default. `undo` exists for machines without git and for
-sessions recorded with checkpoints off.
+sessions recorded with checkpoints off. It checks every record first and
+refuses the whole undo, changing nothing, if the session was saved for
+another workspace or a record leads outside this one.
 
 Neither can undo effects **outside** the workspace: a pushed commit, an API
 call, a database migration. That is what approvals are for.
@@ -97,7 +104,10 @@ A resumed or forked session keeps the restrictions it was started with:
 (chat `/resume` too). New flags add to them: deny rules are combined and the
 stricter mode wins. To loosen them, say so on the resume command (for example
 `--mode suggest` to carry out a plan); Oxgraft prints a warning naming what
-was widened.
+was widened. In an [untrusted](safety.md#trusted-workspaces) workspace,
+where a session file may have been planted, only saved restrictions that
+narrow are kept (deny rules, plan mode, a mode no wider than you would get
+now); the rest is ignored with a notice.
 
 ## Long sessions: compaction
 

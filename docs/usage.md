@@ -182,7 +182,9 @@ In chat: `"""` starts and ends a multi-line message; `!command` (run it yourself
 press it again to quit. While the model thinks, a terminal shows one live line on stderr
 (`thinking… 12s · Ctrl-C to interrupt`), erased before any output or approval prompt; it never
 appears when output is piped or with `--json`, `TERM=dumb` hides it, `NO_COLOR` makes it plain,
-and `thinking_indicator = false` turns it off.
+and `thinking_indicator = false` turns it off. With messages piped into
+chat, each line is a message and actions that need approval are declined
+unless you pass `--yes` (see [Headless runs](headless.md)).
 
 Exit codes: `0` done, `1` provider or internal failure, `2` usage/config error,
 `3` stopped by a guard (max turns, token budget, refusal, interrupt).
@@ -294,7 +296,7 @@ stale_results_stop = 12        # trial, off by default: after 8 tool results in 
 finish_checklist = false       # trial: true, or a checklist file (<= 4 KiB); once per message, a run that changed files is asked to check its work before finishing (see "How Oxgraft works")
 stream = true                  # show replies as they are written (OXGRAFT_STREAM=0 to turn off)
                                  # a stalled stream is retried once; OXGRAFT_STREAM_MAX_SECS (default 1800) caps a stream's total time
-checkpoints = true             # snapshot the workspace after changing turns (private git repo in your data dir; OXGRAFT_DATA_DIR overrides)
+checkpoints = true             # snapshot the workspace after changing turns (private git repo in your data dir; OXGRAFT_DATA_DIR overrides); an untrusted workspace can't turn it off
 pin_system_prompt = false      # trial: keep a session's system prompt byte-stable (prompt cache); AGENTS.md edits arrive as a diff with your next message
 defer_mcp_tools = false        # trial: MCP tool schemas stay out of requests until the model finds them with `tool_search` (saves context with big MCP servers)
 defer_mcp_tools_eager_bytes = 8192  # trial: with defer_mcp_tools, a catalog of at most 10 MCP tools and this many schema bytes is sent whole (no `tool_search`) until the catalog outgrows that (then it defers for the rest of the session); 0 always defers
@@ -327,7 +329,7 @@ fallback = []                  # trial: models to try in order when the configur
 event = "post_tool"            # pre_tool | post_tool | session_start | session_end | user_prompt | stop
 tools = ["edit", "write"]      # empty = all tools
 command = "cargo fmt --all"    # exit 2 = feedback (post_tool, stop) or block (pre_tool, user_prompt);
-                               # user_prompt stdout is added to the task; a pre_tool hook can
+                               # session_start / user_prompt stdout is added to the task; a pre_tool hook can
                                # also ask you to approve the call (see "Hooks")
 
 [mcp_servers.github]
@@ -348,6 +350,11 @@ A stdio MCP server starts with a clean environment: only `HOME`, `LOGNAME`,
 from your environment, then the variables named in `env_vars`, then `env`. Your
 provider API keys are never passed on unless you list them.
 
+A stdio server's output lines that aren't valid UTF-8 are skipped; if the
+server stops answering altogether (it exits or closes its output), its tool
+calls fail at once rather than waiting for a timeout. Replies from an HTTP
+server, including server-sent events, are read up to 64 MiB.
+
 A project `.mcp.json` (`{"mcpServers": {...}}`, the Claude Code format) is read
 only for trusted workspaces. The same goes for a workspace's `model`,
 `profile`, `verify_command`, hooks, rules and its own `profiles/*.toml`: a
@@ -362,10 +369,15 @@ A hook runs a command at a point in the session, in the workspace (in an
 untrusted workspace, your own hooks start in your home directory instead; see
 [configuration](concepts/configuration.md)), with `OXGRAFT_WORKSPACE`,
 `OXGRAFT_HOOK_EVENT`, `OXGRAFT_TOOL` and `OXGRAFT_TOOL_INPUT` (the call as
-JSON) set; `post_tool` hooks also get `OXGRAFT_TOOL_OUTPUT`. A value over
-64 KiB (16 KiB on Windows) is cut, and then `OXGRAFT_TOOL_INPUT_FILE` (or
-`OXGRAFT_TOOL_OUTPUT_FILE`) names a temporary file with the whole text: a hook
-that checks content should read the file when it is set. A `pre_tool` hook
+JSON) set; `post_tool` hooks also get `OXGRAFT_TOOL_OUTPUT`. `session_start`
+and `user_prompt` hooks get your message in `OXGRAFT_PROMPT` instead of
+`OXGRAFT_TOOL_INPUT`, and `stop` hooks the final answer in
+`OXGRAFT_FINAL_MESSAGE`. A value over 64 KiB (16 KiB on Windows) is cut, and
+then the same name with `_FILE` added (`OXGRAFT_TOOL_INPUT_FILE`,
+`OXGRAFT_TOOL_OUTPUT_FILE`, `OXGRAFT_PROMPT_FILE`,
+`OXGRAFT_FINAL_MESSAGE_FILE`) names a temporary file with the whole text,
+removed when the hook ends: a hook that checks content should read the file
+when it is set. A `pre_tool` hook
 decides whether a call goes ahead:
 
 | The hook… | The call |
@@ -553,7 +565,10 @@ justification = "certificates are secret; ask the user"   # shown to the model
 If an example fails, Oxgraft refuses to start and names the rule, so a typo
 can't silently disable a deny. Some shell commands are asked about every time,
 whatever the rules or an earlier "always" answer: downloads piped into a
-shell, forced recursive deletes, raw disk writes, `mkfs` and `sudo`.
+shell, forced recursive deletes, deletes outside the workspace, raw disk
+writes, `mkfs`, `sudo`, network fetchers, signals to other processes, git
+config and hook writes, and commands that can't be inspected (the full list
+is in [Safety model](concepts/safety.md)).
 Workspace rules apply only to trusted workspaces.
 
 Commands the model runs never see environment variables that look like
@@ -603,7 +618,8 @@ Oxgraft reads `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and
 directory. Existing setups for other harnesses work unchanged. Personal,
 git-ignored notes go in `AGENTS.local.md` or `CLAUDE.local.md`; they are read
 after the shared files. Instruction files that are symlinks to somewhere outside
-the workspace are skipped.
+the workspace, or that are not regular files (a named pipe), are skipped, and
+at most 1 MiB of each is read.
 
 Named subagents: put `<name>.md` in `.agents/agents/` or `.claude/agents/`
 (front matter `description` and optional `tools`, body = instructions). The
@@ -671,6 +687,12 @@ strategy and the harness it was learned from.
 | `ci` | search_replace | none (approve all) | inside an outer container |
 | `baseline` | whole_file | none | the floor every graft is measured against |
 | `minimal` | search_replace | none | evaluation floor for prompt and tools: a short descriptive system prompt, only `bash` (and `bash_output`), turn meter on; approvals as in `default` |
+
+In the formats that find text (`edit`'s `old_string`, SEARCH/REPLACE
+blocks, `apply_patch` hunks), the old text must match exactly one place in
+the file. Overlapping repeats count as separate places (`aa` in `aaa` is two),
+so such an edit is refused as ambiguous (`ambiguous_match`) and the model is
+asked for more context; `replace_all` replaces every non-overlapping match.
 
 A profile can also pin session settings, for evaluations (GRAFT-0199):
 `tools = ["bash"]` offers the model only the tools named (others are neither

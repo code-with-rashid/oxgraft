@@ -38,7 +38,8 @@ are ignored (with a one-line notice each):
 
 `model` · `profile` · `approval_mode` · `rules` · `hooks` · `tools` · `mcp_servers` ·
 `.mcp.json` · `verify_command` · `instructions` · `subagent_model` ·
-`sandbox_network` · `sandbox_expansion` · a `finish_checklist` file · `profiles/*.toml` · named subagents ·
+`sandbox_network` · `sandbox_expansion` · `writing_subagents` · `scratchpad` · `memory` ·
+`diagnostics_after_edit` · `[provider] fallback` · a `finish_checklist` file · `profiles/*.toml` · named subagents ·
 `checkpoints = false` (only your user config or a trusted workspace can turn checkpoints off) ·
 `context_window` · `compact_at` · `price`.
 
@@ -50,8 +51,9 @@ Saved sessions (`.oxgraft/sessions/`) are workspace content too: in an
 untrusted workspace, `--resume` and `--fork` ignore a saved approval mode
 wider than the one you would get now, a saved profile other than the
 configured one, and saved `--allow-tool` rules (deny rules and plan mode
-still apply). `oxgraft undo` refuses a session whose records name anything
-outside the workspace.
+still apply). `oxgraft undo` checks the whole session first and refuses all
+of it if the session was saved for another workspace or any record names a
+path or backup outside it.
 
 ```toml
 # ~/.config/oxgraft/config.toml (user config)
@@ -91,6 +93,8 @@ is to run the project's own checks, which run the project's code.
 | Hooks or MCP servers from the repo don't run | the workspace isn't trusted |
 | Your own hook or MCP server can't find a file in the repo | in an untrusted workspace it starts in your home directory; use `$OXGRAFT_WORKSPACE` (hooks), or trust the workspace |
 | `verify_command = "auto"` does nothing | `auto` works only in trusted workspaces |
+| ``ignoring `max_turns` in …: workspace not trusted, and it may only lower the user's value`` | an untrusted workspace can tighten budgets, not raise them |
+| `checkpoints = false` in the repo, yet checkpoints are taken | only your user config or a trusted workspace can turn them off |
 
 ## A typical setup
 

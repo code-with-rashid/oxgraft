@@ -15,6 +15,11 @@ as `--mode auto-edit`. Even with `--yes`, risky shell commands (pipe-to-shell,
 `rm -rf`, `sudo`, raw disk writes …) are declined with a note to the model;
 add `--yes-risky` only in a disposable sandbox.
 
+The same holds for `oxgraft chat` (or plain `oxgraft`) with messages piped
+into it: each line is a message, never an answer to a prompt, so `ask`
+actions are declined unless you pass `--yes`, and a notice at the start says
+so.
+
 ## The event stream
 
 ```mermaid
