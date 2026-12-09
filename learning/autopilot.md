@@ -168,7 +168,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-core4 findings (589–594)
 - [x] Regression review of today's non-rails fixes (report review-regress: 2 high — no session in or above $HOME with user hooks/MCP; user MCP servers and hooks silently re-rooted at $HOME —, 3 medium — old submodule checkpoints unrestorable, nested-repo rehash every turn, `/commit` of a submodule bump —, 1 low)
 - [x] Fix review-regress 1, 2, 5, 6 (607–612)
-- [ ] Fix review-regress 3, 4 (checkpoints; after the review-grafts206 fixes land)
+- [x] Fix review-regress 3, 4 (checkpoints; after the review-grafts206 fixes land)
 - [x] Adversarial review of the GRAFT-0206–0209 trials (report review-grafts206: 1 high — `restore --only-agent` loses a renamed file —, 4 medium — rename conflicts missed, whitespace-ambiguous edit falls through to the typographic tier, user edits during a turn attributed to the agent, apply_patch rewrites context lines —, 5 low)
 - [x] Fix review-grafts206 findings (599–606)
 - [x] Capability-gap research: proposed GRAFT-0206 (edit already-applied hint, opencode), 0207 (typographic punctuation edit match, codex), 0208 (restore only agent-changed paths, opencode), 0209 (compaction file lists, pi)
@@ -485,3 +485,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-10 00:20: regression review: 6 regressions from today's fixes; the worst re-roots user MCP servers at $HOME (a filesystem server given `.` now sees the home directory). Fixing: private empty start dir, notice, opt-in `cwd = "workspace"`.
 - 2026-12-10 00:50: review-regress fixes (607–612): user hooks/MCP servers in untrusted workspaces start in a private empty dir (never $HOME), relative-path MCP args refused, `cwd = "workspace"` opt-in; `/commit` sees submodule bumps; session save/load share a 256 MiB limit. Watch: approval timing test `many_assignments_are_judged_in_linear_time` flaked twice under load.
 - 2026-12-10 01:20: review-grafts206 fixes (599–606): renames tracked in checkpoint diffs, `pre-turn N` snapshots so only tool-time changes count as the agent's (older sessions' turns are conflicts until --force), whitespace ambiguity stops the typographic tier, apply_patch keeps context lines, already-applied note only near the closest match, file-list escaping and caps.
+- 2026-12-10 01:50: review-regress 3–4 fixes (613–614): old gitlink checkpoints restore every other path and name the submodule dirs as NOT restored (`--only-agent` counts them as conflicts); nested-repo stat cache cuts an unchanged 16k-file snapshot from 1.14 s to 0.15 s. Regression queue empty.
