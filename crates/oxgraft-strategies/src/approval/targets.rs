@@ -179,7 +179,11 @@ fn captures_pids(command: &str) -> bool {
         let end = part.as_ptr() as usize - flat.as_ptr() as usize + part.len();
         let next = parts.get(k + 1).map_or(flat.len(), |p| p.as_ptr() as usize - flat.as_ptr() as usize);
         let piped = Sep::of(&flat[end..next]).pipe;
-        signals::finds_pids(part) && (piped || part.contains('>'))
+        // In a script read from a quoted argument the groups were flattened:
+        // `$(pgrep x)` is `$;pgrep x;`, so a finder after a part that ends
+        // in `$`, `<` or `>` is a substitution (review fix 418).
+        let substituted = k.checked_sub(1).is_some_and(|j| parts[j].trim_end().ends_with(['$', '<', '>']));
+        signals::finds_pids(part) && (piped || substituted || part.contains('>'))
     })
 }
 
@@ -614,6 +618,12 @@ fn under_root<'v>(value: &'v str, pattern: &'v str, roots: &[String]) -> Option<
 fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option<&'static str> {
     if depth > 5 {
         return mentions_verb(command).then_some(UNINSPECTABLE);
+    }
+    // A script run by `sh -c`, `eval`, `timeout` … is a line of its own: a
+    // finder piped or captured there feeds its `kill` (`sh -c 'pgrep node |
+    // xargs kill'`); on the outer line its `|` was quoted (review fix 418).
+    if depth > 0 {
+        vars.finds = vars.finds || captures_pids(command);
     }
     // Command and process substitutions start new commands: each is walked on
     // its own and stands for a word only known when it runs in the outer one

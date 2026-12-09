@@ -936,3 +936,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`p=$(pgrep x); kill $p`, `pgrep x > pids; kill $(cat pids)`). A finder
   that only prints (`lsof -i :3000; kill $(cat server.pid)`) feeds no
   `kill`.
+- **AC204** (review fix 418, amends AC203) A script run by a shell, `eval`
+  or a wrapper (`sh -c`, `timeout 5 sh -c`, `watch`, `setsid`) is a line of
+  its own: a finder piped or captured there feeds its `kill`.
+  `sh -c 'pgrep node | xargs kill -9'`, `eval 'pgrep node | xargs kill'`,
+  `sh -c 'kill $(pgrep node)'` and
+  `xargs -0 sh -c 'kill $(lsof -t -i:3000)'` are rails;
+  `sh -c 'lsof -i :3000; kill $(cat server.pid)'` is not.

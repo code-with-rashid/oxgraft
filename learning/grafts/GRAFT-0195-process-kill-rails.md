@@ -152,3 +152,12 @@ A finder anywhere on the line made `kill` of any substitution a rail, so
 now only when the finder's output goes somewhere: a substitution, a pipe or
 a file (`p=$(pgrep x); kill $p`, `pgrep x > pids; kill $(cat pids)` still
 ask) (SPEC-0006 AC203). Test: `finders_that_only_print_feed_no_kill`.
+
+## Review fix (iteration 418)
+
+Whether a finder's output feeds a `kill` was read once, from the outer
+line, where the `|` of a quoted script is not a pipe: `sh -c 'pgrep node |
+xargs kill -9'`, `eval 'pgrep node | xargs kill'` and
+`sh -c 'kill $(pgrep node)'` were allowed. Each script a shell, `eval` or a
+wrapper runs is now read as a line of its own (SPEC-0006 AC204). Test:
+`finders_that_feed_kill_in_nested_scripts_ask`.

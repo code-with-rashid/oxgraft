@@ -173,7 +173,9 @@ fn kill(rest: &[(String, String)], fed: bool, finds: bool) -> bool {
         let numeric = !bare.is_empty() && bare.chars().all(|c| c.is_ascii_digit());
         let group = t.starts_with('-') || matches!(bare.trim_start_matches('0'), "" | "1");
         let shell = matches!(bare, "$$" | "${$}" | "$PPID" | "${PPID}" | "$BASHPID" | "${BASHPID}");
-        let found = t.contains("${OXGRAFT_SUBST") && finds;
+        // A lone `$` is what a substitution in a quoted script left (review
+        // fix 418: `sh -c 'kill $(pgrep x)'`).
+        let found = (t.contains("${OXGRAFT_SUBST") || t.ends_with('$')) && finds;
         (group && numeric) || shell || found
     };
 
@@ -422,6 +424,31 @@ mod tests {
             "kill $(pgrep -f server)",
         ] {
             assert!(signals(cmd), "{cmd} should be a rail");
+        }
+    }
+
+    // Review fix 418, SPEC-0006 AC204: a script run by a shell, `eval` or a
+    // wrapper is a line of its own; a finder piped or captured there feeds
+    // its `kill`.
+    #[test]
+    fn finders_that_feed_kill_in_nested_scripts_ask() {
+        for cmd in [
+            "sh -c 'pgrep node | xargs kill -9'",
+            "bash -c \"pgrep x | xargs kill\"",
+            "eval 'pgrep node | xargs kill'",
+            "timeout 5 sh -c 'pgrep -f server | xargs kill'",
+            "bash -c \"ps aux | grep node | awk '{print \\$2}' | xargs kill -9\"",
+            "sh -c 'kill $(pgrep node)'",
+            "xargs -0 sh -c 'kill $(lsof -t -i:3000)'",
+            "watch -n 5 'pgrep node | xargs kill'",
+            "setsid sh -c 'kill `pidof node`'",
+        ] {
+            assert!(signals(cmd), "{cmd} should be a rail");
+        }
+        for cmd in
+            ["sh -c 'lsof -i :3000; kill $(cat server.pid)'", "bash -c 'sleep 5 & kill $!'", "sh -c 'pgrep -f server'"]
+        {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }
     }
 }
