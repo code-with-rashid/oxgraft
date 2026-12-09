@@ -161,3 +161,14 @@ xargs kill -9'`, `eval 'pgrep node | xargs kill'` and
 `sh -c 'kill $(pgrep node)'` were allowed. Each script a shell, `eval` or a
 wrapper runs is now read as a line of its own (SPEC-0006 AC204). Test:
 `finders_that_feed_kill_in_nested_scripts_ask`.
+
+## Review fix (iteration 419)
+
+Behind an unknown runner a signaller counted only after the runner's
+options or a run verb and at most one word, so a wrapper or an option value
+in between hid it: `uv run timeout 5 pkill node`,
+`docker exec -u 0 app pkill node`, `nix develop -c pkill node` were
+allowed. It now counts wherever it follows, failing closed, unless the
+runner's first word is a subcommand that takes names (`test`, `install` …)
+or the program a run verb starts takes names (SPEC-0006 AC205). Test:
+`signallers_behind_runner_wrappers_and_options_ask`.

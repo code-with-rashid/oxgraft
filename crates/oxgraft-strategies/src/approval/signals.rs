@@ -451,4 +451,40 @@ mod tests {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }
     }
+
+    // Review fix 419, SPEC-0006 AC205: behind an unknown runner a signaller
+    // counts wherever it is, unless the runner's subcommand takes names
+    // (`test`, `install` …) or the program a run verb starts does.
+    #[test]
+    fn signallers_behind_runner_wrappers_and_options_ask() {
+        for cmd in [
+            "uv run timeout 5 pkill node",
+            "npx timeout 5 killall cargo",
+            "poetry run nice -n 10 pkill -f server",
+            "nix develop -c pkill node",
+            "uv run env FOO=1 kill $PPID",
+            "uv run xargs -a pids.txt kill -9 -1",
+            "docker compose exec -u root web pkill node",
+            "docker exec -u 0 app pkill node",
+            "kubectl exec -n prod pod -- pkill node",
+            "pgrep node | uv run xargs kill",
+            "runner test exec app pkill node",
+            "runner $'\\x72m' then docker exec c pkill node",
+        ] {
+            assert!(signals(cmd), "{cmd} should be a rail");
+        }
+        for cmd in [
+            "uv run pytest -k pkill",
+            "npm install killall",
+            "go test -run killall ./...",
+            "cargo build --bin pkill",
+            "yarn add pkill",
+            "make killall",
+            "cargo test skill",
+            "vim skill",
+            "command -v pkill",
+        ] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+    }
 }

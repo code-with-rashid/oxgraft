@@ -845,18 +845,55 @@ const NOT_SIGNAL_RUNNERS: &[&str] = &[
     "task", "brew", "apt", "apt-get", "dnf", "yum", "pacman", "pip", "pip3",
 ];
 
-/// Whether the words `between` an unknown runner's name and a signaller
-/// (`pkill`, `killall` …) are only the runner's own options, or end with a
-/// run verb (`run`, `exec`, `x`, `dlx`) followed by options and at most one
-/// word (a container, image or script): `fakeroot pkill x`, `uv run pkill x`,
-/// `npm exec -- killall node`, `docker compose exec web pkill node`. Not
-/// `cargo test killall`, `npm test -- pkill`, `brew install pkill`
-/// (review fix 404).
+/// Subcommands that take names (tests, packages, targets) as arguments, not
+/// a program to run: `cargo test killall`, `npm test -- pkill`,
+/// `brew install pkill` (review fix 419).
+const NAMING_SUBCOMMANDS: &[&str] = &[
+    "test",
+    "t",
+    "bench",
+    "install",
+    "i",
+    "add",
+    "remove",
+    "uninstall",
+    "search",
+    "info",
+    "show",
+    "view",
+    "help",
+    "list",
+    "ls",
+    "outdated",
+    "update",
+    "upgrade",
+    "audit",
+    "why",
+    "doc",
+    "build",
+    "check",
+    "fmt",
+    "lint",
+    "clippy",
+];
+
+/// Whether an unknown runner may run a signaller (`pkill`, `killall` …) that
+/// follows the words `between`: always, unless the first of them that isn't
+/// an option is a subcommand that takes names (`cargo test killall`,
+/// `npm test -- pkill`, `brew install pkill`) and no run verb (`run`,
+/// `exec`, `x`, `dlx`) follows it, or the program a run verb starts is one
+/// whose words are names (`uv run pytest -k pkill`). Review fix 419: counting the words before it
+/// (review fix 404) missed `uv run timeout 5 pkill node`,
+/// `docker exec -u 0 app pkill node` and `nix develop -c pkill node`.
 fn runs_next(between: &[Word]) -> bool {
+    let first_word = |words: &[Word]| words.iter().find(|(v, _)| !v.starts_with('-')).map(|(v, _)| program(v));
     let verb = between.iter().rposition(|(v, _)| matches!(v.as_str(), "run" | "exec" | "x" | "dlx"));
-    let rest = verb.map_or(between, |at| &between[at + 1..]);
-    let words = rest.iter().filter(|(v, _)| !v.starts_with('-')).count();
-    words == 0 || (verb.is_some() && words == 1)
+    match verb {
+        // What the run verb starts decides (`npm test && npx exec pkill`
+        // is not a test name).
+        Some(at) => !first_word(&between[at + 1..]).is_some_and(|w| NOT_SIGNAL_RUNNERS.contains(&w.as_str())),
+        None => !first_word(between).is_some_and(|w| NAMING_SUBCOMMANDS.contains(&w.as_str())),
+    }
 }
 
 /// The recall fallback for a command [`unwrap`] doesn't know (review fix 389):
@@ -875,7 +912,10 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
     // What it signals is still judged: a container may share the host's pids.
     let in_container = matches!(name.as_str(), "docker" | "podman" | "nerdctl" | "kubectl" | "oc" | "lxc" | "incus")
         && args[1..].iter().any(|(v, _)| v == "exec");
+    // `pgrep x | uv run xargs kill`: words from stdin (review fix 419).
+    let mut fed = false;
     for k in 1..args.len() {
+        fed = fed || matches!(program(&args[k - 1].0).as_str(), "xargs" | "parallel");
         if !in_container
             && RECALLED.contains(&program(&args[k].0).as_str())
             && let Some(why) = judge(&args[k..], cx)
@@ -890,7 +930,7 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
             && signaller != "skill"
             && !NOT_SIGNAL_RUNNERS.contains(&name.as_str())
             && runs_next(&args[1..k])
-            && let Some(why) = signals::signal_risk(&args[k..], cx.fed, vars.finds)
+            && let Some(why) = signals::signal_risk(&args[k..], fed || cx.fed, vars.finds)
         {
             return Some(why);
         }

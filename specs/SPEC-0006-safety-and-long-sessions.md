@@ -943,3 +943,15 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `sh -c 'kill $(pgrep node)'` and
   `xargs -0 sh -c 'kill $(lsof -t -i:3000)'` are rails;
   `sh -c 'lsof -i :3000; kill $(cat server.pid)'` is not.
+- **AC205** (review fix 419, amends AC197) Behind a command this doesn't
+  know, a signaller counts wherever it follows, unless the first word after
+  the command that isn't an option is a subcommand that takes names (`test`,
+  `install`, `add`, `build` …) and no run verb (`run`, `exec`, `x`, `dlx`)
+  follows, or the program a run verb starts is an editor, test runner or
+  package manager (`uv run pytest -k pkill`); words
+  behind an `xargs` or `parallel` there come from stdin.
+  `uv run timeout 5 pkill node`, `npx timeout 5 killall cargo`,
+  `nix develop -c pkill node`, `docker exec -u 0 app pkill node`,
+  `kubectl exec -n prod pod -- pkill node` and
+  `pgrep node | uv run xargs kill` are rails; `npm install killall` and
+  `go test -run killall ./...` are not.
