@@ -119,7 +119,7 @@ pub(crate) mod testing {
     /// open, and until that child execs, running the script fails with
     /// "Text file busy" (ETXTBSY). Writing elsewhere and renaming doesn't
     /// help: the busy count belongs to the file, not its name.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")] // its only callers are Linux-only tests
     pub fn write_script(path: &std::path::Path, body: &str) {
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])

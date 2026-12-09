@@ -569,3 +569,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-09 23:14: Windows CI fix: hook_scan tests now ignore the `.exe/.com/.bat/.cmd` variants pinned for a program named by path (AC142 keeps its own test of them).
 - 2026-12-09 23:20: 774–775: strict mode refuses hooks that would run through PowerShell (scan and runner share one shell lookup); executed test scripts are written by a child `sh` so no forked sibling holds a write handle (ETXTBSY); renaming into place would not have helped.
 - 2026-12-09 23:21: Windows CI fix 2: `any_files` shares the helper that drops the exe variants.
+- 2026-12-09 23:21: macOS CI fix: the tools `write_script` test helper is Linux-only like its callers.
