@@ -2874,3 +2874,72 @@ fn a_pre_tool_hook_can_ask_for_approval() {
     assert!(!err.contains("[a]lways"), "no \"always\" for a hook's question: {err}");
     assert_eq!(ws.read("deployed.txt"), "deploy\n");
 }
+
+// SPEC-0003 AC120, AC125 via the CLI (GRAFT-0191): with `wrap_up_on_limit`, a
+// run stopped by `--max-turns` ends with the wrap-up answer (in `--json` after
+// a `wrap_up` event, and in `--output-last-message`), still exits 3 with the
+// limit as the reason, and `oxgraft config` shows the setting. Off by default.
+#[test]
+fn wrap_up_on_limit_answers_but_the_run_stays_stopped() {
+    let ws = Ws::new("wrap-up");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    let wrap = "Listed the files. Left: the edit itself. Nothing was verified.";
+    let script = || {
+        ws.script(json!([
+            {"tool_calls": [{"name": "ls", "input": {}}]},
+            {"text": wrap}
+        ]))
+    };
+    let wrap_ups = |out: &Output| {
+        events(out)
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::WrapUp { limit } => Some(limit),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let finished = |out: &Output| {
+        events(out).into_iter().find_map(|e| match e {
+            Event::SessionFinished { ok, reason, .. } => Some((ok, reason)),
+            _ => None,
+        })
+    };
+
+    // Off by default: no extra request, no answer.
+    let model = script();
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--max-turns", "1", "--model", &model, "look"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(wrap_ups(&out).is_empty());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(wrap));
+
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "wrap_up_on_limit = true\n").unwrap();
+    let model = script();
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--max-turns", "1", "--model", &model, "look"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(wrap_ups(&out), ["max_turns"]);
+    let all = events(&out);
+    let at = all.iter().position(|e| matches!(e, Event::WrapUp { .. })).unwrap();
+    assert!(matches!(&all[at + 1], Event::Message { text, .. } if text == wrap), "{:?}", &all[at..]);
+    assert_eq!(finished(&out), Some((false, Some("reached max turns (1)".to_string()))));
+
+    let file = ws.0.join("answer.txt");
+    let model = script();
+    let out = ws.oxgraft(&[
+        "run",
+        "-q",
+        "--yes",
+        "--max-turns",
+        "1",
+        "--output-last-message",
+        file.to_str().unwrap(),
+        "--model",
+        &model,
+        "look",
+    ]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), wrap);
+
+    let config = String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
+    assert!(config.lines().any(|l| l.starts_with("wrap_up_on_limit") && l.ends_with("true")), "{config}");
+}

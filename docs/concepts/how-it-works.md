@@ -120,6 +120,26 @@ submit (GRAFT-0179); it is off by default until an evaluation shows it helps.
 
 A stopped run exits with code `3`, so scripts can tell "gave up" from "failed".
 
+### Wrap-up when a limit stops the run (trial)
+
+With `wrap_up_on_limit = true`, a run stopped by `max_turns` or
+`max_session_tokens` gets one more request asking the model for a short
+wrap-up: what it finished, what is left, the state of the work (files
+half-edited, tests not run) and what it did not verify. That answer becomes
+the run's final message (and what `--output-last-message` saves); the run
+still exits `3` with the limit as its reason. No tool runs during the
+wrap-up: a reply that calls one, fails or is blank is dropped with a warning.
+
+To leave room for it, the token budget stops the run a turn earlier than it
+otherwise would: a turn starts only if the budget covers it and the wrap-up
+after it (each estimated from the last request's size plus the instruction).
+The wrap-up is skipped, with a warning, when the budget can't cover it
+anyway; it is never sent after Ctrl-C, to subagents (the parent model gets a
+stopped subagent's partial report and can act on it), or when a pre-finish
+checklist answer stands. It is a `wrap_up` event in `--json`, followed by the
+answer's `message`. The idea comes from DeepCode's budget wrap-up
+(GRAFT-0191); it is off by default until an evaluation shows it helps.
+
 ## How the code is organised
 
 ```mermaid

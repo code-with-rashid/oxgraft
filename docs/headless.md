@@ -61,6 +61,7 @@ sequenceDiagram
 | `instructions_updated` | `files`, `added`, `removed` | with `pin_system_prompt = true`: project instruction files (`AGENTS.md`, `CLAUDE.md`, …) changed since the model last saw them, so the user message about to be sent starts with a `<context_update>` diff instead of the system prompt being rebuilt; `added` / `removed` count changed lines |
 | `rubric_graded` | `round`, `passed`, `criteria` (`criterion`, `pass`, `reason` each), `error` | with `--rubric`: the grader's verdict each time the model tried to finish; `passed` only when every criterion passed. `error` is set (and `criteria` empty) when no valid verdict came back, which stops the run |
 | `finish_checklist` | `source` | with `finish_checklist` on: the model tried to finish after changing files and was sent the pre-finish checklist (once per user turn); `source` is `built_in` or `file` |
+| `wrap_up` | `limit` | with `wrap_up_on_limit` on: the turn limit or token budget stopped the run and the model is asked once, with no tool run, for a short wrap-up; `limit` is `max_turns` or `token_budget`. The next assistant `message`, if any, is the wrap-up; `session_finished` still has `ok: false` and the limit as `reason` |
 | `files_changed` | `files` | files the run changed, from its checkpoints |
 | `session_finished` | `ok`, `reason`, `turns`, `input_tokens`, `output_tokens`, `cached_input_tokens` (part of `input_tokens` read from the provider's prompt cache; omitted when 0) | always last |
 

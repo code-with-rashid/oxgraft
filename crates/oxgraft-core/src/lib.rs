@@ -24,6 +24,7 @@ pub mod session;
 mod tool_input;
 mod verify_gate;
 pub mod worktree;
+pub mod wrap_up;
 
 pub use agent::{Agent, AgentConfig, Answer, Approver, Fixed, Outcome, Status, SubagentType};
 pub use restrictions::Restrictions;

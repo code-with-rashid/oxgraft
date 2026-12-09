@@ -987,6 +987,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.todo_reminder = !common.plan;
     config.plan_mode = common.plan;
     config.finish_checklist = cfg.finish_checklist.clone();
+    config.wrap_up_on_limit = cfg.wrap_up_on_limit;
     config.checkpoints = cfg.checkpoints;
     config.pin_system_prompt = cfg.pin_system_prompt;
     config.defer_mcp_tools = cfg.defer_mcp_tools;
@@ -1529,6 +1530,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
                 (Some(_), None) => "built-in".to_string(),
             }
         ),
+        format!("{:<20} {}", "wrap_up_on_limit", cfg.wrap_up_on_limit),
         format!("{:<20} {}", "recall", cfg.recall),
         format!(
             "{:<20} {}",

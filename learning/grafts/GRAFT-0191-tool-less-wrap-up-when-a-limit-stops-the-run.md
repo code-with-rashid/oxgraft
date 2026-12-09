@@ -2,7 +2,7 @@
 id: GRAFT-0191
 title: When the token budget or turn limit stops a run, ask for one wrap-up answer without tools
 kind: adopt
-status: proposed
+status: trial
 seam: session
 donor: deepcode
 donor_version: "v2.4.0"
@@ -52,15 +52,61 @@ invents results.
 
 ## Implementation
 
-Not implemented. In core's stop path: if the run stops on the token budget or
-turn limit (not Ctrl-C, not an error) and at least one model turn happened,
-append the wrap-up instruction as a user message (history stays append-only),
-send one request with an empty tool list, emit its text as the final message
-and keep `Status::Stopped`. Reserve room for it: stop when the next request
-would exceed the budget (core already estimates the next request's context,
-see the Ctrl-C/budget check in `agent.rs`), so the wrap-up fits. Opt-out
-config flag; off in `baseline`. Interacts with the pre-finish checklist
-(GRAFT-0179, SPEC-0003 AC92): if that answer already stands, no wrap-up.
+Proposed plan (kept for the record): in core's stop path, on a token-budget
+or turn-limit stop (not Ctrl-C, not an error) after at least one model turn,
+append the wrap-up instruction, send one request with no tools, emit its text
+as the final message and keep `Status::Stopped`; reserve room for it in the
+budget; skip it when the pre-finish checklist answer stands (GRAFT-0179,
+SPEC-0003 AC92).
+
+Built (iteration 372, trial, opt-in):
+
+- `oxgraft-core/src/wrap_up.rs`: `Limit::{TokenBudget, MaxTurns}`, the
+  instruction text (written from DeepCode's documented behaviour, no prompt
+  text copied), `estimate` (the last request's input + output, the
+  checklist's estimate from iteration 332, plus the instruction's size),
+  `reserve` and `fits`. `AgentConfig.wrap_up_on_limit` (default `false`).
+- Agent loop (`agent.rs`): `stop()` now also gets which limit stopped the
+  run (`None` for Ctrl-C). After the checklist branch (a standing checklist
+  answer still ends the run done, no wrap-up), with the wrap-up on, at the
+  top level, not cancelled, after at least one request, and while the budget
+  covers `estimate`, it emits a `wrap_up` event (`limit`), sends one request
+  and, on a usable reply, appends the instruction and the reply to the
+  history and emits the reply as the final assistant `message`. The status
+  is unchanged (`reached max turns (N)` / `token budget exhausted (N
+  tokens)`, exit 3); the wrap-up does not count as a turn.
+- Budget reserve: with the wrap-up on, a turn starts only if
+  `used + 2 × estimate` fits the budget (the turn and the wrap-up after it;
+  the instruction's share of the turn's estimate is slack for the context's
+  growth). Before the first request there is no reserve. Off, the budget
+  check is unchanged.
+- No tools run: unlike DeepCode, the request still offers the last turn's
+  tools, because the Anthropic API rejects a history holding `tool_use`
+  blocks when no tools are defined, and keeping the tool list keeps the
+  prompt-cache prefix (as compaction's summary request does). The
+  instruction says not to call tools; a reply with a tool call, a failed
+  request or a blank reply is dropped with a `no wrap-up answer: …` warning,
+  nothing is added to the history, and the final text stays what it was
+  (DeepCode falls back to a fixed note; Oxgraft keeps the stop reason in
+  `session_finished` instead).
+- Not for subagents: a subagent stopped by a limit already returns its
+  partial report and the stop reason to the parent, which still has turns
+  to act; an extra request per stopped subagent would add cost without a
+  reader. Writing subagents have it switched off explicitly as well.
+- Protocol: new `wrap_up` event with `limit` (append-only; no field renamed
+  or removed, `PROTOCOL_VERSION` stays 1). Human renderer prints a line.
+- Config: `wrap_up_on_limit = true` in the user or workspace config (no
+  trust needed: it can only cost one request); shown by `oxgraft config`.
+  Not in any profile.
+
+SPEC-0003 AC120-AC126. Tests: core `the_wrap_up_needs_room_for_one_request`,
+`the_message_names_the_limit_and_asks_for_the_state`; agent_loop
+`wrap_up_answers_when_the_turn_limit_stops_the_run`,
+`wrap_up_is_off_by_default`, `wrap_up_never_runs_tools_and_falls_back_to_a_warning`,
+`wrap_up_is_never_sent_after_ctrl_c`, `wrap_up_keeps_room_in_the_token_budget`,
+`wrap_up_is_never_sent_to_subagents`,
+`wrap_up_leaves_a_standing_checklist_answer_alone`; e2e
+`wrap_up_on_limit_answers_but_the_run_stays_stopped`.
 
 ## Evaluation
 

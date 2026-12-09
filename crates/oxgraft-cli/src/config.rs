@@ -100,6 +100,10 @@ pub struct FileConfig {
     /// for the built-in list, or the path of a checklist file (at most 4 KiB).
     /// A workspace's path is used only when the workspace is trusted.
     pub finish_checklist: Option<ChecklistSetting>,
+    /// When the token budget or the turn limit stops a run, ask the model once,
+    /// with no tool run, for a short wrap-up answer; the run stays stopped
+    /// (GRAFT-0191, trial; default false).
+    pub wrap_up_on_limit: Option<bool>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -177,6 +181,8 @@ pub struct Config {
     pub finish_checklist: Option<oxgraft_core::finish_checklist::Checklist>,
     /// Where a checklist file came from, for `oxgraft config`.
     pub finish_checklist_file: Option<PathBuf>,
+    /// GRAFT-0191: a wrap-up answer when a limit stops the run.
+    pub wrap_up_on_limit: bool,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -263,6 +269,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         sandbox_expansion: false,
         finish_checklist: None,
         finish_checklist_file: None,
+        wrap_up_on_limit: false,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -659,6 +666,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                     (Some(list), Some(path))
                 }
             };
+            used = true;
+        }
+        if let Some(v) = layer.wrap_up_on_limit {
+            cfg.wrap_up_on_limit = v;
             used = true;
         }
         if let Some(v) = layer.bell {

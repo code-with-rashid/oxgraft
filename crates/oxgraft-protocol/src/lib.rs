@@ -156,6 +156,15 @@ pub enum Event {
         #[serde(default)]
         source: String,
     },
+    /// The token budget or the turn limit stopped the run and the model is
+    /// asked once, with no tool run, for a short wrap-up answer (GRAFT-0191,
+    /// `wrap_up_on_limit`). `limit` is `token_budget` or `max_turns`. The
+    /// next assistant `message`, if any, is the wrap-up; the run still ends
+    /// stopped (`session_finished` with `ok: false`).
+    WrapUp {
+        #[serde(default)]
+        limit: String,
+    },
     SessionFinished {
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,6 +272,7 @@ mod tests {
             },
             Event::RubricGraded { round: 2, passed: false, criteria: Vec::new(), error: Some("malformed".into()) },
             Event::FinishChecklist { source: "built_in".into() },
+            Event::WrapUp { limit: "max_turns".into() },
             Event::SessionFinished {
                 ok: true,
                 reason: None,

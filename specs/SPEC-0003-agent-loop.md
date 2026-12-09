@@ -2,7 +2,7 @@
 id: SPEC-0003
 title: Agent loop, approvals, stability guards
 status: implemented
-grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147, GRAFT-0160, GRAFT-0163, GRAFT-0179, GRAFT-0185]
+grafts: [GRAFT-0006, GRAFT-0007, GRAFT-0044, GRAFT-0054, GRAFT-0078, GRAFT-0080, GRAFT-0090, GRAFT-0106, GRAFT-0107, GRAFT-0144, GRAFT-0145, GRAFT-0147, GRAFT-0160, GRAFT-0163, GRAFT-0179, GRAFT-0185, GRAFT-0191]
 ---
 
 # SPEC-0003: Agent loop
@@ -430,3 +430,33 @@ trips. Every step is an event on the protocol stream.
 - **AC113** (GRAFT-0193, iteration 371) When a check has a `|` that is not
   part of `||` and its shell has no pipefail (AC112), a warning, given once per
   process, says the check is judged on a pipeline's last command alone.
+- **AC120** With `wrap_up_on_limit` on (GRAFT-0191, off by default), when
+  the turn limit or the token budget stops a top-level run, the model is
+  asked once more for a short wrap-up answer (what was finished, what is
+  left, the state of the work, what was not verified). The instruction is
+  appended as a user message and the reply after it (history stays
+  append-only). Off, a stopped run ends exactly as before.
+- **AC121** With the wrap-up on and `max_session_tokens` set, a turn starts
+  only while the budget covers it and the wrap-up after it, each estimated as
+  the last request's context (input + output, as for the checklist, AC91)
+  plus the instruction's size. Otherwise the run stops with the budget's
+  usual reason. Before the run's first request there is no reserve.
+- **AC122** The wrap-up is sent only when the budget covers it (what the run
+  used plus that estimate); otherwise a warning says so and the run stops
+  without it.
+- **AC123** It is never sent after Ctrl-C, whether Ctrl-C stopped the run or
+  was pressed during the turn the limit then stopped.
+- **AC124** No tool runs in the wrap-up. The request offers the tools the
+  last turn offered (providers reject a history with tool calls when no tools
+  are defined, and the prompt cache prefix stays the same) and says not to
+  call them; a reply that calls a tool, a failed request or a blank reply is
+  no wrap-up: a warning says why, nothing is added to the history, and the
+  run's final text stays what it was.
+- **AC125** The status stays the limit's stop (`session_finished` with
+  `ok: false` and the limit's reason; exit code 3), never done. A `wrap_up`
+  event (`limit`: `max_turns` or `token_budget`) precedes the request; the
+  wrap-up is then the run's final assistant `message` and final text (what
+  `--output-last-message` saves). The wrap-up does not count as a turn.
+- **AC126** Subagents never get a wrap-up (their partial report already goes
+  to the parent model, which still has turns to act on it), and none is sent
+  when a pre-finish checklist answer stands (AC92: the run is done with it).

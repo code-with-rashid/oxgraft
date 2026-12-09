@@ -4121,3 +4121,308 @@ fn finish_checklist_is_never_sent_to_subagents() {
     assert_eq!(checklists(&events), ["built_in"], "the parent's only");
     assert_eq!(provider.with_checklist.into_inner(), 1, "only the parent's answer after it");
 }
+
+/// The scripted model, except that a wrap-up request is answered with
+/// `answer` when set (wherever the run stopped), and counted.
+struct WrapUpModel {
+    inner: Mock,
+    answer: Option<&'static str>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl oxgraft_seams::Provider for WrapUpModel {
+    fn id(&self) -> &str {
+        "mock"
+    }
+
+    fn complete(
+        &self,
+        req: &oxgraft_seams::CompletionRequest,
+    ) -> Result<oxgraft_seams::Completion, oxgraft_seams::ProviderError> {
+        let wrap_up = req.messages.last().is_some_and(|m| m.text().contains("No more tool calls will run"));
+        if wrap_up {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        match self.answer {
+            Some(text) if wrap_up => {
+                let chars: usize = req.messages.iter().map(|m| serde_json::to_string(m).unwrap().len()).sum();
+                Ok(oxgraft_seams::Completion {
+                    content: vec![oxgraft_seams::Block::text(text)],
+                    stop: oxgraft_seams::StopReason::EndTurn,
+                    usage: oxgraft_seams::Usage {
+                        input_tokens: (chars / 4) as u64,
+                        output_tokens: (text.len() / 4 + 1) as u64,
+                        cached_input_tokens: 0,
+                    },
+                })
+            }
+            _ => self.inner.complete(req),
+        }
+    }
+}
+
+/// Run one task with the scripted `turns` and the wrap-up on (GRAFT-0191);
+/// `configure` adjusts the config; `interrupt` presses Ctrl-C at an event.
+fn run_wrap_up(
+    name: &str,
+    configure: &dyn Fn(&mut AgentConfig),
+    turns: serde_json::Value,
+    interrupt: &dyn Fn(&Event) -> bool,
+) -> (oxgraft_core::Outcome, Vec<Event>, Session) {
+    let (outcome, events, session, _) = run_wrap_up_with(name, configure, turns, interrupt, None, "add files");
+    (outcome, events, session)
+}
+
+/// [`run_wrap_up`], with a fixed wrap-up answer and the task's text; also
+/// returns how many wrap-up requests were sent.
+fn run_wrap_up_with(
+    name: &str,
+    configure: &dyn Fn(&mut AgentConfig),
+    turns: serde_json::Value,
+    interrupt: &dyn Fn(&Event) -> bool,
+    answer: Option<&'static str>,
+    task: &str,
+) -> (oxgraft_core::Outcome, Vec<Event>, Session, usize) {
+    let ws = Ws::new(name);
+    let script: Script = serde_json::from_value(json!({ "turns": turns })).unwrap();
+    let provider = WrapUpModel { inner: Mock::new(script), answer, asked: 0.into() };
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.wrap_up_on_limit = true;
+    configure(&mut config);
+    let cancel = config.cancel.clone();
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, task, &mut |e| {
+        if interrupt(e) {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        events.push(e.clone());
+    });
+    drop(agent);
+    (outcome, events, session, provider.asked.into_inner())
+}
+
+fn wrap_ups(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::WrapUp { limit } => Some(limit.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn writes(n: usize) -> Vec<serde_json::Value> {
+    (0..n)
+        .map(|i| json!({"tool_calls": [{"name": "write", "input": {"path": format!("f{i}.txt"), "content": "x\n"}}]}))
+        .collect()
+}
+
+const WRAP: &str = "Wrote f0.txt and f1.txt. Left: f2.txt. Tests not run.";
+
+// SPEC-0003 AC120, AC125 (GRAFT-0191): when the turn limit stops the run, one
+// more request asks for a wrap-up; its answer is the final text, marked by a
+// `wrap_up` event before it, and the run stays stopped at the limit. The
+// instruction and the answer are appended to the history.
+#[test]
+fn wrap_up_answers_when_the_turn_limit_stops_the_run() {
+    let mut turns = writes(2);
+    turns.push(json!({"text": WRAP}));
+    let (outcome, events, session) =
+        run_wrap_up("wrap-turns", &|c| c.max_turns = 2, serde_json::Value::Array(turns), &|_| false);
+    assert_eq!(outcome.status, Status::Stopped("reached max turns (2)".into()));
+    assert_eq!(outcome.turns, 2);
+    assert_eq!(outcome.final_text, WRAP);
+    assert_eq!(wrap_ups(&events), ["max_turns"]);
+    let at = events.iter().position(|e| matches!(e, Event::WrapUp { .. })).unwrap();
+    assert!(matches!(&events[at + 1], Event::Message { text, .. } if text == WRAP), "{:?}", &events[at..]);
+    assert!(matches!(events.last(), Some(Event::SessionFinished { ok: false, .. })));
+    let n = session.messages.len();
+    assert!(session.messages[n - 2].text().contains("reached max turns (2)"));
+    assert!(session.messages[n - 2].text().contains("Do not call tools"));
+    assert_eq!(session.messages[n - 1].text(), WRAP);
+}
+
+// SPEC-0003 AC120 (GRAFT-0191): off by default; the run stops as before.
+#[test]
+fn wrap_up_is_off_by_default() {
+    assert!(!AgentConfig::new("mock", PathBuf::from(".")).wrap_up_on_limit);
+    let mut turns = writes(2);
+    turns.push(json!({"text": WRAP}));
+    let (outcome, events, _) = run_wrap_up(
+        "wrap-off",
+        &|c| {
+            c.wrap_up_on_limit = false;
+            c.max_turns = 2;
+        },
+        serde_json::Value::Array(turns),
+        &|_| false,
+    );
+    assert_eq!(outcome.status, Status::Stopped("reached max turns (2)".into()));
+    assert!(wrap_ups(&events).is_empty());
+    assert_ne!(outcome.final_text, WRAP);
+}
+
+// SPEC-0003 AC124 (GRAFT-0191): a wrap-up reply that calls a tool runs
+// nothing and is not used; a failed or blank reply is no wrap-up either. Each
+// leaves a warning, the stopped status and no wrap-up messages in the history.
+#[test]
+fn wrap_up_never_runs_tools_and_falls_back_to_a_warning() {
+    let call = json!({"text": "Let me write more.",
+        "tool_calls": [{"name": "write", "input": {"path": "late.txt", "content": "x\n"}}]});
+    for (name, reply, why) in [
+        ("wrap-call", call, "called a tool"),
+        ("wrap-error", json!({"error": "auth"}), "error"),
+        ("wrap-blank", json!({"text": ""}), "empty"),
+    ] {
+        let turns = json!([writes(1)[0].clone(), reply]);
+        let (outcome, events, session) = run_wrap_up(name, &|c| c.max_turns = 1, turns, &|_| false);
+        assert_eq!(outcome.status, Status::Stopped("reached max turns (1)".into()), "{name}");
+        assert_eq!(wrap_ups(&events), ["max_turns"], "{name}");
+        let at = events.iter().position(|e| matches!(e, Event::WrapUp { .. })).unwrap();
+        assert!(
+            events[at..].iter().any(
+                |e| matches!(e, Event::Warning { message } if message.starts_with("no wrap-up answer") && message.contains(why))
+            ),
+            "{name}: {events:?}"
+        );
+        assert!(
+            !events[at..].iter().any(|e| matches!(e, Event::ToolCall { .. } | Event::ToolResult { .. })),
+            "{name}: nothing runs"
+        );
+        assert!(!session.messages.iter().any(|m| m.text().contains("Do not call tools")), "{name}");
+        assert!(session.messages.last().unwrap().tool_uses().is_empty(), "{name}");
+        assert!(!outcome.final_text.contains("Let me write more"), "{name}");
+    }
+}
+
+// SPEC-0003 AC123 (GRAFT-0191): never after Ctrl-C, whether Ctrl-C stopped the
+// run or was pressed during the last turn before the turn limit did.
+#[test]
+fn wrap_up_is_never_sent_after_ctrl_c() {
+    let first_result = |e: &Event| matches!(e, Event::ToolResult { .. });
+    let mut turns = writes(2);
+    turns.push(json!({"text": WRAP}));
+    let turns = serde_json::Value::Array(turns);
+    let (outcome, events, _) = run_wrap_up("wrap-ctrl-c", &|_| {}, turns.clone(), &first_result);
+    assert_eq!(outcome.status, Status::Stopped("interrupted by the user".into()));
+    assert!(wrap_ups(&events).is_empty());
+    let (outcome, events, _) = run_wrap_up("wrap-ctrl-c-last", &|c| c.max_turns = 1, turns, &first_result);
+    assert_eq!(outcome.status, Status::Stopped("reached max turns (1)".into()));
+    assert!(wrap_ups(&events).is_empty());
+    assert_ne!(outcome.final_text, WRAP);
+}
+
+// SPEC-0003 AC121, AC122 (GRAFT-0191): with the wrap-up on, the token budget
+// stops the run while the wrap-up still fits (one request of the last one's
+// size kept free), so it is sent and the run overruns the budget by less than
+// one request; the stop reason is the budget's. A budget too small for
+// another request gets no wrap-up and a warning.
+#[test]
+fn wrap_up_keeps_room_in_the_token_budget() {
+    let turns = serde_json::Value::Array(writes(8));
+    // A context of some size, so each turn adds little to it, as in real runs.
+    let task = format!("add files\n\n{}", "Some background on the task. ".repeat(300));
+    // What four turns use, as the budget.
+    let off = |c: &mut AgentConfig| c.wrap_up_on_limit = false;
+    let (probe, _, _, _) = run_wrap_up_with(
+        "wrap-budget-probe",
+        &|c| {
+            off(c);
+            c.max_turns = 4;
+        },
+        turns.clone(),
+        &|_| false,
+        None,
+        &task,
+    );
+    let budget = probe.usage.input_tokens + probe.usage.output_tokens;
+    let budget_on = |c: &mut AgentConfig| c.max_session_tokens = Some(budget);
+    let (plain, _, _, _) = run_wrap_up_with(
+        "wrap-budget-off",
+        &|c| {
+            off(c);
+            budget_on(c);
+        },
+        turns.clone(),
+        &|_| false,
+        None,
+        &task,
+    );
+    let (on, events, _, asked) =
+        run_wrap_up_with("wrap-budget", &budget_on, turns.clone(), &|_| false, Some(WRAP), &task);
+    assert_eq!(asked, 1, "budget {budget}: {events:?}");
+    let reason = format!("token budget exhausted ({budget} tokens)");
+    assert_eq!(plain.status, Status::Stopped(reason.clone()));
+    assert_eq!(on.status, Status::Stopped(reason));
+    assert_eq!(wrap_ups(&events), ["token_budget"]);
+    assert_eq!(on.final_text, WRAP);
+    assert!(on.turns < plain.turns, "the reserve stops the run earlier: {} vs {}", on.turns, plain.turns);
+    let used = on.usage.input_tokens + on.usage.output_tokens;
+    assert!(used <= budget, "used {used}, budget {budget}");
+
+    let (tiny, events, _, asked) =
+        run_wrap_up_with("wrap-budget-tiny", &|c| c.max_session_tokens = Some(1), turns, &|_| false, Some(WRAP), &task);
+    assert_eq!(asked, 0);
+    assert_eq!(tiny.status, Status::Stopped("token budget exhausted (1 tokens)".into()));
+    assert_eq!(tiny.turns, 1);
+    assert!(wrap_ups(&events).is_empty());
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Warning { message } if message.contains("can't cover another request")))
+    );
+}
+
+// SPEC-0003 AC126 (GRAFT-0191): subagents never get a wrap-up: a subagent
+// stopped by the turn limit reports "stopped early" to the parent without an
+// extra request, and the parent, stopped by the same limit, gets its own.
+#[test]
+fn wrap_up_is_never_sent_to_subagents() {
+    let turns = json!([
+        {"tool_calls": [{"name": "task", "input": {"description": "look", "prompt": "list files"}}]},
+        {"tool_calls": [{"name": "ls", "input": {}}]},
+        {"tool_calls": [{"name": "ls", "input": {"path": "."}}]},
+        {"tool_calls": [{"name": "ls", "input": {}}]},
+        {"text": WRAP}
+    ]);
+    let (outcome, events, _) = run_wrap_up("wrap-subagent", &|c| c.max_turns = 2, turns, &|_| false);
+    assert_eq!(outcome.status, Status::Stopped("reached max turns (2)".into()), "{events:?}");
+    let stopped_early = tool_results(&events).into_iter().find(|(_, o)| o.contains("stopped early"));
+    assert!(stopped_early.is_some_and(|(_, o)| o.contains("reached max turns (2)")), "{events:?}");
+    assert_eq!(wrap_ups(&events), ["max_turns"]);
+    assert_eq!(outcome.final_text, WRAP);
+}
+
+// SPEC-0003 AC120, AC92 (GRAFT-0191): when the pre-finish checklist's earlier
+// answer stands at the turn limit, the run is done with it and no wrap-up is
+// asked for.
+#[test]
+fn wrap_up_leaves_a_standing_checklist_answer_alone() {
+    let turns = json!([
+        writes(1)[0].clone(),
+        {"text": "Done."},
+        {"text": "", "stop": "max_tokens"},
+        {"text": "", "stop": "max_tokens"}
+    ]);
+    let (outcome, events, _, asked) = run_wrap_up_with(
+        "wrap-checklist",
+        &|c| {
+            checklist_on(c);
+            c.max_turns = 4;
+        },
+        turns,
+        &|_| false,
+        Some(WRAP),
+        "add files",
+    );
+    assert_eq!(checklists(&events), ["built_in"]);
+    assert_eq!(outcome.status, Status::Done, "{events:?}");
+    assert_eq!(outcome.final_text, "Done.");
+    assert_eq!(asked, 0);
+    assert!(wrap_ups(&events).is_empty());
+}

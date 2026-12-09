@@ -199,6 +199,10 @@ pub struct AgentConfig {
     /// Plan mode is on (GRAFT-0070; set by the CLI). The pre-finish checklist
     /// is not sent in plan mode.
     pub plan_mode: bool,
+    /// When the token budget or the turn limit stops a run, ask the model once
+    /// more, with no tool run, for a short wrap-up answer (GRAFT-0191, after
+    /// DeepCode). The run stays stopped. Off by default (trial).
+    pub wrap_up_on_limit: bool,
 }
 
 impl AgentConfig {
@@ -240,6 +244,7 @@ impl AgentConfig {
             sandbox_expansion: None,
             finish_checklist: None,
             plan_mode: false,
+            wrap_up_on_limit: false,
         }
     }
 
@@ -554,6 +559,19 @@ impl std::fmt::Debug for Agent<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Agent").field("config", &self.config).finish_non_exhaustive()
     }
+}
+
+/// What a run that is stopping carries to [`Agent::stop`]: the checklist
+/// answer that may stand (AC92) and what the wrap-up needs (GRAFT-0191).
+struct Stopped<'a> {
+    checklist_answer: &'a mut Option<String>,
+    /// The limit that stopped the run; `None` for Ctrl-C.
+    limit: Option<crate::wrap_up::Limit>,
+    last_context: u64,
+    tools: &'a [ToolSpec],
+    system: &'a str,
+    /// `wrap_up_on_limit` is on and this is the top-level run, not a subagent.
+    wrap_up: bool,
 }
 
 struct RunState {
@@ -1080,6 +1098,7 @@ impl<'a> Agent<'a> {
         config.defer_mcp_tools = false;
         config.todo_reminder = false;
         config.finish_checklist = None;
+        config.wrap_up_on_limit = false;
         let approver = WriterApprover { parent: self.approver };
         // Its own tool list stays empty, so the parent's tool notices (a
         // background command exiting) are not taken by the child.
@@ -1470,17 +1489,36 @@ impl<'a> Agent<'a> {
         let mut last_compaction: Option<u32> = None;
         let mut compact_at_warned = false;
         let mut images_fitted_warned = false;
+        // GRAFT-0191: the last request's context (input + output), the
+        // estimate of the next request's size, and the tools it offered.
+        let mut last_context = 0u64;
+        let mut last_tools: Vec<ToolSpec> = Vec::new();
+        let wrap_up = self.config.wrap_up_on_limit && depth == 0;
 
         for turn in 1..=self.config.max_turns {
+            let mut stopped = Stopped {
+                checklist_answer: &mut checklist_answer,
+                limit: None,
+                last_context,
+                tools: &last_tools,
+                system: &system,
+                wrap_up,
+            };
             if self.config.cancelled() {
                 let status = Status::Stopped("interrupted by the user".into());
-                return self.stop(session, emit, &mut checklist_answer, status, turn - 1, usage, final_text);
+                return self.stop(session, emit, &mut stopped, status, turn - 1, usage, final_text);
             }
+            // With the wrap-up on, the run stops while the next turn and the
+            // wrap-up would still both fit, so the wrap-up isn't priced out
+            // (SPEC-0003 AC121). Off, this is the plain budget check.
             if let Some(budget) = self.config.max_session_tokens
-                && usage.input_tokens + usage.output_tokens > budget
+                && (usage.input_tokens + usage.output_tokens)
+                    .saturating_add(crate::wrap_up::reserve(wrap_up, last_context))
+                    > budget
             {
                 let status = Status::Stopped(format!("token budget exhausted ({budget} tokens)"));
-                return self.stop(session, emit, &mut checklist_answer, status, turn - 1, usage, final_text);
+                stopped.limit = Some(crate::wrap_up::Limit::TokenBudget);
+                return self.stop(session, emit, &mut stopped, status, turn - 1, usage, final_text);
             }
             if depth == 0 {
                 emit(&Event::TurnStarted { turn });
@@ -1617,6 +1655,10 @@ impl<'a> Agent<'a> {
             session.add_usage(self.backend(depth).1, completion.usage);
             if depth == 0 {
                 session.context_tokens = completion.usage.input_tokens + completion.usage.output_tokens;
+            }
+            last_context = completion.usage.input_tokens + completion.usage.output_tokens;
+            if wrap_up {
+                last_tools.clone_from(&request.tools);
             }
 
             // Re-query malformed tool calls (GRAFT-0044, after SWE-agent's format-error
@@ -2118,7 +2160,15 @@ impl<'a> Agent<'a> {
         }
         let turns = self.config.max_turns;
         let status = Status::Stopped(format!("reached max turns ({turns})"));
-        self.stop(session, emit, &mut checklist_answer, status, turns, usage, final_text)
+        let mut stopped = Stopped {
+            checklist_answer: &mut checklist_answer,
+            limit: Some(crate::wrap_up::Limit::MaxTurns),
+            last_context,
+            tools: &last_tools,
+            system: &system,
+            wrap_up,
+        };
+        self.stop(session, emit, &mut stopped, status, turns, usage, final_text)
     }
 
     /// End a run stopped by Ctrl-C, the token budget or the turn limit. If the
@@ -2126,18 +2176,22 @@ impl<'a> Agent<'a> {
     /// call since (AC99), the answer it was sent after stands: the run is done
     /// with that answer, and a warning says the checklist was not acted on
     /// (SPEC-0003 AC92). The checklist message stays in the history.
+    ///
+    /// Otherwise, with `wrap_up_on_limit` on and a limit (not Ctrl-C) the
+    /// reason, the model is asked once for a wrap-up answer, which becomes
+    /// the final text; the status stays stopped (GRAFT-0191, AC120-AC126).
     #[allow(clippy::too_many_arguments)]
     fn stop(
         &self,
         session: &mut Session,
         emit: &mut dyn FnMut(&Event),
-        checklist_answer: &mut Option<String>,
+        stopped: &mut Stopped<'_>,
         status: Status,
         turns: u32,
-        usage: Usage,
-        final_text: String,
+        mut usage: Usage,
+        mut final_text: String,
     ) -> Outcome {
-        if let (Status::Stopped(reason), Some(answer)) = (&status, checklist_answer.take()) {
+        if let (Status::Stopped(reason), Some(answer)) = (&status, stopped.checklist_answer.take()) {
             emit(&Event::Warning {
                 message: format!(
                     "{reason} before the model acted on the pre-finish checklist; it made no tool call since its \
@@ -2146,7 +2200,95 @@ impl<'a> Agent<'a> {
             });
             return self.finish(session, emit, Status::Done, turns, usage, answer);
         }
+        if let (Status::Stopped(reason), Some(limit)) = (&status, stopped.limit)
+            && stopped.wrap_up
+            && let Some(text) = self.wrap_up(session, emit, stopped, limit, reason, &mut usage)
+        {
+            final_text = text;
+        }
         self.finish(session, emit, status, turns, usage, final_text)
+    }
+
+    /// Ask for the wrap-up answer (GRAFT-0191). Only at the top level, never
+    /// after Ctrl-C, after at least one request this run, and only while the
+    /// budget covers one more request (AC122, AC123). The request offers the
+    /// tools the last turn offered (providers reject a history holding tool
+    /// calls when no tools are defined, and the prompt cache prefix stays the
+    /// same), but no call in the reply runs: a reply that calls a tool, fails
+    /// or is blank is no wrap-up, a warning says so, and nothing is added to the
+    /// history (AC124). A wrap-up adds its instruction and the reply to the
+    /// history (append-only) and is shown as the final assistant message,
+    /// after a `wrap_up` event (AC125).
+    fn wrap_up(
+        &self,
+        session: &mut Session,
+        emit: &mut dyn FnMut(&Event),
+        stopped: &Stopped<'_>,
+        limit: crate::wrap_up::Limit,
+        reason: &str,
+        usage: &mut Usage,
+    ) -> Option<String> {
+        if self.config.cancelled() || stopped.last_context == 0 {
+            return None;
+        }
+        let used = usage.input_tokens + usage.output_tokens;
+        if !crate::wrap_up::fits(self.config.max_session_tokens, used, stopped.last_context) {
+            emit(&Event::Warning {
+                message: format!("no wrap-up answer: the token budget can't cover another request ({reason})"),
+            });
+            return None;
+        }
+        emit(&Event::WrapUp { limit: limit.as_str().into() });
+        let (provider, model) = self.backend(0);
+        let instruction = Message::user(crate::wrap_up::message(reason));
+        let mut messages = crate::context::view(&session.messages, &session.elided_outputs);
+        if messages.iter().any(|m| m.has_images() || m.has_tool_images()) {
+            messages = crate::image::fit_request(messages).0;
+        }
+        if messages.iter().any(Message::has_tool_images) && !provider.accepts_images(model) {
+            messages = crate::context::tool_images_as_text(messages);
+        }
+        messages.push(instruction.clone());
+        let request = CompletionRequest {
+            model: model.to_string(),
+            system: stopped.system.to_string(),
+            messages,
+            tools: stopped.tools.to_vec(),
+            max_tokens: self.config.max_tokens,
+            // Same prefix as the turn requests, so the same cache key (GRAFT-0146).
+            session_id: Some(session.id.clone()),
+        };
+        let completion = complete_with_retries(
+            provider,
+            &request,
+            &self.config.retry,
+            &|d| (self.sleep)(d),
+            &mut |attempt, wait, err| {
+                emit(&Event::Retrying { attempt, wait_ms: wait.as_millis() as u64, message: err.to_string() })
+            },
+        );
+        let why = match completion {
+            Err(e) => e.to_string(),
+            Ok(completion) => {
+                usage.add(completion.usage);
+                session.add_usage(model, completion.usage);
+                session.context_tokens = completion.usage.input_tokens + completion.usage.output_tokens;
+                let reply = Message::assistant(completion.content);
+                let text = self.config.secrets.mask(&reply.text());
+                if completion.stop == StopReason::ToolUse || !reply.tool_uses().is_empty() {
+                    "the model called a tool (not run)".to_string()
+                } else if text.trim().is_empty() {
+                    "the reply was empty".to_string()
+                } else {
+                    session.messages.push(instruction);
+                    session.messages.push(reply);
+                    emit(&Event::Message { role: EventRole::Assistant, text: text.clone() });
+                    return Some(text);
+                }
+            }
+        };
+        emit(&Event::Warning { message: format!("no wrap-up answer: {why}") });
+        None
     }
 
     /// Take a checkpoint and record it if the workspace changed. A failing checkpoint

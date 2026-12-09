@@ -182,6 +182,11 @@ impl Human {
             Event::Warning { message } => eprintln!("  ! {message}"),
             // GRAFT-0179: say why the model keeps going after "done".
             Event::FinishChecklist { .. } => eprintln!("  · files changed: asking the model to check its work once"),
+            // GRAFT-0191: the answer that follows is a wrap-up, not a finish.
+            Event::WrapUp { limit } => eprintln!(
+                "  · {} reached: asking the model for a short wrap-up (no tools run)",
+                if limit == "max_turns" { "turn limit" } else { "token budget" }
+            ),
             Event::InstructionsUpdated { files, added, removed } => eprintln!(
                 "  · instructions changed ({}: +{added} -{removed}); the diff goes with this message",
                 escape_for_display(&files.join(", "))

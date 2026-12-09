@@ -276,6 +276,7 @@ subagent_model = "haiku"      # cheaper model for the read-only `task` subagent
 max_turns = 50
 max_tokens = 16000             # per response
 max_session_tokens = 2000000   # stop a run above this many tokens
+wrap_up_on_limit = false       # trial: when max_turns or max_session_tokens stops a run, ask once (no tools) for a short wrap-up answer; still exits 3
 context_window = 200000        # compaction at 80%; 0 disables
 verify_prompt = false          # trial: without a verify_command, ask the model to check its work by running it, from a clean state
 report_changed_files = false   # trial: after a bash command or post_tool hook, name the files you read that it changed on disk (read them again before editing)
