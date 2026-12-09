@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731 and 734–738 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733 and 739 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738 and 740–741 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733 and 739 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -154,6 +154,11 @@ from conditional includes (may make an unused dir read-only)? should an
 unparsable file behind a non-matching condition still refuse? is pinning
 `..`-traversed dirs (no `mv`/`rmdir` in the sandbox) acceptable? is 1024 a
 reasonable total file cap?
+Windows hook paths (740–741): Git Bash drive paths (`/c/x`) and verbatim
+`\\?\C:\...` workspace paths map to the real file; other driveless roots
+(`/usr`, `/opt`, `/bin/sh`) are reported unreadable, so on Windows a hook
+written as `/usr/bin/env ...` or `/bin/sh ./x.sh` is refused where the workspace
+is untrusted or sandboxed (write `env`/`sh` by name). Untested on Windows.
 Triage follow-ups (714–716), behaviour changes: `bash_output` holds back a
 split UTF-8 character until the next poll; a gateway `400 … read body failed`
 compacts and retries once, and a 402/429 never counts as a context overflow;
