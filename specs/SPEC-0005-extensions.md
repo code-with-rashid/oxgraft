@@ -289,3 +289,16 @@ scripts) without letting a cloned repository run code unasked.
   `OXGRAFT_FINAL_MESSAGE_FILE`) names a private temporary file with the whole
   text, removed when the hook ends; if that file cannot be written the hook
   fails (a pre_tool call is blocked, fail closed).
+- **AC75** (review fix, iteration 579) In an untrusted workspace (where every
+  hook and MCP server comes from the user config), a stdio MCP server and a
+  hook start outside the workspace: in the user's home directory, or an
+  empty directory in Oxgraft's data directory when the workspace contains the
+  home directory (neither available: the session refuses to start, naming
+  the reason). Their `PATH` loses relative entries and entries inside the
+  workspace, an MCP server's `command` is resolved as a language server's
+  (SPEC-0002 AC42: absolute, or a name on that `PATH`, never inside the
+  workspace), and a hook gets the workspace in `OXGRAFT_WORKSPACE` (also set
+  in a trusted workspace). A planted `<module>.py` that `python3 -m
+  <module>` would import from the working directory never runs. In a trusted
+  workspace both start in the workspace, as before. `verify_command` always
+  runs in the workspace: it runs the project's own checks by design.

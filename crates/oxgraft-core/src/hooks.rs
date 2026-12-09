@@ -90,6 +90,44 @@ pub struct Hook {
     pub command: String,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    /// Where the hook starts instead of the workspace: set by the CLI for the
+    /// user's own hooks in an untrusted workspace (review fix, SPEC-0005 AC75),
+    /// so the repository can't supply what a hook runs (`python3 -m x`, `npx x`).
+    /// Never read from config.
+    #[serde(skip)]
+    pub start_in: Option<std::path::PathBuf>,
+}
+
+/// A directory outside `workspace` for programs from the user config to start
+/// in when the workspace is untrusted (SPEC-0005 AC75): the user's home
+/// directory, or else an empty directory in Oxgraft's data directory, whichever
+/// is not the workspace or inside it.
+pub fn start_dir_outside(workspace: &Path) -> Result<std::path::PathBuf, String> {
+    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let home = if cfg!(windows) { var("USERPROFILE").or_else(|| var("HOME")) } else { var("HOME") };
+    let empty = crate::checkpoint::data_dir().map(|d| d.join("empty"));
+    for (dir, create) in [(home, false), (empty, true)] {
+        let Some(dir) = dir.filter(|d| d.is_absolute()) else { continue };
+        if create && std::fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        match dir.canonicalize() {
+            Ok(real) if real.is_dir() && !real.starts_with(&ws) => return Ok(real),
+            _ => continue,
+        }
+    }
+    Err("no directory outside the workspace to start it in (the home and data directories are inside it)".into())
+}
+
+/// `path` (a `PATH` value) without relative entries and entries inside
+/// `workspace` (SPEC-0005 AC75).
+pub fn path_outside(workspace: &Path, path: &std::ffi::OsStr) -> std::ffi::OsString {
+    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let kept: Vec<std::path::PathBuf> = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute() && !dir.canonicalize().unwrap_or_else(|_| dir.clone()).starts_with(&ws))
+        .collect();
+    std::env::join_paths(kept).unwrap_or_default()
 }
 
 fn default_timeout() -> u64 {
@@ -177,7 +215,14 @@ impl Hook {
         // (review fix 358, SPEC-0005 AC54); never waiting on the terminal
         // (review fix 362, SPEC-0005 AC56).
         let spawned = spawn_tracked(shell, &self.command, true, |cmd| {
-            cmd.current_dir(workspace)
+            if let Some(dir) = &self.start_in {
+                // SPEC-0005 AC75: outside the untrusted workspace, with no PATH entry inside it.
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                cmd.current_dir(dir).env("PATH", path_outside(workspace, &path));
+            } else {
+                cmd.current_dir(workspace);
+            }
+            cmd.env("OXGRAFT_WORKSPACE", workspace)
                 .stdout(if capture || decides { Stdio::piped() } else { Stdio::null() })
                 .stderr(Stdio::piped())
                 .env("OXGRAFT_HOOK_EVENT", event_name)
@@ -952,7 +997,13 @@ mod tests {
     static NEVER: AtomicBool = AtomicBool::new(false);
 
     fn hook(command: &str) -> Hook {
-        Hook { event: HookEvent::PreTool, tools: vec!["bash".into()], command: command.into(), timeout_secs: 5 }
+        Hook {
+            event: HookEvent::PreTool,
+            tools: vec!["bash".into()],
+            command: command.into(),
+            timeout_secs: 5,
+            start_in: None,
+        }
     }
 
     #[test]

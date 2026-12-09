@@ -1633,7 +1633,7 @@ fn sigterm_stops_running_hooks() {
     std::fs::write(
         user_dir.join("config.toml"),
         "[[hooks]]\nevent = \"pre_tool\"\n\
-         command = \"sleep 5 >/dev/null 2>&1 & echo $! > bg.pid; sleep 5\"\ntimeout_secs = 30\n",
+         command = \"sleep 5 >/dev/null 2>&1 & echo $! > \\\"$OXGRAFT_WORKSPACE/bg.pid\\\"; sleep 5\"\ntimeout_secs = 30\n",
     )
     .unwrap();
     let model = ws.script(json!([
@@ -1700,7 +1700,7 @@ fn a_kill_on_path_is_not_used_to_stop_hooks() {
     // group is killed when it ends (SPEC-0005 AC54).
     std::fs::write(
         user_dir.join("config.toml"),
-        "[[hooks]]\nevent = \"post_tool\"\ncommand = \"sleep 5 & echo $! > bg.pid; exit 0\"\ntimeout_secs = 1\n",
+        "[[hooks]]\nevent = \"post_tool\"\ncommand = \"sleep 5 & echo $! > \\\"$OXGRAFT_WORKSPACE/bg.pid\\\"; exit 0\"\ntimeout_secs = 1\n",
     )
     .unwrap();
     let model = ws.script(json!([

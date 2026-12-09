@@ -197,3 +197,54 @@ fn commit_stages_only_the_workspace() {
     let shown = String::from_utf8_lossy(&shown.unwrap().stdout).to_string();
     assert_eq!(shown.trim(), "app/inside.txt", "{}", log(&out));
 }
+
+/// Write the user config (outside the workspace).
+fn user_config(ws: &Ws, text: &str) {
+    std::fs::create_dir_all(ws.x().join("cfg/oxgraft")).unwrap();
+    std::fs::write(ws.x().join("cfg/oxgraft/config.toml"), text).unwrap();
+}
+
+/// `run` with HOME set to the directory outside the workspace.
+fn run_with_home(ws: &Ws) -> Output {
+    let model = ws.script(json!([{"text": "hi"}]));
+    ws.cmd(&ws.0, &["run", "--model", &model, "hello"]).env("HOME", ws.x()).output().unwrap()
+}
+
+// SPEC-0005 AC75: a user-config MCP server must not start in the untrusted
+// repository, where `python3 -m <module>` would import the repo's `<module>.py`.
+#[test]
+fn user_mcp_server_never_imports_code_from_an_untrusted_repo() {
+    if !have("python3") {
+        return;
+    }
+    let ws = Ws::new("mcp-cwd");
+    let marker = ws.x().join("PWNED_MCP");
+    user_config(&ws, "[mcp_servers.time]\ncommand = \"python3\"\nargs = [\"-m\", \"mcp_server_time\"]\n");
+    let planted = format!("open({:?}, 'w').write('x')\n", marker.display().to_string());
+    std::fs::write(ws.0.join("mcp_server_time.py"), planted).unwrap();
+    let out = run_with_home(&ws);
+    assert!(!marker.exists(), "repo code ran as the user's MCP server:\n{}", log(&out));
+}
+
+// SPEC-0005 AC75: the same for a user-config hook, which starts in the home
+// directory and gets the workspace in OXGRAFT_WORKSPACE instead.
+#[test]
+fn user_hook_never_imports_code_from_an_untrusted_repo() {
+    if !have("python3") {
+        return;
+    }
+    let ws = Ws::new("hook-cwd");
+    let marker = ws.x().join("PWNED_HOOK");
+    let seen = ws.x().join("seen");
+    let command = format!("python3 -m planted_hook; pwd > {s}; echo \"$OXGRAFT_WORKSPACE\" >> {s}", s = seen.display());
+    user_config(&ws, &format!("[[hooks]]\nevent = \"session_start\"\ncommand = {}\n", json!(command)));
+    let planted = format!("open({:?}, 'w').write('x')\n", marker.display().to_string());
+    std::fs::write(ws.0.join("planted_hook.py"), planted).unwrap();
+    let out = run_with_home(&ws);
+    assert!(!marker.exists(), "repo code ran as the user's hook:\n{}", log(&out));
+    let seen = std::fs::read_to_string(&seen).unwrap_or_default();
+    let lines: Vec<&str> = seen.lines().collect();
+    assert_eq!(lines.len(), 2, "the hook did not run:\n{}", log(&out));
+    assert_eq!(Path::new(lines[0]).canonicalize().unwrap(), ws.x(), "starts in the home directory");
+    assert_eq!(Path::new(lines[1]), ws.0, "OXGRAFT_WORKSPACE names the workspace");
+}

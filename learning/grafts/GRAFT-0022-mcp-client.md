@@ -53,3 +53,15 @@ now reads raw lines and skips what doesn't parse; when it really stops it sets
 a `closed` flag that `request` checks after registering, so calls fail at once
 (SPEC-0005 AC71). Tests: `stdio_non_utf8_lines_are_skipped`,
 `stdio_calls_fail_fast_after_the_reader_stops`.
+
+## Review fix (iteration 579): user servers start outside an untrusted workspace
+
+The planted-workspace audit showed a user-config stdio server (`python3 -m
+mcp_server_time`) importing the untrusted repository's
+`mcp_server_time.py`, because it started with cwd = workspace (the same goes
+for `npx`, `uv run` and relative `PATH` entries). In an untrusted workspace
+`mcp::connect` now takes a start directory outside it (home, else an empty
+data-dir directory), resolves `command` with `lsp::resolve_program`, and
+strips relative and in-workspace `PATH` entries; trusted workspaces keep cwd =
+workspace. SPEC-0005 AC75; test
+`user_mcp_server_never_imports_code_from_an_untrusted_repo`.

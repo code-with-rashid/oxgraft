@@ -155,10 +155,7 @@ pub fn resolve_program(command: &str, workspace: &Path, path_var: Option<&std::f
             .ok_or_else(|| format!("`{command}` was not found on PATH (entries inside the workspace are skipped)"))?
     };
     if inside(&found) {
-        return Err(format!(
-            "`{}` is inside the workspace; a language server must be installed outside it",
-            found.display()
-        ));
+        return Err(format!("`{}` is inside the workspace; the program must be installed outside it", found.display()));
     }
     Ok(found)
 }

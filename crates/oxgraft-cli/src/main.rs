@@ -629,6 +629,18 @@ fn main() -> ExitCode {
 
 type CliResult = Result<u8, (u8, String)>;
 
+/// Where hooks and MCP servers (all from the user config) start in an untrusted
+/// workspace: outside it (review fix, SPEC-0005 AC75). `None` in a trusted one,
+/// where they start in the workspace.
+fn outside_start(cfg: &config::Config, ws: &Path) -> Result<Option<PathBuf>, String> {
+    if cfg.trusted || (cfg.hooks.is_empty() && cfg.mcp_servers.is_empty()) {
+        return Ok(None);
+    }
+    oxgraft_core::hooks::start_dir_outside(ws)
+        .map(Some)
+        .map_err(|e| format!("cannot start your hooks and MCP servers outside this untrusted workspace: {e}"))
+}
+
 fn usage(e: impl std::fmt::Display) -> (u8, String) {
     (EXIT_USAGE, e.to_string())
 }
@@ -1161,7 +1173,11 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     }
     let (program, args) = oxgraft_tools::shell_program();
     config.shell = oxgraft_core::hooks::Shell { program, args };
-    config.hooks = cfg.hooks.clone();
+    // SPEC-0005 AC75: in an untrusted workspace every hook and MCP server comes from
+    // the user config; they start outside the repository so it can't supply their code.
+    let start_in = outside_start(&cfg, &ws).map_err(usage)?;
+    config.hooks =
+        cfg.hooks.iter().cloned().map(|h| oxgraft_core::hooks::Hook { start_in: start_in.clone(), ..h }).collect();
     config.subagent_types = agents::discover(&ws, cfg.trusted);
     config.secrets = secrets::source(&cfg.mcp_servers);
     let (mut tools, skills, skipped_skills) = oxgraft_tools::for_workspace(&ws);
@@ -1189,7 +1205,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         tools.push(Box::new(tool.clone()));
     }
     for (name, server) in &cfg.mcp_servers {
-        match oxgraft_tools::mcp::connect(name, server, &ws) {
+        match oxgraft_tools::mcp::connect(name, server, &ws, start_in.as_deref()) {
             Ok(found) => oxgraft_tools::mcp::register(&mut tools, found)
                 .into_iter()
                 .for_each(|w| eprintln!("oxgraft: warning: {w}")),
@@ -3054,8 +3070,16 @@ fn doctor(common: &Common, live: bool) -> CliResult {
             }
             Err(e) => line(false, "profile", e),
         }
+        let start_in = outside_start(cfg, &ws);
         for (name, server) in &cfg.mcp_servers {
-            match oxgraft_tools::mcp::connect(name, server, &ws) {
+            let start_in = match &start_in {
+                Ok(dir) => dir.as_deref(),
+                Err(e) => {
+                    line(false, "mcp", format!("{name}: {e}"));
+                    continue;
+                }
+            };
+            match oxgraft_tools::mcp::connect(name, server, &ws, start_in) {
                 Ok(tools) => line(true, "mcp", format!("{name}: {} tools", tools.len())),
                 Err(e) => line(false, "mcp", e),
             }

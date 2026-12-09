@@ -157,6 +157,9 @@ against a planted repository:
   directory is refused: Oxgraft prints `refusing to run git here: … core.worktree …`
   and skips its git features there. `/commit` only stages files inside the
   workspace, even when the workspace is a subdirectory of its repository.
+- **Your own hooks and MCP servers** start outside the repository, with no
+  `PATH` entry inside it, and an MCP server's program is never taken from it
+  (see [configuration](configuration.md)).
 
 ## The OS sandbox
 

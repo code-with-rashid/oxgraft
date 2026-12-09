@@ -190,14 +190,62 @@ pub(crate) fn server_env(
     env
 }
 
+/// `path` (a `PATH` value) without relative entries and entries inside
+/// `workspace`, which would let the repository choose a program (SPEC-0005 AC75).
+pub fn path_outside(workspace: &std::path::Path, path: &std::ffi::OsStr) -> std::ffi::OsString {
+    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let kept: Vec<std::path::PathBuf> = std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute() && !dir.canonicalize().unwrap_or_else(|_| dir.clone()).starts_with(&ws))
+        .collect();
+    std::env::join_paths(kept).unwrap_or_default()
+}
+
 impl Client {
+    /// Start a stdio server in `cwd`, as configured (a trusted workspace).
     pub fn spawn(name: &str, config: &ServerConfig, cwd: &std::path::Path) -> Result<Arc<Self>, String> {
         let parent = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
-        let mut child = Command::new(&config.command)
+        let env = server_env(&config.env, &config.env_vars, parent);
+        Self::spawn_with(name, config, std::ffi::OsStr::new(&config.command), env, cwd)
+    }
+
+    /// Start a stdio server from the user config for an untrusted workspace
+    /// (review fix, SPEC-0005 AC75): the program is found as for a language
+    /// server (an absolute path or a name on `PATH`, never inside the workspace),
+    /// `PATH` loses relative and workspace entries, and it starts in `start_in`
+    /// (a directory outside the workspace), so the repository can't supply the
+    /// module, package or script it runs (`python3 -m x`, `npx x`, `uv run`).
+    pub fn spawn_outside(
+        name: &str,
+        config: &ServerConfig,
+        workspace: &std::path::Path,
+        start_in: &std::path::Path,
+    ) -> Result<Arc<Self>, String> {
+        let parent = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+        let mut env = server_env(&config.env, &config.env_vars, parent);
+        let is_path = |k: &str| if cfg!(windows) { k.eq_ignore_ascii_case("PATH") } else { k == "PATH" };
+        for (k, v) in env.iter_mut() {
+            if is_path(k) {
+                *v = path_outside(workspace, std::ffi::OsStr::new(v)).to_string_lossy().into_owned();
+            }
+        }
+        let path = env.iter().find(|(k, _)| is_path(k)).map(|(_, v)| std::ffi::OsString::from(v));
+        let program = crate::lsp::resolve_program(&config.command, workspace, path.as_deref())
+            .map_err(|e| format!("MCP server `{name}`: {e}"))?;
+        Self::spawn_with(name, config, program.as_os_str(), env, start_in)
+    }
+
+    fn spawn_with(
+        name: &str,
+        config: &ServerConfig,
+        program: &std::ffi::OsStr,
+        env: Vec<(String, String)>,
+        cwd: &std::path::Path,
+    ) -> Result<Arc<Self>, String> {
+        let mut child = Command::new(program)
             .args(&config.args)
             // A clean environment: never hand provider keys to a third-party server.
             .env_clear()
-            .envs(server_env(&config.env, &config.env_vars, parent))
+            .envs(env)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -519,11 +567,21 @@ pub fn register(tools: &mut Vec<Box<dyn Tool>>, found: Vec<Box<dyn Tool>>) -> Ve
 }
 
 /// Start a server and wrap its tools. Errors are returned, not panicked, so one
-/// broken server never stops the session from starting.
-pub fn connect(name: &str, config: &ServerConfig, cwd: &std::path::Path) -> Result<Vec<Box<dyn Tool>>, String> {
+/// broken server never stops the session from starting. A stdio server starts
+/// in `workspace`, or, with `start_in` (an untrusted workspace, whose servers
+/// all come from the user config), as [`Client::spawn_outside`] describes.
+pub fn connect(
+    name: &str,
+    config: &ServerConfig,
+    workspace: &std::path::Path,
+    start_in: Option<&std::path::Path>,
+) -> Result<Vec<Box<dyn Tool>>, String> {
     let client = match (&config.url, config.command.trim().is_empty()) {
         (Some(url), true) => Client::connect_http(name, url, &config.headers)?,
-        (None, false) => Client::spawn(name, config, cwd)?,
+        (None, false) => match start_in {
+            None => Client::spawn(name, config, workspace)?,
+            Some(dir) => Client::spawn_outside(name, config, workspace, dir)?,
+        },
         (Some(_), false) => return Err(format!("MCP server `{name}`: set either `command` or `url`, not both")),
         (None, true) => return Err(format!("MCP server `{name}`: needs a `command` (stdio) or a `url` (HTTP)")),
     };
@@ -707,7 +765,7 @@ mod tests {
             env_vars: vec!["CARGO_MANIFEST_DIR".into()],
             ..Default::default()
         };
-        assert!(connect("dump", &config, &dir).is_err(), "the fake server exits at once");
+        assert!(connect("dump", &config, &dir, None).is_err(), "the fake server exits at once");
         let dumped = std::fs::read_to_string(dir.join("env.txt")).unwrap();
         let names: Vec<&str> = dumped.lines().filter_map(|l| l.split_once('=').map(|(k, _)| k)).collect();
         assert!(names.contains(&"FROM_CONFIG") && names.contains(&"PATH"), "{names:?}");
@@ -722,7 +780,7 @@ mod tests {
     #[test]
     fn missing_server_is_an_error_not_a_panic() {
         let cfg = ServerConfig { command: "definitely-not-a-real-binary-oxgraft".into(), ..Default::default() };
-        match connect("x", &cfg, &std::env::temp_dir()) {
+        match connect("x", &cfg, &std::env::temp_dir(), None) {
             Err(e) => assert!(e.contains("cannot start"), "{e}"),
             Ok(_) => panic!("expected an error"),
         }
@@ -841,7 +899,7 @@ mod tests {
             headers: HashMap::from([("Authorization".to_string(), "Bearer t0ken".to_string())]),
             ..Default::default()
         };
-        let tools = connect("remote", &config, std::path::Path::new(".")).unwrap();
+        let tools = connect("remote", &config, std::path::Path::new("."), None).unwrap();
         let names: Vec<String> = tools.iter().map(|t| t.spec(&oxgraft_strategies::edit::SearchReplace).name).collect();
         assert_eq!(names, vec!["mcp__remote__echo", "mcp__remote__fail"]);
         let seen: Vec<Vec<String>> = rx.try_iter().collect();
@@ -852,9 +910,9 @@ mod tests {
         assert_eq!(expand_env("a${PATH}b"), format!("a{path}b"));
         assert_eq!(expand_env("${OXGRAFT_SURELY_UNSET_VAR}x"), "x");
         let bad = ServerConfig { url: Some("ftp://x".into()), ..Default::default() };
-        assert!(connect("x", &bad, std::path::Path::new(".")).is_err());
+        assert!(connect("x", &bad, std::path::Path::new("."), None).is_err());
         let both = ServerConfig { url: Some("http://x".into()), command: "y".into(), ..Default::default() };
-        assert!(connect("x", &both, std::path::Path::new(".")).err().is_some_and(|e| e.contains("not both")));
+        assert!(connect("x", &both, std::path::Path::new("."), None).err().is_some_and(|e| e.contains("not both")));
     }
 
     /// A stdio server written in Python (`body` handles one request `msg` and

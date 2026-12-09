@@ -358,7 +358,9 @@ until you review the change and run `oxgraft trust`.
 
 ### Hooks
 
-A hook runs a command at a point in the session, in the workspace, with
+A hook runs a command at a point in the session, in the workspace (in an
+untrusted workspace, your own hooks start in your home directory instead; see
+[configuration](concepts/configuration.md)), with `OXGRAFT_WORKSPACE`,
 `OXGRAFT_HOOK_EVENT`, `OXGRAFT_TOOL` and `OXGRAFT_TOOL_INPUT` (the call as
 JSON) set; `post_tool` hooks also get `OXGRAFT_TOOL_OUTPUT`. A value over
 64 KiB (16 KiB on Windows) is cut, and then `OXGRAFT_TOOL_INPUT_FILE` (or

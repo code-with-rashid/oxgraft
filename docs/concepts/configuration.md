@@ -61,6 +61,24 @@ trusted_workspaces = ["/home/me/code/my-repo"]
 Worktrees that Oxgraft creates under a trusted repository's
 `.oxgraft/worktrees/` are trusted too.
 
+Your **own** hooks and MCP servers (from the user config) still run in an
+untrusted workspace, but not from inside it, so the repository can't supply
+the code they run (a planted `mcp_server_x.py` that `python3 -m
+mcp_server_x` would import, a `node_modules/.bin` that `npx` would use):
+
+- they start in your home directory (or, if the workspace contains it, an
+  empty directory in Oxgraft's data directory), and `PATH` loses relative
+  entries and entries inside the workspace;
+- an MCP server's `command` must be an absolute path or a program on that
+  `PATH`, as for language servers;
+- hooks get the workspace in `OXGRAFT_WORKSPACE`. A hook that works on the
+  repository (a formatter) can `cd "$OXGRAFT_WORKSPACE"` itself, which runs
+  whatever that tool picks up from the repository, so do it knowingly.
+
+In a trusted workspace they start in the workspace, as before.
+`verify_command` from your user config always runs in the workspace: its job
+is to run the project's own checks, which run the project's code.
+
 ## "Why didn't my setting apply?"
 
 | You see | Likely reason |
@@ -71,6 +89,7 @@ Worktrees that Oxgraft creates under a trusted repository's
 | An allow rule never fires | a deny rule matches too, and deny wins; or a later rule matches the same thing |
 | ``rule `bash cargo *`: example `cargo test` is listed under `match` but the pattern does not match it`` | a rule's `match` / `not_match` self-test failed; fix the pattern |
 | Hooks or MCP servers from the repo don't run | the workspace isn't trusted |
+| Your own hook or MCP server can't find a file in the repo | in an untrusted workspace it starts in your home directory; use `$OXGRAFT_WORKSPACE` (hooks), or trust the workspace |
 | `verify_command = "auto"` does nothing | `auto` works only in trusted workspaces |
 
 ## A typical setup

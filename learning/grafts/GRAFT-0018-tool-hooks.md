@@ -46,3 +46,14 @@ whole text is in a temporary file named by `<VAR>_FILE`, so content-checking
 hooks can see past the cut (SPEC-0005 AC74). Tests:
 `large_multibyte_input_reaches_the_hook`,
 `hooks_get_the_full_input_in_a_file_when_the_variable_is_cut`.
+
+## Review fix (iteration 580): user hooks start outside an untrusted workspace
+
+Same cause as the MCP finding of the planted-workspace audit (confirmed with
+a `python3 -m` hook that imported a planted module): in an untrusted
+workspace a user-config hook now starts in the home directory (else an
+empty data-dir directory), with relative and in-workspace `PATH` entries
+removed, and every hook gets `OXGRAFT_WORKSPACE`. Trusted workspaces are
+unchanged. `verify_command` is left in the workspace on purpose (it exists to
+run the project's checks). SPEC-0005 AC75; test
+`user_hook_never_imports_code_from_an_untrusted_repo`.
