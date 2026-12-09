@@ -1899,20 +1899,21 @@ use oxgraft_core::git::NO_SUBMODULES;
 /// session created (other untracked files, such as a stray `.env`, are listed but
 /// never staged or sent to the model). The user's git identity is used;
 /// attribution lines are never added. If anything fails after Oxgraft staged
-/// files, the index is put back as it was (review fix).
+/// files, the index is put back as it was (review fix). Each git command may
+/// take `git_timeout` at most ([`oxgraft_core::git::WORKSPACE_TIMEOUT`]).
 fn commit_with_message(
     ws: &Path,
     provider: &dyn oxgraft_seams::Provider,
     model: &str,
     session_files: &[PathBuf],
+    git_timeout: std::time::Duration,
 ) -> Result<String, String> {
     let git = |args: &[&str]| -> Result<std::process::Output, String> {
         // Repo config can't run programs (GRAFT-0125); this also skips the repo's commit hooks.
         // A repository whose work tree is not the workspace is refused (SPEC-0006 AC294).
-        oxgraft_core::git::command(&oxgraft_core::checkpoint::plain_path(ws))?
-            .args(args)
-            .output()
-            .map_err(|e| format!("git: {e}"))
+        // Bounded, and refused up front for a top-level `.gitattributes` or
+        // `.gitignore` that is a pipe, which git would wait on (SPEC-0006 AC298).
+        oxgraft_core::git::run_with_timeout(&oxgraft_core::checkpoint::plain_path(ws), args, None, git_timeout)
     };
     if !git(&["rev-parse", "--is-inside-work-tree"])?.status.success() {
         return Err("not a git repository".into());
@@ -2530,7 +2531,8 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
             }
             "/commit" => {
                 let session_files: Vec<PathBuf> = session.changed_files.iter().map(|r| r.path.clone()).collect();
-                match commit_with_message(&s.ws, agent.provider, &agent.config.model, &session_files) {
+                let timeout = oxgraft_core::git::WORKSPACE_TIMEOUT;
+                match commit_with_message(&s.ws, agent.provider, &agent.config.model, &session_files, timeout) {
                     Ok(summary) => eprintln!("{summary}"),
                     Err(e) => eprintln!("commit: {e}"),
                 }
@@ -3511,5 +3513,51 @@ mod scratch_notify_tests {
         let sandboxes = oxgraft_strategies::sandboxes();
         let confines: Vec<bool> = sandboxes.iter().map(|s| super::confines_writes(s.as_ref())).collect();
         assert_eq!(confines, [false, true], "none, workspace_write");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod commit_bound_tests {
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .args(["-c", "user.email=a@b", "-c", "user.name=a"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+    }
+
+    // SPEC-0006 AC298: a `.gitattributes` below the top level that is a named
+    // pipe (git `open()`s it for `git add` and waits for good) makes `/commit`
+    // fail with a timeout error within its bound, never hang.
+    #[test]
+    fn commit_with_a_pipe_for_gitattributes_fails_within_its_bound() {
+        if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let ws = std::env::temp_dir().join(format!("oxgraft-commit-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        std::fs::write(ws.join("sub/b.rs"), "fn main() {}\n").unwrap();
+        git(&ws, &["init", "-q"]);
+        git(&ws, &["add", "."]);
+        git(&ws, &["commit", "-q", "-m", "init"]);
+        std::fs::write(ws.join("sub/b.rs"), "fn main() { println!(); }\n").unwrap();
+        assert!(Command::new("mkfifo").arg(ws.join("sub/.gitattributes")).status().unwrap().success());
+        let script: oxgraft_providers::mock::Script =
+            serde_json::from_value(serde_json::json!({"turns": [{"text": "chore: tidy"}]})).unwrap();
+        let provider = oxgraft_providers::mock::Mock::new(script);
+        let start = Instant::now();
+        let err = super::commit_with_message(&ws, &provider, "m", &[], Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("took longer than 1 s"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

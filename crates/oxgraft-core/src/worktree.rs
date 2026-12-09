@@ -11,9 +11,7 @@
 //! cleanly), [`discard`] removes the worktree and its branch. A small record,
 //! `.oxgraft/worktrees/<id>.json`, remembers the base.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 
@@ -102,34 +100,20 @@ fn record_path(ws: &Path, id: &str) -> PathBuf {
 }
 
 /// Run git in `dir` (hardened, see [`crate::git::command`]); stdout on success.
+/// Every git command here is bounded by a timeout (SPEC-0006 AC298).
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = crate::git::command(dir)?.args(args).output().map_err(|e| format!("git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+    git_bytes(dir, args).map(|out| String::from_utf8_lossy(&out).trim_end().to_string())
 }
 
 /// Run git in `dir` with `input` on stdin.
 fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
-    let mut child = crate::git::command(dir)?
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("git: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input).map_err(|e| format!("git: {e}"))?;
-    }
-    let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+    let out = crate::git::run(dir, args, Some(input))?;
     if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 
 /// Raw stdout of a git command (patches are bytes, not text).
 fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = crate::git::command(dir)?.args(args).output().map_err(|e| format!("git: {e}"))?;
+    let out = crate::git::run(dir, args, None)?;
     if out.status.success() { Ok(out.stdout) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 
@@ -176,11 +160,12 @@ pub fn add(ws: &Path, what: &str) -> Result<(PathBuf, String, String), String> {
 /// identity, falling back to a neutral one; repo hooks never run.
 pub fn commit_all(path: &Path, title: &str) -> Result<bool, String> {
     git(path, &["add", "-A", "--", ".", NOT_OXGRAFT])?;
-    let staged = crate::git::command(path)?
-        .args(["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet", crate::git::NO_SUBMODULES])
-        .status()
-        .map_err(|e| format!("git: {e}"))?;
-    if staged.success() {
+    let staged = crate::git::run(
+        path,
+        &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet", crate::git::NO_SUBMODULES],
+        None,
+    )?;
+    if staged.status.success() {
         return Ok(false);
     }
     let message = format!("oxgraft: {}", if title.trim().is_empty() { "changes" } else { title.trim() });

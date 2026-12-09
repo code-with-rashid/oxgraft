@@ -145,3 +145,15 @@ The config probes now run under a 10 s timeout and fail closed (iteration
 `driver_names_with_equals_or_bad_utf8_run_nothing`,
 `driver_names_the_override_cannot_spell_run_at_session_start`,
 `commit_runs_a_filter_whose_name_holds_an_equals_sign`.
+
+Review fix (iteration 588): `/commit` and the worktree commands ran git in
+the user's repository with no timeout, so a planted `.gitattributes` or
+`.gitignore` that is a named pipe (a tarball can carry one) hung them for
+good. They now go through `git::run` / `run_with_timeout` (5 minutes, killed
+and reported as an error), and `harden_in` refuses git up front when a
+top-level `.gitattributes` / `.gitignore` (or one in a directory between the
+workspace and the top, or `.git/info/attributes` / `exclude`) is not a
+regular file. SPEC-0006 AC298; tests
+`commit_with_a_fifo_gitattributes_fails_instead_of_hanging`,
+`commit_with_a_pipe_for_gitattributes_fails_within_its_bound`,
+`pipes_git_would_wait_on_are_refused_or_timed_out`.

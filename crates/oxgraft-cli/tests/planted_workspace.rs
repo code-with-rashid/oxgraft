@@ -539,3 +539,37 @@ fn fifo_gitignore_never_blocks_session_start() {
         assert!(out.status.success(), "{fifo}: {}", log(&out));
     }
 }
+
+// SPEC-0006 AC298: `/commit` in a repository whose top-level `.gitattributes`
+// or `.gitignore` is a named pipe fails at once with an error naming it; it
+// never waits on git, which would wait on the pipe for good.
+#[cfg(unix)]
+#[test]
+fn commit_with_a_fifo_gitattributes_fails_instead_of_hanging() {
+    if !have("git") {
+        return;
+    }
+    for fifo in [".gitattributes", ".gitignore"] {
+        let ws = Ws::new(&format!("fifo-commit-{}", fifo.trim_start_matches('.')));
+        std::fs::write(ws.0.join("a.txt"), "a\n").unwrap();
+        git(&ws.0, &["init", "-q"]);
+        git(&ws.0, &["add", "a.txt"]);
+        git(&ws.0, &["commit", "-q", "-m", "a"]);
+        std::fs::write(ws.0.join("a.txt"), "b\n").unwrap();
+        assert!(Command::new("mkfifo").arg(ws.0.join(fifo)).status().unwrap().success());
+        let mut child = ws
+            .cmd(&ws.0, &["chat", "--model", &ws.script(json!([{"text": "chore: tidy"}]))])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            child.stdin.take().unwrap().write_all(b"/commit\n/exit\n").unwrap();
+        }
+        let out = finishes_within(child, 40, &format!("`/commit` with a FIFO {fifo}"));
+        let text = log(&out);
+        assert!(text.contains("commit: refusing to run git here") && text.contains("not a regular file"), "{text}");
+    }
+}

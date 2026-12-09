@@ -1767,3 +1767,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   says so in its "search incomplete" note) and refuse a search rooted at or
   below one; `grep` reads only regular files; and the sandbox reads a
   worktree's `.git` and `commondir` only when they are regular files.
+- **AC298** (review fix, iteration 588) Every git command Oxgraft runs in
+  the user's repository (`/commit`, worktree create, commit, apply and
+  discard, the session-start summary, `--rubric`'s diff) is bounded by a
+  timeout (5 minutes for `/commit` and worktrees) and fails with an error
+  naming the command when it runs over, never waiting on it for good. A
+  `.gitattributes` or `.gitignore` in the workspace or a directory above it
+  up to the repository's top, or a `.git/info/attributes` or
+  `.git/info/exclude`, that is not a regular file (a named pipe, socket or
+  device, which git would open and wait on) refuses git there up front,
+  with an error naming the file.

@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -400,8 +400,15 @@ fn driver_pins(entries: &[RawEntry]) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// the repository's own filter and diff drivers. The environment variables
 /// that move git to another repository or work tree are removed, and a
 /// repository whose `core.worktree` points away from it is refused with an
-/// error (SPEC-0006 AC294).
+/// error (SPEC-0006 AC294). So is one whose top-level `.gitattributes` or
+/// `.gitignore` is a pipe ([`special_repo_file`], SPEC-0006 AC298).
 pub fn harden_in<'a>(cmd: &'a mut Command, dir: &Path) -> Result<&'a mut Command, String> {
+    if let Some(p) = special_repo_file(dir) {
+        return Err(format!(
+            "refusing to run git here: {} is not a regular file (a pipe, socket or device), and git would wait on it",
+            p.display()
+        ));
+    }
     let overrides = repo_overrides(dir, CONFIG_TIMEOUT)?;
     Ok(scrub_location(base(cmd)).args(overrides.args).envs(overrides.env).arg("-C").arg(dir))
 }
@@ -413,6 +420,53 @@ pub fn command(dir: &Path) -> Result<Command, String> {
     let mut cmd = Command::new("git");
     harden_in(&mut cmd, dir)?;
     Ok(cmd)
+}
+
+/// How long one git command Oxgraft runs in the user's repository may take
+/// (`/commit`, worktrees; review fix, SPEC-0006 AC298): long enough for
+/// `git add` or `git worktree add` in a large repository, but never forever.
+pub const WORKSPACE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// A file git reads for every path in `dir`'s repository that is neither a
+/// regular file nor a directory: the `.gitattributes` and `.gitignore` of
+/// `dir` and each directory above it up to the one holding `.git`, and that
+/// `.git/info/attributes` and `.git/info/exclude`. git would `open()` a named
+/// pipe and wait for a writer that never comes; a tarball can carry one
+/// (review fix, SPEC-0006 AC298). Deeper ones are caught by [`run`]'s timeout.
+pub fn special_repo_file(dir: &Path) -> Option<PathBuf> {
+    let special = |p: &Path| std::fs::metadata(p).is_ok_and(|m| !m.is_file() && !m.is_dir());
+    for a in dir.ancestors() {
+        if let Some(p) = [".gitattributes", ".gitignore"].iter().map(|n| a.join(n)).find(|p| special(p)) {
+            return Some(p);
+        }
+        let dot_git = a.join(".git");
+        if std::fs::symlink_metadata(&dot_git).is_ok() {
+            return ["info/attributes", "info/exclude"].iter().map(|n| dot_git.join(n)).find(|p| special(p));
+        }
+    }
+    None
+}
+
+/// Run `git <args>` in the user's repository at `dir` ([`command`]) with
+/// `input` (if any) on stdin, bounded by [`WORKSPACE_TIMEOUT`].
+pub fn run(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Output, String> {
+    run_with_timeout(dir, args, input, WORKSPACE_TIMEOUT)
+}
+
+/// [`run`] with its own timeout. A command that takes longer is killed and
+/// reported as an error, never waited on (review fix, SPEC-0006 AC298).
+pub fn run_with_timeout(dir: &Path, args: &[&str], input: Option<&[u8]>, timeout: Duration) -> Result<Output, String> {
+    let mut cmd = command(dir)?;
+    cmd.args(args);
+    match output_with_input(&mut cmd, input, timeout) {
+        Ok(out) => Ok(out),
+        Err(RunError::Spawn(e)) => Err(format!("git: {e}")),
+        Err(RunError::TimedOut) => Err(format!(
+            "git {} took longer than {} s and was stopped (is a .gitattributes or .gitignore file a pipe?)",
+            args.iter().find(|a| !a.starts_with('-')).unwrap_or(&""),
+            timeout.as_secs()
+        )),
+    }
 }
 
 /// Why [`output_with_timeout`] produced no output.
@@ -615,6 +669,57 @@ mod tests {
         assert!(version_at_least("git version 2.39.3 (Apple Git-146)", (2, 31)));
         assert!(!version_at_least("git version 2.30.2", (2, 31)));
         assert!(!version_at_least("garbage", (2, 31)));
+    }
+
+    // SPEC-0006 AC298: a pipe for `.gitattributes` or `.gitignore` in the
+    // directory or one above it up to the repository's top, or for
+    // `.git/info/exclude`, refuses git up front; above the repository it
+    // doesn't count, and a pipe deeper down makes `run_with_timeout` stop git
+    // in time with an error.
+    #[test]
+    fn pipes_git_would_wait_on_are_refused_or_timed_out() {
+        if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let top = std::env::temp_dir().join(format!("oxgraft-git-pipes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let repo = top.join("repo");
+        std::fs::create_dir_all(repo.join("sub/deep")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.email=a@b", "-c", "user.name=a"])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        std::fs::write(repo.join("sub/deep/a.txt"), "a\n").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "a"]);
+        let fifo = |p: &Path| assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+        assert_eq!(special_repo_file(&repo.join("sub")), None);
+        fifo(&top.join(".gitattributes"));
+        assert_eq!(special_repo_file(&repo.join("sub")), None, "above the repository");
+        for p in [".gitattributes", ".gitignore", ".git/info/exclude", "sub/.gitattributes"] {
+            let p = repo.join(p);
+            let _ = std::fs::create_dir_all(p.parent().unwrap());
+            let _ = std::fs::remove_file(&p);
+            fifo(&p);
+            assert_eq!(special_repo_file(&repo.join("sub")), Some(p.clone()));
+            let err = run(&repo.join("sub"), &["status"], None).unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+            std::fs::remove_file(&p).unwrap();
+        }
+        fifo(&repo.join("sub/deep/.gitattributes"));
+        std::fs::write(repo.join("sub/deep/a.txt"), "b\n").unwrap();
+        let start = Instant::now();
+        let err = run_with_timeout(&repo, &["add", "sub/deep/a.txt"], None, Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("git add took longer than 1 s"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     // SPEC-0006 AC297: a repository config that includes a named pipe can't
