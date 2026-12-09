@@ -1381,7 +1381,9 @@ mod tests {
         sh(&up, &["commit", "-q", "-m", "lib"]);
         sh(&ws, &["init", "-q"]);
         std::fs::write(ws.join("main.rs"), "v1\n").unwrap();
-        sh(&ws, &["submodule", "add", "-q", up.to_str().unwrap(), "vendor/lib"]);
+        // git can't clone from a Windows verbatim path (`\\?\C:\...`); give it a plain one.
+        let up_url = up.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/");
+        sh(&ws, &["submodule", "add", "-q", &up_url, "vendor/lib"]);
         sh(&ws, &["add", "."]);
         sh(&ws, &["commit", "-q", "-m", "init"]);
         let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
