@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745 and 750–757 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739 and 746–749 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745 and 750–758 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749 and 759 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -172,8 +172,8 @@ named-agent `tools:` compact and commented lists read correctly (fail closed
 otherwise); the approval `[e]dit` prompt has the type-ahead guard. Questions:
 make the formatter/linter allowlist configurable or extend it? refuse or
 re-pin on an expansion over a hook file? warn about unknown programs outside
-strict mode? fail closed on mixed list/map `tools:` blocks? Open: MCP's own
-`path_outside` copy keeps symlinked `PATH` entries (queued).
+strict mode? fail closed on mixed list/map `tools:` blocks? MCP and language-server
+`PATH` filtering and program lookup use the same link-aware rule (758).
 Review-regress5 fixes 750–757 (sandbox and text): with credential hiding on,
 Seatbelt also denies writes to `.env` names and hidden stores (so `mv .env x`
 and creating a `.env` fail; hard links made in the session are still not
