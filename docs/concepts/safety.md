@@ -334,9 +334,9 @@ default, SPEC-0006 AC360-AC369) sandboxed commands can't read:
   `/gcloud` and `/git/credentials`, `$GH_CONFIG_DIR`, `$CLOUDSDK_CONFIG`,
   every `$KUBECONFIG` entry, `$AWS_SHARED_CREDENTIALS_FILE`,
   `$AWS_CONFIG_FILE`, `$DOCKER_CONFIG/config.json`, `$GNUPGHOME`,
-  `$AZURE_CONFIG_DIR` and `$NETRC` (a relative `XDG_CONFIG_HOME` is
-  ignored, as the XDG spec says; a relative value of the others refuses
-  the command);
+  `$AZURE_CONFIG_DIR` and `$NETRC` (a relative value of any of them,
+  `XDG_CONFIG_HOME` included, refuses the command: git and gh read it
+  against the directory they run in, which the command can change);
 - the workspace's `.env` and `.env.<name>` files (any case), in any
   directory (they can't be opened, moved or removed); the committed
   templates `.env.example`, `.env.sample`, `.env.template`,

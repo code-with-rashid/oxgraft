@@ -2418,7 +2418,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   treated as unset (the tools then use `~/.config`, whose stores are hidden
   already), instead of refusing every sandboxed command. A relative value
   of any other AC380 variable still refuses: those tools do use it,
-  relative to wherever they run.
+  relative to wherever they run. Amended by AC395: a relative
+  `XDG_CONFIG_HOME` refuses too.
 - **AC391** (review fix, iteration 770; amends AC378; untested on macOS)
   Under Seatbelt a directory with a secrets name (`python -m venv .env`, a
   virtualenv) is readable, listable and removable again, as bubblewrap
@@ -2458,3 +2459,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   such as `"tool\x73"`, a tag, anchor, alias or `<<` merge key, a flow
   collection), any of which could stand for `tools`. A custom command
   with such front matter keeps the whole file as its body.
+- **AC395** (review fix, iteration 802; amends AC390) A relative
+  `XDG_CONFIG_HOME` refuses sandboxed commands while credential hiding is
+  on, as a relative value of the other AC380 variables does. AC390's
+  reason was wrong: git uses any non-empty `XDG_CONFIG_HOME` as it is and
+  gh joins it as a path, so both read `<value>/git/credentials` or
+  `<value>/gh` relative to the directory they run in, not `~/.config`. The
+  sandbox can't hide those stores: a command can change its directory
+  (`cd sub && git push`) and the relative store moves with it, so no fixed
+  set of paths covers it. The refusal names the variable and says why. An
+  empty value is still unset.

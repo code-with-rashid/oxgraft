@@ -208,12 +208,16 @@ struct Masks {
 /// (AC382): a secrets file that is a link in a loop is skipped like one
 /// that leads nowhere: no path reaches any content through it.
 ///
-/// Review fixes (SPEC-0006 AC388, AC390): `os_roots`, the paths the OS
+/// Review fix (SPEC-0006 AC388): `os_roots`, the paths the OS
 /// sandbox makes writable of its own ([`os_writable_paths`]), count as
-/// writable roots for the "root inside a store" refusal; and a relative
-/// `XDG_CONFIG_HOME` is ignored, as the XDG spec says (the tools then use
-/// `~/.config`, hidden already), where the other variables' relative
-/// values still fail closed (tools do use them).
+/// writable roots for the "root inside a store" refusal.
+///
+/// Review fix (SPEC-0006 AC395, amends AC390): a relative value fails
+/// closed for every variable, `XDG_CONFIG_HOME` included. The XDG spec says
+/// to ignore one, but git uses any non-empty value as it is and gh joins it
+/// as a path, so both read a relative one against the directory they run
+/// in; a command can change that directory (`cd sub && git push`), so no
+/// fixed set of paths the sandbox could hide covers it.
 fn credential_masks(
     roots: &[PathBuf],
     os_roots: &[PathBuf],
@@ -239,11 +243,12 @@ fn credential_masks(
         let values: Vec<PathBuf> =
             if *var == "KUBECONFIG" { std::env::split_paths(value).collect() } else { vec![PathBuf::from(value)] };
         for base in values.into_iter().filter(|v| !v.as_os_str().is_empty()) {
-            if !base.is_absolute() && *var == "XDG_CONFIG_HOME" {
-                continue;
-            }
             if !base.is_absolute() {
-                return Err(fail(format!("{var} is set to {}, which is not an absolute path", base.display())));
+                return Err(fail(format!(
+                    "{var} is set to {}, which is not an absolute path (tools read it relative to the directory \
+                     a command runs in, which the command can change)",
+                    base.display()
+                )));
             }
             stores.extend(under.iter().map(|u| if u.is_empty() { base.clone() } else { base.join(u) }));
         }
@@ -5183,9 +5188,10 @@ mod tests {
 
     // SPEC-0006 AC388, AC389, AC390 (review fixes 8, 9): git's
     // `credentials` under `~/.config/git` and `$XDG_CONFIG_HOME/git`,
-    // `AZURE_CONFIG_DIR` and `NETRC` are hidden; a relative
-    // `XDG_CONFIG_HOME` is ignored (the XDG spec), while a relative
-    // `NETRC` or `AZURE_CONFIG_DIR` still fails closed; a path the OS
+    // `AZURE_CONFIG_DIR` and `NETRC` are hidden; a relative `NETRC` or
+    // `AZURE_CONFIG_DIR` fails closed, and so does a relative
+    // `XDG_CONFIG_HOME` (AC395, amending AC390: git and gh read it against
+    // their working directory, which a command can change); a path the OS
     // sandbox makes writable (Seatbelt's temporary directories) inside a
     // store refuses as a writable root does.
     #[cfg(unix)]
@@ -5208,13 +5214,17 @@ mod tests {
         let m = credential_masks(&roots, &[], Some(&home), &[], &moved).unwrap();
         assert_eq!(m.dirs, vec![d.join("azure")]);
         assert_eq!(m.files, vec![home.join(".config/git/credentials"), d.join("xdg/git/credentials"), d.join("netrc")]);
-        // A relative XDG_CONFIG_HOME is ignored: `~/.config` is what the tools use.
-        let m = credential_masks(&roots, &[], Some(&home), &[], &[("XDG_CONFIG_HOME", "rel/xdg".into())]).unwrap();
-        assert_eq!(m.files, vec![home.join(".config/git/credentials")]);
-        for var in ["NETRC", "AZURE_CONFIG_DIR"] {
-            let e = credential_masks(&roots, &[], Some(&home), &[], &[(var, "rel/x".into())]).unwrap_err();
-            assert!(e.contains(var) && e.contains("not an absolute path"), "{e}");
+        // A relative value refuses, XDG_CONFIG_HOME's too (AC395): git and
+        // gh would read `rel/x/git/credentials` under whatever directory the
+        // command has moved to. An empty one is still unset.
+        for var in ["XDG_CONFIG_HOME", "NETRC", "AZURE_CONFIG_DIR"] {
+            for value in ["rel/x", ".", "./xdg"] {
+                let e = credential_masks(&roots, &[], Some(&home), &[], &[(var, value.into())]).unwrap_err();
+                assert!(e.contains(var) && e.contains("not an absolute path") && e.contains("can change"), "{e}");
+            }
         }
+        let m = credential_masks(&roots, &[], Some(&home), &[], &[("XDG_CONFIG_HOME", "".into())]).unwrap();
+        assert_eq!(m.files, vec![home.join(".config/git/credentials")]);
         let e = credential_masks(&roots, &[d.join("azure/T")], Some(&home), &[], &[("AZURE_CONFIG_DIR", s("azure"))])
             .unwrap_err();
         assert!(e.contains("inside the credential store"), "{e}");
