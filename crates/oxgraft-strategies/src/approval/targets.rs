@@ -394,10 +394,40 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         }
     }
     // Subshells and groups: `(cd / && rm -r etc)`, `{ cd ~; rm -r x; }`.
-    let flat = flatten_groups(&outer);
+    let (flat, marks) = flatten_groups_marked(&outer);
     let parts = split_quoted(&flat);
     let offset = |s: &str| s.as_ptr() as usize - flat.as_ptr() as usize;
+    // The separators as written: a group that opens joins what follows to
+    // the command before it (`a && (b)`); a brace group runs in this shell, so
+    // its `}` and the `;` it needs before it join too (`{ cd sub; } && b`);
+    // a subshell's `)` ends what was done in it, like a `;`.
+    let mut written = flat.clone().into_bytes();
+    for &(at, c) in &marks {
+        if c != ')' {
+            written[at] = b' ';
+        }
+        if c == '}'
+            && let Some(end) = written[..at].iter().rposition(|b| !b.is_ascii_whitespace())
+            && matches!(written[end], b';' | b'\n')
+        {
+            written[end] = b' ';
+        }
+    }
+    let written = String::from_utf8(written).unwrap_or_default();
+    let gap = |k: usize| {
+        let from = k.checked_sub(1).map_or(0, |j| offset(parts[j]) + parts[j].len());
+        let to = parts.get(k).map_or(flat.len(), |p| offset(p));
+        Sep::of(written.get(from..to).unwrap_or(";"))
+    };
     for (k, part) in parts.iter().enumerate() {
+        // A `cd` holds for what it chains to with `&&` and no further: after
+        // `;`, `||`, `|`, `&` or the end of its group it may not have run, or
+        // not in this shell (`cd nosuchdir; rm -r ../x`, `(cd sub); rm -r
+        // ../x`), so `..` counts from the root again (review fix 402).
+        if k > 0 && !gap(k).chains() {
+            cx.depth = 0;
+        }
+
         // The part before, when it pipes its output into this one.
         let piped = k
             .checked_sub(1)
@@ -591,6 +621,13 @@ fn same_shell(args: &[Word]) -> bool {
 /// quotes (not `${…}`, `{a,b}` or `{}`) made `;`, so each command in a
 /// subshell or group is a part of its own (review fix 382).
 fn flatten_groups(command: &str) -> String {
+    flatten_groups_marked(command).0
+}
+
+/// [`flatten_groups`], and where in its output each unquoted group word was
+/// and which it was (review fix 402).
+fn flatten_groups_marked(command: &str) -> (String, Vec<(usize, char)>) {
+    let mut marks = Vec::new();
     let bytes = command.as_bytes();
     let (mut single, mut double, mut escaped) = (false, false, false);
     let mut out = String::with_capacity(command.len());
@@ -654,9 +691,56 @@ fn flatten_groups(command: &str) -> String {
             '}' => !quoted && separator(before) && separator(after),
             _ => false,
         };
+        if group && !quoted {
+            marks.push((out.len(), c));
+        }
         out.push(if group { ';' } else { c });
     }
-    out
+    (out, marks)
+}
+
+/// How a command is joined to the next, from the separators between them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sep {
+    /// `;`, a newline or the end of a group: the next runs whatever this did.
+    seq: bool,
+    /// `&&`: the next runs only if this succeeded.
+    and: bool,
+    /// `||`: the next runs only if this failed.
+    or: bool,
+    /// `|`: both run at once, each in a subshell.
+    pipe: bool,
+    /// A lone `&`: this runs in the background, in a subshell.
+    background: bool,
+}
+
+impl Sep {
+    /// Reads the text between two commands (an opening group word in it
+    /// written as a space, so `a && (b)` joins `a` to `b` by `&&`).
+    fn of(gap: &str) -> Self {
+        let b = gap.as_bytes();
+        let mut sep = Sep::default();
+        let mut i = 0;
+        while i < b.len() {
+            let twice = b.get(i + 1) == Some(&b[i]);
+            match b[i] {
+                b';' | b'\n' => sep.seq = true,
+                b'&' if twice => sep.and = true,
+                b'|' if twice => sep.or = true,
+                b'&' => sep.background = true,
+                b'|' => sep.pipe = true,
+                _ => {}
+            }
+            i += if twice && matches!(b[i], b'&' | b'|') { 2 } else { 1 };
+        }
+        sep
+    }
+
+    /// Whether the next command runs only after this one, in the same shell,
+    /// succeeded: what a `cd` did still holds there (review fix 402).
+    fn chains(self) -> bool {
+        self.and && !(self.seq || self.or || self.pipe || self.background)
+    }
 }
 
 /// Stands for a command or process substitution whose output is only known
@@ -920,11 +1004,20 @@ fn cd_effect(args: &[Word], cx: Cx<'_>) -> Option<Option<usize>> {
         .count();
     let args = &args[skip..];
     let (name, _) = args.first()?;
+    // `pushd +1`, `popd -0`: a directory from the stack, which this doesn't
+    // track (review fix 402).
+    let stack_entry = |(v, _): &Word| {
+        v.strip_prefix(['+', '-']).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
+    if matches!(program(name).as_str(), "pushd" | "popd") && args[1..].iter().any(stack_entry) {
+        return Some(None);
+    }
     // `popd` goes back to a directory this doesn't track: the root at best,
     // so a `..` after it is outside (`pushd sub; popd; rm -r ../x`).
     if matches!(program(name).as_str(), "popd" | "pop-location" | "popl") {
         return Some(Some(0));
     }
+
     if !matches!(program(name).as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl") {
         return None;
     }
@@ -2291,7 +2384,8 @@ mod tests {
             "cd crates/x && rm -r ../../target",
             "cd src && cd .. && rm -r build",
             "cd /home/me/ws/sub && rm -r ../build",
-            "{ cd sub; }; rm -r ../build",
+            // Review fix 402: with `;` the `cd` may have failed (AC195).
+            "{ cd sub; } && rm -r ../build",
             "env -C sub rm -r ../build",
             "cd a/b/.. && rm -r ../c",
         ]);
@@ -2434,5 +2528,36 @@ mod tests {
         let long = "a".repeat(MAX_VALUE + 1);
         assert_rails(&[&format!("x={long}; rm -r \"$x\"")]);
         assert_not_rails(&[&format!("x={long}; rm \"$x\""), &format!("echo {long}")]);
+    }
+
+    // Review fix 402, SPEC-0006 AC195: a `cd` inside the workspace holds only
+    // for what it chains to with `&&` in the same shell; after `;`, `||`,
+    // `|`, `&`, the end of a subshell or a function body it may not have run
+    // there, so `..` counts from the root (each was allowed by 395).
+    #[test]
+    fn cds_hold_only_for_what_they_chain_to() {
+        assert_rails(&[
+            "(cd sub); rm -r ../x",
+            "(cd sub) && rm -r ../x",
+            "cd sub & rm -r ../x",
+            "cd sub | true; rm -r ../x",
+            "cd nosuchdir; rm -r ../x",
+            "cd buidl || true; rm -r ../x",
+            "false && cd sub; shred -u ../notes",
+            "f() { cd sub; }; shred -u ../notes",
+            "pushd sub; pushd +1; shred -u ../../.bashrc",
+            "pushd sub && pushd -0 && rm -r ../x",
+            "{ cd sub; }; rm -r ../build",
+            "cd sub\nrm -r ../x",
+            "if cd sub; then rm -r ../x; fi",
+        ]);
+        assert_not_rails(&[
+            "cd sub && rm -r ../x",
+            "(cd sub && rm -r ../x)",
+            "cd sub && (rm -r ../x)",
+            "{ cd sub; } && rm -r ../x",
+            "cd sub && rm -r ../x; ls",
+            "cd sub && cd deeper && rm -r ../../x || true",
+        ]);
     }
 }

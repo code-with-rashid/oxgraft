@@ -861,3 +861,16 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   to a shell, or more than 256 KiB of expansions and alternatives on one
   line, is a rail. Brackets and extglobs are matched in one pass, so many
   unclosed `{`, `[` or `!(` cost no rescan.
+- **AC195** (review fix 402, amends AC177) A `cd` (or `pushd`) to a named
+  directory inside the workspace holds only for the commands it chains to
+  with `&&` in the same shell (a brace group's `}` and the `;` before it
+  join; an opening `(` or `{` joins what follows). After `;`, a newline,
+  `||`, `|`, `&` or the end of a subshell it may not have run there, so a
+  `..` counts from the workspace root again: `(cd sub); rm -r ../x`,
+  `cd nosuchdir; rm -r ../x`, `cd buidl || true; rm -r ../x`,
+  `cd sub & rm -r ../x`, `false && cd sub; shred -u ../notes`,
+  `f() { cd sub; }; shred -u ../notes` and `{ cd sub; }; rm -r ../build`
+  are rails; `cd sub && (rm -r ../x)` and `{ cd sub; } && rm -r ../x` are
+  not. `pushd`/`popd` of a stack entry (`+N`, `-N`) leave the workspace as
+  far as this knows. The `bash` tool runs commands without an inherited
+  `CDPATH`.

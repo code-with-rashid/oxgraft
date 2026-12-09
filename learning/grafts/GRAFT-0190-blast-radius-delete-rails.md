@@ -347,3 +347,17 @@ past 64 KiB is a rail. Matching brackets in `broad`, in a word's pattern and
 `!(` in group flattening scanned ahead per bracket (quadratic); each is now
 one pass (SPEC-0006 AC194). Test:
 `pathological_expansions_finish_quickly_and_fail_closed`.
+
+## Review fix (iteration 402)
+
+Following `cd` lexically (395) assumed every `cd` ran and stayed: `(cd sub);
+rm -r ../x`, `cd nosuchdir; rm -r ../x`, `cd buidl || true; rm -r ../x`,
+`cd sub & rm -r ../x`, `f() { cd sub; }; shred -u ../notes` and
+`pushd sub; pushd +1; shred -u ../../.bashrc` were allowed, though each was
+a rail before. A `cd` now deepens only what it chains to with `&&` in the
+same shell; any other separator, or the end of a subshell, puts `..` back
+at the root (shallower is the safe side). `pushd`/`popd` of a stack entry
+leave. The bash tool drops an inherited `CDPATH`, which could send `cd sub`
+outside (SPEC-0006 AC195). Test: `cds_hold_only_for_what_they_chain_to`.
+One earlier test case moved: `{ cd sub; }; rm -r ../build` is now a rail
+(the `cd` may have failed); `{ cd sub; } && rm -r ../build` stays allowed.

@@ -221,7 +221,11 @@ impl Bash {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("NO_COLOR", "1")
             .env("TERM", "dumb")
-            .env("OXGRAFT", "1");
+            .env("OXGRAFT", "1")
+            // An inherited `CDPATH` can send `cd sub` outside the workspace,
+            // which the risk rails read as a step down inside it (review fix
+            // 402, SPEC-0006 AC195).
+            .env_remove("CDPATH");
         // Secrets stay out of model-run commands (GRAFT-0094, after Codex's
         // shell_environment_policy): `env | curl …` can't leak your API keys.
         for name in secret_env_names() {
