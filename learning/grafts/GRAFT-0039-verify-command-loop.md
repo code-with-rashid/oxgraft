@@ -123,3 +123,16 @@ leftovers running. Checks, hooks, the bash tool and language servers now use
 `/bin/kill` or `/usr/bin/kill` and `%SystemRoot%\System32\taskkill.exe`,
 falling back to `PATH` only where those don't exist (SPEC-0003 AC108). Test:
 e2e `a_kill_on_path_is_not_used_to_stop_hooks`.
+
+## Review fix (iteration 364)
+
+The sentinel (fix 361) was started by the launcher shell before it became the
+real shell, so it was a child of the check's shell, and of the command that
+shell became with `exec` (bash does so for a single command). A command that
+reaps until no child is left (tini, dumb-init, `perl -e '1 while wait() != -1'`)
+then waited for the sentinel, which only ends after Oxgraft sees the shell
+exit: the check hung until its timeout. The sentinel is now started from a
+subshell that exits at once (`( ( ... ) & )`, a double fork), so init adopts
+it and it stays in the group (SPEC-0003 AC109). Checked with dash, bash and
+bash in POSIX mode (macOS's `/bin/sh`). Test: hooks
+`a_command_that_reaps_every_child_is_not_held_by_the_sentinel`.

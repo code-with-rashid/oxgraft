@@ -388,3 +388,11 @@ trips. Every step is an event on the protocol stream.
   `/usr/bin/kill` (Unix) and `%SystemRoot%\System32\taskkill.exe` (Windows),
   not a program of that name found earlier on `PATH`; `PATH` is searched only
   where those don't exist.
+- **AC109** (review fix 364, amends AC106) The sentinel is started from a
+  subshell that exits at once (a double fork), so it is handed to init (or
+  the nearest subreaper) and is never a child of the check's shell, or of the
+  command that shell becomes with `exec` (bash does so for a single command):
+  a command that reaps until no child is left (tini, dumb-init, a perl or
+  python `wait` loop) ends when its work does, not at its timeout. It stays
+  in the check's process group. Where init doesn't reap (Oxgraft itself as a
+  container's PID 1), an ended sentinel lingers as a zombie, as it did before.

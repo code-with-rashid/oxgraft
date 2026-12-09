@@ -211,3 +211,7 @@ scripts) without letting a cloned repository run code unasked.
   fails at once instead of hanging stopped as a background job. Without
   `setsid` (macOS) such a hook is stopped until its timeout or an interrupt
   ends it.
+- **AC57** (review fix 364, after SPEC-0003 AC109) A hook's sentinel is
+  not a child of the hook's shell or command, so a hook that `exec`s a
+  program reaping until no child is left (tini, a perl or python `wait`
+  loop) ends when that program does, not at its timeout.

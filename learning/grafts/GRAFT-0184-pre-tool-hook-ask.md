@@ -177,3 +177,11 @@ hooks `checks_and_hooks_never_wait_on_the_terminal`.
 A hook's group is stopped with `kill` at a fixed system path, not the first
 on `PATH` (SPEC-0003 AC108). Test: e2e
 `a_kill_on_path_is_not_used_to_stop_hooks`.
+
+## Review fix (iteration 364)
+
+A hook that `exec`s a program reaping until no child is left (tini, a perl or
+python `wait` loop) waited on the group's sentinel until its timeout, which
+blocks a `pre_tool` call. The sentinel is now double-forked, so it is not the
+hook's child (SPEC-0005 AC57, SPEC-0003 AC109). Test: hooks
+`a_command_that_reaps_every_child_is_not_held_by_the_sentinel`.

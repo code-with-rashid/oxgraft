@@ -488,8 +488,15 @@ struct Tracked {
 /// emptied (`setsid tool &` keeping stdout), so the group Oxgraft signals is
 /// never an unrelated one that reused the id; it ends when Oxgraft closes the
 /// pipe, or exits (review fix 361, SPEC-0003 AC106).
+///
+/// It is started from a subshell that exits at once (a double fork), so it is
+/// handed to init and is never a child of the real shell or of the command
+/// that shell may become with `exec` (bash does so for a single command): a
+/// command that reaps until no child is left (tini, dumb-init, a perl or
+/// python `wait` loop) is not kept waiting for it (review fix 364, SPEC-0003
+/// AC109). It still is in the group.
 #[cfg(unix)]
-const SENTINEL: &str = r#"exec 3<&0; (exec >/dev/null 2>&1; read x <&3) & exec 3<&-; exec "$@" </dev/null"#;
+const SENTINEL: &str = r#"exec 3<&0; ( ( exec >/dev/null 2>&1; read x <&3 ) & ); exec 3<&-; exec "$@" </dev/null"#;
 
 /// The `setsid` program, at a fixed system path (not looked up on `PATH`).
 #[cfg(unix)]
@@ -1123,6 +1130,33 @@ mod tests {
         let (ok, out) = run_check(&Shell::default(), probe, &ws, 5, CheckKind::UserCommand, &NEVER);
         assert!(ok, "{out}");
         assert_eq!(out, format!("{} {}", ours.0, ours.1), "the user's command left Oxgraft's process group");
+    }
+
+    // Review fix 364, SPEC-0003 AC109 and SPEC-0005 AC57: the sentinel is
+    // not a child of the command, so a command that reaps until no child is
+    // left (tini, dumb-init, a perl or python wait loop) ends when its work
+    // does, not at its timeout.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_reaps_every_child_is_not_held_by_the_sentinel() {
+        let Some(perl) = ["/usr/bin/perl", "/bin/perl"].into_iter().find(|p| Path::new(p).is_file()) else {
+            return;
+        };
+        let ws = std::env::temp_dir();
+        let line = format!(r#"exec {perl} -e '1 while wait() != -1; print "reaped\n"'"#);
+        let started = Instant::now();
+        let (ok, out) = run_check(&Shell::default(), &line, &ws, 3, CheckKind::Check, &NEVER);
+        let took = started.elapsed();
+        assert!(ok && out == "reaped", "{out}");
+        assert!(took < Duration::from_secs(2), "the check took {took:?}");
+        let mut h = hook(&line);
+        h.event = HookEvent::UserPrompt;
+        h.timeout_secs = 3;
+        let started = Instant::now();
+        let result = h.run(&Shell::default(), &ws, HookEvent::UserPrompt, "", "task", None, &NEVER);
+        let took = started.elapsed();
+        assert_eq!(result, HookResult::Context("reaped".into()));
+        assert!(took < Duration::from_secs(2), "the hook took {took:?}");
     }
 
     #[test]
