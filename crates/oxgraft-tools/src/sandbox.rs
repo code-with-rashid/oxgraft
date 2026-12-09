@@ -847,6 +847,16 @@ pub(crate) fn confined_net(
         return Err("a proxied sandbox has no other network".into());
     }
     let ws = workspace.canonicalize().map_err(|e| format!("workspace: {e}"))?;
+    // Review fix C1 (iteration 499, SPEC-0006 AC244): bubblewrap binds what a
+    // link points to, so an extra writable path that is a link right before
+    // the command starts (a scratchpad swapped for one) is refused, never
+    // followed. Fail closed.
+    if let Some(w) = writable.iter().find(|w| Path::new(w).symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()))
+    {
+        return Err(format!(
+            "{w} is a symbolic link; the sandbox would make what it points to writable, so the command is not run"
+        ));
+    }
     let roots = writable_roots(&ws, writable);
     let read_only = read_only_paths(&roots);
     let ancestors = protected_ancestors(&read_only, &roots);
@@ -1232,6 +1242,23 @@ mod tests {
         // Outside every writable root it is already read-only: nothing to add.
         let ro = read_only_paths(&writable_roots(&ws, &[]));
         assert!(!ro.contains(&gitdir), "{ro:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Review fix C1 (iteration 499), SPEC-0006 AC244: an extra writable path
+    // that is a link (a scratchpad swapped for one) is refused, not followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_path_that_is_a_link_is_refused() {
+        let base = temp_ws("leaf-link");
+        std::fs::create_dir_all(base.join("ws")).unwrap();
+        std::fs::create_dir_all(base.join("secret")).unwrap();
+        std::os::unix::fs::symlink(base.join("secret"), base.join("pad")).unwrap();
+        let pad = base.join("pad").to_string_lossy().to_string();
+        let Err(why) = confined("true", &base.join("ws"), std::slice::from_ref(&pad), false) else {
+            panic!("a link must be refused")
+        };
+        assert!(why.contains("is a symbolic link"), "{why}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

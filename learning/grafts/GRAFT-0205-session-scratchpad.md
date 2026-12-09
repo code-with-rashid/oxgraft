@@ -127,3 +127,14 @@ workspace files not in the final diff with and without the setting.
 ## Decision
 
 Pending.
+
+## Review fixes (review 498, iterations 499-508)
+
+- C1 (iteration 499, SPEC-0006 AC244): a scratchpad root under one of the
+  sandbox's own writable paths let a sandboxed command swap the scratchpad
+  for a link between the check before a call and bubblewrap's bind, which
+  follows links. `scratchpad::plan` now refuses such a root (no scratchpad,
+  with a warning), and the sandbox refuses to run a command whose extra
+  writable path is a link at that moment. Tests:
+  `scratchpad::tests::refuses_unsafe_places`,
+  `sandbox::tests::a_writable_path_that_is_a_link_is_refused`.

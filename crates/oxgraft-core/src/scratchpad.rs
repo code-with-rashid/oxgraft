@@ -122,6 +122,23 @@ pub fn plan(settings: &Settings, session_id: &str, workspace: &Path, sandbox: &d
     }
     let shown = dir.to_string_lossy().to_string();
     let probe = Command { program: "shell".into(), args: vec![String::new()] };
+    // Review fix C1 (iteration 499, SPEC-0006 AC244): a root that sandboxed
+    // commands may write lets one of them swap the scratchpad for a link
+    // between the check before a call and the sandbox binding it, and
+    // bubblewrap follows the link. Coarse: no scratchpad under any of the
+    // sandbox's own writable paths.
+    if let Confinement::Restricted { writable, .. } = sandbox.confinement(&probe)
+        && let Some(w) = writable.iter().map(PathBuf::from).find(|w| {
+            let w = w.canonicalize().unwrap_or_else(|_| w.clone());
+            root.starts_with(&w)
+        })
+    {
+        return Err(format!(
+            "{} lies under {}, which sandboxed commands may write, so one could replace it with a link",
+            root.display(),
+            w.display()
+        ));
+    }
     if let Confinement::Restricted { .. } = sandbox.confinement(&probe) {
         let grants = Grants { writable: vec![shown.clone()], hosts: Vec::new() };
         match Expanded::new(sandbox, grants).confinement(&probe) {
@@ -358,6 +375,23 @@ mod tests {
         assert!(plan(&t.settings(), "../x", &t.ws(), &closed()).unwrap_err().contains("can't name"));
         let git = Settings { root: t.0.join(".git/scratch") };
         assert!(plan(&git, id, &t.ws(), &closed()).unwrap_err().contains("`.git`"));
+        // SPEC-0006 AC244 (review fix C1, iteration 499): under a path the
+        // sandbox itself lets commands write, be it the root or above it.
+        for writable in [t.0.join("data"), t.0.join("data/scratchpad"), t.0.clone()] {
+            let open = Fixed(Confinement::Restricted {
+                writable: vec![writable.to_string_lossy().to_string()],
+                network: false,
+                allowed_hosts: Vec::new(),
+            });
+            let why = plan(&t.settings(), id, &t.ws(), &open).unwrap_err();
+            assert!(why.contains("which sandboxed commands may write"), "{why}");
+        }
+        let beside = Fixed(Confinement::Restricted {
+            writable: vec![t.0.join("other").to_string_lossy().to_string()],
+            network: false,
+            allowed_hosts: Vec::new(),
+        });
+        assert!(plan(&t.settings(), id, &t.ws(), &beside).is_ok(), "a writable path beside it is fine");
         // A link or a file in its place, or a directory open to others, is not used.
         let dir = plan(&t.settings(), id, &t.ws(), &closed()).unwrap();
         std::fs::write(&dir, "x").unwrap();

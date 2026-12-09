@@ -1280,3 +1280,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   name has a scratchpad's shape are swept.
 - **AC243** (GRAFT-0205) An untrusted workspace's `scratchpad = true` is
   ignored with a warning; it is off by default.
+- **AC244** (GRAFT-0205, review fix C1, iteration 499) The scratchpad is
+  not offered (AC241's warning) when its root lies under one of the OS
+  sandbox's own writable paths, where a sandboxed command could swap the
+  scratchpad for a link; and an extra writable path that is a link when a
+  sandboxed command starts is refused (the command is not run), never
+  followed, so bubblewrap can't make the link's target writable.
