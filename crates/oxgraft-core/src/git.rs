@@ -240,7 +240,7 @@ fn check_work_tree(dir: &Path) -> Result<(), String> {
 }
 
 /// Signing and driver overrides from a combined config listing.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn listing_args(listing: &[u8]) -> Vec<String> {
     listing_args_from(parse_listing(listing))
 }
