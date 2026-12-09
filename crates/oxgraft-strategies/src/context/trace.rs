@@ -154,6 +154,23 @@ fn str_field<'a>(input: &'a serde_json::Value, key: &str) -> &'a str {
     input.get(key).and_then(serde_json::Value::as_str).unwrap_or("?")
 }
 
+/// How core joins the task and the summary in a compacted history's first
+/// message (`[Context was compacted. …]`), and how that message ends.
+const COMPACTED: &str = "\n\n[Context was compacted.";
+const CONTINUE: &str = "Continue the task from where you left off.";
+
+/// The earlier work a previous compaction's first message carries (its trace
+/// or summary, without the task before it or the closing line), or `None`
+/// for any other message. Rendering only this keeps repeated compaction from
+/// copying the task again each time (review fix, SPEC-0006 AC292).
+fn carried(text: &str) -> Option<&str> {
+    let at = text.find(COMPACTED)?;
+    let rest = &text[at + 2..];
+    let body = rest.split_once("]\n").map_or(rest, |(_, body)| body);
+    let body = body.rfind(CONTINUE).map_or(body, |end| &body[..end]);
+    Some(body.trim())
+}
+
 /// Render the trace of `span`: steps in order, then the last operation on each file.
 fn render(span: &[Message]) -> String {
     let failed: HashMap<&str, bool> = span
@@ -171,7 +188,10 @@ fn render(span: &[Message]) -> String {
         let has_results = message.content.iter().any(|b| matches!(b, Block::ToolResult { .. }));
         let text = message.text();
         match message.role {
-            Role::User if !has_results && !text.trim().is_empty() => steps.push(format!("User: {}", text.trim())),
+            Role::User if !has_results && !text.trim().is_empty() => match carried(&text) {
+                Some(earlier) => steps.push(format!("Earlier work, from a previous compaction:\n{earlier}")),
+                None => steps.push(format!("User: {}", text.trim())),
+            },
             Role::Assistant if !text.trim().is_empty() => steps.push(format!("Assistant: {}", text.trim())),
             _ => {}
         }
@@ -354,6 +374,25 @@ mod tests {
         assert_eq!(messages[c.keep_from].role, Role::Assistant);
         assert!(!SummaryWithTraceFallback.prefers_model_free_compaction());
         assert!(TraceCompaction.prefers_model_free_compaction());
+    }
+
+    // SPEC-0006 AC292: a previous compaction's first message is carried as
+    // its trace, without the task in front of it, so tracing it again keeps
+    // one copy of the task.
+    #[test]
+    fn a_previous_compaction_is_carried_once() {
+        let first = "TASKMARK\n\n[Context was compacted. The earlier work, as a trace:]\nTrace of the 3 earliest \
+                     messages.\n\nSteps:\n- User: TASKMARK\n- Ran `make`\n\nContinue the task from where you left off.";
+        let mut messages = vec![Message::user(first)];
+        messages.extend(history(10, 100).into_iter().skip(1));
+        let c = TraceCompaction.compact_without_model(&messages).unwrap();
+        assert_eq!(c.summary.matches("TASKMARK").count(), 1, "{}", c.summary);
+        assert!(c.summary.contains("- Earlier work, from a previous compaction:\nTrace of the 3"), "{}", c.summary);
+        assert!(c.summary.contains("- Ran `make`") && !c.summary.contains("Continue the task"), "{}", c.summary);
+        let summary = "TASKMARK\n\n[Context was compacted. Your handover summary of the work so far:]\nDid X.\n\n\
+                       Continue the task from where you left off.";
+        assert_eq!(carried(summary), Some("Did X."));
+        assert_eq!(carried("plain task"), None);
     }
 
     #[test]

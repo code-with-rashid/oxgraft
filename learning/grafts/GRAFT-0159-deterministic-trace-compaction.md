@@ -101,3 +101,11 @@ compaction triggers.
 ## Decision
 
 Pending.
+
+Review fix (iteration 573, review-core3 #5): each manual compaction took the
+whole previous first message (task plus trace) as the task, and the trace
+copied that message again as `User: …`, so the task doubled every round
+(2, 4, 8, 16 copies). The task is now cut at the compaction marker, and the
+trace renders a previous compaction's message as its carried work only
+(SPEC-0006 AC292). Tests: `repeated_trace_compaction_keeps_one_copy_of_the_task`,
+`a_previous_compaction_is_carried_once`.

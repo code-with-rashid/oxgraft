@@ -2212,6 +2212,44 @@ fn trace_compaction_in_a_run_spends_no_model_turn() {
     assert!(session.messages[0].text().contains("[Context was compacted. The earlier work, as a trace:]"));
 }
 
+// SPEC-0006 AC292 (review fix): repeated `/compact` with `trace_compaction`
+// keeps one copy of the task in the first message (it doubled each round),
+// and the earlier traces' steps are still carried.
+#[test]
+fn repeated_trace_compaction_keeps_one_copy_of_the_task() {
+    use oxgraft_seams::{Block, Message, Role};
+    let ws = Ws::new("trace-repeat");
+    let toolkit = context_toolkit("trace_compaction");
+    let provider = Mock::new(serde_json::from_value(json!({"turns": []})).unwrap());
+    let approver = Fixed(Answer::Yes);
+    let agent =
+        Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, AgentConfig::new("mock", ws.0.clone()));
+    let add_turns = |session: &mut Session, from: usize| {
+        for i in from..from + 10 {
+            let id = format!("r{i}");
+            session.messages.push(Message::assistant(vec![
+                Block::text(format!("reading f{i}")),
+                Block::ToolUse { id: id.clone(), name: "read".into(), input: json!({"path": format!("f{i}.txt")}) },
+            ]));
+            session
+                .messages
+                .push(Message { role: Role::User, content: vec![Block::tool_result(id, "y".repeat(2_000), false)] });
+        }
+    };
+    let mut session = Session::new("mock", "t", &ws.0);
+    session.messages.push(Message::user("TASKMARK spec"));
+    add_turns(&mut session, 0);
+    let mut counts = Vec::new();
+    for round in 0..4 {
+        assert!(agent.compact_session(&mut session, &mut |_| {}), "round {round}");
+        counts.push(session.messages[0].text().matches("TASKMARK").count());
+        add_turns(&mut session, 100 * (round + 1));
+    }
+    assert_eq!(counts, vec![2, 2, 2, 2], "copies of the task in the first message after each compaction");
+    let first = session.messages[0].text();
+    assert!(first.contains("f0.txt") && first.contains("f100.txt"), "earlier steps carried: {first}");
+}
+
 // GRAFT-0159 (SPEC-0006 AC19, ADR 0012; iteration 214): when the model summary
 // fails, `summary_with_trace_fallback` compacts with a trace instead of
 // keeping the full history; the default strategy still fails the compaction.

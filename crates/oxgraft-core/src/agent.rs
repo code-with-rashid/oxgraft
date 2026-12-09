@@ -2725,6 +2725,13 @@ impl<'a> Agent<'a> {
                     .join("\n")
             })
             .unwrap_or_default();
+        // After an earlier compaction the first message is that compaction's
+        // (task, then summary or trace): only the task goes in front again,
+        // or each round would copy the earlier ones (review fix, SPEC-0006 AC292).
+        let task = match task.find("\n\n[Context was compacted.") {
+            Some(at) => task[..at].to_string(),
+            None => task,
+        };
         let before = session.compactions;
         let mut usage = Usage::default();
         let tools = self.specs(0, None, false);

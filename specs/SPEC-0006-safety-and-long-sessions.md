@@ -1714,3 +1714,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`.git/./`×n); and `env NAME=…` stays in AC283's one-pass chain, its
   assignments kept with the command (`nice env X=1 `×n, each wrapper
   still counted against AC274's limit).
+- **AC292** (review fix, iteration 573, amends AC18) Repeated compaction is
+  idempotent for the task: the task put in front of a new first message is
+  the previous first message's text up to its `[Context was compacted.`
+  marker, and a trace renders a previous compaction's first message as its
+  carried trace or summary only (no task, no closing line). After any number
+  of `/compact` rounds with `trace_compaction` the first message holds the
+  task twice (in front, and once inside the carried steps), and the earlier
+  traces' steps and files are still there.
