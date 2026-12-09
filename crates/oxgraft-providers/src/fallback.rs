@@ -122,6 +122,18 @@ impl std::fmt::Debug for Chain {
 struct Rest {
     until_ms: u64,
     error: ProviderError,
+    /// The server said how long (Retry-After).
+    hinted: bool,
+}
+
+impl Rest {
+    /// A rest the chain chose itself after an error worth retrying (a 5xx, a
+    /// network error, a 429 or 529 with no Retry-After): when no model is
+    /// awake, such a model is asked anyway, paced by the caller's retry
+    /// backoff (SPEC-0001 AC121).
+    fn soft(&self) -> bool {
+        self.error.retryable() && !self.hinted
+    }
 }
 
 type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
@@ -156,10 +168,12 @@ impl Chain {
         self
     }
 
-    fn awake(&self, i: usize, now: u64, images: bool) -> bool {
+    /// Whether model `i` may be asked now; with `probe`, a soft rest doesn't
+    /// count (see [`Rest::soft`]).
+    fn awake(&self, i: usize, now: u64, images: bool, probe: bool) -> bool {
         let rests = self.rests.lock().unwrap_or_else(|e| e.into_inner());
         let member = &self.members[i];
-        rests[i].as_ref().is_none_or(|r| r.until_ms <= now)
+        rests[i].as_ref().is_none_or(|r| r.until_ms <= now || (probe && r.soft()))
             && (!images || member.provider.accepts_images(&member.model))
     }
 
@@ -186,6 +200,9 @@ impl Chain {
     ) -> Result<Completion, ProviderError> {
         let images = has_images(request);
         let order = self.order(request);
+        // No model awake: the ones on a soft rest are asked anyway.
+        let start = (self.clock)();
+        let probe = !order.iter().any(|&i| self.awake(i, start, images, false));
         // The configured model's failure in this call, and the latest one.
         let mut head: Option<ProviderError> = None;
         let mut last: Option<ProviderError> = None;
@@ -193,7 +210,7 @@ impl Chain {
         while at < order.len() {
             let i = order[at];
             let now = (self.clock)();
-            if !self.awake(i, now, images) {
+            if !self.awake(i, now, images, probe) {
                 at += 1;
                 continue;
             }
@@ -206,6 +223,7 @@ impl Chain {
             let err = match result {
                 Ok(mut c) => {
                     *self.served.lock().unwrap_or_else(|e| e.into_inner()) = i;
+                    self.rests.lock().unwrap_or_else(|e| e.into_inner())[i] = None;
                     if i != 0 {
                         self.tag(&mut c, i);
                     }
@@ -228,14 +246,15 @@ impl Chain {
                 let mut rests = self.rests.lock().unwrap_or_else(|e| e.into_inner());
                 for (j, m) in self.members.iter().enumerate() {
                     if j == i || (cause == Cause::Auth && m.key == member.key) {
-                        rests[j] = Some(Rest { until_ms: now + rest_ms, error: err.clone() });
+                        let hinted = err.retry_after_ms.is_some() && cause != Cause::Rejected;
+                        rests[j] = Some(Rest { until_ms: now + rest_ms, error: err.clone(), hinted });
                     }
                 }
             }
             if self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(err);
             }
-            match (at + 1..order.len()).find(|&k| self.awake(order[k], now, images)) {
+            match (at + 1..order.len()).find(|&k| self.awake(order[k], now, images, probe)) {
                 Some(next) => {
                     (self.notify)(&Notice {
                         from: member.label.clone(),
@@ -288,18 +307,20 @@ impl Chain {
         }
     }
 
-    /// No model could take the request (SPEC-0001 AC114, AC120). The error is
-    /// one worth waiting for if any model rests on one: that of the model
-    /// that wakes first, with a retry hint for when it wakes, so the caller's
-    /// retry policy (SPEC-0001 AC5) decides whether to wait. Otherwise the
-    /// configured model's failure in this call, or the latest one, or that of
-    /// the model that wakes first.
+    /// No model could take the request (SPEC-0001 AC114, AC120, AC121). The
+    /// error is one worth waiting for if any model rests on one: that of the
+    /// model that wakes first. Its retry hint is only ever a server's: none
+    /// while a model rests softly (the caller's backoff paces the next try,
+    /// which asks that model again), else the time until the first model
+    /// wakes. Otherwise the configured model's failure in this call, or the
+    /// latest one, or that of the model that wakes first.
     fn all_resting(&self, head: Option<ProviderError>, last: Option<ProviderError>) -> ProviderError {
         let now = (self.clock)();
         let rests = self.rests.lock().unwrap_or_else(|e| e.into_inner());
         let resting = || rests.iter().flatten().filter(|r| r.until_ms > now);
         let retryable = resting().filter(|r| r.error.retryable()).min_by_key(|r| r.until_ms);
         let soonest = retryable.or_else(|| resting().min_by_key(|r| r.until_ms));
+        let soft = resting().any(Rest::soft);
         let mut err = match (retryable, head.or(last), soonest) {
             (Some(r), _, _) => r.error.clone(),
             (None, Some(e), _) => e,
@@ -308,7 +329,10 @@ impl Chain {
                 ProviderError::new("oxgraft", ErrorKind::Config, "no model in the fallback chain can take this request")
             }
         };
-        if let Some(r) = soonest {
+        if soft && err.retryable() {
+            err.message = format!("{}; no model in the fallback chain could take the request", err.message);
+            err.retry_after_ms = None;
+        } else if let Some(r) = soonest {
             let wait = r.until_ms - now;
             err.message = format!(
                 "{}; every model in the fallback chain is resting (the first wakes in {} s)",
@@ -736,6 +760,32 @@ mod tests {
             .messages
             .push(Message { role: oxgraft_seams::Role::User, content: vec![Block::tool_result("t", "x", false)] });
         assert_eq!(text(&chain.complete(&tool_loop).unwrap()), "a again");
+    }
+
+    // GRAFT-0200 review fix, SPEC-0001 AC121: a rest the chain chose itself (a
+    // 5xx or network error with no Retry-After) is not a server's hint: the
+    // caller's own backoff paces the retry, which asks such a model again.
+    #[test]
+    fn rests_without_a_server_hint_leave_retries_to_the_caller() {
+        for error in ["server_error", "transient", "overloaded"] {
+            let (chain, _, _) = chain(vec![
+                member("a", "ka", serde_json::json!([{"error": error}, {"text": "a back"}])),
+                member("b", "kb", serde_json::json!([{"error": error}, {"text": "should not be asked"}])),
+            ]);
+            let e = chain.complete(&req()).unwrap_err();
+            assert_eq!((e.kind, e.retry_after_ms), (ErrorKind::Transient, None), "{error}: {e}");
+            assert!(!e.message.contains("wakes"), "{e}");
+            assert_eq!(text(&chain.complete(&req()).unwrap()), "a back", "{error}: asked again on the retry");
+        }
+        // A server's hint is kept, and nobody is asked before it ends.
+        let (chain, _, clock) = chain(vec![
+            member("a", "ka", serde_json::json!([{"error": "server_error", "retry_after_ms": 5_000}, {"text": "a"}])),
+            member("b", "kb", serde_json::json!([{"error": "transient"}, {"text": "b back"}])),
+        ]);
+        assert_eq!(chain.complete(&req()).unwrap_err().retry_after_ms, None, "b may be asked again at once");
+        assert_eq!(text(&chain.complete(&req()).unwrap()), "b back", "a's hint holds");
+        clock.fetch_add(5_000, Ordering::Relaxed);
+        assert_eq!(text(&chain.complete(&req()).unwrap()), "a");
     }
 
     // GRAFT-0200, SPEC-0001 AC113: after the user interrupted, no other model is asked.

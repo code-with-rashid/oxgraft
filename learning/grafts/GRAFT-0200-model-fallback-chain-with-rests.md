@@ -164,3 +164,16 @@ supplies the error and its retry hint (SPEC-0001 AC119, AC120). Tests:
 `a_fallback_that_rejects_the_request_keeps_the_retryable_error`,
 `a_rejected_tool_loop_goes_back_to_the_configured_model`,
 `a_rejecting_fallback_still_lets_the_run_retry`.
+
+## Review fix (iteration 431)
+
+The chain's own rests replaced the loop's quick retries: a 500 on every
+model rested each 5 minutes, the error carried that as a retry hint, and the
+loop stopped with "the server asked to wait 300 s" where without a chain the
+500 is retried after about a second (a network blip: 60 s per retry instead
+of 1, 2, 4 s). A rest the chain chose itself after a retryable error is now
+soft: when no model is awake, soft-resting models are asked anyway, and the
+error carries no hint, so the loop's backoff paces them. Only a server's
+Retry-After becomes a hint (SPEC-0001 AC121). Tests:
+`rests_without_a_server_hint_leave_retries_to_the_caller`,
+`server_errors_on_every_model_are_retried_promptly`.

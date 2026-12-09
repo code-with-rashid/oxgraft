@@ -497,3 +497,10 @@ provider-neutral conversation model and a small `Provider` trait.
   the retryable one that wakes first, so the run is retried as it would be
   without a chain. Otherwise it is the configured model's failure in this
   call, else the latest one.
+- **AC121** (review fix 431, amends AC111, AC114) A rest the chain chose
+  itself after a retryable error (a 5xx, a network error, a 429 or 529 with
+  no `Retry-After`) only orders the models: when no model is awake, such a
+  model is asked anyway, and the error that reaches the loop then carries no
+  retry hint, so AC5 retries on its usual backoff (as without a chain). Only
+  a server's `Retry-After` becomes a retry hint, so a wait past AC5's
+  longest is never reported as one the server asked for when it didn't.

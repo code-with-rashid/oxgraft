@@ -3222,6 +3222,24 @@ fn a_rejecting_fallback_still_lets_the_run_retry() {
     assert!(ev.iter().any(|e| matches!(e, Event::Message { text, .. } if text == "a after a wait")));
 }
 
+// GRAFT-0200 review fix, SPEC-0001 AC121: a 5xx on every model is retried on
+// the usual backoff (about a second), not stopped as a 5-minute server hint.
+#[test]
+fn server_errors_on_every_model_are_retried_promptly() {
+    let ws = Ws::new("fallback-5xx");
+    let a = named_script(&ws, "a.json", json!([{"error": "server_error"}, {"text": "a recovered"}]));
+    let b = named_script(&ws, "b.json", json!([{"error": "server_error"}]));
+    user_config(&ws, &format!("[provider]\nfallback = [{b:?}]\n"));
+    let out = ws.oxgraft(&["run", "--json", "--model", &a, "hi"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let ev = events(&out);
+    let waits: Vec<u64> =
+        ev.iter().filter_map(|e| if let Event::Retrying { wait_ms, .. } = e { Some(*wait_ms) } else { None }).collect();
+    assert!(matches!(waits.as_slice(), [w] if *w < 5_000), "{waits:?}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("server asked"));
+    assert!(ev.iter().any(|e| matches!(e, Event::Message { text, .. } if text == "a recovered")));
+}
+
 // GRAFT-0200, SPEC-0001 AC110, AC111: over real HTTP, a refused key (401)
 // rests every model behind it: the second OpenAI model is never asked.
 #[test]
