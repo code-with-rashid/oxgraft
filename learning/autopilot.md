@@ -181,7 +181,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-cli 1, 2, 7 (session/checkpoint inputs; 655–657)
 - [x] Fix review-cli 3, 4, 5, 6, 8 (660–664)
 - [x] CI: planted-session e2e failed on Linux: a skipped file's coarse mtime fell before the valid session's `updated`, so `last` resumed it; skipped files within the 2 s slack now count as newer (665)
-- [ ] Review of context strategies (report review-context; running)
+- [x] Review of context strategies (report review-context: 4 correctness — `trace_compaction` duplicates a large task so compaction grows the history and the run fails; an overflow from the newest tool results can't be recovered; Ctrl-C during overflow compaction ends Failed; `/compact` in chat restates the first run's task —, 4 minor)
+- [ ] Fix review-context findings (670–677)
 - [ ] Review of sandbox, network controls and web tools (report review-sandbox; running)
 - [ ] Flaky once under load: `sandbox_expansion::unsafe_expansions_are_refused_without_asking` (the `touch /etc/x` case, line 364) failed in one full run while a sandbox reviewer ran bwrap experiments; passed 4 runs after. Reproduce under load and find the cause
 - [x] Fix review-tools 2, 3, 4, 6, 7 (645–649)
