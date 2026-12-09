@@ -2321,7 +2321,10 @@ fn glob_readings(args: &[Word]) -> Vec<Vec<Word>> {
 }
 
 /// Whether the shell glob `pattern` (`*`, `?`, `[…]` with ranges and `!`
-/// or `^`) matches all of `text`; a `[` with no `]` is a literal.
+/// or `^`) matches all of `text`; a `[` with no `]` is a literal. A class
+/// holding a POSIX class, equivalence class or collating symbol
+/// (`[[:lower:]]`, `[[=a=]]`, `[[.a.]]`) matches any character, negated or
+/// not: it isn't modelled, so it fails closed (review fix 478).
 fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
     // One character class at `p`: whether it matches `c`, and where it ends.
     let class = |p: usize, c: u8| -> Option<(bool, usize)> {
@@ -2331,8 +2334,17 @@ fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
             i += 1;
         }
         let first = i;
-        let mut hit = false;
+        let (mut hit, mut any) = (false, false);
         while i < pattern.len() && (pattern[i] != b']' || i == first) {
+            // `[:name:]`, `[=c=]`, `[.c.]`: up to its own closing `:]`.
+            if pattern[i] == b'['
+                && let Some(&kind @ (b':' | b'=' | b'.')) = pattern.get(i + 1)
+                && let Some(end) = pattern[i + 2..].windows(2).position(|w| w[0] == kind && w[1] == b']')
+            {
+                any = true;
+                i += 2 + end + 2;
+                continue;
+            }
             if pattern.get(i + 1) == Some(&b'-') && pattern.get(i + 2).is_some_and(|b| *b != b']') {
                 hit |= (pattern[i]..=pattern[i + 2]).contains(&c);
                 i += 3;
@@ -2341,7 +2353,7 @@ fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
                 i += 1;
             }
         }
-        (i < pattern.len()).then_some((hit != negate, i + 1))
+        (i < pattern.len()).then_some((any || hit != negate, i + 1))
     };
     let (mut p, mut t) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -4886,6 +4898,16 @@ mod tests {
         assert!(!glob_matches(b"r[m", b"rm") && glob_matches(b"r[m", b"r[m") && !glob_matches(b"py*", b"rm"));
         let long = "*".repeat(3000) + "x";
         assert!(!glob_matches(long.as_bytes(), b"rm"));
+        // Review fix 478, SPEC-0006 AC233: POSIX classes match any character.
+        assert!(glob_matches(b"[[:lower:]]ill", b"kill") && glob_matches(b"k[[:alpha:]]ll", b"kill"));
+        assert!(glob_matches(b"[![:digit:]]m", b"rm") && glob_matches(b"[[=r=]]m", b"rm"));
+        assert!(!glob_matches(b"[[:lower:]]x", b"rm") && glob_matches(b"[[:", b"[[:"));
+        assert_rails(&[
+            "uv run /bin/[[:lower:]]ill -9 -1",
+            "/bin/[[:lower:]]ill -9 -1",
+            "uv run /bin/k[[:lower:]]ll -9 -1",
+            "/bin/r[[:alpha:]] -r /home/me",
+        ]);
     }
 
     // Review fix 468, SPEC-0006 AC223: a substitution in an array subscript

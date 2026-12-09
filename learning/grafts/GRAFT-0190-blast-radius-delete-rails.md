@@ -649,3 +649,13 @@ arithmetic (`((`) on the line, and `$((` whose first `)` starts `))` is
 arithmetic; `$((rm -r ~) )`, a substitution to bash, still counts. The scan
 stays one pass from the right (SPEC-0006 AC231). Test:
 `substitutions_in_array_subscripts_are_rails`.
+
+## Review fix (iteration 478)
+
+467's glob matcher read `[[:lower:]]` as the set of the characters `[`,
+`:`, `l`, `o` …, so `/bin/[[:lower:]]ill -9 -1` and `uv run
+/bin/k[[:lower:]]ll -9 -1` (signal every process of the user) were
+allowed. A class holding `[:…:]`, `[=…=]` or `[.….]` now matches any
+character, negated or not, which fails closed without modelling the
+classes (SPEC-0006 AC233). Test:
+`globs_and_expansions_where_a_runner_expects_its_program_are_judged`.

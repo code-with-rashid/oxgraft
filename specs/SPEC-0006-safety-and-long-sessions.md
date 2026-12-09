@@ -1203,3 +1203,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `build() { cargo build --release "$@"; }; build --features x`, `t() {
   npm test -- "$@"; }; t foo` and `eval "$(ssh-agent -s)" && ssh-add` are
   not.
+- **AC233** (review fix 478, amends AC222) In the glob a command word may
+  hold, a bracket class holding a POSIX class, equivalence class or
+  collating symbol (`[[:lower:]]`, `[[=r=]]`, `[[.r.]]`) matches any
+  character, negated or not. `/bin/[[:lower:]]ill -9 -1`, `uv run
+  /bin/k[[:lower:]]ll -9 -1` and `/bin/r[[:alpha:]] -r /home/me` are rails.
