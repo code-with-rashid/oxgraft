@@ -348,3 +348,9 @@ trips. Every step is an event on the protocol stream.
   interrupt stops the check and its group promptly and the check fails as
   interrupted. A second Ctrl-C, which exits Oxgraft, stops the running checks'
   groups first.
+- **AC104** (review fix 359, amends AC101 and AC103) The interrupt flag is
+  also polled while a check's output is waited for after its shell exited
+  (AC101), so an interrupt that comes while a process it left in the
+  background still holds stdout or stderr open (`npm run dev & npm test`)
+  stops the wait and the check's group promptly, and the check fails as
+  interrupted, instead of waiting out the check's timeout.

@@ -200,3 +200,7 @@ scripts) without letting a cloned repository run code unasked.
   A second Ctrl-C, which exits Oxgraft, stops running hooks' groups as it
   does checks'. On Windows the tree is ended with `taskkill /T` at a timeout
   or interrupt, while the shell still runs.
+- **AC55** (review fix 359, amends AC53 and AC54) An interrupt that comes
+  while a running hook's output is waited for after its shell exited (AC53)
+  stops the wait and the hook's group promptly, and the hook fails as
+  interrupted, instead of waiting out the hook's timeout.

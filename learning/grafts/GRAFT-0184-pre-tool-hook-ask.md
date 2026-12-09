@@ -141,3 +141,11 @@ on-time exit: unlike a check, a hook may start a service on purpose, and the
 checks. Windows ends the tree with `taskkill /T` at a timeout or interrupt
 (SPEC-0005 AC54). Tests: hooks `a_hook_that_overstays_leaves_nothing_running`,
 `an_interrupt_stops_a_running_hook`.
+
+## Review fix (iteration 359)
+
+As for checks (GRAFT-0039), the wait for a hook's output after its shell
+exited ignored the cancel flag, so an interrupt waited out the hook's timeout
+while a background process held a pipe. The wait now polls the flag; an
+interrupt stops it and the hook's group, and the hook fails as interrupted
+(SPEC-0005 AC55). Test: hooks `an_interrupt_stops_the_wait_for_held_output`.

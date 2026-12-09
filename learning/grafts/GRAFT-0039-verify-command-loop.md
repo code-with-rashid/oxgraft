@@ -62,3 +62,13 @@ timeout or interrupt. Since the group no longer gets the terminal's Ctrl-C,
 running checks before exiting on a second Ctrl-C (SPEC-0003 AC102-AC103).
 Hooks keep their own code and are unchanged. Tests: hooks
 `a_check_leaves_nothing_running`, `an_interrupt_stops_a_check`.
+
+## Review fix (iteration 359)
+
+After the shell exited, the wait for output a background process still held
+open (`npm run dev & npm test`) blocked until the check's timeout and never
+looked at the cancel flag, so Ctrl-C did nothing for up to 300 s (600 s for
+the finish check). The pipes are now waited for in 100 ms slices that check
+the flag; an interrupt stops the wait and the group, and the check fails as
+interrupted (SPEC-0003 AC104). Test: hooks
+`an_interrupt_stops_the_wait_for_held_output`.

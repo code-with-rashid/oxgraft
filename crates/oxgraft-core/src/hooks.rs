@@ -158,8 +158,8 @@ impl Hook {
             Err(e) => return HookResult::Failed(format!("hook `{}` could not start: {e}", self.command)),
         };
         let started = Instant::now();
-        let err_pipe = PipeReader::spawn(child.stderr.take());
-        let out_pipe = PipeReader::spawn(child.stdout.take());
+        let mut err_pipe = PipeReader::spawn(child.stderr.take());
+        let mut out_pipe = PipeReader::spawn(child.stdout.take());
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
         // Only an interrupt that comes while the hook runs stops it: a
         // session_end hook that runs after Ctrl-C ended the turn still runs.
@@ -176,15 +176,20 @@ impl Hook {
         // stderr open: wait for the pipes only until the hook's timeout runs out
         // (review fix 346, SPEC-0005 AC53), then go on with what was read. A
         // pre_tool hook whose output is incomplete blocks the call (fail closed).
+        // An interrupt during that wait stops it and the hook's group (review
+        // fix 359, SPEC-0005 AC55).
         let deadline = (started + timeout).max(Instant::now() + PIPE_GRACE);
-        let (err_bytes, err_done) = err_pipe.finish(deadline);
-        let (out_bytes, out_done) = out_pipe.finish(deadline);
+        let Ok(ended) = wait_pipes(&mut [&mut err_pipe, &mut out_pipe], deadline, cancel) else {
+            end_tracked(pid, true);
+            return HookResult::Failed(format!("hook `{}` was interrupted", self.command));
+        };
+        let (err_bytes, out_bytes) = (err_pipe.take(), out_pipe.take());
         // What still held the output open has overstayed the hook's timeout and
         // is stopped with its group; a background command whose output was
         // redirected (`daemon >/dev/null 2>&1 &`, as the message below advises)
         // is the hook's to keep, and keeps running (review fix 358, SPEC-0005 AC54).
-        end_tracked(pid, !(err_done && out_done));
-        if decides && !(err_done && out_done) {
+        end_tracked(pid, !ended);
+        if decides && !ended {
             return HookResult::Failed(format!(
                 "hook `{}` exited, but a process it started still held its output open after {}s \
                  (redirect a background command's output, e.g. `cmd >/dev/null 2>&1 &`)",
@@ -276,6 +281,8 @@ const PIPE_GRACE: Duration = Duration::from_millis(250);
 struct PipeReader {
     buf: Arc<Mutex<Vec<u8>>>,
     done: mpsc::Receiver<()>,
+    /// The pipe reached its end.
+    ended: bool,
 }
 
 impl PipeReader {
@@ -300,15 +307,30 @@ impl PipeReader {
             }
             let _ = tx.send(());
         });
-        Self { buf, done }
+        Self { buf, done, ended: false }
     }
 
-    /// What was read by `deadline`, and whether the pipe reached its end.
-    fn finish(self, deadline: Instant) -> (Vec<u8>, bool) {
-        let wait = deadline.saturating_duration_since(Instant::now());
-        let done = self.done.recv_timeout(wait).is_ok();
-        let bytes = std::mem::take(&mut *self.buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        (bytes, done)
+    /// What was read so far.
+    fn take(self) -> Vec<u8> {
+        std::mem::take(&mut *self.buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+}
+
+/// Wait until every pipe reached its end or `deadline` passed, in
+/// [`CANCEL_POLL`] slices, so an interrupt (`cancel`) is seen promptly even
+/// while a process left in the background holds a pipe open (review fix 359,
+/// SPEC-0003 AC104). Whether all pipes ended, or `Interrupted`.
+fn wait_pipes(pipes: &mut [&mut PipeReader], deadline: Instant, cancel: Option<&AtomicBool>) -> Result<bool, Stopped> {
+    loop {
+        let Some(open) = pipes.iter_mut().find(|p| !p.ended) else { return Ok(true) };
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Err(Stopped::Interrupted);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        open.ended = open.done.recv_timeout(left.min(CANCEL_POLL)).is_ok();
     }
 }
 
@@ -381,8 +403,8 @@ pub fn run_check(
         Err(e) => return (false, format!("could not start `{command}`: {e}")),
     };
     let started = Instant::now();
-    let out_pipe = PipeReader::spawn(child.stdout.take());
-    let err_pipe = PipeReader::spawn(child.stderr.take());
+    let mut out_pipe = PipeReader::spawn(child.stdout.take());
+    let mut err_pipe = PipeReader::spawn(child.stderr.take());
     let timeout = Duration::from_secs(timeout_secs.max(1));
     let ok = match wait_tracked(&mut child, pid, started, timeout, Some(cancel)) {
         Ok(status) => status.success(),
@@ -394,14 +416,15 @@ pub fn run_check(
     // stderr open: wait for the pipes only until the check's timeout runs out
     // (at least PIPE_GRACE after exit), then go on with what was read. A check
     // whose output was cut off fails (fail closed; review fix 349, SPEC-0003 AC101).
+    // An interrupt during that wait stops it (review fix 359, SPEC-0003 AC104).
     let deadline = (started + timeout).max(Instant::now() + PIPE_GRACE);
-    let (out_bytes, out_done) = out_pipe.finish(deadline);
-    let (err_bytes, err_done) = err_pipe.finish(deadline);
+    let ended = wait_pipes(&mut [&mut out_pipe, &mut err_pipe], deadline, Some(cancel));
     // Then whatever it left running is stopped (SPEC-0003 AC102).
     end_tracked(pid, true);
-    let mut text = String::from_utf8_lossy(&out_bytes).into_owned();
-    text.push_str(&String::from_utf8_lossy(&err_bytes));
-    let cut_off = !(out_done && err_done);
+    let Ok(ended) = ended else { return (false, format!("`{command}` was interrupted")) };
+    let mut text = String::from_utf8_lossy(&out_pipe.take()).into_owned();
+    text.push_str(&String::from_utf8_lossy(&err_pipe.take()));
+    let cut_off = !ended;
     if cut_off {
         text = format!(
             "{}\n[`{command}` exited, but a process it started still held its output open after \
@@ -836,6 +859,53 @@ mod tests {
         h.event = HookEvent::SessionEnd;
         let result = h.run(&Shell::default(), &ws, HookEvent::SessionEnd, "", "{}", None, &cancel);
         assert_eq!(result, HookResult::Feedback("cleaned up".into()));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // Review fix 359, SPEC-0003 AC104 and SPEC-0005 AC55: an interrupt that
+    // comes after the shell exited, while something it left in the background
+    // still holds its output open, stops the wait (and the group) promptly.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_stops_the_wait_for_held_output() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-held-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let interrupt_soon = || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&cancel);
+            let setter = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                flag.store(true, Ordering::SeqCst);
+            });
+            (cancel, setter)
+        };
+        let command = "sleep 5 & echo $! > bg.pid; echo started";
+        let (cancel, setter) = interrupt_soon();
+        let started = Instant::now();
+        let (ok, text) = run_check(&Shell::default(), command, &ws, 4, true, &cancel);
+        setter.join().unwrap();
+        let took = started.elapsed();
+        let pid = std::fs::read_to_string(ws.join("bg.pid")).unwrap().trim().to_string();
+        let leaked = still_running(&pid);
+        let _ = Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
+        assert!(took < Duration::from_secs(3), "check took {took:?}");
+        assert!(!ok && text.contains("was interrupted"), "{text}");
+        assert!(!leaked, "the background process {pid} outlived the interrupted check");
+
+        let mut h = hook("sleep 5 & echo $! > bg.pid; exit 0");
+        h.event = HookEvent::PostTool;
+        h.timeout_secs = 4;
+        let (cancel, setter) = interrupt_soon();
+        let started = Instant::now();
+        let result = h.run(&Shell::default(), &ws, HookEvent::PostTool, "bash", "{}", Some(""), &cancel);
+        setter.join().unwrap();
+        let took = started.elapsed();
+        let pid = std::fs::read_to_string(ws.join("bg.pid")).unwrap().trim().to_string();
+        let leaked = still_running(&pid);
+        let _ = Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
+        assert!(took < Duration::from_secs(3), "hook took {took:?}");
+        assert!(matches!(&result, HookResult::Failed(m) if m.contains("was interrupted")), "{result:?}");
+        assert!(!leaked, "the background process {pid} outlived the interrupted hook");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
