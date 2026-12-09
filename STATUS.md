@@ -81,6 +81,9 @@ NUL-separated checkpoint git output is no longer trimmed (629).
 Upstream: freehand v0.1.5 reviewed (630, GRAFT-0210 proposed). qwen-code
 v0.29.8 is NOT reviewed: this session can't read QwenLM/qwen-code (release
 page 403, repo access refused); `last_reviewed` stays v0.29.7.
+Maintainer question (review-tools): workspace skills can shadow the user's own
+skills by name with no trust check (subagents have one). Not changed; decide
+whether untrusted workspaces may override user skills.
 Proposed and waiting for the maintainer: ADR 0017 (model-directed context
 pruning, GRAFT-0198; request-view stubs, stored history untouched), ADR 0018,
 ADR 0019 (reasoning-token count, GRAFT-0201; optional `Usage.reasoning_tokens`),
