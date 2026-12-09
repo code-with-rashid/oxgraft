@@ -8,7 +8,8 @@
 //! Off by default (`AgentConfig::wrap_up_on_limit`, trial). Never after
 //! Ctrl-C, never for subagents, and only while the token budget covers one more
 //! request of the size of the last one (the estimate the pre-finish checklist
-//! uses, SPEC-0003 AC91). SPEC-0003 AC120-AC126.
+//! uses, SPEC-0003 AC91, plus the tool results added since: review fix 378).
+//! SPEC-0003 AC120-AC128.
 
 /// The limit that stopped the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,29 @@ pub fn fits(budget: Option<u64>, used: u64, last_context: u64) -> bool {
     budget.is_none_or(|b| used.saturating_add(estimate(last_context)) <= b)
 }
 
+/// Whether the run stops on the budget before a turn: past it (the plain
+/// check), or, with the wrap-up on, when the turn and the wrap-up after it
+/// would not both fit while the wrap-up alone still does. When even the
+/// wrap-up alone doesn't fit, stopping early would only lose the turn, so the
+/// turn runs as it would with the wrap-up off (review fix 378, AC127).
+pub fn stop_before_turn(budget: u64, used: u64, on: bool, next_context: u64) -> bool {
+    used > budget || (used.saturating_add(reserve(on, next_context)) > budget && fits(Some(budget), used, next_context))
+}
+
+/// The next request's estimated context: the last request's (input + output)
+/// plus the messages added after its reply (`since`, tool results), which it
+/// will carry too; 0 before the run's first request (review fix 378).
+pub fn next_context(
+    last_context: u64,
+    since: &[oxgraft_seams::Message],
+    elided: &std::collections::BTreeSet<String>,
+) -> u64 {
+    if last_context == 0 {
+        return 0;
+    }
+    last_context.saturating_add(crate::context::view_tokens(since, elided) as u64)
+}
+
 /// The instruction sent as the last user message of the wrap-up request.
 pub fn message(reason: &str) -> String {
     format!(
@@ -83,6 +107,53 @@ mod tests {
         assert_eq!(reserve(false, 400), 0);
         assert_eq!(reserve(true, 0), 0, "the first turn always runs");
         assert_eq!(reserve(true, 400), 2 * (400 + extra));
+    }
+
+    // SPEC-0003 AC127 (review fix 378): the reserve stops the run only when
+    // the wrap-up then fits; with a request over half the budget the turn runs
+    // as with the wrap-up off, so the wrap-up never makes a run worse.
+    #[test]
+    fn the_reserve_stops_only_when_the_wrap_up_then_fits() {
+        let e = estimate(400);
+        // Room for a turn and the wrap-up: go on.
+        assert!(!stop_before_turn(10_000, 400, true, 400));
+        // Room for the wrap-up only: stop (and the wrap-up fits).
+        let used = 1_000 - e - 1;
+        assert!(stop_before_turn(1_000, used, true, 400));
+        assert!(fits(Some(1_000), used, 400));
+        // B/2 < e <= B, after turn 1: no room for the wrap-up either, so the
+        // turn runs, as it does with the wrap-up off.
+        let budget = e + e / 2;
+        assert!(!fits(Some(budget), e, 400));
+        assert!(!stop_before_turn(budget, e, true, 400));
+        assert_eq!(stop_before_turn(budget, e, true, 400), stop_before_turn(budget, e, false, 400));
+        // Past the budget: always stop; off, the plain check.
+        assert!(stop_before_turn(1_000, 1_001, true, 400));
+        assert!(stop_before_turn(1_000, 1_001, false, 0));
+        assert!(!stop_before_turn(1_000, 1_000, false, 400));
+    }
+
+    // SPEC-0003 AC127 (review fix 378): what was added after the last reply
+    // (tool results) counts toward the next request.
+    #[test]
+    fn the_estimate_counts_tool_results_added_since_the_last_request() {
+        use oxgraft_seams::{Block, Message, Role};
+        let result = Message {
+            role: Role::User,
+            content: vec![Block::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "x".repeat(4_000),
+                is_error: false,
+                images: Vec::new(),
+            }],
+        };
+        let none = std::collections::BTreeSet::new();
+        let grown = next_context(400, std::slice::from_ref(&result), &none);
+        assert!(grown >= 400 + 900, "{grown}");
+        assert_eq!(next_context(400, &[], &none), 400);
+        assert_eq!(next_context(0, std::slice::from_ref(&result), &none), 0, "before the first request");
+        let elided = std::collections::BTreeSet::from(["t1".to_string()]);
+        assert!(next_context(400, std::slice::from_ref(&result), &elided) < grown, "a stubbed result is small");
     }
 
     // SPEC-0003 AC120 (GRAFT-0191): the instruction names the limit and asks

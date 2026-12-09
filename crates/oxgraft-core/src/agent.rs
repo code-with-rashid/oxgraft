@@ -567,7 +567,12 @@ struct Stopped<'a> {
     checklist_answer: &'a mut Option<String>,
     /// The limit that stopped the run; `None` for Ctrl-C.
     limit: Option<crate::wrap_up::Limit>,
+    /// The next request's estimated context: the last request's (input +
+    /// output) plus what was appended since (tool results); 0 before the
+    /// run's first request (review fix 378).
     last_context: u64,
+    /// The output limit the turns use now (raised after a cut-off reply).
+    max_tokens: u32,
     tools: &'a [ToolSpec],
     system: &'a str,
     /// `wrap_up_on_limit` is on and this is the top-level run, not a subagent.
@@ -1492,14 +1497,23 @@ impl<'a> Agent<'a> {
         // GRAFT-0191: the last request's context (input + output), the
         // estimate of the next request's size, and the tools it offered.
         let mut last_context = 0u64;
+        // How many messages the history held once the last reply was added:
+        // what came after (tool results) is in the next request too.
+        let mut sent = 0usize;
         let mut last_tools: Vec<ToolSpec> = Vec::new();
         let wrap_up = self.config.wrap_up_on_limit && depth == 0;
 
         for turn in 1..=self.config.max_turns {
+            let next_context = crate::wrap_up::next_context(
+                last_context,
+                &session.messages[sent.min(session.messages.len())..],
+                &session.elided_outputs,
+            );
             let mut stopped = Stopped {
                 checklist_answer: &mut checklist_answer,
                 limit: None,
-                last_context,
+                last_context: next_context,
+                max_tokens,
                 tools: &last_tools,
                 system: &system,
                 wrap_up,
@@ -1510,11 +1524,16 @@ impl<'a> Agent<'a> {
             }
             // With the wrap-up on, the run stops while the next turn and the
             // wrap-up would still both fit, so the wrap-up isn't priced out
-            // (SPEC-0003 AC121). Off, this is the plain budget check.
+            // (SPEC-0003 AC121), but only when the wrap-up then fits: else the
+            // turn runs as it would with the wrap-up off (review fix 378, AC127).
+            // Off, this is the plain budget check.
             if let Some(budget) = self.config.max_session_tokens
-                && (usage.input_tokens + usage.output_tokens)
-                    .saturating_add(crate::wrap_up::reserve(wrap_up, last_context))
-                    > budget
+                && crate::wrap_up::stop_before_turn(
+                    budget,
+                    usage.input_tokens + usage.output_tokens,
+                    wrap_up,
+                    next_context,
+                )
             {
                 let status = Status::Stopped(format!("token budget exhausted ({budget} tokens)"));
                 stopped.limit = Some(crate::wrap_up::Limit::TokenBudget);
@@ -1752,6 +1771,7 @@ impl<'a> Agent<'a> {
                 })
                 .collect();
             session.messages.push(assistant);
+            sent = session.messages.len();
             self.save(session, emit);
 
             if completion.stop == StopReason::Refusal {
@@ -2169,7 +2189,12 @@ impl<'a> Agent<'a> {
         let mut stopped = Stopped {
             checklist_answer: &mut checklist_answer,
             limit: Some(crate::wrap_up::Limit::MaxTurns),
-            last_context,
+            last_context: crate::wrap_up::next_context(
+                last_context,
+                &session.messages[sent.min(session.messages.len())..],
+                &session.elided_outputs,
+            ),
+            max_tokens,
             tools: &last_tools,
             system: &system,
             wrap_up,
@@ -2260,7 +2285,8 @@ impl<'a> Agent<'a> {
             system: stopped.system.to_string(),
             messages,
             tools: stopped.tools.to_vec(),
-            max_tokens: self.config.max_tokens,
+            // The limit the turns use now: raised after a cut-off reply (review fix 378, AC128).
+            max_tokens: stopped.max_tokens,
             // Same prefix as the turn requests, so the same cache key (GRAFT-0146).
             session_id: Some(session.id.clone()),
         };

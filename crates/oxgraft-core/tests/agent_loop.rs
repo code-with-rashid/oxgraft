@@ -4378,6 +4378,79 @@ fn wrap_up_keeps_room_in_the_token_budget() {
     );
 }
 
+// SPEC-0003 AC127 (review fix 378): with a request over half the budget,
+// the reserve would stop the run before turn 2 and the wrap-up would not fit
+// either; the turn now runs, so the run goes as far as with the wrap-up off.
+#[test]
+fn wrap_up_reserve_never_stops_a_run_it_cannot_wrap_up() {
+    let turns = serde_json::Value::Array(writes(8));
+    let task = format!("add files\n\n{}", "Some background on the task. ".repeat(300));
+    let off = |c: &mut AgentConfig| c.wrap_up_on_limit = false;
+    let (probe, _, _, _) = run_wrap_up_with(
+        "wrap-half-probe",
+        &|c| {
+            off(c);
+            c.max_turns = 1;
+        },
+        turns.clone(),
+        &|_| false,
+        None,
+        &task,
+    );
+    let first = probe.usage.input_tokens + probe.usage.output_tokens;
+    let budget = first + first / 2;
+    let (plain, _, _, _) = run_wrap_up_with(
+        "wrap-half-off",
+        &|c| {
+            off(c);
+            c.max_session_tokens = Some(budget);
+        },
+        turns.clone(),
+        &|_| false,
+        None,
+        &task,
+    );
+    let (on, events, _, asked) = run_wrap_up_with(
+        "wrap-half-on",
+        &|c| c.max_session_tokens = Some(budget),
+        turns,
+        &|_| false,
+        Some(WRAP),
+        &task,
+    );
+    assert_eq!(plain.turns, 2, "budget {budget}");
+    assert_eq!(on.turns, plain.turns, "the wrap-up never costs a turn it can't pay for: {events:?}");
+    assert_eq!(on.status, plain.status);
+    assert_eq!(asked, 0);
+}
+
+// SPEC-0003 AC128 (review fix 378): the wrap-up request uses the output limit
+// the turns use, raised after a reply cut off with nothing visible.
+#[test]
+fn wrap_up_uses_the_raised_output_limit() {
+    let ws = Ws::new("wrap-max-tokens");
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"text": "", "stop": "max_tokens"},
+        writes(1)[0].clone(),
+        {"text": WRAP}
+    ]}))
+    .unwrap();
+    let provider = Limits { inner: Mock::new(script), seen: Default::default() };
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.max_tokens = 1_000;
+    config.max_turns = 2;
+    config.wrap_up_on_limit = true;
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    let outcome = agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    assert_eq!(outcome.final_text, WRAP, "{events:?}");
+    assert_eq!(*provider.seen.lock().unwrap(), vec![1_000, 2_000, 2_000]);
+}
+
 // SPEC-0003 AC126 (GRAFT-0191): subagents never get a wrap-up: a subagent
 // stopped by the turn limit reports "stopped early" to the parent without an
 // extra request, and the parent, stopped by the same limit, gets its own.

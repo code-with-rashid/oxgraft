@@ -460,3 +460,14 @@ trips. Every step is an event on the protocol stream.
 - **AC126** Subagents never get a wrap-up (their partial report already goes
   to the parent model, which still has turns to act on it), and none is sent
   when a pre-finish checklist answer stands (AC92: the run is done with it).
+- **AC127** (review fix 378, amends AC121) The reserve stops a run before a
+  turn only when the wrap-up then fits (AC122); when even the wrap-up alone
+  would pass the budget, the turn runs as it would with the wrap-up off, so
+  turning the wrap-up on never ends a run sooner without one (a request over
+  half the budget no longer stops the run after its first turn with
+  nothing). The next request is estimated as the last request's context plus
+  the messages added after its reply (tool results, as the context strategy
+  counts them), for the reserve and for the wrap-up alike.
+- **AC128** (review fix 378, amends AC124) The wrap-up request asks for the
+  output limit the turns use at that point (raised after a reply cut off
+  with nothing visible), not the configured one.

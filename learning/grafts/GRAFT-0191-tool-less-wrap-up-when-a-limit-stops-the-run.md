@@ -119,3 +119,18 @@ SPEC-0003 AC120-AC126. Tests: core `the_wrap_up_needs_room_for_one_request`,
 ## Decision
 
 Pending.
+
+## Review fix (iteration 378)
+
+With a request over half the budget (B/2 < e <= B), the reserve (a turn and
+the wrap-up, 2e) stopped the run before turn 2, and the wrap-up check
+(used + e) then refused the wrap-up: strictly worse than off, which ran turn
+2. The reserve now stops the run only when the wrap-up then fits; otherwise
+the turn runs as with the wrap-up off (SPEC-0003 AC127). The estimate also
+counts the messages added after the last reply (tool results), which the
+next request carries, and the wrap-up request uses the turn's current
+output limit (raised after a cut-off reply), not the configured one (AC128).
+Tests: wrap_up `the_reserve_stops_only_when_the_wrap_up_then_fits`,
+`the_estimate_counts_tool_results_added_since_the_last_request`; agent_loop
+`wrap_up_reserve_never_stops_a_run_it_cannot_wrap_up`,
+`wrap_up_uses_the_raised_output_limit`.
