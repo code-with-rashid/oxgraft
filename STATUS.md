@@ -66,6 +66,9 @@ matching tier (both always on in the edit tool and edit formats: they only
 change failure messages or apply a unique match that failed before);
 GRAFT-0209 `compaction_file_lists`; GRAFT-0208 `restore --only-agent`.
 Need an eval before any default change.
+Checkpoints (613–614): a checkpoint saved before 567 that holds a submodule
+as a gitlink now restores every other path and names the submodule dirs as
+NOT restored (it used to fail); nested repos are stat-cached between snapshots.
 Proposed and waiting for the maintainer: ADR 0017 (model-directed context
 pruning, GRAFT-0198; request-view stubs, stored history untouched), ADR 0018,
 ADR 0019 (reasoning-token count, GRAFT-0201; optional `Usage.reasoning_tokens`),
