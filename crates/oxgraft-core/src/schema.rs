@@ -37,7 +37,7 @@ fn check(v: &Value, schema: &Value, at: &str, problems: &mut Vec<String>) {
         return;
     }
     // `type` is one name or a list of them, any of which may match
-    // (`["integer", "null"]` for an optional field; SPEC-0006 AC307).
+    // (`["integer", "null"]` for an optional field; SPEC-0006 AC308).
     let types: Vec<&str> = match schema.get("type") {
         Some(Value::String(t)) => vec![t.as_str()],
         Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).collect(),
@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(normalise("```JSON\n{\"a\": 1}\n```").as_deref(), Some(r#"{"a":1}"#));
     }
 
-    // SPEC-0006 AC307: a union `type` is checked (any of its names), and an
+    // SPEC-0006 AC308: a union `type` is checked (any of its names), and an
     // integral number such as 1.0 is an integer.
     #[test]
     fn union_types_and_integral_numbers() {

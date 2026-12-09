@@ -121,4 +121,4 @@ Only the sequential path withdrew the answer the pre-finish checklist
 AC99), so two or more reads run as a parallel batch left it standing and a
 run stopped by the turn limit ended done with it. The answer is now
 withdrawn once per turn with calls, before either path runs (SPEC-0006
-AC303; test `parallel_reads_after_the_checklist_withdraw_the_earlier_answer`).
+AC304; test `parallel_reads_after_the_checklist_withdraw_the_earlier_answer`).

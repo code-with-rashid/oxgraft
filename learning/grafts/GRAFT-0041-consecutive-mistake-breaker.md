@@ -46,5 +46,5 @@ refusal) fed the breaker as failing calls, so a turn of 44 valid calls
 stopped as "12 consecutive tool errors", and Ctrl-C in a turn of 13+ calls
 was reported the same way instead of as the interrupt. Those results now
 leave the count as it is, in the sequential loop and the parallel batch
-(SPEC-0006 AC302; tests `per_turn_cap_refusals_are_not_mistakes`,
+(SPEC-0006 AC303; tests `per_turn_cap_refusals_are_not_mistakes`,
 `ctrl_c_in_a_long_turn_reports_the_interrupt`).

@@ -49,6 +49,6 @@ The validator read `type` only as a single name, so the usual optional field
 and `1.0` was refused as an integer although JSON Schema counts it as one,
 which sent the model back for nothing until the run stopped. `type` may now
 be a list (any name matches), and a number with no fractional part is an
-integer (SPEC-0006 AC307; test `union_types_and_integral_numbers`). Keywords
+integer (SPEC-0006 AC308; test `union_types_and_integral_numbers`). Keywords
 the checker doesn't support (`$ref`, `anyOf`, `additionalProperties`, …) are
 still ignored; refusing such schemas up front is left for a later change.

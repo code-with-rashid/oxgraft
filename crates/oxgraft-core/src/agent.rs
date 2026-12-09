@@ -690,7 +690,7 @@ struct RunState {
     /// The run's token budget (`max_session_tokens`; for a subagent, what
     /// its parent run had left), the tokens the run had spent when this
     /// turn's calls started, and what its subagents spent since: added to
-    /// the run's usage after the calls (SPEC-0006 AC304).
+    /// the run's usage after the calls (SPEC-0006 AC305).
     budget: Option<u64>,
     spent: u64,
     sub_usage: Usage,
@@ -1159,7 +1159,7 @@ impl<'a> Agent<'a> {
             }
         };
         // The subagent spends from its parent run's budget: it gets what is
-        // left of it (SPEC-0006 AC304).
+        // left of it (SPEC-0006 AC305).
         let spent = state.spent + state.sub_usage.input_tokens + state.sub_usage.output_tokens;
         let budget = state.budget.map(|b| b.saturating_sub(spent));
         let mut sub = Session::new(self.backend(1).1, "subagent", &self.config.workspace);
@@ -1185,7 +1185,7 @@ impl<'a> Agent<'a> {
         };
         // Book the subagent's tokens to the model(s) it actually used, and to
         // its parent run's usage (budget, turn meter, `session_finished`):
-        // the session's totals are booked here only (SPEC-0006 AC304).
+        // the session's totals are booked here only (SPEC-0006 AC305).
         for (model, usage) in &sub.usage_by_model {
             session.add_usage(model, *usage);
         }
@@ -1760,7 +1760,7 @@ impl<'a> Agent<'a> {
 
         // A turn is a model reply received: a request retried after the provider
         // rejected it (context overflow, a raised output limit) is sent again
-        // within the same turn, also on the last one (SPEC-0006 AC306).
+        // within the same turn, also on the last one (SPEC-0006 AC307).
         let mut turn = 0;
         while turn < self.config.max_turns {
             turn += 1;
@@ -1919,7 +1919,7 @@ impl<'a> Agent<'a> {
             let mut completion = match completion {
                 Ok(c) => c,
                 // Ctrl-C while the request was failing: the retries stopped, and
-                // the run stops as interrupted, not failed (SPEC-0006 AC299).
+                // the run stops as interrupted, not failed (SPEC-0006 AC300).
                 Err(_) if self.config.cancelled() => {
                     return self.interrupted(session, emit, &mut checklist_answer, turn - 1, usage, final_text);
                 }
@@ -2094,7 +2094,7 @@ impl<'a> Agent<'a> {
             }
 
             if calls.is_empty() {
-                // Ctrl-C while the reply arrived (SPEC-0006 AC301): nothing more is
+                // Ctrl-C while the reply arrived (SPEC-0006 AC302): nothing more is
                 // asked of the model and nothing it would never see is appended. A
                 // reply cut off at max_tokens, or with no text, is no answer: the
                 // run stops interrupted. A complete answer stands as with the
@@ -2333,7 +2333,7 @@ impl<'a> Agent<'a> {
             // only reads or fails, may have shown the earlier answer wrong, so
             // it no longer stands if the run is stopped (review fix C1,
             // iteration 336; SPEC-0003 AC92, AC99). Calls in a parallel batch
-            // count too (SPEC-0006 AC303).
+            // count too (SPEC-0006 AC304).
             checklist_answer = None;
             state.spent = usage.input_tokens + usage.output_tokens;
             let mut index = 0;
@@ -2372,7 +2372,7 @@ impl<'a> Agent<'a> {
                             output: output.content.clone(),
                             error_kind: output.error_kind.map(|k| k.as_str().to_string()),
                         });
-                        // Calls the harness refused are not the model's mistakes (SPEC-0006 AC302).
+                        // Calls the harness refused are not the model's mistakes (SPEC-0006 AC303).
                         if ran {
                             consecutive_errors = if output.is_error { consecutive_errors + 1 } else { 0 };
                         }
@@ -2412,7 +2412,7 @@ impl<'a> Agent<'a> {
                 }
                 // Harness refusals (the per-turn cap, Ctrl-C, a cut-off reply,
                 // the verify gate) are not the model's failing calls: they leave
-                // the consecutive-mistake breaker as it is (SPEC-0006 AC302).
+                // the consecutive-mistake breaker as it is (SPEC-0006 AC303).
                 let mut ran = false;
                 let output = if index >= MAX_CALLS_PER_TURN {
                     ToolOutput::error(format!(
@@ -2464,9 +2464,9 @@ impl<'a> Agent<'a> {
                     images: output.images,
                 });
             }
-            // What this turn's subagents spent is the run's too (SPEC-0006 AC304).
+            // What this turn's subagents spent is the run's too (SPEC-0006 AC305).
             usage.add(std::mem::take(&mut state.sub_usage));
-            // Ctrl-C during this turn's calls (SPEC-0006 AC300): the results are
+            // Ctrl-C during this turn's calls (SPEC-0006 AC301): the results are
             // kept and saved, but no automatic check runs, no nudge is added and
             // nothing is compacted; the run stops interrupted.
             let interrupted = self.config.cancelled();

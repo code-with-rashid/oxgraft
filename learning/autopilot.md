@@ -165,7 +165,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-planted2 findings (585–587)
 - [x] `/commit` git calls bounded like checkpoints (FIFO .gitattributes) (588)
 - [x] Fourth correctness review (report review-core4: 7 correctness — Ctrl-C ignored by retries and compaction, harness refusals feed the error breaker, parallel reads reset no checklist answer, subagent tokens escape the session budget, Ctrl-C with open todos, stale locks after PID reuse —, 2 minor)
-- [ ] Fix review-core4 findings (589–594)
+- [x] Fix review-core4 findings (589–594)
 - [x] Capability-gap research: proposed GRAFT-0206 (edit already-applied hint, opencode), 0207 (typographic punctuation edit match, codex), 0208 (restore only agent-changed paths, opencode), 0209 (compaction file lists, pi)
 - [x] Implement GRAFT-0206, 0207, 0209 as trial strategies; 0208 behind an opt-in flag (595–598)
 - [x] Docs accuracy pass: docs/ and README claims checked against current behaviour after iterations 535–587; fix the docs
@@ -475,3 +475,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 21:40: capability-gap research: 4 new grafts proposed (0206–0209), all adapt-licensed donors, none needs a seam change.
 - 2026-12-09 22:00: fourth review (agent loop): 9 confirmed bugs, none serious; cancellation and budget accounting gaps. Fixing.
 - 2026-12-09 22:40: GRAFT-0206–0209 implemented as trials (595–598): already-applied edit hint, typographic punctuation matching tier (new eval task), compaction file lists (opt-in), `restore --only-agent`. NOTICE updated for codex and pi.
+- 2026-12-09 23:20: review-core4 fixes (589–594): Ctrl-C stops retries and leaves no work behind, harness refusals no longer trip the mistake breaker, subagent tokens count toward the run budget, Linux locks detect PID reuse (start time + boot id), last-turn overflow retried within the turn, schema unions. Review ACs renumbered to SPEC-0006 AC300–AC308 after a collision with GRAFT-0209's AC299.

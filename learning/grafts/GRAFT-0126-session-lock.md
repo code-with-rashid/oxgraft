@@ -96,7 +96,7 @@ id; a lock from another boot, or whose pid now runs a process with another
 start time, is stale. No clocks are compared, so a clock step can't make a
 live lock look stale. Elsewhere (macOS, Windows) and for locks written
 without these fields a live pid still holds the lock: fail closed, with the
-file to delete named in the message (SPEC-0006 AC305; tests
+file to delete named in the message (SPEC-0006 AC306; tests
 `a_lock_with_our_pid_we_never_took_is_stale`,
 `a_reused_pid_does_not_hold_the_lock`,
 `the_store_lock_is_taken_over_only_from_a_dead_owner`).

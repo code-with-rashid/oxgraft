@@ -10,7 +10,7 @@
 //! one process at a time (review fix); a lock held by a live process, or by any
 //! process on another host (its pid can't be checked), is refused.
 //!
-//! A pid can be reused once its process is gone (SPEC-0006 AC305):
+//! A pid can be reused once its process is gone (SPEC-0006 AC306):
 //! - a lock naming this process's own pid is held only if this process took it
 //!   (its nonce is one we hold): a container restarted with the same pids and
 //!   hostname finds its earlier lock stale;
@@ -46,7 +46,7 @@ impl Drop for SessionLock {
 }
 
 /// The nonces of the locks this process holds or is taking: a lock naming our
-/// own pid with any other nonce was left by an earlier process (SPEC-0006 AC305).
+/// own pid with any other nonce was left by an earlier process (SPEC-0006 AC306).
 fn held_nonces() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
     static HELD: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
     HELD.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -125,7 +125,7 @@ fn read_owner(path: &Path) -> Option<Owner> {
     Some(Owner { pid, host, nonce, start })
 }
 
-/// Whether the owner a lock names still runs (SPEC-0006 AC305). Another
+/// Whether the owner a lock names still runs (SPEC-0006 AC306). Another
 /// host's can't be checked: it counts as running.
 fn owner_alive(owner: &Owner) -> bool {
     if owner.host != hostname() {
@@ -347,7 +347,7 @@ mod tests {
         std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
     }
 
-    // SPEC-0006 AC305: a lock naming our own pid that this process never took
+    // SPEC-0006 AC306: a lock naming our own pid that this process never took
     // (a container restarted with the same pids and hostname) is stale; one
     // this process holds, in any thread, is not.
     #[test]
@@ -376,7 +376,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // SPEC-0006 AC305: on Linux the lock records its process's start time and
+    // SPEC-0006 AC306: on Linux the lock records its process's start time and
     // the boot id; a live pid that started at another time, or a lock from
     // another boot, doesn't hold it. A live pid with no start time recorded (an
     // older version's lock) still does (fail closed).

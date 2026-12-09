@@ -72,6 +72,6 @@ turn of `max_turns`: an overflow on the last turn paid for the summary
 request and then ended "reached max turns" without sending the retry. The
 same held for the retry with the configured `max_tokens` after a raised
 limit was rejected (GRAFT-0138). Both retries now stay within the turn (each
-is still made at most once) (SPEC-0006 AC306; tests
+is still made at most once) (SPEC-0006 AC307; tests
 `an_overflow_on_the_last_turn_is_retried_within_it`,
 `a_rejected_raised_limit_on_the_last_turn_is_retried_within_it`).

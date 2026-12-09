@@ -46,6 +46,6 @@ the parent run's usage, which is what `max_session_tokens`, the turn meter,
 for itself, so a run with N subagents could spend about (N+1) times its cost
 cap. The subagent's usage is now added to the run's after the turn's calls
 (the session's totals are still booked once), and the subagent runs with
-what is left of its parent's budget (SPEC-0006 AC304; tests
+what is left of its parent's budget (SPEC-0006 AC305; tests
 `subagent_tokens_count_toward_the_run_budget`,
 `a_subagent_gets_what_is_left_of_the_budget`).

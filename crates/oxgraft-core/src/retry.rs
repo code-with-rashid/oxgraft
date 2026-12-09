@@ -35,7 +35,7 @@ impl RetryPolicy {
 
 /// Call the provider, retrying transient failures. `on_retry(attempt, wait, error)` is called before each wait.
 /// Once `cancel` is set (Ctrl-C) no further attempt is made, and a wait between
-/// attempts ends early, within [`CANCEL_POLL`] (SPEC-0006 AC299).
+/// attempts ends early, within [`CANCEL_POLL`] (SPEC-0006 AC300).
 pub fn complete_with_retries(
     provider: &dyn Provider,
     request: &CompletionRequest,
@@ -61,7 +61,7 @@ pub fn stream_with_retries(
     with_retries(policy, sleep, cancel, on_retry, &mut || provider.stream(request, on_text))
 }
 
-/// How often a wait between attempts checks for Ctrl-C (SPEC-0006 AC299).
+/// How often a wait between attempts checks for Ctrl-C (SPEC-0006 AC300).
 pub const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 /// Note added to the last error when Ctrl-C ended the retries.
@@ -97,7 +97,7 @@ fn with_retries(
                 e.message = format!("{} (the server asked to wait {secs} s; not retried)", e.message);
                 return Err(e);
             }
-            // Ctrl-C while a request was failing: no further attempt (SPEC-0006 AC299).
+            // Ctrl-C while a request was failing: no further attempt (SPEC-0006 AC300).
             Err(mut e) if e.retryable() && cancel.load(Ordering::Relaxed) => {
                 e.message = format!("{} {NOT_RETRIED}", e.message);
                 return Err(e);
@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(RetryPolicy::default().wait(1, Some(5_000)), Duration::from_secs(5));
     }
 
-    // SPEC-0006 AC299: Ctrl-C during a failing request ends the retries, and
+    // SPEC-0006 AC300: Ctrl-C during a failing request ends the retries, and
     // Ctrl-C during a wait ends the wait within one poll slice.
     #[test]
     fn ctrl_c_stops_retries_and_cuts_the_wait_short() {

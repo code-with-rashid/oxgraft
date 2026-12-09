@@ -1,5 +1,5 @@
 //! Ctrl-C, run limits and the run's bookkeeping in the agent loop
-//! (SPEC-0006 AC299-AC307, review fixes of iterations 589-594).
+//! (SPEC-0006 AC300-AC308, review fixes of iterations 589-594).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -112,7 +112,7 @@ fn interrupted() -> Status {
     Status::Stopped("interrupted by the user".into())
 }
 
-// SPEC-0006 AC299: Ctrl-C while a request is failing ends the retries: one
+// SPEC-0006 AC300: Ctrl-C while a request is failing ends the retries: one
 // request, and the run stops as interrupted.
 #[test]
 fn ctrl_c_during_a_failing_request_stops_the_retries() {
@@ -127,7 +127,7 @@ fn ctrl_c_during_a_failing_request_stops_the_retries() {
     assert_eq!(out.status, interrupted());
 }
 
-// SPEC-0006 AC300: Ctrl-C during a tool call leaves no work after the turn:
+// SPEC-0006 AC301: Ctrl-C during a tool call leaves no work after the turn:
 // the threshold compaction (a summary request) doesn't run.
 #[test]
 fn ctrl_c_mid_tool_does_not_compact() {
@@ -149,7 +149,7 @@ fn ctrl_c_mid_tool_does_not_compact() {
     assert_eq!(out.status, interrupted());
 }
 
-// SPEC-0006 AC300: ... nor the automatic verify command, which would record
+// SPEC-0006 AC301: ... nor the automatic verify command, which would record
 // a failed check the model never sees.
 #[cfg(unix)]
 #[test]
@@ -174,7 +174,7 @@ fn ctrl_c_mid_tool_does_not_run_the_verify_command() {
     assert_eq!(provider.calls(), 1);
 }
 
-// SPEC-0006 AC301: Ctrl-C while the final answer arrives with an open todo
+// SPEC-0006 AC302: Ctrl-C while the final answer arrives with an open todo
 // item: the answer stands (as SPEC-0003 AC91 gives for the checklist), and no
 // reminder the model never sees is appended.
 #[test]
@@ -198,7 +198,7 @@ fn ctrl_c_on_the_final_answer_with_an_open_todo_keeps_the_answer() {
     assert_eq!(provider.calls(), 2);
 }
 
-// SPEC-0006 AC301: with an output schema, an answer that doesn't match ends
+// SPEC-0006 AC302: with an output schema, an answer that doesn't match ends
 // the run stopped (fail closed) without asking again; a reply cut off at
 // max_tokens is not continued and ends interrupted.
 #[test]
@@ -233,7 +233,7 @@ fn many_ls(n: usize) -> Vec<serde_json::Value> {
     (0..n).map(|i| json!({"name": "ls", "input": {"path": format!("./{}", ".".repeat(i % 2))}})).collect()
 }
 
-// SPEC-0006 AC302: 44 valid calls in one turn: the 12 past the per-turn cap
+// SPEC-0006 AC303: 44 valid calls in one turn: the 12 past the per-turn cap
 // are refused by the harness, which is no mistake of the model's.
 #[test]
 fn per_turn_cap_refusals_are_not_mistakes() {
@@ -241,7 +241,7 @@ fn per_turn_cap_refusals_are_not_mistakes() {
     assert_eq!(status, Status::Done);
 }
 
-// SPEC-0006 AC302: Ctrl-C in a turn with 14 calls is reported as the
+// SPEC-0006 AC303: Ctrl-C in a turn with 14 calls is reported as the
 // interrupt, not as "12 consecutive tool errors", and no mistake nudge is
 // added; the same with the parallel batch.
 #[test]
@@ -261,7 +261,7 @@ fn ctrl_c_in_a_long_turn_reports_the_interrupt() {
     }
 }
 
-// SPEC-0006 AC303 (SPEC-0003 AC99): reads run as a parallel batch after the
+// SPEC-0006 AC304 (SPEC-0003 AC99): reads run as a parallel batch after the
 // pre-finish checklist withdraw the earlier answer as sequential ones do.
 #[test]
 fn parallel_reads_after_the_checklist_withdraw_the_earlier_answer() {
@@ -291,7 +291,7 @@ fn parallel_reads_after_the_checklist_withdraw_the_earlier_answer() {
     assert_eq!(run("cl-par", true), seq);
 }
 
-// SPEC-0006 AC304: what a subagent spends counts toward its parent run's
+// SPEC-0006 AC305: what a subagent spends counts toward its parent run's
 // usage and `max_session_tokens`, once in the session's totals.
 #[test]
 fn subagent_tokens_count_toward_the_run_budget() {
@@ -323,7 +323,7 @@ fn subagent_tokens_count_toward_the_run_budget() {
     assert_eq!(finished, Some(session_total));
 }
 
-// SPEC-0006 AC304: the subagent gets only what is left of its parent's
+// SPEC-0006 AC305: the subagent gets only what is left of its parent's
 // budget, so one subagent can't spend a whole budget of its own.
 #[test]
 fn a_subagent_gets_what_is_left_of_the_budget() {
@@ -351,7 +351,7 @@ fn a_subagent_gets_what_is_left_of_the_budget() {
     assert_eq!(provider.calls(), 2);
 }
 
-// SPEC-0006 AC306: a context overflow on the last turn compacts and sends
+// SPEC-0006 AC307: a context overflow on the last turn compacts and sends
 // the request again within that turn, instead of paying for the summary and
 // ending "reached max turns".
 #[test]
@@ -370,7 +370,7 @@ fn an_overflow_on_the_last_turn_is_retried_within_it() {
     assert_eq!(provider.calls(), 3);
 }
 
-// SPEC-0006 AC306: so is a request whose raised output limit the provider
+// SPEC-0006 AC307: so is a request whose raised output limit the provider
 // rejected, once, with the configured limit.
 #[test]
 fn a_rejected_raised_limit_on_the_last_turn_is_retried_within_it() {

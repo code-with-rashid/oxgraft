@@ -46,7 +46,7 @@ or failing request was only seen once a late attempt succeeded, and the run
 could even end done. `complete_with_retries`/`stream_with_retries` now take
 the cancel flag: no attempt after Ctrl-C, waits sleep in 100 ms slices that
 check it, and the agent stops the run "interrupted by the user" (SPEC-0006
-AC299; tests `ctrl_c_stops_retries_and_cuts_the_wait_short`,
+AC300; tests `ctrl_c_stops_retries_and_cuts_the_wait_short`,
 `ctrl_c_during_a_failing_request_stops_the_retries`).
 
 ## Review fix (iteration 590): no work after Ctrl-C
@@ -55,12 +55,12 @@ Two more paths ran after the first Ctrl-C. After a turn's tool calls, the
 automatic verify command still ran (recording a failed check the model never
 saw) and the threshold compaction still sent a summary request and replaced
 the history; the run now saves the results and stops interrupted, skipping
-the verify command, the nudges and the compaction (SPEC-0006 AC300). When
+the verify command, the nudges and the compaction (SPEC-0006 AC301). When
 the final answer arrived after Ctrl-C, the todo reminder (on by default), the
 continuations and the schema re-ask still appended a message and the run
 ended interrupted with the answer lost; now a complete answer stands, a
 cut-off or empty reply ends interrupted, and an answer the schema rejects
-ends stopped without asking again (AC301; tests
+ends stopped without asking again (AC302; tests
 `ctrl_c_mid_tool_does_not_compact`,
 `ctrl_c_mid_tool_does_not_run_the_verify_command`,
 `ctrl_c_on_the_final_answer_with_an_open_todo_keeps_the_answer`,

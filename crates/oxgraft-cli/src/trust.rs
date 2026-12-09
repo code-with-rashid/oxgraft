@@ -525,7 +525,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), live, "left in place");
         drop(held);
         assert!(!path.exists());
-        // SPEC-0006 AC305: one naming this process's pid that it never took
+        // SPEC-0006 AC306: one naming this process's pid that it never took
         // (left before a container restart reused the pid) is stale.
         std::fs::write(&path, format!("{} {host} other\n", std::process::id())).unwrap();
         age(&path);

@@ -4587,7 +4587,7 @@ fn wrap_up_is_never_sent_after_ctrl_c() {
     assert_eq!(outcome.status, Status::Stopped("interrupted by the user".into()));
     assert!(wrap_ups(&events).is_empty());
     let (outcome, events, _) = run_wrap_up("wrap-ctrl-c-last", &|c| c.max_turns = 1, turns, &first_result);
-    // Ctrl-C during the last turn's calls is the reason given (SPEC-0006 AC300).
+    // Ctrl-C during the last turn's calls is the reason given (SPEC-0006 AC301).
     assert_eq!(outcome.status, Status::Stopped("interrupted by the user".into()));
     assert!(wrap_ups(&events).is_empty());
     assert_ne!(outcome.final_text, WRAP);

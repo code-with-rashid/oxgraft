@@ -1791,18 +1791,18 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   modified path leaves the read list. Each list shows at most 100 paths and
   2,800 characters, then `+N more`; control characters in a path show as
   `?`. With the key off, nothing is appended and the session stores nothing.
-- **AC299** (review fix, iteration 589; amends AC2) Ctrl-C while a provider
+- **AC300** (review fix, iteration 589; amends AC2) Ctrl-C while a provider
   request is failing stops the retries: no further attempt is made, a wait
   between attempts (up to `max_wait`) ends within 100 ms, and the run stops
   "interrupted by the user" rather than failing or going on with a late
   success. The rubric grader's retries stop the same way.
-- **AC300** (review fix, iteration 590; amends AC2) Ctrl-C during a turn's
+- **AC301** (review fix, iteration 590; amends AC2) Ctrl-C during a turn's
   tool calls leaves no work after them: the results message is still added
   and saved, but the automatic verify command doesn't run, no verify-gate,
   mistake or stale-results note is added, the context is not compacted (no
   summary request), and the run stops "interrupted by the user", also on the
   last turn.
-- **AC301** (review fix, iteration 590; with SPEC-0003 AC91) Ctrl-C while
+- **AC302** (review fix, iteration 590; with SPEC-0003 AC91) Ctrl-C while
   the model's final answer arrives asks nothing more of the model and
   appends nothing it would never see: no todo reminder, continuation,
   checklist or stop-hook round. A complete answer ends the run done with it;
@@ -1810,23 +1810,23 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   or a rubric would have to judge, ends it stopped "interrupted by the
   user"; an answer that doesn't match `--output-schema` ends it stopped with
   the schema problems (fail closed).
-- **AC302** (review fix, iteration 591; amends GRAFT-0041's breaker) A call
+- **AC303** (review fix, iteration 591; amends GRAFT-0041's breaker) A call
   the harness refuses without running it (past the per-turn cap of 32 calls,
   after Ctrl-C, in a reply cut off at `max_tokens`, or by the verify gate)
   leaves the consecutive-mistake count as it is: it neither counts as a
   failure nor resets the count. A turn of 44 valid calls ends done, and
   Ctrl-C in a turn of 13 or more calls stops the run "interrupted by the
   user", sequential or in a parallel batch.
-- **AC303** (review fix, iteration 591; with SPEC-0003 AC99) Calls run as a
+- **AC304** (review fix, iteration 591; with SPEC-0003 AC99) Calls run as a
   parallel batch of reads (`parallel_reads`) after the pre-finish checklist
   withdraw the earlier answer as sequential calls do: a run stopped after
   them ends stopped.
-- **AC304** (review fix, iteration 592; amends AC4) The tokens a subagent
+- **AC305** (review fix, iteration 592; amends AC4) The tokens a subagent
   (`task`) spends are the run's: they count toward `max_session_tokens`, the
   turn meter, the run's reported usage and the `session_finished` totals
   (and once only in the session's per-model totals). A subagent gets what is
   left of its parent run's budget, not a budget of its own.
-- **AC305** (review fix, iteration 593; GRAFT-0126) A session lock left by
+- **AC306** (review fix, iteration 593; GRAFT-0126) A session lock left by
   a process that is gone is reclaimed also when its pid was reused. A lock
   naming Oxgraft's own pid is held only if this process took it (its nonce
   is one it holds): a container restarted with the same pids and hostname
@@ -1836,13 +1836,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   another time, is stale. Where that can't be told (macOS, Windows, a lock
   written without them) a live pid still holds the lock (fail closed), and
   the refusal names the file to delete if that process is gone.
-- **AC306** (review fix, iteration 594; GRAFT-0131, GRAFT-0138) A request
+- **AC307** (review fix, iteration 594; GRAFT-0131, GRAFT-0138) A request
   the provider rejected and Oxgraft sends again (after compacting on a
   context overflow, or with the configured output limit after a raised one
   was refused) is retried within the same turn: it doesn't use up one of
   `max_turns`, so on the last turn the retry is still sent once, rather than
   the run ending "reached max turns" after a paid summary request.
-- **AC307** (review fix, iteration 594; GRAFT-0101) `--output-schema`
+- **AC308** (review fix, iteration 594; GRAFT-0101) `--output-schema`
   checks a `type` given as a list of names (`["integer", "null"]`): the value
   must be one of them. A number with no fractional part (`1.0`, `-2e3`) is an
   `integer`, as JSON Schema counts it.
