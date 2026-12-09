@@ -184,6 +184,9 @@ fn under(path: &str, dir: &str) -> bool {
 pub struct Checkpoints {
     git_dir: PathBuf,
     workspace: PathBuf,
+    /// A git command of the latest snapshot was killed at its timeout
+    /// (SPEC-0006 AC352): [`Self::snapshot_timed_out`].
+    timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Where Oxgraft keeps per-user data: `OXGRAFT_DATA_DIR`, else the platform data dir.
@@ -300,7 +303,7 @@ impl Checkpoints {
         let workspace = plain_path(&workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf()));
         // Compare real paths: symlinks (/var -> /private/var) and Windows short names
         // (RUNNER~1) must not let a git dir inside the workspace look outside it.
-        let cp = Self { git_dir: plain_path(&canonical_prefix(git_dir)), workspace };
+        let cp = Self { git_dir: plain_path(&canonical_prefix(git_dir)), workspace, timed_out: Default::default() };
         if cp.git_dir.starts_with(&cp.workspace) {
             return Err("the checkpoint repository must be outside the workspace".into());
         }
@@ -482,17 +485,30 @@ impl Checkpoints {
         match crate::git::output_with_input(&mut cmd, input, timeout) {
             Ok(out) => Ok(out),
             Err(crate::git::RunError::Spawn(e)) => Err(format!("git is not available: {e}")),
-            Err(crate::git::RunError::TimedOut) => Err(format!(
-                "git {command} took longer than {} s (is a .gitignore or .gitattributes file a pipe?)",
-                timeout.as_secs()
-            )),
+            Err(crate::git::RunError::TimedOut) => {
+                self.timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(format!(
+                    "git {command} took longer than {} s (is a .gitignore or .gitattributes file a pipe?)",
+                    timeout.as_secs()
+                ))
+            }
         }
     }
 
     /// Record the current state of the workspace. Returns the commit id; if nothing
     /// changed since the last checkpoint, returns that checkpoint's id.
     pub fn snapshot(&self, message: &str) -> Result<String, String> {
+        self.timed_out.store(false, std::sync::atomic::Ordering::Relaxed);
         self.locked(|| self.snapshot_locked(message))
+    }
+
+    /// Whether the latest [`Self::snapshot`] failed because one of its git
+    /// commands ran past its timeout (review-regress3 6, iteration 697,
+    /// SPEC-0006 AC352). A snapshot that took that long will take as long
+    /// next time, so the caller switches checkpoints off at once rather
+    /// than retrying (a stall of up to 10 minutes each).
+    pub fn snapshot_timed_out(&self) -> bool {
+        self.timed_out.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// [`Self::snapshot`], with the repository lock already held.
@@ -2257,6 +2273,35 @@ mod tests {
         assert!(killed.unwrap_err().contains("took longer"));
         assert!(!left, "the killed git's index.lock is removed");
         assert!(next.is_ok(), "{next:?}");
+    }
+
+    // SPEC-0006 AC352 (review-regress3 6, iteration 697): a snapshot whose
+    // git ran past its timeout says so, so the run switches checkpoints off
+    // at once; one that failed otherwise, or worked, doesn't.
+    #[test]
+    fn a_snapshot_that_timed_out_says_so() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir) = (fresh("timed-out"), fresh("timed-out-git"));
+        std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        GIT_TIMEOUT.with(|t| t.set(Some(std::time::Duration::from_nanos(1))));
+        let slow = cp.snapshot("t0");
+        let slow_flag = cp.snapshot_timed_out();
+        GIT_TIMEOUT.with(|t| t.set(None));
+        FAIL_GIT.with(|f| f.set(Some("ls-files")));
+        let failed = cp.snapshot("t1");
+        let failed_flag = cp.snapshot_timed_out();
+        FAIL_GIT.with(|f| f.set(None));
+        let worked = cp.snapshot("t2");
+        let worked_flag = cp.snapshot_timed_out();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert!(slow.unwrap_err().contains("took longer"));
+        assert!(slow_flag);
+        assert!(failed.unwrap_err().contains("injected") && !failed_flag);
+        assert!(worked.is_ok() && !worked_flag, "{worked:?}");
     }
 
     // SPEC-0004 AC74, AC77: a commit id is exactly 40 or 64 lowercase hex digits.

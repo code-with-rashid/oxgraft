@@ -823,9 +823,19 @@ struct RunState {
 }
 
 /// Failed checkpoints in a row that switch checkpoints off for the rest of
-/// a run (SPEC-0004 AC73): one failure (a git killed at its timeout, a
-/// stale lock) is retried at the next checkpoint instead.
+/// a run (SPEC-0004 AC73): one failure (a stale lock) is retried at the
+/// next checkpoint instead. A git killed at its timeout switches them off
+/// at once (SPEC-0006 AC352, [`checkpoints_off`]).
 const CHECKPOINT_FAILURES_OFF: u32 = 3;
+
+/// Whether checkpoints are switched off after `failures` failed in a row,
+/// the latest one `timed_out` (review-regress3 6, iteration 697, SPEC-0006
+/// AC352): a snapshot that ran past its 10-minute timeout will do so again
+/// (a huge untracked tree), so retrying it stalled the run three times, up
+/// to 30 minutes, where it used to stall once.
+fn checkpoints_off(failures: u32, timed_out: bool) -> bool {
+    timed_out || failures >= CHECKPOINT_FAILURES_OFF
+}
 
 /// Tools that can't change the workspace, so a turn using only these needs no checkpoint.
 const READ_ONLY_TOOLS: &[&str] =
@@ -2930,7 +2940,8 @@ impl<'a> Agent<'a> {
     /// checkpoint never stops the session: each failure is reported, the next
     /// checkpoint is tried again (a stale git lock is cleared then, SPEC-0004
     /// AC72), and only [`CHECKPOINT_FAILURES_OFF`] failures in a row switch
-    /// them off for the run (SPEC-0004 AC73, GRAFT-0210).
+    /// them off for the run (SPEC-0004 AC73, GRAFT-0210), or one that timed
+    /// out (SPEC-0006 AC352).
     ///
     /// The first checkpoint that works after a failure covers what happened
     /// since the last one that worked, some of it possibly while the model
@@ -2967,10 +2978,14 @@ impl<'a> Agent<'a> {
             Err(e) => {
                 state.checkpoint_failures += 1;
                 let n = state.checkpoint_failures;
-                if n >= CHECKPOINT_FAILURES_OFF {
-                    emit(&Event::Warning {
-                        message: format!("checkpoints off for this run after {n} failed checkpoints in a row: {e}"),
-                    });
+                let timed_out = cp.snapshot_timed_out();
+                if checkpoints_off(n, timed_out) {
+                    let message = if timed_out {
+                        format!("checkpoints off for this run: `{label}` timed out, and would again: {e}")
+                    } else {
+                        format!("checkpoints off for this run after {n} failed checkpoints in a row: {e}")
+                    };
+                    emit(&Event::Warning { message });
                     state.checkpoints = None;
                 } else {
                     emit(&Event::Warning {
@@ -4546,5 +4561,20 @@ mod hook_ask_tests {
         let writer = WriterApprover { parent: &unattended };
         assert_eq!(writer.approve_hook("bash", &action, &input, "ok"), Answer::No);
         assert_eq!(Fixed(Answer::Yes).approve_hook("bash", &action, &input, "ok"), Answer::No);
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_off_tests {
+    use super::*;
+
+    // SPEC-0006 AC352 (review-regress3 6, iteration 697): a checkpoint that
+    // timed out switches checkpoints off at once; other failures are still
+    // retried until three in a row (SPEC-0004 AC73).
+    #[test]
+    fn a_timed_out_checkpoint_switches_checkpoints_off_at_once() {
+        assert!(checkpoints_off(1, true));
+        assert!(!checkpoints_off(1, false) && !checkpoints_off(2, false));
+        assert!(checkpoints_off(CHECKPOINT_FAILURES_OFF, false));
     }
 }
