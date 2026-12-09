@@ -120,6 +120,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (384) wrap-up estimate stale after a mid-run compaction
   - [x] (385) grep_symbols headers use up the match budget
   - [x] (386) cache watch rehashes the whole history every request
+- [ ] Adversarial review of the target rails after 382–386 (is the parse-based approach converging?)
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
