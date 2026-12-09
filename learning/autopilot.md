@@ -171,7 +171,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-regress 3, 4 (checkpoints; after the review-grafts206 fixes land)
 - [x] Regression review of 599–614 (report review-regress2: 1 high since 567 — `hash-object --stdin-paths` unquotes a nested path starting with `"`, so a snapshot reads any file outside the workspace —, 1 medium — symlinked `.gitignore` read whole every snapshot —, 1 low-medium — names ending in CR —, 1 low, 3 unconfirmed)
 - [x] Fix review-regress2 findings (624–628)
-- [ ] `changed_files` and other `git()` callers trim `-z` output (leading space on the first path lost); reproduce and fix
+- [x] `changed_files` and other `git()` callers trim `-z` output (leading space on the first path lost); reproduce and fix (629)
 - [x] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers: 3 correctness — Anthropic `model_context_window_exceeded` and OpenAI `length`/`content_filter` with tool calls lose the cut-off stop reason (cut-off calls execute), Anthropic in-stream `timeout_error`/`billing_error` not retried or classified —, 6 minor)
 - [x] Fix review-providers findings (615–623; finding 6 is proposed ADR 0022)
 - [x] Adversarial review of the GRAFT-0206–0209 trials (report review-grafts206: 1 high — `restore --only-agent` loses a renamed file —, 4 medium — rename conflicts missed, whitespace-ambiguous edit falls through to the typographic tier, user edits during a turn attributed to the agent, apply_patch rewrites context lines —, 5 low)
