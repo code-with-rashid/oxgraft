@@ -515,3 +515,13 @@ script in its later lines: `alias x='rm -r'`⏎`x /home/me`,
 allowed. Any alias definition is now a rail (SPEC-0006 AC218), the
 simplest rule the review offered; tracking what later words an alias
 replaces would be more modelling. Test: `alias_definitions_are_rails`.
+
+## Review fix (iteration 465)
+
+441 kept assignments before a special builtin, but only when the command
+word was written as one; a command word only known when it runs may be
+`:` too, and dash keeps the assignments then: `x=sub; x=~ $(echo :); rm
+-r $x` and `x=sub; x=~ $E; rm -r $x` were allowed. Assignments before a
+command word with an expansion, substitution or glob now persist as
+uncertain values (SPEC-0006 AC220). Test:
+`assignments_before_a_dynamic_command_word_may_persist`.

@@ -1075,3 +1075,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   defines is judged as an unknown runner. `f() { kill "$@"; }; f -1`,
   `f() { kill $1; }; f -1` and `cat() { "$@"; }; cat rm -r ~` are rails;
   `build() { cargo build --release "$@"; }; build --features x` is not.
+- **AC220** (review fix 465, amends AC211) Assignments before a command
+  word only known when it runs (an expansion, a substitution or a glob)
+  may persist like those before a special builtin, which it may be:
+  `x=sub; x=~ $(echo :); rm -r $x` and `x=sub; x=~ $E; rm -r $x` are
+  rails; `x=sub; x=~ command :; rm -r "$x"` and `x=sub; x=~ echo hi; rm -r
+  "$x"` are not.

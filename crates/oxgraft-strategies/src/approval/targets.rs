@@ -801,8 +801,11 @@ impl Vars {
         let first = args.first().map(|(v, _)| program(v));
         // `x=~ :`, `x=-1 eval true`: assignments before a POSIX special
         // builtin persist (in POSIX mode, and in other shells), so the name
-        // may hold that value or what it held before (review fix 441).
-        if first.as_deref().is_some_and(|f| SPECIAL_BUILTINS.contains(&f)) {
+        // may hold that value or what it held before (review fix 441). So
+        // do those before a command word only known when it runs, which may
+        // be one (review fix 465: `x=~ $(echo :)`, `x=~ $E`).
+        let dynamic = args.first().is_some_and(|(_, p)| p.contains(ANY));
+        if dynamic || first.as_deref().is_some_and(|f| SPECIAL_BUILTINS.contains(&f)) {
             for word in prefix_assignments(part) {
                 if let Some((name, value)) = word.split_once('=') {
                     self.set(name, val(value.to_string()), false);
@@ -4350,6 +4353,23 @@ mod tests {
             "build() { cargo build --release \"$@\"; }; build --features x",
             "kill $1",
             "node -e \"console.log(process.version)\"",
+        ]);
+    }
+
+    // Review fix 465, SPEC-0006 AC220: assignments before a command word
+    // only known when it runs may persist, as it may be a special builtin.
+    #[test]
+    fn assignments_before_a_dynamic_command_word_may_persist() {
+        assert_rails(&[
+            "x=sub; x=~ $(echo :); rm -r $x",
+            "x=sub; x=~ $E; rm -r $x",
+            "x=sub; x=/etc \"$C\" true; rm -r \"$x\"",
+            "x=1234; x=-1 `echo :`; kill $x",
+        ]);
+        assert_not_rails(&[
+            "x=sub; x=~ command :; rm -r \"$x\"",
+            "x=sub; x=~ echo hi; rm -r \"$x\"",
+            "x=sub; FOO=1 $EDITOR notes.md; rm -r \"$x\"",
         ]);
     }
 }
