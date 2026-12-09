@@ -4842,3 +4842,71 @@ fn turn_meter_shows_the_cost_when_a_price_is_set() {
     assert!(line.contains("| context ") && !line.contains(" / "), "no window, no share of it: {line}");
     assert!(!line.contains("budget"), "{line}");
 }
+
+// SPEC-0003 AC146, AC147 (GRAFT-0199): with a tool allowlist the model is
+// offered only those tools; a call to another one (here `write`, and `task`)
+// never runs, even after the malformed-call requeries give up, and the
+// allowed tool runs under the approval policy as usual.
+#[test]
+fn a_tool_allowlist_offers_and_runs_only_the_listed_tools() {
+    let ws = Ws::new("allowlist");
+    let write = json!({"tool_calls": [{"name": "write", "input": {"path": "w.txt", "content": "x\n"}}]});
+    let task = json!({"tool_calls": [{"name": "task", "input": {"prompt": "look"}}]});
+    let script = json!({"turns": [
+        write.clone(), write.clone(), write,
+        task.clone(), task.clone(), task,
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo hi > b.txt"}}]},
+        {"text": "done"}
+    ]});
+    let (status, events, _) = run_with(&ws, script, |c| c.tool_allowlist = Some(vec!["bash".into()]), None);
+    assert_eq!(status, Status::Done);
+    assert!(!ws.0.join("w.txt").exists(), "`write` is not offered, so it never runs");
+    assert!(ws.0.join("b.txt").exists(), "`bash` is offered and runs");
+    let r = tool_results(&events);
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert!(!r[0].0 && r[0].1.starts_with("unknown tool `write`; available tools: bash"), "{r:?}");
+    assert!(!r[1].0 && r[1].1.starts_with("unknown tool `task`; available tools: bash"), "{r:?}");
+    assert!(r[2].0, "{r:?}");
+    let warnings = events
+        .iter()
+        .filter(|e| matches!(e, Event::Warning { message } if message.contains("malformed tool call (unknown tool")))
+        .count();
+    assert_eq!(warnings, 4, "two requeries for each refused call");
+
+    // Without an allowlist the same `write` runs.
+    let ws = Ws::new("allowlist-off");
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "write", "input": {"path": "w.txt", "content": "x\n"}}]},
+        {"text": "done"}
+    ]});
+    let (status, _, _) = run_with(&ws, script, |_| {}, None);
+    assert_eq!(status, Status::Done);
+    assert!(ws.0.join("w.txt").exists());
+}
+
+// SPEC-0003 AC148 (GRAFT-0199): a base prompt replaces Oxgraft's base
+// instructions; the environment, project instructions and settings follow,
+// also when the system prompt is pinned.
+#[test]
+fn a_base_prompt_replaces_the_base_instructions() {
+    let ws = Ws::new("base-prompt");
+    std::fs::write(ws.0.join("AGENTS.md"), "Use tabs.\n").unwrap();
+    let provider = Mock::new(serde_json::from_value(json!({"turns": [{"text": "ok"}]})).unwrap());
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    let own = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config.clone()).system_prompt();
+    assert!(own.starts_with("You are Oxgraft"));
+    config.base_prompt = Some("You are a coding agent with one tool, bash.".into());
+    config.turn_meter = true;
+    config.pin_system_prompt = true;
+    let agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    let prompt = agent.system_prompt();
+    assert!(prompt.starts_with("You are a coding agent with one tool, bash.\n\nEnvironment:\n"), "{prompt}");
+    assert!(!prompt.contains("You are Oxgraft") && !prompt.contains("How to work:"), "{prompt}");
+    assert!(prompt.contains("Use tabs.") && prompt.contains("TURN METER"), "{prompt}");
+    let mut session = Session::new("mock", "test", &ws.0);
+    agent.run(&mut session, "hi", &mut |_| {});
+    let pinned = session.pinned_prompt.expect("pinned");
+    assert!(pinned.starts_with("You are a coding agent with one tool, bash.") && pinned.contains("Use tabs."));
+}

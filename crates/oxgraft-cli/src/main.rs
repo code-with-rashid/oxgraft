@@ -947,6 +947,9 @@ fn gate_rules(rules: Vec<oxgraft_strategies::approval::Rule>) -> Vec<oxgraft_str
     all
 }
 
+/// Tools the core adds itself (GRAFT-0199: valid names in a profile's `tools`).
+const CORE_TOOLS: &[&str] = &["task", "tool_search", "recall", "remember"];
+
 fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     let ws = workspace(common)?;
     let cfg = config::resolve(
@@ -1006,7 +1009,11 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.plan_mode = common.plan;
     config.finish_checklist = cfg.finish_checklist.clone();
     config.wrap_up_on_limit = cfg.wrap_up_on_limit;
-    config.turn_meter = cfg.turn_meter;
+    // GRAFT-0197/0199: the config or the profile turns the meter on.
+    config.turn_meter = cfg.turn_meter || toolkit.profile.turn_meter;
+    // GRAFT-0199: an evaluation profile may pin the tools offered and the base prompt.
+    config.tool_allowlist = toolkit.profile.tools.clone();
+    config.base_prompt = toolkit.profile.system_prompt.clone();
     config.price = cfg.price;
     config.checkpoints = cfg.checkpoints;
     config.pin_system_prompt = cfg.pin_system_prompt;
@@ -1111,6 +1118,16 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             None => eprintln!("oxgraft: warning: diagnostics_after_edit is on but no `[lsp_servers]` are configured"),
         }
     }
+    // GRAFT-0199: name allowlist entries no tool answers to (a typo would
+    // otherwise just leave the model with fewer tools).
+    if let Some(list) = &toolkit.profile.tools {
+        let known: Vec<String> = tools.iter().map(|t| t.spec(toolkit.edit_format.as_ref()).name).collect();
+        for name in list.iter().filter(|n| !known.contains(n) && !CORE_TOOLS.contains(&n.as_str())) {
+            eprintln!("oxgraft: warning: profile `{}` lists unknown tool `{name}`", toolkit.profile.name);
+        }
+    }
+    // The skills list describes the `skill` tool: left out when it isn't offered.
+    let skills = skills.filter(|_| config.tool_allowlist.as_ref().is_none_or(|l| l.iter().any(|t| t == "skill")));
     // Standing instructions (GRAFT-0067) go before the skills list.
     let mut extra: Vec<String> = cfg.instructions.clone();
     if !extra.is_empty() {

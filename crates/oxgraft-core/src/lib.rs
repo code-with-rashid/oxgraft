@@ -45,6 +45,8 @@ pub enum ProfileError {
     Parse(#[from] toml::de::Error),
     #[error("profile selects unknown {seam} strategy `{id}` (available: {available})")]
     UnknownStrategy { seam: Seam, id: String, available: String },
+    #[error("invalid profile: {0}")]
+    Invalid(String),
 }
 
 /// Which strategy to use for each seam. Stored in `profiles/*.toml`.
@@ -68,19 +70,45 @@ impl Selection {
     }
 }
 
-/// A named combination of strategies.
+/// A named combination of strategies, plus optional session settings an
+/// evaluation profile may pin (GRAFT-0199): which tools the model is offered,
+/// the base system prompt, and the turn meter (GRAFT-0197). Core only stores
+/// them; the binary applies them to `AgentConfig`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Offer only these tools, by name (`None`: every tool). Approval and
+    /// sandbox strategies still judge each call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// Replaces Oxgraft's base instructions at the top of the system prompt;
+    /// the environment, project instructions and run settings still follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    /// Turn the turn meter on (GRAFT-0197); the config can also turn it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_meter: bool,
     pub strategies: Selection,
 }
 
 impl Profile {
     pub fn from_toml(text: &str) -> Result<Self, ProfileError> {
-        Ok(toml::from_str(text)?)
+        let profile: Self = toml::from_str(text)?;
+        if let Some(tools) = &profile.tools {
+            if tools.is_empty() {
+                return Err(ProfileError::Invalid("`tools` must name at least one tool".into()));
+            }
+            if let Some(blank) = tools.iter().find(|t| t.trim().is_empty() || t.trim() != t.as_str()) {
+                return Err(ProfileError::Invalid(format!("`tools` has an invalid tool name `{blank}`")));
+            }
+        }
+        if profile.system_prompt.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            return Err(ProfileError::Invalid("`system_prompt` is empty".into()));
+        }
+        Ok(profile)
     }
 }
 
@@ -236,6 +264,31 @@ sandbox = "s1"
         let text = PROFILE.replace("\"e2\"", "\"nope\"");
         let err = Toolkit::assemble(Profile::from_toml(&text).unwrap(), available()).unwrap_err();
         assert!(err.to_string().contains("e1, e2"), "{err}");
+    }
+
+    // GRAFT-0199, SPEC-0003 AC144, AC145: the optional session fields parse,
+    // are left out of the JSON when unset, and bad values are refused.
+    #[test]
+    fn session_fields_parse_and_are_validated() {
+        let plain = Profile::from_toml(PROFILE).unwrap();
+        assert_eq!((plain.tools.as_ref(), plain.system_prompt.as_ref(), plain.turn_meter), (None, None, false));
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("tools") && !json.contains("system_prompt") && !json.contains("turn_meter"), "{json}");
+
+        let text = PROFILE.replace(
+            "[strategies]",
+            "tools = [\"bash\"]\nsystem_prompt = \"You work through bash.\"\nturn_meter = true\n[strategies]",
+        );
+        let p = Profile::from_toml(&text).unwrap();
+        assert_eq!(p.tools, Some(vec!["bash".to_string()]));
+        assert_eq!(p.system_prompt.as_deref(), Some("You work through bash."));
+        assert!(p.turn_meter);
+
+        for bad in ["tools = []", "tools = [\"\"]", "tools = [\" bash\"]", "system_prompt = \"  \""] {
+            let text = PROFILE.replace("[strategies]", &format!("{bad}\n[strategies]"));
+            let err = Profile::from_toml(&text).unwrap_err();
+            assert!(matches!(err, ProfileError::Invalid(_)), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -35,7 +35,7 @@ const USAGE = `usage: node scripts/eval.mjs --profiles P1,P2 --model MODEL [opti
   --smoke             all tasks, --model mock, every profile in
                       SMOKE_PROFILES, --require-pass, plus runner assertions`;
 
-const SMOKE_PROFILES = ["default", "baseline", "tolerant", "hashline"];
+const SMOKE_PROFILES = ["default", "baseline", "tolerant", "hashline", "minimal"];
 
 // Providers that need a key, from crates/oxgraft-providers (anthropic.rs,
 // openai.rs PRESETS). ollama, lmstudio and compatible run without one.
@@ -424,7 +424,16 @@ function main() {
   const root = mkdtempSync(join(tmpdir(), "oxgraft-eval-"));
   const mockOnlyFor = (task, profile) =>
     opts.model === "mock" && task.meta.mock_profiles && !task.meta.mock_profiles.includes(profile);
-  const total = runnable.reduce((a, t) => a + profiles.filter(([p]) => !mockOnlyFor(t, p)).length, 0) * opts.repeat;
+  // A profile with a `tools` allowlist (GRAFT-0199) can't replay a mock that
+  // calls other tools: skipped, like a mock written for another edit format.
+  const allowlists = new Map(profiles.map(([p, path]) => [p, profileTools(path)]));
+  const mockMissing = (task, profile) => {
+    const allowed = allowlists.get(profile);
+    if (opts.model !== "mock" || !allowed) return [];
+    return [...mockTools(task)].filter((t) => !allowed.includes(t));
+  };
+  const skips = (t, p) => mockOnlyFor(t, p) || mockMissing(t, p).length > 0;
+  const total = runnable.reduce((a, t) => a + profiles.filter(([p]) => !skips(t, p)).length, 0) * opts.repeat;
   let n = 0;
   const assertions = [];
   for (const task of runnable) {
@@ -434,6 +443,11 @@ function main() {
     for (const [profile, path] of profiles) {
       if (mockOnlyFor(task, profile)) {
         report.skipped.push({ task: task.id, profile, reason: `mock.json is for ${task.meta.mock_profiles.join(", ")}` });
+        continue;
+      }
+      const missing = mockMissing(task, profile);
+      if (missing.length) {
+        report.skipped.push({ task: task.id, profile, reason: `mock.json calls ${missing.join(", ")}, which the profile does not offer` });
         continue;
       }
       for (let rep = 1; rep <= opts.repeat; rep++) {
@@ -471,6 +485,23 @@ function main() {
   }
   if (opts.requirePass && report.runs.some((r) => !r.pass)) return 1;
   return 0;
+}
+
+/** A profile's `tools = [...]` allowlist (one line, as in profiles/), or null. */
+function profileTools(path) {
+  const m = /^tools\s*=\s*(\[.*\])\s*$/m.exec(readFileSync(path, "utf8"));
+  if (!m) return null;
+  try {
+    return JSON.parse(m[1]);
+  } catch {
+    throw new UsageError(`${path}: write \`tools\` on one line as ["a", "b"]`);
+  }
+}
+
+/** The tool names a task's mock.json calls. */
+function mockTools(task) {
+  const script = JSON.parse(readFileSync(task.mock, "utf8"));
+  return new Set(script.turns.flatMap((t) => (t.tool_calls ?? []).map((c) => c.name)));
 }
 
 function checkPassesUntouched(task, root) {

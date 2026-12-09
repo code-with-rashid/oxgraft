@@ -267,7 +267,7 @@ How the layers combine and what an untrusted workspace may set:
 
 ```toml
 model = "anthropic/claude-opus-5-5"
-profile = "auto"               # auto (by model family), default, baseline, ci, tolerant, codex-like, sandboxed, fewer-prompts, lean-context, trace-compaction, summary-fallback, hashline, or a path
+profile = "auto"               # auto (by model family), default, baseline, ci, tolerant, codex-like, sandboxed, fewer-prompts, lean-context, trace-compaction, summary-fallback, hashline, minimal, or a path
 effort = "high"                # Anthropic effort: low, medium, high, xhigh, max, none
 thinking = true                # adaptive thinking on Anthropic models that support it
 bell = true                    # ring the terminal bell when a task of 30 s or more finishes
@@ -653,3 +653,12 @@ strategy and the harness it was learned from.
 | `summary-fallback` | search_replace | none | when the compaction summary fails, the older messages become such a trace instead |
 | `ci` | search_replace | none (approve all) | inside an outer container |
 | `baseline` | whole_file | none | the floor every graft is measured against |
+| `minimal` | search_replace | none | evaluation floor for prompt and tools: a short descriptive system prompt, only `bash` (and `bash_output`), turn meter on; approvals as in `default` |
+
+A profile can also pin session settings, for evaluations (GRAFT-0199):
+`tools = ["bash"]` offers the model only the tools named (others are neither
+listed nor run; approvals and the sandbox still apply), `system_prompt =
+"""..."""` replaces Oxgraft's base instructions at the top of the system
+prompt (the environment, project instructions and your `instructions` still
+follow), and `turn_meter = true` turns the turn meter on. Unknown tool names
+get a warning at start.

@@ -214,6 +214,13 @@ pub struct AgentConfig {
     pub turn_meter: bool,
     /// Price used for the meter's cost; `None`: the cost is left out.
     pub price: Option<crate::turn_meter::Price>,
+    /// Offer the top-level model only these tools, by name (GRAFT-0199, from
+    /// a profile's `tools`). Others are neither listed nor run; approvals and
+    /// the sandbox still apply to the ones offered. `None`: every tool.
+    pub tool_allowlist: Option<Vec<String>>,
+    /// Replaces the base instructions at the top of the system prompt
+    /// (GRAFT-0199, from a profile's `system_prompt`). `None`: Oxgraft's own.
+    pub base_prompt: Option<String>,
 }
 
 impl AgentConfig {
@@ -259,6 +266,8 @@ impl AgentConfig {
             stale_results_stop: None,
             turn_meter: false,
             price: None,
+            tool_allowlist: None,
+            base_prompt: None,
         }
     }
 
@@ -908,6 +917,12 @@ impl<'a> Agent<'a> {
         self.lent.unwrap_or(&self.tools)
     }
 
+    /// Whether the top-level model may use the tool `name` (GRAFT-0199): the
+    /// profile's allowlist, if any, names it. Subagents keep their own lists.
+    fn offered(&self, name: &str, depth: u32) -> bool {
+        depth > 0 || self.config.tool_allowlist.as_ref().is_none_or(|list| list.iter().any(|t| t == name))
+    }
+
     /// Tools visible at a nesting depth: everything at the top level (plus `task`
     /// when subagents are enabled); read-only tools inside a subagent.
     fn specs(&self, depth: u32, allowed: Option<&[String]>, writer: bool) -> Vec<ToolSpec> {
@@ -916,8 +931,9 @@ impl<'a> Agent<'a> {
             .iter()
             .map(|t| t.spec(self.toolkit.edit_format.as_ref()))
             .filter(|s| depth == 0 || subagent_may_use(&s.name, allowed, writer))
+            .filter(|s| self.offered(&s.name, depth))
             .collect();
-        if depth == 0 && self.config.subagents {
+        if depth == 0 && self.config.subagents && self.offered("task", depth) {
             let mut description = "Delegate a self-contained exploration or research question to a subagent with a \
                 fresh context. It can read, list, glob and grep (no edits or commands) and returns a concise report. \
                 Use it to search large codebases without filling your own context; give it a precise prompt."
@@ -1178,8 +1194,26 @@ impl<'a> Agent<'a> {
     /// The system prompt for a run at `depth`: the output-schema instruction is for
     /// the final answer only, so subagents don't get it.
     fn system_prompt_at(&self, depth: u32) -> String {
-        let base = crate::prompt::system_prompt(&self.config.workspace, &crate::prompt::today());
+        let workspace = &self.config.workspace;
+        let base = match &self.config.base_prompt {
+            Some(own) => crate::prompt::system_prompt_from(
+                own,
+                workspace,
+                &crate::prompt::today(),
+                &crate::prompt::project_instructions(workspace),
+            ),
+            None => crate::prompt::system_prompt(workspace, &crate::prompt::today()),
+        };
         self.with_settings(base, depth)
+    }
+
+    /// The base prompt with `instructions`, for pinning (GRAFT-0160).
+    fn pinned_base(&self, instructions: &str) -> String {
+        let (workspace, today) = (&self.config.workspace, crate::prompt::today());
+        match &self.config.base_prompt {
+            Some(own) => crate::prompt::system_prompt_from(own, workspace, &today, instructions),
+            None => crate::prompt::system_prompt_with(workspace, &today, instructions),
+        }
     }
 
     /// The system prompt for a top-level turn of `session`: its pinned prompt
@@ -1199,8 +1233,7 @@ impl<'a> Agent<'a> {
         let workspace = &self.config.workspace;
         let current = crate::prompt::project_instructions(workspace);
         let (Some(_), Some(shown)) = (&session.pinned_prompt, &session.shown_instructions) else {
-            session.pinned_prompt =
-                Some(crate::prompt::system_prompt_with(workspace, &crate::prompt::today(), &current));
+            session.pinned_prompt = Some(self.pinned_base(&current));
             session.shown_instructions = Some(current);
             return None;
         };
@@ -1612,6 +1645,8 @@ impl<'a> Agent<'a> {
                     if self.recall_listed(session, depth) {
                         tools.push(crate::archive::spec());
                     }
+                    // GRAFT-0199: `tool_search` and `recall` too only when offered.
+                    tools.retain(|t| self.offered(&t.name, depth));
                     tools
                 },
                 max_tokens,
@@ -1732,6 +1767,7 @@ impl<'a> Agent<'a> {
                 if self.recall_listed(session, depth) {
                     checked.push(crate::archive::spec());
                 }
+                checked.retain(|t| self.offered(&t.name, depth));
                 let errors = malformed_calls(&bad, &checked);
                 if errors.is_empty() {
                     break;
@@ -3153,6 +3189,15 @@ impl<'a> Agent<'a> {
         input: &Value,
         emit: &mut dyn FnMut(&Event),
     ) -> Prepared<'t> {
+        // GRAFT-0199: a tool the profile does not offer never runs (fail closed).
+        if !self.offered(name, state.depth) {
+            let names: Vec<String> =
+                self.specs(state.depth, state.tools.as_deref(), state.writer).into_iter().map(|s| s.name).collect();
+            return Prepared::Done(ToolOutput::failed(
+                ToolErrorKind::UnknownTool,
+                format!("unknown tool `{name}`; available tools: {}", names.join(", ")),
+            ));
+        }
         if name == "task" && state.depth == 0 && self.config.subagents {
             return Prepared::Done(self.subagent(session, input, emit));
         }

@@ -2,7 +2,7 @@
 id: GRAFT-0199
 title: Add a minimal-scaffolding profile to measure what Oxgraft's defaults add
 kind: adopt
-status: proposed
+status: trial
 seam: session
 donor: freehand
 donor_version: "v0.1.4"
@@ -50,22 +50,55 @@ Oxgraft's tasks and keep this record as evidence.
 
 ## Implementation
 
-A profile `profiles/minimal.toml` plus the profile fields it needs (not core
-changes; check which exist first):
+Iteration 415. A profile, `profiles/minimal.toml` (built in as `minimal`;
+never the default, `profiles/default.toml` unchanged), plus three optional
+profile fields. No seam changed, so no ADR: `Profile` lives in
+`oxgraft-core` (not `oxgraft-seams`), core only parses the fields, and the
+CLI copies them into `AgentConfig` as it does every other setting.
 
-- a `tools` allowlist for the profile (only `bash`; the approval and sandbox
-  strategies still apply, so this does not weaken safety);
-- a profile-supplied system prompt file, descriptive only, written for Oxgraft
-  (not Freehand's text), stating the loop, the tool, how the run ends;
-- compaction left on at the window limit (Oxgraft's safety net), or off as a
-  second variant;
-- GRAFT-0197's meter on, since Freehand's design assumes it.
+- `tools = [...]`: `AgentConfig::tool_allowlist`. The top-level model is
+  offered only the tools named (built-in, custom, MCP, and core's own `task`,
+  `tool_search`, `recall`, `remember`); a call to any other tool is
+  re-queried as malformed and then fails as an unknown tool, so it never
+  runs (fail closed). The tools offered still go through `ordered_rules`,
+  hooks and the sandbox. Unknown names get a start-up warning; `[]` or a
+  blank name is a profile error. Subagents keep their own tool sets.
+- `system_prompt = """..."""`: `AgentConfig::base_prompt`, which replaces
+  Oxgraft's base instructions at the top of the system prompt (also for a
+  pinned prompt, GRAFT-0160). The environment, git summary, project
+  instructions, sandbox note, turn meter sentence and the user's
+  `instructions` still follow: the floor drops Oxgraft's scaffolding, not the
+  user's or the repository's. The skills list is left out when `skill` is not
+  offered. Inline text rather than a file, so the profile is one
+  self-contained, built-in file.
+- `turn_meter = true`: turns GRAFT-0197's meter on (the config can too).
 
-Approval stays `ordered_rules` and sandbox per the run: Freehand's "no sandbox,
-no approvals" is a limitation, not part of this graft.
+The `minimal` profile: our own short descriptive prompt (what the tool is,
+how turns and the end of a run work, compaction, `<untrusted>` blocks; no
+rules or workflow), `tools = ["bash", "bash_output"]`, `turn_meter = true`,
+and the default strategies (`ordered_rules` approvals and sandbox `none`, as in
+`default`; a sandboxed variant would copy it with `sandbox = "workspace_write"`).
+Departures from the record: `bash_output` is included, because Oxgraft's
+`bash` moves a command still running at its timeout to the background
+(GRAFT-0141) and without `bash_output` its output could never be read;
+compaction stays on at the window limit (the safety net), with "off" left
+for a second variant. Known caveat: the `bash` tool's own description still
+says to prefer the file tools; changing it is out of scope (it lives in
+`oxgraft-tools`).
 
-Value: high as evidence for every future default change. Effort: medium
-(profile-level tool allowlist and prompt override, then an eval run).
+Eval runner: `minimal` joins the smoke profiles; with the mock model a task
+whose `mock.json` calls a tool outside a profile's `tools` is skipped for it
+(as `mock_profiles` skips other edit formats). The `shell-output-fingerprint`
+mock now reads with `cat` instead of `read`, so `minimal` replays one task.
+
+SPEC-0003 AC144-AC150; tests `tests::session_fields_parse_and_are_validated`
+(core lib), `a_tool_allowlist_offers_and_runs_only_the_listed_tools`,
+`a_base_prompt_replaces_the_base_instructions` (core, mock provider),
+`the_minimal_profile_runs_on_bash_alone`, `profile_tool_lists_are_checked`
+(CLI e2e), `builtins_match_repo_profiles`; `node scripts/eval.mjs --smoke`.
+
+Next: the evaluation the hypothesis describes (`default`, `baseline`,
+`minimal` on the recorded eval set with one frontier and one smaller model).
 
 ## Evaluation
 

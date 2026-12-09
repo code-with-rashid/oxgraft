@@ -94,7 +94,9 @@ solution, and add a `mock.json` that solves it.
 ## The smoke test
 
 `pnpm eval:smoke` builds the debug binary and runs every task's `mock.json`
-with the `default`, `baseline`, `tolerant` and `hashline` profiles. It proves the runner
+with the `default`, `baseline`, `tolerant`, `hashline` and `minimal` profiles. A
+mock that calls a tool a profile's `tools` list leaves out (GRAFT-0199) is
+skipped for that profile, as a mock written for another edit format is. It proves the runner
 works, not that any profile is better: it asserts that every check passes,
 that each check fails on the untouched setup, and that the turns and tool
 calls seen in the JSONL match the script. It takes about 5 to 12 seconds, runs

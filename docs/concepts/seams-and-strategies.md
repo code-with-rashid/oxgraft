@@ -82,6 +82,7 @@ may reach the listed hosts over HTTP(S) through Oxgraft's proxy (GRAFT-0174).
 | `summary-fallback` | search_replace | ordered_rules | none | a failed compaction summary falls back to a trace (trial) |
 | `sandboxed` | search_replace | ordered_rules | workspace_write | unattended runs on Linux / macOS |
 | `ci` | search_replace | allow_all | none | inside a disposable container |
+| `minimal` | search_replace | ordered_rules | none | evaluation floor: short prompt, `bash` only, turn meter (GRAFT-0199) |
 | `baseline` | whole_file | ordered_rules | none | the floor every graft is measured against |
 
 `profile = "auto"` (the default) picks `codex-like` for GPT-5, Codex, o3 and

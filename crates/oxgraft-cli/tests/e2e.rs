@@ -3055,3 +3055,69 @@ fn turn_meter_from_the_config_reaches_the_model() {
     assert!(config.lines().any(|l| l.starts_with("turn_meter") && l.ends_with("true")), "{config}");
     assert!(config.lines().any(|l| l.starts_with("price") && l.contains("in $3 out $15 cached $0.3")), "{config}");
 }
+
+// SPEC-0003 AC144-AC150 via the CLI (GRAFT-0199): the built-in `minimal`
+// profile offers only `bash` and `bash_output`, puts its own short prompt at
+// the top of the system prompt, shows the turn meter, and keeps the approval
+// policy: without `--yes` a command still asks (and headless, is refused).
+#[test]
+fn the_minimal_profile_runs_on_bash_alone() {
+    let ws = Ws::new("minimal-profile");
+    std::fs::write(ws.0.join("a.txt"), "alpha\n").unwrap();
+    let read = json!({"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}]});
+    let model = ws.script(json!([
+        read.clone(), read.clone(), read,
+        {"tool_calls": [{"name": "bash", "input": {"command": "cat a.txt > b.txt"}}]},
+        {"text": "copied"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--profile", "minimal", "--model", &model, "copy it"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let results: Vec<(bool, String)> = events(&out)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { ok, output, .. } => Some((ok, output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(!results[0].0 && results[0].1.starts_with("unknown tool `read`; available tools: bash, bash_output"));
+    assert!(results[1].0, "{results:?}");
+    assert_eq!(ws.read("b.txt"), "alpha\n");
+    let md = String::from_utf8_lossy(&ws.oxgraft(&["export"]).stdout).to_string();
+    assert!(md.lines().any(|l| l.starts_with("[meter] turn 1 of ")), "{md}");
+
+    // Approvals stay on: unattended without --yes, the command is refused.
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "rm a.txt"}}]},
+        {"text": "gone"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--profile", "minimal", "--model", &model, "remove it"]);
+    assert!(ws.0.join("a.txt").exists(), "{}", String::from_utf8_lossy(&out.stdout));
+
+    // The profile parses and names its strategies; default.toml has none of the new fields.
+    let out = ws.oxgraft(&["profile", "minimal"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let default = include_str!("../../../profiles/default.toml");
+    for field in ["tools", "system_prompt", "turn_meter"] {
+        assert!(!default.lines().any(|l| l.starts_with(field)), "default.toml sets {field}");
+    }
+}
+
+// SPEC-0003 AC149 (GRAFT-0199): a profile naming a tool nothing answers to
+// gets a warning at start; a malformed `tools` list is a usage error.
+#[test]
+fn profile_tool_lists_are_checked() {
+    let ws = Ws::new("profile-tools");
+    let base = "name = \"p\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \"pinned_then_in_order\"\napproval = \"ordered_rules\"\nsandbox = \"none\"\n";
+    std::fs::write(ws.0.join("typo.toml"), base.replace("[strategies]", "tools = [\"bash\", \"bsah\"]\n[strategies]"))
+        .unwrap();
+    std::fs::write(ws.0.join("empty.toml"), base.replace("[strategies]", "tools = []\n[strategies]")).unwrap();
+    let model = ws.script(json!([{"text": "ok"}]));
+    let out = ws.oxgraft(&["run", "--json", "--profile", "typo.toml", "--model", &model, "hi"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("profile `p` lists unknown tool `bsah`") && !stderr.contains("`bash`"), "{stderr}");
+    let out = ws.oxgraft(&["run", "--json", "--profile", "empty.toml", "--model", &model, "hi"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("`tools` must name at least one tool"));
+}

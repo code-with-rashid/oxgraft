@@ -12,6 +12,7 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("trace-compaction", include_str!("../profiles/trace-compaction.toml")),
     ("summary-fallback", include_str!("../profiles/summary-fallback.toml")),
     ("hashline", include_str!("../profiles/hashline.toml")),
+    ("minimal", include_str!("../profiles/minimal.toml")),
 ];
 
 /// Resolve a profile by path, by name in `<workspace>/profiles/`, or built-in (SPEC-0004 AC5).

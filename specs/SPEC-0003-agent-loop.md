@@ -525,3 +525,29 @@ trips. Every step is an event on the protocol stream.
   error) prices the run's tokens for the meter's cost.
 - **AC142** Subagents never get the meter line or the sentence.
 - **AC143** `oxgraft config` shows `turn_meter` and `price`.
+- **AC144** (GRAFT-0199, iteration 415) A profile may set, besides its
+  strategies, `tools` (a list of tool names), `system_prompt` (text) and
+  `turn_meter` (bool). All are optional; unset, the session is as before and
+  `profile --json` output is unchanged. Core only parses them; the binary
+  applies them to the agent configuration.
+- **AC145** `tools = []`, a blank or space-padded tool name, or a blank
+  `system_prompt` make the profile invalid (usage error, exit 2).
+- **AC146** With `tools`, the top-level model is offered only the tools
+  named, including the core's own (`task`, `tool_search`, `recall`,
+  `remember`), and only when they are otherwise on. A call to any other tool
+  never runs: it is re-queried as a malformed call, then fails as an
+  unknown tool naming the tools offered. Subagents keep their own tool sets.
+- **AC147** The tools offered still go through the approval policy, hooks and
+  the sandbox: `tools` never widens what runs without asking.
+- **AC148** `system_prompt` replaces Oxgraft's base instructions at the top of
+  the system prompt; the environment, git summary, project instructions, run
+  settings (sandbox note, turn meter sentence, output schema) and configured
+  instructions follow as usual, also for a pinned prompt (GRAFT-0160). The
+  skills list is left out when `skill` isn't offered.
+- **AC149** A `tools` entry no tool answers to gets a warning at start
+  (`profile `P` lists unknown tool `X``).
+- **AC150** The built-in `minimal` profile (`profiles/minimal.toml`, never
+  the default) sets `tools = ["bash", "bash_output"]`, a short descriptive
+  system prompt and `turn_meter = true`, with the default profile's
+  strategies; `profiles/default.toml` is unchanged. The eval smoke test runs
+  it, skipping tasks whose mock calls tools it doesn't offer.

@@ -30,8 +30,16 @@ pub fn system_prompt(workspace: &Path, today: &str) -> String {
 /// The system prompt with already-read project `instructions`, so a caller that
 /// pins the prompt (GRAFT-0160) knows exactly which instructions it holds.
 pub fn system_prompt_with(workspace: &Path, today: &str, instructions: &str) -> String {
+    system_prompt_from(BASE, workspace, today, instructions)
+}
+
+/// The system prompt with `base` in place of Oxgraft's base instructions (a
+/// profile's `system_prompt`, GRAFT-0199); the environment and project
+/// instructions follow as usual.
+pub fn system_prompt_from(base: &str, workspace: &Path, today: &str, instructions: &str) -> String {
     let mut prompt = format!(
-        "{BASE}\n\nEnvironment:\n- Workspace: {}\n- OS: {}\n- Date: {today}\n",
+        "{}\n\nEnvironment:\n- Workspace: {}\n- OS: {}\n- Date: {today}\n",
+        base.trim_end(),
         workspace.display(),
         std::env::consts::OS
     );
