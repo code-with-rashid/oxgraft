@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–461 and 490–491 (412–413, 424–429 and 450–459 unused; 462+ in progress)._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–472 and 490–491 (412–413, 424–429, 450–459 and 473–489 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -216,7 +216,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
   home and root outside the workspace) as the safety boundary, rather
   than growing the parser further. (Review of 417–439 agreed: each round finds narrower
   problems, but added modelling precision creates new ones; later fixes
-  prefer coarse fail-closed rules.) Cheap follow-ups if wanted: judge
+  prefer coarse fail-closed rules.) (Fixes 462–472 for the review of 440–461 added more coarse rules: unknown IFS, aliases, forwarding functions, globs as runner programs, option-named commands, and `mv`/`rsync --delete`/`tar --remove-files` outside the workspace are now rails; interpreters and overwrites without a later delete remain out of scope.) Cheap follow-ups if wanted: judge
   output redirection outside the workspace as an overwrite; make `mv` and
   `rsync --delete` with outside paths verbs. Side effects of 387–396:
   unknown tools with a quoted destructive command (`ssh host 'rm -r ~/x'`,
