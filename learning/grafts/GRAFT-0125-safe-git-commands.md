@@ -127,3 +127,21 @@ git is refused with an error. `/commit` stages only inside the workspace
 reaches the model. SPEC-0006 AC294; tests
 `work_tree_must_be_the_directory_that_holds_the_repository`,
 `core_worktree_elsewhere_is_refused`, `commit_stages_only_the_workspace`.
+
+## Review fix (iteration 585): driver names `-c` can't spell
+
+The per-driver `-c filter.<name>.clean=` override missed two kinds of name:
+git splits `-c` at the first `=`, so a driver named `a=b` was never pinned,
+and the config listing was decoded lossily, so a non-UTF-8 name was pinned
+under another name. Either way a planted clean filter ran at session start
+and from `/commit`. The listing is now parsed as bytes (read with
+`LC_ALL=C`), and every driver override also goes through
+`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` with the
+key's exact bytes, numbered after any entries Oxgraft was started with;
+`-c` stays for keys it can spell (git before 2.31). A name neither can carry
+(`=` with an old git, non-UTF-8 on Windows) makes git refuse to run there.
+The config probes now run under a 10 s timeout and fail closed (iteration
+587). SPEC-0006 AC296; tests `driver_names_are_overridden_byte_for_byte`,
+`driver_names_with_equals_or_bad_utf8_run_nothing`,
+`driver_names_the_override_cannot_spell_run_at_session_start`,
+`commit_runs_a_filter_whose_name_holds_an_equals_sign`.

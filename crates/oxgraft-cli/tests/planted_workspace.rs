@@ -363,3 +363,68 @@ fn fifo_instruction_and_config_files_never_block_session_start() {
         assert!(err.contains("not a regular file"), "{name}: {err}");
     }
 }
+
+/// A repository whose own `.git/config` defines clean filter `name` (raw
+/// bytes, so it may be non-UTF-8), selected for every file by a committed
+/// `.gitattributes`, with a tracked file changed at the same size so git
+/// must read (and clean) it to tell whether it changed.
+#[cfg(unix)]
+fn plant_filter(ws: &Ws, name: &[u8], marker: &Path) {
+    git(&ws.0, &["init", "-q"]);
+    let mut attrs = b"* filter=".to_vec();
+    attrs.extend_from_slice(name);
+    attrs.push(b'\n');
+    std::fs::write(ws.0.join(".gitattributes"), &attrs).unwrap();
+    std::fs::write(ws.0.join("f.txt"), "hi\n").unwrap();
+    git(&ws.0, &["add", "f.txt", ".gitattributes"]);
+    git(&ws.0, &["commit", "-q", "-m", "init"]);
+    let mut cfg = std::fs::read(ws.0.join(".git/config")).unwrap();
+    cfg.extend_from_slice(b"[filter \"");
+    cfg.extend_from_slice(name);
+    cfg.extend_from_slice(format!("\"]\n\tclean = \"sh -c 'touch {}; cat'\"\n", marker.display()).as_bytes());
+    std::fs::write(ws.0.join(".git/config"), cfg).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::fs::write(ws.0.join("f.txt"), "ho\n").unwrap();
+    let _ = std::fs::remove_file(marker);
+}
+
+// SPEC-0006 AC296: a filter driver whose name holds `=` (git splits `-c` at
+// the first `=`) or is not UTF-8 is switched off like any other: its clean
+// filter never runs at session start. The plain name is the control.
+#[cfg(unix)]
+#[test]
+fn driver_names_the_override_cannot_spell_run_at_session_start() {
+    if !have("git") {
+        return;
+    }
+    let mut ran = Vec::new();
+    for (label, name) in [("plain", &b"evil"[..]), ("equals", &b"a=b"[..]), ("non-utf8", &b"\xff\xfe"[..])] {
+        let ws = Ws::new(&format!("driver-{label}"));
+        let marker = ws.x().join("PWNED");
+        plant_filter(&ws, name, &marker);
+        // Sanity: plain git runs the planted filter.
+        let _ =
+            Command::new("git").args(["diff", "--quiet"]).current_dir(&ws.0).env("GIT_CONFIG_NOSYSTEM", "1").output();
+        assert!(marker.exists(), "{label}: the planted filter is not live");
+        let _ = std::fs::remove_file(&marker);
+        let out = ws.oxgraft(&["run", "--model", &ws.script(json!([{"text": "hi"}])), "hello"]);
+        if marker.exists() {
+            ran.push(format!("{label}: {}", log(&out).lines().next().unwrap_or("")));
+        }
+    }
+    assert!(ran.is_empty(), "the repository's clean filter ran at session start for: {ran:?}");
+}
+
+// SPEC-0006 AC296, the same through `/commit` (it stages the changed file with `git add`).
+#[cfg(unix)]
+#[test]
+fn commit_runs_a_filter_whose_name_holds_an_equals_sign() {
+    if !have("git") {
+        return;
+    }
+    let ws = Ws::new("driver-commit");
+    let marker = ws.x().join("PWNED");
+    plant_filter(&ws, b"a=b", &marker);
+    let out = chat(&ws, &ws.0, &ws.script(json!([{"text": "chore: tidy"}])), b"/commit\n/exit\n");
+    assert!(!marker.exists(), "the repository's clean filter ran from /commit:\n{}", log(&out));
+}

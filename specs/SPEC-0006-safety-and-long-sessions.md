@@ -1749,3 +1749,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   repository's `vendor/lib/.git/config`), `.oxgraft/` and the other
   protected directories at the workspace root. In `auto-edit` and
   `full-auto` such writes ask; headless they are refused.
+- **AC296** (review fix, iteration 585) Every filter and diff driver the
+  repository's own config defines (`filter.<name>.clean`, `.smudge`,
+  `.process`, `diff.<name>.textconv`, `.command`) is switched off in every
+  git command Oxgraft runs there, whatever its name: one with `=` in it
+  (`[filter "a=b"]`) or one that is not UTF-8 is overridden through
+  `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` with the
+  key's exact bytes (after any such entries Oxgraft was started with). Where
+  a name can't be passed exactly (`=` with git before 2.31, non-UTF-8 on
+  Windows), git is not run there at all.

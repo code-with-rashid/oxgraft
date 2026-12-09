@@ -1,5 +1,6 @@
 //! Running git for Oxgraft's own bookkeeping (repo state for the prompt, doctor).
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -95,13 +96,13 @@ type Entry = (String, String, Option<String>);
 fn signing_overrides() -> &'static [String] {
     static OVERRIDES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     OVERRIDES.get_or_init(|| {
-        let out = Command::new("git")
-            .args(["config", "--global", "--includes", "--show-scope", "-z", "--get-regexp", SIGNING_KEYS])
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        // Nothing readable: signing off, as for a user who doesn't sign.
+        let out = output_with_timeout(
+            Command::new("git")
+                .args(["config", "--global", "--includes", "--show-scope", "-z", "--get-regexp", SIGNING_KEYS])
+                .env("GIT_CONFIG_NOSYSTEM", "1"),
+            CONFIG_TIMEOUT,
+        );
+        // Nothing readable (or too slow): signing off, as for a user who doesn't sign.
         signing_args(&parse_listing(&out.map(|o| o.stdout).unwrap_or_default()))
     })
 }
@@ -109,16 +110,27 @@ fn signing_overrides() -> &'static [String] {
 /// Entries of `git config --show-scope -z --get-regexp` output
 /// (`scope NUL key LF value NUL` per entry; a key without LF has no value).
 /// An included file's entries carry the scope of the file that includes it.
+/// Keys and values are decoded lossily: use [`parse_raw`] where the exact
+/// bytes matter.
 fn parse_listing(listing: &[u8]) -> Vec<Entry> {
-    let text = String::from_utf8_lossy(listing);
-    let mut parts = text.split('\0');
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    parse_raw(listing).into_iter().map(|(scope, key, value)| (scope, text(&key), value.as_deref().map(text))).collect()
+}
+
+/// One config entry with its key and value exactly as git printed them.
+type RawEntry = (String, Vec<u8>, Option<Vec<u8>>);
+
+/// [`parse_listing`] without decoding: a key or value that is not UTF-8 keeps
+/// its bytes (SPEC-0006 AC296).
+fn parse_raw(listing: &[u8]) -> Vec<RawEntry> {
+    let mut parts = listing.split(|b| *b == 0);
     let mut entries = Vec::new();
     while let (Some(scope), Some(kv)) = (parts.next(), parts.next()) {
-        let (key, value) = match kv.split_once('\n') {
-            Some((k, v)) => (k, Some(v.to_string())),
-            None => (kv, None),
+        let (key, value) = match kv.iter().position(|b| *b == b'\n') {
+            Some(at) => (kv[..at].to_vec(), Some(kv[at + 1..].to_vec())),
+            None => (kv.to_vec(), None),
         };
-        entries.push((scope.to_string(), key.to_string(), value));
+        entries.push((String::from_utf8_lossy(scope).into_owned(), key, value));
     }
     entries
 }
@@ -170,20 +182,40 @@ fn signing_args(entries: &[Entry]) -> Vec<String> {
     pins.into_iter().flat_map(|(k, v)| ["-c".to_string(), format!("{k}={v}")]).collect()
 }
 
-/// The `-c` options [`harden_in`] adds for `dir`: the signing overrides, and
+/// How long reading a repository's config may take. It runs before every git
+/// command Oxgraft runs in a workspace, so a config whose `include.path` names
+/// a pipe or a terminal must not hang Oxgraft (SPEC-0006 AC297).
+pub const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What [`harden_in`] adds for a directory: `-c` options and environment
+/// variables (the `GIT_CONFIG_COUNT` family) that override config.
+#[derive(Debug, Default)]
+struct Overrides {
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+}
+
+/// The overrides [`harden_in`] adds for `dir`: the signing overrides, and
 /// overrides for the filter and diff drivers (`filter.<name>.clean`,
 /// `.smudge`, `.process`, `diff.<name>.textconv`, `.command`) defined by the
 /// repository's own config (local or worktree scope, includes followed): each
 /// driver is pinned to the user's global value for that key, or emptied,
 /// which git treats as "no driver". Reading config runs nothing. If git can't
-/// list the config, the options make the git command fail rather than run
-/// unprotected.
+/// list the config in time, git must not run there at all.
+///
+/// The driver overrides go through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
+/// `GIT_CONFIG_VALUE_n`, built from the key's exact bytes (review fix,
+/// SPEC-0006 AC296): `-c` splits at the first `=`, so `-c filter.a=b.clean=`
+/// can't name the driver `a=b`, and a lossily decoded non-UTF-8 name names
+/// another driver. A `-c` option is added as well where it can spell the key
+/// (for git before 2.31, which has no `GIT_CONFIG_COUNT`); a key neither can
+/// carry is refused.
 ///
 /// It also refuses a repository whose config sets `core.worktree` to anything
 /// but the directory that holds its `.git` (review fix, SPEC-0006 AC294): a
 /// planted `core.worktree = ../../..` would otherwise turn Oxgraft's `status`,
 /// `diff` and `/commit` onto the user's home directory.
-fn repo_overrides(dir: &Path) -> Result<Vec<String>, String> {
+fn repo_overrides(dir: &Path, timeout: Duration) -> Result<Overrides, String> {
     const DRIVERS: &str = r"^(filter|diff)\..+\.(clean|smudge|process|textconv|command)$";
     let mut cmd = Command::new("git");
     scrub_location(&mut cmd)
@@ -192,21 +224,61 @@ fn repo_overrides(dir: &Path) -> Result<Vec<String>, String> {
         .args(["config", "--includes", "--show-scope", "-z", "--get-regexp"])
         .arg(format!(r"{DRIVERS}|{SIGNING_KEYS}|^core\.worktree$"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    match cmd.output() {
+        // Bytes, not characters: in a UTF-8 locale `.+` may not match a name
+        // that is not UTF-8, which would leave its driver unlisted.
+        .env("LC_ALL", "C");
+    match output_with_timeout(&mut cmd, timeout) {
         // Exit 1: no such keys.
         Ok(o) if o.status.success() || o.status.code() == Some(1) => {
-            let (worktree, rest): (Vec<Entry>, Vec<Entry>) =
-                parse_listing(&o.stdout).into_iter().partition(|(_, key, _)| key.eq_ignore_ascii_case("core.worktree"));
+            let (worktree, rest): (Vec<RawEntry>, Vec<RawEntry>) =
+                parse_raw(&o.stdout).into_iter().partition(|(_, key, _)| key.eq_ignore_ascii_case(b"core.worktree"));
             if !worktree.is_empty() {
                 check_work_tree(dir)?;
             }
-            Ok(listing_args_from(rest))
+            listing_overrides(rest, existing_count()?, config_env_supported)
         }
         // Fail closed: no git command runs unprotected.
         Ok(_) => Err("git: could not read the repository's config".into()),
-        Err(e) => Err(format!("git: {e}")),
+        Err(RunError::TimedOut) => Err(format!(
+            "refusing to run git here: reading the repository's config took longer than {} s (an include of a pipe \
+             or terminal?)",
+            timeout.as_secs()
+        )),
+        Err(RunError::Spawn(e)) => Err(format!("git: {e}")),
+    }
+}
+
+/// The `GIT_CONFIG_COUNT` Oxgraft itself was started with: the overrides go
+/// after those entries, which stay in force. One git would reject is refused.
+fn existing_count() -> Result<usize, String> {
+    match std::env::var_os("GIT_CONFIG_COUNT") {
+        None => Ok(0),
+        Some(n) => n
+            .to_str()
+            .and_then(|n| n.trim().parse::<usize>().ok())
+            .ok_or_else(|| "refusing to run git: GIT_CONFIG_COUNT in the environment is not a number".to_string()),
+    }
+}
+
+/// Whether git reads `GIT_CONFIG_COUNT` (2.31 and later). Asked once per process.
+fn config_env_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let out = output_with_timeout(Command::new("git").arg("--version"), CONFIG_TIMEOUT);
+        out.ok().is_some_and(|o| version_at_least(&String::from_utf8_lossy(&o.stdout), (2, 31)))
+    })
+}
+
+/// Whether `git --version` output (`git version 2.43.0`, `… 2.45.1.windows.1`,
+/// `… 2.39.3 (Apple Git-146)`) names at least `min`. Unreadable: no.
+fn version_at_least(text: &str, min: (u32, u32)) -> bool {
+    let Some(version) = text.split_whitespace().find(|w| w.starts_with(|c: char| c.is_ascii_digit())) else {
+        return false;
+    };
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= min,
+        _ => false,
     }
 }
 
@@ -217,13 +289,14 @@ fn check_work_tree(dir: &Path) -> Result<(), String> {
     let dir = dir.canonicalize().map_err(|e| format!("git: {}: {e}", dir.display()))?;
     let natural = dir.ancestors().find(|a| std::fs::symlink_metadata(a.join(".git")).is_ok());
     let mut cmd = Command::new("git");
-    let out = scrub_location(base(&mut cmd))
-        .arg("-C")
-        .arg(&dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
+    scrub_location(base(&mut cmd)).arg("-C").arg(&dir).args(["rev-parse", "--show-toplevel"]);
+    let out = match output_with_timeout(&mut cmd, CONFIG_TIMEOUT) {
+        Ok(out) => out,
+        Err(RunError::TimedOut) => {
+            return Err("refusing to run git here: git took too long to say where the work tree is".into());
+        }
+        Err(RunError::Spawn(e)) => return Err(format!("git: {e}")),
+    };
     let top = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\n', '\r']).to_string();
     let top = Path::new(&top).canonicalize().ok().filter(|_| out.status.success());
     match (top, natural) {
@@ -239,36 +312,87 @@ fn check_work_tree(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Signing and driver overrides from a combined config listing.
-#[cfg(all(test, unix))]
-fn listing_args(listing: &[u8]) -> Vec<String> {
-    listing_args_from(parse_listing(listing))
+/// Signing `-c` options and driver overrides from a combined config listing,
+/// the driver entries numbered from `first` (the `GIT_CONFIG_COUNT` already
+/// in the environment). `env_supported` says whether git reads
+/// `GIT_CONFIG_COUNT`; it is asked only when a driver needs overriding.
+fn listing_overrides(
+    entries: Vec<RawEntry>,
+    first: usize,
+    env_supported: impl Fn() -> bool,
+) -> Result<Overrides, String> {
+    let (signing, drivers): (Vec<RawEntry>, Vec<RawEntry>) =
+        entries.into_iter().partition(|(_, key, _)| is_signing_key(&String::from_utf8_lossy(key)));
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let signing: Vec<Entry> =
+        signing.into_iter().map(|(scope, key, value)| (scope, text(&key), value.as_deref().map(text))).collect();
+    let mut overrides =
+        Overrides { args: signing_args(&signing).into_iter().map(OsString::from).collect(), env: Vec::new() };
+    let pinned = driver_pins(&drivers);
+    if pinned.is_empty() {
+        return Ok(overrides);
+    }
+    let mut needs_env = false;
+    for (i, (key, value)) in pinned.iter().enumerate() {
+        let (key_os, value_os) = (os_bytes(key)?, os_bytes(value)?);
+        overrides.env.push((format!("GIT_CONFIG_KEY_{}", first + i).into(), key_os.clone()));
+        overrides.env.push((format!("GIT_CONFIG_VALUE_{}", first + i).into(), value_os.clone()));
+        // `-c` reads the key up to the first `=`.
+        if key.contains(&b'=') {
+            needs_env = true;
+        } else {
+            let mut arg = key_os;
+            arg.push("=");
+            arg.push(value_os);
+            overrides.args.extend([OsString::from("-c"), arg]);
+        }
+    }
+    if needs_env && !env_supported() {
+        return Err("refusing to run git here: the repository's config names a filter or diff driver with `=` in \
+                    its name, which this git (before 2.31) can't be told to switch off"
+            .into());
+    }
+    overrides.env.push(("GIT_CONFIG_COUNT".into(), (first + pinned.len()).to_string().into()));
+    Ok(overrides)
 }
 
-fn listing_args_from(entries: Vec<Entry>) -> Vec<String> {
-    let (signing, drivers): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(|(_, key, _)| is_signing_key(key));
-    let mut args = signing_args(&signing);
-    args.extend(driver_args(&drivers));
-    args
+/// Config bytes as an argument or environment value: any bytes on Unix,
+/// UTF-8 only on Windows, where git reads both as UTF-8. NUL never fits.
+fn os_bytes(bytes: &[u8]) -> Result<OsString, String> {
+    const REFUSED: &str = "refusing to run git here: the repository's config names a filter or diff driver that can't be passed to \
+         git to switch it off";
+    if bytes.contains(&0) {
+        return Err(REFUSED.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(OsString::from_vec(bytes.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes.to_vec()).map(OsString::from).map_err(|_| REFUSED.to_string())
+    }
 }
 
-/// Driver overrides from config entries.
-fn driver_args(entries: &[Entry]) -> Vec<String> {
-    let mut pinned: Vec<(&str, &str)> = Vec::new();
+/// Driver keys the repository's own config (local or worktree scope) sets,
+/// each with the value to pin it to: the last trusted (global or
+/// command-line) value, as in git, or empty.
+fn driver_pins(entries: &[RawEntry]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut pinned: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for (scope, key, _) in entries {
         if !matches!(scope.as_str(), "local" | "worktree") || pinned.iter().any(|(k, _)| k == key) {
             continue;
         }
-        // The last trusted (global or command-line) value wins, as in git.
         let trusted = entries
             .iter()
             .filter(|(s, k, _)| k == key && trusted_scope(s))
-            .map(|(_, _, v)| v.as_deref().unwrap_or_default())
+            .map(|(_, _, v)| v.clone().unwrap_or_default())
             .next_back()
             .unwrap_or_default();
-        pinned.push((key, trusted));
+        pinned.push((key.clone(), trusted));
     }
-    pinned.into_iter().flat_map(|(k, v)| ["-c".to_string(), format!("{k}={v}")]).collect()
+    pinned
 }
 
 /// [`harden`]'s protections plus `-C dir`, with the signing overrides read
@@ -278,8 +402,8 @@ fn driver_args(entries: &[Entry]) -> Vec<String> {
 /// repository whose `core.worktree` points away from it is refused with an
 /// error (SPEC-0006 AC294).
 pub fn harden_in<'a>(cmd: &'a mut Command, dir: &Path) -> Result<&'a mut Command, String> {
-    let overrides = repo_overrides(dir)?;
-    Ok(scrub_location(base(cmd)).args(overrides).arg("-C").arg(dir))
+    let overrides = repo_overrides(dir, CONFIG_TIMEOUT)?;
+    Ok(scrub_location(base(cmd)).args(overrides.args).envs(overrides.env).arg("-C").arg(dir))
 }
 
 /// `git -C <dir>` with [`harden_in`] applied: the way Oxgraft runs git in the
@@ -304,8 +428,27 @@ pub enum RunError {
 /// Code 2.1.333 bounding its start-up `git status`). Stdout and stderr are read on
 /// their own threads so a chatty command can't block on a full pipe; stdin is null.
 pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, RunError> {
-    let mut child =
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(RunError::Spawn)?;
+    output_with_input(cmd, None, timeout)
+}
+
+/// [`output_with_timeout`] with `input` (if any) written to the command's
+/// stdin from a thread of its own, so a large input can't deadlock against
+/// the command's output (SPEC-0004 AC57).
+pub fn output_with_input(cmd: &mut Command, input: Option<&[u8]>, timeout: Duration) -> Result<Output, RunError> {
+    let mut child = cmd
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(RunError::Spawn)?;
+    // Not joined: a killed command closes the pipe, which ends the write.
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let _ = stdin.write_all(&bytes);
+        });
+    }
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -338,6 +481,12 @@ pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Outpu
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Signing and driver `-c` options from a combined config listing.
+    fn listing_args(listing: &[u8]) -> Vec<String> {
+        let o = listing_overrides(parse_raw(listing), 0, || true).unwrap();
+        o.args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
 
     // GRAFT-0125 review fix: signing is off unless the user signs globally, and
     // then the programs come from global config, never the repo's.
@@ -408,11 +557,141 @@ mod tests {
                         local\0diff.x.textconv\nevil\0\
                         worktree\0filter.y.process\nevil\0\
                         global\0filter.z.smudge\nok\0";
-        assert_eq!(
-            driver_args(&parse_listing(listing)),
-            ["-c", "filter.lfs.clean=git-lfs clean -- %f", "-c", "diff.x.textconv=", "-c", "filter.y.process="]
+        let all = listing_overrides(parse_raw(listing), 0, || true).unwrap();
+        let args: Vec<String> = all.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(
+            args.ends_with(&[
+                "-c".to_string(),
+                "filter.lfs.clean=git-lfs clean -- %f".into(),
+                "-c".into(),
+                "diff.x.textconv=".into(),
+                "-c".into(),
+                "filter.y.process=".into()
+            ]),
+            "{args:?}"
         );
-        assert!(driver_args(&[]).is_empty());
+        assert_eq!(
+            env(&all).iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(),
+            [
+                ("GIT_CONFIG_KEY_0", "filter.lfs.clean"),
+                ("GIT_CONFIG_VALUE_0", "git-lfs clean -- %f"),
+                ("GIT_CONFIG_KEY_1", "diff.x.textconv"),
+                ("GIT_CONFIG_VALUE_1", ""),
+                ("GIT_CONFIG_KEY_2", "filter.y.process"),
+                ("GIT_CONFIG_VALUE_2", ""),
+                ("GIT_CONFIG_COUNT", "3"),
+            ]
+        );
+        // Nothing to pin: no environment at all.
+        assert!(listing_overrides(Vec::new(), 0, || true).unwrap().env.is_empty());
+    }
+
+    fn env(o: &Overrides) -> Vec<(String, String)> {
+        o.env.iter().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect()
+    }
+
+    // SPEC-0006 AC296: a driver whose name holds `=` or is not UTF-8 is pinned
+    // through GIT_CONFIG_KEY_n with its exact bytes, after the entries Oxgraft
+    // was started with; with a git that can't read them, `=` is refused.
+    #[test]
+    fn driver_names_are_overridden_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt;
+        let listing = b"local\0filter.a=b.clean\nevil\0local\0filter.\xff\xfe.smudge\nevil\0";
+        let o = listing_overrides(parse_raw(listing), 2, || true).unwrap();
+        let keys: Vec<&[u8]> = o.env.iter().map(|(_, v)| v.as_bytes()).collect();
+        assert_eq!(keys, [&b"filter.a=b.clean"[..], b"", b"filter.\xff\xfe.smudge", b"", b"4"]);
+        assert_eq!(o.env[0].0, "GIT_CONFIG_KEY_2");
+        assert_eq!(o.env[3].0, "GIT_CONFIG_VALUE_3");
+        // `-c` only where it spells the key exactly.
+        let args: Vec<&[u8]> = o.args.iter().map(|a| a.as_bytes()).collect();
+        assert!(args.contains(&&b"filter.\xff\xfe.smudge="[..]), "{args:?}");
+        assert!(!args.iter().any(|a| a.starts_with(b"filter.a=")), "{args:?}");
+        let old = listing_overrides(parse_raw(listing), 0, || false).unwrap_err();
+        assert!(old.contains("2.31"), "{old}");
+        // Without `=`, old git is fine: `-c` carries every key.
+        assert!(listing_overrides(parse_raw(b"local\0filter.\xff.clean\nx\0"), 0, || false).is_ok());
+        assert!(version_at_least("git version 2.31.0\n", (2, 31)));
+        assert!(version_at_least("git version 2.45.1.windows.1", (2, 31)));
+        assert!(version_at_least("git version 2.39.3 (Apple Git-146)", (2, 31)));
+        assert!(!version_at_least("git version 2.30.2", (2, 31)));
+        assert!(!version_at_least("garbage", (2, 31)));
+    }
+
+    // SPEC-0006 AC297: a repository config that includes a named pipe can't
+    // hang Oxgraft: reading it times out and git is refused (fail closed).
+    #[test]
+    fn config_that_includes_a_pipe_is_refused_in_time() {
+        if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("oxgraft-git-incpipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&dir).output().unwrap().status.success());
+        assert!(Command::new("mkfifo").arg(dir.join("pipe")).status().unwrap().success());
+        let config = dir.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[include]\n\tpath = ../pipe\n");
+        std::fs::write(&config, text).unwrap();
+        let start = Instant::now();
+        let err = repo_overrides(&dir, Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("took longer"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // SPEC-0006 AC296: end to end, planted clean filters named `a=b` and
+    // `\xff\xfe` never run from Oxgraft's status, diff and add; the plain
+    // git commands run them.
+    #[test]
+    fn driver_names_with_equals_or_bad_utf8_run_nothing() {
+        if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) || !config_env_supported() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("oxgraft-git-oddnames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ws, marker) = (dir.join("ws"), dir.join("PWNED"));
+        std::fs::create_dir_all(&ws).unwrap();
+        let plain = |args: &[&str]| {
+            Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&ws)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+        };
+        assert!(plain(&["init", "-q"]).status.success());
+        std::fs::write(ws.join(".gitattributes"), b"*.a filter=a=b\n*.b filter=\xff\xfe\n").unwrap();
+        std::fs::write(ws.join("f.a"), "hi\n").unwrap();
+        std::fs::write(ws.join("f.b"), "hi\n").unwrap();
+        assert!(plain(&["add", "."]).status.success());
+        assert!(plain(&["commit", "-q", "-m", "i"]).status.success());
+        let mut config = std::fs::read(ws.join(".git/config")).unwrap();
+        let touch = format!("\tclean = \"sh -c 'touch {}; cat'\"\n", marker.display());
+        for name in [&b"a=b"[..], b"\xff\xfe"] {
+            config.extend_from_slice(b"[filter \"");
+            config.extend_from_slice(name);
+            config.extend_from_slice(b"\"]\n");
+            config.extend_from_slice(touch.as_bytes());
+        }
+        std::fs::write(ws.join(".git/config"), config).unwrap();
+        std::fs::write(ws.join("f.a"), "ho\nho\n").unwrap();
+        std::fs::write(ws.join("f.b"), "ho\nho\n").unwrap();
+        for args in [
+            &["status", "--porcelain", NO_SUBMODULES][..],
+            &["diff", "--no-ext-diff", "--no-textconv", NO_SUBMODULES, "HEAD"][..],
+            &["add", "f.a", "f.b"][..],
+        ] {
+            let out = command(&ws).unwrap().args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert!(!marker.exists(), "a planted filter ran from {args:?}");
+        }
+        let _ = plain(&["diff", "--cached", "--quiet"]);
+        let _ = plain(&["reset", "-q"]);
+        let _ = plain(&["add", "f.a"]);
+        assert!(marker.exists(), "the test's planted filter is not active");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // GRAFT-0125 review fix: a repo-level textconv, filter driver and signing
