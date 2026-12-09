@@ -1978,6 +1978,12 @@ mod tests {
             "set -euo pipefail; sh ./hook.sh",
             "npx @biomejs/biome format --write src/a.ts",
             "[ -f tsconfig.json ] && npx tsc -p tsconfig.json || true",
+            // Checked again after AC149-AC153 (iterations 790-794).
+            "npm run lint --silent",
+            "cargo fmt --check",
+            "echo \"lint: ${LINT:-default}\" >&2 && npm test",
+            "cat <<EOF\nrunning checks in $PWD\nEOF\n",
+            "sleep 0 & wait $!",
         ];
         let pins = take(&common, true);
         assert!(pins.refused.is_empty(), "{:?}", pins.refused);
@@ -1996,6 +2002,18 @@ mod tests {
             "node .",
             "f() { ./x.sh; }; cd sub; f",
             "awk 'BEGIN { system(\"./x.sh\") }'",
+            // AC149-AC153 (review-regress8, iterations 790-794).
+            "echo \"${x:-'}\"; ./x.sh; echo \"'}\"",
+            "sh $'./x.sh'",
+            "sh $\"./x.sh\"",
+            "cd sub; sh \"$OLDPWD/x.sh\"",
+            ": ./x.sh; sh \"$_\"",
+            "exec {x}<./x.sh; sh \"$x\"",
+            "cat <<EOF\nEO\\\nF\n./x.sh\nEOF\n",
+            "jobs -x ./x.sh",
+            "sh \"\"",
+            "complete -C ./x.sh x",
+            "\"eval\" ./x.sh",
         ];
         for command in not_modelled {
             assert!(take(&[command], true).refused.iter().any(|(c, _)| c == command), "{command}");

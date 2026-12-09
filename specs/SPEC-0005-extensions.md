@@ -663,7 +663,8 @@ scripts) without letting a cloned repository run code unasked.
   - simple commands, pipelines, lists (`;`, `&&`, `||`, `&`), `!`,
     subshells and `{ … }` groups;
   - `if`, `while`, `until`, `for` and `case`;
-  - single, double and `$'…'` quotes, and backslash escapes;
+  - single and double quotes, and backslash escapes (`$'…'` and `$"…"`
+    are not modelled, AC149);
   - redirections, here-documents and `<<<` strings;
   - expansion of variables the scan follows, including the default,
     alternative, length, substring, pattern and case forms of `${…}`;
@@ -691,7 +692,11 @@ scripts) without letting a cloned repository run code unasked.
   - `NAME+=v`;
   - `fc`, `compgen`, `complete`, `hash -p`, `enable -f` and `mapfile -C`;
   - `(` directly after words;
-  - a word that expands to nothing where the program goes.
+  - a word that expands to nothing where the program goes;
+  - the forms of AC149-AC153: shell quoting that differs, variables the
+    shell sets itself, `wait -p`, `{NAME}` redirections, here-document
+    lines ending in `\`, `jobs -x`, quoted or expanded builtin names and
+    expansions nested too deep.
 
   A variable expanded after `IFS` is set becomes unknown.
 
@@ -866,6 +871,54 @@ scripts) without letting a cloned repository run code unasked.
   Git Bash or trust the workspace; elsewhere each hook gets a warning. The
   CLI finds the shell once and derives both the shell hooks run in and the
   language they are scanned as from it, so the two can't disagree.
+- **AC149** (review-regress8, iteration 790; amends AC136 and AC145)
+  Quoting that dash, bash and `bash --posix` read differently is not
+  modelled (AC145's stricter reading is to refuse it):
+  - a `'` inside a double-quoted `${…}` (`"${x:-'}"`): bash reads a quoted
+    string, dash and `bash --posix` read text, so the `${` may close at
+    different `}`s;
+  - `$'…'` and `$"…"`: bash reads a quoted string, dash reads `$` and then
+    one (`sh $'./x.sh'` runs `./x.sh` in bash and `$./x.sh` in dash).
+
+  A `'` inside an unquoted `${…}` quotes in every shell and is still read.
+- **AC150** (review-regress8, iteration 791; amends AC120 and AC138)
+  Variables the shell sets itself are not taken from the environment
+  Oxgraft gives the hook, and an expansion of one is not modelled: `_`,
+  `OLDPWD`, `LINENO`, `PPID`, `SECONDS`, `RANDOM`, `SRANDOM`, `UID`,
+  `EUID`, `GROUPS`, `HOSTNAME`, `HOSTTYPE`, `OSTYPE`, `MACHTYPE`, `SHLVL`,
+  `SHELL`, `REPLY`, `OPTARG`, `OPTIND`, `OPTERR`, `MAPFILE`, `COPROC`,
+  `COPROC_PID`, `DIRSTACK`, `FUNCNAME`, `PIPESTATUS`, `COLUMNS`, `LINES`,
+  `SHELLOPTS`, `POSIXLY_CORRECT`, `PS1`-`PS4` and names starting with
+  `BASH`, `EPOCH`, `COMP_`, `READLINE_` or `HIST`. Their value is unknown,
+  and may be text the hook handled (`: ./x.sh; sh "$_"`, `cd sub; sh
+  "$OLDPWD/x.sh"`, `[[ ./x.sh =~ .* ]]; sh $BASH_REMATCH`).
+  `wait -p NAME` (or `wait` given an argument that can't be read, other
+  than `$!`, `$$`, `$?` and `$#`) is not
+  modelled and makes every variable unknown; `coproc NAME { …; }` makes
+  `NAME` and `NAME_PID` unknown.
+- **AC151** (review-regress8, iteration 792; amends AC136) Two forms bash
+  lexes its own way are not modelled:
+  - `{NAME}` written directly before a redirection operator (`exec
+    {x}<./list`): bash opens a descriptor and stores its number in `NAME`
+    (which becomes unknown), dash runs `{NAME}` as a word of the command;
+  - a line of an unquoted here-document's body that ends in `\`: bash
+    joins it with the next line before it compares it with the delimiter,
+    so the body may end elsewhere. A quoted delimiter's body is read as
+    before.
+- **AC152** (review-regress8, iteration 793; amends AC136 and AC138)
+  - `jobs -x` runs its command, and `complete` (`-C`) can run one; neither
+    is modelled, nor is `jobs` given an argument that can't be read.
+  - A builtin or reserved word named by a quoted or expanded word (`"eval"`,
+    `\export`, `'cd'`, `"coproc"`, `x=eval; $x`) is not modelled: shells
+    differ in whether it is still the builtin or the reserved word.
+  - The empty script word of AC138 now covers interpreters too: `sh ""`,
+    `sh "$NOPE"` and `. ""` are unreadable (bash looks the empty name up
+    on `PATH`).
+- **AC153** (review-regress8, iteration 794; amends AC137) `${…}`,
+  `$((…))` and `$[…]` nested more than 32 deep are not read: the rest is
+  not modelled ("nested too deep"), as commands nested too deep already
+  are unreadable. Before, about 500 nested `${x:-` or 2000 nested `$((`
+  overflowed the stack.
 - **AC160** (iteration 777; after Pi v1.9.0) A stdio MCP server starts
   in its own process group (Unix), and stopping it (the session ends or
   the client is dropped) stops the whole group, or on Windows the whole

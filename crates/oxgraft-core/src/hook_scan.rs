@@ -257,6 +257,8 @@ enum Tok {
     Op(&'static str),
     /// `(( … ))`, with its text and what expanding it does.
     Arith(String, Word),
+    /// bash's `{NAME}` before a redirection (AC151).
+    FdVar(String),
 }
 
 const OPS: &[&str] = &[
@@ -327,13 +329,17 @@ fn close_paren(chars: &[char], mut i: usize, odd: &mut bool) -> Option<usize> {
 }
 
 /// The index of the `}` that closes the `${` whose body starts at `i`,
-/// nested `${…}`, `$(…)`, backquotes and quotes skipped (AC137).
-fn close_brace(chars: &[char], mut i: usize) -> Option<usize> {
+/// nested `${…}`, `$(…)`, backquotes and quotes skipped (AC137). With
+/// `quoted` (the `${` is inside double quotes), a `'` sets `odd`: bash
+/// skips a quoted string there, dash and `bash --posix` read the `'` as
+/// text and may close the `${` earlier (AC149).
+fn close_brace(chars: &[char], mut i: usize, quoted: bool, odd: &mut bool) -> Option<usize> {
     let mut depth = 1;
     while i < chars.len() {
         match chars[i] {
             '\\' => i += 1,
             '\'' | '"' | '`' => {
+                *odd |= quoted && chars[i] == '\'';
                 let q = chars[i];
                 i += 1;
                 while i < chars.len() && chars[i] != q {
@@ -369,14 +375,21 @@ fn close_brace(chars: &[char], mut i: usize) -> Option<usize> {
 /// `${…}`, `$((…))` or an unquoted here-document), into `w`. Quotes are not
 /// skipped: a substitution in single quotes is read too (in a here-document
 /// they don't quote), which reads more than runs, never less (AC137).
-fn scan_text(text: &str, w: &mut Word, error: &mut Option<String>) {
+/// `quoted` when `text` is inside double quotes (or a here-document);
+/// `depth` counts the expansions it is nested in, and past
+/// [`MAX_NESTING`] the rest is not read but not modelled (AC153).
+fn scan_text(text: &str, w: &mut Word, quoted: bool, depth: usize, error: &mut Option<String>) {
+    if depth >= MAX_NESTING {
+        w.unmodelled.push(NESTED.into());
+        return;
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut scratch = Word::default();
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {
             '\\' => i += 2,
-            '$' => dollar(&chars, &mut i, &mut scratch, true, error),
+            '$' => dollar(&chars, &mut i, &mut scratch, quoted, depth + 1, error),
             '`' => backtick(&chars, &mut i, &mut scratch, error, true),
             '<' | '>' if chars.get(i + 1) == Some(&'(') => {
                 let mut odd = false;
@@ -397,13 +410,24 @@ fn scan_text(text: &str, w: &mut Word, error: &mut Option<String>) {
     w.absorb(scratch);
 }
 
+/// How deep `${…}` and `$((…))` may nest before the rest is not read
+/// (AC153): the scan reads them recursively, and a deeper hook would
+/// overflow its stack.
+const MAX_NESTING: usize = 32;
+
+const NESTED: &str = "expansions nested too deep to read";
+
+/// `$'…'` (AC149): bash reads a quoted string with escapes, dash a `$`
+/// followed by a quoted string.
+const DOLLAR_QUOTE: &str = "a `$'…'` string, which bash reads as a quoted string and dash as `$` followed by one";
+
 const ODD_SUB: &str = "a substitution holding a comment, a here-document, `case` or a nested substitution in quotes, \
                        whose end the shell may find elsewhere";
 
 /// `${inner}` into `w` (AC137, AC138, AC140): a plain `${NAME}` is a
 /// variable; the operators the scan models keep their word's substitutions
 /// and assignments; any other form is not modelled.
-fn param(inner: &str, w: &mut Word, quoted: bool, error: &mut Option<String>) {
+fn param(inner: &str, w: &mut Word, quoted: bool, depth: usize, error: &mut Option<String>) {
     let unknown = format!("the expansion `${{{inner}}}`");
     let (len, body) = match inner.strip_prefix('#') {
         Some(rest) if !rest.is_empty() => (true, rest),
@@ -450,7 +474,7 @@ fn param(inner: &str, w: &mut Word, quoted: bool, error: &mut Option<String>) {
                 w.unmodelled.push(format!("{unknown}, which assigns a special parameter"));
             }
         }
-        scan_text(word, w, error);
+        scan_text(word, w, quoted, depth, error);
     } else if let Some(op) = rest.strip_prefix('@') {
         if !matches!(op, "Q" | "E" | "A" | "a" | "K" | "k" | "U" | "u" | "L") {
             w.unmodelled.push(format!("{unknown}: `@{op}` may run code the value holds (`@P` expands a prompt)"));
@@ -459,28 +483,37 @@ fn param(inner: &str, w: &mut Word, quoted: bool, error: &mut Option<String>) {
         // `${x:offset:length}`: both are arithmetic.
         for part in range.splitn(2, ':') {
             w.arith.push(part.to_string());
-            scan_text(part, w, error);
+            scan_text(part, w, quoted, depth, error);
         }
     } else {
         // `${a[…]}` (an arithmetic subscript), and anything else.
-        scan_text(rest, w, error);
+        scan_text(rest, w, quoted, depth, error);
         w.unmodelled.push(format!("{unknown}, a form Oxgraft does not model"));
     }
     w.parts.push(Part::Param(name.into(), unknown));
 }
 
-/// Read a `$…` at `chars[*i]` into `w`; `quoted` inside double quotes.
-fn dollar(chars: &[char], i: &mut usize, w: &mut Word, quoted: bool, error: &mut Option<String>) {
+/// Read a `$…` at `chars[*i]` into `w`; `quoted` inside double quotes;
+/// `depth` the expansions it is nested in (AC153).
+fn dollar(chars: &[char], i: &mut usize, w: &mut Word, quoted: bool, depth: usize, error: &mut Option<String>) {
     let next = chars.get(*i + 1).copied();
     match next {
         Some('{') => {
-            let Some(end) = close_brace(chars, *i + 2) else {
+            let mut odd = false;
+            let Some(end) = close_brace(chars, *i + 2, quoted, &mut odd) else {
                 *error = Some("an unclosed `${`".into());
                 *i = chars.len();
                 return;
             };
+            if odd {
+                w.unmodelled.push(
+                    "a `'` inside a double-quoted `${…}`, which bash reads as a quote and dash and `bash --posix` \
+                     as text, so they may end the expansion in different places"
+                        .into(),
+                );
+            }
             let inner: String = chars[*i + 2..end].iter().collect();
-            param(&inner, w, quoted, error);
+            param(&inner, w, quoted, depth, error);
             *i = end + 1;
         }
         Some('(') => {
@@ -493,7 +526,7 @@ fn dollar(chars: &[char], i: &mut usize, w: &mut Word, quoted: bool, error: &mut
             if chars.get(*i + 2) == Some(&'(') && end >= *i + 5 && chars[end - 2] == ')' {
                 // `$((…))`: arithmetic; its text may hold substitutions (AC137, AC140).
                 let text: String = chars[*i + 3..end - 2].iter().collect();
-                scan_text(&text, w, error);
+                scan_text(&text, w, quoted, depth, error);
                 w.arith.push(text);
                 w.parts.push(Part::Unknown("an arithmetic expansion".into()));
             } else {
@@ -508,7 +541,7 @@ fn dollar(chars: &[char], i: &mut usize, w: &mut Word, quoted: bool, error: &mut
             // bash's old `$[…]` arithmetic (dash reads `$` and a glob).
             let end = chars[*i + 2..].iter().position(|&c| c == ']').map_or(chars.len(), |p| *i + 2 + p);
             let text: String = chars[(*i + 2).min(end)..end].iter().collect();
-            scan_text(&text, w, error);
+            scan_text(&text, w, quoted, depth, error);
             w.arith.push(text);
             w.unmodelled.push("`$[…]`, which bash reads as arithmetic and dash as text".into());
             w.parts.push(Part::Unknown("an arithmetic expansion".into()));
@@ -548,6 +581,7 @@ fn dollar(chars: &[char], i: &mut usize, w: &mut Word, quoted: bool, error: &mut
             }
             let inner: String = chars[*i + 2..j].iter().collect();
             w.quoted = true;
+            w.unmodelled.push(DOLLAR_QUOTE.into());
             if inner.contains('\\') {
                 w.parts.push(Part::Unknown("a `$'…'` string with escapes".into()));
             } else {
@@ -555,7 +589,13 @@ fn dollar(chars: &[char], i: &mut usize, w: &mut Word, quoted: bool, error: &mut
             }
             *i = j + 1;
         }
-        Some('"') if !quoted => *i += 1,
+        Some('"') if !quoted => {
+            // bash's `$"…"` (a translated string); dash reads `$` and a
+            // quoted string (AC149).
+            w.unmodelled
+                .push("a `$\"…\"` string, which bash reads as a quoted string and dash as `$` followed by one".into());
+            *i += 1;
+        }
         _ => {
             w.lit('$');
             *i += 1;
@@ -639,6 +679,7 @@ fn lex(src: &str) -> Lexed {
                 i += 1;
                 for (at, delim, strip, quoted) in heredocs.drain(..) {
                     let mut body = String::new();
+                    let mut effects = Word::default();
                     loop {
                         if i >= chars.len() {
                             break;
@@ -647,6 +688,15 @@ fn lex(src: &str) -> Lexed {
                         let line: String = chars[i..end].iter().collect();
                         i = (end + 1).min(chars.len());
                         let check = if strip { line.trim_start_matches('\t') } else { line.as_str() };
+                        if !quoted && check.ends_with('\\') && effects.unmodelled.is_empty() {
+                            // bash joins `\`-newline in an unquoted body before
+                            // it looks for the delimiter (AC151).
+                            effects.unmodelled.push(
+                                "a here-document line ending in `\\`, which bash joins with the next line before \
+                                 it looks for the delimiter"
+                                    .into(),
+                            );
+                        }
                         if check == delim {
                             break;
                         }
@@ -654,9 +704,8 @@ fn lex(src: &str) -> Lexed {
                         body.push('\n');
                     }
                     // An unquoted delimiter: the body is expanded (AC137).
-                    let mut effects = Word::default();
                     if !quoted {
-                        scan_text(&body, &mut effects, &mut error);
+                        scan_text(&body, &mut effects, true, 0, &mut error);
                     }
                     bodies.insert(at, (body, effects));
                 }
@@ -703,7 +752,7 @@ fn lex(src: &str) -> Lexed {
                                 i += 1;
                             }
                         },
-                        '$' => dollar(&chars, &mut i, w, true, &mut error),
+                        '$' => dollar(&chars, &mut i, w, true, 0, &mut error),
                         '`' => backtick(&chars, &mut i, w, &mut error, true),
                         _ => {
                             w.lit(d);
@@ -726,7 +775,7 @@ fn lex(src: &str) -> Lexed {
             }
             '$' => {
                 let w = cur.get_or_insert_with(Word::default);
-                dollar(&chars, &mut i, w, false, &mut error);
+                dollar(&chars, &mut i, w, false, 0, &mut error);
             }
             '`' => {
                 let w = cur.get_or_insert_with(Word::default);
@@ -773,7 +822,7 @@ fn lex(src: &str) -> Lexed {
                     Some(end) if end >= i + 4 && chars[end - 2] == ')' => {
                         let text: String = chars[i + 2..end - 2].iter().collect();
                         let mut effects = Word::default();
-                        scan_text(&text, &mut effects, &mut error);
+                        scan_text(&text, &mut effects, false, 0, &mut error);
                         toks.push(Tok::Arith(text, effects));
                         i = end;
                     }
@@ -790,7 +839,22 @@ fn lex(src: &str) -> Lexed {
                             && w.assign.is_none()
                             && matches!(w.parts.as_slice(), [Part::Lit(s)] if s.chars().all(|c| c.is_ascii_digit()))
                     });
-                if fd {
+                // bash's `{NAME}<file`: opens a descriptor and stores its
+                // number in `NAME`; dash runs a program `{NAME}` (AC151).
+                let fd_var = (c == '<' || c == '>')
+                    && cur.as_ref().is_some_and(|w| {
+                        !w.quoted
+                            && w.assign.is_none()
+                            && matches!(w.parts.as_slice(), [Part::Lit(s)]
+                                if s.strip_prefix('{').and_then(|s| s.strip_suffix('}')).is_some_and(valid_name))
+                    });
+                if fd_var {
+                    let name = cur.take().map(|w| w.literal()).unwrap_or_default();
+                    toks.push(Tok::FdVar(name[1..name.len() - 1].to_string()));
+                    if c == '<' {
+                        toks.push(Tok::Op("fd"));
+                    }
+                } else if fd {
                     // `3< file`: another descriptor, not stdin (AC129).
                     if c == '<'
                         && let Some(Word { parts, .. }) = &cur
@@ -1769,6 +1833,53 @@ const FUNCTION: &str = "a function, whose body runs where, and with the variable
 /// options from (AC136).
 const SHELL_CODE_VARS: &[&str] = &["PS0", "PS1", "PS2", "PS3", "PS4", "SHELLOPTS", "BASHOPTS"];
 
+/// Variables the shell sets itself (AC150): their value is not the one
+/// Oxgraft's environment holds, and shells set them differently (`$_` is
+/// the last argument, `$OLDPWD` the directory before a `cd`, `$REPLY` what
+/// `read` read), so they are not modelled. Names starting with `BASH`,
+/// `EPOCH`, `COMP_`, `READLINE_` or `HIST` count too.
+const SHELL_VARS: &[&str] = &[
+    "_",
+    "OLDPWD",
+    "LINENO",
+    "PPID",
+    "SECONDS",
+    "RANDOM",
+    "SRANDOM",
+    "UID",
+    "EUID",
+    "GROUPS",
+    "HOSTNAME",
+    "HOSTTYPE",
+    "OSTYPE",
+    "MACHTYPE",
+    "SHLVL",
+    "SHELL",
+    "REPLY",
+    "OPTARG",
+    "OPTIND",
+    "OPTERR",
+    "MAPFILE",
+    "COPROC",
+    "COPROC_PID",
+    "DIRSTACK",
+    "FUNCNAME",
+    "PIPESTATUS",
+    "COLUMNS",
+    "LINES",
+    "SHELLOPTS",
+    "POSIXLY_CORRECT",
+    "PS1",
+    "PS2",
+    "PS3",
+    "PS4",
+];
+
+/// Whether the shell sets `name` itself (AC150).
+fn shell_var(name: &str) -> bool {
+    SHELL_VARS.contains(&name) || ["BASH", "EPOCH", "COMP_", "READLINE_", "HIST"].iter().any(|p| name.starts_with(p))
+}
+
 /// `shopt` options that change nothing the scan reads (AC136).
 const SAFE_SHOPT: &[&str] = &[
     "inherit_errexit",
@@ -2341,6 +2452,13 @@ impl<'a> Scanner<'a> {
                     self.arith(text, &cwds);
                 }
                 Some(Tok::Op("fd")) => other_fd = true,
+                Some(Tok::FdVar(name)) => {
+                    self.set_var(name, None);
+                    self.unmodelled(format!(
+                        "`{{{name}}}` before a redirection, which bash reads as storing a descriptor in `{name}` and \
+                         dash as a word of the command"
+                    ));
+                }
                 Some(Tok::Op(
                     op @ ("<" | "<>" | ">" | ">>" | ">|" | "&>" | "&>>" | "<&" | ">&" | "<<" | "<<-" | "<<<"),
                 )) => {
@@ -2464,6 +2582,13 @@ impl<'a> Scanner<'a> {
         }
         for why in &w.unmodelled {
             self.unmodelled(why.clone());
+        }
+        for p in &w.parts {
+            if let Part::Var(name, _) | Part::Param(name, _) = p
+                && shell_var(name)
+            {
+                self.unmodelled(format!("`${name}`, which the shell sets itself and Oxgraft does not follow"));
+            }
         }
     }
 
@@ -2600,7 +2725,7 @@ impl<'a> Scanner<'a> {
     /// Whether `name`'s value, when it can't be read, may have come from a
     /// command or a file (a variable `read`, a substitution or `.` set).
     fn controlled_var(&self, name: &str) -> bool {
-        self.tainted || self.vars.get(name) == Some(&None)
+        self.tainted || self.vars.get(name) == Some(&None) || shell_var(name)
     }
 
     /// Whether `w`, once expanded, may hold text the agent chose: a
@@ -2617,6 +2742,9 @@ impl<'a> Scanner<'a> {
     fn var(&self, name: &str, cwds: &Cwds) -> Val {
         if self.tainted {
             return Val::Unknown(format!("`${name}` after a command that can change variables"));
+        }
+        if shell_var(name) {
+            return Val::Unknown(format!("`${name}`, which the shell sets itself"));
         }
         if let Some(v) = self.vars.get(name) {
             return v.clone().map_or_else(|| Val::Unknown(format!("`${name}`, set by the command")), Val::Known);
@@ -2927,6 +3055,10 @@ impl<'a> Scanner<'a> {
                 // `coproc CMD`, or `coproc NAME { …; }` (AC128).
                 k += 1;
                 if words.get(k + 1).is_some_and(|n| n.is("{")) {
+                    // `NAME` and `NAME_PID` hold descriptors and a process id (AC150).
+                    let name = words[k].literal();
+                    self.set_var(&name, None);
+                    self.set_var(&format!("{name}_PID"), None);
                     k += 1;
                 }
                 continue;
@@ -3222,6 +3354,20 @@ impl<'a> Scanner<'a> {
             self.unreadable("the program it runs is an empty word".into());
             return None;
         }
+        if prog.quoted
+            && (BUILTINS.contains(&text.as_str())
+                || RESERVED.contains(&text.as_str())
+                || matches!(
+                    text.as_str(),
+                    "[[" | "]]" | "case" | "esac" | "for" | "select" | "in" | "function" | "coproc"
+                ))
+        {
+            // A quoted or expanded builtin or reserved word: shells differ
+            // in which are still the builtin (AC152).
+            self.unmodelled(format!(
+                "the builtin or reserved word `{text}` named by a quoted or expanded word; write it plainly"
+            ));
+        }
         let args = &words[k + 1..];
         let sep = if cfg!(windows) { &['/', '\\'][..] } else { &['/'][..] };
         let kind = interpreter(&text);
@@ -3352,6 +3498,14 @@ impl<'a> Scanner<'a> {
             Some(Val::Known(t)) => Some(t.as_str()),
             _ => None,
         };
+        // Whether some argument is, or may be, an option holding `letter`
+        // (`$!` and the like are numbers).
+        let option = |letter: char| {
+            (0..args.len()).any(|n| match lit(n) {
+                Some(t) => t.starts_with('-') && t.contains(letter),
+                None => !matches!(args[n].parts.as_slice(), [Part::Special('!' | '$' | '?' | '#')]),
+            })
+        };
         match name {
             "alias" => self.unreadable(
                 "`alias` makes a later word run something else (dash and `bash --posix`, `sh` on macOS, expand \
@@ -3428,8 +3582,21 @@ impl<'a> Scanner<'a> {
                     self.unreadable("`hash -p` makes a later name run another file".into());
                 }
             }
-            "enable" | "mapfile" | "readarray" | "compgen" | "fc" => {
+            "enable" | "mapfile" | "readarray" | "compgen" | "complete" | "fc" => {
                 self.unmodelled(format!("`{name}`, which can load or run code (`-f`, `-C`, `-F`), is not modelled"))
+            }
+            "jobs" => {
+                // `jobs -x CMD ARGS` runs CMD (AC152).
+                if option('x') {
+                    self.unmodelled("`jobs -x`, which runs a command, is not modelled");
+                }
+            }
+            "wait" => {
+                // `wait -p NAME` stores a job's id in `NAME` (AC150).
+                if option('p') {
+                    self.tainted = true;
+                    self.unmodelled("`wait -p`, which assigns a variable, is not modelled");
+                }
             }
             "printf" => {
                 if lit(0) == Some("-v") {
@@ -4321,6 +4488,12 @@ impl<'a> Scanner<'a> {
         if let Script::File(at) = script
             && let Val::Known(t) = self.value(&args[at], &here)
         {
+            if t.is_empty() {
+                // `sh ""`, `sh "$NOPE"`: bash looks the empty name up on
+                // `PATH` (AC152).
+                self.unreadable("the script it runs is an empty word".into());
+                return;
+            }
             if matches!(t.as_str(), "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") && kind != Kind::Source {
                 script = Script::Stdin;
             } else if t.starts_with("/dev/fd/") || t.starts_with("/proc/") || t == "/dev/stdin" {
@@ -4985,6 +5158,16 @@ mod tests {
             "uv run python",
             "systemd-run -d",
             "chrt -p",
+            "{x}<",
+            "{}<",
+            "exec {x}>&-",
+            "$\"",
+            "\"${x:-'",
+            "cat <<EOF\n\\",
+            "jobs -x",
+            "wait -p",
+            "coproc x {",
+            "\"\"",
         ];
         for command in odd {
             let _ = scan_in(command, Some("/bin:bin:"));
@@ -5293,5 +5476,123 @@ mod tests {
         let out = scan_in("PATH=./tools lint", None);
         assert_eq!(out.files, [PathBuf::from("/s/./tools/lint")]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // SPEC-0005 AC149 (review-regress8, iteration 790): quoting the shells
+    // read differently is not modelled: a `'` inside a double-quoted `${…}`
+    // (dash and `bash --posix` read it as text), `$'…'` and `$"…"` (dash
+    // reads `$` and a quoted string).
+    #[test]
+    fn quotes_shells_read_differently_are_not_modelled() {
+        for command in [
+            r#"echo "${x:-'}"; ./x.sh; echo "'}""#,
+            r#"echo "${x+'}"; ./x.sh; echo "'}""#,
+            r#"echo "${x:-${y:-'}"; ./x.sh; echo "'}}""#,
+            "sh $'./x.sh'",
+            "sh $\"./x.sh\"",
+            "$'./x.sh'",
+            "echo ${x:-$'a'}",
+        ] {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        for command in [
+            r#"echo "${x:-a}" "${x:-"b"}" ${x:-'c'} ${x:-'}'}"#,
+            "echo \"it's $x\" 'a\"b'",
+            "true <<'EOF'\n${x:-'}\nEOF\n",
+        ] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+    }
+
+    // SPEC-0005 AC150 (review-regress8, iteration 791): variables the shell
+    // sets itself are not read from Oxgraft's environment; using one is not
+    // modelled, and `wait -p` and `coproc NAME` assign.
+    #[test]
+    fn variables_the_shell_sets_are_not_modelled() {
+        for command in [
+            "cd sub; sh \"$OLDPWD/x.sh\"",
+            ": ./x.sh; sh \"$_\"",
+            "[[ ./x.sh =~ .* ]]; sh $BASH_REMATCH",
+            "$LINENO",
+            "sh ./$PPID",
+            "sh ./$SECONDS",
+            "sh ./$UID",
+            "sh ./$BASHPID",
+            "sh ./$RANDOM",
+            "sh ./$HOSTNAME",
+            "sh ./$BASH_ARGV0",
+            "sh ./${REPLY:-x}",
+            "echo $((RANDOM % 2))",
+            "wait -n -p v; sh \"$v\"",
+        ] {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        for command in [": ./x.sh; sh \"$_\"", "cd sub; sh \"$OLDPWD/x.sh\"", "coproc x { :; }; sh \"./$x\""] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+        for command in ["sleep 1 & wait $!", "wait", "echo \"$HOME\" \"$PWD\""] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+    }
+
+    // SPEC-0005 AC151 (review-regress8, iteration 792): bash's `{NAME}`
+    // before a redirection, and an unquoted here-document line ending in
+    // `\` (bash joins it with the next before looking for the delimiter),
+    // are not modelled.
+    #[test]
+    fn redirections_and_here_documents_bash_reads_its_own_way() {
+        for command in [
+            "exec {x}<./list; sh \"$x\"",
+            "exec {x}>out",
+            "cat <<EOF\nEO\\\nF\n./x.sh\nEOF\n",
+            "cat <<-EOF\n\ta \\\n\tEOF\n",
+        ] {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        assert!(!unreadable("exec {x}<./list; sh \"$x\"").is_empty(), "the variable is unknown");
+        for command in ["echo {x} 2>/dev/null", "cat <<'EOF'\nEO\\\nF\nEOF\n", "cat <<EOF\na \\\\b\nEOF\n"] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+    }
+
+    // SPEC-0005 AC152 (review-regress8, iteration 793): `jobs -x` and
+    // `complete -C` run commands, an empty script word is looked up on
+    // `PATH`, and a builtin or reserved word named by a quoted or expanded
+    // word is not one shells agree on.
+    #[test]
+    fn builtins_that_run_commands_and_empty_scripts() {
+        for command in [
+            "jobs -x ./x.sh",
+            "complete -C ./x.sh x",
+            "\"eval\" ./x.sh",
+            "\"coproc\" ./x.sh",
+            "'cd' sub",
+            "x=eval; $x ./x.sh",
+            "\\export x=$y",
+        ] {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        for command in ["sh \"\"", "sh \"$NOPE\"", "bash -e ''", ". \"$NOPE\""] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+        for command in ["jobs -l", "eval true", "cd sub && sh ./x.sh", "sh $NOPE < ./x.sh"] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+    }
+
+    // SPEC-0005 AC153 (review-regress8, iteration 794): expansions nested
+    // deeper than the scan reads are not modelled, instead of overflowing
+    // the stack.
+    #[test]
+    fn deeply_nested_expansions_are_not_modelled() {
+        let braces = format!("echo {}x{}", "${x:-".repeat(500), "}".repeat(500));
+        let arith = format!("echo {}1{}", "$((".repeat(2000), "))".repeat(2000));
+        let quoted = format!("echo \"{}x{}\"", "${x:-".repeat(500), "}".repeat(500));
+        let here = format!("cat <<EOF\n{}x{}\nEOF\n", "${x:-".repeat(500), "}".repeat(500));
+        for command in [braces, arith, quoted, here] {
+            assert!(strict(&command).iter().any(|u| u.contains("too deep")), "{}", &command[..20]);
+        }
+        let shallow = format!("echo {}x{}", "${x:-".repeat(10), "}".repeat(10));
+        assert!(strict(&shallow).is_empty(), "{:?}", strict(&shallow));
     }
 }

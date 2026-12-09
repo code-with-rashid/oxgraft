@@ -475,7 +475,15 @@ These constructs are refused:
   doesn't know.
 - A directory given to an interpreter as its script.
 - `..` that climbs out of a writable directory (`sh sub/../../x.sh`).
-- A program that comes out empty.
+- A program or script that comes out empty (`sh "$NOPE"`).
+- Quoting that `sh` and bash read differently: `$'…'`, `$"…"`, and a `'`
+  inside a double-quoted `${…}`.
+- Variables the shell sets itself (`$_`, `$OLDPWD`, `$RANDOM`,
+  `$BASH_REMATCH`, `$REPLY`, …), `wait -p`, and bash's `{fd}<file`.
+- A here-document line ending in `\` (unless the delimiter is quoted).
+- `jobs -x`, `complete`, and a builtin named by a quoted or expanded word
+  (`"eval"`, `\cd`).
+- Expansions nested more than 32 deep.
 
 To keep a hook runnable in strict mode, put its logic in a script file and
 call it as `sh ./script.sh` (or `sh "$OXGRAFT_WORKSPACE/script.sh"`).

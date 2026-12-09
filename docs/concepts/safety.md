@@ -199,7 +199,9 @@ against a planted repository:
   `printf -v` targets, assignments inside `${…}`, arithmetic on text, and
   prompt expansion. Options that make a program run passed code are refused
   too (`rg --pre`, `git -c core.pager=…`, awk `system()`, sed `e`), as is a
-  path that climbs out of a writable directory with `..`.
+  path that climbs out of a writable directory with `..`, quoting that `sh`
+  and bash read differently (`$'…'`), and variables the shell sets itself
+  (`$_`, `$OLDPWD`).
 
   To keep a hook runnable there, put the logic in a script file and call it
   as `sh ./script.sh`. See [usage](../usage.md) for the full list.
