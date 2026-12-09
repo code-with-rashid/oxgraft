@@ -552,3 +552,8 @@ provider-neutral conversation model and a small `Provider` trait.
   parallel call at index 0), so two parallel calls are never merged into
   one; a chunk with no id, or the same id again, continues the call at its
   index.
+- **AC131** (review fix, iteration 615, amends AC3) An Anthropic-format
+  reply (Anthropic, Vertex, Bedrock) that stops with
+  `model_context_window_exceeded` (the context window, not `max_tokens`,
+  cut it off) has the stop reason `max_tokens`: core refuses its tool calls
+  and asks for a continuation, as for any cut-off reply.

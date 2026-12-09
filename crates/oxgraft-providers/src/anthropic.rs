@@ -311,7 +311,9 @@ pub fn parse_response_as(v: &Value, provider: &str) -> Result<Completion, Provid
     let stop = match v.get("stop_reason").and_then(Value::as_str) {
         Some("end_turn") | Some("stop_sequence") => StopReason::EndTurn,
         Some("tool_use") => StopReason::ToolUse,
-        Some("max_tokens") => StopReason::MaxTokens,
+        // The context window, not max_tokens, cut the reply off (Claude 4.5
+        // and later): the same cut-off reply for core (SPEC-0001 AC131).
+        Some("max_tokens" | "model_context_window_exceeded") => StopReason::MaxTokens,
         Some("refusal") => StopReason::Refusal,
         Some(other) => StopReason::Other(other.to_string()),
         None => StopReason::Other("missing".into()),
@@ -759,5 +761,19 @@ mod tests {
         assert_eq!(state.finish().unwrap_err().kind, ErrorKind::Transient);
         let mut state = StreamState::default();
         assert!(state.apply(r#"{"type":"content_block_delta","index":3,"delta":{}}"#, &mut |_| {}).is_err());
+    }
+
+    // SPEC-0001 AC131 (review fix, iteration 615): a reply the context window cut off is
+    // cut off like one that hit max_tokens, so core refuses its tool calls
+    // and asks for a continuation instead of treating it as done.
+    #[test]
+    fn a_context_window_stop_is_a_cut_off_reply() {
+        let v = json!({
+            "content": [{"type": "tool_use", "id": "t", "name": "write", "input": {"path": "a.txt"}}],
+            "stop_reason": "model_context_window_exceeded",
+            "usage": {}
+        });
+        assert_eq!(parse_response(&v).unwrap().stop, StopReason::MaxTokens);
+        assert_eq!(parse_response_as(&v, "vertex").unwrap().stop, StopReason::MaxTokens);
     }
 }
