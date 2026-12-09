@@ -161,7 +161,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-core3 findings (569–576)
 - [x] Planted-workspace audit (report review-planted: 3 high — submodule filter runs at session start, user MCP servers run repo code via cwd, planted `core.worktree` leaks `~/.ssh` through `/commit` —, 2 medium — protected paths by spelling and nested `.git`, `.oxgraft` symlinks —, 2 low; trust gate itself sound)
 - [x] Fix review-planted findings (577–584)
-- [ ] Re-audit the planted-workspace fixes (577–584) for bypasses and regressions, plus protected paths for patch-carrying edit tools; fix confirmed bugs (585+)
+- [x] Re-audit the planted-workspace fixes (report review-planted2: 1 high — filter driver names with `=` or non-UTF-8 escape the override —, 2 low — repo text printed raw in warnings and /help, FIFO session files and .gitignore hang; no regressions; patch tools only touch `path`)
+- [ ] Fix review-planted2 findings (585–592)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
@@ -461,3 +462,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 16:50: review-core3 fixes (569–576): planted session files can't widen a resume in an untrusted workspace or make undo leave the workspace; piped chat declines approvals; untrusted config only tightens budgets; trace compaction keeps one task copy; edit-format ambiguity and indentation fixes. Trade-off: undo of a session that changed files outside the workspace, or whose workspace moved, is now refused.
 - 2026-12-09 17:30: planted-workspace audit: 7 confirmed issues, 3 high (code execution via submodule git config and MCP server cwd; key leak via planted core.worktree). Fixing fail-closed.
 - 2026-12-09 18:40: planted-workspace fixes (577–584): git never recurses into submodules and refuses a foreign core.worktree; user MCP servers and hooks start outside untrusted workspaces; protected paths judged on resolved paths and nested .git; no writes through planted .oxgraft links; stored text escaped; instruction/config files read as capped regular files. All 8 reproducers failed before and pass now.
+- 2026-12-09 19:20: planted-workspace re-audit: fixes held, no regressions; 1 high (pre-existing filter-override bypass via `=` in driver names), 2 low. Fixing.
