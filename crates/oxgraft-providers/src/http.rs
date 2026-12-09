@@ -123,14 +123,17 @@ fn read_sse_until(
     let mut reader = reader;
     let (mut event, mut data) = (String::new(), String::new());
     let mut raw = Vec::new();
+    let mut first = true;
     loop {
         raw.clear();
-        let read = reader.read_until(b'\n', &mut raw).map_err(|e| stream_io_error(provider, &e))?;
+        let read = read_line(provider, &mut reader, &mut raw, deadline)?;
         if read == 0 {
             break;
         }
-        if std::time::Instant::now() > deadline {
-            return Err(stream_too_long(provider));
+        // One byte order mark at the start of the stream is not part of the
+        // first line (WHATWG SSE; SPEC-0001 AC136).
+        if std::mem::take(&mut first) && raw.starts_with(BOM) {
+            raw.drain(..BOM.len());
         }
         // A last line with no newline was cut off mid-line: the connection
         // closed inside an event. That is the same interrupted stream as a
@@ -167,6 +170,58 @@ fn read_sse_until(
         on_event(&event, &data)?;
     }
     Ok(())
+}
+
+/// The longest server-sent-event line read (SPEC-0001 AC135): no event of
+/// a real reply comes near it.
+const MAX_SSE_LINE: usize = 16 << 20;
+
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// Read one line, through its `\n`, into `raw`; 0 at the end of the stream.
+/// The stream's deadline is checked for every chunk read, not only once a
+/// line is whole, and a line longer than [`MAX_SSE_LINE`] is an error, so a
+/// server that trickles bytes with no newline can neither outlive the
+/// deadline nor fill memory (SPEC-0001 AC135). Each read still has the idle
+/// timeout of the connection.
+fn read_line(
+    provider: &str,
+    reader: &mut impl std::io::BufRead,
+    raw: &mut Vec<u8>,
+    deadline: std::time::Instant,
+) -> Result<usize, ProviderError> {
+    loop {
+        if std::time::Instant::now() > deadline {
+            return Err(stream_too_long(provider));
+        }
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(stream_io_error(provider, &e)),
+        };
+        if buf.is_empty() {
+            return Ok(raw.len());
+        }
+        let (take, whole) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (buf.len(), false),
+        };
+        if raw.len() + take > MAX_SSE_LINE {
+            return Err(ProviderError::new(
+                provider,
+                ErrorKind::Protocol,
+                format!(
+                    "stream line longer than {} MiB: the server is not sending server-sent events",
+                    MAX_SSE_LINE >> 20
+                ),
+            ));
+        }
+        raw.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        if whole {
+            return Ok(raw.len());
+        }
+    }
 }
 
 fn send(
@@ -456,6 +511,55 @@ mod tests {
         let past = std::time::Instant::now() - Duration::from_secs(1);
         let e = read_sse_until("t", "data: x\n\n".as_bytes(), past, &mut |_, _| Ok(())).unwrap_err();
         assert!(e.message.starts_with(STALLED), "{}", e.message);
+    }
+
+    /// Endless bytes with no newline, counting what was read.
+    struct Endless(std::rc::Rc<std::cell::Cell<usize>>);
+    impl std::io::Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            buf.fill(b'x');
+            self.0.set(self.0.get() + buf.len());
+            Ok(buf.len())
+        }
+    }
+
+    // SPEC-0001 AC135 (review fix, iteration 615): the stream's deadline holds
+    // inside a line that never ends.
+    #[test]
+    fn the_deadline_holds_inside_an_endless_line() {
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let past = std::time::Instant::now() - Duration::from_secs(1);
+        let reader = std::io::BufReader::new(Endless(read.clone()));
+        let e = read_sse_until("t", reader, past, &mut |_, _| Ok(())).unwrap_err();
+        assert!(e.message.starts_with(STALLED), "{}", e.message);
+        assert!(read.get() <= 1 << 20, "read {} bytes before giving up", read.get());
+    }
+
+    // SPEC-0001 AC135 (review fix, iteration 615): one line is read up to
+    // 16 MiB, then the stream fails with a clear error.
+    #[test]
+    fn an_overlong_line_is_an_error() {
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let future = std::time::Instant::now() + Duration::from_secs(600);
+        let reader = std::io::BufReader::new(Endless(read.clone()));
+        let e = read_sse_until("t", reader, future, &mut |_, _| Ok(())).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Protocol, "{e:?}");
+        assert!(e.message.contains("longer than 16 MiB"), "{}", e.message);
+        assert!(read.get() <= MAX_SSE_LINE + (1 << 20), "read {} bytes", read.get());
+    }
+
+    // SPEC-0001 AC136 (review fix, iteration 615): a byte order mark at the
+    // start of the stream doesn't cost the first event; later ones are data.
+    #[test]
+    fn a_leading_bom_is_stripped() {
+        let text = "\u{feff}data: first\n\ndata: \u{feff}second\n\n";
+        let mut seen = Vec::new();
+        read_sse("t", text.as_bytes(), &mut |_, d| {
+            seen.push(d.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, ["first", "\u{feff}second"]);
     }
 
     // GRAFT-0156: Retry-After as seconds or an HTTP date.

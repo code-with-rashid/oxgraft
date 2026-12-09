@@ -581,3 +581,11 @@ provider-neutral conversation model and a small `Provider` trait.
   `context_length_exceeded`) is a client error, billing wording is a quota
   error, and anything else stays transient. Such an error never makes the
   provider re-send the request without streaming.
+- **AC135** (review fix, iteration 615, amends AC8) A server-sent-event
+  stream's lifetime limit (`OXGRAFT_STREAM_MAX_SECS`) is checked for every
+  chunk read, also inside a line that has no newline yet, and every read
+  keeps the idle timeout. A single line longer than 16 MiB fails the
+  stream with a protocol error that says so, before more is read.
+- **AC136** (review fix, iteration 615, amends AC8) A byte order mark
+  (U+FEFF) at the very start of a server-sent-event stream is dropped, so
+  the first event is read; one anywhere else is data.
