@@ -1610,3 +1610,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   /tmp/x`, `cp .git/hooks/pre-commit.sample /tmp/`, `cat .git/config >
   /tmp/c`, `sed -n 1,5p .git/config`, `cp .git/config .git/config.bak`,
   and writes near other dot files (`.gitignore`, `.github`).
+- **AC281** (GRAFT-0190, review fix C5, iteration 539) git's work tree is
+  judged the same however it is moved: `--work-tree=DIR`, `-C DIR`, `-c
+  core.worktree=DIR`, a `GIT_WORK_TREE=DIR` assignment before `git`, or
+  one that persists on the line (`export GIT_WORK_TREE=~; git clean -fd`).
+  From a work tree outside the workspace, `git clean`, `git stash -u`/`-a`
+  (which moves every untracked file there into a stash) and `git reset
+  --hard` are rails. `git config core.worktree DIR` is a key that
+  redirects every later git command (AC271). `git stash -u`, `git reset
+  --hard` and `git --work-tree=~ status` stay allowed.

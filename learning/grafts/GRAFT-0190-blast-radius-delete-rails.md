@@ -787,3 +787,12 @@ normalized path (`//`, `/./`, `..`, case), with a tracked `cd` into
 `.git`, glob matching, and expansions marked on lines that name the git
 directory. SPEC-0006 AC280. Test:
 `git_config_and_hook_writes_are_judged_by_where_they_write`.
+
+Review fix (iteration 539, review 534 C5): `git --work-tree=~ clean -fd`
+was a rail but `GIT_WORK_TREE=$HOME git clean -fd`, `git -c
+core.worktree=$HOME reset --hard`, `git --work-tree=~ stash -u` and `git
+config core.worktree ~` were allowed. `GIT_WORK_TREE` (before the command
+or persisting on the line) and `-c core.worktree=` now read like
+`--work-tree`; `stash -u`/`-a` and `reset --hard` from an outside work
+tree are rails like `clean`; `core.worktree` is a redirecting key for
+AC271. SPEC-0006 AC281. Test: `git_work_tree_moves_are_judged_alike`.

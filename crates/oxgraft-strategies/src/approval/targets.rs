@@ -1385,6 +1385,9 @@ fn persistent_git_programs(part: &str) -> bool {
     }
     match operands.as_slice() {
         [key, ..] if dynamic(key) => true,
+        // `git config core.worktree ~`: every later git command works on
+        // that tree (review fix C5, iteration 539).
+        [key, _, ..] if key.eq_ignore_ascii_case("core.worktree") => true,
         [key, value, ..] => {
             let key = key.to_ascii_lowercase();
             // An everyday pager or editor by its plain name stays allowed
@@ -1396,6 +1399,33 @@ fn persistent_git_programs(part: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The `--work-tree=DIR` word a `git` command `args` (the simple command
+/// `part`) runs with from `GIT_WORK_TREE`: assigned before it, or set
+/// elsewhere on the line (then only known when it runs). Review fix C5,
+/// iteration 539.
+fn git_work_tree(args: &[Word], part: &str, vars: &Vars) -> Option<Word> {
+    if args.first().is_none_or(|(v, _)| program(v) != "git") {
+        return None;
+    }
+    let words = raw_words(part);
+    let prefix = words
+        .iter()
+        .take_while(|w| assignment_name(w).is_some())
+        .filter_map(|w| w.strip_prefix("GIT_WORK_TREE="))
+        .last();
+    let raw = match prefix {
+        Some(value) => value.to_string(),
+        // A prefix assignment reaches the command only (walked as its
+        // payload); one that persists holds what the line set.
+        None => match vars.names.get("GIT_WORK_TREE").map(|v| v.as_slice()) {
+            Some([Val::Known(value)]) => value.clone(),
+            Some(_) => "$GIT_WORK_TREE".to_string(),
+            None => return None,
+        },
+    };
+    command_args(&format!("x --work-tree={raw}"))?.into_iter().nth(1)
 }
 
 /// Whether `command` names `.git` as a path component (not `.gitignore`,
@@ -2930,7 +2960,21 @@ fn step(
     if interpreter_runs_commands(&args) {
         return Some(INTERPRETED);
     }
-    if let Some(why) = judge(&args, *cx) {
+    // `GIT_WORK_TREE=$HOME git clean -fd` is `git --work-tree=$HOME clean
+    // -fd`; set elsewhere on the line, it is only known when it runs
+    // (review fix C5, iteration 539).
+    let moved: Vec<Word>;
+    let judged = match git_work_tree(&args, part, vars) {
+        Some(tree) => {
+            moved = std::iter::once(args[0].clone())
+                .chain(std::iter::once(tree))
+                .chain(args[1..].iter().cloned())
+                .collect();
+            &moved
+        }
+        None => &args,
+    };
+    if let Some(why) = judge(judged, *cx) {
         return Some(why);
     }
     // `cp x .git/hooks/p`, `printf '[alias]…' >> .git/config` (review fixes
@@ -4775,6 +4819,10 @@ fn runs_a_verb(words: &[Word]) -> bool {
 fn git_clean(rest: &[Word], cx: Cx<'_>) -> Option<&'static str> {
     let mut i = 0;
     let mut outside = false;
+    // `-c core.worktree=DIR` moves the work tree like `--work-tree=DIR`
+    // (review fix C5, iteration 539).
+    let worktree_setting =
+        |s: &str| s.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case("core.worktree")).map(|(k, _)| k.len() + 1);
     while let Some((v, p)) = rest.get(i) {
         if !v.starts_with('-') {
             break;
@@ -4788,12 +4836,39 @@ fn git_clean(rest: &[Word], cx: Cx<'_>) -> Option<&'static str> {
                 }
                 i += 1;
             }
-            "-c" | "--git-dir" | "--namespace" | "--config-env" | "--super-prefix" => i += 1,
+            "-c" => {
+                if let Some((v, p)) = rest.get(i)
+                    && let Some(at) = worktree_setting(v)
+                {
+                    outside |= dir(&v[at..], p.get(at..).unwrap_or(&v[at..]));
+                }
+                i += 1;
+            }
+            "--git-dir" | "--namespace" | "--config-env" | "--super-prefix" => i += 1,
             _ => {
                 if let Some((value, pattern)) = v.strip_prefix("--work-tree=").zip(p.strip_prefix("--work-tree=")) {
                     outside |= dir(value, pattern);
                 }
+                if let Some(setting) = v.strip_prefix("-c")
+                    && let Some(at) = worktree_setting(setting)
+                {
+                    outside |= dir(&setting[at..], p.get(2 + at..).unwrap_or(&setting[at..]));
+                }
             }
+        }
+    }
+    // `git stash -u`/`-a` moves untracked (and ignored) files into a stash,
+    // and `git reset --hard` overwrites tracked ones: from a work tree
+    // outside the workspace like `git clean` (review fix C5, iteration 539).
+    if outside && let Some((sub, _)) = rest.get(i) {
+        let flags = operands(&rest[i + 1..], "m", &["message"]).1;
+        let moves = match sub.as_str() {
+            "stash" => has(&flags, &["-u", "-a", "--include-untracked", "--all"]),
+            "reset" => has(&flags, &["--hard", "--merge", "--keep"]),
+            _ => false,
+        };
+        if moves {
+            return Some(DELETES);
         }
     }
     // `git -C .. rm -r ws`: `git rm` deletes like `rm`, from where `-C` goes
@@ -7485,6 +7560,33 @@ mod tests {
             "tar xzf release.tar.gz",
             "unzip -o artifacts.zip -d build",
             "rsync -avt src/ dst/",
+        ]);
+    }
+
+    // Review fix C5 (iteration 539), SPEC-0006 AC281: every way to move
+    // git's work tree is judged like `--work-tree`, and `stash -u`/`-a` and
+    // `reset --hard` from a work tree outside the workspace ask like `clean`.
+    #[test]
+    fn git_work_tree_moves_are_judged_alike() {
+        assert_rails(&[
+            "git --work-tree=~ clean -fd",
+            "GIT_WORK_TREE=$HOME git clean -fd",
+            "export GIT_WORK_TREE=~; git clean -fd",
+            "git --work-tree=~ stash -u",
+            "git --work-tree=~ stash push --include-untracked",
+            "git -c core.worktree=$HOME reset --hard",
+            "git -c core.worktree=/srv clean -fd",
+            "git config core.worktree ~",
+        ]);
+        assert_not_rails(&[
+            "git clean -fd",
+            "git stash -u",
+            "git reset --hard",
+            "git -C sub stash -u",
+            "GIT_WORK_TREE=. git clean -fd",
+            "export GIT_WORK_TREE=sub; git clean -fd",
+            "git --work-tree=~ status",
+            "GIT_DIR=.git git status",
         ]);
     }
 }
