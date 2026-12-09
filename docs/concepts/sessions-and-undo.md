@@ -129,4 +129,7 @@ now); the rest is ignored with a notice.
 When a request uses more than 80% of the model's context window, Oxgraft asks
 the model for a handover summary and replaces the history with the task plus
 that summary. Nothing is edited in place: the history is append-only until
-it is replaced as a whole. In chat, `/compact` does this on demand.
+it is replaced as a whole. In chat, `/compact` does this on demand, with the
+latest request in front (marked as possibly done already). If the provider
+says a request is too large because of the newest tool output, the summary
+request cuts each tool result short, so the run can go on from the summary.

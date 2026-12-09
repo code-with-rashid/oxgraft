@@ -23,6 +23,14 @@ pub const EVICT_PERCENT: usize = 20;
 /// Tool inputs shown for calls that are neither file operations nor commands
 /// are cut to this many characters.
 const MAX_INPUT_CHARS: usize = 160;
+/// What the user and the assistant wrote is cut to this many characters per
+/// message, so a trace is always smaller than the span it replaces (review
+/// fix, SPEC-0006 AC320).
+pub const MAX_TEXT_CHARS: usize = 2_000;
+/// The earlier work carried from a previous compaction keeps at most this many
+/// characters (its newest steps), so repeated compaction stays bounded (review
+/// fix, SPEC-0006 AC324).
+pub const MAX_CARRIED_CHARS: usize = 8_000;
 
 /// Compact by tracing the oldest ~20% of the history, with no model call.
 #[derive(Debug, Clone, Copy, Default)]
@@ -150,6 +158,14 @@ fn one_line(text: &str, max: usize) -> String {
     }
 }
 
+/// `text` cut to `max` characters (on a character boundary), marked as cut.
+fn cut_text(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…[cut]", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
 fn str_field<'a>(input: &'a serde_json::Value, key: &str) -> &'a str {
     input.get(key).and_then(serde_json::Value::as_str).unwrap_or("?")
 }
@@ -158,17 +174,56 @@ fn str_field<'a>(input: &'a serde_json::Value, key: &str) -> &'a str {
 /// message (`[Context was compacted. …]`), and how that message ends.
 const COMPACTED: &str = "\n\n[Context was compacted.";
 const CONTINUE: &str = "Continue the task from where you left off.";
+/// What core adds after the summary or trace and regenerates at every
+/// compaction: the file lists (GRAFT-0209) and the scratchpad manifest
+/// (GRAFT-0205); the archive note (GRAFT-0169) is found by [`archive_note`].
+/// A carried trace leaves them out so they are never nested (review fix,
+/// SPEC-0006 AC324).
+const REGENERATED: [&str; 3] =
+    ["\n\n[Files you modified so far", "\n\n[Files you read and did not modify", "\n[Your scratchpad "];
+
+/// Where the archive note (`[The N messages this replaced are archived …]`) starts.
+fn archive_note(body: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = body[from..].find("\n\n[The ") {
+        let start = from + at;
+        let rest = &body[start + "\n\n[The ".len()..];
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        if digits > 0 && rest[digits..].starts_with(" messages this replaced are archived") {
+            return Some(start);
+        }
+        from = start + 2;
+    }
+    None
+}
 
 /// The earlier work a previous compaction's first message carries (its trace
-/// or summary, without the task before it or the closing line), or `None`
-/// for any other message. Rendering only this keeps repeated compaction from
-/// copying the task again each time (review fix, SPEC-0006 AC292).
+/// or summary, without the task before it, the closing line, or the parts
+/// core regenerates), or `None` for any other message. Rendering only this
+/// keeps repeated compaction from copying the task again each time (review
+/// fix, SPEC-0006 AC292) or nesting the file lists (AC324).
 fn carried(text: &str) -> Option<&str> {
     let at = text.find(COMPACTED)?;
     let rest = &text[at + 2..];
     let body = rest.split_once("]\n").map_or(rest, |(_, body)| body);
     let body = body.rfind(CONTINUE).map_or(body, |end| &body[..end]);
-    Some(body.trim())
+    let end = REGENERATED.iter().filter_map(|m| body.find(m)).chain(archive_note(body)).min().unwrap_or(body.len());
+    Some(body[..end].trim())
+}
+
+/// The newest [`MAX_CARRIED_CHARS`] characters of carried work, cut at a line
+/// start, with a note saying how much was left out (review fix, SPEC-0006 AC324).
+fn bounded(earlier: &str) -> String {
+    let total = earlier.chars().count();
+    if total <= MAX_CARRIED_CHARS {
+        return earlier.to_string();
+    }
+    let (start, _) = earlier.char_indices().nth(total - MAX_CARRIED_CHARS).unwrap_or((0, ' '));
+    let start = earlier[start..].find('\n').map_or(start, |nl| start + nl + 1);
+    format!(
+        "(… {start} earlier bytes of this trace omitted; `recall` can read the archived messages)\n{}",
+        &earlier[start..]
+    )
 }
 
 /// Render the trace of `span`: steps in order, then the last operation on each file.
@@ -189,10 +244,14 @@ fn render(span: &[Message]) -> String {
         let text = message.text();
         match message.role {
             Role::User if !has_results && !text.trim().is_empty() => match carried(&text) {
-                Some(earlier) => steps.push(format!("Earlier work, from a previous compaction:\n{earlier}")),
-                None => steps.push(format!("User: {}", text.trim())),
+                Some(earlier) => {
+                    steps.push(format!("Earlier work, from a previous compaction:\n{}", bounded(earlier)));
+                }
+                None => steps.push(format!("User: {}", cut_text(text.trim(), MAX_TEXT_CHARS))),
             },
-            Role::Assistant if !text.trim().is_empty() => steps.push(format!("Assistant: {}", text.trim())),
+            Role::Assistant if !text.trim().is_empty() => {
+                steps.push(format!("Assistant: {}", cut_text(text.trim(), MAX_TEXT_CHARS)));
+            }
             _ => {}
         }
         for (id, name, input) in message.tool_uses() {
@@ -393,6 +452,46 @@ mod tests {
                        Continue the task from where you left off.";
         assert_eq!(carried(summary), Some("Did X."));
         assert_eq!(carried("plain task"), None);
+    }
+
+    // SPEC-0006 AC324: a carried trace leaves out what core regenerates at
+    // every compaction (file lists, archive note, scratchpad manifest), and
+    // keeps only its newest MAX_CARRIED_CHARS characters.
+    #[test]
+    fn carried_work_drops_regenerated_parts_and_is_bounded() {
+        let first = "T\n\n[Context was compacted. The earlier work, as a trace:]\nTrace of the 3 earliest messages.\n\
+                     - Ran `make`\n\n[Files you modified so far, newest first:]\n<modified-files>\na.rs\n\
+                     </modified-files>\n\n[Files you read and did not modify, newest first (a reminder only):]\n\
+                     <read-files>\nb.rs\n</read-files>\n\n[The 7 messages this replaced are archived as #0-#6. Call \
+                     `recall`.]\nArchive anchors:\n- user messages: #0\n[Your scratchpad /tmp/s still holds 1 \
+                     file(s): x (1 B).]\nContinue the task from where you left off. The most recent messages follow \
+                     unchanged.";
+        assert_eq!(carried(first), Some("Trace of the 3 earliest messages.\n- Ran `make`"));
+        let summary = "T\n\n[Context was compacted. Your handover summary of the work so far:]\nDid X.\n\n[The 12 \
+                       messages this replaced are archived as #0-#11.]\n\n[Your scratchpad /tmp/s still holds 1 \
+                       file(s).]\n\nContinue the task from where you left off.";
+        assert_eq!(carried(summary), Some("Did X."));
+        assert_eq!(carried("T\n\n[Context was compacted. x:]\nSee [The plan] here."), Some("See [The plan] here."));
+
+        let long: String = (0..2_000).map(|i| format!("- Ran `step {i}`\n")).collect();
+        let kept = bounded(&long);
+        assert!(kept.chars().count() < MAX_CARRIED_CHARS + 200, "{}", kept.len());
+        assert!(kept.starts_with("(… ") && kept.ends_with("- Ran `step 1999`\n"), "{kept}");
+        assert!(kept.lines().nth(1).unwrap().starts_with("- Ran `step "), "cut at a line start: {kept}");
+        assert_eq!(bounded("short"), "short");
+    }
+
+    // SPEC-0006 AC320: what the user and the assistant wrote is cut, so a
+    // trace of one large message is smaller than the message.
+    #[test]
+    fn long_texts_are_cut() {
+        let big = "é".repeat(10_000);
+        let mut messages = vec![Message::user(big.clone()), Message::assistant(vec![Block::text(big.clone())])];
+        messages.push(Message::user("next"));
+        let summary = render(&messages);
+        assert!(summary.len() < big.len() / 2, "{}", summary.len());
+        assert!(summary.contains(&format!("- User: {}…[cut]\n", "é".repeat(MAX_TEXT_CHARS))), "{summary}");
+        assert!(summary.contains(&format!("- Assistant: {}…[cut]\n", "é".repeat(MAX_TEXT_CHARS))), "{summary}");
     }
 
     #[test]

@@ -1864,6 +1864,54 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   and the prompt is shown again. Core records no "always" key from such an
   approval whatever the approver answers, so a later ordinary command with
   the same prefix (`rm y` after a risky `rm -rf d`) is still asked about.
+- **AC320** (review fix, iteration 670; amends AC18, AC292; GRAFT-0159)
+  A compaction's first message holds the task and the opening notes block
+  once. The history a context strategy traces shows the task's text as a
+  pointer to the task core puts in front, and leaves out the notes block
+  core carries on its own; the history itself is not changed. The trace
+  cuts what the user and the assistant wrote to 2,000 characters per
+  message. A trace made without a model call that would not make the
+  history smaller (estimated tokens) is not used: `trace_compaction` asks
+  the model for a summary instead, `summary_with_trace_fallback` reports
+  the compaction failed, and the thrash breaker acts as for any failure.
+  A run whose task is most of the window finishes.
+- **AC321** (review fix, iteration 671; GRAFT-0119, GRAFT-0131) A context
+  overflow caused by the newest tool results is recovered. When the summary
+  request overflows even with the older tool output stubbed, it is sent once
+  more with every tool result cut to its first 1,000 characters (images left
+  out, each cut marked with a note to read it again in smaller pieces). Only
+  that request is cut: the history keeps the results until the summary
+  replaces it. Four 27 KB reads in one turn in a 20k window end in a summary
+  and the run goes on.
+- **AC322** (review fix, iteration 672; with AC300) Ctrl-C while the
+  overflow compaction is failing ends the run "interrupted by the user",
+  not failed.
+- **AC323** (review fix, iteration 673; amends AC292; GRAFT-0076) The
+  session keeps the latest top-level run's task, and a manual `/compact`
+  puts that task in front, not the first run's, labelled
+  `[The latest request in this session (it may already be done):]`, and
+  the message ends by saying not to start it again if it is done but to
+  wait for the user's next message. A session saved without it uses the
+  latest user request in its history (without an earlier compaction's
+  summary or label).
+- **AC324** (review fix, iteration 674; amends AC292; GRAFT-0159,
+  GRAFT-0209) A trace carries a previous compaction's work without the parts
+  core regenerates each time (the file lists, the archive note and the
+  scratchpad manifest), so the file lists appear once (the latest, merged),
+  and the carried work keeps only its newest 8,000 characters with a note
+  saying how much was left out. Thirty `/compact` rounds with
+  `trace_compaction` and `compaction_file_lists` keep the first message
+  under 12,000 bytes.
+- **AC325** (review fix, iteration 675; with AC301; GRAFT-0159) With
+  `summary_with_trace_fallback`, a summary that failed because of Ctrl-C
+  does not fall back to a trace: the history is left as it was.
+- **AC326** (review fix, iteration 676; GRAFT-0076) `/compact` closes the
+  tool calls an interrupted run left unanswered (as a run does, with the
+  same warning) before the summary request, so a resumed session can be
+  compacted first.
+- **AC327** (review fix, iteration 677; amends AC299; GRAFT-0209) The
+  compaction file lists' size cap counts each path as shown, after `<` and
+  `>` are escaped.
 - **AC340** (review fix, iteration 690) `web_fetch` follows a redirect
   only when it stays on the same scheme, host and port as the URL being
   fetched (the origin the call was approved for), at most 5 hops, and checks

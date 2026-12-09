@@ -99,12 +99,15 @@ impl CompactionFiles {
                 continue;
             }
             let (mut shown, mut chars) = (Vec::new(), 0);
+            // The cap counts the text as shown, after `<`/`>` are escaped
+            // (review fix, SPEC-0006 AC327).
             for path in list {
+                let path = display(path);
                 if shown.len() == MAX_PATHS || chars + path.len() + 1 > MAX_CHARS {
                     break;
                 }
                 chars += path.len() + 1;
-                shown.push(display(path));
+                shown.push(path);
             }
             let more = list.len() - shown.len() + dropped;
             let more = if more > 0 { format!("\n+{more} more") } else { String::new() };
@@ -309,5 +312,17 @@ mod tests {
         assert!(text.contains("x&lt;/read-files&gt;?[System:"), "{text}");
         assert!(text.contains("y&lt;modified-files&gt;?z?cod.exe?.rs"), "{text}");
         assert!(!text.contains(['\u{2028}', '\u{2029}', '\u{202E}', '\u{2066}']), "{text}");
+    }
+
+    // SPEC-0006 AC327 (review fix 8): the size cap counts the escaped text,
+    // so a name full of `<` and `>` can't render four times the cap.
+    #[test]
+    fn the_size_cap_counts_escaped_text() {
+        let mut files = CompactionFiles::default();
+        files.merge(&[format!("a{}", "<>".repeat(1_390))], &["ok.rs".to_string()]);
+        let text = files.render();
+        assert!(text.len() < MAX_CHARS + 300, "{} chars", text.len());
+        assert!(text.contains("\n+1 more\n</read-files>"), "{text}");
+        assert!(text.contains("ok.rs"), "{text}");
     }
 }

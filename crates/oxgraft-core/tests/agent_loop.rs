@@ -2207,7 +2207,8 @@ fn trace_compaction_needs_no_model_call_and_keeps_recent_messages_unchanged() {
     assert!(agent.compact_session(&mut session, &mut |e| events.push(e.clone())));
     assert_eq!(session.compactions, 1);
     let first = session.messages[0].text();
-    assert!(first.starts_with("task"), "{first}");
+    // A manual compaction names the latest request (SPEC-0006 AC323).
+    assert!(first.starts_with("[The latest request in this session (it may already be done):]\ntask\n\n"), "{first}");
     assert!(first.contains("recorded without a model call") && first.contains("- Read: f0.txt"), "{first}");
     let traced = before.len() - (session.messages.len() - 1);
     assert!((3..before.len() - 6).contains(&traced), "the oldest ~20% only: {traced} of {}", before.len());
@@ -2252,7 +2253,8 @@ fn trace_compaction_in_a_run_spends_no_model_turn() {
 
 // SPEC-0006 AC292 (review fix): repeated `/compact` with `trace_compaction`
 // keeps one copy of the task in the first message (it doubled each round),
-// and the earlier traces' steps are still carried.
+// and the earlier traces' steps are still carried. Since AC320 the trace
+// points to the task in front of it rather than holding a second copy.
 #[test]
 fn repeated_trace_compaction_keeps_one_copy_of_the_task() {
     use oxgraft_seams::{Block, Message, Role};
@@ -2283,7 +2285,7 @@ fn repeated_trace_compaction_keeps_one_copy_of_the_task() {
         counts.push(session.messages[0].text().matches("TASKMARK").count());
         add_turns(&mut session, 100 * (round + 1));
     }
-    assert_eq!(counts, vec![2, 2, 2, 2], "copies of the task in the first message after each compaction");
+    assert_eq!(counts, vec![1, 1, 1, 1], "copies of the task in the first message after each compaction");
     let first = session.messages[0].text();
     assert!(first.contains("f0.txt") && first.contains("f100.txt"), "earlier steps carried: {first}");
 }
@@ -3356,7 +3358,8 @@ fn manual_compaction_keeps_the_opening_notes_once() {
     let first = session.messages[0].text();
     assert_eq!(first.matches("<user_notes").count(), 1, "{first}");
     assert!(first.contains("user prefers tabs") && !first.contains("saved mid-session"), "{first}");
-    assert!(first.contains("a question"), "{first}");
+    // The latest request goes in front, not the first run's (SPEC-0006 AC323).
+    assert!(first.contains("next") && !first.contains("a question"), "{first}");
     let _ = std::fs::remove_file(&store);
 }
 

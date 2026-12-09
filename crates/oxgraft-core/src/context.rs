@@ -238,6 +238,33 @@ pub fn all_but_recent(messages: &[Message]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Characters of each tool result a summary request keeps when it overflows
+/// even with the older output stubbed (review fix, SPEC-0006 AC321).
+pub const SUMMARY_RESULT_CHARS: usize = 1_000;
+
+/// `messages` with every tool result cut to its first `max` characters and
+/// its images left out, each cut marked: for a compaction summary request
+/// that the newest results made too large. The history is not changed.
+pub fn cut_results(mut messages: Vec<Message>, max: usize) -> Vec<Message> {
+    for block in messages.iter_mut().flat_map(|m| m.content.iter_mut()) {
+        if let Block::ToolResult { content, images, .. } = block {
+            if let Some((at, _)) = content.char_indices().nth(max) {
+                let more = content[at..].chars().count();
+                content.truncate(at);
+                content.push_str(&format!(
+                    "\n[… {more} more characters cut from this request: the output was too large to summarise in \
+                     full. Read it again in smaller pieces if you need the rest.]"
+                ));
+            }
+            let dropped = std::mem::take(images).len();
+            if dropped > 0 {
+                content.push_str(&format!("\n[{dropped} image(s) left out of this request.]"));
+            }
+        }
+    }
+    messages
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +305,33 @@ mod tests {
         assert!(messages[0].has_tool_images(), "the history itself is untouched");
         let elided = view(&messages, &BTreeSet::from(["t1".to_string()]));
         assert!(!elided[0].has_tool_images(), "an elided result drops its images");
+    }
+
+    // SPEC-0006 AC321: a summary request that the newest results made too
+    // large cuts every result short (on a character boundary, marked) and
+    // leaves its images out; short results and the history are unchanged.
+    #[test]
+    fn cut_results_shortens_every_large_result() {
+        let image = oxgraft_seams::ToolImage { media_type: "image/png".into(), data: "AAAA".into() };
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![
+                Block::ToolResult {
+                    tool_use_id: "a".into(),
+                    content: "é".repeat(50),
+                    is_error: false,
+                    images: vec![image],
+                },
+                Block::tool_result("b", "short", false),
+                Block::text("not a result ".repeat(10)),
+            ],
+        }];
+        let cut = cut_results(messages.clone(), 10);
+        let Block::ToolResult { content, images, .. } = &cut[0].content[0] else { panic!() };
+        assert!(content.starts_with(&format!("{}\n[… 40 more characters cut", "é".repeat(10))), "{content}");
+        assert!(content.ends_with("[1 image(s) left out of this request.]") && images.is_empty(), "{content}");
+        assert_eq!(cut[0].content[1..], messages[0].content[1..]);
+        assert!(messages[0].has_tool_images(), "the history itself is untouched");
     }
 
     /// Keeps pinned items, then the rest in the order offered while they fit.

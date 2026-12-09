@@ -348,6 +348,121 @@ const MAX_CONTINUATIONS: u32 = 3;
 /// Room `compact_at` must leave above the fixed prompt (system prompt and tool
 /// definitions) for the summary and the task, in tokens (M6 review fix).
 pub const COMPACT_AT_HEADROOM: u64 = 2_000;
+/// A compaction about to happen: the summary or trace, where the kept
+/// messages start, and the history's estimated size afterwards.
+struct Shaped {
+    summary: String,
+    keep_from: usize,
+    by_model: bool,
+    /// The file lists after this compaction (GRAFT-0209), stored only if it happens.
+    files: Option<crate::compaction_files::CompactionFiles>,
+    estimate: u64,
+}
+
+impl Shaped {
+    /// The summary or trace, with the file lists after it.
+    fn text(&self) -> String {
+        match &self.files {
+            Some(files) => format!("{}{}", self.summary, files.render()),
+            None => self.summary.clone(),
+        }
+    }
+}
+
+/// How a compacted history's first message ends.
+const CONTINUE: &str = "Continue the task from where you left off.";
+/// What a manual `/compact` puts before the task (review fix, SPEC-0006 AC323).
+const LATEST_REQUEST: &str = "[The latest request in this session (it may already be done):]\n";
+/// What the strategy's trace shows instead of the task, which core puts in
+/// front of it (review fix, SPEC-0006 AC320).
+const TASK_ABOVE: &str = "(the request stated at the top of this message)";
+
+/// The first message of a compacted history. A manual `/compact` names the
+/// latest request as such and says not to start it again if it is done
+/// (review fix, SPEC-0006 AC323).
+fn compacted_first(
+    task: &str,
+    manual: bool,
+    summary: &str,
+    recall_note: &str,
+    scratch: &str,
+    by_model: bool,
+    nothing_kept: bool,
+) -> String {
+    let task = if manual && !task.trim().is_empty() { format!("{LATEST_REQUEST}{task}") } else { task.to_string() };
+    let close = if manual {
+        format!("{CONTINUE} If that request is already done, do not start it again: wait for the user's next message.")
+    } else {
+        CONTINUE.to_string()
+    };
+    if by_model {
+        format!(
+            "{task}\n\n[Context was compacted. Your handover summary of the work so far:]\n{summary}{recall_note}\
+             {scratch}\n\n{close}"
+        )
+    } else {
+        let after = if nothing_kept { "" } else { " The most recent messages follow unchanged." };
+        let scratch = if scratch.is_empty() { String::new() } else { format!("{}\n", scratch.trim_start()) };
+        format!(
+            "{task}\n\n[Context was compacted. The earlier work, as a trace:]\n{summary}{recall_note}\n{scratch}\
+             {close}{after}"
+        )
+    }
+}
+
+/// The history as a context strategy traces it: the opening notes block
+/// left out when core carries it on its own, and the task's text, which
+/// core puts in front of the trace, shown as a pointer to it (review fix,
+/// SPEC-0006 AC320). The history itself is not changed.
+fn trace_input(messages: &[Message], task: &str, without_notes: bool) -> Vec<Message> {
+    let mut input = messages.to_vec();
+    if without_notes && opening_notes(&input).is_some() {
+        input[0].content.remove(0);
+    }
+    let task = task.trim();
+    if task.is_empty() {
+        return input;
+    }
+    for message in &mut input {
+        if message.role != Role::User || message.content.iter().any(|b| matches!(b, Block::ToolResult { .. })) {
+            continue;
+        }
+        for block in &mut message.content {
+            let Block::Text { text } = block else { continue };
+            if text.contains(COMPACTED) {
+                continue;
+            }
+            let rest = text.trim_start().strip_prefix(task).filter(|rest| rest.is_empty() || rest.starts_with('\n'));
+            if let Some(rest) = rest {
+                *text = format!("{TASK_ABOVE}{rest}");
+            }
+        }
+    }
+    input
+}
+
+/// How core joins the task and the summary in a compacted first message.
+const COMPACTED: &str = "\n\n[Context was compacted.";
+
+/// The latest user request in `messages` (its text, without the notes or
+/// instruction blocks before it, or an earlier compaction's summary after
+/// it), for a session saved before `latest_task` was kept.
+fn latest_request(messages: &[Message]) -> String {
+    let text = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::User && !m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })))
+        .find_map(|m| {
+            m.content.iter().rev().find_map(|b| match b {
+                Block::Text { text } if !text.starts_with("<user_notes") => Some(text.as_str()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
+    let text = text.find(COMPACTED).map_or(text, |at| &text[..at]);
+    text.strip_prefix(LATEST_REQUEST).unwrap_or(text).to_string()
+}
+
 /// The `<user_notes>` block that opens the session (the first block of the
 /// first message), if any (GRAFT-0170).
 fn opening_notes(messages: &[Message]) -> Option<String> {
@@ -1575,6 +1690,10 @@ impl<'a> Agent<'a> {
         if session.title.is_empty() {
             session.title = task.lines().next().unwrap_or("").chars().take(80).collect();
         }
+        // What a manual `/compact` puts in front (review fix, SPEC-0006 AC323).
+        if depth == 0 {
+            session.latest_task = Some(task.to_string());
+        }
         let repaired = session.repair();
         if repaired > 0 {
             emit(&Event::Warning {
@@ -1978,6 +2097,11 @@ impl<'a> Agent<'a> {
                         sent = session.messages.len();
                         turn -= 1;
                         continue;
+                    }
+                    // Ctrl-C during the compaction: interrupted, not failed
+                    // (review fix, SPEC-0006 AC322, with AC300).
+                    if self.config.cancelled() {
+                        return self.interrupted(session, emit, &mut checklist_answer, turn - 1, usage, final_text);
                     }
                     let reason = format!("{e} (and compacting the context failed)");
                     return self.finish(session, emit, Status::Failed(reason), turn, usage, final_text);
@@ -2910,32 +3034,18 @@ impl<'a> Agent<'a> {
         if session.messages.len() < 2 {
             return false;
         }
-        // The task without the session's opening notes block: compaction carries
-        // that block forward on its own (C2 review fix: it was duplicated).
-        let task = session
-            .messages
-            .iter()
-            .find(|m| m.role == Role::User)
-            .map(|m| {
-                let skip = usize::from(opening_notes(std::slice::from_ref(m)).is_some());
-                m.content
-                    .iter()
-                    .skip(skip)
-                    .filter_map(|b| match b {
-                        Block::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        // After an earlier compaction the first message is that compaction's
-        // (task, then summary or trace): only the task goes in front again,
-        // or each round would copy the earlier ones (review fix, SPEC-0006 AC292).
-        let task = match task.find("\n\n[Context was compacted.") {
-            Some(at) => task[..at].to_string(),
-            None => task,
-        };
+        // A resumed session may end with tool calls an interrupted run never
+        // answered; the summary request must not carry them (review fix,
+        // SPEC-0006 AC326).
+        let repaired = session.repair();
+        if repaired > 0 {
+            emit(&Event::Warning {
+                message: format!("closed {repaired} unanswered tool call(s) left by an interrupted run"),
+            });
+        }
+        // The latest run's task, not the first one's (review fix, SPEC-0006
+        // AC323); sessions saved without it use the latest user request.
+        let task = session.latest_task.clone().unwrap_or_else(|| latest_request(&session.messages));
         let before = session.compactions;
         let mut usage = Usage::default();
         let tools = self.specs(0, None, false);
@@ -2986,8 +3096,20 @@ impl<'a> Agent<'a> {
             return false;
         }
         let context = &*self.toolkit.context;
+        // GRAFT-0170: the notes block the session opened with, carried forward
+        // verbatim (C2 review fix): re-reading the store here would show notes
+        // saved or forgotten during this session before the next one.
+        let notes = if depth == 0 && self.config.memory.is_some() { opening_notes(&session.messages) } else { None };
+        let manual = reason == "manual";
+        let tokens_before = crate::context::view_tokens(&session.messages, &session.elided_outputs) as u64;
+        // GRAFT-0205: what the scratchpad still holds (names and sizes, capped).
+        let scratch = session.scratchpad.as_deref().and_then(crate::scratchpad::manifest).unwrap_or_default();
         let model_free = |session: &Session, emit: &mut dyn FnMut(&Event)| {
-            let c = context.compact_without_model(&session.messages)?;
+            // The task goes in front of the trace and the notes block is carried
+            // on its own: the strategy sees neither, so each appears once
+            // (review fix, SPEC-0006 AC320).
+            let input = trace_input(&session.messages, task, notes.is_some());
+            let c = context.compact_without_model(&input)?;
             let n = session.messages.len();
             let valid = c.keep_from > 0
                 && (c.keep_from == n || (c.keep_from < n && session.messages[c.keep_from].role == Role::Assistant));
@@ -3002,30 +3124,73 @@ impl<'a> Agent<'a> {
             }
             Some(c)
         };
+        let shape = |session: &Session, summary: String, keep_from: usize, by_model: bool| {
+            let files =
+                self.config.compaction_file_lists.then(|| self.compaction_files_after(session, keep_from, depth));
+            let shaped = Shaped { summary, keep_from, by_model, files, estimate: 0 };
+            let first = compacted_first(
+                task,
+                manual,
+                &shaped.text(),
+                "",
+                &scratch,
+                by_model,
+                keep_from == session.messages.len(),
+            );
+            let estimate = crate::context::estimate_tokens(&first)
+                + notes.as_deref().map_or(0, crate::context::estimate_tokens)
+                + crate::context::view_tokens(&session.messages[keep_from..], &session.elided_outputs);
+            Shaped { estimate: estimate as u64, ..shaped }
+        };
+        // A trace made without a model call that would not make the history
+        // smaller has failed (review fix, SPEC-0006 AC320): the model summary
+        // is asked for instead, or the compaction fails and the thrash breaker
+        // acts. A model summary replaces the whole history and is bounded by
+        // `max_tokens`; it can only be larger than a short history, so it is
+        // not checked.
+        let not_smaller =
+            |s: &Shaped| format!("it would not make the history smaller (~{tokens_before} -> ~{} tokens)", s.estimate);
+        let summary_shaped = |session: &Session, summary: String| shape(session, summary, session.messages.len(), true);
         let compaction = if context.prefers_model_free_compaction() {
-            match model_free(session, emit) {
-                Some(c) => Ok((c.summary, c.keep_from, false)),
-                None => {
-                    self.model_summary(session, system, tools, usage, depth).map(|s| (s, session.messages.len(), true))
+            match model_free(session, emit).map(|c| shape(session, c.summary, c.keep_from, false)) {
+                Some(s) if s.estimate < tokens_before => Ok(s),
+                traced => {
+                    if let Some(s) = &traced {
+                        emit(&Event::Warning {
+                            message: format!(
+                                "ignored a model-free compaction: {}; asking the model for a summary",
+                                not_smaller(s)
+                            ),
+                        });
+                    }
+                    self.model_summary(session, system, tools, usage, depth)
+                        .map(|summary| summary_shaped(session, summary))
                 }
             }
         } else {
-            match self.model_summary(session, system, tools, usage, depth) {
-                Ok(s) => Ok((s, session.messages.len(), true)),
-                Err(why) => match model_free(session, emit) {
-                    Some(c) => {
+            let summary = self
+                .model_summary(session, system, tools, usage, depth)
+                .map(|summary| summary_shaped(session, summary));
+            match summary {
+                Ok(s) => Ok(s),
+                // Ctrl-C during the summary: no compaction at all (review fix,
+                // SPEC-0006 AC325, with AC301).
+                Err(why) if self.config.cancelled() => Err(why),
+                Err(why) => match model_free(session, emit).map(|c| shape(session, c.summary, c.keep_from, false)) {
+                    Some(s) if s.estimate < tokens_before => {
                         emit(&Event::Warning {
                             message: format!(
                                 "the model summary failed ({why}); using a trace made without a model call"
                             ),
                         });
-                        Ok((c.summary, c.keep_from, false))
+                        Ok(s)
                     }
+                    Some(s) => Err(format!("{why}; the trace made without a model call: {}", not_smaller(&s))),
                     None => Err(why),
                 },
             }
         };
-        let (summary, keep_from, by_model) = match compaction {
+        let shaped = match compaction {
             Ok(c) => c,
             Err(why) => {
                 emit(&Event::Warning {
@@ -3034,6 +3199,7 @@ impl<'a> Agent<'a> {
                 return false;
             }
         };
+        let (keep_from, by_model) = (shaped.keep_from, shaped.by_model);
         // GRAFT-0169: archive what is about to be replaced; if that fails, keep the history.
         let recall_note = match &archive {
             None => String::new(),
@@ -3061,17 +3227,10 @@ impl<'a> Agent<'a> {
             },
         };
         // GRAFT-0209: the files read and modified so far, built up over every compaction.
-        let summary = if self.config.compaction_file_lists {
-            self.track_compaction_files(session, keep_from, depth);
-            summary + &session.compaction_files.render()
-        } else {
-            summary
-        };
-        // GRAFT-0170: the notes block the session opened with, carried forward
-        // verbatim (C2 review fix): re-reading the store here would show notes
-        // saved or forgotten during this session before the next one.
-        let notes = if depth == 0 && self.config.memory.is_some() { opening_notes(&session.messages) } else { None };
-        let tokens_before = crate::context::view_tokens(&session.messages, &session.elided_outputs) as u64;
+        let summary = shaped.text();
+        if let Some(files) = shaped.files {
+            session.compaction_files = files;
+        }
         // The whole history is replaced: a new first message, then the kept
         // messages exactly as they were (append-only; provider blocks round-trip).
         let mut old = std::mem::take(&mut session.messages);
@@ -3094,21 +3253,7 @@ impl<'a> Agent<'a> {
             session.pinned_prompt = None;
             session.shown_instructions = None;
         }
-        // GRAFT-0205: what the scratchpad still holds (names and sizes, capped).
-        let scratch = session.scratchpad.as_deref().and_then(crate::scratchpad::manifest).unwrap_or_default();
-        let first = if by_model {
-            format!(
-                "{task}\n\n[Context was compacted. Your handover summary of the work so far:]\n{summary}{recall_note}\
-                 {scratch}\n\nContinue the task from where you left off."
-            )
-        } else {
-            let after = if kept.is_empty() { "" } else { " The most recent messages follow unchanged." };
-            let scratch = if scratch.is_empty() { scratch } else { format!("{}\n", scratch.trim_start()) };
-            format!(
-                "{task}\n\n[Context was compacted. The earlier work, as a trace:]\n{summary}{recall_note}\n{scratch}\
-                 Continue the task from where you left off.{after}"
-            )
-        };
+        let first = compacted_first(task, manual, &summary, &recall_note, &scratch, by_model, kept.is_empty());
         let mut first = Message::user(first);
         // GRAFT-0170: the notes opened the session; keep them past compaction.
         if let Some(notes) = notes {
@@ -3144,12 +3289,17 @@ impl<'a> Agent<'a> {
         crate::compaction_files::collect(&both, &self.config.workspace).1
     }
 
-    /// Add to `session.compaction_files` the files the messages about to be
+    /// `session.compaction_files` with the files the messages about to be
     /// replaced read and modified, and the paths the agent's own turns changed
     /// in the workspace since the last compaction (from the checkpoints, so
     /// shell-made changes count; the user's changes between runs do not).
     /// GRAFT-0209.
-    fn track_compaction_files(&self, session: &mut Session, keep_from: usize, depth: u32) {
+    fn compaction_files_after(
+        &self,
+        session: &Session,
+        keep_from: usize,
+        depth: u32,
+    ) -> crate::compaction_files::CompactionFiles {
         let (read, mut modified) =
             crate::compaction_files::collect(&session.messages[..keep_from], &self.config.workspace);
         let records = &session.checkpoints;
@@ -3168,9 +3318,11 @@ impl<'a> Agent<'a> {
                 }
             }
         }
-        session.compaction_files.checkpoints_seen = records.len();
+        let mut files = session.compaction_files.clone();
+        files.checkpoints_seen = records.len();
         by_shell.append(&mut modified);
-        session.compaction_files.merge(&read, &by_shell);
+        files.merge(&read, &by_shell);
+        files
     }
 
     /// Ask the model for a handover summary of the whole history (GRAFT-0023, GRAFT-0119).
@@ -3190,10 +3342,16 @@ impl<'a> Agent<'a> {
              problems, and the exact next steps. Do not call tools; answer with the summary text only.",
         );
         let mut elided = session.elided_outputs.clone();
-        let mut attempt = 0;
+        // Review fix (SPEC-0006 AC321): when stubbing older output is not
+        // enough (the newest results caused the overflow), this request cuts
+        // every tool result short; the history keeps them until the summary
+        // replaces it.
+        let mut cut = false;
         loop {
-            attempt += 1;
             let mut messages = crate::context::view(&session.messages, &elided);
+            if cut {
+                messages = crate::context::cut_results(messages, crate::context::SUMMARY_RESULT_CHARS);
+            }
             // A model that can't take images still summarises a history holding
             // some: this request names them instead (the history keeps them).
             if !provider.accepts_images(model) {
@@ -3235,12 +3393,13 @@ impl<'a> Agent<'a> {
                         Ok(text)
                     };
                 }
-                Err(e) if attempt == 1 && crate::context::is_context_overflow(&e) => {
+                Err(e) if !cut && crate::context::is_context_overflow(&e) => {
                     let more = crate::context::all_but_recent(&session.messages);
                     if more.is_subset(&elided) {
-                        break Err(e.to_string());
+                        cut = true;
+                    } else {
+                        elided.extend(more);
                     }
-                    elided.extend(more);
                 }
                 Err(e) => break Err(e.to_string()),
             }

@@ -111,6 +111,12 @@ pub struct Session {
     /// What the previous top-level request looked like (never saved).
     #[serde(skip)]
     pub cache_watch: crate::cache_watch::CacheWatch,
+    /// The task of the latest top-level run, as the user gave it: what a
+    /// manual `/compact` puts in front of the summary (review fix, SPEC-0006
+    /// AC323). Sessions saved before it was kept fall back to the latest
+    /// user request in the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_task: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -388,6 +394,7 @@ impl Session {
             cache_misses: 0,
             harness_cache_misses: 0,
             cache_watch: Default::default(),
+            latest_task: None,
             run_start: None,
             ephemeral: false,
             too_large_to_save: false,
