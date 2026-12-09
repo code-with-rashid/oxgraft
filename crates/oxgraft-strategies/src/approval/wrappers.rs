@@ -1447,17 +1447,24 @@ fn starts_shell(name: &str, seen: &[Seen]) -> bool {
     }
 }
 
-/// Where the command of a chain of [`TRANSPARENT`] wrappers (or a bare
-/// `env`, without options or assignments) starting at token `start` begins,
-/// read in one pass and each counted in `chain` up to [`MAX_CHAIN`] (review
-/// fix M4, iteration 542). A wrapper with no command after it ends the
-/// chain before it.
-fn chain_end(toks: &[Token], mut start: usize, chain: &mut usize) -> usize {
+/// Where the command of a chain of [`TRANSPARENT`] wrappers (or an `env`
+/// without options) starting at token `start` begins, read in one pass and
+/// each counted in `chain` up to [`MAX_CHAIN`] (review fix M4, iteration
+/// 542). A wrapper with no command after it ends the chain before it. The
+/// source ranges of the assignments an `env` in the chain gives its command
+/// are added to `assigns` (review fix P3, iteration 552: `nice env X=1 `
+/// ×16000 was read again at each `env`).
+fn chain_end(toks: &[Token], mut start: usize, chain: &mut usize, assigns: &mut Vec<(usize, usize)>) -> usize {
     while *chain < MAX_CHAIN
         && let Some(next) = toks.get(start).map(|t| program(&t.value))
     {
         let after = if next == "env" {
-            toks.get(start + 1).filter(|t| !t.value.starts_with('-') && !is_assignment(&t.value)).map(|_| start + 1)
+            let set = toks.iter().skip(start + 1).take_while(|t| is_assignment(&t.value)).count();
+            let after = toks.get(start + 1 + set).filter(|t| !t.value.starts_with('-')).map(|_| start + 1 + set);
+            if after.is_some() && set > 0 {
+                assigns.push((toks[start + 1].start, toks[start + set].end));
+            }
+            after
         } else if TRANSPARENT.contains(&next.as_str())
             && let Some((_, spec, positionals)) = PREFIXES.iter().find(|(n, _, _)| *n == next)
         {
@@ -1550,10 +1557,11 @@ fn unwrap_one(part: &str, chain: &mut usize) -> Unwrapped {
         let Some((mut start, seen)) = prefix_command(&toks, &name, spec, *positionals, 1) else {
             return Unwrapped::Opaque;
         };
+        let mut assigns = Vec::new();
         if TRANSPARENT.contains(&name.as_str()) && !starts_shell(&name, &seen) {
-            start = chain_end(&toks, start, chain);
+            start = chain_end(&toks, start, chain, &mut assigns);
         }
-        let run = rest(part, &toks, start);
+        let run = rest_assigned(part, &toks, start, &assigns);
         // `sudo -s`, `sudo -i`, `doas -s` with no command start a shell that reads stdin.
         let shell = match name.as_str() {
             "sudo" => saw(&seen, &["s", "i", "shell", "login"]),
@@ -2574,15 +2582,33 @@ fn unwrap_env(part: &str, toks: &[Token], chain: &mut usize) -> Unwrapped {
     // (review fix C5, iteration 539: `env GIT_WORK_TREE=~ git clean -fd`).
     let assignments = toks.iter().skip(i).take_while(|t| is_assignment(&t.value)).count();
     if assignments > 0 {
-        return match toks.get(i + assignments) {
-            Some(_) => Unwrapped::Payload(part[toks[i].start..].to_string()),
-            None => Unwrapped::Plain,
-        };
+        if toks.get(i + assignments).is_none() {
+            return Unwrapped::Plain;
+        }
+        // The chain after them is read in the same pass, the assignments
+        // kept with its command (review fix P3, iteration 552).
+        let mut assigns = vec![(toks[i].start, toks[i + assignments - 1].end)];
+        let end = chain_end(toks, i + assignments, chain, &mut assigns);
+        return rest_assigned(part, toks, end, &assigns);
     }
+    let mut assigns = Vec::new();
     if seen.is_empty() {
-        i = chain_end(toks, i, chain);
+        i = chain_end(toks, i, chain, &mut assigns);
     }
-    rest(part, toks, i)
+    rest_assigned(part, toks, i, &assigns)
+}
+
+/// [`rest`] from token `i`, after the assignments at the source ranges
+/// `assigns` (an `env` gives them to its command): `X=1 Y=2 cmd …`.
+fn rest_assigned(part: &str, toks: &[Token], i: usize, assigns: &[(usize, usize)]) -> Unwrapped {
+    match toks.get(i) {
+        Some(t) if !assigns.is_empty() => {
+            let mut out: String = assigns.iter().map(|&(from, to)| format!("{} ", &part[from..to])).collect();
+            out.push_str(&part[t.start..]);
+            Unwrapped::Payload(out)
+        }
+        _ => rest(part, toks, i),
+    }
 }
 
 /// `coproc git push`, `coproc NAME { git push; }`.

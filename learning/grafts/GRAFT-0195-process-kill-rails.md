@@ -435,9 +435,20 @@ runs `kill` under dash, which reads `&>` as `&` then `>`; a line with
 `&>` is now also judged as dash reads it. SPEC-0006 AC289. Test:
 `a_line_with_and_redirect_is_also_judged_as_dash_reads_it`.
 
+Review fix (iteration 550, review-544 P1/C5): a lone `$(…)` walked every
+substitution on the line (`$(echo a); `×1000: 1.2 s, then a false
+"too large"); each part now reads its own substitutions, and a variable
+holding one reads each distinct printed text once per line. SPEC-0006
+AC291. Test: `substitutions_git_paths_and_env_chains_grow_linearly`.
+
 Review fix (iteration 551, review-544 C4): `$(which python3) -m venv
 .venv` and `"$(command -v node)" server.js` asked; a substitution that
 only locates a program by a bare name is now judged as that program
 (`$(which kill) -9 -1` still asks). `xargs -a pids kill` reads the file
 like `xargs kill < pids`. SPEC-0006 AC290. Test:
 `located_programs_and_xargs_arg_files_are_judged_as_written`.
+
+Review fix (iteration 552, review-544 P3): `env NAME=…` broke AC283's
+one-pass wrapper chain (`nice env X=1 `×16000: 3.97 s); the chain now
+reads through it and keeps the assignments with the command. SPEC-0006
+AC291. Test: `substitutions_git_paths_and_env_chains_grow_linearly`.

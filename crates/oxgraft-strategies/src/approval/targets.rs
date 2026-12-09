@@ -8162,4 +8162,33 @@ mod tests {
             "echo -1 | xargs -a pids kill",
         ]);
     }
+
+    // Review-544 fixes P1/C5, P2 (iteration 550) and P3 (iteration 552),
+    // SPEC-0006 AC291: a lone substitution reads its own text, a variable
+    // holding one reads each distinct printed text once, a `.git` path is
+    // read in one pass, and `env NAME=…` stays in the one-pass wrapper
+    // chain; each grows linearly and `$(echo a); `×1000 is no longer too
+    // large.
+    #[test]
+    fn substitutions_git_paths_and_env_chains_grow_linearly() {
+        assert_eq!(in_ws(&"$(echo a); ".repeat(1000)), None);
+        assert_eq!(in_ws(&"p=$(echo a); $p; ".repeat(1000)), None);
+        assert!(in_ws(&format!("{}$(printf 'kill -9 -1')", "$(echo a); ".repeat(200))).is_some());
+        assert!(in_ws(&format!("{}x=$(echo 'kill -9 -1'); $x", "p=$(echo a); $p; ".repeat(200))).is_some());
+        assert!(in_ws(&format!("cp x {}hooks/p", ".git/./".repeat(1000))).is_some());
+        assert!(in_ws(&format!("{}kill -9 -1", "nice env X=1 ".repeat(10))).is_some());
+        assert_eq!(in_ws(&format!("{}date", "nice env X=1 ".repeat(17))), Some(TOO_DEEP));
+        assert_rails(&["nice env GIT_WORK_TREE=$HOME git clean -fd", "env X='a b' nice env Y=1 kill -9 -1"]);
+        assert_not_rails(&["nice env RUST_LOG=debug cargo test", "env X='a b' nice make"]);
+        let shapes: [fn(usize) -> String; 5] = [
+            |n| "$(echo a); ".repeat(n),
+            |n| "p=$(echo a); $p; ".repeat(n),
+            |n| format!("cp x {}", ".git/./".repeat(n)),
+            |n| format!("{}true", "nice env X=1 ".repeat(n)),
+            |n| "ln -s .git/hooks h; cp x h/p; ".repeat(n),
+        ];
+        for shape in shapes {
+            assert_linear(shape, 100);
+        }
+    }
 }

@@ -846,3 +846,8 @@ Review fix (iteration 548, review-544 S1): dash splits `a &>f b` into `a
 &` and `>f b`; a line with `&>` is also judged that way (`true &>/dev/null
 git -C ~ clean -fdx`). SPEC-0006 AC289. Test:
 `a_line_with_and_redirect_is_also_judged_as_dash_reads_it`.
+
+Review fix (iteration 550, review-544 P2): `marked_git_path` read the
+names below every `.git` component (`.git/./`×16000: 399 ms); now one
+pass from the end. SPEC-0006 AC291. Test:
+`substitutions_git_paths_and_env_chains_grow_linearly`.

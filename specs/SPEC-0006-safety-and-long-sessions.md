@@ -1705,3 +1705,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `$(which python3) -m venv .venv` and `"$(command -v node)" server.js`
   stay allowed, `$(which kill) -9 -1` asks. `xargs -a FILE kill` and
   `xargs --arg-file=FILE kill` read FILE like `xargs kill < FILE` (AC279).
+- **AC291** (GRAFT-0195, GRAFT-0190, review-544 fixes P1/C5, P2 and P3,
+  iterations 550 and 552) These grow linearly with the line: a lone
+  substitution reads its own text, not every substitution on the line
+  (`$(echo a); `×1000 is allowed, not too large); a variable that holds a
+  substitution's output reads each distinct printed text once per line
+  (`p=$(echo a); $p; `×n); a `.git` path is read in one pass
+  (`.git/./`×n); and `env NAME=…` stays in AC283's one-pass chain, its
+  assignments kept with the command (`nice env X=1 `×n, each wrapper
+  still counted against AC274's limit).
