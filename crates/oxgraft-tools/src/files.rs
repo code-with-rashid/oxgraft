@@ -360,7 +360,15 @@ impl Tool for Edit {
                 0 => whitespace_tolerant_replace(&base, &old, &new).ok_or_else(|| {
                     (ToolErrorKind::NoMatch, format!("`old_string` not found: {:?}", truncate(&old, 200)))
                 }),
-                1 => Ok(base.replacen(old.as_str(), &new, 1)),
+                // Overlapping repeats (`aa` in `aaa`) are ambiguous too, as in `edits`.
+                1 if all || !base.find(old.as_str()).is_some_and(|s| repeats_from(&base, s, &old)) => {
+                    Ok(base.replacen(old.as_str(), &new, 1))
+                }
+                1 => Err((
+                    ToolErrorKind::AmbiguousMatch,
+                    "`old_string` matches more than once (the matches overlap); add context to make it unique"
+                        .to_string(),
+                )),
                 _ if all => Ok(base.replace(old.as_str(), &new)),
                 n => Err((
                     ToolErrorKind::AmbiguousMatch,
@@ -549,6 +557,13 @@ fn whitespace_tolerant_replace(base: &str, old: &str, new: &str) -> Option<Strin
     Some(out)
 }
 
+/// Whether `old`, found at `start`, occurs again from the next character on, so
+/// overlapping repeats (`aa` in `aaa`) count as ambiguous (SPEC-0002 AC92).
+fn repeats_from(base: &str, start: usize, old: &str) -> bool {
+    let next = start + base[start..].chars().next().map_or(1, char::len_utf8);
+    base[next..].contains(old)
+}
+
 /// Apply `[{old_string, new_string}, ...]` to `base`: every `old_string` must occur
 /// exactly once in the original text and the matches must not overlap.
 fn apply_batch(base: &str, edits: &Value) -> Result<String, (ToolErrorKind, String)> {
@@ -569,9 +584,7 @@ fn apply_batch(base: &str, edits: &Value) -> Result<String, (ToolErrorKind, Stri
         let Some(start) = base.find(old.as_str()) else {
             return Err((NoMatch, format!("edit {n}: `old_string` not found: {:?}", truncate(&old, 200))));
         };
-        // Look again from the next character, so overlapping repeats (`aa` in `aaa`) count.
-        let next = start + base[start..].chars().next().map_or(1, char::len_utf8);
-        if base[next..].contains(old.as_str()) {
+        if repeats_from(base, start, &old) {
             return Err((
                 AmbiguousMatch,
                 format!("edit {n}: `old_string` matches more than once; add context to make it unique"),
@@ -687,6 +700,25 @@ mod tests {
         std::os::unix::fs::symlink("loop2", f.dir.join("loop1")).unwrap();
         std::os::unix::fs::symlink("loop1", f.dir.join("loop2")).unwrap();
         assert!(f.run(&Write, json!({"path": "loop1", "content": "x"})).is_error);
+    }
+
+    // SPEC-0002 AC92: the single-edit path counts overlapping repeats as
+    // ambiguous, like the batched path.
+    #[test]
+    fn legacy_overlapping_match_is_ambiguous() {
+        let f = Fixture::new("overlap");
+        f.file("b.txt", "aaa\n");
+        let out = f.run(&Edit, json!({"path": "b.txt", "old_string": "aa", "new_string": "x"}));
+        assert!(out.is_error, "legacy edit replaced an ambiguous overlapping match: {:?}", f.read("b.txt"));
+        assert_eq!(f.read("b.txt"), "aaa\n");
+        // replace_all keeps its non-overlapping meaning.
+        let all = f.run(&Edit, json!({"path": "b.txt", "old_string": "aa", "new_string": "x", "replace_all": true}));
+        assert!(!all.is_error, "{}", all.content);
+        assert_eq!(f.read("b.txt"), "xa\n");
+        // A unique match is still replaced.
+        f.file("c.txt", "abc\n");
+        assert!(!f.run(&Edit, json!({"path": "c.txt", "old_string": "b", "new_string": "x"})).is_error);
+        assert_eq!(f.read("c.txt"), "axc\n");
     }
 
     // SPEC-0002 AC1, AC5

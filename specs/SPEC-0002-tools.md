@@ -283,3 +283,7 @@ tools beat many overlapping ones) that is safe by default.
   nothing is created there; a dangling link to a path inside the workspace
   writes its target. A link loop is refused. `write` and `edit` also refuse
   to write when the resolved path has become a symbolic link (fail closed).
+- **AC92** (review fix, iteration 560) A single `old_string` edit counts
+  overlapping repeats as more than one match (`aa` in `aaa`) and fails as
+  ambiguous, as the `edits` batch does; `replace_all` keeps replacing
+  non-overlapping matches.
