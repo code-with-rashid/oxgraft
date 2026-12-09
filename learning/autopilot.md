@@ -137,6 +137,9 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review 440–461 findings with coarse rules: uncertain IFS, aliases, functions forwarding to kill, NOT_RUNNERS that run commands, same-line symlinks, `mv`/`rsync --delete` (462+)
 - [x] Review 460–491 (report review-473: 3 serious incl. one ask→allow regression from fix 462, 7 correctness, 4 minor); 473 fixed the CI timing failure
 - [x] Fix review-473 findings: rails (474–485), GRAFT-0203 eager decision (486–487)
+- [x] Triage discovery candidates: added command-code and fuxi (32 harnesses), 17 ignored with reasons (492–495)
+  - [ ] (496) GRAFT-0204 repair common tool-argument slips before validation and tell the model (opt-in trial)
+  - [ ] (497) GRAFT-0205 per-session scratchpad outside the workspace (opt-in trial, fail closed)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
@@ -410,5 +413,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 07:00: review-440 findings fixed with coarse fail-closed rules (462–472; M3 skipped); 120k fuzzed lines: 0 ask→allow, 0 panics.
 - 2026-12-09 07:10: macOS CI timing failure fixed (473, quadratic subscript scan); review of 460–491 found an IFS ask→allow regression (S1) and over-asking on `src/*`; fixes started.
 - 2026-12-09 07:35: review-473 fixed (474–483 rails, 486–487 GRAFT-0203); 53k-line re-fuzz: 0 panics, 1 intended ask→allow (bare `[$(` relaxation), 690 allow→ask mostly junk `IFS=,` lines.
+- 2026-12-09 07:45: discovery triage added Command Code and FuXi; GRAFT-0204/0205 proposed and queued (496–497).
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
