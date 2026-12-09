@@ -290,3 +290,13 @@ anywhere; literal programs and workspace lists stay allowed (SPEC-0006
 AC260). Corpus (54 140 commands): 0 rail-to-allowed, 27 allowed-to-rail
 (4 reproducers, the rest random fuzz with `xargs` before an expansion).
 Test: `programs_named_by_xargs_input_are_rails_where_the_line_reaches_out`.
+
+Review fix (iteration 520, gap noted by reviews 508 and 513): `$_` was read
+as an environment value and a history expansion lost its `!` with the
+pipeline negation, so `ls /bin/k*; $_ -9 -1` and `ls /bin/k*; !$ -9 -1`
+ran whatever the glob matched. Both are now words of an earlier command: as
+a command word (or a runner's program) on a line that names an outside
+path, a destructive verb or a signaller they are a rail (SPEC-0006 AC261).
+Corpus (54 140 commands, with 519): 0 rail-to-allowed, 172
+allowed-to-rail, all reproducers or random fuzz with a leading `!word`.
+Test: `earlier_words_as_a_command_word_are_rails_where_the_line_reaches_out`.

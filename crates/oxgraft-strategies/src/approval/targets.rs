@@ -615,10 +615,27 @@ fn bound_reference(v: &str, bound: &HashSet<String>) -> bool {
 /// Whether the word `w` only expands a variable the line never sets
 /// (`$EDITOR`, `"${PAGER}"`): its value comes from the environment, so it
 /// can't be text on the line that names a destructive verb (review fix 409).
+/// Not `$_`, which the shell sets to the previous command's last word
+/// (review fix 520).
 fn from_environment(w: &Word, vars: &Vars) -> bool {
     let v = w.0.as_str();
     let name = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')).or_else(|| v.strip_prefix('$'));
-    !v.contains(SUBST_MARK) && name.is_some_and(|n| is_name(n) && !vars.set.contains(n))
+    !v.contains(SUBST_MARK) && name.is_some_and(|n| is_name(n) && n != "_" && !vars.set.contains(n))
+}
+
+/// Whether the word `w` is a word of an earlier command: `$_` (the last
+/// argument of the previous one; `${_}`, `"$_"`, `$_/x`) or a bash history
+/// expansion (`!$`, `!!`, `!*`, `!-2`, `!:1`, `!ls`, `^a^b`). As a command
+/// word it may be any program an earlier command listed or globbed (review
+/// fix 520: `ls /bin/k*; $_ -9 -1`).
+fn recalls_earlier_words(w: &Word) -> bool {
+    let v = w.0.as_str();
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let last = v.strip_prefix("${_").or_else(|| v.strip_prefix("$_")).is_some_and(|r| !r.starts_with(ident));
+    let history =
+        v.len() > 1 && v.starts_with('!') && !v[1..].starts_with(|c: char| c.is_whitespace() || c == '=' || c == '(');
+    let quick = v.starts_with('^') && v[1..].contains('^');
+    last || history || quick
 }
 
 /// The names set anywhere on `command` that a loop, a function body or
@@ -1985,6 +2002,15 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             .checked_sub(1)
             .map(|j| parts[j])
             .filter(|prev| flat.get(offset(prev) + prev.len()..offset(part)).is_some_and(|s| s.trim() == "|"));
+        // `ls /bin/k*; !$ -9 -1`: a history expansion, not `!` negating a
+        // pipeline, is the command word (review fix 520).
+        if vars.reaches
+            && let Some(first) = raw_words(part.trim()).first()
+            && first.starts_with('!')
+            && recalls_earlier_words(&(first.to_string(), first.to_string()))
+        {
+            return Some(FROM_INPUT);
+        }
         let part = part.trim().trim_start_matches('!').trim();
         // Variables set earlier on the line stand for their values (review
         // fix 387); one that may hold more than one value is read with each
@@ -2164,6 +2190,11 @@ fn step(
     // line that names an outside path, a destructive verb or a signaller it
     // is a rail (review fix 519).
     if cx.fed && vars.reaches && args.first().is_some_and(|w| w.1.contains(ANY)) {
+        return Some(FROM_INPUT);
+    }
+    // `ls /bin/k*; $_ -9 -1`, `ls /bin/k*; !$ -9 -1`: a command word taken
+    // from an earlier command's words (review fix 520).
+    if vars.reaches && args.first().is_some_and(recalls_earlier_words) {
         return Some(FROM_INPUT);
     }
     if let Some(why) = judge(&args, *cx) {
@@ -2545,14 +2576,14 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         let start = verb + 2;
         args.get(start..)?.iter().position(|(v, _)| !v.starts_with('-')).map(|n| start + n)
     });
-    if let Some(at) = at.filter(|at| args[*at].1.contains(ANY)) {
+    if let Some(at) = at.filter(|at| args[*at].1.contains(ANY) || recalls_earlier_words(&args[*at])) {
         let word = &args[at];
         if vars.mentions && !from_environment(word, vars) && glob_programs(word).is_empty() {
             return Some(UNINSPECTABLE);
         }
         // `… | xargs -I{} uv run {} -9 -1`: the program from the input (review
-        // fix 519).
-        if cx.fed && vars.reaches && glob_programs(word).is_empty() {
+        // fix 519); `ls /bin/k*; uv run $_ -9 -1` (review fix 520).
+        if (cx.fed || recalls_earlier_words(word)) && vars.reaches && glob_programs(word).is_empty() {
             return Some(FROM_INPUT);
         }
         if !in_container && let Some(why) = judge(&args[at..], cx) {
@@ -5755,6 +5786,43 @@ mod tests {
             "ls /home/me/ws/bin | xargs -I{} {} --version",
             "git diff --name-only | xargs -I{} sh -c 'wc -l {}'",
             "find ~/notes -name '*.md' | xargs grep -l todo",
+        ]);
+    }
+
+    // Review fix 520, SPEC-0006 AC261: `$_` and history expansions are words
+    // of an earlier command; as a command word (or a runner's program) on a
+    // line that names an outside path, a destructive verb or a signaller
+    // they are a rail.
+    #[test]
+    fn earlier_words_as_a_command_word_are_rails_where_the_line_reaches_out() {
+        assert_eq!(in_ws("ls /bin/k*; $_ -9 -1"), Some(FROM_INPUT));
+        assert_eq!(in_ws("ls /bin/k*; !$ -9 -1"), Some(FROM_INPUT));
+        assert_rails(&[
+            "ls /bin/k* && \"$_\" -9 -1",
+            "ls /bin/k*; ${_} -9 -1",
+            "du -sh /bin/k*; \"$_\" -9 -1",
+            "ls /bin/k*; !! -9 -1",
+            "ls /bin/k*; !* -9 -1",
+            "ls /bin/k*; !-1 -9 -1",
+            "ls /bin/k*; !:1 -9 -1",
+            "echo /bin/k*; uv run $_ -9 -1",
+            "echo /bin/k*; uv run !$ -9 -1",
+            "echo /bin/k*; timeout 5 $_ -9 -1",
+            "echo /bin/k*; env !$ -9 -1",
+            "echo /bin/k*; sh -c '!$ -9 -1'",
+            "echo ~/x; ^x^y",
+            "echo 'rm -r ~'; $_",
+        ]);
+        assert_not_rails(&[
+            "mkdir -p build && cd $_",
+            "mkdir -p ~/x && cd $_ && ls",
+            "cp a.txt /tmp/b && cat $_",
+            "ls src; $_",
+            "touch x.sh; chmod +x $_; ./x.sh",
+            "! grep -q x /etc/hosts",
+            "if ! test -f ~/.x; then echo; fi",
+            "echo hi; !ls",
+            "git diff --quiet || echo changed",
         ]);
     }
 }
