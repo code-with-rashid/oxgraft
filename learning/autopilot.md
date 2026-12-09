@@ -128,6 +128,11 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (399) GRAFT-0195 risk rails ask before signalling processes beyond the command's own
 - [x] Review of iterations 387–399 (rails indirection fixes, kill rails, bounded skill discovery, incomplete grep)
 - [ ] Fix review 387–399 findings: exponential blowups and a panic in the rails, cd/variable tracking that ignores control flow, kill-rail false positives (400+)
+- [x] Discovery: first reviews of freehand (microsoft/FreeHand) and janus; 13 non-harnesses ignored; grafts started:
+  - [ ] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
+  - [ ] (415) GRAFT-0199 minimal-scaffolding eval profile (tool allowlist + system-prompt override)
+  - [ ] (416) GRAFT-0200 opt-in model fallback chain with rests
+  - [ ] GRAFT-0198 model-directed context pruning (needs an ADR and 0199's results first)
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
@@ -376,5 +381,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 03:10: reviewed codex rust-v0.175.0, claude-code v2.1.340, gemini-cli v0.73.0; proposals GRAFT-0194–0196, all started (397–399).
 - 2026-12-09 03:30: GRAFT-0194, 0195, 0196 merged as trials (default-on: skill discovery reads only small regular files; kill rails; incomplete grep / killed command flagged).
 - 2026-12-09 03:45: review of 387–399: 4 serious (exponential time on short brace/extglob/variable lines; a panic on `FOO=1 > out.txt` under an allow rule; `cd`/variable tracking ignores subshells, `||`, failed `cd`, `unset`), 4 correctness (`cargo test skill` asks; `-$PPID` missed; mktemp with suffix). CI flakes fixed (macOS hook-interrupt timing, Windows signal test). Fixes 400+ started (R44).
+- 2026-12-09 03:55: discovery: added freehand and janus (30 harnesses), proposals GRAFT-0197–0200; 0197, 0199, 0200 started.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
