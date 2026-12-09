@@ -1042,7 +1042,11 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.hooks = cfg.hooks.clone();
     config.subagent_types = agents::discover(&ws, cfg.trusted);
     config.secrets = secrets::source(&cfg.mcp_servers);
-    let (mut tools, skills) = oxgraft_tools::for_workspace(&ws);
+    let (mut tools, skills, skipped_skills) = oxgraft_tools::for_workspace(&ws);
+    // GRAFT-0194: name the skill files that were not loaded (pipes, oversized frontmatter, …).
+    for s in &skipped_skills {
+        eprintln!("oxgraft: warning: skill skipped: {}: {}", s.path.display(), s.reason);
+    }
     // GRAFT-0172: line-number edits need `read` to issue snapshot tags and
     // `edit` to know which lines the model was shown; the seam carries neither.
     if toolkit.edit_format.info().id == oxgraft_strategies::edit::hashline::ID {
@@ -2796,8 +2800,15 @@ fn doctor(common: &Common, live: bool) -> CliResult {
         "instructions",
         if instructions.is_empty() { "none (AGENTS.md recommended)".into() } else { instructions.join(", ") },
     );
-    let skills = oxgraft_tools::discover_skills(&ws);
+    let (skills, skipped) = oxgraft_tools::discover_skills_reporting(&ws);
     line(true, "skills", format!("{} found", skills.len()));
+    // GRAFT-0194: each skill file that was not loaded, with why.
+    for s in &skipped {
+        println!("warn {:<14} skipped {}: {}", "skills", s.path.display(), s.reason);
+    }
+    for (path, reason) in commands::skipped(&ws) {
+        println!("warn {:<14} skipped {}: {reason}", "commands", path.display());
+    }
     if let Some(cfg) = &cfg {
         line(
             true,
@@ -2820,6 +2831,9 @@ fn doctor(common: &Common, live: bool) -> CliResult {
             text.push_str(&format!(" ({in_repo} in this repo ignored: not trusted)"));
         }
         line(true, "agents", text);
+        for (path, reason) in agents::skipped(&ws, cfg.trusted) {
+            println!("warn {:<14} skipped {}: {reason}", "agents", path.display());
+        }
         match mode_rules(&cfg.approval_mode) {
             Ok(_) => line(true, "approvals", format!("mode `{}` (risky commands always ask)", cfg.approval_mode)),
             Err(e) => line(false, "approvals", e),

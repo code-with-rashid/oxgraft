@@ -518,6 +518,28 @@ fn doctor_reports_problems_and_readiness() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("FAIL approvals"));
 }
 
+// SPEC-0005 AC111, AC114 (GRAFT-0194): a pipe named SKILL.md in a cloned repo
+// neither hangs `doctor` nor a session's start, and both name it.
+#[cfg(unix)]
+#[test]
+fn a_pipe_skill_does_not_hang_doctor_or_a_session() {
+    let ws = Ws::new("fifo-skill");
+    std::fs::create_dir_all(ws.0.join(".agents/skills/x")).unwrap();
+    std::fs::create_dir_all(ws.0.join(".agents/skills/ok")).unwrap();
+    std::fs::write(ws.0.join(".agents/skills/ok/SKILL.md"), "---\nname: ok\ndescription: fine\n---\n").unwrap();
+    assert!(Command::new("mkfifo").arg(ws.0.join(".agents/skills/x/SKILL.md")).status().unwrap().success());
+    let model = ws.script(json!([]));
+    let out = ws.oxgraft(&["doctor", "--model", &model]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("ok   skills"), "{text}");
+    assert!(text.contains("x/SKILL.md: not a regular file"), "{text}");
+    let model = ws.script(json!([{"text": "hi"}]));
+    let out = ws.oxgraft(&["run", "--model", &model, "-q", "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning: skill skipped:") && err.contains("not a regular file"), "{err}");
+}
+
 #[test]
 fn init_writes_agents_md_through_the_loop() {
     let ws = Ws::new("init");

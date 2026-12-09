@@ -403,6 +403,96 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|b| *b == 0)
 }
 
+/// Why [`read_regular`] or [`read_regular_prefix`] returned no text (GRAFT-0194).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadSkip {
+    /// No such file (or a parent is not a directory): usually nothing to report.
+    Missing,
+    /// A pipe, socket or device, or a link to one; never opened for reading.
+    NotRegular,
+    /// The file is `size` bytes, over the `cap` for this read.
+    TooLarge { size: u64, cap: u64 },
+    /// Any other error, including text that is not valid UTF-8.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for ReadSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(f, "no such file"),
+            Self::NotRegular => write!(f, "not a regular file (a pipe, socket or device)"),
+            Self::TooLarge { size, cap } => write!(f, "{size} bytes, over the {} KiB limit", cap / 1024),
+            Self::Unreadable(e) => write!(f, "unreadable: {e}"),
+        }
+    }
+}
+
+/// Open `path` for reading only if it is a regular file, without ever blocking on
+/// a named pipe or device (GRAFT-0194): its type is checked before opening (through
+/// links), it is opened non-blocking on Unix, and the open handle is checked again
+/// in case the path was swapped in between.
+fn open_regular(path: &Path) -> Result<(std::fs::File, u64), ReadSkip> {
+    let gone = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => ReadSkip::Missing,
+        _ => ReadSkip::Unreadable(e.to_string()),
+    };
+    if !std::fs::metadata(path).map_err(gone)?.is_file() {
+        return Err(ReadSkip::NotRegular);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = options.open(path).map_err(gone)?;
+    let meta = file.metadata().map_err(|e| ReadSkip::Unreadable(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ReadSkip::NotRegular);
+    }
+    Ok((file, meta.len()))
+}
+
+/// The first `cap` bytes of a regular file as UTF-8, and whether the file has more
+/// (GRAFT-0194). A character cut at the cap is dropped; invalid UTF-8 before it is
+/// an error.
+pub fn read_regular_prefix(path: &Path, cap: u64) -> Result<(String, bool), ReadSkip> {
+    let (file, _) = open_regular(path)?;
+    read_prefix(file, cap)
+}
+
+/// A whole regular file of at most `cap` bytes as UTF-8 (GRAFT-0194).
+pub fn read_regular(path: &Path, cap: u64) -> Result<String, ReadSkip> {
+    let (file, size) = open_regular(path)?;
+    if size > cap {
+        return Err(ReadSkip::TooLarge { size, cap });
+    }
+    match read_prefix(file, cap)? {
+        (text, false) => Ok(text),
+        // It grew after it was opened.
+        (_, true) => Err(ReadSkip::TooLarge { size: cap + 1, cap }),
+    }
+}
+
+fn read_prefix(file: std::fs::File, cap: u64) -> Result<(String, bool), ReadSkip> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| ReadSkip::Unreadable(e.to_string()))?;
+    let more = bytes.len() as u64 > cap;
+    bytes.truncate(usize::try_from(cap).unwrap_or(usize::MAX));
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok((text, more)),
+        Err(e) if more && e.utf8_error().error_len().is_none() => {
+            let valid = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(valid);
+            Ok((String::from_utf8(bytes).unwrap_or_default(), more))
+        }
+        Err(_) => Err(ReadSkip::Unreadable("not valid UTF-8".into())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

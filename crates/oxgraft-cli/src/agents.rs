@@ -10,13 +10,24 @@ use std::path::{Path, PathBuf};
 
 use oxgraft_core::SubagentType;
 
-use crate::commands::{body, front_matter_field, home};
+use crate::commands::{body, front_matter_field, home, read_file};
 
 const DIRS: &[&str] = &[".agents/agents", ".claude/agents"];
 const READ_ONLY: &[&str] = &["read", "ls", "glob", "grep", "map", "skill"];
 const MAX_INSTRUCTIONS: usize = 8_000;
 
 pub fn discover(workspace: &Path, trusted: bool) -> Vec<SubagentType> {
+    scan(workspace, trusted).0
+}
+
+/// Agent files not loaded because they are not regular files, are too large or
+/// can't be read (GRAFT-0194), for `doctor`.
+pub fn skipped(workspace: &Path, trusted: bool) -> Vec<(PathBuf, String)> {
+    scan(workspace, trusted).1
+}
+
+fn scan(workspace: &Path, trusted: bool) -> (Vec<SubagentType>, Vec<(PathBuf, String)>) {
+    let mut skipped = Vec::new();
     let mut roots: Vec<PathBuf> = home().filter(|h| h != workspace).into_iter().collect();
     if trusted {
         roots.push(workspace.to_path_buf());
@@ -30,10 +41,11 @@ pub fn discover(workspace: &Path, trusted: bool) -> Vec<SubagentType> {
                 entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md")).collect();
             paths.sort();
             for path in paths {
-                if !path.canonicalize().is_ok_and(|real| real.starts_with(&base) && real.is_file()) {
+                // Not `is_file()`: a pipe or device is skipped by `read_file`, which names it (GRAFT-0194).
+                if !path.canonicalize().is_ok_and(|real| real.starts_with(&base) && !real.is_dir()) {
                     continue;
                 }
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let Some(text) = read_file(&path, &mut skipped) else { continue };
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
                 let name = front_matter_field(&text, "name").unwrap_or(stem);
                 let valid = !name.is_empty()
@@ -62,7 +74,7 @@ pub fn discover(workspace: &Path, trusted: bool) -> Vec<SubagentType> {
             }
         }
     }
-    found
+    (found, skipped)
 }
 
 /// Agent files in the workspace itself (loaded or not), for `doctor`.

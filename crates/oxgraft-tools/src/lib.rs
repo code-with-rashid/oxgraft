@@ -18,7 +18,10 @@ mod web;
 use oxgraft_seams::Tool;
 
 pub use bash::{Bash, ShellKind, shell_kind, shell_program};
-pub use extra::{Skill, SkillInfo, Todo, discover_skills, skill_dirs, skills_prompt};
+pub use extra::{
+    SKILL_FILE_CAP, SKILL_FRONTMATTER_CAP, Skill, SkillInfo, SkippedSkill, Todo, discover_skills,
+    discover_skills_reporting, skill_dirs, skills_prompt,
+};
 pub use files::{Edit, Ls, Read, Write};
 pub use repomap::RepoMap;
 pub use search::{Glob, Grep};
@@ -61,15 +64,16 @@ pub fn use_grep_symbols(tools: &mut [Box<dyn Tool>], edit_format: &dyn oxgraft_s
 }
 
 /// Built-in tools plus the `skill` tool when skills are installed, and the
-/// system-prompt section that advertises them.
-pub fn for_workspace(workspace: &std::path::Path) -> (Vec<Box<dyn Tool>>, Option<String>) {
+/// system-prompt section that advertises them, and the skill files skipped as
+/// unsafe or unreadable (GRAFT-0194), for a warning.
+pub fn for_workspace(workspace: &std::path::Path) -> (Vec<Box<dyn Tool>>, Option<String>, Vec<SkippedSkill>) {
     let mut tools = builtin();
-    let skills = discover_skills(workspace);
+    let (skills, skipped) = discover_skills_reporting(workspace);
     let prompt = skills_prompt(&skills);
     if !skills.is_empty() {
         tools.push(Box::new(Skill { skills }));
     }
-    (tools, prompt)
+    (tools, prompt, skipped)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 id: SPEC-0005
 title: Extensions - skills, hooks, MCP
 status: implemented
-grafts: [GRAFT-0017, GRAFT-0018, GRAFT-0019, GRAFT-0022, GRAFT-0043, GRAFT-0051, GRAFT-0062, GRAFT-0072, GRAFT-0079, GRAFT-0081, GRAFT-0093, GRAFT-0098, GRAFT-0170]
+grafts: [GRAFT-0017, GRAFT-0018, GRAFT-0019, GRAFT-0022, GRAFT-0043, GRAFT-0051, GRAFT-0062, GRAFT-0072, GRAFT-0079, GRAFT-0081, GRAFT-0093, GRAFT-0098, GRAFT-0170, GRAFT-0194]
 ---
 
 # SPEC-0005: Extensions
@@ -217,3 +217,20 @@ scripts) without letting a cloned repository run code unasked.
   loop) ends when that program does, not at its timeout. Where `/bin/sh`
   doesn't exist (Termux), hooks still run, without a sentinel (SPEC-0003
   AC110), so a `pre_tool` hook doesn't block every call there.
+- **AC111** (GRAFT-0194) Skill discovery opens a `SKILL.md` only if it is a
+  regular file (through links), opens it non-blocking on Unix and checks the
+  open handle again, so a named pipe, socket or device at `SKILL.md`, or a
+  link to one, is skipped without blocking `doctor` or a session's start; the
+  other skills still load, in the same order.
+- **AC112** (GRAFT-0194) Discovery reads at most the first 64 KiB of a
+  `SKILL.md`; a file whose frontmatter does not end within them is skipped.
+  The `skill` tool loads a `SKILL.md` of at most 1 MiB that is still a
+  regular file, and otherwise fails naming why.
+- **AC113** (GRAFT-0194) Custom command and named-agent files are read only
+  if they are regular files of at most 1 MiB, the same way; others are
+  skipped.
+- **AC114** (GRAFT-0194) Each file skipped under AC111-AC113 is named with
+  its reason (folders without a `SKILL.md` and files without frontmatter are
+  not skills and are not named): `oxgraft doctor` prints a `warn` line
+  `skipped <path>: <reason>` under `skills`, `commands` or `agents`, and a
+  session prints `oxgraft: warning: skill skipped: <path>: <reason>` at start.

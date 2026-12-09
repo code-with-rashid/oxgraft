@@ -2,7 +2,7 @@
 id: GRAFT-0194
 title: Skill discovery reads only small regular files and names what it skipped
 kind: adopt
-status: proposed
+status: trial
 seam: extension
 donor: claude-code
 donor_version: "v2.1.340"
@@ -63,6 +63,32 @@ entries alongside `SkillInfo` so `doctor` (and a startup warning) can name them;
 reuse `special_file` from `files.rs` where possible. Consider applying the same
 size bound to `agents.rs` and `commands.rs`, which already require regular
 files but read them whole.
+
+Done (iteration 397, SPEC-0005 AC111-AC114):
+
+- `oxgraft_tools::util::{read_regular, read_regular_prefix}` with a typed
+  `ReadSkip` (missing, not regular, too large, unreadable/non-UTF-8): the
+  path's type is checked through links before opening, the file is opened with
+  `O_NONBLOCK` on Unix (rustix `OFlags`), and the open handle is checked again,
+  so a path swapped for a pipe between check and open still can't block.
+  Reads go through `take(cap + 1)`.
+- `discover_skills_reporting` (`extra.rs`) reads at most 64 KiB of each
+  `SKILL.md` and returns `SkippedSkill { path, reason }` for pipes/devices,
+  links to them, unreadable files and frontmatter not closed within 64 KiB;
+  `discover_skills` keeps its signature. The `skill` tool reads at most 1 MiB
+  (`SKILL_FILE_CAP`) and re-checks the file type.
+- `commands.rs`/`agents.rs` (CLI) read through the same helper with a 1 MiB
+  cap; their containment check no longer requires `is_file()` up front, so a
+  pipe reaches the helper and is named instead of being dropped silently.
+- `oxgraft doctor` prints `warn skills|commands|agents  skipped <path>:
+  <reason>`; a session start prints `oxgraft: warning: skill skipped: …`.
+  `for_workspace` now also returns the skipped skills.
+- Tests: `a_pipe_named_skill_md_is_skipped_without_blocking` (FIFO and a link
+  to it; discovery on a thread with a 20 s timeout so a regression fails
+  instead of hanging), `oversized_frontmatter_and_bodies_are_skipped_and_named`,
+  `pipes_and_huge_command_and_agent_files_are_skipped_and_named` (CLI), and the
+  e2e `a_pipe_skill_does_not_hang_doctor_or_a_session` (the observation's
+  repro).
 
 ## Evaluation
 
