@@ -1672,6 +1672,15 @@ impl<'a> Agent<'a> {
                     });
                     if self.compact(session, task, &system, &specs, &mut usage, emit, depth, "overflow") {
                         stale.forget();
+                        // Review fix 384: the wrap-up estimate is the compacted request's.
+                        last_context = crate::wrap_up::after_compaction(
+                            last_context,
+                            &system,
+                            &request.tools,
+                            &session.messages,
+                            &session.elided_outputs,
+                        );
+                        sent = session.messages.len();
                         continue;
                     }
                     let reason = format!("{e} (and compacting the context failed)");
@@ -2203,6 +2212,15 @@ impl<'a> Agent<'a> {
                 // row, would cost a model call every turn for nothing.
                 if self.compact(session, task, &system, &specs, &mut usage, emit, depth, "threshold") {
                     stale.forget();
+                    // Review fix 384: the wrap-up estimate is the compacted request's.
+                    last_context = crate::wrap_up::after_compaction(
+                        last_context,
+                        &system,
+                        &request.tools,
+                        &session.messages,
+                        &session.elided_outputs,
+                    );
+                    sent = session.messages.len();
                     failed_compactions = 0;
                     back_to_back = if last_compaction == Some(turn - 1) { back_to_back + 1 } else { 0 };
                     last_compaction = Some(turn);

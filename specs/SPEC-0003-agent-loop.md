@@ -493,3 +493,12 @@ trips. Every step is an event on the protocol stream.
   errors, refusals, denied approvals, loop-guard blocks) and `bash_output` and
   `todo` results neither count nor reset. Each run, a subagent's included, has
   its own count; a new user message starts over.
+- **AC135** (review fix 384, amends AC127) After a compaction during the
+  run (at the threshold, or on a context overflow), the next request is
+  estimated afresh from the compacted request (system prompt, tool
+  definitions and the new history, as the context estimates count them), not
+  as the last request's context from before the compaction, so a stale,
+  larger estimate neither stops the run on the budget nor holds back turns.
+- **AC136** (review fix 384, amends AC122) Likewise a limit reached right
+  after a compaction gets the wrap-up when the compacted request fits in
+  the budget, even if the request before the compaction would not have.

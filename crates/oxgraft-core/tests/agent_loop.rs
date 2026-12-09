@@ -4648,3 +4648,82 @@ fn stale_results_warn_then_stop_varied_calls() {
     let (status, _, _) = run_with(&ws, script(vec![write]), |c| c.stale_results_stop = Some(3), None);
     assert_eq!(status, Status::Done);
 }
+
+// SPEC-0003 AC135 (review fix 384): after a compaction mid-run, the wrap-up
+// estimate is the compacted request's, not the last request's from before
+// it, so a stale, larger estimate doesn't stop the run on the budget.
+#[test]
+fn wrap_up_estimate_follows_a_compaction() {
+    let big = "a line of the generated file, long enough to count\n".repeat(2_000);
+    let mut turns = vec![json!({"tool_calls": [{"name": "write", "input": {"path": "big.txt", "content": big}}]})];
+    turns.push(writes(1)[0].clone());
+    turns.push(json!({"text": "SUMMARY: wrote big.txt and f0.txt"}));
+    turns.extend(writes(6).into_iter().skip(1));
+    let turns = serde_json::Value::Array(turns);
+    let off = |c: &mut AgentConfig| c.wrap_up_on_limit = false;
+    // A turn without the big file, to size the window: the request of turn 2
+    // carries the big file and the context is compacted after it.
+    let (small, _, _, _) = run_wrap_up_with(
+        "wrap-compact-small",
+        &|c| {
+            off(c);
+            c.max_turns = 1;
+        },
+        serde_json::Value::Array(writes(1)),
+        &|_| false,
+        None,
+        "add files",
+    );
+    let c0 = small.usage.input_tokens + small.usage.output_tokens;
+    let window = |c: &mut AgentConfig| c.context_window = Some(c0 * 3);
+    let (probe, events, session, _) = run_wrap_up_with(
+        "wrap-compact-probe",
+        &|c| {
+            off(c);
+            window(c);
+            c.max_turns = 2;
+        },
+        turns.clone(),
+        &|_| false,
+        None,
+        "add files",
+    );
+    assert_eq!(session.compactions, 1, "{events:?}");
+    let used = probe.usage.input_tokens + probe.usage.output_tokens;
+    let s = (big.len() / 4) as u64;
+    assert!(c0 * 4 < s, "the big file dwarfs a turn: {c0} vs {s}");
+    // Room for the next turn and a wrap-up of the compacted size, not of the
+    // size before the compaction.
+    let budget = used + s * 3 / 2;
+    let (on, events, session, _) = run_wrap_up_with(
+        "wrap-compact-on",
+        &|c| {
+            window(c);
+            c.max_session_tokens = Some(budget);
+        },
+        turns.clone(),
+        &|_| false,
+        Some(WRAP),
+        "add files",
+    );
+    assert_eq!(session.compactions, 1, "{events:?}");
+    assert!(on.turns > 2, "a stale estimate stopped the run after the compaction: {events:?}");
+
+    // SPEC-0003 AC136: a turn limit right after the compaction still gets the
+    // wrap-up its compacted size fits in, which the old estimate refused.
+    let (last, events, _, asked) = run_wrap_up_with(
+        "wrap-compact-last",
+        &|c| {
+            window(c);
+            c.max_turns = 2;
+            c.max_session_tokens = Some(used + s / 2);
+        },
+        turns,
+        &|_| false,
+        Some(WRAP),
+        "add files",
+    );
+    assert_eq!(last.status, Status::Stopped("reached max turns (2)".into()), "{events:?}");
+    assert_eq!(asked, 1, "{events:?}");
+    assert_eq!(last.final_text, WRAP);
+}

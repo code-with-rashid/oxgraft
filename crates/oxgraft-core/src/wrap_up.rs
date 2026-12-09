@@ -77,6 +77,26 @@ pub fn next_context(
     last_context.saturating_add(crate::context::view_tokens(since, elided) as u64)
 }
 
+/// The next request's estimated context right after a compaction replaced the
+/// history: the system prompt, the tool definitions and the new history, as
+/// the context estimates count them. The last request's size, from before the
+/// compaction, would overstate it and stop the run on the budget for nothing
+/// (review fix 384, SPEC-0003 AC135). 0 (no estimate yet) stays 0.
+pub fn after_compaction(
+    last_context: u64,
+    system: &str,
+    tools: &[oxgraft_seams::ToolSpec],
+    messages: &[oxgraft_seams::Message],
+    elided: &std::collections::BTreeSet<String>,
+) -> u64 {
+    if last_context == 0 {
+        return 0;
+    }
+    let est = crate::context::estimate_tokens;
+    let fixed = est(system) + est(&serde_json::to_string(tools).unwrap_or_default());
+    (fixed + crate::context::view_tokens(messages, elided)) as u64
+}
+
 /// The instruction sent as the last user message of the wrap-up request.
 pub fn message(reason: &str) -> String {
     format!(
@@ -90,6 +110,20 @@ pub fn message(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SPEC-0003 AC135 (review fix 384): after a compaction the estimate is the
+    // compacted request's, however large the last request was; none before
+    // the first request.
+    #[test]
+    fn after_compaction_counts_the_compacted_request() {
+        let elided = std::collections::BTreeSet::new();
+        let history = [oxgraft_seams::Message::user("x".repeat(400))];
+        let system = "s".repeat(40);
+        let fresh = after_compaction(1_000_000, &system, &[], &history, &elided);
+        assert!((100..200).contains(&fresh), "{fresh}");
+        assert_eq!(after_compaction(5, &system, &[], &history, &elided), fresh);
+        assert_eq!(after_compaction(0, &system, &[], &history, &elided), 0);
+    }
 
     // SPEC-0003 AC121, AC122 (GRAFT-0191): the wrap-up's estimate is the
     // checklist's (the last request) plus its instruction, and the reserve is

@@ -134,3 +134,18 @@ Tests: wrap_up `the_reserve_stops_only_when_the_wrap_up_then_fits`,
 `the_estimate_counts_tool_results_added_since_the_last_request`; agent_loop
 `wrap_up_reserve_never_stops_a_run_it_cannot_wrap_up`,
 `wrap_up_uses_the_raised_output_limit`.
+
+## Review fix (iteration 384)
+
+The review of 373–380 found the wrap-up estimate stale after a mid-run
+compaction: `last_context` kept the size of the last request from before
+it, and `sent` pointed past the shorter history, so the reserve could stop
+the run on the budget (or refuse the wrap-up) for a context that compaction
+had just shrunk. After a successful compaction (threshold or overflow) the
+loop now re-estimates the next request from the compacted one
+(`wrap_up::after_compaction`: system prompt, tool definitions and new
+history) and resets `sent` to the new history's length (SPEC-0003 AC135,
+AC136). It does not reset both to 0, as the review suggested: that would
+drop the wrap-up whenever a limit is hit right after a compaction.
+Test: agent_loop `wrap_up_estimate_follows_a_compaction`; wrap_up
+`after_compaction_counts_the_compacted_request`.
