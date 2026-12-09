@@ -1836,3 +1836,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   another time, is stale. Where that can't be told (macOS, Windows, a lock
   written without them) a live pid still holds the lock (fail closed), and
   the refusal names the file to delete if that process is gone.
+- **AC306** (review fix, iteration 594; GRAFT-0131, GRAFT-0138) A request
+  the provider rejected and Oxgraft sends again (after compacting on a
+  context overflow, or with the configured output limit after a raised one
+  was refused) is retried within the same turn: it doesn't use up one of
+  `max_turns`, so on the last turn the retry is still sent once, rather than
+  the run ending "reached max turns" after a paid summary request.

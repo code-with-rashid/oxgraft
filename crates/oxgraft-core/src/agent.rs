@@ -1758,7 +1758,12 @@ impl<'a> Agent<'a> {
         let wrap_up = self.config.wrap_up_on_limit && depth == 0;
         let run_started = std::time::Instant::now();
 
-        for turn in 1..=self.config.max_turns {
+        // A turn is a model reply received: a request retried after the provider
+        // rejected it (context overflow, a raised output limit) is sent again
+        // within the same turn, also on the last one (SPEC-0006 AC306).
+        let mut turn = 0;
+        while turn < self.config.max_turns {
+            turn += 1;
             let next_context = crate::wrap_up::next_context(
                 last_context,
                 &session.messages[sent.min(session.messages.len())..],
@@ -1928,6 +1933,7 @@ impl<'a> Agent<'a> {
                             "the raised output limit was rejected ({e}); retrying with max_tokens {max_tokens}"
                         ),
                     });
+                    turn -= 1;
                     continue;
                 }
                 // GRAFT-0131 (after pi, OpenCode, Qwen Code): the provider says the request
@@ -1950,6 +1956,7 @@ impl<'a> Agent<'a> {
                             &session.elided_outputs,
                         );
                         sent = session.messages.len();
+                        turn -= 1;
                         continue;
                     }
                     let reason = format!("{e} (and compacting the context failed)");
