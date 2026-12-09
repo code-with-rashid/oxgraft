@@ -128,11 +128,12 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (399) GRAFT-0195 risk rails ask before signalling processes beyond the command's own
 - [x] Review of iterations 387–399 (rails indirection fixes, kill rails, bounded skill discovery, incomplete grep)
 - [x] Fix review 387–399 findings: exponential blowups and a panic in the rails, cd/variable tracking that ignores control flow, kill-rail false positives (400+)
+- [ ] Review of iterations 400–416 (rails budget and control-flow fixes, turn meter, minimal profile, fallback chain)
 - [x] Discovery: first reviews of freehand (microsoft/FreeHand) and janus; 13 non-harnesses ignored; grafts started:
   - [x] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
   - [x] (415) GRAFT-0199 minimal-scaffolding eval profile (tool allowlist + system-prompt override)
   - [x] (416) GRAFT-0200 opt-in model fallback chain with rests
-  - [ ] GRAFT-0198 model-directed context pruning (needs an ADR and 0199's results first)
+  - [ ] GRAFT-0198 model-directed context pruning: write the ADR (proposed) now; implement after 0199 results
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
