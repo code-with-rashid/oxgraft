@@ -174,6 +174,16 @@ make the formatter/linter allowlist configurable or extend it? refuse or
 re-pin on an expansion over a hook file? warn about unknown programs outside
 strict mode? fail closed on mixed list/map `tools:` blocks? MCP and language-server
 `PATH` filtering and program lookup use the same link-aware rule (758).
+Hook pinning, design note (review-regress6, fixes 760–773 in flight): three
+reviews in a row found shell forms the hook scanner reported clean although
+they run a workspace file (unsplit `$CMD`, substitutions inside `${…}`, `${x:=…}`,
+aliases, bash arithmetic). Strict mode is moving to an allowlist: a hook runs
+only if every construct in it is modelled; anything else is refused. Static
+shell analysis can't be complete, so the stronger fix is still the maintainer
+question above: run hooks from the hashed bytes (private copy) and/or put hooks
+themselves in the sandbox. Question: which `/bin/sh` is the threat model? (macOS
+and Fedora are bash in POSIX mode, where aliases and arithmetic evaluation are
+live.)
 Review-regress5 fixes 750–757 (sandbox and text): with credential hiding on,
 Seatbelt also denies writes to `.env` names and hidden stores (so `mv .env x`
 and creating a `.env` fail; hard links made in the session are still not
