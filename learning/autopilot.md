@@ -163,7 +163,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-planted findings (577–584)
 - [x] Re-audit the planted-workspace fixes (report review-planted2: 1 high — filter driver names with `=` or non-UTF-8 escape the override —, 2 low — repo text printed raw in warnings and /help, FIFO session files and .gitignore hang; no regressions; patch tools only touch `path`)
 - [x] Fix review-planted2 findings (585–587)
-- [ ] `/commit` git calls bounded like checkpoints (FIFO .gitattributes) (588+)
+- [x] `/commit` git calls bounded like checkpoints (FIFO .gitattributes) (588)
 - [x] Docs accuracy pass: docs/ and README claims checked against current behaviour after iterations 535–587; fix the docs
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
@@ -467,3 +467,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 19:20: planted-workspace re-audit: fixes held, no regressions; 1 high (pre-existing filter-override bypass via `=` in driver names), 2 low. Fixing.
 - 2026-12-09 20:10: review-planted2 fixes (585–587): git driver overrides by raw bytes via GIT_CONFIG_COUNT (refuse when impossible), repository text escaped in all warnings/help/doctor, planted pipes no longer hang sessions, checkpoints or walks. Open: `/commit`'s `git add` on a FIFO .gitattributes.
 - 2026-12-09 20:40: docs accuracy pass: ~25 stale or missing claims fixed in safety, configuration, sessions, subagents, headless, how-it-works and usage; site builds (274 pages).
+- 2026-12-09 21:00: every git command in the user's repository bounded (5 min) and refused up front for a pipe `.gitattributes`/`.gitignore` up to the repo top (588).
