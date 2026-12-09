@@ -190,3 +190,12 @@ text at a restart, and at its own retries of a broken stream too (the same
 merge happened there without a chain). Streaming stays live with or without
 a chain (SPEC-0001 AC122). Tests: `a_restarted_answer_streams_afresh`,
 `a_cut_off_answer_is_not_merged_into_the_next_models`.
+
+## Review fix (iteration 433)
+
+Interactive chat passed the loop's events straight to the renderer, so the
+chain's switches were never shown there and their queue grew for the whole
+chat; `/model` silently replaced the chain with the plain model. Chat now
+sends events through the same queue as `oxgraft run`, and `/model` builds the
+chain again with the new model at its head (SPEC-0001 AC123). Test:
+`chat_shows_fallbacks_and_model_keeps_the_chain`.

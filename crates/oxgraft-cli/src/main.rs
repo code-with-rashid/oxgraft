@@ -910,6 +910,8 @@ struct Setup {
     /// `provider_fallback` events from the fallback chain (GRAFT-0200), sent
     /// ahead of the next event the loop emits.
     fallbacks: FallbackQueue,
+    /// `[provider] fallback`, so `/model` puts the new model at its head.
+    fallback: Vec<String>,
 }
 
 /// Events the provider chain reports from inside a request (GRAFT-0200).
@@ -917,6 +919,47 @@ struct Setup {
 struct FallbackQueue(std::sync::Arc<std::sync::Mutex<Vec<Event>>>);
 
 impl FallbackQueue {
+    /// `provider` (the model `model`) at the head of the `fallback` chain, its
+    /// switches queued here; `provider` itself with no chain (SPEC-0001 AC116).
+    fn wrap(
+        &self,
+        model: &oxgraft_providers::ModelRef,
+        provider: Box<dyn oxgraft_seams::Provider>,
+        fallback: &[String],
+        options: &oxgraft_providers::Options,
+        config: &AgentConfig,
+    ) -> Result<Box<dyn oxgraft_seams::Provider>, String> {
+        if fallback.is_empty() {
+            return Ok(provider);
+        }
+        let queue = self.clone();
+        let restart = config.stream_restart.clone();
+        let mut warnings = Vec::new();
+        let chain = oxgraft_providers::with_fallback(
+            model,
+            provider,
+            fallback,
+            options,
+            std::sync::Arc::new(move |n: &oxgraft_providers::fallback::Notice| {
+                // The next model's answer starts afresh (SPEC-0001 AC122).
+                restart.store(true, std::sync::atomic::Ordering::Relaxed);
+                queue.0.lock().unwrap_or_else(|e| e.into_inner()).push(Event::ProviderFallback {
+                    from: n.from.clone(),
+                    to: n.to.clone(),
+                    reason: n.reason.into(),
+                    rest_secs: n.rest_secs,
+                })
+            }),
+            config.cancel.clone(),
+            &mut warnings,
+        )
+        .map_err(|e| e.message)?;
+        for warning in warnings {
+            eprintln!("oxgraft: warning: {warning}");
+        }
+        Ok(chain)
+    }
+
     /// Pass `event` to `out`, preceded by any queued fallback events.
     fn emit(&self, event: &Event, out: &mut dyn FnMut(&Event)) {
         let queued = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1190,13 +1233,8 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     // GRAFT-0200: with `[provider] fallback`, the model is the head of a chain;
     // without it the provider is used as it is.
     let fallbacks = FallbackQueue::default();
-    let provider = if cfg.fallback.is_empty() {
-        provider
-    } else {
-        let queue = fallbacks.clone();
-        let restart = config.stream_restart.clone();
-        let mut warnings = Vec::new();
-        let chain = oxgraft_providers::with_fallback(
+    let provider = fallbacks
+        .wrap(
             &model_ref,
             provider,
             &cfg.fallback,
@@ -1205,28 +1243,13 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
                 no_thinking: !cfg.thinking,
                 workspace: Some(ws.clone()),
             },
-            std::sync::Arc::new(move |n: &oxgraft_providers::fallback::Notice| {
-                // The next model's answer starts afresh (SPEC-0001 AC122).
-                restart.store(true, std::sync::atomic::Ordering::Relaxed);
-                queue.0.lock().unwrap_or_else(|e| e.into_inner()).push(Event::ProviderFallback {
-                    from: n.from.clone(),
-                    to: n.to.clone(),
-                    reason: n.reason.into(),
-                    rest_secs: n.rest_secs,
-                })
-            }),
-            config.cancel.clone(),
-            &mut warnings,
+            &config,
         )
         .map_err(usage)?;
-        for warning in warnings {
-            eprintln!("oxgraft: warning: {warning}");
-        }
-        chain
-    };
     Ok(Setup {
         ws,
         fallbacks,
+        fallback: cfg.fallback.clone(),
         effort: cfg.effort.clone(),
         thinking: cfg.thinking,
         bell: cfg.bell,
@@ -2019,6 +2042,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
         }
     };
     let (effort, thinking, bell) = (s.effort.clone(), s.thinking, s.bell);
+    let fallbacks = s.fallbacks.clone();
     // The live "thinking" line (GRAFT-0180): decided once, from the terminal and config.
     let indicator_style = indicator::detect(s.thinking_indicator);
     let (context_window, context_window_default) = (s.context_window, s.context_window_default);
@@ -2236,17 +2260,16 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                     );
                     continue;
                 }
-                let built = oxgraft_providers::parse_model(wanted).and_then(|r| {
-                    oxgraft_providers::build(
-                        &r,
-                        &oxgraft_providers::Options {
-                            effort: effort.clone(),
-                            no_thinking: !thinking,
-                            workspace: Some(s.ws.clone()),
-                        },
-                    )
-                    .map(|p| (r, p))
-                });
+                let options = oxgraft_providers::Options {
+                    effort: effort.clone(),
+                    no_thinking: !thinking,
+                    workspace: Some(s.ws.clone()),
+                };
+                // GRAFT-0200: the new model heads the configured chain (SPEC-0001 AC123).
+                let built = oxgraft_providers::parse_model(wanted)
+                    .and_then(|r| oxgraft_providers::build(&r, &options).map(|p| (r, p)))
+                    .map_err(|e| e.message)
+                    .and_then(|(r, p)| fallbacks.wrap(&r, p, &s.fallback, &options, &agent.config).map(|p| (r, p)));
                 match built {
                     Ok((r, provider)) => {
                         // Thinking blocks are bound to the model that wrote them, and tool
@@ -2257,7 +2280,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                         });
                         if foreign {
                             let mut renderer = render::Human::default();
-                            agent.compact_session(&mut session, &mut |e: &Event| renderer.event(e));
+                            agent.compact_session(&mut session, &mut |e: &Event| {
+                                fallbacks.emit(e, &mut |e| renderer.event(e))
+                            });
                         }
                         // The agent borrows its provider for the whole chat; a switched-to
                         // provider lives until exit (a few bytes per switch).
@@ -2273,7 +2298,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                         session.model = current_spec.clone();
                         eprintln!("model: {} via {} (the edit format chosen at startup stays)", r.model, r.provider);
                     }
-                    Err(e) => eprintln!("cannot switch to `{wanted}`: {}", e.message),
+                    Err(e) => eprintln!("cannot switch to `{wanted}`: {e}"),
                 }
                 continue;
             }
@@ -2326,7 +2351,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
             }
             "/compact" => {
                 let mut renderer = render::Human::default();
-                if agent.compact_session(&mut session, &mut |e: &Event| renderer.event(e)) {
+                if agent.compact_session(&mut session, &mut |e: &Event| fallbacks.emit(e, &mut |e| renderer.event(e))) {
                     eprintln!("context compacted: {} messages summarised so far", session.archived_messages);
                 } else {
                     eprintln!("nothing to compact");
@@ -2392,7 +2417,8 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
             task.push_str(&format!("\n\n{}", mode_note(&mode)));
             mode_told = mode.clone();
         }
-        let outcome = agent.run(&mut session, &task, &mut |e: &Event| renderer.event(e));
+        // GRAFT-0200: the chain's switches are shown in chat too (SPEC-0001 AC123).
+        let outcome = agent.run(&mut session, &task, &mut |e: &Event| fallbacks.emit(e, &mut |e| renderer.event(e)));
         change_summary(&s.ws, &session, before);
         ring_if_long(started, bell);
         last = status_code(&outcome.status);

@@ -3253,6 +3253,23 @@ fn a_cut_off_answer_is_not_merged_into_the_next_models() {
     assert_eq!(after, "answer from b", "{ev:?}");
 }
 
+// GRAFT-0200 review fix, SPEC-0001 AC123: in chat each switch is shown, and
+// `/model` puts the new model at the head of the configured chain.
+#[test]
+fn chat_shows_fallbacks_and_model_keeps_the_chain() {
+    let ws = Ws::new("fallback-chat");
+    let a = named_script(&ws, "a.json", json!([{"error": "rate_limit", "retry_after_ms": 90_000}]));
+    let b = named_script(&ws, "b.json", json!([{"text": "answer from b"}]));
+    let c = named_script(&ws, "c.json", json!([{"error": "overloaded"}]));
+    user_config(&ws, &format!("[provider]\nfallback = [{b:?}]\n"));
+    let out = chat_with(&ws, &["--model", &a], &format!("hi\n/model {c}\nagain\n/exit\n"));
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout.matches("answer from b").count(), 2, "{stdout}\n{stderr}");
+    let notices: Vec<&str> = stderr.lines().filter(|l| l.contains("; continuing on")).collect();
+    assert_eq!(notices.len(), 2, "{stderr}");
+    assert!(notices[0].contains("(rate_limit)") && notices[1].contains("(overloaded)"), "{stderr}");
+}
+
 // GRAFT-0200 review fix, SPEC-0001 AC121: a 5xx on every model is retried on
 // the usual backoff (about a second), not stopped as a 5-minute server hint.
 #[test]

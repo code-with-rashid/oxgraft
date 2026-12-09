@@ -510,3 +510,8 @@ provider-neutral conversation model and a small `Provider` trait.
   (GRAFT-0145) still held of the failed attempt is dropped, never joined to
   the new answer's first `text_delta`. With no chain, streaming is as before
   apart from that dropped tail.
+- **AC123** (review fix 433) Chat shows each switch as `oxgraft run`
+  does (AC112), and its queue of switch notices never grows past the next
+  event. `/model` puts the new model at the head of the configured chain
+  (a fallback equal to it is left out with a warning, as in AC109); with no
+  chain configured, `/model` is as before.
