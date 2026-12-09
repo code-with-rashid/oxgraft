@@ -5667,6 +5667,66 @@ fn the_scratchpad_is_lazy_and_off_by_default() {
     ));
 }
 
+// SPEC-0006 AC247 (GRAFT-0205, review fix M2, iteration 503): the rails
+// learn the session's scratchpad when the run plans it, so deleting a file in
+// it asks nothing, while a delete elsewhere outside the workspace still does.
+#[test]
+fn deletes_in_the_scratchpad_are_no_rail() {
+    let ws = Ws::new("scratch-rails");
+    // Not under the temp dir, whose paths the rails treat more leniently:
+    // where a real data dir lies (`~/.local/share`).
+    let data = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("scratch-rails-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let data = Ws(data.canonicalize().unwrap());
+    std::fs::write(data.0.join("keep.txt"), "x").unwrap();
+    let keep = data.0.join("keep.txt");
+    let extra = oxgraft_strategies::approval::ExtraRoots::default();
+    let profile = Profile::from_toml(
+        "name = \"test\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \"pinned_then_in_order\"\napproval = \"ordered_rules\"\nsandbox = \"none\"\n",
+    )
+    .unwrap();
+    let rules = vec![oxgraft_strategies::approval::Rule::new("bash", "*", oxgraft_seams::Decision::Allow)];
+    let available = Available {
+        edit_formats: oxgraft_strategies::edit_formats(),
+        contexts: oxgraft_strategies::contexts(),
+        approvals: vec![Box::new(
+            oxgraft_strategies::approval::OrderedRules::with_extra(rules)
+                .in_workspace(&ws.0)
+                .with_extra_roots(extra.clone()),
+        )],
+        sandboxes: oxgraft_strategies::sandboxes(),
+    };
+    let toolkit = Toolkit::assemble(profile, available).unwrap();
+    let mut session = Session::new("mock", "test", &ws.0);
+    let root = data.0.join("scratchpad");
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = root.canonicalize().unwrap().join(oxgraft_core::scratchpad::dir_name(&session.id, &ws.0).unwrap());
+    let d = oxgraft_core::scratchpad::shell_path(&dir);
+    let k = keep.display();
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "bash", "input": {"command": format!("printf 1 > {d}/a.py && rm {d}/a.py && echo gone")}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": format!("rm {k}")}}]},
+        {"text": "done"}
+    ]});
+    let provider = Mock::new(serde_json::from_value(script).unwrap());
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.scratchpad = Some(oxgraft_core::scratchpad::Settings { root });
+    let seen = extra.clone();
+    config.scratchpad_notify = Some(oxgraft_core::scratchpad::Notify(std::sync::Arc::new(move |dir| {
+        seen.set(&dir.into_iter().collect::<Vec<_>>());
+    })));
+    let approver = Fixed(Answer::No);
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut events = Vec::new();
+    agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    let results = tool_results(&events);
+    assert!(results[0].0 && results[0].1.contains("gone"), "{results:?}");
+    assert!(!dir.join("a.py").exists());
+    assert!(!results[1].0 && keep.exists(), "a delete outside both still asks: {results:?}");
+}
+
 // SPEC-0006 AC240 (GRAFT-0205): under the OS sandbox, commands may write the
 // scratchpad: it joins the sandbox's writable paths for the session.
 #[test]

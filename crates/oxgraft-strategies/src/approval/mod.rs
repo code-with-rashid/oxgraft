@@ -5,7 +5,7 @@ mod targets;
 mod wrappers;
 pub use inert::{InertReads, is_inert};
 pub use rails::{shell_risk, shell_risk_in};
-pub use targets::workspace_roots;
+pub use targets::{ExtraRoots, workspace_roots};
 pub use wrappers::{Unwrapped, split_quoted, unwrap};
 
 /// Wrappers nested this deep (`nice nice nice nice nice …`) are denied outright.
@@ -89,6 +89,8 @@ pub struct OrderedRules {
     /// The workspace root for the target rails ([`workspace_roots`]); empty
     /// when unknown, so an absolute path into it counts as outside.
     workspace: Vec<String>,
+    /// More roots learned later (the scratchpad: review fix M2).
+    extra: ExtraRoots,
 }
 
 static ORDERED_RULES: StrategyInfo = StrategyInfo {
@@ -106,7 +108,7 @@ static ORDERED_RULES: StrategyInfo = StrategyInfo {
 
 impl OrderedRules {
     pub fn new(rules: Vec<Rule>, fallback: Decision) -> Self {
-        Self { rules, fallback, workspace: Vec::new() }
+        Self { rules, fallback, workspace: Vec::new(), extra: ExtraRoots::default() }
     }
 
     /// The default rules followed by `extra` (e.g. from user config).
@@ -123,9 +125,16 @@ impl OrderedRules {
         self
     }
 
-    /// [`shell_risk_in`] with this policy's workspace root.
+    /// Also judge paths under the directories `extra` holds (now or once
+    /// set) like the workspace: review fix M2 (iteration 503).
+    pub fn with_extra_roots(mut self, extra: ExtraRoots) -> Self {
+        self.extra = extra;
+        self
+    }
+
+    /// [`shell_risk_in`] with this policy's workspace root and extra roots.
     pub fn shell_risk(&self, command: &str) -> Option<&'static str> {
-        shell_risk_in(command, &self.workspace)
+        shell_risk_in(command, &self.extra.with(&self.workspace))
     }
 
     fn decide_one(&self, tool: &str, resource: &str) -> (Decision, Option<&Rule>) {

@@ -1303,3 +1303,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   writable by group or others means no scratchpad (AC241's warning), and a
   scratchpad directory owned by another user is not used (AC241's `Not
   executed` for a call naming it), like one open to others.
+- **AC247** (GRAFT-0205, GRAFT-0042, review fix M2, iteration 503) The
+  risk rails judge an absolute path in the session's scratchpad like one in
+  the workspace (AC166's roots, learned when the run plans the scratchpad;
+  the policy, `--yes` and the terminal prompt alike): `rm <scratchpad>/a.py`
+  and `rm -r <scratchpad>/sub` ask nothing, while deletes elsewhere outside
+  the workspace (another session's scratchpad, `<scratchpad>/..`) are still
+  rails. This is the one change to approval that AC240's "no approval rule
+  changes" allows; approval rules themselves are unchanged.

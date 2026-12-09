@@ -160,3 +160,11 @@ Pending.
   the root not group- or world-writable. Test:
   `scratchpad::tests::refuses_unsafe_places` (owner change checked when the
   tests run as root).
+- M2 (iteration 503, SPEC-0006 AC247): every delete in the scratchpad hit
+  the "deletes files outside the workspace" rail, so tidying throwaway files
+  asked each time and headless runs refused it. Core now tells the binary
+  the planned scratchpad (`AgentConfig::scratchpad_notify`), which puts it in
+  a shared `approval::ExtraRoots` that the policy and both approvers add to
+  the workspace roots of `shell_risk_in`. Tests:
+  `deletes_in_the_scratchpad_are_no_rail` (core),
+  `extra_roots_learned_later_are_inside` (strategies).

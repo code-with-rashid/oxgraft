@@ -242,6 +242,10 @@ pub struct AgentConfig {
     /// writing subagents and listed after a compaction (GRAFT-0205, after
     /// Command Code; see `scratchpad`). `None`: off (the default; trial).
     pub scratchpad: Option<crate::scratchpad::Settings>,
+    /// Told the session's scratchpad each time a top-level run plans it
+    /// (`None`: it has none), so the binary's approval rails can judge paths
+    /// in it like the workspace (review fix M2, iteration 503).
+    pub scratchpad_notify: Option<crate::scratchpad::Notify>,
 }
 
 impl AgentConfig {
@@ -293,6 +297,7 @@ impl AgentConfig {
             base_prompt: None,
             argument_repair: false,
             scratchpad: None,
+            scratchpad_notify: None,
         }
     }
 
@@ -1300,18 +1305,22 @@ impl<'a> Agent<'a> {
     /// GRAFT-0205: plan the session's scratchpad at the start of a top-level
     /// run, or say why it runs without one (fail closed).
     fn plan_scratchpad(&self, session: &mut Session, emit: &mut dyn FnMut(&Event)) {
-        let Some(settings) = &self.config.scratchpad else { return };
-        if session.scratchpad.is_some() {
-            return;
+        if let Some(settings) = &self.config.scratchpad
+            && session.scratchpad.is_none()
+        {
+            let planned = if session.ephemeral {
+                Err("an ephemeral run writes nothing".to_string())
+            } else {
+                crate::scratchpad::plan(settings, &session.id, &self.config.workspace, self.toolkit.sandbox.as_ref())
+            };
+            match planned {
+                Ok(dir) => session.scratchpad = Some(dir),
+                Err(why) => emit(&Event::Warning { message: format!("no scratchpad in this session: {why}") }),
+            }
         }
-        let planned = if session.ephemeral {
-            Err("an ephemeral run writes nothing".to_string())
-        } else {
-            crate::scratchpad::plan(settings, &session.id, &self.config.workspace, self.toolkit.sandbox.as_ref())
-        };
-        match planned {
-            Ok(dir) => session.scratchpad = Some(dir),
-            Err(why) => emit(&Event::Warning { message: format!("no scratchpad in this session: {why}") }),
+        // Review fix M2 (iteration 503): the rails learn this session's.
+        if let Some(notify) = &self.config.scratchpad_notify {
+            (notify.0)(session.scratchpad.as_deref());
         }
     }
 

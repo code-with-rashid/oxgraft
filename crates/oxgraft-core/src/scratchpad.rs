@@ -52,6 +52,18 @@ impl Settings {
     }
 }
 
+/// A callback told the session's scratchpad, or `None`, whenever a
+/// top-level run plans it (review fix M2): the binary hands it to its
+/// approval rails, which core can't reach.
+#[derive(Clone)]
+pub struct Notify(pub std::sync::Arc<dyn Fn(Option<&Path>) + Send + Sync>);
+
+impl std::fmt::Debug for Notify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Notify")
+    }
+}
+
 /// FNV-1a: a stable hash (unlike `DefaultHasher`) for directory names.
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))

@@ -490,6 +490,14 @@ fn approvals_suggest(common: &Common, min: usize) -> CliResult {
     Ok(0)
 }
 
+/// The session's scratchpad (GRAFT-0205), which the rails judge like the
+/// workspace once core plans it (review fix M2, iteration 503): one per
+/// process, shared by the approval policies and the approvers.
+fn scratch_roots() -> &'static oxgraft_strategies::approval::ExtraRoots {
+    static ROOTS: std::sync::OnceLock<oxgraft_strategies::approval::ExtraRoots> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(Default::default)
+}
+
 /// `sandbox_network`: hosts sandboxed commands may reach through the egress
 /// proxy (GRAFT-0174); empty leaves every sandbox as it is. `ws`: the
 /// workspace shell commands run in, so the target rails read an absolute path
@@ -502,7 +510,7 @@ fn available_with(
     let ordered = |rules| {
         let policy = oxgraft_strategies::approval::OrderedRules::with_extra(rules);
         match ws {
-            Some(ws) => policy.in_workspace(ws),
+            Some(ws) => policy.in_workspace(ws).with_extra_roots(scratch_roots().clone()),
             None => policy,
         }
     };
@@ -1088,7 +1096,12 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.argument_repair = cfg.argument_repair;
     if cfg.scratchpad {
         match oxgraft_core::scratchpad::Settings::for_current_user() {
-            Some(settings) => config.scratchpad = Some(settings),
+            Some(settings) => {
+                config.scratchpad = Some(settings);
+                config.scratchpad_notify = Some(oxgraft_core::scratchpad::Notify(std::sync::Arc::new(|dir| {
+                    scratch_roots().set(&dir.into_iter().collect::<Vec<_>>());
+                })));
+            }
             // Fail closed: nowhere outside the workspace to put it.
             None => eprintln!("oxgraft: warning: scratchpad is off: no user data directory (set OXGRAFT_DATA_DIR)"),
         }
@@ -2496,7 +2509,7 @@ impl Approver for Unattended {
         }
         // `action.tool`, not the tool name: custom tools (GRAFT-0166) are judged as `bash`.
         let risk = if action.tool == "bash" {
-            oxgraft_strategies::approval::shell_risk_in(&action.resource, &self.workspace)
+            oxgraft_strategies::approval::shell_risk_in(&action.resource, &scratch_roots().with(&self.workspace))
         } else {
             None
         };
@@ -2636,7 +2649,7 @@ impl TerminalApprover {
         let risk = if tool == oxgraft_core::memory::TOOL {
             Some(oxgraft_core::memory::RISK)
         } else if action.tool == "bash" {
-            oxgraft_strategies::approval::shell_risk_in(&action.resource, &self.workspace)
+            oxgraft_strategies::approval::shell_risk_in(&action.resource, &scratch_roots().with(&self.workspace))
         } else {
             None
         };

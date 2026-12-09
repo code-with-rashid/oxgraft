@@ -1693,6 +1693,28 @@ fn reference(text: &str) -> Option<(&str, usize)> {
     ident(text).map(|n| (&text[..n], n))
 }
 
+/// Directories outside the workspace that the rails judge like it, learned
+/// after the policy is built and shared by every holder of a clone: the
+/// session's scratchpad (review fix M2, iteration 503), so `rm
+/// <scratchpad>/a.py` is no rail while deletes elsewhere still are.
+#[derive(Debug, Clone, Default)]
+pub struct ExtraRoots(std::sync::Arc<std::sync::RwLock<Vec<String>>>);
+
+impl ExtraRoots {
+    /// Judge paths under `dirs` (and nothing else extra) like the workspace.
+    /// A directory [`workspace_roots`] refuses (`/`, home) is left out.
+    pub fn set(&self, dirs: &[&std::path::Path]) {
+        let roots = dirs.iter().flat_map(|d| workspace_roots(d)).collect();
+        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = roots;
+    }
+
+    /// `roots` followed by these.
+    pub fn with(&self, roots: &[String]) -> Vec<String> {
+        let extra = self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        roots.iter().chain(extra.iter()).cloned().collect()
+    }
+}
+
 /// The workspace root `root` as the rails compare it with absolute paths
 /// (forward slashes, no trailing one, no `\\?\` prefix); empty for a root
 /// that is a file system root (`/`, `C:\`), which would make every path inside.
@@ -3938,6 +3960,40 @@ mod tests {
         assert!(
             shell_risk_in("rm -r C:/src/ws/target", &workspace_roots(std::path::Path::new("C:\\src\\ws"))).is_none()
         );
+    }
+
+    // Review fix M2 (iteration 503), SPEC-0006 AC247: the session's
+    // scratchpad, learned after the policy is built, is judged like the
+    // workspace: deletes inside it ask nothing, deletes elsewhere still do.
+    #[test]
+    fn extra_roots_learned_later_are_inside() {
+        use super::super::{OrderedRules, Rule};
+        use oxgraft_seams::{Action, ApprovalPolicy, Decision};
+        let act = |c: &str| Action { tool: "bash".into(), resource: c.into() };
+        let allow = vec![Rule::new("bash", "*", Decision::Allow)];
+        let extra = ExtraRoots::default();
+        let p = OrderedRules::with_extra(allow).in_workspace(std::path::Path::new("/abs/workspace"))
+            .with_extra_roots(extra.clone());
+        let inside = ["rm /data/scratchpad/s-1/a.py", "rm -r /data/scratchpad/s-1/sub", "rm -f /abs/workspace/x"];
+        assert!(p.needs_fresh_yes(&act(inside[0])).is_some(), "not known yet: outside");
+        extra.set(&[std::path::Path::new("/data/scratchpad/s-1")]);
+        for cmd in inside {
+            assert_eq!(p.decide(&act(cmd)), Decision::Allow, "{cmd}");
+            assert!(p.needs_fresh_yes(&act(cmd)).is_none(), "{cmd}");
+        }
+        for cmd in [
+            "rm -rf /data/scratchpad/s-1/..",
+            "rm -r /data/scratchpad/s-2/x",
+            "rm /data/scratchpad/s-10/a",
+            "rm -r /data/x",
+            "rm -rf ~/x",
+        ] {
+            assert!(p.needs_fresh_yes(&act(cmd)).is_some(), "{cmd} should still be a rail");
+        }
+        extra.set(&[]);
+        assert!(p.needs_fresh_yes(&act(inside[0])).is_some(), "forgotten again");
+        extra.set(&[std::path::Path::new("/")]);
+        assert!(p.needs_fresh_yes(&act("rm -r /etc/x")).is_some(), "`/` is never a root");
     }
 
     // Review fix 376, SPEC-0006 AC166: the policy built for a workspace uses
