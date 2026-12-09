@@ -273,14 +273,30 @@ fn sweep(root: &Path, keep: &Path, now: SystemTime) {
     }
 }
 
-/// Remove a session's scratchpad, if it has one (with the session).
-pub fn remove(settings: &Settings, session_id: &str, workspace: &Path) -> std::io::Result<()> {
-    let Some(name) = dir_name(session_id, workspace) else { return Ok(()) };
-    let dir = settings.root.join(name);
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => std::fs::remove_dir_all(&dir),
-        _ => Ok(()),
+/// Remove a session's scratchpads (with the session): every directory (never
+/// a link) under the root named `<session id>-<8 hex digits>`, whatever
+/// workspace hash it has, so one is found even after its workspace moved
+/// (review fix M3, iteration 504). Best effort: what could not be removed is
+/// returned, one line each, and the rest is still removed.
+pub fn remove(settings: &Settings, session_id: &str) -> Vec<String> {
+    if dir_name(session_id, Path::new("/")).is_none() {
+        return Vec::new();
     }
+    let Ok(entries) = std::fs::read_dir(&settings.root) else { return Vec::new() };
+    let mut problems = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let ours = is_scratchpad_name(name) && name.rsplit_once('-').is_some_and(|(id, _)| id == session_id);
+        let path = entry.path();
+        if ours
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            && let Err(e) = std::fs::remove_dir_all(&path)
+        {
+            problems.push(format!("could not remove the scratchpad {}: {e}", path.display()));
+        }
+    }
+    problems
 }
 
 fn size(bytes: u64) -> String {
@@ -556,9 +572,23 @@ mod tests {
         let dir = plan(&s, "20261209-101010-eeee", &t.ws(), &closed()).unwrap();
         ensure(&dir).unwrap();
         std::fs::write(dir.join("x.py"), "print(1)").unwrap();
-        remove(&s, "20261209-101010-eeee", &t.ws()).unwrap();
+        assert!(remove(&s, "20261209-101010-eeee").is_empty());
         assert!(!dir.exists());
-        remove(&s, "20261209-101010-eeee", &t.ws()).unwrap();
+        assert!(remove(&s, "20261209-101010-eeee").is_empty());
+        // SPEC-0003 AC168 (review fix M3, iteration 504): found by the session
+        // id even when the workspace moved (another hash); another session's,
+        // a link and an odd id are left alone.
+        for name in ["20261209-101010-ffff-0123abcd", "20261209-101010-ffff-89abcdef", "20261209-101010-ffffx-0123abcd"] {
+            std::fs::create_dir_all(root.join(name).join("sub")).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(t.ws(), root.join("20261209-101010-ffff-00000000")).unwrap();
+        assert!(remove(&s, "20261209-101010-ffff").is_empty());
+        assert!(!root.join("20261209-101010-ffff-0123abcd").exists());
+        assert!(!root.join("20261209-101010-ffff-89abcdef").exists());
+        assert!(root.join("20261209-101010-ffffx-0123abcd").exists(), "another session's");
+        assert!(t.ws().exists(), "a link is not followed");
+        assert!(remove(&s, "../x").is_empty() && remove(&s, "").is_empty());
     }
 
     #[test]

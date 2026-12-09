@@ -272,7 +272,21 @@ impl Session {
     /// workspace (GRAFT-0074). Files that aren't sessions are left alone. Returns
     /// the ids removed (or that would be, with `dry_run`).
     pub fn prune(workspace: &Path, keep: usize, dry_run: bool) -> std::io::Result<Vec<String>> {
+        let scratch = crate::scratchpad::Settings::for_current_user();
+        Self::prune_in(workspace, keep, dry_run, scratch.as_ref()).map(|(ids, _)| ids)
+    }
+
+    /// [`Self::prune`], with the scratchpads under `scratch` (GRAFT-0205)
+    /// removed too, best effort: the second list says what could not be
+    /// removed, and pruning goes on (review fix M3, iteration 504).
+    pub fn prune_in(
+        workspace: &Path,
+        keep: usize,
+        dry_run: bool,
+        scratch: Option<&crate::scratchpad::Settings>,
+    ) -> std::io::Result<(Vec<String>, Vec<String>)> {
         let dir = Self::dir(workspace);
+        let mut problems = Vec::new();
         let old: Vec<String> = by_recency(&dir)
             .into_iter()
             .skip(keep)
@@ -289,8 +303,8 @@ impl Session {
                     std::fs::remove_file(archive)?;
                 }
                 // Its scratchpad (GRAFT-0205), wherever the data dir is.
-                if let Some(settings) = crate::scratchpad::Settings::for_current_user() {
-                    crate::scratchpad::remove(&settings, id, workspace)?;
+                if let Some(settings) = scratch {
+                    problems.extend(crate::scratchpad::remove(settings, id));
                 }
                 let backups = dir.join(id);
                 if backups.is_dir() {
@@ -298,7 +312,7 @@ impl Session {
                 }
             }
         }
-        Ok(old)
+        Ok((old, problems))
     }
 
     /// Take this session's lock so no other process drives it at the same time
@@ -623,6 +637,51 @@ mod prune_tests {
         assert!(Session::dir(&ws).join(format!("{}.archive.jsonl", ids[3])).exists());
         assert!(Session::dir(&ws).join("notes.json").exists(), "non-session files stay");
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0003 AC168 (GRAFT-0205, review fix M3, iteration 504): prune finds
+    // a session's scratchpad by its id even if the workspace moved since, and
+    // one that can't be removed is reported while the rest is pruned.
+    #[test]
+    fn prune_removes_scratchpads_best_effort() {
+        let base = std::env::temp_dir().join(format!("oxgraft-prune-pad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (ws, root) = (base.join("ws"), base.join("data/scratchpad"));
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let mut s = Session::new("m", "default", &ws);
+            s.id = format!("20261125-00000{i}-aaaa");
+            s.save().unwrap();
+            ids.push(s.id);
+        }
+        // Made when the workspace was elsewhere: another hash.
+        std::fs::create_dir_all(root.join(format!("{}-0badf00d/sub", ids[0]))).unwrap();
+        let stuck = root.join(format!("{}-0123abcd", ids[1]));
+        std::fs::create_dir_all(stuck.join("locked")).unwrap();
+        std::fs::write(stuck.join("locked/f"), "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(stuck.join("locked"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let settings = crate::scratchpad::Settings { root: root.clone() };
+        let (removed, problems) = Session::prune_in(&ws, 1, false, Some(&settings)).unwrap();
+        assert_eq!(removed, vec![ids[1].clone(), ids[0].clone()]);
+        assert!(!root.join(format!("{}-0badf00d", ids[0])).exists(), "found by its id");
+        assert_eq!(Session::list(&ws).len(), 1, "every old session is pruned");
+        // Only a user without root's override can't remove it.
+        if stuck.exists() {
+            assert!(problems.iter().any(|p| p.contains("could not remove the scratchpad")), "{problems:?}");
+        } else {
+            assert!(problems.is_empty(), "{problems:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(stuck.join("locked"), std::fs::Permissions::from_mode(0o700));
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // SPEC-0004 AC3, AC16 (GRAFT-0116): `last`, listings and prune follow the most recent save, not the start time.

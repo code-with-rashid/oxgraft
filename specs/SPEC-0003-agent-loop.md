@@ -647,3 +647,9 @@ trips. Every step is an event on the protocol stream.
 - **AC167** A writing subagent (`isolation: "worktree"`) is told about its
   parent session's scratchpad, the same path; a read-only subagent, which
   has no shell, is not.
+- **AC168** (review fix M3, iteration 504) `oxgraft sessions prune` removes
+  every scratchpad named `<session id>-<8 hex digits>` of a pruned session,
+  whatever workspace hash it has (so one made before the workspace moved is
+  found too), never following a link; one that can't be removed is reported
+  (`oxgraft: warning: could not remove the scratchpad …`) and pruning goes
+  on.

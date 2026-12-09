@@ -168,3 +168,13 @@ Pending.
   the workspace roots of `shell_risk_in`. Tests:
   `deletes_in_the_scratchpad_are_no_rail` (core),
   `extra_roots_learned_later_are_inside` (strategies).
+- M3 (iteration 504, SPEC-0003 AC168): prune rebuilt the scratchpad name
+  from the workspace's current canonical path, so after the workspace moved
+  the directory stayed until the 30-day sweep, and one removal error aborted
+  the rest of prune. Removal now matches `<session id>-<8 hex>` under the
+  root (any hash) and is best effort, reported as a warning
+  (`Session::prune_in`). Trade-off: another workspace's session with the
+  very same id (a timestamp plus 4 random hex digits) would lose its
+  scratchpad too. Tests: `scratchpad::tests::sweeps_old_scratchpads_only`,
+  `session::tests::prune_removes_scratchpads_best_effort` (the error path
+  only where the tests don't run as root).

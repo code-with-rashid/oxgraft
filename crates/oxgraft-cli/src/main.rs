@@ -790,7 +790,12 @@ fn dispatch(cli: Cli) -> CliResult {
         Some(Command::Worktree { action }) => worktree_command(&common, action),
         Some(Command::Prune { keep, dry_run }) => {
             let ws = workspace(&common)?;
-            let removed = Session::prune(&ws, keep, dry_run).map_err(|e| (EXIT_ERROR, e.to_string()))?;
+            let scratch = oxgraft_core::scratchpad::Settings::for_current_user();
+            let (removed, problems) =
+                Session::prune_in(&ws, keep, dry_run, scratch.as_ref()).map_err(|e| (EXIT_ERROR, e.to_string()))?;
+            for p in problems {
+                eprintln!("oxgraft: warning: {p}");
+            }
             let verb = if dry_run { "would delete" } else { "deleted" };
             println!("{verb} {} session(s), keeping the newest {keep}", removed.len());
             for id in removed {
