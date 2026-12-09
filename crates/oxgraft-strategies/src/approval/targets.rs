@@ -128,7 +128,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         finds: captures_pids(command),
         ifs_line: ifs_persists(command) || ifs_persists(&unquoted(command)),
         ifs_unknown: builds_names(&unquoted(command)),
-        functions: Rc::new(functions(command)),
+        functions: Rc::new(functions(command).into_iter().chain(functions(&unquoted(command))).collect()),
         ..Vars::default()
     };
     // A line that keeps a finder's output and signals anything: the pids may
@@ -137,6 +137,16 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
     // $(pgrep node); do q=$p; kill $q; done`). One that only prints them
     // (`lsof -i :3000; kill $(cat server.pid)`) feeds nothing.
     if vars.finds && signals::mentions_sender(command) {
+        return Some(signals::SIGNALS);
+    }
+    // A line that defines a function or runs `eval` and sends any signal:
+    // the body may get its target through a copy, a loop or text the walk
+    // doesn't follow (review fix 477: `f() { local a=$1; kill -9 $a; }; f
+    // -1`, `eval 'f(''){ kill "$@"; }'; f -1`).
+    let evals = command.split(|c: char| c.is_whitespace() || ";&|(){}'\"`".contains(c)).any(|w| w == "eval");
+    if (!vars.functions.is_empty() || evals)
+        && (signals::mentions_sender(command) || signals::mentions_sender(&unquoted(command)))
+    {
         return Some(signals::SIGNALS);
     }
     // `test -v 'a[$(rm -r ~)]'`, `X='a[$(…)]'; echo $((X))`: arithmetic runs
@@ -4775,6 +4785,27 @@ mod tests {
             "build() { cargo build --release \"$@\"; }; build --features x",
             "kill $1",
             "node -e \"console.log(process.version)\"",
+        ]);
+    }
+
+    // Review fix 477, SPEC-0006 AC232: a line that defines a function or
+    // runs `eval` and sends any signal is a rail.
+    #[test]
+    fn functions_and_eval_beside_any_signal_are_rails() {
+        assert_rails(&[
+            "f() { local a=$1; kill -9 $a; }; f -1",
+            "f() { a=$1; kill -9 $a; }; f -1",
+            "f() { for p; do kill $p; done; }; f -1",
+            "eval 'f(''){ kill \"$@\"; }'; f -1",
+            "eval \"$CMD\"; pkill node",
+            "function stop { kill $PID; }; stop",
+        ]);
+        assert_not_rails(&[
+            "build() { cargo build --release \"$@\"; }; build --features x",
+            "t() { npm test -- \"$@\"; }; t foo",
+            "run() { \"$@\"; }; run cargo test",
+            "eval \"$(ssh-agent -s)\" && ssh-add",
+            "kill $(cat server.pid)",
         ]);
     }
 

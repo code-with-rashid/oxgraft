@@ -1194,3 +1194,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   cargo build`, `echo "Build [$(git rev-parse --short HEAD)]"`, `log() {
   echo "[$(date)] $*"; }; log start; cargo build` and `v=${arr[$((i+1))]};
   echo $v` are not.
+- **AC232** (review fix 477, amends AC219) A line that defines a function
+  (read from its text as written and with quotes removed) or runs `eval`,
+  and names a signal sender (`kill` or a signaller) anywhere, is a rail:
+  the body may get its target through a copy, a loop or text that isn't
+  followed. `f() { local a=$1; kill -9 $a; }; f -1`, `f() { for p; do kill
+  $p; done; }; f -1` and `eval 'f(''){ kill "$@"; }'; f -1` are rails;
+  `build() { cargo build --release "$@"; }; build --features x`, `t() {
+  npm test -- "$@"; }; t foo` and `eval "$(ssh-agent -s)" && ssh-add` are
+  not.

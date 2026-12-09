@@ -226,3 +226,15 @@ program that sends signals is now a rail (SPEC-0006 AC221). The 409
 relaxation holds: a finder that only prints (`lsof -i :3000; kill $(cat
 server.pid)`) feeds nothing, so that line is still allowed. Test:
 `a_kept_finder_output_and_any_signal_on_one_line_are_a_rail`.
+
+## Review fix (iteration 477)
+
+464 railed a function body only where the signal read the positional
+parameters itself, so a body that copied them first (`f() { local a=$1;
+kill -9 $a; }; f -1`, `for p; do kill $p; done`) or a definition hidden by
+quotes in `eval` (`eval 'f(''){ kill "$@"; }'; f -1`) was allowed. As
+with 466, coarsely: a line that defines a function (found in its text as
+written and with quotes removed) or runs `eval`, and names a sender, is a
+rail (SPEC-0006 AC232). Function lines without a sender (`build() { cargo
+build "$@"; }`) stay allowed. Test:
+`functions_and_eval_beside_any_signal_are_rails`.
