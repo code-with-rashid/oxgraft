@@ -435,6 +435,10 @@ runs `kill` under dash, which reads `&>` as `&` then `>`; a line with
 `&>` is now also judged as dash reads it. SPEC-0006 AC289. Test:
 `a_line_with_and_redirect_is_also_judged_as_dash_reads_it`.
 
+Review fix (iteration 549, review-544 S6, S7, S11): not patched; listed
+as known advisory gaps in ADR 0020 (pid files the line wrote, parameter
+operators other than a default, interpreter kill APIs).
+
 Review fix (iteration 550, review-544 P1/C5): a lone `$(…)` walked every
 substitution on the line (`$(echo a); `×1000: 1.2 s, then a false
 "too large"); each part now reads its own substitutions, and a variable

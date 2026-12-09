@@ -847,6 +847,9 @@ Review fix (iteration 548, review-544 S1): dash splits `a &>f b` into `a
 git -C ~ clean -fdx`). SPEC-0006 AC289. Test:
 `a_line_with_and_redirect_is_also_judged_as_dash_reads_it`.
 
+Review fix (iteration 549, review-544 S5, S8–S10, C1–C3): not patched;
+listed as known advisory gaps in ADR 0020, which the OS sandbox contains.
+
 Review fix (iteration 550, review-544 P2): `marked_git_path` read the
 names below every `.git` component (`.git/./`×16000: 399 ms); now one
 pass from the end. SPEC-0006 AC291. Test:

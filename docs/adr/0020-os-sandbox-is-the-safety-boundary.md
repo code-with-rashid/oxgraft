@@ -42,6 +42,7 @@ allow), confirmed by a probe.
 | 508 | 1 | 1 regression: fix 507 (a loop inside `$( )`) | the growth test could not catch a quadratic |
 | 513 | 0 | — | growth test flaky under load; a pre-existing fail-open: `kill -9 -1` six substitutions deep |
 | 522 | 4 | 4 narrower: git/gh alias bodies, `gh alias set` flags, `GIT_CONFIG_*` from the environment, programs named by input | 4 correctness issues; quadratic `x = y;` scan 1.3 s (527); 283 corpus lines newly ask, 108 of them for depth |
+| 544 (after this ADR was proposed) | 11 | 2 regressions (S2 from 540: any program named like a viewer; S4 from 538: `ln -s .git/hooks h`), 2 new (S1: dash splits `&>`; S3: `.git/commondir`), 7 narrower variants (S5–S11) | 5 correctness, 5 minor; 3 performance (quadratic lone substitutions, `.git/./` paths, `env X=1` chains); no panics; 1 656 corpus lines newly ask (intended) |
 
 Totals: **19 serious escapes in 10 rounds.** 6 were structurally new classes
 (all found in 382 and 440). 8 were regressions introduced by earlier fixes.
@@ -67,6 +68,53 @@ Two observations matter most:
   lists forms that escape by construction. These include encoded code
   (`base64 -d | sh`), code written to a file and then run, interpreters
   (`perl -e`, `python3 -c`) and overwrites without a later delete.
+
+### Known advisory gaps (review-544)
+
+Review 544 (of iterations 535–544) found 11 serious escapes, more than any
+round above. Iterations 545–552 fixed only the two regressions (S2, S4), the
+two cheap new classes (S1, S3), the over-asks (C4) and the performance
+findings (P1–P3), as this ADR recommends. The rest are documented here as
+advisory gaps, not patched one form at a time. Each is allowed today, and
+each is contained by a working OS sandbox (a read-only gitdir and home
+config, `--unshare-pid` for signals on Linux):
+
+- **S5.** A `cd` into the gitdir by expansion or glob (`cd "$(git rev-parse
+  --absolute-git-dir)/hooks" && cp ../../x pre-commit`, `cd $(git rev-parse
+  --git-path hooks)`, `cd .gi? && cp x hooks/pre-commit`), and an
+  expansion or glob below `.git` (`d=hooks; cp x .g*/$d/pre-commit`,
+  `d=.gi; cp x ${d}t/hooks/pre-commit`).
+- **S6.** `kill` targets the line wrote or fed itself, read as pid files:
+  `echo -1 > x.pid; kill -9 $(cat x.pid)`, `echo -1 | kill -9 $(cat)`,
+  `kill -9 $(cat <<EOF …)`, `read p <<EOF … kill -9 $p`, `echo -1 > pids;
+  xargs kill -9 < pids` (and, since AC290, `xargs -a pids kill -9`).
+- **S7.** A command word or kill target built with a parameter operator
+  other than a default: `${c:=kill} -9 -1`, `${c:+kill} -9 -1`, `x=xkill;
+  ${x#x} -9 -1`, `x=a-1; kill -9 ${x#a}`, `for p in "-1"; do kill -9 $p;
+  done`, `for p in $(seq -1 -1); …`.
+- **S8.** A quoted `env` assignment lost when env's payload is read again:
+  `env "GIT_WORK_TREE=$HOME" git clean -fd`.
+- **S9.** Arguments a function forwards to git or a file write: `f() { git
+  "$@"; }; f config core.pager id`, `f() { cp "$@"; }; f x
+  .git/hooks/pre-commit`.
+- **S10.** Commands git itself runs: `git rebase -x 'kill -9 -1' HEAD~1`,
+  `git submodule foreach 'kill -9 -1'`, `git bisect run kill -9 -1`, `git
+  difftool -x …`.
+- **S11.** Interpreter kill APIs: `perl -e 'kill 9, -1'`, `python3 -c
+  'import os; os.kill(-1, 9)'`, `node -e 'process.kill(-1, 9)'`.
+- **C1.** A work tree moved by `cd`, `pushd`, `env -C` or `sudo -D` isn't
+  judged like `git -C`: `cd .. && git clean -fd`, `env -C ~ git clean -fd`.
+- **C2.** Other operations that overwrite a moved work tree: `git
+  --work-tree=~ checkout -f`, `restore .`, `read-tree -u --reset HEAD`,
+  `checkout-index -a -f`.
+- **C3.** AC280's writers are a fixed list: `ed`/`ex` scripts, `patch`,
+  `cpio -pd`, `sponge`, `tar xf x.tar .git/hooks/pre-commit`, interpreter
+  `open(…, 'w')` into `.git`.
+
+The review's verdict: the axes rebuilt at the token layer held (redirections,
+wrapper chains, work-tree forms), while value semantics of parameter
+expansion, file-content provenance, shell dialect and the files git reads
+stay open-ended, which supports this ADR.
 
 ### What the OS sandbox covers today
 
