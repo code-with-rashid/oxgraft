@@ -714,3 +714,17 @@ word as an alias) under a new name stays allowed; a name the rails read in
 their own way (`alias cd=ls` would make a later `cd sub && rm -r ../x`
 leave the workspace) or any other value is still a rail (SPEC-0006
 AC238). Test: `alias_definitions_are_rails`.
+
+Review fix (iteration 521, gap noted by reviews 508 and 513): `gh alias
+set k '!kill -9 -1'`, `git config alias.k '!rm -rf ~'` and `git -c
+alias.k='!rm -rf ~' k` were allowed: the alias body's leading `!` hid the
+verb from the mention checks (`gh alias set --shell` was already judged).
+The shell body of a `gh` or `git` alias is now walked as a script; a `gh`
+alias read from stdin is a rail where the line reaches out; aliases of
+other `gh`/`git` words stay allowed (SPEC-0006 AC262). With 519 and 520,
+24 everyday xargs/gh/git-alias commands are pinned as allowed and the new
+checks are growth-tested (AC263). Corpus (54 140 commands, 519–521): 0
+rail-to-allowed, 174 allowed-to-rail (reproducers or random fuzz), no
+panics, none over 200 ms. Tests: `shell_aliases_of_gh_and_git_are_judged_as_scripts`,
+`everyday_xargs_and_alias_commands_stay_allowed`,
+`earlier_word_xargs_and_alias_checks_grow_linearly`.

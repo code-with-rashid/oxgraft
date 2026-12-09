@@ -1401,3 +1401,19 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   that names a path that may lie outside the workspace, a destructive verb
   or a signaller (`ls /bin/k*; $_ -9 -1`, `echo /bin/k*; uv run !$ -9 -1`).
   `mkdir -p build && cd $_` and `touch x.sh; chmod +x $_` stay allowed.
+- **AC262** (GRAFT-0190, GRAFT-0195, review fix, iteration 521) A `gh`
+  or `git` alias that runs a shell command is judged as a script: `gh alias
+  set NAME '!cmd'`, `gh alias set --shell NAME cmd`, `git config [set]
+  [--global …] alias.NAME '!cmd'` and `git -c alias.NAME='!cmd'` (the `!`
+  removed), so `gh alias set k '!kill -9 -1'` and `git config alias.k '!rm
+  -rf ~'` are rails. A `gh` alias read from stdin (`gh alias set NAME -`)
+  is a rail on a line that names an outside path, a destructive verb or a
+  signaller. Aliases of other `gh`/`git` words (`gh alias set co "pr
+  checkout"`, `git config alias.st status`) stay allowed.
+- **AC263** (GRAFT-0042, review fixes 519–521) Everyday `xargs`, `gh
+  alias` and `git` alias commands (`find . -name '*.py' -print0 | xargs -0
+  black`, `git diff --name-only | xargs -r eslint --fix`, `gh alias set
+  prs 'pr list --author @me'`, `git config alias.up '!git fetch && git
+  rebase'`, `mkdir -p build && cd $_` and the rest of the test's list) add
+  no rail, and the checks of AC260–AC262 grow linearly with the line
+  (AC257's comparison).

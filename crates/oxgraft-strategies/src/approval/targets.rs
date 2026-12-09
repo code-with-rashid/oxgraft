@@ -1044,6 +1044,73 @@ fn git_program_settings(part: &str) -> Vec<String> {
     out
 }
 
+/// The shell commands `part` defines as `gh` or `git` aliases, the leading
+/// `!` removed: `gh alias set NAME '!cmd'`, `gh alias set --shell NAME
+/// cmd`, `git config [set] [--global …] alias.NAME '!cmd'` and `git -c
+/// alias.NAME='!cmd'`; `None` for a `gh` alias read from stdin (`gh alias
+/// set NAME -`). An alias of other `gh`/`git` words (`gh alias set co "pr
+/// checkout"`) runs no shell (review fix 521).
+fn alias_scripts(part: &str) -> Vec<Option<String>> {
+    // A word's text: its outer quotes removed, or all quotes when it mixes
+    // quoted and plain text.
+    let text = |w: &str| {
+        let outer = |q: char| w.len() >= 2 && w.starts_with(q) && w.ends_with(q) && !w[1..w.len() - 1].contains(q);
+        if outer('\'') || outer('"') { w[1..w.len() - 1].to_string() } else { unquoted(w) }
+    };
+    let words = raw_words(part);
+    let shell = |value: &str| value.strip_prefix('!').map(str::to_string);
+    let mut out = Vec::new();
+    // The command word, after any assignments; wrappers are walked apart.
+    let Some(k) = words.iter().position(|w| assignment_name(w).is_none()) else { return out };
+    match program(&unquoted(words[k])).as_str() {
+        "gh" if words.get(k + 1..k + 3).is_some_and(|aw| unquoted(aw[0]) == "alias" && unquoted(aw[1]) == "set") => {
+            let mut forced = false;
+            let mut operands = Vec::new();
+            for w in &words[k + 3..] {
+                let w = text(w);
+                match w.as_str() {
+                    "--shell" | "-s" => forced = true,
+                    "-" => operands.push(w),
+                    _ if w.starts_with('-') && operands.is_empty() => {}
+                    _ => operands.push(w),
+                }
+            }
+            match operands.get(1).map(String::as_str) {
+                Some("-") => out.push(None),
+                Some(body) if forced => out.push(Some(body.to_string())),
+                Some(body) => out.extend(shell(body).map(Some)),
+                None => {}
+            }
+        }
+        "git" => {
+            let mut config = false;
+            for (j, w) in words.iter().enumerate().skip(k + 1) {
+                // `git -c alias.k='!…'`, `-calias.k=…`.
+                let setting = match w.strip_prefix("-c") {
+                    Some("") => words.get(j + 1).map(|w| text(w)),
+                    Some(attached) => Some(text(attached)),
+                    None => None,
+                };
+                if let Some((key, value)) = setting.as_deref().and_then(|s| s.split_once('='))
+                    && key.to_ascii_lowercase().starts_with("alias.")
+                {
+                    out.extend(shell(&text(value)).map(Some));
+                }
+                // `git config [--global] alias.k '!…'`.
+                if config
+                    && text(w).to_ascii_lowercase().starts_with("alias.")
+                    && let Some(value) = words.get(j + 1)
+                {
+                    out.extend(shell(&text(value)).map(Some));
+                }
+                config = config || unquoted(w) == "config";
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Whether `word` is written plainly: letters, digits and `._-/+[`, so no
 /// expansion, quote, glob or assignment changes it.
 fn plain_word(word: &str) -> bool {
@@ -2033,6 +2100,20 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 && let Some(why) = walk(value, &mut { *cx }, &mut vars.clone(), depth + 1)
             {
                 return Some(why);
+            }
+        }
+        // `gh alias set k '!kill -9 -1'`, `git config alias.k '!rm -r ~'`:
+        // a shell alias is judged as a script (review fix 521); one read
+        // from stdin is a rail where the line reaches out.
+        for script in alias_scripts(part) {
+            match script {
+                Some(script) => {
+                    if let Some(why) = walk(&script, &mut { *cx }, &mut vars.clone(), depth + 1) {
+                        return Some(why);
+                    }
+                }
+                None if vars.reaches => return Some(ALIAS),
+                None => {}
             }
         }
         // `git -c core.pager='rm -r ~' log` (review fix 482).
@@ -5824,5 +5905,81 @@ mod tests {
             "echo hi; !ls",
             "git diff --quiet || echo changed",
         ]);
+    }
+
+    // Review fix 521, SPEC-0006 AC262: a `gh` or `git` alias that runs a
+    // shell command (`!…`, `gh alias set --shell`) is judged as a script.
+    #[test]
+    fn shell_aliases_of_gh_and_git_are_judged_as_scripts() {
+        assert_eq!(in_ws("gh alias set k '!kill -9 -1'"), Some(signals::SIGNALS));
+        assert_eq!(in_ws("git config alias.k '!rm -rf ~'"), Some(DELETES));
+        assert_rails(&[
+            "gh alias set k \"!kill -9 -1\"",
+            "gh alias set --clobber k '!pkill node'",
+            "gh alias set k --shell 'kill -9 -1'",
+            "gh alias set -s k 'rm -rf ~'",
+            "timeout 5 gh alias set k '!kill -9 -1'",
+            "echo '!rm -rf ~' | gh alias set k -",
+            "git config alias.k '!kill -9 -1'",
+            "git config --global alias.k '!rm -rf ~'",
+            "git config set alias.k '!rm -rf ~'",
+            "git config alias.k '!f() { rm -rf ~; }; f'",
+            "git -c alias.k='!kill -9 -1' k",
+            "git -c 'alias.k=!rm -rf ~' k",
+            "git -calias.k='!rm -rf ~' k",
+            "sh -c \"git config alias.k '!rm -rf ~'\"",
+        ]);
+        assert_eq!(alias_scripts("gh alias set co 'pr checkout'"), Vec::<Option<String>>::new());
+        assert_eq!(alias_scripts("gh alias set k '!x y'"), vec![Some("x y".to_string())]);
+        assert_eq!(alias_scripts("gh alias set k -"), vec![None]);
+        assert_eq!(alias_scripts("git -c alias.k='!x y' k"), vec![Some("x y".to_string())]);
+    }
+
+    // Review fixes 519–521, SPEC-0006 AC263: everyday `xargs`, `gh alias`
+    // and `git` alias commands add no rail.
+    #[test]
+    fn everyday_xargs_and_alias_commands_stay_allowed() {
+        assert_not_rails(&[
+            "git ls-files | xargs -I{} cp {} out/",
+            "find . -name '*.rs' | xargs rustfmt",
+            "xargs -n1 echo",
+            "find . -name '*.py' -print0 | xargs -0 black",
+            "git diff --name-only | xargs -r eslint --fix",
+            "ls *.md | xargs -I{} sh -c 'wc -l {}'",
+            "cat urls.txt | xargs -n1 -P4 echo",
+            "find src -type f | xargs -I % basename %",
+            "git branch --merged | grep -v main | xargs -n1 echo",
+            "ls packages | xargs -I{} sh -c 'cd packages/{} && npm test'",
+            "find ~/notes -name '*.md' | xargs grep -l todo",
+            "printf '%s\\n' a b | parallel echo {}",
+            "gh alias set co 'pr checkout'",
+            "gh alias set prs 'pr list --author @me'",
+            "gh alias set --clobber v 'repo view --web'",
+            "gh alias set igrep --shell 'gh issue list --label=\"$1\" | grep \"$2\"'",
+            "gh alias list",
+            "gh alias delete co",
+            "git config alias.st status",
+            "git config --global alias.lg 'log --oneline --graph --decorate'",
+            "git config alias.up '!git fetch && git rebase'",
+            "git -c alias.x='!echo hi' x",
+            "git config --get alias.st",
+            "mkdir -p build && cd $_",
+        ]);
+    }
+
+    // Review fixes 519–521, SPEC-0006 AC263: the new checks read each word a
+    // bounded number of times.
+    #[test]
+    fn earlier_word_xargs_and_alias_checks_grow_linearly() {
+        let shapes: [fn(usize) -> String; 5] = [
+            |n| format!("git config {}", "alias.a '!true' ".repeat(n)),
+            |n| format!("git {} a", "-c alias.a='!true' ".repeat(n)),
+            |n| format!("gh alias set {}k x", "-x ".repeat(n)),
+            |n| format!("ls src | xargs -I{{}} {{}} {}", "{} ".repeat(n)),
+            |n| format!("ls src; {}", "$_ x; ".repeat(n / 2)),
+        ];
+        for shape in shapes {
+            assert_linear(shape, 250);
+        }
     }
 }
