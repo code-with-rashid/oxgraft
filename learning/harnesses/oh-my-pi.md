@@ -3,7 +3,7 @@ id: oh-my-pi
 repo: can1357/oh-my-pi
 license: MIT
 policy: adapt
-last_reviewed: "v19.4.9"
+last_reviewed: "v19.4.10"
 status: reviewed
 ---
 
@@ -23,6 +23,10 @@ replication of hashline (dev.to "Hashline vs replace: does the edit format matte
 allowed), so no external replication numbers are recorded here.
 
 Base: https://github.com/can1357/oh-my-pi/blob/v19.4.9
+
+v19.4.10 (2026-12-09, 428 commits) reviewed from the package CHANGELOGs at
+[v19.4.10](https://github.com/can1357/oh-my-pi/blob/v19.4.10/packages/coding-agent/CHANGELOG.md), commit messages, and
+source where marked **Verified**; see "Release v19.4.10" below.
 
 ## By seam
 
@@ -48,6 +52,8 @@ Base: https://github.com/can1357/oh-my-pi/blob/v19.4.9
 - **DAP `debug` tool** so the model can set breakpoints and inspect state instead of print-debugging ([debug.md](https://github.com/can1357/oh-my-pi/blob/v19.4.9/docs/tools/debug.md)).
 - **Approval tiers with unknown = exec and MCP = write** regardless of server annotations ([approval-mode.md](https://github.com/can1357/oh-my-pi/blob/v19.4.9/docs/approval-mode.md)).
 - **Copy-on-write workspace isolation for subagents** (reflink/APFS/overlayfs) instead of full git worktrees ([README](https://github.com/can1357/oh-my-pi/blob/v19.4.9/README.md)).
+- **Interactive sessions stop the shell children the agent left running when the session ends**, `nohup` included, and
+  the bash result names leftovers (v19.4.10, [c1bd705](https://github.com/can1357/oh-my-pi/commit/c1bd7059c0c1240d6e32a94810a3bb504208614e)). GRAFT-0211.
 
 ## Limitations to avoid
 
@@ -56,9 +62,50 @@ Base: https://github.com/can1357/oh-my-pi/blob/v19.4.9
 - Hashline is a **custom grammar the model has never seen in training**; the prompt is dense and the parser carries "limited recovery for common model slips" ([edit.md](https://github.com/can1357/oh-my-pi/blob/v19.4.9/docs/tools/edit.md)). Its commit history since October 2026 is a long run of guard and recovery fixes (wrong-file tags, merged sections, boundary repeats, column-cut lines), so the format's complexity has a maintenance cost.
 - Multi-file edits prepare all sections first but write in order; an OS write failure "can leave the already-landed prefix applied" ([edit.md](https://github.com/can1357/oh-my-pi/blob/v19.4.9/docs/tools/edit.md)).
 - Very large surface (dozens of tools, voice, browser, computer use, desktop); evaluation claims are the donor's own.
+- Non-interactive runs (`omp -p`, RPC) never clean up external children the agent started (v19.4.10
+  [bash.md](https://github.com/can1357/oh-my-pi/blob/v19.4.10/docs/tools/bash.md)): testable as "a `nohup` server
+  started in `omp -p` outlives the run".
+
+## Release v19.4.10
+
+What matters to a coding harness, compared with Oxgraft:
+
+- **Shell children are tracked and reaped at session end** (breaking): bash `async` and `bash.reapBackground` are
+  gone; children left by `&`, `nohup` or `disown` get job ids, are listed in the bash result, can be waited on or
+  killed, survive turns but **not the end of an interactive session**; non-interactive runs never reap
+  ([CHANGELOG](https://github.com/can1357/oh-my-pi/blob/v19.4.10/packages/coding-agent/CHANGELOG.md),
+  [c1bd705](https://github.com/can1357/oh-my-pi/commit/c1bd7059c0c1240d6e32a94810a3bb504208614e),
+  [bash.md](https://github.com/can1357/oh-my-pi/blob/v19.4.10/docs/tools/bash.md)). **Gap in Oxgraft** (by reading):
+  SPEC-0002 AC114 leaves what a foreground command started running, and exit stops only registered background jobs.
+  Proposed as **GRAFT-0211**.
+- **Gateway `400 … read body failed` counts as context overflow**, so compaction runs instead of an endless retry;
+  429/402 overflow wording is vetoed (**Verified** in
+  [error/flags.ts](https://github.com/can1357/oh-my-pi/blob/v19.4.10/packages/ai/src/error/flags.ts), #22349).
+  Oxgraft's `is_context_overflow` (GRAFT-0131, trial) already ignores rate-limit kinds but does not know this wording:
+  a one-line addition to GRAFT-0131's list, not a new graft.
+- **Approval prompts pause the Bash timeout** while the user decides (#22214). Not applicable: Oxgraft asks before a
+  command starts.
+- **Secret placeholders keep resolving after secrets are switched off or the session is branched**, instead of
+  reaching the shell raw (`$$` expanded to a PID) (#22257). Oxgraft masks known secrets in output (GRAFT-0145) and
+  never substitutes placeholders into commands, so the failure mode does not exist here.
+- **Compaction and `/shake` move older thinking blocks to a spill file**, keeping recent ones and those the provider
+  replays natively; `ShakeConfig.thinkingSavings` drops whole thinking blocks. Oxgraft's history is append-only and
+  compaction replaces it with a summary, so not applicable.
+- **Switching to Claude no longer replays another model's reasoning as assistant text** (prevents refusals). Oxgraft
+  keeps provider-specific blocks as `Block::Opaque` matched by provider id, so they are not replayed to another
+  provider.
+- **Tools in the same message wait for preceding `local://` writes** (#22180). Oxgraft runs only read-only calls in
+  parallel (GRAFT-0173, trial); covered.
+- **Subagents**: `task.agentCacheRetentionOverrides` (per-agent prompt-cache retention), `task.maxIdleAgents`
+  (finished subagents parked after 16), lifecycle fixes for cancelled/woken subagents (#22205, #22348, #22353).
+  Oxgraft's subagents are short-lived; nothing to take.
+- Also: `omp session import-claude` (import a Claude Code transcript), many provider fixes (GLM reasoning kept on
+  Z.ai, Cloudflare 520–524 retried, Anthropic OAuth beta-header recovery), long sessions no longer accumulating memory
+  per compaction, `edit.autoRepair` no longer overwriting concurrent saves (#22270).
 
 ## Change log of our reviews
 
 | Date | Upstream range | Reviewer | Summary |
 |---|---|---|---|
 | 2026-12-08 | first review at v19.4.9 | autopilot review agent | Fork of pi; covered differences only. Verified: hashline now = per-file snapshot tag + line numbers, snapshot-chain stale recovery, seen-line guard, typed edit failures; LSP and DAP tools; approval tiers (MCP=write) but yolo default; task subagents with CoW isolation. Donor-measured verify-after-last-edit prompt (86→98%). dev.to replication not reachable |
+| 2026-12-09 | v19.4.9..v19.4.10 | release triage agent | CHANGELOGs, commit log, two source files. Shell children tracked and reaped at interactive session end (bash `async` dropped); gateway `read body failed` as overflow; approval pauses bash timeout; secret placeholders across branches; thinking blocks spilled in compaction; subagent cache retention and idle limits. Proposed GRAFT-0211 (stop leftovers at session end); overflow wording noted for GRAFT-0131 |

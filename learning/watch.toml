@@ -230,7 +230,7 @@ repo = "can1357/oh-my-pi"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v19.4.9"
+last_reviewed = "v19.4.10"
 focus = ["hashline_edits", "lsp", "subagent_isolation"]
 
 [[harness]]
@@ -295,7 +295,7 @@ repo = "codewhale-hq/Codewhale"
 license = "MIT"
 language = "Rust"
 policy = "adapt"
-last_reviewed = "v0.10.4"
+last_reviewed = "v0.10.5"
 tag_pattern = '^v\d+\.\d+\.\d+$'
 focus = ["permission_dial", "prompt_cache_stability", "rate_limits", "receipts"]
 
