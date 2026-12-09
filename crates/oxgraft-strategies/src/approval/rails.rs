@@ -69,7 +69,7 @@ pub fn shell_risk_in(command: &str, roots: &[String]) -> Option<&'static str> {
     }
 
     // Recursive deletes without confirmation.
-    if has(&["rm"]) {
+    if has(&["rm", "grm", "gnurm", "srm"]) {
         let recursive = flags.iter().any(|f| *f == "--recursive" || (!f.starts_with("--") && f.contains('r')));
         let force = flags.iter().any(|f| *f == "--force" || (!f.starts_with("--") && f.contains('f')));
         if recursive && force {

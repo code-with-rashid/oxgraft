@@ -63,7 +63,7 @@ const CLEAN_IGNORED: &str = "it deletes ignored files too (`git clean -x`), such
 const UNINSPECTABLE: &str = "it deletes or overwrites files and can't be inspected";
 
 /// Verbs whose mention in a part that can't be parsed is a rail on its own.
-const VERBS: &[&str] = &["rm", "unlink", "shred", "truncate"];
+const VERBS: &[&str] = &["rm", "unlink", "shred", "truncate", "grm", "gnurm", "srm", "wipe", "rimraf", "del-cli"];
 
 /// One word: its value with quotes removed and its pattern ([`ANY`] for an
 /// expansion, glob or brace list).
@@ -428,7 +428,10 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
 }
 
 /// Commands [`recall`] judges when an unknown command names them as a word.
-const RECALLED: &[&str] = &["rm", "unlink", "shred", "truncate", "find", "chmod", "chown", "chgrp", "dd", "git"];
+const RECALLED: &[&str] = &[
+    "rm", "unlink", "shred", "truncate", "grm", "gnurm", "srm", "wipe", "rimraf", "del-cli", "find", "chmod", "chown",
+    "chgrp", "dd", "git",
+];
 
 /// Programs that never run their arguments as commands: text, patterns and
 /// messages (`echo rm -r ~`, `grep 'rm -r ~' docs`, `git commit -m 'rm -r ..'`).
@@ -1046,9 +1049,11 @@ fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
         }
     }
     match program(&name.0).as_str() {
-        "rm" | "unlink" => {
+        // `grm`/`gnurm` (GNU rm on BSD and macOS), `srm`, `wipe`; `rimraf` and
+        // `del-cli` always recurse (review fix 393).
+        n @ ("rm" | "unlink" | "grm" | "gnurm" | "srm" | "wipe" | "rimraf" | "del-cli") => {
             let (targets, flags) = operands(rest, "", &[]);
-            let recursive = has(&flags, &["-r", "-R", "--recursive"]);
+            let recursive = has(&flags, &["-r", "-R", "--recursive"]) || matches!(n, "rimraf" | "del-cli");
             let hit = |r: Reach| matches!(r, Reach::Outside | Reach::Fed) || (recursive && r != Reach::Inside);
             (any(&targets, &hit) || has(&flags, &["--no-preserve-root"])).then_some(DELETES)
         }
@@ -1114,7 +1119,7 @@ fn find(rest: &[Word], cx: Cx<'_>) -> Option<&'static str> {
         let words = &tail[k + 1..];
         let command: Vec<&Word> = words.iter().take_while(|(v, _)| v != ";" && v != "+").collect();
         match program(&command.first()?.0).as_str() {
-            "rm" | "unlink" | "shred" | "truncate" | "rmdir" => Some(DELETES),
+            n if VERBS.contains(&n) || n == "rmdir" => Some(DELETES),
             "chmod" | "chown" | "chgrp" => Some(PERMISSIONS),
             "cp" | "dd" | "tee" if command.iter().any(|(v, _)| v.ends_with("/dev/null")) => Some(OVERWRITES),
             _ => runs_a_verb(words).then_some(DELETES),
@@ -1939,6 +1944,29 @@ mod tests {
         ]);
         assert_eq!(target_risk("find ~ -exec chmod 000 {} +", &[]), Some(PERMISSIONS));
         assert_eq!(target_risk("find ~ -exec cp /dev/null {} \\;", &[]), Some(OVERWRITES));
+    }
+
+    // Review fix 393, SPEC-0006 AC175: `rimraf`, `del-cli`, `srm`, `wipe`,
+    // `grm` and `gnurm` are deletes; the word rail knows GNU `rm` and `srm`.
+    #[test]
+    fn other_delete_commands_are_verbs() {
+        assert_rails(&[
+            "rimraf ~",
+            "npx rimraf ..",
+            "pnpm dlx rimraf ~",
+            "npx del-cli ~",
+            "rimraf .",
+            "srm -r ~",
+            "wipe -r ~",
+            "grm -r ~",
+            "gnurm -r /etc",
+            "find ~ -exec grm {} +",
+            "sh -c 'gnurm ~/.bashrc'",
+        ]);
+        assert_not_rails(&["rimraf dist", "npx rimraf node_modules", "grm build/x.o", "srm secrets/old.key"]);
+        for cmd in ["grm -rf build", "gnurm -fr x", "srm -rf x"] {
+            assert!(shell_risk(cmd).is_some(), "{cmd} should be a word rail");
+        }
     }
 
     #[test]

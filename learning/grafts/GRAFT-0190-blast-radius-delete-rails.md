@@ -284,3 +284,12 @@ runs, and `git rm` (not `--cached`) is judged like `rm` with `-C` or
 \;` passed. Permission and owner changes and copies from `/dev/null` are now
 judged like `-delete` (starting points, name tests), with their own reason
 (SPEC-0006 AC174). Test: `find_exec_permission_changes_and_emptying_are_judged`.
+
+## Review fix (iteration 393)
+
+Delete commands under other names had no rail: `rimraf ~`, `npx rimraf ..`,
+`pnpm dlx rimraf ~`, `npx del-cli ~`, `srm -r ~`, `wipe -r ~`, and `grm`/
+`gnurm -rf ~` (GNU `rm` on macOS) escaped the GRAFT-0042 `rm -rf` word rail
+too. They are now verbs (`rimraf`/`del-cli` always recursive), in the
+target rails, the recall fallback, `find -exec` and the word rail
+(SPEC-0006 AC175). Test: `other_delete_commands_are_verbs`.

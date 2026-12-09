@@ -789,3 +789,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   {} +`, `find . -exec chmod 000 {} +` and `find ~ -type f -exec cp
   /dev/null {} \;` are rails; `find . -name '*.sh' -exec chmod +x {} +` is
   not.
+- **AC175** (review fix 393, amends AC159) `grm`, `gnurm` (GNU `rm` on BSD
+  and macOS), `srm` and `wipe` are judged like `rm`, and `rimraf` and
+  `del-cli` like `rm -r`, also behind `npx`, `pnpm dlx` and `find -exec`:
+  `rimraf ~`, `npx rimraf ..`, `pnpm dlx rimraf ~`, `npx del-cli ~`,
+  `srm -r ~`, `wipe -r ~`, `grm -r ~` are rails; `rimraf dist` is not. The
+  recursive-force word rail (GRAFT-0042) also covers `grm`, `gnurm` and
+  `srm` (`grm -rf x`).
