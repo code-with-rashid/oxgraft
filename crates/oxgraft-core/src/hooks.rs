@@ -1264,8 +1264,17 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
+        let _ = std::fs::remove_file(ws.join("bg.pid"));
+        let marker = ws.join("bg.pid");
+        // Interrupt only once the hook is running: an interrupt that comes
+        // before a hook starts lets it run (see above), and a slow CI runner
+        // can take longer than a fixed delay to start one.
         let setter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
+            let waited = Instant::now();
+            while !marker.exists() && waited.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(200));
             flag.store(true, Ordering::SeqCst);
         });
         let mut h = hook("sleep 5 >/dev/null 2>&1 & echo $! > bg.pid; sleep 5");
@@ -1274,7 +1283,7 @@ mod tests {
         let result = h.run(&Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &cancel);
         setter.join().unwrap();
         assert!(matches!(&result, HookResult::Failed(m) if m.contains("was interrupted")), "{result:?}");
-        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(4500), "took {:?}", started.elapsed());
         let pid = std::fs::read_to_string(ws.join("bg.pid")).unwrap().trim().to_string();
         let leaked = still_running(&pid);
         let _ = Command::new("kill").args(["-KILL", &pid]).stderr(Stdio::null()).status();
