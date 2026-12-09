@@ -158,7 +158,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Second correctness review outside the rails (report review-core2: 1 serious — `write` through a dangling symlink leaves the workspace —, 6 correctness — MCP invalid UTF-8 and CRLF SSE, hook env size, checkpoint line endings and nested repos, overlapping edit match —, 3 minor)
 - [x] Fix review-core2 findings (559–568)
 - [x] Third correctness review (report review-core3: 2 serious — a planted session file widens `--resume last` past the trust gate; `undo` from a planted session writes outside the workspace —, 3 correctness — piped chat input answers approvals, untrusted limits, trace compaction doubles the task —, 2 minor edit-format matches)
-- [ ] Fix review-core3 findings (569–580)
+- [x] Fix review-core3 findings (569–576)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
@@ -455,3 +455,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 14:50: second review outside the rails: 10 findings (9 with failing tests), serious one is a write through a dangling symlink escaping the workspace; fixing.
 - 2026-12-09 15:30: review-core2 fixes (559–568): dangling symlinks out of the workspace refused, MCP stdio/HTTP robustness, hook variables by bytes with `_FILE` spill, checkpoints exact under .gitattributes and inside nested repos, untrusted workspaces can't turn checkpoints off. Open: nested-repo symlinks/special files not captured; untrusted `context_window`/`max_session_tokens` still settable.
 - 2026-12-09 16:10: third review: 7 confirmed bugs; two serious ones trust session files in the workspace (resume restores mode/allow rules, undo writes outside). Fixing fail-closed.
+- 2026-12-09 16:50: review-core3 fixes (569–576): planted session files can't widen a resume in an untrusted workspace or make undo leave the workspace; piped chat declines approvals; untrusted config only tightens budgets; trace compaction keeps one task copy; edit-format ambiguity and indentation fixes. Trade-off: undo of a session that changed files outside the workspace, or whose workspace moved, is now refused.
