@@ -626,8 +626,16 @@ struct Tracked {
 /// AC109). It still is in the group. It ignores SIGHUP, SIGINT, SIGQUIT and
 /// SIGTERM, so a check that signals its own group (`kill 0`) does not end it
 /// (review fix 366, SPEC-0003 AC111); `kill -9 0` still does.
+///
+/// The subshell ignores them and sends its output to /dev/null before it
+/// starts the sentinel, which inherits both from its first instruction: set
+/// in the sentinel itself, a check that signalled its group at once could
+/// end it before it got that far, as the check doesn't wait for it (review
+/// fix 460). The real shell doesn't inherit them: it starts only after that
+/// subshell exited.
 #[cfg(unix)]
-const SENTINEL: &str = r#"exec 3<&0; ( ( trap '' HUP INT QUIT TERM; exec >/dev/null 2>&1; read x <&3 ) & ); exec 3<&-; exec "$@" </dev/null"#;
+const SENTINEL: &str =
+    r#"exec 3<&0; ( trap '' HUP INT QUIT TERM; exec >/dev/null 2>&1; read x <&3 & ); exec 3<&-; exec "$@" </dev/null"#;
 
 /// The `setsid` program, at a fixed system path (not looked up on `PATH`).
 #[cfg(unix)]
@@ -1507,45 +1515,66 @@ mod tests {
         let quiet = |cmd: &mut Command| {
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
         };
-        // At a timeout: the shell is not reaped while the list is held.
-        let mut tracked = spawn_tracked(&Shell::default(), "sleep 5", true, quiet).unwrap();
+        let hold = || RUNNING_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // At a timeout: the shell is not reaped while the list is held. The
+        // list is taken before the check can time out (not after a pause a
+        // loaded machine may stretch past the timeout) and kept until well
+        // after it; the check can't end before it is let go.
+        let timeout = Duration::from_millis(500);
+        let mut tracked = spawn_tracked(&Shell::default(), "sleep 30", true, quiet).unwrap();
         let pid = tracked.pid;
+        let held = hold();
+        let (tx, started) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let timed_out = matches!(
-                wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(1), None),
-                Err(Stopped::TimedOut)
-            );
+            let start = Instant::now();
+            tx.send(start).unwrap();
+            let timed_out = matches!(wait_tracked(&mut tracked, start, timeout, None), Err(Stopped::TimedOut));
+            let returned = Instant::now();
             end_tracked(tracked, true);
-            timed_out
+            (timed_out, returned)
         });
-        std::thread::sleep(Duration::from_millis(700));
-        let held = RUNNING_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::thread::sleep(Duration::from_millis(700));
+        let started = started.recv_timeout(Duration::from_secs(30)).expect("the waiter did not start");
+        let past = started + timeout + 2 * CANCEL_POLL + Duration::from_millis(300);
+        std::thread::sleep(past.saturating_duration_since(Instant::now()));
         let shell_unreaped = still_running_now(&pid.to_string());
+        let released = Instant::now();
         drop(held);
-        assert!(waiter.join().unwrap(), "the check did not time out");
+        let (timed_out, returned) = waiter.join().unwrap();
+        assert!(timed_out, "the check did not time out");
+        assert!(returned >= released, "the check ended while the list was held");
         assert!(shell_unreaped, "the shell {pid} was reaped while its group was still listed");
         // After an exit: the sentinel is not stopped while the list is held.
         #[cfg(target_os = "linux")]
         {
             let mut tracked = spawn_tracked(&Shell::default(), "exit 0", true, quiet).unwrap();
             let pid = tracked.pid;
-            assert!(wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(4), None).is_ok());
-            let held = RUNNING_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let ender = std::thread::spawn(move || end_tracked(tracked, true));
+            assert!(wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(30), None).is_ok());
+            let held = hold();
+            let ender = std::thread::spawn(move || {
+                end_tracked(tracked, true);
+                Instant::now()
+            });
+            // Time for the ender to reach the list; it can't get past it.
             std::thread::sleep(Duration::from_millis(400));
             let live_member = live_group_member(pid);
+            let released = Instant::now();
             drop(held);
-            ender.join().unwrap();
+            let ended = ender.join().unwrap();
+            assert!(ended >= released, "the check ended while the list was held");
             assert!(live_member, "the group {pid} lost its sentinel while it was still listed");
-            // A check that signals its own group (`kill 0`) leaves the sentinel.
-            let mut tracked = spawn_tracked(&Shell::default(), "kill 0; sleep 2", true, quiet).unwrap();
-            let pid = tracked.pid;
-            let ended = wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(4), None);
-            let reserved = live_group_member(pid);
-            end_tracked(tracked, true);
-            assert!(ended.is_ok_and(|s| !s.success()), "`kill 0` did not end the check");
-            assert!(reserved, "a check that signalled its own group let its id go");
+            // A check that signals its own group (`kill 0`) at once leaves the
+            // sentinel: it ignores the signal from its start (review fix 460;
+            // before, `kill 0` could come first). `kill 0` ends the shell too,
+            // so each round is quick.
+            for _ in 0..20 {
+                let mut tracked = spawn_tracked(&Shell::default(), "kill 0; sleep 2", true, quiet).unwrap();
+                let pid = tracked.pid;
+                let ended = wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(30), None);
+                let reserved = live_group_member(pid);
+                end_tracked(tracked, true);
+                assert!(ended.is_ok_and(|s| !s.success()), "`kill 0` did not end the check");
+                assert!(reserved, "a check that signalled its own group let its id go");
+            }
         }
     }
 

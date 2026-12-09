@@ -411,8 +411,10 @@ trips. Every step is an event on the protocol stream.
   the list's lock in the same step as its group is stopped, and at a timeout
   or interrupt before its shell is reaped, so stopping all running checks
   never signals a group whose id was let go meanwhile. The sentinel ignores
-  SIGHUP, SIGINT, SIGQUIT and SIGTERM, so a check that signals its own group
-  (`kill 0`) doesn't end it. One that sends its group SIGKILL (`kill -9 0`)
+  SIGHUP, SIGINT, SIGQUIT and SIGTERM from the moment it exists (review fix
+  460: it inherits that, rather than setting it once it runs), so a check
+  that signals its own group (`kill 0`), even as its first command, doesn't
+  end it. One that sends its group SIGKILL (`kill -9 0`)
   does: once its shell is reaped the group's id may then be reused before the
   check ends, and an unrelated group that took it in that window could be
   signalled. That case is documented, not prevented.
