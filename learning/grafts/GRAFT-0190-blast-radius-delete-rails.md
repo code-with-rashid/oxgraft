@@ -377,3 +377,11 @@ sets anywhere on the line is unknown throughout (the text's order says
 nothing about which value holds where there). Appends to a known value are
 followed (SPEC-0006 AC196). Test:
 `variables_set_where_they_may_not_hold_are_unknown`.
+
+## Review fix (iteration 407)
+
+`mktemp` output stood for a temp path wherever it appeared, so
+`d=$(mktemp -d); rm -r "$d"/*` and `rm -r "$(mktemp -d)"/*` were inside;
+if `mktemp` fails they are `rm -r /*`. Only the bare output is inside now;
+a suffix makes the word only known when it runs (a climb out stays
+outside) (SPEC-0006 AC200). Test: `mktemp_output_with_a_suffix_is_unknown`.

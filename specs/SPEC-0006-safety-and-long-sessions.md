@@ -910,3 +910,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `kill -- -$$`) is a risk rail, and `0` and `1` count however many leading
   zeros they are written with (`kill 00`, `kill -9 01`); `kill 0100` is a
   pid.
+- **AC200** (review fix 407, amends AC169) Only the bare output of
+  `mktemp` (`"$(mktemp -d)"`, `"$d"` after `d=$(mktemp -d)`, a trailing `/`
+  allowed) is a temp path inside; with anything after it, it is only known
+  when it runs (if `mktemp` failed, `"$d"/*` is `/*`), unless it climbs out,
+  which stays outside: `d=$(mktemp -d); rm -r "$d"/*`,
+  `rm -r "$(mktemp -d)"/*` and `d=$(mktemp -d); rm -r "$d/build"` are rails.

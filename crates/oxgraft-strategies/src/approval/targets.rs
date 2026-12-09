@@ -1371,8 +1371,13 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
     if value.starts_with('/') {
         const TEMP: &[&str] = &["/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/tmp/"];
         let under_temp = TEMP.iter().find_map(|t| Some((value.strip_prefix(t)?, pattern.strip_prefix(t)?)));
+        // `"$d"/*`, `"$(mktemp -d)"x`: if `mktemp` failed that is `/*` or
+        // `x`, so only the bare output is a temp path (review fix 407).
+        let after_mktemp = value.strip_prefix(MKTEMP).map(|rest| rest.trim_start_matches('/'));
         return match under_temp {
-            Some((v, p)) if reach(v, p, Cx { away: false, depth: 0, ..cx }) == Reach::Inside => Reach::Inside,
+            Some((v, p)) if reach(v, p, Cx { away: false, depth: 0, ..cx }) == Reach::Inside => {
+                if after_mktemp.is_some_and(|rest| !rest.is_empty()) { unknown } else { Reach::Inside }
+            }
             _ => Reach::Outside,
         };
     }
@@ -2863,5 +2868,19 @@ mod tests {
         ]);
         // The append to a known value is followed.
         assert_rails(&["x=~; x+=/.ssh; rm \"$x\""]);
+    }
+
+    // Review fix 407, SPEC-0006 AC200: only `mktemp`'s bare output is a temp
+    // path; with a suffix it is `/…` or a relative path if `mktemp` failed.
+    #[test]
+    fn mktemp_output_with_a_suffix_is_unknown() {
+        assert_rails(&[
+            "d=$(mktemp -d); rm -r \"$d\"/*",
+            "rm -r \"$(mktemp -d)\"/*",
+            "d=$(mktemp -d); rm -r \"$d/build\"",
+            "rm -r \"$(mktemp -d)\"x",
+            "d=$(mktemp -d); rm \"$d/../../etc/passwd\"",
+        ]);
+        assert_not_rails(&["d=$(mktemp -d); rm -r \"$d\"", "rm -r \"$(mktemp -d)/\"", "d=$(mktemp); rm \"$d.bak\""]);
     }
 }
