@@ -1534,3 +1534,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   script levels are still a rail. The reason says which limit: "it nests
   scripts more than five deep (command substitutions, `sh -c`, `eval`) or
   wrappers more than 32 deep".
+- **AC275** (GRAFT-0205, GRAFT-0133, review fix M5, iteration 533)
+  AC258 holds when a workspace `.git` file's `gitdir:` (or that gitdir's
+  `commondir`) is the scratchpad itself: the scratchpad is then read-only
+  for sandboxed commands, though it is listed as writable. The opt-out of a
+  path listed as writable doesn't apply to a gitdir that is the session's
+  scratchpad.

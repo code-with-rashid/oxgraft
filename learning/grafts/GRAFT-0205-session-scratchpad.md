@@ -260,3 +260,11 @@ an extra writable root that such a link leads to (fail closed: that pad or
 grant takes no writes while the link exists); Linux already refuses the
 link. Not run on macOS here; the generated profile is unit-tested
 (SPEC-0006 AC259). Test: `seatbelt_denies_a_writable_root_a_protected_link_leads_to`.
+
+Review fix (iteration 533, review 522 M5): 517 kept a workspace gitdir in
+the scratchpad read-only, but one that named the scratchpad exactly (or
+whose `commondir` did) was dropped by the "listed as writable" opt-out, so
+the workspace's git directory would have been writable through the pad.
+The opt-out no longer applies to a gitdir that is the scratchpad (SPEC-0006
+AC275); theoretical, as the pad's name is per session. Test (bubblewrap
+run included): `a_gitdir_that_is_the_scratchpad_itself_stays_read_only`.

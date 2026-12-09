@@ -112,14 +112,19 @@ fn pointed_gitdirs(dot_git: &Path) -> Vec<PathBuf> {
 /// The roots in `bare` (the session's scratchpad, review fix C1 of iteration
 /// 509) get no protected names of their own, while what another root's names
 /// resolve to inside one of them (a workspace `.git` file whose `gitdir:` is
-/// there) stays read-only, as before 509 (review fix M2, iteration 517).
+/// there) stays read-only, as before 509 (review fix M2, iteration 517),
+/// even when it is the scratchpad itself (review fix M5, iteration 533).
 fn read_only_paths_but(roots: &[PathBuf], bare: &[PathBuf]) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
+    // Git directories a `.git` file names (and their `commondir`).
+    let mut gitdirs: Vec<PathBuf> = Vec::new();
     for root in roots.iter().filter(|r| !bare.contains(r)) {
         for name in READ_ONLY_DIRS.iter().chain(READ_ONLY_FILES) {
             let p = root.join(name);
             if *name == ".git" && p.is_file() {
-                found.extend(pointed_gitdirs(&p));
+                let pointed = pointed_gitdirs(&p);
+                gitdirs.extend(pointed.iter().cloned());
+                found.extend(pointed);
             }
             found.push(p.canonicalize().unwrap_or(p));
         }
@@ -127,7 +132,11 @@ fn read_only_paths_but(roots: &[PathBuf], bare: &[PathBuf]) -> Vec<PathBuf> {
     let explicit = roots.get(1..).unwrap_or_default();
     let mut kept: Vec<PathBuf> = Vec::new();
     for p in found {
-        if roots.iter().any(|r| p.starts_with(r)) && !explicit.contains(&p) && !kept.contains(&p) {
+        // A gitdir that is a bare root itself (`gitdir: <scratchpad>`) stays
+        // read-only: the opt-out is for paths listed as writable on purpose,
+        // not for the session's scratchpad (review fix M5, iteration 533).
+        let opted_out = explicit.contains(&p) && !(bare.contains(&p) && gitdirs.contains(&p));
+        if roots.iter().any(|r| p.starts_with(r)) && !opted_out && !kept.contains(&p) {
             kept.push(p);
         }
     }
@@ -1453,6 +1462,40 @@ mod tests {
         assert!(!text.contains("GDWROTE") && !text.contains("MOVED"), "{text}");
         assert!(text.contains("PADWROTE"), "{text}");
         assert_eq!(std::fs::read_to_string(pad.join("a/gd/HEAD")).unwrap(), "ref: refs/heads/main\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Review fix M5 (iteration 533), SPEC-0006 AC275: a workspace `.git`
+    // file whose `gitdir:` (or its `commondir`) is the scratchpad itself
+    // keeps it read-only, though the scratchpad is listed as writable.
+    #[test]
+    fn a_gitdir_that_is_the_scratchpad_itself_stays_read_only() {
+        let base = temp_ws("pad-is-gitdir");
+        let (ws, pad) = (base.join("ws"), base.join("pad"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(pad.join("wt")).unwrap();
+        std::fs::write(pad.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let pad = pad.canonicalize().unwrap();
+        let roots = writable_roots(&ws, &[pad.to_string_lossy().to_string()]);
+        // `gitdir:` naming the scratchpad.
+        std::fs::write(ws.join(".git"), format!("gitdir: {}\n", pad.display())).unwrap();
+        let ro = read_only_paths_but(&roots, std::slice::from_ref(&pad));
+        assert!(ro.contains(&pad), "{ro:?}");
+        // A gitdir in it whose `commondir` is the scratchpad.
+        std::fs::write(pad.join("wt/commondir"), "..\n").unwrap();
+        std::fs::write(ws.join(".git"), format!("gitdir: {}\n", pad.join("wt").display())).unwrap();
+        let ro = read_only_paths_but(&roots, std::slice::from_ref(&pad));
+        assert!(ro.contains(&pad) && ro.contains(&pad.join("wt")), "{ro:?}");
+        // Without the `.git` file the scratchpad is the command's own.
+        std::fs::remove_file(ws.join(".git")).unwrap();
+        let ro = read_only_paths_but(&roots, std::slice::from_ref(&pad));
+        assert!(!ro.iter().any(|p| p.starts_with(&pad)), "{ro:?}");
+        std::fs::write(ws.join(".git"), format!("gitdir: {}\n", pad.display())).unwrap();
+        let p = pad.to_string_lossy().to_string();
+        let cmd = format!("echo x > '{p}/HEAD' 2>/dev/null && echo PADWROTE; echo done");
+        let Some(text) = run_with(&cmd, &ws, &pad, Some(&pad)) else { return };
+        assert!(!text.contains("PADWROTE") && text.contains("done"), "{text}");
+        assert_eq!(std::fs::read_to_string(pad.join("HEAD")).unwrap(), "ref: refs/heads/main\n");
         let _ = std::fs::remove_dir_all(&base);
     }
 
