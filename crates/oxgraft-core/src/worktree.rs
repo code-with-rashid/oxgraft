@@ -111,6 +111,27 @@ fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
     if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 
+/// The options every patch-producing `git diff` here carries, so the user's
+/// diff config (`diff.noprefix`, `diff.srcPrefix`/`dstPrefix`,
+/// `diff.mnemonicPrefix`, `diff.relative`, `color.ui=always`, external diff
+/// drivers and textconv) can't change the patch's paths or format: a patch
+/// read with the wrong prefix lands in the wrong file (SPEC-0005 AC114).
+const PATCH_DIFF: [&str; 8] = [
+    "--binary",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--no-relative",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--full-index",
+];
+
+/// The options every `git apply` here carries: the `a/`/`b/` prefix that
+/// [`PATCH_DIFF`] writes, and no whitespace "fixing" from `apply.whitespace`,
+/// which would change the content applied (SPEC-0005 AC114).
+const PATCH_APPLY: [&str; 3] = ["--binary", "-p1", "--whitespace=nowarn"];
+
 /// Raw stdout of a git command (patches are bytes, not text).
 fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = crate::git::run(dir, args, None)?;
@@ -209,9 +230,9 @@ fn remove(ws: &Path, path: &Path, branch: &str) {
 /// AC173).
 fn copy_uncommitted(ws: &Path, wt: &Path, prefix: &str) -> Result<(), String> {
     let patch =
-        git_bytes(ws, &["diff", "--binary", "--no-ext-diff", "--no-textconv", crate::git::NO_SUBMODULES, "HEAD"])?;
+        git_bytes(ws, &[&["diff"][..], &PATCH_DIFF[..], &[crate::git::NO_SUBMODULES, "HEAD"][..]].concat())?;
     if !patch.is_empty() {
-        git_stdin(wt, &["apply", "--binary", "--whitespace=nowarn", "-"], &patch)
+        git_stdin(wt, &[&["apply"][..], &PATCH_APPLY[..], &["-"][..]].concat(), &patch)
             .map_err(|e| format!("could not copy the workspace's uncommitted changes: {e}"))?;
     }
     let listing = git_bytes(ws, &["ls-files", "--others", "--exclude-standard", "-z"])?;
@@ -448,13 +469,14 @@ pub fn apply(ws: &Path, id: &str) -> Result<Changes, String> {
     }
     let patch = git_bytes(
         &path,
-        &["diff", "--binary", "--no-ext-diff", "--no-textconv", crate::git::NO_SUBMODULES, &record.base, "HEAD"],
+        &[&["diff"][..], &PATCH_DIFF[..], &[crate::git::NO_SUBMODULES, record.base.as_str(), "HEAD"][..]].concat(),
     )?;
     if !patch.is_empty() {
-        git_stdin(ws, &["apply", "--check", "--binary", "-"], &patch).map_err(|e| {
+        git_stdin(ws, &[&["apply", "--check"][..], &PATCH_APPLY[..], &["-"][..]].concat(), &patch).map_err(|e| {
             format!("the changes in worktree `{id}` don't apply cleanly to the workspace (nothing was changed): {e}")
         })?;
-        git_stdin(ws, &["apply", "--binary", "-"], &patch).map_err(|e| format!("git apply failed: {e}"))?;
+        git_stdin(ws, &[&["apply"][..], &PATCH_APPLY[..], &["-"][..]].concat(), &patch)
+            .map_err(|e| format!("git apply failed: {e}"))?;
     }
     let changes = Changes { record: record.clone(), path: path.clone(), files, outside };
     remove(ws, &path, &record.branch);
@@ -637,6 +659,48 @@ mod tests {
         std::fs::write(path.join("pkg/.oxgraft/sessions/s.json"), "{}").unwrap();
         assert_eq!(finish(&ws, &path, &record).unwrap(), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // SPEC-0005 AC114 (review fix, iteration 703): the user's diff config
+    // (`diff.noprefix`, other prefixes, `diff.relative`, `color.ui=always`,
+    // `apply.whitespace=fix`) can't move a subagent's change into another
+    // file, nor a subdirectory workspace's uncommitted edit, nor alter it.
+    #[test]
+    fn patches_ignore_the_users_diff_config() {
+        let configs: [&[(&str, &str)]; 5] = [
+            &[("diff.noprefix", "true")],
+            &[("diff.mnemonicPrefix", "true")],
+            &[("diff.srcPrefix", "x/y/"), ("diff.dstPrefix", "z/w/")],
+            &[("color.ui", "always"), ("color.diff", "always")],
+            &[("diff.relative", "true"), ("apply.whitespace", "fix")],
+        ];
+        for (n, config) in configs.iter().enumerate() {
+            let (root, ws) = repo_with_subdir(&format!("cfg{n}"));
+            std::fs::write(root.join("a.txt"), "one\n").unwrap();
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::write(ws.join("src/a.txt"), "one\n").unwrap();
+            sh(&root, &["add", "."]);
+            sh(&root, &["commit", "-q", "-m", "more"]);
+            for (key, value) in config.iter() {
+                sh(&root, &["config", key, value]);
+            }
+            // An uncommitted edit in the subdirectory workspace (trailing
+            // whitespace too) reaches the same file in the worktree, unchanged.
+            std::fs::write(ws.join("a.txt"), "one\nuser edit  \n").unwrap();
+            let (path, record) = create_for_subagent(&ws, "x").unwrap();
+            assert_eq!(std::fs::read_to_string(path.join("pkg/a.txt")).unwrap(), "one\nuser edit  \n", "{config:?}");
+            assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "one\n", "{config:?}");
+            // The subagent's change applies to the file it changed.
+            std::fs::write(path.join("pkg/src/a.txt"), "one\ntwo  \n").unwrap();
+            finish(&ws, &path, &record).unwrap().expect("kept");
+            let applied = apply(&ws, &record.id).unwrap_or_else(|e| panic!("{config:?}: {e}"));
+            assert_eq!(applied.files.len(), 1, "{config:?}: {:?}", applied.files);
+            assert_eq!(applied.files[0].path, "src/a.txt", "{config:?}");
+            assert_eq!(std::fs::read_to_string(ws.join("src/a.txt")).unwrap(), "one\ntwo  \n", "{config:?}");
+            assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\nuser edit  \n", "{config:?}");
+            assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\n", "{config:?}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     /// A sandbox with a fixed confinement, for [`sandbox_refusal`].
