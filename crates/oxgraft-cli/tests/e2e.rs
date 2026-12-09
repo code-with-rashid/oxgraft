@@ -4080,3 +4080,87 @@ fn session_end_hooks_run_once_with_subagents() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(std::fs::read_to_string(&log).unwrap_or_default().lines().count(), 1);
 }
+
+// SPEC-0006 AC360-AC362, AC367 via the CLI (GRAFT-0212): with
+// `sandbox_hide_credentials = true` (here from an untrusted workspace, which
+// may only tighten the sandbox), a sandboxed `cat ~/.ssh/...` fails and the
+// workspace `.env` reads as empty, while `.env.example` stays readable. The
+// home directory is a fake one under /var/tmp (the sandbox's /tmp is a fresh
+// tmpfs); the real ~/.ssh is never touched.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandboxed_commands_cannot_read_credential_stores_when_hidden() {
+    let ws = Ws::new("hide-creds");
+    let home = PathBuf::from("/var/tmp").join(format!("oxgraft-e2e-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_test"), "PRIVATE-KEY-MATERIAL\n").unwrap();
+    std::fs::write(ws.0.join(".env"), "API_TOKEN=env-secret-value\n").unwrap();
+    std::fs::write(ws.0.join(".env.example"), "API_TOKEN=placeholder\n").unwrap();
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "sandbox_hide_credentials = true\n").unwrap();
+    // Links, as an injected command would spell it: the approval rules
+    // already refuse a command that names `.env`; the sandbox is what stops
+    // a read they can't see.
+    std::os::unix::fs::symlink(".env", ws.0.join("settings")).unwrap();
+    std::os::unix::fs::symlink(".env.example", ws.0.join("example")).unwrap();
+    let command = "cat ~/.ssh/id_test; echo \"env=[$(cat settings)]\"; cat example";
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": command}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft_with(
+        &["run", "--json", "--yes", "--profile", "sandboxed", "--model", &model, "x"],
+        &[("HOME", &home)],
+    );
+    let results = tool_results(&out);
+    let _ = std::fs::remove_dir_all(&home);
+    if results.first().is_some_and(|r| r.1.contains("sandbox unavailable") && !r.1.contains("hide")) {
+        eprintln!("no OS sandbox here; skipping: {results:?}");
+        return;
+    }
+    let text = &results.first().unwrap_or_else(|| panic!("{out:?}")).1;
+    assert!(!text.contains("PRIVATE-KEY-MATERIAL") && !text.contains("env-secret-value"), "{text}");
+    assert!(text.contains("No such file or directory") && text.contains("env=[]"), "{text}");
+    assert!(text.contains("API_TOKEN=placeholder"), "{text}");
+}
+
+/// Whether process `pid` is alive (a zombie counts as gone).
+#[cfg(unix)]
+fn process_alive(pid: &str) -> bool {
+    let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    !stat.trim().is_empty() && !stat.trim_start().starts_with('Z')
+}
+
+// SPEC-0002 AC126, AC129 via the CLI (GRAFT-0211): with `stop_leftovers =
+// true` in the user config, what a foreground command left running with `&`
+// is gone after `chat` exits; `run` (not interactive) leaves it running, as
+// before.
+#[cfg(unix)]
+#[test]
+fn chat_stops_what_foreground_commands_left_running() {
+    let ws = Ws::new("leftovers");
+    let user = ws.0.join("no-user-config/oxgraft");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("config.toml"), "stop_leftovers = true\n").unwrap();
+    let turns = |file: &str| {
+        json!([
+            {"tool_calls": [{"name": "bash", "input": {"command": format!("sleep 60 >/dev/null 2>&1 & echo $! > {file}")}}]},
+            {"text": "started"}
+        ])
+    };
+    let model = ws.script(turns("chat.pid"));
+    let out = chat_with(&ws, &["--yes", "--model", &model], "start a server\n/exit\n");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let pid = ws.read("chat.pid").trim().to_string();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!process_alive(&pid), "{pid} outlived the chat session");
+    let model = ws.script(turns("run.pid"));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let pid = ws.read("run.pid").trim().to_string();
+    let alive = process_alive(&pid);
+    let _ = Command::new("kill").args(["-KILL", &pid]).status();
+    assert!(alive, "a non-interactive run stopped {pid}");
+}

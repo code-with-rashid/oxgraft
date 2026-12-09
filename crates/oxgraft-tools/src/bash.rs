@@ -109,6 +109,18 @@ fn invocation(
     }
 }
 
+/// Wait up to one slice for the shell; with `unreaped` (GRAFT-0211, Unix)
+/// without reaping it, so its pid, the group id, stays taken.
+fn wait_slice(child: &mut std::process::Child, unreaped: bool) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(unix)]
+    if unreaped {
+        return crate::background::wait_unreaped(child, Duration::from_millis(200));
+    }
+    #[cfg(not(unix))]
+    let _ = unreaped;
+    child.wait_timeout(Duration::from_millis(200))
+}
+
 fn shell(command: &str) -> Command {
     let (program, args, env) = invocation(&shell_kind(), command, cfg!(windows));
     let mut c = Command::new(program);
@@ -334,9 +346,23 @@ impl Bash {
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
         let mut interrupted = false;
         let mut moved = None;
+        // GRAFT-0211 (trial, SPEC-0002 AC125-AC130): an unconfined foreground
+        // command's shell is waited for without being reaped, and what it left
+        // running in its group is kept to stop at session end. A sandboxed
+        // command's leftovers end with it (bubblewrap's PID namespace); a
+        // writing subagent's are stopped below.
+        let track = cfg!(unix) && crate::background::tracking_leftovers() && sandboxed.is_none() && !foreground_only;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut left: Vec<u32> = Vec::new();
         let status = loop {
-            match child.wait_timeout(Duration::from_millis(200)) {
-                Ok(Some(status)) => break Some(status),
+            match wait_slice(&mut child, track) {
+                Ok(Some(status)) => {
+                    #[cfg(unix)]
+                    if track {
+                        left = crate::background::keep_leftovers(child);
+                    }
+                    break Some(status);
+                }
                 Ok(None) => {
                     let cancelled = ctx.cancel.load(std::sync::atomic::Ordering::Relaxed);
                     if cancelled || std::time::Instant::now() >= deadline {
@@ -423,6 +449,9 @@ impl Bash {
         }
         if !stderr.trim().is_empty() {
             out.push_str(&format!("--- stderr ---\n{}\n", stderr.trim_end()));
+        }
+        if !left.is_empty() {
+            out.push_str(&crate::background::leftover_note(&left));
         }
         let failed = status.is_some_and(|s| !s.success());
         let denied = proxy.as_ref().map(|p| p.take_denied()).unwrap_or_default();
@@ -1667,6 +1696,102 @@ mod tests {
         std::thread::sleep(Duration::from_secs(3));
         assert!(!f.dir.join("late1.txt").exists(), "a child outlived the timeout");
         assert!(!f.dir.join("late2.txt").exists(), "a child outlived Ctrl-C");
+    }
+
+    /// Whether process `pid` is alive (not gone, not a zombie).
+    #[cfg(unix)]
+    fn alive(pid: &str) -> bool {
+        let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        !stat.trim().is_empty() && !stat.trim_start().starts_with('Z')
+    }
+
+    /// Whether process `pid` exists at all, a zombie included.
+    #[cfg(unix)]
+    fn exists(pid: &str) -> bool {
+        !String::from_utf8_lossy(&Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap().stdout)
+            .trim()
+            .is_empty()
+    }
+
+    /// The pids a command wrote to `name`, one per line.
+    #[cfg(unix)]
+    fn pids(f: &Fixture, name: &str) -> Vec<String> {
+        f.read(name).lines().map(str::to_string).collect()
+    }
+
+    // SPEC-0002 AC125-AC130 (GRAFT-0211): with the trial on, what a
+    // foreground command left in its process group (`&`, `nohup … &`) keeps
+    // running between calls, is named in the result and is stopped by
+    // `stop_leftovers_now`; the shell stays a zombie until then, so the group
+    // id can't be reused. A command that leaves nothing gets no note and its
+    // shell is reaped. `setsid` escapes, as documented. Off by default.
+    // One test: stopping is global, so parallel cases would stop each other's.
+    #[cfg(unix)]
+    #[test]
+    fn leftovers_are_kept_named_and_stopped_at_session_end() {
+        let f = Fixture::new("leftovers");
+        // Off (the default): no note, nothing kept.
+        let out = f.run(&Bash, json!({"command": "sleep 30 >/dev/null 2>&1 & echo $! > off.pid"}));
+        assert!(!out.content.contains("left running"), "{}", out.content);
+        let off = pids(&f, "off.pid");
+        crate::background::TEST_STOP_LEFTOVERS.with(|c| c.set(true));
+        // Nothing left: no note, the shell is reaped.
+        let out = f.run(&Bash, json!({"command": "echo $$ > none.pid"}));
+        assert!(!out.content.contains("left running"), "{}", out.content);
+        assert!(!exists(&pids(&f, "none.pid")[0]), "a shell that left nothing was not reaped");
+        // `&` and `nohup … &`: named in the result, still running after it.
+        let cmd = "echo $$ > shell.pid; sleep 30 >/dev/null 2>&1 & echo $! > left.pid; \
+                   nohup sleep 30 >/dev/null 2>&1 & echo $! >> left.pid";
+        let out = f.run(&Bash, json!({"command": cmd}));
+        let left = pids(&f, "left.pid");
+        assert_eq!(left.len(), 2);
+        assert!(out.content.contains("[left running in its process group: 2 processes (pid "), "{}", out.content);
+        for pid in &left {
+            assert!(out.content.contains(pid.as_str()), "{pid}: {}", out.content);
+            assert!(alive(pid), "{pid} was stopped before the session ended");
+        }
+        let shell = pids(&f, "shell.pid").remove(0);
+        assert!(exists(&shell) && !alive(&shell), "the shell {shell} must stay a zombie, holding the group id");
+        // `setsid` leaves the group (and session): out of reach, as documented.
+        // (macOS has no `setsid` command.)
+        let mut escaped = Vec::new();
+        if cfg!(target_os = "linux") {
+            let cmd = "setsid sleep 30 >/dev/null 2>&1 & echo $! > escaped.pid; sleep 0.3";
+            let out = f.run(&Bash, json!({ "command": cmd }));
+            escaped = pids(&f, "escaped.pid");
+            assert!(!out.content.contains(&format!("pid {}", escaped[0])), "{}", out.content);
+        }
+        // Session end.
+        let started = std::time::Instant::now();
+        crate::background::stop_leftovers_now();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(100));
+        for pid in &left {
+            assert!(!alive(pid), "{pid} outlived the session");
+        }
+        assert!(!exists(&shell), "the shell {shell} was not reaped after its group was stopped");
+        for pid in &escaped {
+            assert!(alive(pid), "setsid is documented as out of reach");
+        }
+        assert!(alive(&off[0]), "with the trial off nothing is kept");
+        crate::background::TEST_STOP_LEFTOVERS.with(|c| c.set(false));
+        for pid in escaped.iter().chain(&off) {
+            let _ = Command::new("kill").args(["-KILL", pid]).status();
+        }
+        // Nothing kept: returns at once.
+        let started = std::time::Instant::now();
+        crate::background::stop_leftovers_now();
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn leftover_notes_name_count_and_pids() {
+        let one = crate::background::leftover_note(&[42]);
+        assert!(one.starts_with("[left running in its process group: 1 process (pid 42); it is kept"), "{one}");
+        let many: Vec<u32> = (1..=12).collect();
+        let note = crate::background::leftover_note(&many);
+        assert!(note.contains("12 processes (pid 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, …); they are"), "{note}");
     }
 
     // SPEC-0002 AC117 (review fix): a character split between the kept head

@@ -2,7 +2,7 @@
 id: GRAFT-0211
 title: Stop what the agent's shell commands left running when an interactive session ends
 kind: adopt
-status: proposed
+status: trial
 seam: tools
 donor: oh-my-pi
 donor_version: "v19.4.10"
@@ -75,17 +75,44 @@ the existing TERM-then-KILL grace when nothing is left.
 
 ## Implementation
 
-Proposed, not implemented. Sketch: record the process group of each
-foreground command whose leader exited while other members still existed
-(checked once at command end), keep the leader unreaped (a zombie) or
-re-check membership before signalling, as `background.rs` already does for
-registered jobs, so a reused pgid is never hit; at session end send the
-recorded groups TERM then KILL through the existing `stop_all` path. On
-Windows, a job object per command would give the same; until then Windows
-keeps today's behaviour and says so. Processes that leave the group
-(`setsid`, double fork into a new session) stay out of reach outside
-bubblewrap, as AC114 already documents. Needs a SPEC-0002 amendment to
-AC114 and an opt-out for users who want servers to outlive the session.
+Iteration 721 (SPEC-0002 AC125-AC130, amending AC114). Trial behind the
+config flag `stop_leftovers = true` (off by default; user config or a
+trusted workspace), `chat` only; no seam or core change, not a strategy
+(the tools crate has a process-wide switch, `background::set_stop_leftovers`,
+which `chat` sets). Unix only.
+
+- Each command already leads its own process group (AC114). With the flag
+  on, an unconfined foreground command's shell is waited for with
+  `waitid(WNOWAIT)` (rustix, no `unsafe`), so it is not reaped. When it has
+  exited, the group's live members are listed once (`/proc` on Linux, `ps`
+  elsewhere). None: the shell is reaped as before. Some: the shell stays a
+  zombie, so its pid, the group id, can't be reused, and the group is kept.
+- The result gets one line naming the count and the pids (at most 10).
+- Session end is `kill_all`/`StopOnDrop` (`/exit`, end of input, a second
+  Ctrl-C, SIGTERM/SIGHUP, early return): TERM to each kept group, KILL once
+  all are empty or after 500 ms, then the shells are reaped. Nothing kept:
+  no delay. Groups that emptied on their own are reaped when the next one
+  is kept.
+- Caught: `cmd &`, `nohup cmd &`, `disown`, `( … ) &`, forks that stay in the
+  group. Not caught: `setsid`, daemons that double-fork and call `setsid`,
+  `set -m`, `systemd-run`, `docker run -d`, anything that calls `setpgid`.
+  A child subreaper (`PR_SET_CHILD_SUBREAPER`) would catch the orphans of
+  double forks too, but Oxgraft would then have to reap every orphan
+  without stealing `std::process::Child` statuses; a cgroup needs a
+  delegated cgroup v2 subtree. Both left for later.
+- Unchanged: `run` (a CI script's server may outlive it), sandboxed
+  commands (bubblewrap's PID namespace ends them; Seatbelt keeps AC114),
+  writing subagents' commands (killed at once, SPEC-0003 AC71),
+  `background: true` jobs.
+- Windows: not covered. A Job Object per command would do it, but the
+  Win32 calls need `unsafe` (or a new dependency wrapping them), so
+  leftovers there keep running as before.
+
+Verified on Linux: `leftovers_are_kept_named_and_stopped_at_session_end`
+(`&` and `nohup … &` named, alive after the call, the shell a zombie until
+the stop, gone after it; `setsid` escapes; off by default) and through the
+CLI `chat_stops_what_foreground_commands_left_running` (gone after `chat`
+exits, still running after `run`).
 
 ## Evaluation
 

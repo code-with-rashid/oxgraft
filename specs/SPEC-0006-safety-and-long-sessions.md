@@ -2131,3 +2131,83 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   writable paths (AC338). On macOS the same paths go into the Seatbelt
   profile's write denials, which also stop a missing file from being
   created (no placeholder needed); unconfirmed for want of a Mac.
+- **AC360** (GRAFT-0212, trial; iteration 720) With
+  `sandbox_hide_credentials = true`, sandboxed commands can't read these
+  credential stores under `HOME`: the directories `~/.ssh`, `~/.aws`,
+  `~/.gnupg`, `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.config/gh`, and
+  the files `~/.docker/config.json`, `~/.netrc`, `~/.git-credentials`. Under
+  bubblewrap each existing directory is replaced by an empty tmpfs
+  remounted read-only (`--tmpfs`, `--remount-ro`) and each file by
+  `/dev/null` (`--ro-bind`), after every other mount, so `cat ~/.ssh/id_rsa`
+  fails with "No such file or directory", `~/.netrc` reads as empty, nothing
+  written there lands anywhere, and a hidden path can't be removed, renamed
+  or hard-linked (a mount point). A store that doesn't exist is left alone
+  (the home directory is read-only, so the command can't create it).
+- **AC361** (GRAFT-0212) A workspace secrets file is one named `.env` or
+  `.env.<name>`, in any case, except the committed templates
+  `.env.example`, `.env.sample`, `.env.template`, `.env.defaults`,
+  `.env.dist` and `.env.schema` (after Codewhale v0.10.5, which exempted
+  them because hiding them broke `git status`), which stay readable.
+  `.envrc`, `.env.` and `.environment` are not secrets files.
+- **AC362** (GRAFT-0212) The workspace's secrets files are found by the
+  nested-repository walk of AC337, which runs before every sandboxed
+  command and caches unchanged directories (AC347), so finding them costs
+  no extra directory reads. Under bubblewrap each regular file (or link to
+  one) is replaced by `/dev/null`; a link is hidden at its target, so
+  reading it through any link (`ln -s .env settings; cat settings`) gives
+  nothing. A directory named `.env` (usually a Python virtualenv), or a link
+  to one, is not hidden, nor is a link that leads nowhere. A secrets file a
+  command creates is hidden from the next command on, not from the one
+  that made it.
+- **AC363** (GRAFT-0212; unconfirmed for want of a Mac) Under Seatbelt the
+  profile ends with `(deny file-read* …)` for the stores (`subpath` for
+  directories, `literal` for files and for a link's own path), then, for
+  each writable root, `(deny file-read-data (regex …))` for every path whose
+  last component is `.env` or `.env.<name>` (any case), made later or not,
+  followed by `(allow file-read-data (regex …))` for the templates of AC361
+  (later rules win). Only `file-read-data` for `.env` names, so `lstat`
+  (and `git status`) still works; listing a `.env` directory is denied too.
+- **AC364** (GRAFT-0212) Stores are resolved through links before they are
+  hidden: a `~/.aws` that links to `~/dotfiles/aws` hides the target, the
+  real files, whatever path reaches them; Seatbelt also denies the link's
+  own path. A file inside a hidden directory is hidden with it, not
+  mounted on separately.
+- **AC365** (GRAFT-0212) Fail closed: with hiding on, the sandbox is
+  refused (the command is not run, `sandbox unavailable`) when `HOME` is not
+  set to an absolute path or can't be resolved, when a store exists but
+  can't be resolved or looked at (a dangling `~/.kube` link, a permission
+  error), when a secrets file can't be resolved for any reason but its
+  absence, or when the workspace or another writable root is inside a
+  store (hiding the store would hide it). A store that vanishes between the
+  check and bubblewrap's start makes bubblewrap fail (no `-try` mount).
+- **AC366** (GRAFT-0212) When hiding is on and the profile's sandbox
+  confines commands, the system prompt names the hidden stores and says
+  `.env` files read as empty, templates excepted, and that the model
+  should not look for another way to read them but say which step needs a
+  secret. Nothing is added when commands run unconfined.
+- **AC367** (GRAFT-0212) `sandbox_hide_credentials` is off by default and
+  applies to every sandboxed command of `run` and `chat` (subagents',
+  `bash` and custom tools alike). Any config may turn it on, an untrusted
+  workspace included (it only narrows the sandbox); only the user config
+  or a trusted workspace may turn it off (an untrusted workspace's `false`
+  is ignored with a warning). `oxgraft config` shows it. No profile turns
+  it on yet, `sandboxed` included: changing that profile needs the
+  evaluation the graft record asks for.
+- **AC368** (GRAFT-0212) Hiding is in the OS sandbox only. The approval
+  rules that refuse a command or a file tool naming a `.env` file
+  (GRAFT-0128) are unchanged and still apply first; the file tools
+  (`read`, `grep`, …), which run in Oxgraft's own process, are not affected
+  by `sandbox_hide_credentials`, and neither are commands run without a
+  sandbox (`sandbox = "none"`).
+- **AC369** (documentation, GRAFT-0212) Known gaps: a hard link to a
+  secret made before the session (another name for the same file, which a
+  path-based hide can't see) and a copy of one; secrets files inside the
+  workspace's own protected directories, which the walk doesn't enter
+  (`.git`, `.oxgraft`, `.agents`, `.claude`, `.codex`, `.gemini`), and
+  under extra writable paths (a sandbox expansion, the scratchpad); other
+  credential files (`~/.npmrc`, `~/.cargo/credentials.toml`, `~/.pypirc`,
+  `.envrc`, cloud SDKs not listed) and other users' home directories; the
+  stores of another `HOME` than Oxgraft's (`sudo` keeps the caller's
+  `HOME` or not, depending on the system); and secrets in the environment,
+  which GRAFT-0094 covers instead. Windows has no OS sandbox, so nothing is
+  hidden there.

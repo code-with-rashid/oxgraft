@@ -45,6 +45,15 @@ pub fn sandbox_check(workspace: &std::path::Path) -> Result<String, String> {
 /// step with core's `sandbox_expansion::PROTECTED_NAMES` (SPEC-0006 AC335).
 pub use sandbox::{READ_ONLY_DIRS as SANDBOX_READ_ONLY_DIRS, READ_ONLY_FILES as SANDBOX_READ_ONLY_FILES};
 
+/// GRAFT-0212 (trial, SPEC-0006 AC360-AC366): the credential stores and
+/// workspace `.env` files the OS sandbox hides when this is on, and what the
+/// model is told about them.
+pub use sandbox::{
+    CREDENTIAL_DIRS as SANDBOX_CREDENTIAL_DIRS, CREDENTIAL_FILES as SANDBOX_CREDENTIAL_FILES,
+    hidden_credentials_note as sandbox_hidden_credentials_note, is_env_secret,
+    set_hide_credentials as set_sandbox_hide_credentials,
+};
+
 /// Default cap on characters returned to the model per tool call.
 pub const DEFAULT_MAX_OUTPUT: usize = 30_000;
 

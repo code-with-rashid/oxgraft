@@ -466,3 +466,45 @@ tools beat many overlapping ones) that is safe by default.
   end of a read until its next read (or its end), so stdout and stderr
   sharing the buffer, or a command moved to the background (GRAFT-0141)
   mid-character, never split one either.
+- **AC125** (GRAFT-0211, trial; iteration 721; amends AC114) With
+  `stop_leftovers = true`, in `chat` only, an unconfined foreground `bash`
+  command (a custom tool's included) is waited for on Unix without reaping
+  its shell (`waitid` with `WNOWAIT`). When the shell has exited, its
+  process group is checked once: if no live process is left in it, the
+  shell is reaped as before; if some are (`server &`, `nohup … &`,
+  `disown`, `( … ) &`), the shell is kept unreaped and the group is
+  recorded, and those processes keep running between turns.
+- **AC126** (GRAFT-0211) When the chat session ends (`/exit`, end of
+  input, a second Ctrl-C, SIGTERM or SIGHUP, or an early return or panic,
+  through `kill_all` and `StopOnDrop`), each recorded group gets SIGTERM,
+  then, once every group is empty or at most 500 ms later, SIGKILL, and
+  the kept shells are reaped. With nothing recorded this adds no delay.
+  `/clear` and `/resume` don't end the session for this purpose.
+- **AC127** (GRAFT-0211) A command that left processes running ends its
+  result with `[left running in its process group: N process(es) (pid …);
+  … kept between turns and stopped when the session ends; stop … sooner
+  with `kill` if no longer needed]`, naming at most 10 pids.
+- **AC128** (GRAFT-0211) No process outside the command's own group is
+  ever signalled: the kept shell is a zombie whose pid is the group id, so
+  the id can't be given to another process or group until the shell is
+  reaped, which happens only after the group was signalled. Groups that
+  have emptied are reaped when the next leftover is recorded, so zombies
+  don't pile up. Membership is read from `/proc` on Linux and from `ps`
+  elsewhere; where `ps` can't be run the group is recorded without a note
+  (stopping it later is still safe).
+- **AC129** (GRAFT-0211) Off by default. User config or a trusted
+  workspace only (an untrusted workspace's setting is ignored with a
+  warning). `run` (interactive or not) keeps AC114's behaviour, so a CI
+  script's server can outlive the run. Unaffected: sandboxed commands
+  (bubblewrap's PID namespace ends with the command; under Seatbelt they
+  keep AC114's behaviour), a writing subagent's commands (killed when
+  they end, SPEC-0003 AC71), and `background: true` commands, which are
+  stopped as before.
+- **AC130** (documentation, GRAFT-0211) What is not caught: a process that
+  leaves the group (`setsid`, a daemon that double-forks and calls
+  `setsid`, a shell with job control `set -m`, `systemd-run`, a container
+  started with `docker run -d`, anything that calls `setpgid`), which no
+  process-group mechanism can see without `unsafe` (a child subreaper or a
+  cgroup is future work). On Windows nothing changes: a Job Object needs
+  `unsafe` Win32 calls, so leftovers there keep running after the session
+  as before.

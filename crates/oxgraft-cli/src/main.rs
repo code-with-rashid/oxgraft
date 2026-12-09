@@ -1081,6 +1081,8 @@ struct Setup {
     user_rules: Vec<oxgraft_strategies::approval::Rule>,
     /// GRAFT-0174: hosts reachable from the sandbox through the egress proxy.
     sandbox_network: Vec<String>,
+    /// GRAFT-0211: `chat` stops foreground commands' leftovers at session end.
+    stop_leftovers: bool,
     /// GRAFT-0175: what diagnostics after edits asks; chat points it at the
     /// current approval mode.
     diagnostics_gate: Option<DiagnosticsGate>,
@@ -1441,6 +1443,13 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     if !extra.is_empty() {
         extra.insert(0, "Additional instructions from the user's configuration:".into());
     }
+    // GRAFT-0212 (trial, SPEC-0006 AC366, AC367): sandboxed commands can't
+    // read credential stores or `.env` files; the model is told which, so it
+    // asks instead of retrying. Nothing is said when commands run unconfined.
+    oxgraft_tools::set_sandbox_hide_credentials(cfg.sandbox_hide_credentials);
+    if cfg.sandbox_hide_credentials && confines_writes(toolkit.sandbox.as_ref()) {
+        extra.push(oxgraft_tools::sandbox_hidden_credentials_note());
+    }
     if common.plan {
         // Plan mode (GRAFT-0070): edits and commands are denied by read-only mode.
         extra.push(PLAN_INSTRUCTIONS.into());
@@ -1512,6 +1521,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             r
         },
         sandbox_network: cfg.sandbox_network.clone(),
+        stop_leftovers: cfg.stop_leftovers,
         diagnostics_gate,
         mode: cfg.approval_mode.clone(),
         provider,
@@ -1985,6 +1995,8 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "writing_subagents", cfg.writing_subagents),
         format!("{:<20} {}", "sandbox_expansion", cfg.sandbox_expansion),
         format!("{:<20} {}", "scratchpad", cfg.scratchpad),
+        format!("{:<20} {}", "sandbox_hide_credentials", cfg.sandbox_hide_credentials),
+        format!("{:<20} {}", "stop_leftovers", cfg.stop_leftovers),
         format!(
             "{:<20} {}",
             "finish_checklist",
@@ -2507,6 +2519,10 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
     let _stop_background = oxgraft_tools::background::StopOnDrop;
     let common = &resumed_common(common, resume.as_deref(), fork.as_deref())?;
     let s = setup(common)?;
+    // GRAFT-0211 (trial, SPEC-0002 AC125-AC130): interactive sessions only.
+    // What foreground commands leave in their process group is stopped with
+    // the background commands when chat exits (`StopOnDrop`, `kill_all`).
+    oxgraft_tools::background::set_stop_leftovers(s.stop_leftovers);
     let mut session = open_session(&s, resume, fork)?;
     // A planted `.oxgraft` or `.oxgraft/sessions` symlink: chat, but save nothing (SPEC-0004 AC53).
     if let Some(warning) = session.check_storage() {

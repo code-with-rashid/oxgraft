@@ -413,6 +413,7 @@ pub fn kill_all() {
     let mut procs: Vec<&mut Process> = reg.values_mut().collect();
     stop_all(&mut procs);
     reg.clear();
+    drop(reg);
     let groups = std::mem::take(&mut *foreground().lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(unix)]
     for pgid in groups {
@@ -420,6 +421,194 @@ pub fn kill_all() {
     }
     #[cfg(not(unix))]
     drop(groups);
+    stop_leftovers_now();
+}
+
+// ------------------------------------------------- leftovers (GRAFT-0211)
+
+/// GRAFT-0211 (trial, SPEC-0002 AC125-AC130): keep track of what a
+/// foreground command left running in its process group (`server &`,
+/// `nohup … &`, `disown`), and stop it when the session ends. Off by
+/// default; the binary turns it on for `chat` from `stop_leftovers`.
+static STOP_LEFTOVERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests turn the trial on for their own thread only.
+    pub(crate) static TEST_STOP_LEFTOVERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Turn leftover tracking (GRAFT-0211) on or off for later foreground commands.
+pub fn set_stop_leftovers(on: bool) {
+    STOP_LEFTOVERS.store(on, Ordering::SeqCst);
+}
+
+/// Whether foreground commands' leftovers are tracked now.
+pub(crate) fn tracking_leftovers() -> bool {
+    #[cfg(test)]
+    if TEST_STOP_LEFTOVERS.with(std::cell::Cell::get) {
+        return true;
+    }
+    STOP_LEFTOVERS.load(Ordering::SeqCst)
+}
+
+/// A foreground command whose process group still had members when its
+/// shell exited. The shell is kept unreaped (a zombie) until the group is
+/// stopped: its pid is the group id, so no other process or group can get
+/// that id meanwhile, and signalling the group can only reach what the
+/// command started (SPEC-0002 AC128).
+#[cfg(unix)]
+struct Leftover {
+    child: Child,
+    pgid: u32,
+}
+
+#[cfg(unix)]
+fn leftovers() -> &'static Mutex<Vec<Leftover>> {
+    static L: OnceLock<Mutex<Vec<Leftover>>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Wait up to `slice` for `child` to exit without reaping it (`waitid` with
+/// `WNOWAIT`), so its pid stays taken; the exit status, once it has exited.
+#[cfg(unix)]
+pub(crate) fn wait_unreaped(
+    child: &mut Child,
+    slice: std::time::Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    use std::os::unix::process::ExitStatusExt as _;
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let deadline = std::time::Instant::now() + slice;
+    loop {
+        if let Some(s) = waitid(WaitId::Pid(Pid::from_child(child)), options)? {
+            // The raw wait status std understands: the code in the second
+            // byte, or the signal (with 0x80 for a core dump).
+            let raw = match (s.exit_status(), s.terminating_signal()) {
+                (Some(code), _) => (code & 0xff) << 8,
+                (None, Some(sig)) => (sig & 0x7f) | if s.dumped() { 0x80 } else { 0 },
+                (None, None) => 0,
+            };
+            return Ok(Some(std::process::ExitStatus::from_raw(raw)));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The live (not zombie) processes in process group `pgid`, or `None` when
+/// that can't be told: Linux reads `/proc`, other Unix systems ask `ps`.
+#[cfg(unix)]
+pub(crate) fn group_members(pgid: u32) -> Option<Vec<u32>> {
+    let mut found = Vec::new();
+    if cfg!(target_os = "linux") {
+        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            // Gone since the listing: not a member.
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+            // `pid (comm) state ppid pgrp …`; the name may hold spaces and parentheses.
+            let Some((_, rest)) = stat.rsplit_once(')') else { continue };
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            if fields.get(2).and_then(|g| g.parse::<u32>().ok()) == Some(pgid) && fields.first() != Some(&"Z") {
+                found.push(pid);
+            }
+        }
+        return Some(found);
+    }
+    let ps = ["/bin/ps", "/usr/bin/ps"].into_iter().find(|p| std::path::Path::new(p).is_file())?;
+    let out = std::process::Command::new(ps)
+        .args(["-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if let [pid, group, stat, ..] = f.as_slice()
+            && group.parse::<u32>().ok() == Some(pgid)
+            && !stat.starts_with('Z')
+            && let Ok(pid) = pid.parse::<u32>()
+        {
+            found.push(pid);
+        }
+    }
+    Some(found)
+}
+
+/// After a foreground command's shell exited (unreaped, [`wait_unreaped`]):
+/// if its process group still has members, keep the shell unreaped and the
+/// group to stop at session end, and return the members (SPEC-0002 AC125,
+/// AC127); otherwise reap the shell. When membership can't be told, the
+/// group is kept without a note: stopping it later is still safe.
+#[cfg(unix)]
+pub(crate) fn keep_leftovers(mut child: Child) -> Vec<u32> {
+    let pgid = child.id();
+    let members = group_members(pgid);
+    if members.as_ref().is_some_and(Vec::is_empty) {
+        let _ = child.wait();
+        return Vec::new();
+    }
+    let mut kept = leftovers().lock().unwrap_or_else(|e| e.into_inner());
+    // Groups that have emptied since: reap their shells, so zombies don't pile up.
+    kept.retain_mut(|l| {
+        if group_members(l.pgid).is_some_and(|m| m.is_empty()) {
+            let _ = l.child.wait();
+            return false;
+        }
+        true
+    });
+    kept.push(Leftover { child, pgid });
+    members.unwrap_or_default()
+}
+
+/// The line a foreground command's result gets when it left `members`
+/// running (SPEC-0002 AC127).
+pub(crate) fn leftover_note(members: &[u32]) -> String {
+    const SHOWN: usize = 10;
+    let mut pids: Vec<String> = members.iter().take(SHOWN).map(u32::to_string).collect();
+    if members.len() > SHOWN {
+        pids.push("…".into());
+    }
+    format!(
+        "[left running in its process group: {} process{} (pid {}); {} kept between turns and stopped when the \
+         session ends; stop {} sooner with `kill` if no longer needed]\n",
+        members.len(),
+        if members.len() == 1 { "" } else { "es" },
+        pids.join(", "),
+        if members.len() == 1 { "it is" } else { "they are" },
+        if members.len() == 1 { "it" } else { "them" },
+    )
+}
+
+/// Stop every kept group (SPEC-0002 AC126): TERM, then KILL after a short
+/// grace period (at once when the groups are empty), then reap the shells.
+/// Nothing kept (the trial off, or nothing left): returns at once.
+pub fn stop_leftovers_now() {
+    #[cfg(unix)]
+    {
+        let mut kept = std::mem::take(&mut *leftovers().lock().unwrap_or_else(|e| e.into_inner()));
+        if kept.is_empty() {
+            return;
+        }
+        for l in &kept {
+            signal_pgid(l.pgid, "TERM");
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline
+            && kept.iter().any(|l| group_members(l.pgid).is_none_or(|m| !m.is_empty()))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        for l in &mut kept {
+            signal_pgid(l.pgid, "KILL");
+            let _ = l.child.wait();
+        }
+    }
 }
 
 /// Stops every background process when dropped, so early returns and panics

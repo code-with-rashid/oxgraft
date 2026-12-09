@@ -295,6 +295,40 @@ unconfirmed (ADR 0020, known sandbox gaps).
 On Windows there is no OS sandbox yet; use `read-only` or
 `suggest` there, or run inside a container with the `ci` profile.
 
+### Hiding credentials (trial)
+
+By default the sandbox limits writes, not reads: a sandboxed `cat
+~/.ssh/id_ed25519` works, and its output goes to the model. With
+`sandbox_hide_credentials = true` (GRAFT-0212, after Codewhale; off by
+default, SPEC-0006 AC360-AC369) sandboxed commands can't read:
+
+- `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.azure`, `~/.kube`
+  and `~/.config/gh` (each looks like an empty, read-only directory), and
+  `~/.docker/config.json`, `~/.netrc` and `~/.git-credentials` (empty files);
+- the workspace's `.env` and `.env.<name>` files, in any directory (they
+  read as empty); the committed templates `.env.example`, `.env.sample`,
+  `.env.template`, `.env.defaults`, `.env.dist` and `.env.schema` stay
+  readable, and a `.env` directory (a Python virtualenv) is left alone.
+
+Links are followed first, so `~/.aws -> ~/dotfiles/aws` or `settings -> .env`
+hide the real files. The `.env` files are found by the walk Oxgraft already
+makes before each sandboxed command, so this costs no extra directory reads.
+The model is told which paths are hidden. Any config may turn it on, an
+untrusted workspace's included; only your user config or a trusted workspace
+may turn it off. If a store can't be hidden (a dangling `~/.kube` link, no
+`HOME`, a workspace inside `~/.aws`), the command is refused, not run
+unconfined.
+
+What breaks: `git push` over ssh and anything else that needs those keys or
+tokens inside the sandbox (most already fail for want of network or of the ssh
+agent's socket). What it doesn't cover: a hard link or copy of a secret made
+before the session, `.env` files inside `.git`, `.oxgraft`, `.claude` and the
+other protected directories or under extra writable paths, credential files
+not listed (`~/.npmrc`, `~/.cargo/credentials.toml`, `.envrc`), the `read` and
+`grep` tools (they don't run in the sandbox; the approval rules already refuse
+`.env` there), and Windows, which has no sandbox. On macOS this is
+unconfirmed for want of a Mac.
+
 ### Network allowlist
 
 By default a sandboxed command has no network at all. To let package managers

@@ -116,6 +116,15 @@ pub struct FileConfig {
     /// user data dir, that sandboxed commands may write (GRAFT-0205, trial;
     /// default false). User config or trusted workspaces only.
     pub scratchpad: Option<bool>,
+    /// Hide credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, …) and
+    /// workspace `.env` / `.env.*` files from sandboxed shell commands
+    /// (GRAFT-0212, trial; default false). Any config may turn it on; only
+    /// the user config or a trusted workspace may turn it off.
+    pub sandbox_hide_credentials: Option<bool>,
+    /// In `chat`, stop what foreground shell commands left running in their
+    /// process group (`server &`, `nohup … &`) when the session ends
+    /// (GRAFT-0211, trial; default false). User config or trusted workspaces only.
+    pub stop_leftovers: Option<bool>,
     /// Before the model finishes a turn that changed files, send it a short
     /// self-review checklist once (GRAFT-0179, trial; default false): `true`
     /// for the built-in list, or the path of a checklist file (at most 4 KiB).
@@ -228,6 +237,10 @@ pub struct Config {
     pub sandbox_expansion: bool,
     /// GRAFT-0205: a per-session scratchpad outside the workspace.
     pub scratchpad: bool,
+    /// GRAFT-0212: sandboxed commands can't read credential stores or `.env` files.
+    pub sandbox_hide_credentials: bool,
+    /// GRAFT-0211: `chat` stops foreground commands' leftovers at session end.
+    pub stop_leftovers: bool,
     /// GRAFT-0179: the pre-finish checklist, loaded (`None`: off).
     pub finish_checklist: Option<oxgraft_core::finish_checklist::Checklist>,
     /// Where a checklist file came from, for `oxgraft config`.
@@ -367,6 +380,8 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         writing_subagents: false,
         sandbox_expansion: false,
         scratchpad: false,
+        sandbox_hide_credentials: false,
+        stop_leftovers: false,
         finish_checklist: None,
         finish_checklist_file: None,
         wrap_up_on_limit: false,
@@ -592,6 +607,22 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         if !is_trusted && c.scratchpad.take().is_some() {
             cfg.warnings.push(format!(
                 "ignoring `scratchpad` in {}: workspace not trusted (set it in the user config)",
+                ws_path.display()
+            ));
+        }
+        // GRAFT-0212: hiding credentials only narrows the sandbox, so any
+        // workspace may turn it on; turning it off is the user's choice.
+        if !is_trusted && c.sandbox_hide_credentials == Some(false) {
+            c.sandbox_hide_credentials = None;
+            cfg.warnings.push(format!(
+                "ignoring `sandbox_hide_credentials = false` in {}: workspace not trusted (set it in the user config)",
+                ws_path.display()
+            ));
+        }
+        // GRAFT-0211: stopping the agent's leftovers is the user's choice.
+        if !is_trusted && c.stop_leftovers.take().is_some() {
+            cfg.warnings.push(format!(
+                "ignoring `stop_leftovers` in {}: workspace not trusted (set it in the user config)",
                 ws_path.display()
             ));
         }
@@ -845,6 +876,14 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.scratchpad {
             cfg.scratchpad = v;
+            used = true;
+        }
+        if let Some(v) = layer.sandbox_hide_credentials {
+            cfg.sandbox_hide_credentials = v;
+            used = true;
+        }
+        if let Some(v) = layer.stop_leftovers {
+            cfg.stop_leftovers = v;
             used = true;
         }
         if let Some(v) = layer.sandbox_expansion {
@@ -1285,6 +1324,35 @@ mod tests {
         let cfg = resolve(&ws, &flags).unwrap();
         assert!(!cfg.trusted && !cfg.scratchpad);
         assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `scratchpad`")), "{:?}", cfg.warnings);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC367 (GRAFT-0212) and SPEC-0002 AC129 (GRAFT-0211): both
+    // off by default; an untrusted workspace may turn credential hiding on
+    // (it only narrows the sandbox) but not off, and can't touch
+    // `stop_leftovers`.
+    #[test]
+    fn untrusted_workspaces_may_only_tighten_the_new_trials() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-hide-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(!cfg.sandbox_hide_credentials && !cfg.stop_leftovers);
+        std::fs::write(ws.join(".oxgraft/config.toml"), "sandbox_hide_credentials = true\nstop_leftovers = true\n")
+            .unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(!cfg.trusted && cfg.sandbox_hide_credentials && !cfg.stop_leftovers);
+        assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `stop_leftovers`")), "{:?}", cfg.warnings);
+        std::fs::write(ws.join(".oxgraft/config.toml"), "sandbox_hide_credentials = false\n").unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `sandbox_hide_credentials = false`")));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

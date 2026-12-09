@@ -2,7 +2,7 @@
 id: GRAFT-0212
 title: The OS sandbox denies reads of SSH keys, cloud credentials and .env files by default
 kind: adopt
-status: proposed
+status: trial
 seam: sandbox
 donor: codewhale
 donor_version: "v0.10.5"
@@ -84,12 +84,52 @@ other placeholders do.
 
 ## Implementation
 
-Proposed, not implemented. Sandbox-only change in
-`crates/oxgraft-tools/src/sandbox.rs` (bwrap arguments and the Seatbelt
-profile), a configurable list with the four defaults plus `~/.gnupg`, a
-SPEC-0006 acceptance criterion, and the `read` tool checking the same list
-inside the workspace (`.env`). Windows has no sandbox in Oxgraft, so
-nothing changes there.
+Iteration 720 (SPEC-0006 AC360-AC369). Trial behind the config flag
+`sandbox_hide_credentials = true` (off by default), on top of the
+`workspace_write` sandbox; not a strategy of its own, since the
+`Confinement` seam has no field for denied reads, and no profile turns it on
+(the `sandboxed` profile is unchanged until the evaluation below). Any config
+may turn it on (it only narrows the sandbox); only the user config or a
+trusted workspace may turn it off. No seam or core change: a process-wide
+switch in `crates/oxgraft-tools/src/sandbox.rs`
+(`set_hide_credentials`), set by the CLI, and a system-prompt note added
+through `append_system`. Written from this record's description only; no
+Codewhale code was opened or copied, so `origin` stays `clean-room`.
+
+- Home stores (decided here): `~/.ssh`, `~/.aws`, `~/.gnupg` (the graft's
+  list), plus `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.config/gh`
+  (cloud and cluster tokens, the GitHub CLI token) as directories and
+  `~/.docker/config.json`, `~/.netrc`, `~/.git-credentials` as files
+  (registry logins and plaintext HTTPS passwords). Left out:
+  `~/.npmrc`, `~/.cargo/credentials.toml`, `~/.pypirc`, whose registry
+  settings package installs under the egress proxy read; `.envrc`. Not
+  configurable yet.
+- Workspace: `.env` and `.env.<name>`, any case, except Codewhale's six
+  templates (`.env.example`, `.sample`, `.template`, `.defaults`, `.dist`,
+  `.schema`). Found by the nested-repository walk that already runs before
+  every sandboxed command (its directory listings now keep `.env` names too,
+  cached the same way), so no extra reads. Files only: a `.env` directory
+  is usually a virtualenv.
+- bubblewrap: an empty tmpfs remounted read-only over each store directory,
+  `/dev/null` over each file (stores, `.env` files), after every other
+  mount; links are resolved first, so the target is hidden whatever path
+  reaches it. Seatbelt: `(deny file-read* …)` for the stores, and a
+  `file-read-data` regex deny for `.env` names under each writable root with
+  the templates allowed again (covers files made later; unconfirmed, no Mac).
+- Fail closed: no `HOME`, a store that can't be resolved (dangling link), a
+  secrets file that can't be resolved, or a workspace inside a store refuses
+  the sandbox.
+- The `read` tool is unchanged: the approval rules (GRAFT-0128) already
+  refuse naming a `.env` file; a link named otherwise is a gap there
+  (SPEC-0006 AC368).
+
+Verified with a real bubblewrap 0.9.0 (as root, Linux): `cat ~/.ssh/x` fails
+with "No such file or directory" with a fake `HOME`, `~/.netrc`, `.env` and a
+link to it read as empty, `.env.example` reads, writes into the hidden store
+and `rm .env` fail, the files outside are unchanged; with hiding off the same
+reads succeed (`credential_stores_are_hidden_in_bubblewrap_when_available`,
+and through the CLI `sandboxed_commands_cannot_read_credential_stores_when_hidden`).
+Not run: the eval suite with the flag on.
 
 ## Evaluation
 

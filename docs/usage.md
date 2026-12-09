@@ -314,6 +314,8 @@ sandbox_network = []           # hosts sandboxed commands may reach over HTTP(S)
                                # trusted workspace (adds to yours); see "The OS sandbox" in Safety
 writing_subagents = false      # trial: `task` may start subagents that edit and run commands in their own git worktree; needs an OS sandbox profile, e.g. `sandboxed` (see docs/concepts/subagents.md)
 scratchpad = false             # trial (user config or trusted workspace): each session gets a private scratch directory outside the workspace (<data dir>/scratchpad/<session>-<hash>) for throwaway scripts and notes, named in the system prompt, writable by sandboxed bash commands, shared with writing subagents, listed after compaction; removed with the session or after 30 days unused
+sandbox_hide_credentials = false  # trial: sandboxed commands can't read ~/.ssh, ~/.aws, ~/.gnupg and other credential stores, or workspace .env / .env.* files (templates such as .env.example stay readable); any config may turn it on, only yours or a trusted workspace off (see "Hiding credentials" in docs/concepts/safety.md)
+stop_leftovers = false         # trial (user config or trusted workspace; Unix): when `chat` ends, stop what the model's foreground commands left running in their process group (`server &`, `nohup … &`); the result names them; `setsid` and daemons escape; `run` keeps them running
 
 # User config only: workspaces whose own hooks and MCP servers may run.
 trusted_workspaces = ["/home/me/code/my-repo"]
