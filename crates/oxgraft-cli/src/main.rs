@@ -989,6 +989,8 @@ fn dispatch(cli: Cli) -> CliResult {
         Some(Command::Restore { number, session, only_agent, force }) => {
             let ws = workspace(&common)?;
             let mut session = load_session(&ws, &session)?;
+            // A restore saves the session: never where a planted file says (SPEC-0004 AC49, AC75).
+            adopt_workspace(&mut session, &ws);
             let scope = match (only_agent, force) {
                 (false, _) => RestoreScope::All,
                 (true, force) => RestoreScope::Agent { force },
@@ -2279,7 +2281,8 @@ fn checkpoint_lines(ws: &Path, session: &Session) -> Result<Vec<String>, String>
             .and_then(|s| s.lines().last().map(|l| l.trim().to_string()))
             .unwrap_or_default();
         let label = render::escape_for_display(&c.label);
-        let commit = render::escape_for_display(&c.commit[..c.commit.len().min(10)]);
+        // By characters, never bytes: a session-file string must not panic here (SPEC-0004 AC76).
+        let commit = render::escape_for_display(&c.commit.chars().take(10).collect::<String>());
         out.push(format!("  {n:>3}  {label:<10} {commit}  {stat}"));
         previous = Some(&c.commit);
     }

@@ -230,6 +230,25 @@ pub(crate) fn canonical_prefix(path: &Path) -> PathBuf {
     real
 }
 
+/// Whether `text` is a checkpoint commit id as git prints it: 40 (SHA-1) or
+/// 64 (SHA-256) lowercase hex digits. A session file is workspace content
+/// (SPEC-0004 AC49), so its `commit` strings are checked before they reach
+/// git, where one such as `--output=<path>` would be an option (review fix,
+/// SPEC-0004 AC74, AC77).
+pub fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `text` if it is a commit id ([`is_commit_id`]), else an error naming it
+/// (shortened and escaped): nothing is passed to git.
+pub fn check_commit_id(text: &str) -> Result<&str, String> {
+    if is_commit_id(text) {
+        return Ok(text);
+    }
+    let shown: String = text.chars().take(80).collect();
+    Err(format!("{shown:?} is not a checkpoint commit id (40 or 64 lowercase hex digits); nothing was passed to git"))
+}
+
 /// FNV-1a: a stable name for a workspace's checkpoint repo across runs and builds.
 pub(crate) fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
@@ -506,6 +525,7 @@ impl Checkpoints {
     /// ones) are left alone, and so are nested repositories the checkpoint
     /// holds only as a commit id (named in the result, SPEC-0004 AC64).
     pub fn restore(&self, commit: &str) -> Result<Restored, String> {
+        let commit = check_commit_id(commit)?;
         self.locked(|| self.restore_locked(commit))
     }
 
@@ -582,6 +602,10 @@ impl Checkpoints {
         number: usize,
         force: bool,
     ) -> Result<AgentRestore, String> {
+        // Every record is read as a commit below: none may be an option (SPEC-0004 AC77).
+        for record in records.iter() {
+            check_commit_id(&record.commit)?;
+        }
         self.locked(|| self.restore_agent_changes_locked(records, number, force))
     }
 
@@ -717,8 +741,18 @@ impl Checkpoints {
     /// rename of an agent-edited file would not show as a conflict (review
     /// fix, SPEC-0004 AC59).
     pub fn changed_files(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
-        let out =
-            self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", from, to])?;
+        let (from, to) = (check_commit_id(from)?, check_commit_id(to)?);
+        let out = self.git(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--end-of-options",
+            from,
+            to,
+        ])?;
         Ok(out.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
     }
 
@@ -728,8 +762,17 @@ impl Checkpoints {
         // `--ignore-submodules=none` beats the hardening's
         // `diff.ignoreSubmodules=all`, which would hide gitlinks; between two
         // commits it only compares their ids.
-        let args =
-            ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--raw", "-z"];
+        let (from, to) = (check_commit_id(from)?, check_commit_id(to)?);
+        let args = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--raw",
+            "-z",
+            "--end-of-options",
+        ];
         let out = self.git(&[&args[..], &[from, to]].concat())?;
         // `:<old mode> <new mode> <old id> <new id> <status>\0<path>\0` per path.
         let mut fields = out.split('\0');
@@ -745,13 +788,18 @@ impl Checkpoints {
     }
 
     /// The patch between two checkpoints (GRAFT-0088).
+    /// Both must be commit ids ([`is_commit_id`]); `--end-of-options` keeps
+    /// them revisions in any case (SPEC-0004 AC77).
     pub fn diff_patch(&self, from: &str, to: &str) -> Result<String, String> {
-        self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", from, to])
+        let (from, to) = (check_commit_id(from)?, check_commit_id(to)?);
+        self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--end-of-options", from, to])
     }
 
-    /// `git diff --stat` between two checkpoints.
+    /// `git diff --stat` between two checkpoints, which must be commit ids
+    /// (SPEC-0004 AC77).
     pub fn diff_stat(&self, from: &str, to: &str) -> Result<String, String> {
-        self.git(&["diff", "--no-ext-diff", "--no-textconv", "--stat", from, to])
+        let (from, to) = (check_commit_id(from)?, check_commit_id(to)?);
+        self.git(&["diff", "--no-ext-diff", "--no-textconv", "--stat", "--end-of-options", from, to])
     }
 
     /// Directories below the workspace root that hold their own `.git` (a
@@ -2209,5 +2257,69 @@ mod tests {
         assert!(killed.unwrap_err().contains("took longer"));
         assert!(!left, "the killed git's index.lock is removed");
         assert!(next.is_ok(), "{next:?}");
+    }
+
+    // SPEC-0004 AC74, AC77: a commit id is exactly 40 or 64 lowercase hex digits.
+    #[test]
+    fn commit_ids_are_hex_of_git_lengths() {
+        assert!(is_commit_id(&"a".repeat(40)) && is_commit_id(&"0123456789abcdef".repeat(4)));
+        for bad in [
+            String::new(),
+            "a".repeat(39),
+            "a".repeat(41),
+            "A".repeat(40),
+            "g".repeat(40),
+            format!("--output={}", "a".repeat(31)),
+            "aaaaaaaaa\u{e9}".into(),
+            "HEAD".into(),
+        ] {
+            assert!(!is_commit_id(&bad), "{bad:?}");
+            assert!(check_commit_id(&bad).unwrap_err().contains("not a checkpoint commit id"), "{bad:?}");
+        }
+    }
+
+    // SPEC-0004 AC77: no checkpoint API passes a string that is not a commit
+    // id to git, so `--output=<file>` from a planted session writes nothing.
+    #[test]
+    fn options_are_never_passed_to_git_as_commits() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir, out) = (fresh("option"), fresh("option-git"), fresh("option-out"));
+        std::fs::write(ws.join("a.txt"), "a\n").unwrap();
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let base = cp.snapshot("start").unwrap();
+        std::fs::write(ws.join("a.txt"), "b\n").unwrap();
+        let now = cp.snapshot("turn 1").unwrap();
+        let target = out.join("written");
+        let evil = format!("--output={}", target.display());
+        let calls = GIT_CALLS.with(std::cell::Cell::get);
+        let results = [
+            cp.diff_patch(&evil, &now).err(),
+            cp.diff_patch(&base, &evil).err(),
+            cp.diff_stat(&evil, &now).err(),
+            cp.diff_stat(&base, &evil).err(),
+            cp.changed_files(&evil, &now).err(),
+            cp.changes(&base, &evil).err(),
+            cp.restore(&evil).err(),
+        ];
+        let mut records = vec![
+            crate::session::CheckpointRecord { label: "start".into(), commit: base.clone(), touched: None },
+            crate::session::CheckpointRecord { label: "turn 1".into(), commit: evil.clone(), touched: None },
+        ];
+        let agent = cp.restore_agent_changes(&mut records, 0, true).err();
+        let ran = GIT_CALLS.with(std::cell::Cell::get) - calls;
+        let written = target.exists();
+        let fine = cp.diff_stat(&base, &now);
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        let _ = std::fs::remove_dir_all(&out);
+        for e in results.iter().chain([&agent]) {
+            assert!(e.as_deref().is_some_and(|e| e.contains("not a checkpoint commit id")), "{e:?}");
+        }
+        assert_eq!(ran, 0, "no git command ran");
+        assert!(!written, "git wrote the file the planted commit named");
+        assert_eq!(records.len(), 2, "nothing was recorded");
+        assert!(fine.unwrap().contains("1 file changed"), "real commit ids still work");
     }
 }

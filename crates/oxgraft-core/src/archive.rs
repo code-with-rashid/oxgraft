@@ -352,7 +352,9 @@ pub fn anchors(first: usize, messages: &[Message]) -> String {
 /// ephemeral sessions or when the fork already has an archive.
 pub fn inherit(session: &Session) -> std::io::Result<()> {
     let Some(parent) = session.forked_from.as_deref() else { return Ok(()) };
-    if session.ephemeral {
+    // A planted `forked_from` must not name a file outside the sessions
+    // directory (SPEC-0004 AC75).
+    if session.ephemeral || !crate::session::is_plain_id(parent) || !crate::session::is_plain_id(&session.id) {
         return Ok(());
     }
     let source = Session::dir(&session.workspace).join(format!("{parent}.archive.jsonl"));

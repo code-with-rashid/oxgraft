@@ -154,6 +154,14 @@ fn read_session_file(path: &Path) -> Result<String, String> {
     }
 }
 
+/// Whether `id` can name a session's files (`<id>.json`, `<id>.lock`, the
+/// backup directory `<id>/`, the archive and the scratchpad): what
+/// [`Session::new`] makes is ASCII letters, digits and `-`, so a plain name
+/// is 1 to 64 of those or `_`, and never a path (review fix, SPEC-0004 AC75).
+pub fn is_plain_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Items with a time in milliseconds since the epoch.
 type Stamped<T> = Vec<(u64, T)>;
 
@@ -170,22 +178,34 @@ fn by_recency(dir: &Path) -> (Stamped<Session>, Stamped<String>) {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .filter_map(|p| {
+            let mtime = || {
+                std::fs::symlink_metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis() as u64)
+            };
             let text = match read_session_file(&p) {
                 Ok(text) => text,
                 Err(e) if e.starts_with("not a regular file") || e.starts_with("larger than") => {
-                    let mtime = std::fs::symlink_metadata(&p)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_millis() as u64);
-                    skipped.push((mtime, format!("session file {} skipped: {e}", p.display())));
+                    skipped.push((mtime(), format!("session file {} skipped: {e}", p.display())));
                     return None;
                 }
                 Err(_) => return None,
             };
             let s = serde_json::from_str::<Session>(&text).ok()?;
             // The id must name the file, or prune would delete the wrong one.
-            (p.file_stem()? == s.id.as_str()).then(|| (last_saved(&s, &p), s))
+            if p.file_stem()? != s.id.as_str() {
+                return None;
+            }
+            // A session that names its file but holds what must never reach
+            // git or a path is skipped with a warning, so `last` refuses to
+            // resume an older one in its place (SPEC-0004 AC74, AC75).
+            if let Err(e) = s.check_stored() {
+                skipped.push((mtime(), format!("session file {} skipped: {e}", p.display())));
+                return None;
+            }
+            Some((last_saved(&s, &p), s))
         })
         .collect();
     sessions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
@@ -397,6 +417,13 @@ impl Session {
         if self.ephemeral {
             return Ok(());
         }
+        // The id names the file: never a path (SPEC-0004 AC75).
+        if !is_plain_id(&self.id) {
+            return Err(std::io::Error::other(format!(
+                "refusing to save: session id {:?} is not a plain name",
+                self.id
+            )));
+        }
         let path = self.path();
         // No planted symlink on the way (SPEC-0004 AC53); this also writes `.oxgraft/.gitignore`.
         prepare_state_file(&path)?;
@@ -426,7 +453,19 @@ impl Session {
         std::fs::rename(&tmp, &path)
     }
 
+    /// Read session `id`. Refused (fail closed, review fix, SPEC-0004 AC74,
+    /// AC75): an `id` that is not a plain name ([`is_plain_id`]), so it can't
+    /// lead outside the sessions directory; a file whose own `id` is not
+    /// `id`, since that id names where it is saved and locked; and a file
+    /// with a checkpoint that is not a commit id or a `forked_from` that is
+    /// not a plain name. Sessions Oxgraft saved always pass.
     pub fn load(workspace: &Path, id: &str) -> std::io::Result<Self> {
+        if !is_plain_id(id) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{id:?} is not a session id (letters, digits, `-` and `_`); `oxgraft sessions` lists them"),
+            ));
+        }
         let path = Self::dir(workspace).join(format!("{id}.json"));
         // A pipe or device there is an error, never a hang (SPEC-0004 AC57).
         if let Err(e) = std::fs::metadata(&path) {
@@ -434,7 +473,36 @@ impl Session {
         }
         let text = read_session_file(&path)
             .map_err(|e| std::io::Error::other(format!("session {id} can't be read from {}: {e}", path.display())))?;
-        serde_json::from_str(&text).map_err(|e| std::io::Error::other(format!("session {id} is corrupt: {e}")))
+        let session: Self =
+            serde_json::from_str(&text).map_err(|e| std::io::Error::other(format!("session {id} is corrupt: {e}")))?;
+        if session.id != id {
+            return Err(std::io::Error::other(format!(
+                "refusing session {id}: the file {} says its id is {:?}, which is where it would be saved and \
+                 locked; a session file must hold its own name",
+                path.display(),
+                session.id.chars().take(80).collect::<String>()
+            )));
+        }
+        session.check_stored().map_err(|e| std::io::Error::other(format!("refusing session {id}: {e}")))?;
+        Ok(session)
+    }
+
+    /// What a session read from disk must hold before any of it reaches git
+    /// or a path: a plain id, a plain `forked_from` (it names the archive a
+    /// fork copies) and checkpoints that are commit ids (SPEC-0004 AC74, AC75).
+    fn check_stored(&self) -> Result<(), String> {
+        if !is_plain_id(&self.id) {
+            return Err(format!("its id {:?} is not a plain name", self.id.chars().take(80).collect::<String>()));
+        }
+        if let Some(from) = &self.forked_from
+            && !is_plain_id(from)
+        {
+            return Err(format!("`forked_from` {:?} is not a session id", from.chars().take(80).collect::<String>()));
+        }
+        for (n, record) in self.checkpoints.iter().enumerate() {
+            crate::checkpoint::check_commit_id(&record.commit).map_err(|e| format!("checkpoint {n}: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Delete all but the `keep` most recently saved sessions (and their undo backups) in a
@@ -511,6 +579,9 @@ impl Session {
     pub fn lock(&self) -> Result<Option<crate::lock::SessionLock>, String> {
         if self.ephemeral {
             return Ok(None);
+        }
+        if !is_plain_id(&self.id) {
+            return Err(format!("refusing to lock: session id {:?} is not a plain name (SPEC-0004 AC75)", self.id));
         }
         let dir = Self::dir(&self.workspace);
         prepare_state_dir(&dir).map_err(|e| e.to_string())?;
@@ -752,9 +823,7 @@ impl Session {
                 root.display()
             ));
         }
-        let plain_id =
-            !self.id.is_empty() && self.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !plain_id {
+        if !is_plain_id(&self.id) {
             return Err(format!("refusing to undo: session id `{}` is not a plain name", self.id));
         }
         let backups = Self::dir(&root).join(&self.id);
@@ -1199,6 +1268,78 @@ mod prune_tests {
         let (s, warnings) = Session::last(&ws).unwrap();
         assert_eq!(s.id, old.id);
         assert!(warnings.iter().any(|w| w.contains("20000101-000000-oldr.json")), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0004 AC75: a session file whose `id` is not its own name, or not
+    // a plain name, is refused, so nothing is saved, locked or backed up
+    // outside the sessions directory; so is a requested id that is a path.
+    #[test]
+    fn a_session_id_must_be_its_plain_file_name() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-session-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let good = Session::new("m", "default", &ws);
+        good.save().unwrap();
+        assert!(is_plain_id(&good.id), "{}", good.id);
+        assert!(Session::load(&ws, &good.id).is_ok(), "a session Oxgraft saved loads");
+        let plant = |stem: &str, edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = serde_json::to_value(&good).unwrap();
+            value["id"] = serde_json::json!(stem);
+            edit(&mut value);
+            std::fs::write(Session::dir(&ws).join(format!("{stem}.json")), value.to_string()).unwrap();
+        };
+        plant("20261209-180638-5c7d", &|v| v["id"] = serde_json::json!("../../../ESCAPED"));
+        let err = Session::load(&ws, "20261209-180638-5c7d").unwrap_err().to_string();
+        assert!(err.contains("ESCAPED") && err.contains("its own name"), "{err}");
+        plant("20261209-180638-aaaa", &|v| v["id"] = serde_json::json!("20261209-180638-bbbb"));
+        assert!(Session::load(&ws, "20261209-180638-aaaa").is_err(), "an id that names another file");
+        plant("20261209-180638-cccc", &|v| v["forked_from"] = serde_json::json!("../../secret"));
+        let err = Session::load(&ws, "20261209-180638-cccc").unwrap_err().to_string();
+        assert!(err.contains("forked_from"), "{err}");
+        for typed in ["../../x", "..", "a/b", "a\\b", "", "x.json"] {
+            let err = Session::load(&ws, typed).unwrap_err();
+            assert!(err.to_string().contains("is not a session id"), "{typed:?}: {err}");
+        }
+        // Never saved or locked under a path, whatever made the session.
+        let mut escaped = good.clone();
+        escaped.id = "../../../ESCAPED".into();
+        assert!(escaped.save().is_err() && escaped.lock().is_err());
+        assert!(!ws.parent().unwrap().join("ESCAPED.json").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0004 AC74: a session file whose checkpoint `commit` is not a
+    // commit id is refused by `load`, and `last` and listings skip it with a
+    // warning, so it never reaches git; `last` refuses an older one in its place.
+    #[test]
+    fn a_session_with_a_bad_checkpoint_commit_is_refused() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-session-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut old = Session::new("m", "default", &ws);
+        old.id = "20000101-000000-good".into();
+        old.checkpoints.push(CheckpointRecord { label: "start".into(), commit: "a".repeat(40), touched: None });
+        old.checkpoints.push(CheckpointRecord { label: "turn 1".into(), commit: "b".repeat(64), touched: None });
+        old.save().unwrap();
+        assert_eq!(Session::load(&ws, &old.id).unwrap().checkpoints.len(), 2, "SHA-1 and SHA-256 ids load");
+        let back_then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(old.path()).unwrap().set_modified(back_then).unwrap();
+        for (n, commit) in ["--output=/tmp/x", "aaaaaaaaa\u{e9}", "HEAD"].into_iter().enumerate() {
+            let mut bad = old.clone();
+            bad.id = format!("20991231-00000{n}-evil");
+            bad.updated = 0;
+            bad.checkpoints[1].commit = commit.into();
+            std::fs::write(bad.path(), serde_json::to_string(&bad).unwrap()).unwrap();
+            let err = Session::load(&ws, &bad.id).unwrap_err().to_string();
+            assert!(err.contains("checkpoint 1") && err.contains("not a checkpoint commit id"), "{err}");
+            let last = Session::last(&ws).unwrap_err();
+            assert!(last.contains(&bad.id) && last.contains("no older session is resumed"), "{last}");
+            let (listed, warnings) = Session::list_reporting(&ws);
+            assert_eq!(listed.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [old.id.as_str()]);
+            assert!(warnings.iter().any(|w| w.contains(&bad.id)), "{warnings:?}");
+            std::fs::remove_file(bad.path()).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 

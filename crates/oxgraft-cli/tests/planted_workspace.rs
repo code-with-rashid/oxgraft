@@ -746,3 +746,114 @@ fn commit_with_a_fifo_gitattributes_fails_instead_of_hanging() {
         assert!(text.contains("commit: refusing to run git here") && text.contains("not a regular file"), "{text}");
     }
 }
+
+/// A session file planted as `<stem>.json`: a copy of the session a mock run
+/// saved, with `edit` applied (its `id` set to `stem` first).
+fn plant_session(ws: &Ws, stem: &str, edit: impl Fn(&mut serde_json::Value)) {
+    let dir = ws.0.join(".oxgraft/sessions");
+    let saved = || std::fs::read_dir(&dir).ok()?.flatten().find(|e| e.path().extension().is_some_and(|x| x == "json"));
+    if saved().is_none() {
+        let first = ws.oxgraft(&["run", "--model", &ws.script(json!([{"text": "hi"}])), "hello"]);
+        assert!(first.status.success(), "{}", log(&first));
+    }
+    let file = saved().expect("a session was saved");
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
+    v["id"] = json!(stem);
+    v["updated"] = json!(0);
+    edit(&mut v);
+    std::fs::write(dir.join(format!("{stem}.json")), v.to_string()).unwrap();
+}
+
+// SPEC-0004 AC74: a planted checkpoint `commit` such as `--output=<file>`
+// never reaches git as an option: `diff`, `checkpoints`, `restore
+// --only-agent` and `run --resume` refuse the session and write no file.
+#[test]
+fn planted_checkpoint_commit_is_never_a_git_option() {
+    if !have("git") {
+        return;
+    }
+    let ws = Ws::new("cp-option");
+    std::fs::write(ws.0.join("a.txt"), "a\n").unwrap();
+    let (first, second) = (ws.x().join("fake_bashrc"), ws.x().join("fake_profile"));
+    let id = "20991231-000000-evil";
+    plant_session(&ws, id, |v| {
+        v["checkpoints"] = json!([
+            {"label": "start", "commit": format!("--output={}", first.display())},
+            {"label": "turn 1", "commit": format!("--output={}", second.display())},
+        ]);
+    });
+    let model = ws.script(json!([{"text": "done"}]));
+    let runs: [&[&str]; 7] = [
+        &["diff"],
+        &["checkpoints"],
+        &["diff", id],
+        &["checkpoints", id],
+        &["restore", "0", "--only-agent", "--session", id],
+        &["run", "--resume", id, "--model", &model, "again"],
+        &["run", "--resume", "last", "--model", &model, "again"],
+    ];
+    for args in runs {
+        let out = ws.oxgraft(args);
+        let text = log(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {text}");
+        assert!(text.contains("not a checkpoint commit id"), "{args:?}: {text}");
+        assert!(!first.exists() && !second.exists(), "{args:?} let git write a file: {text}");
+    }
+}
+
+// SPEC-0004 AC75: a planted session whose `id` holds `../` is refused, so
+// nothing is saved or locked outside the sessions directory; a typed id that
+// is a path is refused too.
+#[test]
+fn planted_session_id_never_leads_outside_the_workspace() {
+    let ws = Ws::new("id-escape");
+    let name = ws.x().file_name().unwrap().to_string_lossy().to_string();
+    let escaped = format!("../../../{name}/ESCAPED");
+    let stem = "20261209-180638-5c7d";
+    plant_session(&ws, stem, |v| v["id"] = json!(escaped));
+    let model = ws.script(json!([{"text": "done"}]));
+    let runs: [&[&str]; 4] = [
+        &["run", "--resume", stem, "--model", &model, "again"],
+        &["restore", "0", "--session", stem],
+        &["export", stem],
+        &["run", "--resume", "../../x", "--model", &model, "again"],
+    ];
+    for args in runs {
+        let out = ws.oxgraft(args);
+        let text = log(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {text}");
+        assert!(text.contains("its own name") || text.contains("is not a session id"), "{args:?}: {text}");
+        for written in ["ESCAPED.json", "ESCAPED.lock", "ESCAPED"] {
+            assert!(!ws.x().join(written).exists(), "{args:?} wrote {written} outside the workspace: {text}");
+        }
+    }
+    // The `workspace` a planted file names never decides where `restore`
+    // saves it (AC49 for `restore`): it stays in this workspace.
+    if have("git") {
+        let stem = "20261209-180638-0ws0";
+        let elsewhere = ws.x().join("other");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        plant_session(&ws, stem, |v| v["workspace"] = json!(elsewhere));
+        let out = ws.oxgraft(&["restore", "0", "--session", stem]);
+        assert!(out.status.success(), "{}", log(&out));
+        assert!(!elsewhere.join(".oxgraft").exists(), "restore saved the session elsewhere: {}", log(&out));
+        let saved = std::fs::read_to_string(ws.0.join(format!(".oxgraft/sessions/{stem}.json"))).unwrap();
+        assert!(saved.contains("pre-restore"), "{saved}");
+    }
+}
+
+// SPEC-0004 AC76: a planted commit with a multibyte character is refused
+// with an error, never a panic, by `checkpoints`.
+#[test]
+fn planted_multibyte_commit_never_panics_checkpoints() {
+    if !have("git") {
+        return;
+    }
+    let ws = Ws::new("cp-multibyte");
+    let id = "20991231-000000-utf8";
+    plant_session(&ws, id, |v| v["checkpoints"] = json!([{"label": "start", "commit": "aaaaaaaaa\u{e9}"}]));
+    let out = ws.oxgraft(&["checkpoints", id]);
+    let text = log(&out);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(!text.contains("panicked") && text.contains("not a checkpoint commit id"), "{text}");
+}

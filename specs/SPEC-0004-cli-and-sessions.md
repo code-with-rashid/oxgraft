@@ -418,3 +418,35 @@ otherwise an error explaining how to choose one.
   conflicts (AC60). When the `start` checkpoint failed, the run's first
   checkpoint that works marks where the run started (for `files_changed`
   and the rubric), not the previous run's last one.
+- **AC74** (review fix, iteration 655) A session file is workspace content
+  (AC49), so every checkpoint `commit` it holds must be a commit id as git
+  prints it: exactly 40 or 64 lowercase hex digits. Loading a session with
+  any other value (`--output=<path>`, a branch name, a multibyte string) is
+  refused with an error naming the checkpoint, and nothing of it reaches
+  git: `diff`, `checkpoints`, `restore` (with or without `--only-agent`),
+  `export` and `run --resume` exit 2 (usage) for it, chat `/resume`
+  reports the error and keeps the current session, so neither `/diff`,
+  `/checkpoints` nor the end-of-run summary ever sees it. `last` and the session
+  listings skip such a file with a warning, and `last` refuses to resume an
+  older session in its place (AC63). Sessions Oxgraft saved always hold
+  commit ids, so they load as before.
+- **AC75** (review fix, iteration 656) A session id names the session's
+  files (`<id>.json`, `<id>.lock`, the undo backups, the archive and the
+  scratchpad), so it must be a plain name: 1 to 64 ASCII letters, digits,
+  `-` or `_`, as Oxgraft makes them. Loading refuses an id typed or passed
+  that is not one (`../../x`), a file whose own `id` is not its file name
+  (`"id": "../../../ESCAPED"` in `<stem>.json`), and a `forked_from` that is
+  not a plain name (it names the archive a fork copies). Save and lock
+  refuse a session whose id is not plain, whatever made it. `oxgraft
+  restore` keeps the session in the workspace it was loaded from, not the
+  `workspace` its file names (as AC49 does for resume and fork).
+- **AC76** (review fix, iteration 657) `oxgraft checkpoints` and chat
+  `/checkpoints` shorten a commit id by characters, never by bytes, so no
+  session-file string can make them panic.
+- **AC77** (review fix, iteration 655) Defence in depth for AC74: every
+  checkpoint API that takes a commit (`restore`, `restore_agent_changes`
+  for every record, `diff_patch`, `diff_stat`, `changed_files` and the raw
+  diff behind `--only-agent`) refuses one that is not a commit id before
+  running any git command, and the `git diff` calls put
+  `--end-of-options` (git 2.24 or later; `--only-agent` already needs
+  2.26) before their revisions.
