@@ -120,7 +120,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (384) wrap-up estimate stale after a mid-run compaction
   - [x] (385) grep_symbols headers use up the match budget
   - [x] (386) cache watch rehashes the whole history every request
-- [ ] Adversarial review of the target rails after 382–386 (is the parse-based approach converging?)
+- [x] Adversarial review of the target rails after 382–386 (is the parse-based approach converging?)
+- [ ] Fix the rails review findings (pipe-to-shell, variable-held commands, unknown wrappers, braces, env -C, find -exec chmod, verbs, extglob, cd-depth false positives) (387+)
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
@@ -364,5 +365,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 02:10: review of 373–380 done (1 serious: `cd` behind shell keywords slips the rails); fixes 382–386 started (R40).
 - 2026-12-09: GRAFT-0192 merged (opt-in `stale_results_stop`); all six jcode/DeepCode proposals are now trials.
 - 2026-12-09: fixes 382–386 merged.
+- 2026-12-09 02:25: rails review done (~630 probes): direct rm/find/cd grammar converged; three indirection gaps remain (pipe-to-shell, commands held in variables, unknown runners like `uv run`). Fixes 387+ started (R41). Design question for the maintainer in STATUS.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
