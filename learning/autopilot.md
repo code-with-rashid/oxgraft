@@ -200,6 +200,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (768–772) review-regress6 sandbox and agents findings (8, 9, 10, 12)
 - [x] (774) Strict mode: refuse hooks when the hook shell isn't sh (PowerShell on Windows without Git Bash), since hook_scan models only sh (fail open today)
 - [x] (775) Flaky `sandbox::tests::config_files_whose_names_are_not_utf8_are_read_exactly`: "Text file busy" (ETXTBSY) when a fake `git` script is written then run while another test forks
+- [ ] Triage upstream releases: opencode v2.5.1, claude-code v2.1.341, pi v1.9.0, qwen-code v0.29.8 (watcher --git 2026-12-09 23:24)
 - [ ] Independent regression review of 758–772 (allowlist scanner, Seatbelt temp-dir pins, store coverage, agent `tools:` parsing): report review-regress7
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
 - [x] (712–713) Triage upstream releases: oh-my-pi v19.4.10, codewhale v0.10.5 (watcher --git 2026-12-09 20:20)
@@ -570,3 +571,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-09 23:20: 774–775: strict mode refuses hooks that would run through PowerShell (scan and runner share one shell lookup); executed test scripts are written by a child `sh` so no forked sibling holds a write handle (ETXTBSY); renaming into place would not have helped.
 - 2026-12-09 23:21: Windows CI fix 2: `any_files` shares the helper that drops the exe variants.
 - 2026-12-09 23:21: macOS CI fix: the tools `write_script` test helper is Linux-only like its callers.
+- 2026-12-09 23:23: tick: watcher found opencode v2.5.1, claude-code v2.1.341, pi v1.9.0, qwen-code v0.29.8; triage agent started (R120). review-regress7 still running.
