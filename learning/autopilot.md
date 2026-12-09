@@ -96,11 +96,11 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (361) a reaped check leader's process group can be signalled after pid reuse
   - [x] (362) checks and hooks that use the terminal stop (SIGTTIN/SIGTTOU) and hang
   - [x] (363) fixed-path `kill`/`taskkill`; AWS section names not trimmed; legacy `aws_security_token`
-- [x] Independent review of iterations 359–363: nothing serious; 1 correctness, minor (fixes in flight as 364–367):
-  - [ ] (364) the sentinel is a child of an exec'd command: programs that reap until ECHILD hang until timeout
-  - [ ] (365) no `/bin/sh`: every check fails and every pre_tool hook blocks
-  - [ ] (366) untrack a check before reaping it on timeout/interrupt
-  - [ ] (367) AWS: both `aws_security_token` and `aws_session_token` set
+- [x] Independent review of iterations 359–363: nothing serious; 1 correctness, minor (fixed as 364–367):
+  - [x] (364) the sentinel is a child of an exec'd command: programs that reap until ECHILD hang until timeout
+  - [x] (365) no `/bin/sh`: every check fails and every pre_tool hook blocks
+  - [x] (366) untrack a check before reaping it on timeout/interrupt
+  - [x] (367) AWS: both `aws_security_token` and `aws_session_token` set
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
   - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
@@ -331,5 +331,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09: fixes 359–363 merged.
 - 2026-12-09 00:25: tick: CI green on Linux/Windows for 359–363 (macOS queued); review of 359–363 started.
 - 2026-12-09 00:40: CI green on all three OSes for 359–363; review of 359–363 done (nothing serious); fixes 364–367 started (R30).
+- 2026-12-09: fixes 364–367 merged.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).

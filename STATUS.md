@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–363._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–367._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -185,7 +185,11 @@ renders them (`pnpm site:dev`) and so does GitHub.
   paths. The chat `!command` runs in the foreground again and can prompt.
   Open: on macOS (no `setsid`) a check or hook that opens the terminal stays
   stopped until its timeout or Ctrl-C; where pid 1 doesn't reap orphans
-  each check or hook leaves one zombie sentinel.
+  each check or hook leaves one zombie sentinel. A review of 359–363 found
+  nothing serious (364–367 fixed: the sentinel is double-forked so
+  reaping programs don't wait on it; without `/bin/sh` checks and hooks run
+  without a sentinel; AWS profiles with differing `aws_security_token` and
+  `aws_session_token` are refused).
 
 - **Review of iterations 349–351** found nothing serious; all fixed
   (352–357). Behaviour changes: Bedrock refuses profiles whose identity the
