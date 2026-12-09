@@ -4446,13 +4446,24 @@ mod tests {
     fn files(command: &str) -> Vec<String> {
         let out = scan_in(command, None);
         assert!(out.unreadable.is_empty(), "{command}: {:?}", out.unreadable);
-        out.files
+        let all: Vec<String> = out
+            .files
             .iter()
             .map(|p| {
                 let p = p.to_string_lossy().replace('\\', "/");
                 p.strip_prefix(ROOT).unwrap_or(&p).to_string()
             })
-            .collect()
+            .collect();
+        // On Windows a program named by path also pins its `.exe`, `.com`,
+        // `.bat` and `.cmd` variants (AC142, tested on its own); drop them
+        // so the expectations below stay platform-neutral.
+        let variant = |p: &String| {
+            cfg!(windows)
+                && [".exe", ".com", ".bat", ".cmd"]
+                    .iter()
+                    .any(|e| p.strip_suffix(e).is_some_and(|base| all.iter().any(|q| q == base)))
+        };
+        all.iter().filter(|p| !variant(p)).cloned().collect()
     }
 
     fn unreadable(command: &str) -> Vec<String> {
