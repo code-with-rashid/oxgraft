@@ -410,3 +410,13 @@ A command counted as run in a container when `exec` was any of its words,
 so `docker run --rm --name exec -v "$HOME:$HOME" alpine rm "$HOME/.bashrc"`
 was allowed. `exec` must now be the subcommand, after only global options
 this knows (SPEC-0006 AC206). Test: `container_exec_must_be_the_subcommand`.
+
+## Review fix (iteration 421)
+
+Only a `CDPATH` named on the line made a `cd` go anywhere, so code the line
+can't read that may set it (`source ./env.sh; cd etc && rm hosts`,
+`eval "$SETUP" && cd etc && rm hosts`), `shopt -s cdable_vars` and a
+`BASH_ENV` startup file were missed. Each now counts like `CDPATH`, and the
+`bash` tool also drops an inherited `BASH_ENV` and `ENV` (SPEC-0006 AC207).
+Tests: `cds_after_unknown_setup_code_may_go_anywhere`,
+`shell_startup_variables_are_not_inherited`.

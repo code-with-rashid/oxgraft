@@ -221,11 +221,8 @@ impl Bash {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("NO_COLOR", "1")
             .env("TERM", "dumb")
-            .env("OXGRAFT", "1")
-            // An inherited `CDPATH` can send `cd sub` outside the workspace,
-            // which the risk rails read as a step down inside it (review fix
-            // 402, SPEC-0006 AC195).
-            .env_remove("CDPATH");
+            .env("OXGRAFT", "1");
+        hide_shell_startup(&mut cmd);
         // Secrets stay out of model-run commands (GRAFT-0094, after Codex's
         // shell_environment_policy): `env | curl …` can't leak your API keys.
         for name in secret_env_names() {
@@ -603,6 +600,20 @@ fn saved_note(name: &str, rel: &str, kept: u64, dropped: u64) -> String {
         format!(
             "[{name} saved to {rel}, truncated at {kept} bytes ({dropped} later bytes dropped); use `read` or `grep` on it]\n"
         )
+    }
+}
+
+/// Variables that change where `cd` goes without the command line showing it:
+/// an inherited `CDPATH` can send `cd sub` outside the workspace, which the
+/// risk rails read as a step down inside it (review fix 402, SPEC-0006
+/// AC195), and a non-interactive `bash` (or `sh`, `ENV`) first runs the file
+/// `BASH_ENV` names, which may set it (review fix 421, SPEC-0006 AC207).
+const SHELL_STARTUP_VARS: &[&str] = &["CDPATH", "BASH_ENV", "ENV"];
+
+/// Removes [`SHELL_STARTUP_VARS`] from what `cmd` inherits.
+fn hide_shell_startup(cmd: &mut Command) {
+    for name in SHELL_STARTUP_VARS {
+        cmd.env_remove(name);
     }
 }
 
@@ -1054,6 +1065,18 @@ mod tests {
         assert_eq!(crate::util::reserve_spill(&live, 100, 60), 40, "only what is left");
         assert_eq!(crate::util::reserve_spill(&live, 100, 1), 0);
         assert_eq!(live.load(Ordering::Acquire), 100);
+    }
+
+    // Review fix 421, SPEC-0006 AC207: no inherited `CDPATH`, and no startup
+    // file (`BASH_ENV`, `ENV`) that could set one.
+    #[test]
+    fn shell_startup_variables_are_not_inherited() {
+        let mut cmd = Command::new("sh");
+        hide_shell_startup(&mut cmd);
+        let removed: Vec<_> = cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_owned()).collect();
+        for name in ["CDPATH", "BASH_ENV", "ENV"] {
+            assert!(removed.iter().any(|k| k == name), "{name} should be removed");
+        }
     }
 
     // GRAFT-0094

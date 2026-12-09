@@ -962,3 +962,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `docker compose --file dev.yml exec`); an option it doesn't know before
   it fails closed. `docker run --rm --name exec -v "$HOME:$HOME" alpine
   rm "$HOME/.bashrc"` is a rail.
+- **AC207** (review fix 421, amends AC195) After `source`/`.` of a file,
+  `eval` of text only known when it runs, `shopt -s cdable_vars` or a
+  mention of `BASH_ENV` on the line, a `cd` may go anywhere, as after
+  setting `CDPATH`: `source ./env.sh; cd etc && rm hosts`,
+  `eval "$SETUP" && cd etc && rm hosts` and
+  `shopt -s cdable_vars; etc=/etc; cd etc && rm hosts` are rails. The
+  `bash` tool runs commands without an inherited `BASH_ENV` or `ENV`
+  either.

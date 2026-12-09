@@ -706,7 +706,15 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         };
         // `CDPATH=/ cd etc`, `export CDPATH=/; cd etc`: a `cd` may go anywhere
         // from here on (review fix 382).
-        cx.cdpath = cx.cdpath || part.contains("CDPATH");
+        // So may one after `shopt -s cdable_vars` (`cd etc` goes to `$etc`),
+        // a shell reading `BASH_ENV`, or `source`/`.` or `eval` of text only
+        // known when it runs, which may set `CDPATH` (review fix 421).
+        let unknown_code = match args.first().map(|(v, _)| program(v)).as_deref() {
+            Some("source" | ".") => true,
+            Some("eval") => args[1..].iter().any(|(_, p)| p.contains(ANY)),
+            _ => false,
+        };
+        cx.cdpath = cx.cdpath || ["CDPATH", "cdable_vars", "BASH_ENV"].iter().any(|n| part.contains(n)) || unknown_code;
         // A command only known when it runs (`$x`, `eval "$x"` of a variable
         // not set on the line) may be any text on the line that names a
         // destructive verb (review fix 387).
@@ -3048,6 +3056,24 @@ mod tests {
             "docker exec app rm -r /tmp/x && rm -r ~",
             "docker exec app sh -c 'pkill node'",
             "docker cp app:/x . && rm -r ../x",
+        ]);
+    }
+
+    // Review fix 421, SPEC-0006 AC207: after `source`, `eval` of unknown
+    // text, `shopt -s cdable_vars` or a `BASH_ENV`, a `cd` may go anywhere.
+    #[test]
+    fn cds_after_unknown_setup_code_may_go_anywhere() {
+        assert_rails(&[
+            "source ./env.sh; cd etc && rm hosts",
+            ". ./env.sh && cd etc && rm hosts",
+            "eval \"$SETUP\" && cd etc && rm hosts",
+            "shopt -s cdable_vars; etc=/etc; cd etc && rm hosts",
+            "BASH_ENV=./env.sh bash -c 'cd etc && rm hosts'",
+        ]);
+        assert_not_rails(&[
+            "cd etc && rm hosts",
+            "eval 'echo hi' && cd etc && rm hosts",
+            "source ./env.sh && rm build/x",
         ]);
     }
 
