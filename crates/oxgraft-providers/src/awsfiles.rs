@@ -48,9 +48,18 @@ pub(crate) fn parse(text: &str) -> Result<BTreeMap<String, Section>, String> {
         if let Some(rest) = trimmed.strip_prefix('[') {
             // As botocore: the header runs to the last `]`; text after it is ignored.
             let end = rest.rfind(']').ok_or_else(|| format!("line {n}: a section header without `]`"))?;
-            let name = rest[..end].trim();
-            if name.is_empty() {
+            let name = &rest[..end];
+            if name.trim().is_empty() {
                 return Err(format!("line {n}: an empty section name"));
+            }
+            // botocore keeps the spaces, so `[ default ]` is not `default`
+            // to it: refused rather than read as another profile (review fix
+            // 363, SPEC-0001 AC103).
+            if name.trim() != name {
+                return Err(format!(
+                    "line {n}: a section name with spaces around it is not read the same by the AWS tools; \
+                     write `[name]`"
+                ));
             }
             if name == "DEFAULT" {
                 return Err(format!("line {n}: a `[DEFAULT]` section (applied to every profile) is not read"));
@@ -206,7 +215,8 @@ impl Profile {
 
     /// The static keys the AWS tools would sign with (review fix 352): the
     /// credentials file's `aws_access_key_id`, `aws_secret_access_key` and
-    /// `aws_session_token` when its section has a key, else the config
+    /// `aws_session_token` (else the legacy `aws_security_token`, review fix
+    /// 363) when its section has a key, else the config
     /// file's; the three never mix across files.
     pub fn keys(&self) -> Keys<'_> {
         fn value<'a>(s: &'a Option<Section>, key: &str) -> Option<&'a str> {
@@ -218,7 +228,8 @@ impl Profile {
         Keys {
             id: value(file, "aws_access_key_id"),
             secret: value(file, "aws_secret_access_key"),
-            token: value(file, "aws_session_token"),
+            // botocore still reads the legacy name (review fix 363, SPEC-0001 AC102).
+            token: value(file, "aws_session_token").or_else(|| value(file, "aws_security_token")),
             from_credentials_file: in_credentials,
         }
     }
@@ -265,7 +276,7 @@ mod tests {
         assert_eq!(default["aws_secret_access_key"], "se#cret;x");
         assert_eq!(default["region"], "us-east-1");
         assert!(!sections.contains_key("profile  dev"));
-        let sections = parse("[ profile  dev ]  ; c\nregion=eu-west-1\ns3 =\n  max = 10\n").unwrap();
+        let sections = parse("[profile  dev]  ; c\nregion=eu-west-1\ns3 =\n  max = 10\n").unwrap();
         assert_eq!(sections["profile  dev"]["region"], "eu-west-1");
         assert!(!sections["profile  dev"].contains_key("max"));
         assert_eq!(config_profile("profile  dev"), Some("dev"));
@@ -278,6 +289,10 @@ mod tests {
             ("[default]\njust-a-secret-token\n", "line 2: expected `key = value`"),
             ("[default\n", "line 1: a section header without `]`"),
             ("[ ]\n", "line 1: an empty section name"),
+            (
+                "[ default ]\n",
+                "line 1: a section name with spaces around it is not read the same by the AWS tools; write `[name]`",
+            ),
             ("[default]\n= v\n", "line 2: a property with no name"),
             ("[default]\n  indented = x\n", "line 2: an indented line with no property above it"),
         ] {

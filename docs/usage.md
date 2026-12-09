@@ -53,7 +53,8 @@ oxgraft run --model bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0 "…"
 - Credentials: a Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK` wins when set,
   then the access key pair (and session token) in the environment. With
   neither, Oxgraft reads the static keys (`aws_access_key_id`,
-  `aws_secret_access_key`, `aws_session_token`) of profile `AWS_PROFILE` (or
+  `aws_secret_access_key`, `aws_session_token` or the legacy
+  `aws_security_token`) of profile `AWS_PROFILE` (or
   `default`) from `~/.aws/credentials` (`AWS_SHARED_CREDENTIALS_FILE`), then
   `~/.aws/config` (`AWS_CONFIG_FILE`, where the profile is
   `[profile NAME]`); the keys all come from the credentials file when it has

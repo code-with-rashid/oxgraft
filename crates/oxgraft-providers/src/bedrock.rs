@@ -967,4 +967,47 @@ mod tests {
         assert!(e.message.contains("credentials: line 2: expected `key = value`"), "{}", e.message);
         assert!(!e.message.contains("brokenSecretLine"));
     }
+
+    // Review fix 363, SPEC-0001 AC102: as botocore, the legacy
+    // `aws_security_token` is the session token when `aws_session_token` is
+    // absent (and is masked); `aws_session_token` wins when both are set.
+    #[test]
+    fn the_legacy_security_token_is_read() {
+        let home = AwsHome::new(
+            "legacytoken",
+            Some(
+                "[default]\naws_access_key_id = AKIDLEGACY\naws_secret_access_key = legacySecret363\n\
+                 aws_security_token = legacyToken363\n",
+            ),
+            Some("[default]\nregion = us-east-1\n"),
+        );
+        assert_eq!(
+            home.keys(),
+            ("AKIDLEGACY".into(), "legacySecret363".into(), Some("legacyToken363".into()), "us-east-1".into())
+        );
+        assert!(file_secrets().contains(&"legacyToken363".to_string()));
+        let home = AwsHome::new(
+            "bothtokens",
+            Some(
+                "[default]\naws_access_key_id = AKIDBOTH\naws_secret_access_key = bothSecret363\n\
+                 aws_security_token = oldToken363\naws_session_token = newToken363\n",
+            ),
+            Some("[default]\nregion = us-east-1\n"),
+        );
+        assert_eq!(home.keys().2, Some("newToken363".into()));
+    }
+
+    // Review fix 363, SPEC-0001 AC103: `[ default ]` is not the default
+    // profile to botocore (section names are not trimmed): refused.
+    #[test]
+    fn a_section_name_with_spaces_around_it_is_refused() {
+        let home = AwsHome::new(
+            "spacedsection",
+            Some("[ default ]\naws_access_key_id = AKIDSPACED\naws_secret_access_key = spacedSecret363\n"),
+            None,
+        );
+        let e = home.build().unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Config);
+        assert!(e.message.contains("credentials: line 1: a section name with spaces around it"), "{}", e.message);
+    }
 }

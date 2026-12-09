@@ -389,3 +389,12 @@ provider-neutral conversation model and a small `Provider` trait.
   from the AWS files holds up to 64 values (it held 8), far more than the
   profiles one process reads, so a secret still in use is never dropped from
   it by reading others.
+- **AC102** (review fix 363, amends AC97) As in botocore, the legacy
+  `aws_security_token` is a profile's session token when `aws_session_token`
+  is absent from the file its keys come from (`aws_session_token` wins when
+  both are set); it is masked like the other secrets.
+- **AC103** (review fix 363, amends AC100) A section header with spaces
+  inside its brackets around the name (`[ default ]`, `[profile dev ]`) is a
+  configuration error naming the file and line: botocore does not trim
+  section names, so to the AWS tools it is not the profile it looks like.
+  Spaces between `profile` and the name are still allowed.

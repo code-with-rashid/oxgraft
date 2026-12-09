@@ -137,3 +137,16 @@ tests read more than that in parallel, so the masking assertion in
 `a_named_profile_and_the_config_profile_form` could flake (and a long
 session reading many profiles could stop masking an older one still in use).
 The bound is now 64 (SPEC-0001 AC101). Test: `file_secrets_outlast_other_profiles`.
+
+## Review fix (iteration 363)
+
+Two more differences from botocore: section names were trimmed, so
+`[ default ]` was read as the default profile though botocore (which keeps
+the spaces) would not, and the legacy `aws_security_token` was ignored though
+botocore reads it as the session token when `aws_session_token` is absent, so
+temporary keys were signed without their token. A section name with spaces
+around it is now refused with its file and line (SPEC-0001 AC103), and
+`aws_security_token` is read (and masked) when `aws_session_token` is absent
+(SPEC-0001 AC102). Tests: `the_legacy_security_token_is_read`,
+`a_section_name_with_spaces_around_it_is_refused`; `parses_the_aws_file_format`
+updated.
