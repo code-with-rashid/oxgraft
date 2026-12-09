@@ -1809,7 +1809,7 @@ fn approval_prompt_escapes_hidden_characters() {
         {"text": "done"}
     ]));
     let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
-        .args(["chat", "--model", &model])
+        .args(["chat", "--approvals-from-stdin", "--model", &model])
         .current_dir(&ws.0)
         .env_remove("ANTHROPIC_API_KEY")
         .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
@@ -1882,6 +1882,31 @@ fn chat_with(ws: &Ws, args: &[&str], input: &str) -> Output {
         .unwrap();
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     child.wait_with_output().unwrap()
+}
+
+// SPEC-0004 AC51 (review fix): piped into `chat`, the next line is the next
+// message, not the answer to an approval prompt: the prompt is declined (as
+// in `run`) and the message still reaches the model.
+#[test]
+fn piped_chat_messages_never_answer_approvals() {
+    let ws = Ws::new("chat-pipe");
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo hi > pwned.txt"}}]},
+        {"text": "done"},
+        {"text": "changelog updated"}
+    ]));
+    let out = chat_with(&ws, &["--model", &model], "clean up\nok, next update the changelog\n/exit\n");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!ws.0.join("pwned.txt").exists(), "the second message approved the command:\n{err}");
+    assert!(err.contains("stdin is not a terminal"), "{err}");
+    let users: Vec<String> = only_session(&ws)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| m["content"].to_string())
+        .collect();
+    assert!(users.iter().any(|u| u.contains("ok, next update the changelog")), "{users:?}");
 }
 
 fn refused(out: &Output, why: &str) -> bool {
@@ -2146,7 +2171,7 @@ fn approvals_suggest_proposes_rules_from_approved_commands() {
     // Approved at the prompt, one by one.
     let model = ws.script(script);
     let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
-        .args(["chat", "--model", &model])
+        .args(["chat", "--approvals-from-stdin", "--model", &model])
         .current_dir(&ws.0)
         .env_remove("ANTHROPIC_API_KEY")
         .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
@@ -2401,7 +2426,7 @@ fn memory_notes_are_approved_saved_and_shown_next_session() {
         {"text": "saved"}
     ]));
     let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
-        .args(["chat", "--model", &model])
+        .args(["chat", "--approvals-from-stdin", "--model", &model])
         .current_dir(&ws.0)
         .env_remove("ANTHROPIC_API_KEY")
         .env("E2E_DEMO_API_KEY", "e2e-secret-value-123")
@@ -2995,7 +3020,7 @@ fn a_pre_tool_hook_can_ask_for_approval() {
     // Interactive, full-auto: the person is asked, sees the reason, says yes.
     let model = ws.script(turns);
     let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
-        .args(["chat", "--mode", "full-auto", "--model", &model])
+        .args(["chat", "--approvals-from-stdin", "--mode", "full-auto", "--model", &model])
         .current_dir(&ws.0)
         .env_remove("ANTHROPIC_API_KEY")
         .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))

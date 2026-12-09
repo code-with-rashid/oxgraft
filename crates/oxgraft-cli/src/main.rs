@@ -134,6 +134,11 @@ enum Command {
         /// keep its first N messages (N must follow a finished reply).
         #[arg(long, conflicts_with = "resume")]
         fork: Option<String>,
+        /// Read approval answers from piped stdin, interleaved with messages
+        /// (for scripted tests; SPEC-0004 AC51). Without it, approvals are
+        /// declined when stdin is not a terminal, as in `run`.
+        #[arg(long, hide = true)]
+        approvals_from_stdin: bool,
     },
     /// List saved sessions in this workspace.
     Sessions {
@@ -639,8 +644,8 @@ fn workspace(common: &Common) -> Result<PathBuf, (u8, String)> {
 fn dispatch(cli: Cli) -> CliResult {
     let common = cli.common.clone();
     match cli.command {
-        None => chat(&common, None, None),
-        Some(Command::Chat { resume, fork }) => chat(&common, resume, fork),
+        None => chat(&common, None, None, false),
+        Some(Command::Chat { resume, fork, approvals_from_stdin }) => chat(&common, resume, fork, approvals_from_stdin),
         Some(Command::Run {
             task,
             json,
@@ -2096,7 +2101,7 @@ fn change_summary(ws: &Path, session: &Session, before: usize) {
     eprintln!("undo all of it with: oxgraft restore {start} --session {}", session.id);
 }
 
-fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliResult {
+fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals_from_stdin: bool) -> CliResult {
     let _stop_background = oxgraft_tools::background::StopOnDrop;
     let common = &resumed_common(common, resume.as_deref(), fork.as_deref())?;
     let s = setup(common)?;
@@ -2107,10 +2112,17 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
     // What this chat enforces, kept in the session (GRAFT-0139).
     session.restrictions = flag_restrictions(common);
     let mut restrictions = session.restrictions.clone();
+    // SPEC-0004 AC51: with stdin piped, the next line is the user's next
+    // message, never an approval answer: prompts are declined, as in `run`.
     let approver: Box<dyn Approver> = if common.yes {
         Box::new(Unattended::new(common.yes_risky, &s.ws))
-    } else {
+    } else if std::io::stdin().is_terminal() || approvals_from_stdin {
         Box::new(TerminalApprover::new(&s.ws))
+    } else {
+        eprintln!(
+            "oxgraft: notice: stdin is not a terminal: actions that need approval are declined (pass --yes to approve them)"
+        );
+        Box::new(Fixed(Answer::No))
     };
     // One toolkit per approval mode, so `/mode` can switch without restarting;
     // rebuilt with extra deny rules when `/resume` picks up a session's

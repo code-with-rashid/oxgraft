@@ -219,3 +219,9 @@ otherwise an error explaining how to choose one.
   workspace itself; and every backup is a plain `<n>.bak` file in the
   session's own backup directory under `.oxgraft/sessions/<id>/`, reached
   through no symlink.
+- **AC51** (review fix, iteration 571) `chat` with stdin that is not a
+  terminal and no `--yes` declines every action that needs approval, as
+  `run` does, and says so once at start; the next piped line is always the
+  next message, never an answer to a prompt. (A hidden
+  `--approvals-from-stdin` flag lets scripted tests answer prompts from the
+  pipe.)
