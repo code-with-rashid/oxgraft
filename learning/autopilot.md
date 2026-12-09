@@ -187,7 +187,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-sandbox 1, 2, 3, 5, 6 (sandbox; 680–686)
 - [x] Regression review of 615–691 (report review-regress3: 1 high — `--cap-drop ALL` stops root writing a checkout it doesn't own (docker `-v $PWD`) —, 2 medium — nested-repo walk refuses big workspaces (gitignored node_modules, >64 repos); nested-repo protection bypassable by rename —, 1 low-medium — hooksPath lookup inherits `GIT_DIR` —, low items; providers, checkpoints, tools, sessions, compaction, web_fetch sound)
 - [ ] Fix review-regress3 findings (692–699, SPEC-0006 AC345+)
-- [ ] Review of extension points: hooks, subagents/worktrees, memory, LSP, skills, custom tools (report review-extensions)
+- [x] Review of extension points (report review-extensions: 2 serious — a writing subagent's `verify_command` runs unsandboxed; hooks run workspace scripts the sandboxed model can rewrite, unconfined with every secret —, 3 correctness — `task` skips pre-call checks (`--deny-tool task` not enforced), `worktree apply` follows `diff.noprefix`/`diff.relative` into the wrong file, `session_end` fires per subagent —, 3 minor)
+- [ ] Fix review-extensions findings (700–707)
 - [x] Fix review-sandbox 4, 7 (web_fetch; 690–691)
 - [x] Flaky once under load: `sandbox_expansion::unsafe_expansions_are_refused_without_asking` (the `touch /etc/x` case, line 364) failed in one full run while a sandbox reviewer ran bwrap experiments; passed 4 runs after. Reproduce under load and find the cause — cause: the sandbox reviewer's root-escape probe wrote `/etc/x` on the host during that run (review-sandbox 1); not a test bug
 - [x] Fix review-tools 2, 3, 4, 6, 7 (645–649)
