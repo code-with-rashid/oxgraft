@@ -729,7 +729,8 @@ fn dispatch(cli: Cli) -> CliResult {
         }
         Some(Command::Sessions { json }) => {
             let ws = workspace(&common)?;
-            let sessions = Session::list(&ws);
+            let (sessions, skipped) = Session::list_reporting(&ws);
+            skipped.iter().for_each(render::warn);
             if json {
                 for s in &sessions {
                     let line = serde_json::json!({
@@ -931,7 +932,9 @@ fn dispatch(cli: Cli) -> CliResult {
 
 fn load_session(ws: &Path, id: &str) -> Result<Session, (u8, String)> {
     if id == "last" {
-        return Session::list(ws).into_iter().next().ok_or_else(|| usage("no saved sessions in this workspace"));
+        let (sessions, skipped) = Session::list_reporting(ws);
+        skipped.iter().for_each(render::warn);
+        return sessions.into_iter().next().ok_or_else(|| usage("no saved sessions in this workspace"));
     }
     Session::load(ws, id).map_err(usage)
 }
@@ -2302,7 +2305,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                 continue;
             }
             "/sessions" => {
-                for s in Session::list(&session.workspace) {
+                let (listed, skipped) = Session::list_reporting(&session.workspace);
+                skipped.iter().for_each(render::warn);
+                for s in listed {
                     eprintln!("{}  {}", render::escape_for_display(&s.id), render::escape_for_display(&s.title));
                 }
                 continue;

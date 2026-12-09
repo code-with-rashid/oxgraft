@@ -1758,3 +1758,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   key's exact bytes (after any such entries Oxgraft was started with). Where
   a name can't be passed exactly (`=` with git before 2.31, non-UTF-8 on
   Windows), git is not run there at all.
+- **AC297** (review fix, iteration 587) Nothing in a planted workspace that
+  is a named pipe or device blocks Oxgraft for good: reading the
+  repository's git config (an `include.path` naming a pipe) gives up after
+  10 s and git is then refused there (fail closed); `glob`, `grep`, the repo
+  map and the language-server file scan leave out a directory whose
+  `.gitignore`, `.ignore` or `.git/info/exclude` is such a file (`grep`
+  says so in its "search incomplete" note) and refuse a search rooted at or
+  below one; `grep` reads only regular files; and the sandbox reads a
+  worktree's `.git` and `commondir` only when they are regular files.

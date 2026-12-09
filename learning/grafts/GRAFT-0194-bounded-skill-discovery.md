@@ -114,3 +114,24 @@ opens). It now opens with `O_NOCTTY` too (SPEC-0002 AC90). Not testable
 from outside: Linux drops the flag from the open file's flags, and
 acquiring a terminal needs a session leader without one; covered by the
 existing `a_pipe_named_skill_md_is_skipped_without_blocking` path only.
+
+## Review fix (iteration 587): the remaining places a FIFO could block
+
+The same class of planted pipe still hung Oxgraft elsewhere: a FIFO
+`.oxgraft/sessions/*.json` blocked `oxgraft sessions`, `/sessions` and
+`--resume`; a FIFO `.gitignore` or `.gitattributes` blocked the checkpoint
+repository's `ls-files` / `add` at session start and the `ignore`-crate
+walks of `glob`, `grep`, the repo map and the language-server scan; and the
+sandbox read a FIFO `.git` pointer file. Session files are now read with
+`read_regular_prefix` and a 64 MiB cap (skipped with a warning in listings,
+an error for `--resume`); checkpoint git runs under a timeout and a special
+rule file found by the snapshot walk fails the snapshot at once
+(checkpoints off with a warning); the walks leave out a directory whose
+ignore file is special and refuse a root under one; `grep` reads only
+regular files; and the sandbox reads `.git` and `commondir` with
+`read_regular`. SPEC-0004 AC57, SPEC-0006 AC297; tests
+`fifo_session_file_never_blocks_listing`,
+`fifo_gitignore_never_blocks_session_start`,
+`fifo_rule_files_fail_the_snapshot_without_blocking`,
+`special_ignore_files_are_found`, `fifo_dot_git_never_blocks`,
+`config_that_includes_a_pipe_is_refused_in_time`.

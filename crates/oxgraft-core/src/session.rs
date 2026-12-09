@@ -132,22 +132,46 @@ fn last_saved(session: &Session, file: &Path) -> u64 {
 /// How far a session's `updated` stamp may be ahead of its file's mtime.
 const MTIME_SLACK_MS: u64 = 2_000;
 
+/// The largest session file Oxgraft reads (review fix, SPEC-0004 AC57).
+pub const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A session file's text, read only if it is a regular file of at most
+/// [`MAX_SESSION_FILE_BYTES`]: a named pipe or device (which a tarball can
+/// carry) is refused without blocking (SPEC-0004 AC57).
+fn read_session_file(path: &Path) -> Result<String, String> {
+    match crate::prompt::read_regular_prefix(path, MAX_SESSION_FILE_BYTES)? {
+        (text, false) => Ok(text),
+        (_, true) => Err(format!("larger than {} MiB", MAX_SESSION_FILE_BYTES / (1024 * 1024))),
+    }
+}
+
 /// Sessions read from `dir` with their last-save time, most recently saved first
-/// (ties by id, newest first).
-fn by_recency(dir: &Path) -> Vec<(u64, Session)> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+/// (ties by id, newest first), and a warning for each `*.json` that was not
+/// read because it is not a regular file or is too large (SPEC-0004 AC57).
+/// Files that don't parse as sessions are left out silently, as before.
+fn by_recency(dir: &Path) -> (Vec<(u64, Session)>, Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return (Vec::new(), Vec::new()) };
+    let mut skipped = Vec::new();
     let mut sessions: Vec<(u64, Session)> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .filter_map(|p| {
-            let s = serde_json::from_str::<Session>(&std::fs::read_to_string(&p).ok()?).ok()?;
+            let text = match read_session_file(&p) {
+                Ok(text) => text,
+                Err(e) if e.starts_with("not a regular file") || e.starts_with("larger than") => {
+                    skipped.push(format!("session file {} skipped: {e}", p.display()));
+                    return None;
+                }
+                Err(_) => return None,
+            };
+            let s = serde_json::from_str::<Session>(&text).ok()?;
             // The id must name the file, or prune would delete the wrong one.
             (p.file_stem()? == s.id.as_str()).then(|| (last_saved(&s, &p), s))
         })
         .collect();
     sessions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.id.cmp(&a.1.id)));
-    sessions
+    (sessions, skipped)
 }
 
 fn refused(path: &Path, what: &str) -> std::io::Error {
@@ -344,8 +368,12 @@ impl Session {
 
     pub fn load(workspace: &Path, id: &str) -> std::io::Result<Self> {
         let path = Self::dir(workspace).join(format!("{id}.json"));
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("session {id} not found at {}: {e}", path.display())))?;
+        // A pipe or device there is an error, never a hang (SPEC-0004 AC57).
+        if let Err(e) = std::fs::metadata(&path) {
+            return Err(std::io::Error::new(e.kind(), format!("session {id} not found at {}: {e}", path.display())));
+        }
+        let text = read_session_file(&path)
+            .map_err(|e| std::io::Error::other(format!("session {id} can't be read from {}: {e}", path.display())))?;
         serde_json::from_str(&text).map_err(|e| std::io::Error::other(format!("session {id} is corrupt: {e}")))
     }
 
@@ -373,7 +401,7 @@ impl Session {
             other => other?,
         }
         let mut problems = Vec::new();
-        let candidates = by_recency(&dir).into_iter().skip(keep).map(|(_, s)| s.id);
+        let candidates = by_recency(&dir).0.into_iter().skip(keep).map(|(_, s)| s.id);
         if dry_run {
             // Never delete a session another process is using (GRAFT-0126).
             let old = candidates.filter(|id| crate::lock::holder(&dir.join(format!("{id}.lock"))).is_none()).collect();
@@ -432,12 +460,20 @@ impl Session {
     /// All sessions in a workspace, most recently saved first (GRAFT-0116), so
     /// `last` is the session the user worked in last, not the newest-started one.
     pub fn list(workspace: &Path) -> Vec<Session> {
-        by_recency(&Self::dir(workspace))
+        Self::list_reporting(workspace).0
+    }
+
+    /// [`Self::list`], with a warning for each session file skipped because it
+    /// is not a regular file or is too large (SPEC-0004 AC57).
+    pub fn list_reporting(workspace: &Path) -> (Vec<Session>, Vec<String>) {
+        let (sessions, skipped) = by_recency(&Self::dir(workspace));
+        let sessions = sessions
             .into_iter()
             .map(|(_, s)| s)
             // Subagent runs are internal; `last` must mean the user's session.
             .filter(|s| s.profile != "subagent")
-            .collect()
+            .collect();
+        (sessions, skipped)
     }
 
     /// Count tokens used by `model` in this session.

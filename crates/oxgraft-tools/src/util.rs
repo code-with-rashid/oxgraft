@@ -514,6 +514,21 @@ pub fn read_regular(path: &Path, cap: u64) -> Result<String, ReadSkip> {
     }
 }
 
+/// A whole regular file of at most `cap` bytes, as bytes (SPEC-0006 AC297).
+pub fn read_regular_bytes(path: &Path, cap: u64) -> Result<Vec<u8>, ReadSkip> {
+    use std::io::Read as _;
+    let (file, size) = open_regular(path)?;
+    if size > cap {
+        return Err(ReadSkip::TooLarge { size, cap });
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| ReadSkip::Unreadable(e.to_string()))?;
+    if bytes.len() as u64 > cap {
+        return Err(ReadSkip::TooLarge { size: cap + 1, cap });
+    }
+    Ok(bytes)
+}
+
 fn read_prefix(file: std::fs::File, cap: u64) -> Result<(String, bool), ReadSkip> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
@@ -532,9 +547,101 @@ fn read_prefix(file: std::fs::File, cap: u64) -> Result<(String, bool), ReadSkip
     }
 }
 
+/// An ignore file the `ignore` crate would open when it enters `dir` that is
+/// neither a regular file nor a directory (a named pipe, socket or device,
+/// which a tarball can carry): opening it would block the walk for good
+/// (review fix, SPEC-0006 AC297). Covers `.gitignore`, `.ignore`,
+/// `.git/info/exclude` and, for a `.git` file, the `commondir` file and
+/// `info/exclude` of the git directory it names.
+pub fn special_ignore_file(dir: &Path) -> Option<PathBuf> {
+    let special = |p: &Path| std::fs::metadata(p).is_ok_and(|m| !m.is_file() && !m.is_dir());
+    if let Some(p) = [".gitignore", ".ignore", ".git/info/exclude"].iter().map(|n| dir.join(n)).find(|p| special(p)) {
+        return Some(p);
+    }
+    let dot_git = dir.join(".git");
+    if !std::fs::metadata(&dot_git).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    // Read as the `ignore` crate does: a `gitdir: ` first line, then that
+    // directory's `commondir` (relative ones start with `.`).
+    let (text, _) = read_regular_prefix(&dot_git, 4096).ok()?;
+    let gitdir = PathBuf::from(text.lines().next()?.strip_prefix("gitdir: ")?);
+    let commondir = gitdir.join("commondir");
+    if special(&commondir) {
+        return Some(commondir);
+    }
+    let (text, _) = read_regular_prefix(&commondir, 4096).ok()?;
+    let line = text.lines().next()?;
+    let common = if line.starts_with('.') { gitdir.join(line) } else { PathBuf::from(line) };
+    Some(common.join("info/exclude")).filter(|p| special(p))
+}
+
+/// Directories a [`guarded_walk`] left out, shared with its filter.
+pub type Unwalked = std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>;
+
+/// Make `builder` (rooted at `root`) safe from ignore files that would block
+/// it (SPEC-0006 AC297): an error if `root` or a directory above it has one
+/// (the walk reads theirs first), and below it, a directory with one is left
+/// out of the walk and recorded in the returned list.
+pub fn guarded_walk(builder: &mut ignore::WalkBuilder, root: &Path) -> Result<Unwalked, String> {
+    if let Some(p) = root.ancestors().find_map(special_ignore_file) {
+        return Err(format!("{} is not a regular file (a pipe, socket or device); not searched", p.display()));
+    }
+    let unwalked = Unwalked::default();
+    let record = unwalked.clone();
+    builder.filter_entry(move |e| {
+        if !e.file_type().is_some_and(|t| t.is_dir()) {
+            return true;
+        }
+        match special_ignore_file(e.path()) {
+            None => true,
+            Some(p) => {
+                record.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+                false
+            }
+        }
+    });
+    Ok(unwalked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SPEC-0006 AC297: a FIFO ignore file is found at the top, below it, and
+    // through a `.git` file's `commondir`; regular ones and none are fine.
+    #[cfg(unix)]
+    #[test]
+    fn special_ignore_files_are_found() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-util-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/.git/info")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::create_dir_all(dir.join("c/gd")).unwrap();
+        std::fs::create_dir_all(dir.join("c/common/info")).unwrap();
+        let fifo = |p: &Path| assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success());
+        std::fs::write(dir.join(".gitignore"), "x\n").unwrap();
+        assert_eq!(special_ignore_file(&dir), None);
+        fifo(&dir.join("a/.git/info/exclude"));
+        assert_eq!(special_ignore_file(&dir.join("a")), Some(dir.join("a/.git/info/exclude")));
+        fifo(&dir.join("b/.ignore"));
+        assert_eq!(special_ignore_file(&dir.join("b")), Some(dir.join("b/.ignore")));
+        let c = dir.join("c");
+        std::fs::write(c.join(".git"), format!("gitdir: {}\n", c.join("gd").display())).unwrap();
+        assert_eq!(special_ignore_file(&c), None);
+        std::fs::write(c.join("gd/commondir"), format!("{}\n", c.join("common").display())).unwrap();
+        assert_eq!(special_ignore_file(&c), None);
+        fifo(&c.join("common/info/exclude"));
+        assert_eq!(special_ignore_file(&c), Some(c.join("common/info/exclude")));
+        // A walk leaves `b` out and says so; one from inside `b` is refused.
+        let mut builder = ignore::WalkBuilder::new(&dir);
+        let unwalked = guarded_walk(&mut builder, &dir).unwrap();
+        let _ = builder.build().count();
+        let unwalked = unwalked.lock().unwrap().clone();
+        assert!(unwalked.contains(&dir.join("b/.ignore")), "{unwalked:?}");
+        assert!(guarded_walk(&mut ignore::WalkBuilder::new(dir.join("b")), &dir.join("b")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // SPEC-0002 AC11 (GRAFT-0055)
     #[test]

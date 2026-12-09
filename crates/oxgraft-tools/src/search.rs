@@ -11,6 +11,8 @@ use crate::util::{display, looks_binary, opt_str, resolve, str_field};
 const MAX_GLOB: usize = 1_000;
 const MAX_MATCHES: usize = 500;
 const MAX_MATCH_LINE: usize = 300;
+/// Files over this size are not searched.
+const MAX_GREP_FILE: u64 = 5 * 1024 * 1024;
 
 macro_rules! try_tool {
     ($e:expr) => {
@@ -21,8 +23,14 @@ macro_rules! try_tool {
     };
 }
 
-fn walker(root: &Path) -> ignore::Walk {
-    WalkBuilder::new(root).hidden(true).git_ignore(true).git_global(false).require_git(false).build()
+/// The walk `glob` and `grep` make, guarded against ignore files that would
+/// block it (SPEC-0006 AC297): an error for one at or above `root`; below
+/// it, the directories left out.
+fn walker(root: &Path) -> Result<(ignore::Walk, crate::util::Unwalked), String> {
+    let mut builder = WalkBuilder::new(root);
+    builder.hidden(true).git_ignore(true).git_global(false).require_git(false);
+    let unwalked = crate::util::guarded_walk(&mut builder, root)?;
+    Ok((builder.build(), unwalked))
 }
 
 /// A parsed glob (GRAFT-0114, after Claude Code 2.1.334/2.1.336): a leading `./`
@@ -112,7 +120,8 @@ impl Tool for Glob {
         let matcher = &glob.matcher;
         // Newest first (GRAFT-0096, as Claude Code's Glob): recently touched files are
         // usually the relevant ones. Ties (and unreadable times) sort by path.
-        let mut entries: Vec<(std::time::SystemTime, String)> = walker(&walk_root(ctx.workspace, &base, &glob))
+        let (walk, _) = try_tool!(walker(&walk_root(ctx.workspace, &base, &glob)));
+        let mut entries: Vec<(std::time::SystemTime, String)> = walk
             .filter_map(Result::ok)
             .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
             .filter_map(|e| {
@@ -198,7 +207,8 @@ impl Tool for Grep {
         let mut full = false;
         let root = filter.as_ref().map_or_else(|| base.clone(), |g| walk_root(ctx.workspace, &base, g));
         let mut skipped = Skipped::default();
-        for entry in walker(&root) {
+        let (walk, unwalked) = try_tool!(walker(&root));
+        for entry in walk {
             let entry = match entry {
                 Ok(entry) => entry,
                 // GRAFT-0196: a directory the walk couldn't read leaves the search incomplete.
@@ -222,15 +232,26 @@ impl Tool for Grep {
                 }
             }
             // Skip huge files (logs, data dumps) rather than loading them (stability).
-            if entry.metadata().map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+            if entry.metadata().map(|m| m.len() > MAX_GREP_FILE).unwrap_or(false) {
                 skipped.large += 1;
                 skipped.example(display(ctx.workspace, entry.path()));
                 continue;
             }
-            let Ok(bytes) = std::fs::read(entry.path()) else {
-                skipped.unreadable += 1;
-                skipped.example(display(ctx.workspace, entry.path()));
-                continue;
+            // Only a regular file is opened, and never so that it blocks
+            // (SPEC-0006 AC297): one swapped for a pipe after the walk listed
+            // it is skipped.
+            let bytes = match crate::util::read_regular_bytes(entry.path(), MAX_GREP_FILE) {
+                Ok(bytes) => bytes,
+                Err(crate::util::ReadSkip::TooLarge { .. }) => {
+                    skipped.large += 1;
+                    skipped.example(display(ctx.workspace, entry.path()));
+                    continue;
+                }
+                Err(_) => {
+                    skipped.unreadable += 1;
+                    skipped.example(display(ctx.workspace, entry.path()));
+                    continue;
+                }
             };
             if looks_binary(&bytes) {
                 continue;
@@ -297,6 +318,10 @@ impl Tool for Grep {
                     last_shown = Some(j);
                 }
             }
+        }
+        for p in unwalked.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            skipped.unlisted += 1;
+            skipped.example(format!("{} (not a regular file)", display(ctx.workspace, p)));
         }
         let note = skipped.note();
         if total == 0 {

@@ -265,3 +265,12 @@ otherwise an error explaining how to choose one.
   with, `/help` rows for custom commands, `/agents` rows, `oxgraft config`,
   `oxgraft doctor` and `oxgraft worktree list` errors. Line breaks in a
   message are kept.
+- **AC57** (review fix, iteration 587) Session files are read only when
+  they are regular files of at most 64 MiB, opened so that a pipe never
+  blocks: `oxgraft sessions`, `/sessions` and `--resume last` skip such
+  a file with a warning naming it, and `--resume <id>` of one is
+  an error. Checkpoint git commands are bounded (15 s for listings, 10 min
+  otherwise), and a `.gitignore` or `.gitattributes` that is a pipe or
+  device in a directory the snapshot walks fails the snapshot at once; either
+  way the run's checkpoints are switched off with a warning and the session
+  goes on.

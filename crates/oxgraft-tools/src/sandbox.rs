@@ -88,15 +88,19 @@ fn writable_roots(ws: &Path, writable: &[String]) -> Vec<PathBuf> {
 
 /// The real git directory a worktree's `.git` pointer file names (`gitdir: …`), and
 /// the shared repository directory it points at (`commondir`), when they exist.
+/// Both files are read only when they are regular files, so a `.git` (or
+/// `commondir`) that is a named pipe never blocks a sandboxed command
+/// (review fix, SPEC-0006 AC297).
 fn pointed_gitdirs(dot_git: &Path) -> Vec<PathBuf> {
-    let Ok(text) = std::fs::read_to_string(dot_git) else { return Vec::new() };
+    const CAP: u64 = 64 * 1024;
+    let Ok(text) = crate::util::read_regular(dot_git, CAP) else { return Vec::new() };
     let Some(target) = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim) else {
         return Vec::new();
     };
     let base = dot_git.parent().unwrap_or(Path::new("/"));
     let Ok(gitdir) = base.join(target).canonicalize() else { return Vec::new() };
     let mut out = vec![gitdir.clone()];
-    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir"))
+    if let Ok(common) = crate::util::read_regular(&gitdir.join("commondir"), CAP)
         && let Ok(common) = gitdir.join(common.trim()).canonicalize()
     {
         out.push(common);
@@ -1076,6 +1080,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).unwrap();
         ws.canonicalize().unwrap()
+    }
+
+    // SPEC-0006 AC297: a `.git` or `commondir` that is a named pipe is not
+    // read (it would block); a regular pointer file still is.
+    #[cfg(unix)]
+    #[test]
+    fn fifo_dot_git_never_blocks() {
+        let ws = temp_ws("fifo-git");
+        let fifo = |p: &Path| assert!(std::process::Command::new("mkfifo").arg(p).status().unwrap().success());
+        fifo(&ws.join(".git"));
+        assert!(pointed_gitdirs(&ws.join(".git")).is_empty());
+        std::fs::remove_file(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(ws.join("gd")).unwrap();
+        std::fs::write(ws.join(".git"), "gitdir: gd\n").unwrap();
+        fifo(&ws.join("gd/commondir"));
+        assert_eq!(pointed_gitdirs(&ws.join(".git")), [ws.join("gd")]);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     fn pos(args: &[String], window: &[&str]) -> usize {

@@ -473,3 +473,69 @@ fn repo_command_description_reaches_the_terminal_raw_in_help() {
     assert!(log(&out).contains(r"a\x1b]52;c;ZWNobyBwd24K\x07b"), "{}", log(&out));
     assert!(!out.stderr.contains(&0x1b) && !out.stderr.contains(&0x07), "raw control bytes printed:\n{}", log(&out));
 }
+
+/// Wait for `child` at most `secs` seconds; kill it and fail naming `what` if it is still running.
+#[cfg(unix)]
+fn finishes_within(mut child: std::process::Child, secs: u64, what: &str) -> Output {
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(secs) {
+            let _ = child.kill();
+            panic!("{what} still blocked after {secs} s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    child.wait_with_output().unwrap()
+}
+
+// SPEC-0004 AC57: a FIFO among `.oxgraft/sessions/*.json` (a tarball can
+// carry one) is skipped with a warning by `oxgraft sessions` and is an error
+// for `--resume`, never a hang.
+#[cfg(unix)]
+#[test]
+fn fifo_session_file_never_blocks_listing() {
+    let ws = Ws::new("fifo-session");
+    std::fs::create_dir_all(ws.0.join(".oxgraft/sessions")).unwrap();
+    assert!(Command::new("mkfifo").arg(ws.0.join(".oxgraft/sessions/zz.json")).status().unwrap().success());
+    let child = ws.cmd(&ws.0, &["sessions"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let out = finishes_within(child, 10, "`oxgraft sessions` on a FIFO session file");
+    assert!(log(&out).contains("zz.json") && log(&out).contains("not a regular file"), "{}", log(&out));
+    let child = ws
+        .cmd(&ws.0, &["run", "--model", &ws.script(json!([{"text": "hi"}])), "--resume", "zz", "hello"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = finishes_within(child, 10, "`oxgraft run --resume` of a FIFO session file");
+    assert!(!out.status.success() && log(&out).contains("not a regular file"), "{}", log(&out));
+}
+
+// SPEC-0004 AC57, SPEC-0006 AC297: a FIFO `.gitignore` (a tarball can carry
+// one; any directory level) or `.gitattributes` never blocks session start
+// (checkpoints are switched off with a warning) or the `grep` tool.
+#[cfg(unix)]
+#[test]
+fn fifo_gitignore_never_blocks_session_start() {
+    if !have("git") {
+        return;
+    }
+    for fifo in [".gitignore", "sub/.gitignore", "sub/.gitattributes"] {
+        let ws = Ws::new(&format!("fifo-ignore-{}", fifo.replace(['.', '/'], "_")));
+        std::fs::write(ws.0.join("a.rs"), "fn main() {}\n").unwrap();
+        std::fs::create_dir_all(ws.0.join("sub")).unwrap();
+        std::fs::write(ws.0.join("sub/b.rs"), "fn main() {}\n").unwrap();
+        assert!(Command::new("mkfifo").arg(ws.0.join(fifo)).status().unwrap().success());
+        let script = ws.script(json!([
+            {"tool_calls": [{"name": "grep", "input": {"pattern": "main"}}]},
+            {"text": "hi"}
+        ]));
+        let child = ws
+            .cmd(&ws.0, &["run", "--model", &script, "hello"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = finishes_within(child, 40, &format!("`oxgraft run` with a FIFO {fifo}"));
+        assert!(out.status.success(), "{fifo}: {}", log(&out));
+    }
+}

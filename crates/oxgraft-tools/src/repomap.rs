@@ -62,9 +62,13 @@ fn identifiers(text: &str) -> HashSet<String> {
 pub fn outline(workspace: &std::path::Path, base: &std::path::Path, budget: usize) -> String {
     let mut files = Vec::new();
     let mut skipped = 0usize;
-    let walker =
-        ignore::WalkBuilder::new(base).hidden(true).git_ignore(true).git_global(false).require_git(false).build();
-    for entry in walker.filter_map(Result::ok) {
+    let mut builder = ignore::WalkBuilder::new(base);
+    builder.hidden(true).git_ignore(true).git_global(false).require_git(false);
+    // An ignore file that is a pipe would block the walk (SPEC-0006 AC297).
+    if crate::util::guarded_walk(&mut builder, base).is_err() {
+        return String::new();
+    }
+    for entry in builder.build().filter_map(Result::ok) {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -75,7 +79,7 @@ pub fn outline(workspace: &std::path::Path, base: &std::path::Path, budget: usiz
             skipped += 1;
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else { continue };
+        let Ok(bytes) = crate::util::read_regular_bytes(path, MAX_FILE_BYTES) else { continue };
         if looks_binary(&bytes) {
             continue;
         }

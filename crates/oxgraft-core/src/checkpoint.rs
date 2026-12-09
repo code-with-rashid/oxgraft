@@ -13,7 +13,7 @@
 //! at an empty directory and fsmonitor is off.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Directories never snapshotted, in addition to the workspace's `.gitignore`.
 const EXCLUDES: &[&str] =
@@ -22,6 +22,29 @@ const EXCLUDES: &[&str] =
 /// `$GIT_DIR/info/attributes` of the checkpoint repo: no conversion of any kind.
 /// `diff` is left alone so `git diff` still shows text files as text.
 const RAW_ATTRIBUTES: &str = "* -text -eol -ident -filter -working-tree-encoding\n";
+
+/// How long a checkpoint git command that lists files (`ls-files`,
+/// `check-ignore`) may take, and how long any other may (SPEC-0004 AC57).
+/// On a timeout the run's checkpoints are switched off with a warning.
+const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The rule files git opens in each workspace directory it walks.
+const RULE_FILES: [&str; 2] = [".gitignore", ".gitattributes"];
+
+/// A rule file in `dir` that is neither a regular file nor a directory (a
+/// named pipe, socket or device, which a tarball can carry): git would block
+/// opening it (SPEC-0004 AC57).
+fn special_rule_file(dir: &Path) -> Option<PathBuf> {
+    RULE_FILES
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| !m.is_file() && !m.is_dir()))
+}
+
+fn special(path: &Path) -> String {
+    format!("{} is not a regular file (a pipe, socket or device)", path.display())
+}
 
 #[derive(Debug, Clone)]
 pub struct Checkpoints {
@@ -185,26 +208,22 @@ impl Checkpoints {
             .env_remove("GIT_CONFIG_COUNT")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.git_dir.join("oxgraft-empty.gitconfig"))
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("git is not available: {e}"))?;
-        // Written from a thread so a large input can't deadlock against git's output.
-        let writer = match (input, child.stdin.take()) {
-            (Some(bytes), Some(mut stdin)) => {
-                let bytes = bytes.to_vec();
-                Some(std::thread::spawn(move || {
-                    use std::io::Write as _;
-                    let _ = stdin.write_all(&bytes);
-                }))
+            .env("GIT_TERMINAL_PROMPT", "0");
+        // Bounded (review fix, SPEC-0004 AC57): git opens the workspace's
+        // `.gitignore` and `.gitattributes` files, and one that is a named pipe
+        // (a tarball can carry one) would block it, and the session, for good.
+        let timeout = if matches!(args.first(), Some(&"ls-files" | &"check-ignore")) { LIST_TIMEOUT } else { TIMEOUT };
+        let out = match crate::git::output_with_input(&mut cmd, input, timeout) {
+            Ok(out) => out,
+            Err(crate::git::RunError::Spawn(e)) => return Err(format!("git is not available: {e}")),
+            Err(crate::git::RunError::TimedOut) => {
+                return Err(format!(
+                    "git {} took longer than {} s (is a .gitignore or .gitattributes file a pipe?)",
+                    args.first().unwrap_or(&""),
+                    timeout.as_secs()
+                ));
             }
-            _ => None,
         };
-        let out = child.wait_with_output().map_err(|e| format!("git is not available: {e}"))?;
-        if let Some(w) = writer {
-            let _ = w.join();
-        }
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         } else {
@@ -284,7 +303,15 @@ impl Checkpoints {
     /// directory or a gitdir file) and aren't ignored, relative with `/`. The
     /// walk skips ignored directories (as git lists them), the default
     /// excludes, `.git` itself and symlinks.
+    ///
+    /// A `.gitignore` or `.gitattributes` that is a pipe or device in any
+    /// directory walked is an error (SPEC-0004 AC57): `git add` would block
+    /// on it. One the walk can't reach before `ls-files` reads it (a
+    /// `.gitignore` below the top) ends `ls-files` at [`LIST_TIMEOUT`].
     fn nested_repos(&self) -> Result<Vec<String>, String> {
+        if let Some(p) = special_rule_file(&self.workspace) {
+            return Err(special(&p));
+        }
         let ignored = self.git(&["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"])?;
         let ignored: std::collections::HashSet<&str> =
             ignored.split('\0').filter_map(|p| p.strip_suffix('/')).collect();
@@ -302,6 +329,9 @@ impl Checkpoints {
                 let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
                 if ignored.contains(child.as_str()) {
                     continue;
+                }
+                if let Some(p) = special_rule_file(&entry.path()) {
+                    return Err(special(&p));
                 }
                 if std::fs::symlink_metadata(entry.path().join(".git")).is_ok() {
                     found.push(child);
@@ -561,6 +591,30 @@ mod tests {
             );
             assert!(new_gone && head_ok, "committed: {committed}");
             assert_eq!(junk, "rebuilt\n", "ignored files are left alone");
+        }
+    }
+
+    // SPEC-0004 AC57: a `.gitignore` or `.gitattributes` that is a named pipe,
+    // at the top or below it, makes a snapshot fail at once (checkpoints go
+    // off) instead of blocking `git add` for good.
+    #[cfg(unix)]
+    #[test]
+    fn fifo_rule_files_fail_the_snapshot_without_blocking() {
+        if !git_available() {
+            return;
+        }
+        for fifo in [".gitignore", ".gitattributes", "sub/.gitattributes"] {
+            let d = fresh(&format!("fifo-{}", fifo.replace(['.', '/'], "_")));
+            let (ws, store) = (d.join("ws"), d.join("store"));
+            std::fs::create_dir_all(ws.join("sub")).unwrap();
+            std::fs::write(ws.join("sub/a.txt"), "a\n").unwrap();
+            assert!(Command::new("mkfifo").arg(ws.join(fifo)).status().unwrap().success());
+            let cp = Checkpoints::open_at(&ws, &store.join("cp.git")).unwrap();
+            let start = std::time::Instant::now();
+            let err = cp.snapshot("start").unwrap_err();
+            assert!(err.contains("not a regular file"), "{fifo}: {err}");
+            assert!(start.elapsed() < LIST_TIMEOUT, "{fifo}: took {:?}", start.elapsed());
+            let _ = std::fs::remove_dir_all(&d);
         }
     }
 

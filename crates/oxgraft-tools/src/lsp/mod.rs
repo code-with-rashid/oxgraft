@@ -851,7 +851,12 @@ impl Tool for Diagnostics {
 
 /// Whether the workspace has a file with one of `exts` (bounded scan, ignore files honoured).
 fn workspace_has(workspace: &Path, exts: &[String]) -> bool {
-    ignore::WalkBuilder::new(workspace)
+    let mut builder = ignore::WalkBuilder::new(workspace);
+    // An ignore file that is a pipe would block the walk (SPEC-0006 AC297).
+    if crate::util::guarded_walk(&mut builder, workspace).is_err() {
+        return false;
+    }
+    builder
         .build()
         .flatten()
         .take(SCAN_LIMIT)
