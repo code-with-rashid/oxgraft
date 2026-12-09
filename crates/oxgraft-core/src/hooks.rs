@@ -533,7 +533,8 @@ fn track_check(pid: u32, running: bool) {
 }
 
 /// Stop every check and hook running now and whatever it started. Call it
-/// before the process exits without unwinding (a second Ctrl-C), as they no
+/// before the process exits without unwinding (a second Ctrl-C, SIGTERM or
+/// SIGHUP: review fix 360), as they no
 /// longer share the terminal's process group.
 pub fn stop_running_checks() {
     let checks = RUNNING_CHECKS.lock().map(|c| c.clone()).unwrap_or_default();

@@ -354,3 +354,7 @@ trips. Every step is an event on the protocol stream.
   background still holds stdout or stderr open (`npm run dev & npm test`)
   stops the wait and the check's group promptly, and the check fails as
   interrupted, instead of waiting out the check's timeout.
+- **AC105** (review fix 360, amends AC103 and SPEC-0005 AC54) SIGTERM and
+  SIGHUP, which make Oxgraft exit at once (128 + signal), stop the running
+  checks' and hooks' process groups first, as a second Ctrl-C does, besides
+  the bash tool's commands.

@@ -72,3 +72,10 @@ the finish check). The pipes are now waited for in 100 ms slices that check
 the flag; an interrupt stops the wait and the group, and the check fails as
 interrupted (SPEC-0003 AC104). Test: hooks
 `an_interrupt_stops_the_wait_for_held_output`.
+
+## Review fix (iteration 360)
+
+SIGTERM and SIGHUP stopped the bash tool's commands but not running checks
+or hooks, whose own process groups (iterations 355, 358) then outlived
+Oxgraft. The signal handler now stops them too, as a second Ctrl-C does
+(SPEC-0003 AC105). Test: e2e `sigterm_stops_running_hooks`.

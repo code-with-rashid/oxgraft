@@ -149,3 +149,9 @@ exited ignored the cancel flag, so an interrupt waited out the hook's timeout
 while a background process held a pipe. The wait now polls the flag; an
 interrupt stops it and the hook's group, and the hook fails as interrupted
 (SPEC-0005 AC55). Test: hooks `an_interrupt_stops_the_wait_for_held_output`.
+
+## Review fix (iteration 360)
+
+A hook running when Oxgraft got SIGTERM or SIGHUP kept running in its own
+process group; the signal handler now stops running hooks and checks before
+exiting (SPEC-0003 AC105). Test: e2e `sigterm_stops_running_hooks`.
