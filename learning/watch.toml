@@ -43,7 +43,7 @@ repo = "anomalyco/opencode"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v2.4.6"
+last_reviewed = "v2.5.0"
 tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["approval", "sessions", "server_api"]
 
@@ -219,7 +219,7 @@ repo = "langchain-ai/deepagents"
 license = "MIT"
 language = "Python"
 policy = "adapt"
-last_reviewed = "deepagents-code==0.2.18"
+last_reviewed = "deepagents-code==0.2.19"
 tag_pattern = '^deepagents-code==\d+\.\d+\.\d+$'
 focus = ["rubric_grader", "tool_result_offload", "compaction"]
 
