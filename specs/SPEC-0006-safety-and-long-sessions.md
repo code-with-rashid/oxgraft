@@ -782,3 +782,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   rails; `env -C sub rm -r build` is not). `git rm` deletes like `rm`, judged
   from where `-C`/`--work-tree` points (`git -C .. rm -r ws` is a rail;
   `git rm -r build` and `git rm --cached` are not).
+- **AC174** (review fix 392, amends AC159) `find … -exec` (or `-execdir`,
+  `-ok`, `-okdir`) of `chmod`, `chown` or `chgrp`, or of `cp`, `dd` or `tee`
+  reading `/dev/null`, is judged by `find`'s starting points and name tests
+  like `-delete`: `find ~ -exec chmod 000 {} +`, `find ~ -exec chown nobody
+  {} +`, `find . -exec chmod 000 {} +` and `find ~ -type f -exec cp
+  /dev/null {} \;` are rails; `find . -name '*.sh' -exec chmod +x {} +` is
+  not.

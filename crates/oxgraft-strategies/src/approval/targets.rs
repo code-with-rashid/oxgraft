@@ -1102,17 +1102,35 @@ fn find(rest: &[Word], cx: Cx<'_>) -> Option<&'static str> {
     let expression = |v: &str| v.starts_with('-') || matches!(v, "(" | ")" | "!" | ",");
     let starts: Vec<&Word> = rest[i.min(rest.len())..].iter().take_while(|(v, _)| !expression(v)).collect();
     let tail = &rest[(i + starts.len()).min(rest.len())..];
-    let deletes = tail.iter().enumerate().any(|(k, (v, _))| {
-        v == "-delete"
-            || (matches!(v.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
-                && tail.get(k + 1).is_some_and(|(n, _)| {
-                    matches!(program(n).as_str(), "rm" | "unlink" | "shred" | "truncate" | "rmdir")
-                        || runs_a_verb(&tail[k + 1..])
-                }))
-    });
-    if !deletes {
-        return None;
+    // What the actions do: delete, or (review fix 392) change permissions or
+    // owners (`-exec chmod 000 {} +`) or empty files (`-exec cp /dev/null {} \;`).
+    let action = |k: usize, v: &str| -> Option<&'static str> {
+        if v == "-delete" {
+            return Some(DELETES);
+        }
+        if !matches!(v, "-exec" | "-execdir" | "-ok" | "-okdir") {
+            return None;
+        }
+        let words = &tail[k + 1..];
+        let command: Vec<&Word> = words.iter().take_while(|(v, _)| v != ";" && v != "+").collect();
+        match program(&command.first()?.0).as_str() {
+            "rm" | "unlink" | "shred" | "truncate" | "rmdir" => Some(DELETES),
+            "chmod" | "chown" | "chgrp" => Some(PERMISSIONS),
+            "cp" | "dd" | "tee" if command.iter().any(|(v, _)| v.ends_with("/dev/null")) => Some(OVERWRITES),
+            _ => runs_a_verb(words).then_some(DELETES),
+        }
+    };
+    let mut why = None;
+    for (k, (v, _)) in tail.iter().enumerate() {
+        match action(k, v) {
+            Some(DELETES) => {
+                why = Some(DELETES);
+                break;
+            }
+            found => why = why.or(found),
+        }
     }
+    let why = why?;
     const TESTS: &[&str] = &["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex"];
     // A name test narrows the delete only when it comes before the first action
     // and nothing negates it or offers an alternative (`! -name x -delete`,
@@ -1141,7 +1159,7 @@ fn find(rest: &[Word], cx: Cx<'_>) -> Option<&'static str> {
             Reach::Whole => !named,
             Reach::Inside => false,
         })
-        .then_some(DELETES)
+        .then_some(why)
 }
 
 /// Whether the `find -exec` command `words` (up to `;` or `+`) runs a
@@ -1899,6 +1917,28 @@ mod tests {
             "git -C .. rm -r --cached ws",
             "git -C .. status",
         ]);
+    }
+
+    // Review fix 392, SPEC-0006 AC174: `find -exec` of `chmod`, `chown`,
+    // `chgrp`, or `cp`/`dd`/`tee` from `/dev/null` is judged like `-delete`.
+    #[test]
+    fn find_exec_permission_changes_and_emptying_are_judged() {
+        assert_rails(&[
+            "find ~ -exec chmod 000 {} +",
+            "find ~ -exec chown nobody {} +",
+            "find / -execdir chgrp staff {} \\;",
+            "find . -exec chmod 000 {} +",
+            "find ~ -type f -exec cp /dev/null {} \\;",
+            "find .. -name '*.log' -exec dd if=/dev/null of={} \\;",
+        ]);
+        assert_not_rails(&[
+            "find . -name '*.sh' -exec chmod +x {} +",
+            "find bin -exec chmod 755 {} +",
+            "find . -name '*.log' -exec cp /dev/null {} \\;",
+            "find ~ -name '*.md' -exec cp {} /tmp/x \\;",
+        ]);
+        assert_eq!(target_risk("find ~ -exec chmod 000 {} +", &[]), Some(PERMISSIONS));
+        assert_eq!(target_risk("find ~ -exec cp /dev/null {} \\;", &[]), Some(OVERWRITES));
     }
 
     #[test]

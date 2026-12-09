@@ -276,3 +276,11 @@ named path inside. `env`'s chdir now counts like a `cd` for the command it
 runs, and `git rm` (not `--cached`) is judged like `rm` with `-C` or
 `--work-tree` outside making its paths outside (SPEC-0006 AC173). Test:
 `env_and_git_directory_flags_move_like_cd`.
+
+## Review fix (iteration 392)
+
+`find -exec` only counted deletes, so `find ~ -exec chmod 000 {} +`,
+`find ~ -exec chown nobody {} +` and `find ~ -type f -exec cp /dev/null {}
+\;` passed. Permission and owner changes and copies from `/dev/null` are now
+judged like `-delete` (starting points, name tests), with their own reason
+(SPEC-0006 AC174). Test: `find_exec_permission_changes_and_emptying_are_judged`.
