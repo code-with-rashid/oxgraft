@@ -601,14 +601,28 @@ fn whitespace_tolerant_replace(base: &str, old: &str, new: &str) -> Tolerant {
     };
     let end = start + old_lines.len();
     let mut out: String = lines[..start].concat();
-    let replacement: Vec<String> =
-        new.lines().map(|l| if l.trim().is_empty() { String::new() } else { format!("{prefix}{l}") }).collect();
+    let replacement: Vec<String> = trim_newlines_like(old, new)
+        .lines()
+        .map(|l| if l.trim().is_empty() { String::new() } else { format!("{prefix}{l}") })
+        .collect();
     out.push_str(&replacement.join("\n"));
     if lines[end - 1].ends_with('\n') && !replacement.is_empty() {
         out.push('\n');
     }
     out.push_str(&lines[end..].concat());
     Tolerant::Found(out)
+}
+
+/// `new` without as many leading and trailing newlines as `old` had trimmed
+/// off before matching, so the replacement covers the same lines the match
+/// did: `"\nfoo()\n"` to `"\nbar()\n"` adds no blank line (review fix,
+/// SPEC-0002 AC116).
+fn trim_newlines_like<'a>(old: &str, new: &'a str) -> &'a str {
+    let count = |s: &mut dyn Iterator<Item = char>| s.take_while(|c| *c == '\n').count();
+    let lead = count(&mut old.chars()).min(count(&mut new.chars()));
+    let new = &new[lead..];
+    let trail = count(&mut old.chars().rev()).min(count(&mut new.chars().rev()));
+    &new[..new.len() - trail]
 }
 
 /// Typographic dashes, quotes and spaces as their ASCII look-alikes, one
@@ -1203,6 +1217,25 @@ mod tests {
         let out = f.run(&Edit, json!({"path": "c.txt", "old_string": " x", "new_string": "y"}));
         assert!(!out.is_error, "{}", out.content);
         assert_eq!(f.read("c.txt"), "y\n");
+    }
+
+    // SPEC-0002 AC116 (review fix): newlines trimmed off `old_string` for the
+    // whitespace-tolerant match are trimmed off `new_string` too.
+    #[test]
+    fn tolerant_fallback_adds_no_blank_line() {
+        let f = Fixture::new("tolerant-newlines");
+        for (old, new, want) in [
+            ("\nfoo()\n", "\nbar()\n", "x = 1\n\n    bar()\nend\n"),
+            ("foo()\n\n", "bar()\n\n", "x = 1\n\n    bar()\nend\n"),
+            ("\nfoo()", "bar()", "x = 1\n\n    bar()\nend\n"),
+            ("foo()  ", "bar()\n\nbaz()", "x = 1\n\n    bar()\n\n    baz()\nend\n"),
+        ] {
+            f.file("a.py", "x = 1\n\n    foo()\nend\n");
+            let out = f.run(&Edit, json!({"path": "a.py", "old_string": old, "new_string": new}));
+            assert!(!out.is_error, "{}", out.content);
+            assert_eq!(f.read("a.py"), want, "{old:?} -> {new:?}");
+        }
+        assert_eq!(trim_newlines_like("\n\na\n", "\nb\n\n"), "b\n");
     }
 
     // GRAFT-0092: pipes and devices are refused instead of blocking.
