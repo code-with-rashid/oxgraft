@@ -201,3 +201,16 @@ its subcommand, so an option's value read as one that takes names:
 allowed. A naming subcommand now counts only right after the runner's
 name; with options before it the runner runs a command (fail closed),
 SPEC-0006 AC215. Test: `options_before_a_naming_subcommand_run_a_command`.
+
+## Review fix (iteration 464)
+
+A function that forwards its arguments to `kill` hid the signal from its
+call: `f() { kill "$@"; }; f -1`, `f() { kill $1; }; f -1` and
+`f() { kill -9 "$@"; }; f 0` were allowed, and 443's judge-once path let
+`cat() { kill "$@"; }; cat -1 $A$B…` through because `cat` "never runs
+its words". Coarse rules, no modelling of calls (SPEC-0006 AC219): in a
+line that defines a function, a command that reads the positional
+parameters and names a signaller or a destructive verb is a rail; no
+command there is judged once unexpanded; and a command named like a
+function the line defines is recalled like an unknown runner. Test:
+`functions_that_forward_their_arguments_to_a_signaller_are_rails`.

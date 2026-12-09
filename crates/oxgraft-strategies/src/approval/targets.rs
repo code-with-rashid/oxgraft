@@ -125,6 +125,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         line_verb: mentions_verb(command),
         finds: captures_pids(command),
         ifs_line: ifs_persists(command),
+        functions: Rc::new(functions(command)),
         ..Vars::default()
     };
     let budget = std::cell::Cell::new(MAX_GENERATED);
@@ -171,6 +172,48 @@ fn ifs_persists(command: &str) -> bool {
     })
 }
 
+/// The names of the functions `command` defines (`f() {`, `f ()`,
+/// `function f`), read from its text, quotes and all: where it defines one, a
+/// command may run another body than its name says (review fix 464).
+fn functions(command: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let name_char = |c: char| c.is_ascii_alphanumeric() || "_.:-+/[@".contains(c);
+    let bytes = command.as_bytes();
+    for (at, _) in command.match_indices('(') {
+        let after = command[at + 1..].trim_start();
+        if !after.starts_with(')') {
+            continue;
+        }
+        let before = command[..at].trim_end();
+        let start = before.char_indices().rfind(|(_, c)| !name_char(*c)).map_or(0, |(k, c)| k + c.len_utf8());
+        let name = &before[start..];
+        // `$(…)`, `<(…)` and an empty extglob are not definitions.
+        if !name.is_empty() && !(at > 0 && b"$<>?*+@!".contains(&bytes[at - 1])) {
+            out.insert(program(name));
+        }
+    }
+    let words: Vec<&str> = command.split(|c: char| c.is_whitespace() || ";&|(){}'\"".contains(c)).collect();
+    for pair in words.windows(2) {
+        if pair[0] == "function" && !pair[1].is_empty() {
+            out.insert(program(pair[1]));
+        }
+    }
+    // `function` alone, then a newline: a definition whose name is unknown.
+    if words.last() == Some(&"function") {
+        out.insert(String::new());
+    }
+    out
+}
+
+/// Whether `part` reads the positional parameters (`$1`, `"$@"`, `${*}`,
+/// `${@:2}`), from its text.
+fn reads_positional(part: &str) -> bool {
+    part.match_indices('$').any(|(at, _)| {
+        let rest = part[at + 1..].strip_prefix('{').unwrap_or(&part[at + 1..]);
+        rest.starts_with(|c: char| matches!(c, '@' | '*') || ('1'..='9').contains(&c))
+    })
+}
+
 /// Shell variables and positional parameters set earlier on the line, put in
 /// place of their expansions in later commands (`x='rm -r ~'; $x`,
 /// `f=~/.bashrc; rm "$f"`, `set -- rm -r ~; "$@"`): review fix 387.
@@ -213,6 +256,9 @@ struct Vars {
     /// The line may change `IFS` for the commands after the change (see
     /// [`ifs_persists`]): review fix 462.
     ifs_line: bool,
+    /// The names of the functions the line defines (see [`functions`]):
+    /// review fix 464.
+    functions: Rc<HashSet<String>>,
 }
 
 /// How many names a copy of [`Names`] keeps apart from the shared ones
@@ -1489,7 +1535,21 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         if part.contains("BASH_ALIASES") {
             return Some(ALIAS);
         }
-        if inert(part) {
+        // In a line that defines a function, a command that destroys or
+        // signals what the positional parameters name may be a function body
+        // its callers pass anything (`f() { kill "$@"; }; f -1`): review fix
+        // 464.
+        if !vars.functions.is_empty() && reads_positional(part) {
+            if mentions_verb(part) {
+                return Some(DELETES);
+            }
+            if signals::mentions_any_signaller(part) {
+                return Some(signals::SIGNALS);
+            }
+        }
+        // A command named like one the line defines as a function may run
+        // its body instead (review fix 464).
+        if vars.functions.is_empty() && inert(part) {
             // What it would print still counts against the line's budget.
             if !cx.spend(vars.widest(part)) {
                 return Some(TOO_LARGE);
@@ -1886,7 +1946,11 @@ fn container_exec(name: &str, rest: &[Word]) -> bool {
 /// Printers, pattern tools and version control (see [`NOT_RUNNERS`]) are not.
 fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'static str> {
     let name = program(&args.first()?.0);
-    if NOT_RUNNERS.contains(&name.as_str()) || PRINTERS.contains(&name.as_str()) || RECALLED.contains(&name.as_str()) {
+    let known =
+        NOT_RUNNERS.contains(&name.as_str()) || PRINTERS.contains(&name.as_str()) || RECALLED.contains(&name.as_str());
+    // A function the line defines runs its body, whatever its name (review
+    // fix 464: `cat() { "$@"; }; cat rm -r ~`).
+    if known && !vars.functions.contains(&name) {
         return None;
     }
     // `docker exec app rm -r /app/node_modules`, `kubectl exec pod -- rm -r
@@ -4261,5 +4325,31 @@ mod tests {
             "BASH_ALIASES[x]='rm -r'",
         ]);
         assert_not_rails(&["alias", "alias ll", "git config alias.co checkout", "grep -rn alias src"]);
+    }
+
+    // Review fix 464, SPEC-0006 AC219: in a line that defines a function, a
+    // command that destroys or signals what the positional parameters name
+    // is a rail, and a command named like a function the line defines is
+    // judged as the program its words may run.
+    #[test]
+    fn functions_that_forward_their_arguments_to_a_signaller_are_rails() {
+        assert_rails(&[
+            "f() { kill \"$@\"; }; f -1",
+            "f() { kill $1; }; f -1",
+            "f() { kill -9 \"$@\"; }; f 0",
+            "f () { kill \"${@:1}\"; }; f -1",
+            "function f { kill $1; }; f -1",
+            "f() { rm \"$1\"; }; f ~/.bashrc",
+            "f() { sudo pkill \"$@\"; }; f node",
+            "cat() { \"$@\"; }; cat rm -r ~",
+            "case \"$1\" in a) A=1 B=1 C=1;; b) A=2 B=2 C=2;; c) A=3 B=3 C=3;; esac; if true; then D=1 E=1 F=1; \
+             else D=2 E=2 F=2; fi; cat() { kill \"$@\"; }; cat -1 $A$B$C$D$E$F",
+        ]);
+        assert_not_rails(&[
+            "f() { echo \"$@\"; }; f a b",
+            "build() { cargo build --release \"$@\"; }; build --features x",
+            "kill $1",
+            "node -e \"console.log(process.version)\"",
+        ]);
     }
 }

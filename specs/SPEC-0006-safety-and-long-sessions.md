@@ -1066,3 +1066,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   expands it in later lines of the same script, where it reads as another
   command. `alias x='rm -r'⏎x /home/me` and `alias x=kill⏎x -1` are rails;
   `alias`, `alias ll` and `git config alias.co checkout` are not.
+- **AC219** (review fix 464, amends AC204 and AC213) In a line that
+  defines a function (`f() {`, `f ()`, `function f`), a command that reads
+  the positional parameters (`$1`, `"$@"`, `${@:2}`) and names a
+  destructive verb or a signaller is a rail, as it may be a function body
+  its callers pass anything; no command there is judged unexpanded as one
+  that never runs its words, and a command named like a function the line
+  defines is judged as an unknown runner. `f() { kill "$@"; }; f -1`,
+  `f() { kill $1; }; f -1` and `cat() { "$@"; }; cat rm -r ~` are rails;
+  `build() { cargo build --release "$@"; }; build --features x` is not.
