@@ -602,4 +602,18 @@ provider-neutral conversation model and a small `Provider` trait.
   in a request body that large) counts as a context overflow, so the run
   compacts and retries once instead of failing; the same words with any
   other status do not. An HTTP 429 or 402 is never a context overflow,
-  whatever its message says (a rate or billing limit).
+  whatever its message says (a rate or billing limit). Amended by AC140:
+  only for a request that fills half the context window or more.
+- **AC140** (review fix, iteration 754; amends AC139) A `400 … read body
+  failed` counts as a context overflow only when the request that failed
+  is estimated at 50% or more of the configured context window (its body:
+  system prompt, tool definitions and messages at about four bytes per
+  token, images by their encoded size); a smaller request, or any request
+  when no window is configured, gets the error as it is (the run fails
+  with it, no compaction). Half the window because the context management
+  keeps requests well below it (pruning starts at 60% and aims at 40%), so
+  a smaller request failing that way is far more likely an upload the
+  network cut than a body too large, and compacting would lose history
+  for nothing; above it, a gateway's size limit is plausible and
+  compaction is the one cure that can work. Overflow wording and HTTP 413
+  count whatever the size, as before.

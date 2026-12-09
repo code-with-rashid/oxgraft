@@ -191,7 +191,10 @@ fn recent_batch_ids(messages: &[Message]) -> BTreeSet<&str> {
 /// context window (GRAFT-0131, after pi, OpenCode and Qwen Code). Rate-limit
 /// look-alikes ("too many tokens per minute") don't count, nor does any
 /// HTTP 429 or 402: those are rate or billing limits whatever they say.
-pub fn is_context_overflow(err: &oxgraft_seams::ProviderError) -> bool {
+/// `near_window` ([`near_window`]): whether the request that failed was
+/// large, which a gateway's `400 … read body failed` needs to count
+/// (SPEC-0001 AC140).
+pub fn is_context_overflow(err: &oxgraft_seams::ProviderError, near_window: bool) -> bool {
     use oxgraft_seams::ErrorKind;
     if !matches!(err.kind, ErrorKind::BadRequest | ErrorKind::Protocol) && err.status != Some(413) {
         return false;
@@ -211,8 +214,10 @@ pub fn is_context_overflow(err: &oxgraft_seams::ProviderError) -> bool {
     // A gateway that cannot take in a request body this large answers
     // `400 … read body failed` (after oh-my-pi v19.4.10). Only on a 400: the
     // same words with another status are some other failure (SPEC-0001 AC139).
+    // Review fix (AC140): and only for a large request; a small one whose
+    // upload the network cut is a plain error, not worth a lossy compaction.
     if err.status == Some(400) && m.contains("read body failed") {
-        return true;
+        return near_window;
     }
     [
         "prompt is too long",
@@ -233,6 +238,45 @@ pub fn is_context_overflow(err: &oxgraft_seams::ProviderError) -> bool {
     ]
     .iter()
     .any(|p| m.contains(p))
+}
+
+/// The share of the context window (percent) a request must fill for a
+/// gateway's `400 … read body failed` to count as an overflow (SPEC-0001
+/// AC140). Half: below it the request is one the context management keeps
+/// well clear of the window (pruning starts at [`PRUNE_TRIGGER`] percent and
+/// aims at [`PRUNE_TARGET`]), so compacting it would lose history to cure
+/// what is far more likely a cut upload; above it the body is large enough
+/// that a gateway's size limit is a plausible cause, and compaction (which
+/// shrinks it well below that) is the one cure that can work.
+pub const READ_BODY_OVERFLOW_SHARE: u64 = 50;
+
+/// Estimated tokens of `request` as its body carries it (about four bytes
+/// per token): the system prompt, the tool definitions and every block,
+/// images by their encoded size rather than [`IMAGE_TOKENS`], since a body
+/// limit counts bytes.
+pub fn body_tokens(request: &oxgraft_seams::CompletionRequest) -> usize {
+    let images = |list: &[oxgraft_seams::ToolImage]| list.iter().map(|i| estimate_tokens(&i.data)).sum::<usize>();
+    let blocks: usize = request
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .map(|b| match b {
+            Block::Image { data, .. } => estimate_tokens(data),
+            Block::ToolResult { content, images: list, .. } => estimate_tokens(content) + images(list),
+            other => block_tokens(other),
+        })
+        .sum();
+    estimate_tokens(&request.system)
+        + estimate_tokens(&serde_json::to_string(&request.tools).unwrap_or_default())
+        + blocks
+}
+
+/// Whether `request` fills at least [`READ_BODY_OVERFLOW_SHARE`] percent of
+/// `window` ([`body_tokens`]); with no window known, never (SPEC-0001 AC140).
+pub fn near_window(request: &oxgraft_seams::CompletionRequest, window: Option<u64>) -> bool {
+    window.is_some_and(|w| {
+        (body_tokens(request) as u64).saturating_mul(100) >= w.saturating_mul(READ_BODY_OVERFLOW_SHARE)
+    })
 }
 
 /// Ids of every tool result outside the last few user messages: what to stub
@@ -462,15 +506,15 @@ mod tests {
             "Input is longer than the model's context length",
             "the request exceeds the context window",
         ] {
-            assert!(is_context_overflow(&bad(m)), "{m}");
+            assert!(is_context_overflow(&bad(m), false), "{m}");
         }
         for m in ["Too many tokens per minute", "invalid tool schema", "rate limit: too many tokens"] {
-            assert!(!is_context_overflow(&bad(m)), "{m}");
+            assert!(!is_context_overflow(&bad(m), true), "{m}");
         }
         let mut too_large = ProviderError::new("p", ErrorKind::BadRequest, "Payload Too Large");
         too_large.status = Some(413);
-        assert!(is_context_overflow(&too_large));
-        assert!(!is_context_overflow(&ProviderError::new("p", ErrorKind::Transient, "prompt is too long")));
+        assert!(is_context_overflow(&too_large, false));
+        assert!(!is_context_overflow(&ProviderError::new("p", ErrorKind::Transient, "prompt is too long"), true));
     }
 
     // SPEC-0001 AC139: a gateway's `400 … read body failed` is an overflow, only
@@ -480,21 +524,57 @@ mod tests {
         use oxgraft_seams::{ErrorKind, ProviderError};
         let with = |kind, status: Option<u16>, m: &str| ProviderError { status, ..ProviderError::new("p", kind, m) };
         let gateway = "HTTP 400: upstream: read body failed: http: request body too large";
-        assert!(is_context_overflow(&with(ErrorKind::BadRequest, Some(400), gateway)));
-        assert!(is_context_overflow(&with(ErrorKind::BadRequest, Some(400), "HTTP 400: Read Body Failed")));
+        assert!(is_context_overflow(&with(ErrorKind::BadRequest, Some(400), gateway), true));
+        assert!(is_context_overflow(&with(ErrorKind::BadRequest, Some(400), "HTTP 400: Read Body Failed"), true));
         for status in [None, Some(404), Some(422), Some(502)] {
             let kind = if status == Some(502) { ErrorKind::Transient } else { ErrorKind::BadRequest };
-            assert!(!is_context_overflow(&with(kind, status, "read body failed")), "{status:?}");
+            assert!(!is_context_overflow(&with(kind, status, "read body failed"), true), "{status:?}");
         }
         for status in [402, 429] {
             for kind in [ErrorKind::BadRequest, ErrorKind::Transient] {
                 for m in ["read body failed", "prompt is too long", "maximum context length exceeded"] {
-                    assert!(!is_context_overflow(&with(kind, Some(status), m)), "{status} {kind:?} {m}");
+                    assert!(!is_context_overflow(&with(kind, Some(status), m), true), "{status} {kind:?} {m}");
                 }
             }
         }
-        // A 400 with ordinary overflow wording still counts.
-        assert!(is_context_overflow(&with(ErrorKind::BadRequest, Some(400), "prompt is too long")));
+        // A 400 with ordinary overflow wording still counts, large or not.
+        assert!(is_context_overflow(&with(ErrorKind::BadRequest, Some(400), "prompt is too long"), false));
+    }
+
+    // SPEC-0001 AC140 (review fix 10): a `400 … read body failed` counts as
+    // an overflow only for a request that fills half the window or more
+    // (its body size, images by their encoded length); a small one is a
+    // plain error (its upload was cut), as is any with no window known.
+    #[test]
+    fn read_body_failure_is_an_overflow_only_near_the_window() {
+        use oxgraft_seams::{CompletionRequest, ErrorKind, ProviderError};
+        let err =
+            ProviderError { status: Some(400), ..ProviderError::new("p", ErrorKind::BadRequest, "read body failed") };
+        let request = |text: usize, image: usize| CompletionRequest {
+            model: "m".into(),
+            system: String::new(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![
+                    Block::text("x".repeat(text)),
+                    Block::Image { media_type: "image/png".into(), data: "A".repeat(image) },
+                ],
+            }],
+            tools: Vec::new(),
+            max_tokens: 1,
+            session_id: None,
+        };
+        let window = Some(1_000);
+        let small = request(400, 0);
+        assert!(!near_window(&small, window) && !is_context_overflow(&err, near_window(&small, window)));
+        let half = request(2_000, 0);
+        assert!(near_window(&half, window) && is_context_overflow(&err, near_window(&half, window)));
+        assert!(!near_window(&request(1_990, 0), window), "just under half");
+        // An image counts by its size in the body, not the fixed estimate
+        // (`IMAGE_TOKENS`, which alone fills most of this window).
+        assert!(!near_window(&request(0, 400), Some(2_000)));
+        assert!(near_window(&request(0, 4_000), Some(2_000)));
+        assert!(!near_window(&half, None));
     }
 
     #[test]

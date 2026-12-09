@@ -2122,7 +2122,12 @@ impl<'a> Agent<'a> {
                 // GRAFT-0131 (after pi, OpenCode, Qwen Code): the provider says the request
                 // is larger than the window, which the configured size can't always
                 // predict. Compact and try again, once per run.
-                Err(e) if crate::context::is_context_overflow(&e) && !overflow_retried => {
+                Err(e)
+                    if crate::context::is_context_overflow(
+                        &e,
+                        crate::context::near_window(&request, self.config.context_window),
+                    ) && !overflow_retried =>
+                {
                     overflow_retried = true;
                     emit(&Event::Warning {
                         message: "the request is too large for the model's context window; compacting and retrying"
@@ -3465,7 +3470,13 @@ impl<'a> Agent<'a> {
                         Ok(text)
                     };
                 }
-                Err(e) if !cut && crate::context::is_context_overflow(&e) => {
+                Err(e)
+                    if !cut
+                        && crate::context::is_context_overflow(
+                            &e,
+                            crate::context::near_window(&request, self.config.context_window),
+                        ) =>
+                {
                     let more = crate::context::all_but_recent(&session.messages);
                     if more.is_subset(&elided) {
                         cut = true;
