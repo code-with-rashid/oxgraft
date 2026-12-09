@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–794 and 800–802 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–802 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -208,6 +208,16 @@ names, and expansions nested 32+ deep. Questions: allow inherited shell-set
 variables the hook doesn't assign (`SHELL`, `COLUMNS`, `PS1`–`PS4`)? narrow the
 quoted-builtin refusal to `eval`/`export`-like builtins (today `"echo"` is
 refused too)? `wait "$pid"` is refused; acceptable?
+Review-regress7 fixes 795–799: strict mode refuses `xargs -I` replace words
+as programs/scripts, git is an allowlist of ~85 subcommands with options that
+run programs (`grep -O`, `--upload-pack`, `--exec`, `rebase -x`, remote
+helpers), `--git-dir`/`--work-tree`/`GIT_*` assignments, and git run below a
+writable root's top (`cd sub && git …`) refused; a workspace directory given
+to an unknown program refuses (test collectors such as `pytest`, `go test`
+excepted); glued `-s./x`, `@file` and bare words that later become files are
+pinned; `unset PATH` searches the cwd. Questions: allow `git lfs` by pinning
+`git-lfs` on PATH? is the directory-collector list right? are inherited
+`GIT_*` variables trusted (today yes)?
 Upstream triage (776–778, watcher 23:24): OpenAI structured refusals end the
 turn as a refusal (opencode v2.5.1); stdio MCP servers run in their own process
 group and are stopped with their helpers; MCP tools whose parameter names model
