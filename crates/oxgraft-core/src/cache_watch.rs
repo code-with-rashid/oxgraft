@@ -113,14 +113,141 @@ impl Signature {
     /// The signature of `request` as sent to `provider`; `compactions` and
     /// `elided` are the session's counts, which name deliberate prefix changes.
     pub fn of(provider: &str, request: &CompletionRequest, compactions: u32, elided: usize) -> Self {
+        Self::with(provider, request, compactions, elided, request.messages.iter().map(hash_json).collect())
+    }
+
+    fn with(provider: &str, request: &CompletionRequest, compactions: u32, elided: usize, messages: Vec<u64>) -> Self {
         Signature {
             route: format!("{provider}/{}", request.model),
             system: hash_json(&request.system),
             tools: request.tools.iter().map(|t| (t.name.clone(), hash_json(t))).collect(),
-            messages: request.messages.iter().map(hash_json).collect(),
+            messages,
             compactions,
             elided,
         }
+    }
+}
+
+/// Per-message hashes kept between requests, by index (review fix 386): the
+/// history is append-only, so each request hashes only its new messages
+/// instead of re-serializing the whole history (base64 images included). A
+/// cheap fingerprint of each message (its shape, string lengths and their
+/// first and last bytes) guards the reuse, so a message the request view
+/// changed (elided, an image named in text, a stale result) is hashed again;
+/// a compaction, an elision or another route drops the cache.
+#[derive(Debug, Clone, Default)]
+struct HashCache {
+    /// `(compactions, elided, route)` the hashes were made under.
+    under: (u32, usize, String),
+    /// `(fingerprint, hash)` per message index.
+    hashes: Vec<(u64, u64)>,
+    /// Messages hashed in full so far (for tests).
+    hashed: usize,
+}
+
+/// Bytes of each end of a string the fingerprint reads.
+const SAMPLE: usize = 64;
+
+fn sample(h: &mut std::hash::DefaultHasher, s: &str) {
+    let b = s.as_bytes();
+    h.write_usize(b.len());
+    h.write(&b[..b.len().min(SAMPLE)]);
+    h.write(&b[b.len().saturating_sub(SAMPLE)..]);
+}
+
+fn sample_value(h: &mut std::hash::DefaultHasher, v: &serde_json::Value) {
+    use serde_json::Value;
+    match v {
+        Value::Null => h.write_u8(0),
+        Value::Bool(b) => h.write_u8(1 + u8::from(*b)),
+        Value::Number(n) => sample(h, &n.to_string()),
+        Value::String(s) => {
+            h.write_u8(3);
+            sample(h, s);
+        }
+        Value::Array(items) => {
+            h.write_u8(4);
+            h.write_usize(items.len());
+            items.iter().for_each(|i| sample_value(h, i));
+        }
+        Value::Object(map) => {
+            h.write_u8(5);
+            h.write_usize(map.len());
+            for (k, v) in map {
+                sample(h, k);
+                sample_value(h, v);
+            }
+        }
+    }
+}
+
+/// A fingerprint of `message` that costs its number of parts, not its bytes.
+fn fingerprint(message: &oxgraft_seams::Message) -> u64 {
+    use oxgraft_seams::Block;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write_u8(message.role as u8);
+    h.write_usize(message.content.len());
+    for block in &message.content {
+        match block {
+            Block::Text { text } => {
+                h.write_u8(0);
+                sample(&mut h, text);
+            }
+            Block::ToolUse { id, name, input } => {
+                h.write_u8(1);
+                sample(&mut h, id);
+                sample(&mut h, name);
+                sample_value(&mut h, input);
+            }
+            Block::ToolResult { tool_use_id, content, is_error, images } => {
+                h.write_u8(2);
+                sample(&mut h, tool_use_id);
+                sample(&mut h, content);
+                h.write_u8(u8::from(*is_error));
+                h.write_usize(images.len());
+                for image in images {
+                    sample(&mut h, &image.media_type);
+                    sample(&mut h, &image.data);
+                }
+            }
+            Block::Image { media_type, data } => {
+                h.write_u8(3);
+                sample(&mut h, media_type);
+                sample(&mut h, data);
+            }
+            Block::Opaque { provider, raw } => {
+                h.write_u8(4);
+                sample(&mut h, provider);
+                sample_value(&mut h, raw);
+            }
+        }
+    }
+    h.finish()
+}
+
+impl HashCache {
+    /// The hash of each of `messages`, reusing those of the previous request.
+    fn hashes(&mut self, under: (u32, usize, String), messages: &[oxgraft_seams::Message]) -> Vec<u64> {
+        if self.under != under {
+            self.under = under;
+            self.hashes.clear();
+        }
+        self.hashes.truncate(messages.len());
+        for (i, message) in messages.iter().enumerate() {
+            let print = fingerprint(message);
+            match self.hashes.get_mut(i) {
+                Some(entry) if entry.0 == print => {}
+                Some(entry) => {
+                    *entry = (print, hash_json(message));
+                    self.hashed += 1;
+                }
+                None => {
+                    self.hashes.push((print, hash_json(message)));
+                    self.hashed += 1;
+                }
+            }
+        }
+        self.hashes.iter().map(|(_, h)| *h).collect()
     }
 }
 
@@ -150,9 +277,25 @@ pub struct CacheWatch {
     /// The provider has reported a cache read in this session, so a missing
     /// one means something; until then nothing is flagged.
     armed: bool,
+    /// The previous requests' message hashes (review fix 386).
+    cache: HashCache,
 }
 
 impl CacheWatch {
+    /// [`Signature::of`], hashing only the messages that are new or changed
+    /// since the previous request (review fix 386).
+    pub fn signature(
+        &mut self,
+        provider: &str,
+        request: &CompletionRequest,
+        compactions: u32,
+        elided: usize,
+    ) -> Signature {
+        let under = (compactions, elided, format!("{provider}/{}", request.model));
+        let messages = self.cache.hashes(under, &request.messages);
+        Signature::with(provider, request, compactions, elided, messages)
+    }
+
     /// Record a completed request (sent at `sent`) and say whether it missed
     /// the cache the previous request should have left.
     pub fn observe(&mut self, provider: &str, signature: Signature, sent: Instant, usage: Usage) -> Option<Miss> {
@@ -245,7 +388,7 @@ pub(crate) fn observe(
     sent: Instant,
     usage: Usage,
 ) -> Option<Event> {
-    let signature = Signature::of(provider, request, session.compactions, session.elided_outputs.len());
+    let signature = session.cache_watch.signature(provider, request, session.compactions, session.elided_outputs.len());
     let miss = session.cache_watch.observe(provider, signature, sent, usage)?;
     session.cache_misses += 1;
     if miss.reason.harness_caused() {
@@ -372,6 +515,56 @@ mod tests {
         assert_eq!((dropped.reason, dropped.detail.as_str()), (Reason::HistoryEdited, "message 2 of 2 differs"));
         let tools = pair(&request("m", "sys", &["read", "write"], &["a", "b"]), SOON, 0, (0, 0)).unwrap();
         assert_eq!(tools.detail, "+write -edit");
+    }
+
+    // SPEC-0001 AC108 (review fix 386): each request hashes only the messages
+    // new or changed since the previous one, and the signature is the same as
+    // hashing them all.
+    #[test]
+    fn signatures_hash_only_new_or_changed_messages() {
+        let image = Message {
+            role: oxgraft_seams::Role::User,
+            content: vec![oxgraft_seams::Block::Image { media_type: "image/png".into(), data: "A".repeat(1 << 20) }],
+        };
+        let mut watch = CacheWatch::default();
+        let mut req = request("m", "sys", &["read"], &["task"]);
+        req.messages.push(image);
+        let mut check = |req: &CompletionRequest, counts: (u32, usize), hashed: usize| {
+            let cached = watch.signature("anthropic", req, counts.0, counts.1);
+            assert_eq!(cached, Signature::of("anthropic", req, counts.0, counts.1));
+            assert_eq!(watch.cache.hashed, hashed, "{:?}", req.messages.len());
+        };
+        check(&req, (0, 0), 2);
+        for (i, total) in [(0, 3), (1, 4), (2, 5)] {
+            req.messages.push(Message::user(format!("turn {i}")));
+            check(&req, (0, 0), total);
+        }
+        // An earlier message the view changed is hashed again.
+        req.messages[2] = Message::user("turn X");
+        check(&req, (0, 0), 6);
+        let big = "x".repeat(10_000);
+        req.messages[3] = Message::user(format!("{big}a{big}"));
+        check(&req, (0, 0), 7);
+        req.messages[3] = Message::user(format!("{big}b{big}"));
+        // Same length and ends: taken for the same message (the history is
+        // append-only; the view changes what it changes by more than that).
+        let stale = watch.signature("anthropic", &req, 0, 0);
+        assert_ne!(stale, Signature::of("anthropic", &req, 0, 0));
+        assert_eq!(watch.cache.hashed, 7);
+        let mut check = |req: &CompletionRequest, counts: (u32, usize), hashed: usize| {
+            let cached = watch.signature("anthropic", req, counts.0, counts.1);
+            assert_eq!(cached, Signature::of("anthropic", req, counts.0, counts.1));
+            assert_eq!(watch.cache.hashed, hashed, "{:?}", req.messages.len());
+        };
+        // An elision, a compaction or another model starts over.
+        check(&req, (0, 1), 12);
+        check(&req, (1, 1), 17);
+        req.model = "m2".into();
+        check(&req, (1, 1), 22);
+        // A shorter history (compacted) is hashed afresh where it differs.
+        req.messages.truncate(1);
+        req.messages[0] = Message::user("summary");
+        check(&req, (1, 1), 23);
     }
 
     // GRAFT-0188: a previous request too small to cache sets no expectation.

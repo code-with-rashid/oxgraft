@@ -137,3 +137,17 @@ no ADR): `crates/oxgraft-core/src/cache_watch.rs`.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 386)
+
+The review of 373–380 noted that `Signature::of` re-serialized and hashed
+the whole history (base64 images included) after every top-level request.
+The session's `CacheWatch` now keeps per-message hashes by index and hashes
+in full only new messages, or ones whose cheap fingerprint (block shape,
+string lengths, first and last 64 bytes) changed, as the request view does
+when it elides an output or names an image in text; a compaction, an
+elision or another route drops the kept hashes (SPEC-0001 AC108). The
+trade: an edit that keeps a message's length and both ends is not seen as
+`history_edited`; the history is append-only, so that would be a harness
+bug of a kind the view doesn't make. Test:
+`signatures_hash_only_new_or_changed_messages`.

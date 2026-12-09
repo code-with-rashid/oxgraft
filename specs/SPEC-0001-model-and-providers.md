@@ -426,3 +426,10 @@ provider-neutral conversation model and a small `Provider` trait.
   `harness_cache_misses`; saved, shown by `/cost` and `sessions --json`).
   On a terminal a run's misses are one line after its summary (count,
   reasons, how many Oxgraft caused); none is printed when there was none.
+- **AC108** (review fix 386, amends AC105) The signature hashes in full only
+  the messages that are new since the previous top-level request, or whose
+  cheap fingerprint (shape, string lengths, first and last 64 bytes of each
+  string) changed; the others reuse their hash by index, since the history is
+  append-only. A compaction, an elision or another provider or model drops
+  the kept hashes. So a long session with images doesn't re-serialize its
+  whole history per request.
