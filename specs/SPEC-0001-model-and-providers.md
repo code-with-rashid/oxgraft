@@ -536,3 +536,13 @@ provider-neutral conversation model and a small `Provider` trait.
   longest ago (a tool loop's request counts as a use), never all of them at
   once, so a live tool loop isn't moved back to the configured model
   mid-loop.
+- **AC128** (review fix, iteration 555, amends AC8) A server-sent-event
+  stream whose connection ends in the middle of a line (no newline after
+  the last bytes) is an interrupted stream: a transient error, retried and
+  moved down a fallback chain like a stream cut between events, never half
+  an event passed to the parser (a protocol error, not retried). A last
+  event whose lines are whole but which lacks the closing blank line is
+  still read.
+- **AC129** (review fix, iteration 556, amends AC8) A server-sent event
+  with no data (a keep-alive such as `event: ping`, or an empty `data:`) is
+  skipped, so the reply goes on.

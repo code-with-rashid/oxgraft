@@ -103,6 +103,9 @@ pub(crate) fn stream_too_long(provider: &str) -> ProviderError {
 
 /// Parse server-sent events from `reader` (one `event:` and `data:` lines per event,
 /// blank-line separated; multi-line data joined with `\n`; comments ignored).
+/// Events without data are skipped; a stream cut inside a line is a transient
+/// error; a last event whose lines are whole but lack the closing blank line
+/// is still dispatched.
 pub(crate) fn read_sse(
     provider: &str,
     reader: impl std::io::BufRead,
@@ -117,15 +120,36 @@ fn read_sse_until(
     deadline: std::time::Instant,
     on_event: &mut dyn FnMut(&str, &str) -> Result<(), ProviderError>,
 ) -> Result<(), ProviderError> {
+    let mut reader = reader;
     let (mut event, mut data) = (String::new(), String::new());
-    for line in reader.lines() {
-        let line = line.map_err(|e| stream_io_error(provider, &e))?;
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let read = reader.read_until(b'\n', &mut raw).map_err(|e| stream_io_error(provider, &e))?;
+        if read == 0 {
+            break;
+        }
         if std::time::Instant::now() > deadline {
             return Err(stream_too_long(provider));
         }
-        let line = line.strip_suffix('\r').unwrap_or(&line);
+        // A last line with no newline was cut off mid-line: the connection
+        // closed inside an event. That is the same interrupted stream as a
+        // cut between events, so it is retried (SPEC-0001 AC128), never
+        // passed on as half an event (a protocol error, not retried).
+        let Some(complete) = raw.strip_suffix(b"\n") else {
+            return Err(ProviderError::new(
+                provider,
+                ErrorKind::Transient,
+                "stream interrupted in the middle of an event",
+            ));
+        };
+        let line = std::str::from_utf8(complete)
+            .map_err(|e| stream_io_error(provider, &std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
-            if !data.is_empty() || !event.is_empty() {
+            // An event with no data (a keep-alive `event: ping`) is not
+            // dispatched (WHATWG SSE; SPEC-0001 AC129).
+            if !data.is_empty() {
                 on_event(&event, &data)?;
             }
             event.clear();
@@ -356,7 +380,7 @@ mod tests {
     // SPEC-0001 AC8
     #[test]
     fn parses_server_sent_events() {
-        let text = ": comment\r\nevent: a\r\ndata: {\"x\":1}\r\n\r\ndata: line1\ndata: line2\n\nevent: b\ndata: tail";
+        let text = ": comment\r\nevent: a\r\ndata: {\"x\":1}\r\n\r\ndata: line1\ndata: line2\n\nevent: b\ndata: tail\n";
         let mut seen = Vec::new();
         read_sse("t", text.as_bytes(), &mut |e, d| {
             seen.push((e.to_string(), d.to_string()));
@@ -371,6 +395,37 @@ mod tests {
                 ("b".to_string(), "tail".to_string())
             ]
         );
+    }
+
+    // SPEC-0001 AC128 (review fix, iteration 555): a stream cut in the middle
+    // of a line is an interrupted stream (transient, so retried and moved down
+    // a fallback chain), not half an event handed to the parser.
+    #[test]
+    fn a_stream_cut_mid_line_is_transient() {
+        let mut seen = Vec::new();
+        let text = "data: {\"a\":1}\n\nevent: b\ndata: {\"type\":\"content_bl";
+        let e = read_sse("t", text.as_bytes(), &mut |_, d| {
+            seen.push(d.to_string());
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Transient, "{e:?}");
+        assert!(e.retryable() && e.message.contains("interrupted"), "{}", e.message);
+        assert_eq!(seen, ["{\"a\":1}"], "the cut event is never dispatched");
+    }
+
+    // SPEC-0001 AC129 (review fix, iteration 556): an event with no data (a
+    // gateway's `event: ping` keep-alive) is skipped, not parsed.
+    #[test]
+    fn events_without_data_are_skipped() {
+        let text = "event: ping\n\n: keep-alive\n\nevent: ping\ndata:\n\nevent: a\ndata: x\n\n";
+        let mut seen = Vec::new();
+        read_sse("t", text.as_bytes(), &mut |e, d| {
+            seen.push((e.to_string(), d.to_string()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [("a".to_string(), "x".to_string())]);
     }
 
     #[test]

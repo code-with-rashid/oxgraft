@@ -37,3 +37,21 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 555)
+
+The SSE reader dispatched whatever data it held at EOF, so a connection that
+closed in the middle of a `data:` line handed half a JSON object to the
+parser: a `Protocol` error, never retried and never moved down the fallback
+chain, while a cut between events was `Transient`. A last line with no newline
+is now an interrupted stream (`Transient`, SPEC-0001 AC128). Tests: http
+`a_stream_cut_mid_line_is_transient`; http_fake `anthropic_streams_over_http`,
+`openai_compatible_streams_over_http`.
+
+## Review fix (iteration 556)
+
+An event with an `event:` line but no data (a gateway's `event: ping`
+keep-alive) was dispatched with empty data and failed to parse, losing the
+reply. Events without data are skipped, as WHATWG SSE says (SPEC-0001 AC129).
+Tests: http `events_without_data_are_skipped`; http_fake
+`anthropic_streams_over_http`.

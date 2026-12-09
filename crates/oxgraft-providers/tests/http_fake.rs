@@ -176,6 +176,23 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     let (url, _rx) = serve_once(200, "", &sse[..sse.find("event: message_delta").unwrap()]);
     let err = Anthropic::new("k", &url, None, false).stream(&req("m"), &mut |_| {}).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Transient);
+
+    // SPEC-0001 AC128 (review fix, iteration 555): cut in the middle of a
+    // line, it is transient too, not a protocol error.
+    let cut = &sse[..sse.find("content_block\":{").unwrap()];
+    let (url, _rx) = serve_once(200, "", cut);
+    let err = Anthropic::new("k", &url, None, false).stream(&req("m"), &mut |_| {}).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Transient, "{err:?}");
+
+    // SPEC-0001 AC129 (review fix, iteration 556): keep-alive events with no
+    // data are skipped and the reply completes.
+    let pinged = format!(
+        "event: ping\n\n{}",
+        sse.replace("event: content_block_stop", "event: ping\n\nevent: content_block_stop")
+    );
+    let (url, _rx) = serve_once(200, "", &pinged);
+    let c = Anthropic::new("k", &url, None, false).stream(&req("m"), &mut |_| {}).unwrap();
+    assert_eq!(c.content, vec![Block::text("hello")]);
 }
 
 #[test]
@@ -194,6 +211,12 @@ data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n
     let cap = rx.recv().unwrap();
     assert_eq!(cap.body["stream"], true);
     assert_eq!(cap.body["stream_options"]["include_usage"], true);
+
+    // SPEC-0001 AC128 (review fix, iteration 555): a stream cut mid-line is
+    // transient, not "bad stream chunk".
+    let (url, _rx) = serve_once(200, "", &sse[..sse.find("\"b\"").unwrap()]);
+    let err = OpenAiCompatible::new(preset, &url, Some("k".into())).stream(&req("gpt-x"), &mut |_| {}).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Transient, "{err:?}");
 }
 
 // GRAFT-0146: the session id goes out as the preset's cache key, and cached
