@@ -192,3 +192,7 @@ otherwise an error explaining how to choose one.
   checkpoint that holds a nested repository only as a commit id (taken
   before this) is not restored; `restore` fails naming those directories and
   changes nothing.
+- **AC48** (review fix, iteration 568, amends AC7) An untrusted workspace's
+  `.oxgraft/config.toml` cannot turn checkpoints off: its `checkpoints =
+  false` is ignored with a one-line notice (`checkpoints = true` is
+  accepted); the user config, or a trusted workspace, still can.

@@ -529,6 +529,15 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                 ws_path.display()
             ));
         }
+        // Checkpoints are per-turn recovery (`oxgraft restore`): a cloned repo may
+        // not switch them off; `true` changes nothing (review fix, SPEC-0004 AC48).
+        if !is_trusted && c.checkpoints == Some(false) {
+            c.checkpoints = None;
+            cfg.warnings.push(format!(
+                "ignoring `checkpoints = false` in {}: workspace not trusted (set it in the user config)",
+                ws_path.display()
+            ));
+        }
         if !is_trusted && c.instructions.take().is_some() {
             cfg.warnings.push(format!(
                 "ignoring `instructions` in {}: workspace not trusted (put repository guidance in AGENTS.md)",
@@ -1010,6 +1019,31 @@ mod tests {
         let cfg = resolve(&ws, &flags).unwrap();
         assert!(!cfg.trusted && !cfg.sandbox_expansion);
         assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `sandbox_expansion`")), "{:?}", cfg.warnings);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0004 AC48: an untrusted workspace can't turn checkpoints off.
+    #[test]
+    fn untrusted_workspaces_cannot_turn_checkpoints_off() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-checkpoints-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        let default = resolve(&ws, &flags).unwrap().checkpoints;
+        std::fs::write(ws.join(".oxgraft/config.toml"), "checkpoints = false\n").unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(!cfg.trusted);
+        assert_eq!(cfg.checkpoints, default, "the workspace's `false` is ignored");
+        assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `checkpoints = false`")), "{:?}", cfg.warnings);
+        std::fs::write(ws.join(".oxgraft/config.toml"), "checkpoints = true\n").unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(cfg.checkpoints && !cfg.warnings.iter().any(|w| w.contains("checkpoints")), "{:?}", cfg.warnings);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

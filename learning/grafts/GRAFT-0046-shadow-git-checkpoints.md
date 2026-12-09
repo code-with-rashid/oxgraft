@@ -62,3 +62,9 @@ gitlink refuses to restore (SPEC-0004 AC47). Tests:
 `restore_keeps_exact_bytes_under_gitattributes`,
 `files_in_nested_repos_are_captured_and_restored`,
 `checkpoints_with_gitlinks_refuse_to_restore`.
+
+Review fix (iteration 568, review-core2 #10): an untrusted workspace's
+`checkpoints = false` silently removed per-turn recovery. It is now ignored
+with a notice, like the other safety keys; the user config or a trusted
+workspace can still turn checkpoints off (SPEC-0004 AC48). Test:
+`untrusted_workspaces_cannot_turn_checkpoints_off`.
