@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721 and 726–731 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725 and 732–733 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731 and 734–738 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733 and 739 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -141,7 +141,19 @@ changes `$0`)? refuse unreadable hooks in trusted unsandboxed workspaces too?
 pin `PATH` programs (current) or strip workspace `PATH` entries? accept that
 U+FE00–FE0D and supplementary variation selectors (CJK variation sequences)
 are always hidden? Is a non-UTF-8 workspace path supported by the sandbox, or
-refused up front (734–739 in flight)?
+refused up front? (734–738 now refuse the sandbox for any protected path that
+isn't UTF-8.)
+Config-include lookup after review-regress4 (734–738): include paths resolve as
+the kernel does (a missing directory a `..` steps out of gets a read-only
+placeholder; an existing one is pinned), lookups are cached per file (warm
+1.8 ms for 1 repo, ~3 ms for 21; was 11–89 ms), no git runs inside a repo,
+`core.hooksPath` is taken from every included file whatever its condition,
+directory includes are skipped, refusal messages name the file and key, and
+non-UTF-8 protected paths refuse the sandbox. Questions: accept `hooksPath`
+from conditional includes (may make an unused dir read-only)? should an
+unparsable file behind a non-matching condition still refuse? is pinning
+`..`-traversed dirs (no `mv`/`rmdir` in the sandbox) acceptable? is 1024 a
+reasonable total file cap?
 Triage follow-ups (714–716), behaviour changes: `bash_output` holds back a
 split UTF-8 character until the next poll; a gateway `400 … read body failed`
 compacts and retries once, and a 402/429 never counts as a context overflow;
