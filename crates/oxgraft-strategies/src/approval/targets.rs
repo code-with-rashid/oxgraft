@@ -1049,7 +1049,8 @@ fn git_program_settings(part: &str) -> Vec<String> {
 /// cmd`, `git config [set] [--global …] alias.NAME '!cmd'` and `git -c
 /// alias.NAME='!cmd'` (git's with `"$@"` appended, as git runs them:
 /// review fix S1, iteration 522); `None` for a `gh` alias read from stdin
-/// (`gh alias set NAME -`). An alias of other `gh`/`git` words (`gh alias
+/// (`gh alias set NAME -`) or a file (`gh alias import`, review fix S2,
+/// iteration 523). An alias of other `gh`/`git` words (`gh alias
 /// set co "pr checkout"`) runs no shell (review fix 521).
 fn alias_scripts(part: &str) -> Vec<Option<String>> {
     // A word's text: its outer quotes removed, or all quotes when it mixes
@@ -1064,15 +1065,25 @@ fn alias_scripts(part: &str) -> Vec<Option<String>> {
     // The command word, after any assignments; wrappers are walked apart.
     let Some(k) = words.iter().position(|w| assignment_name(w).is_none()) else { return out };
     match program(&unquoted(words[k])).as_str() {
+        // `gh alias import` reads aliases (`!` ones too) from a file or
+        // stdin: never read (review fix S2, iteration 523).
+        "gh" if words.get(k + 1..k + 3).is_some_and(|aw| unquoted(aw[0]) == "alias" && unquoted(aw[1]) == "import") => {
+            out.push(None);
+        }
         "gh" if words.get(k + 1..k + 3).is_some_and(|aw| unquoted(aw[0]) == "alias" && unquoted(aw[1]) == "set") => {
-            let mut forced = false;
+            // Flags may come anywhere (`gh alias set k --clobber '!…'`),
+            // and after `--` every word is an operand (review fix S2,
+            // iteration 523).
+            let (mut forced, mut ended) = (false, false);
             let mut operands = Vec::new();
             for w in &words[k + 3..] {
                 let w = text(w);
                 match w.as_str() {
-                    "--shell" | "-s" => forced = true,
+                    _ if ended => operands.push(w),
+                    "--" => ended = true,
                     "-" => operands.push(w),
-                    _ if w.starts_with('-') && operands.is_empty() => {}
+                    _ if w == "-s" || w.starts_with("--shell") => forced = true,
+                    _ if w.starts_with('-') => {}
                     _ => operands.push(w),
                 }
             }
@@ -2127,8 +2138,9 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                         return Some(ALIAS);
                     }
                 }
-                None if vars.reaches => return Some(ALIAS),
-                None => {}
+                // Read from stdin or a file (review fix S2, iteration 523:
+                // always, not only where the line reaches out).
+                None => return Some(ALIAS),
             }
         }
         // `git -c core.pager='rm -r ~' log` (review fix 482).
@@ -6024,6 +6036,38 @@ mod tests {
             "git config alias.lg '!f() { git log --oneline \"$@\"; }; f'",
             "gh alias set co 'pr checkout'",
             "git config alias.st status",
+        ]);
+    }
+
+    // Review fix S2 (iteration 523), SPEC-0006 AC265: `gh alias set` flags
+    // may come anywhere and `--` ends them; `gh alias import` and an alias
+    // read from stdin are rails on any line.
+    #[test]
+    fn gh_alias_flags_anywhere_and_imports_are_read() {
+        assert_eq!(in_ws("gh alias set k --clobber '!kill -9 -1'"), Some(signals::SIGNALS));
+        assert_eq!(in_ws("gh alias import aliases.yml"), Some(ALIAS));
+        assert_rails(&[
+            "gh alias set k -- '!kill -9 -1'",
+            "gh alias set -- k '!rm -rf ~'",
+            "gh alias set k --shell 'kill -9 -1'",
+            "gh alias set k '!rm -rf ~' --clobber",
+            "gh alias set k --shell=true 'pkill node'",
+            "gh alias set --clobber -s k 'shred -u x'",
+            "gh alias import -",
+            "printf 'k: \"!kill -9 -1\"\\n' | gh alias import -",
+            "gh alias import --clobber a.yml",
+            "gh alias set k -",
+        ]);
+        assert_eq!(alias_scripts("gh alias set k --clobber '!x'"), vec![Some("x".to_string())]);
+        assert_eq!(alias_scripts("gh alias set k -- '!x'"), vec![Some("x".to_string())]);
+        assert_eq!(alias_scripts("gh alias import -"), vec![None]);
+        assert_not_rails(&[
+            "gh alias set co 'pr checkout'",
+            "gh alias set --clobber v 'repo view --web'",
+            "gh alias set co --clobber 'pr checkout'",
+            "gh alias set -- co 'pr checkout'",
+            "gh alias list",
+            "gh alias delete co",
         ]);
     }
 }

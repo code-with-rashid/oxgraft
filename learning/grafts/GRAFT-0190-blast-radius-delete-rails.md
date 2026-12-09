@@ -736,3 +736,11 @@ set k '!kill "$@"'` were allowed. The body is now walked with unknown
 positional parameters, git's with `"$@"` appended as git runs it, and a
 body that names a destructive verb or a signaller is a rail whatever it
 reads (coarse; SPEC-0006 AC264). Test: `alias_bodies_run_with_unknown_arguments`.
+
+Review fix (iteration 523, review 522 S2): `gh alias set` read the first
+word after NAME as the body even when it was a flag or `--`, so `gh alias
+set k --clobber '!kill -9 -1'` and `gh alias set k -- '!…'` were allowed,
+and `gh alias import` (YAML of `!` aliases) wasn't read at all. Flags are
+now skipped in any position, `--` ends them, and `gh alias import` and an
+alias from stdin are a rail on any line (SPEC-0006 AC265). Test:
+`gh_alias_flags_anywhere_and_imports_are_read`.

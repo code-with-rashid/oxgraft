@@ -1426,3 +1426,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   alias.k='!rm -rf' k ~`, `git -c alias.k='!kill' k -9 -1` and `gh alias
   set k '!kill "$@"'` ask; `git config alias.up '!git fetch && git
   rebase'` stays allowed.
+- **AC265** (GRAFT-0190, review fix S2, iteration 523) `gh alias set`
+  takes its flags (`--clobber`, `-s`, `--shell`) in any position and every
+  word after `--` as an operand, so `gh alias set k --clobber '!kill -9
+  -1'` and `gh alias set k -- '!kill -9 -1'` are judged like AC262's
+  forms. `gh alias import` (from a file or stdin) and `gh alias set NAME -`
+  are a rail on any line: the aliases they read can't be inspected.
