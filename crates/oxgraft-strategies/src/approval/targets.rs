@@ -823,8 +823,14 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
     if NOT_RUNNERS.contains(&name.as_str()) || PRINTERS.contains(&name.as_str()) || RECALLED.contains(&name.as_str()) {
         return None;
     }
+    // `docker exec app rm -r /app/node_modules`, `kubectl exec pod -- rm -r
+    // /data/tmp`: paths in a container are not the host's (review fix 408).
+    // What it signals is still judged: a container may share the host's pids.
+    let in_container = matches!(name.as_str(), "docker" | "podman" | "nerdctl" | "kubectl" | "oc" | "lxc" | "incus")
+        && args[1..].iter().any(|(v, _)| v == "exec");
     for k in 1..args.len() {
-        if RECALLED.contains(&program(&args[k].0).as_str())
+        if !in_container
+            && RECALLED.contains(&program(&args[k].0).as_str())
             && let Some(why) = judge(&args[k..], cx)
         {
             return Some(why);
@@ -847,7 +853,7 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         for text in std::iter::once(v.as_str()).chain(v.split_once('=').map(|(_, t)| t)) {
             // A signaller too: `nix-shell --run 'pkill node'` (review fix 405).
             if text.contains(char::is_whitespace)
-                && (mentions_verb(text) || signals::mentions_any_signaller(text))
+                && ((!in_container && mentions_verb(text)) || signals::mentions_any_signaller(text))
                 && let Some(why) = walk(text, &mut { cx }, &mut vars.clone(), depth + 1)
             {
                 return Some(why);
@@ -2882,5 +2888,24 @@ mod tests {
             "d=$(mktemp -d); rm \"$d/../../etc/passwd\"",
         ]);
         assert_not_rails(&["d=$(mktemp -d); rm -r \"$d\"", "rm -r \"$(mktemp -d)/\"", "d=$(mktemp); rm \"$d.bak\""]);
+    }
+
+    // Review fix 408, SPEC-0006 AC201: paths a command run in a container
+    // (`docker exec`, `kubectl exec`) deletes are the container's, not the
+    // host's; what it signals is still judged.
+    #[test]
+    fn container_exec_paths_are_not_host_targets() {
+        assert_not_rails(&[
+            "docker exec app rm -r /app/node_modules",
+            "docker compose exec web rm -r /srv/cache",
+            "kubectl exec pod -- rm -r /data/tmp",
+            "podman exec -it db sh -c 'rm -r /var/lib/x/*'",
+        ]);
+        assert_rails(&[
+            "docker run --rm -v /srv:/x img rm -r /x",
+            "docker exec app rm -r /tmp/x && rm -r ~",
+            "docker exec app sh -c 'pkill node'",
+            "docker cp app:/x . && rm -r ../x",
+        ]);
     }
 }

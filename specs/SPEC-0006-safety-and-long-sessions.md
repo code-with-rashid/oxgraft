@@ -916,3 +916,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   when it runs (if `mktemp` failed, `"$d"/*` is `/*`), unless it climbs out,
   which stays outside: `d=$(mktemp -d); rm -r "$d"/*`,
   `rm -r "$(mktemp -d)"/*` and `d=$(mktemp -d); rm -r "$d/build"` are rails.
+- **AC201** (review fix 408, amends AC171) The paths a command run in a
+  container deletes (`docker`/`podman`/`nerdctl`/`kubectl`/`oc`/`lxc`/
+  `incus` … `exec`) are the container's, not targets on the host:
+  `docker exec app rm -r /app/node_modules`,
+  `docker compose exec web rm -r /srv/cache` and
+  `kubectl exec pod -- rm -r /data/tmp` are not rails. What it signals is
+  still judged (`docker exec app sh -c 'pkill node'` is a rail), and
+  `docker run` is judged as before.

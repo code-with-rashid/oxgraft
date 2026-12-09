@@ -385,3 +385,12 @@ followed (SPEC-0006 AC196). Test:
 if `mktemp` fails they are `rm -r /*`. Only the bare output is inside now;
 a suffix makes the word only known when it runs (a climb out stays
 outside) (SPEC-0006 AC200). Test: `mktemp_output_with_a_suffix_is_unknown`.
+
+## Review fix (iteration 408)
+
+The recall of unknown runners judged the paths after `docker exec`,
+`docker compose exec` and `kubectl exec` as host paths, so
+`docker exec app rm -r /app/node_modules` asked. Paths a command in a
+container deletes are now not host targets (signals still count; a
+container may share the host's pids; `docker run -v ~:/x` stays out of
+scope) (SPEC-0006 AC201). Test: `container_exec_paths_are_not_host_targets`.
