@@ -391,7 +391,17 @@ scripts) without letting a cloned repository run code unasked.
   non-ASCII character (not a selector or joiner) and a zero-width joiner
   between two visible non-ASCII characters (one presentation selector may
   come before it). A family emoji is a note; a run of selectors after an
-  emoji (`😀` U+FE01 U+FE02 …) is hidden in a command too.
+  emoji (`😀` U+FE01 U+FE02 …) is hidden in a command too. Amended
+  (review fix, iteration 752): the hidden set is every
+  Default_Ignorable_Code_Point and every format (Cf) character of Unicode
+  16.0, a hand-written range table that includes the unassigned code
+  points of those ranges (U+034F, U+17B4, U+180B, U+1D173, U+FFF9, U+2065,
+  U+E0200 and the like are hidden now), plus controls, U+2028 and U+2029;
+  and a zero-width joiner is allowed only between two Extended_Pictographic
+  characters (an approximate table of the emoji blocks), one presentation
+  selector or skin tone may come before it. A joiner between letters
+  (Cyrillic, Latin) or after a lone skin tone is hidden. No new
+  dependency.
 - **AC119** (review fix, iteration 728, amends AC117) Only a top-level
   `tools` key of the front matter counts (one under another key, indented,
   is not the agent's list). An empty or null value (`tools:` with nothing

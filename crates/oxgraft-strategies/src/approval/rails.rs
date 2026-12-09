@@ -149,40 +149,42 @@ pub fn shell_risk_in(command: &str, roots: &[String]) -> Option<&'static str> {
 }
 
 /// Whether `text` holds characters that change what it looks like without
-/// showing: controls other than tab/newline/CR, bidi controls, zero-width and
-/// other invisible formatting characters, Hangul fillers, Unicode tags
-/// (U+E0000 block) and variation selectors. One emoji presentation selector
-/// (U+FE0E/U+FE0F) right after a visible non-ASCII character, and a
-/// zero-width joiner between two of them (emoji sequences), are allowed. The
-/// same rule, checked against the same test vector, refuses memory notes in
-/// `oxgraft_core::memory` (SPEC-0005 AC118, review fix, iteration 727).
+/// showing: controls other than tab/newline/CR, line and paragraph
+/// separators, and every [`INVISIBLE`] character (Default_Ignorable_Code_Point
+/// and format characters: bidi controls, zero-width characters, Hangul
+/// fillers, Unicode tags, variation selectors, …). One emoji presentation
+/// selector (U+FE0E/U+FE0F) right after a visible non-ASCII character, and a
+/// zero-width joiner between two [`PICTOGRAPHIC`] characters (emoji
+/// sequences), are allowed. The same rule, checked against the same test
+/// vector, refuses memory notes in `oxgraft_core::memory` (SPEC-0005 AC118,
+/// review fixes, iterations 727 and 752).
 fn has_hidden_chars(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
-    // A visible character a selector or joiner may follow: not ASCII, not a
-    // selector, not a joiner (a character that is itself hidden returned already).
+    let within = |table: &[(char, char)], c: char| table.iter().any(|&(a, b)| (a..=b).contains(&c));
+    // A visible character a presentation selector may follow: not ASCII and
+    // not itself hidden.
     let visible =
-        |c: char| !c.is_ascii() && !matches!(c, '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+        |c: char| !c.is_ascii() && !c.is_control() && !within(INVISIBLE, c) && !matches!(c, '\u{2028}' | '\u{2029}');
     for (i, &c) in chars.iter().enumerate() {
         let prev = i.checked_sub(1).map(|p| chars[p]);
         let hidden = match c {
             '\t' | '\n' | '\r' => false,
             c if c.is_control() => true,
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}' => true,
-            '\u{200b}' | '\u{200c}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{ad}' | '\u{2028}' | '\u{2029}' => true,
-            '\u{180e}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' => true,
-            '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{fe00}'..='\u{fe0d}' => true,
+            '\u{2028}' | '\u{2029}' => true,
             // One emoji presentation selector, right after a visible character.
             '\u{fe0e}' | '\u{fe0f}' => !prev.is_some_and(visible),
-            // A joiner between two visible characters; one presentation selector
-            // may sit before it (a rainbow flag).
+            // A joiner between two pictographs; one presentation selector or
+            // skin tone may sit before it (a rainbow flag, a coder with a
+            // skin tone). Not between letters, where it shows nothing.
             '\u{200d}' => {
                 let before = match prev {
-                    Some('\u{fe0e}' | '\u{fe0f}') => i.checked_sub(2).map(|p| chars[p]),
+                    Some('\u{fe0e}' | '\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}') => i.checked_sub(2).map(|p| chars[p]),
                     p => p,
                 };
-                !(before.is_some_and(visible) && chars.get(i + 1).is_some_and(|&n| visible(n)))
+                let pictograph = |c: char| within(PICTOGRAPHIC, c);
+                !(before.is_some_and(pictograph) && chars.get(i + 1).is_some_and(|&n| pictograph(n)))
             }
-            _ => false,
+            c => within(INVISIBLE, c),
         };
         if hidden {
             return true;
@@ -190,6 +192,68 @@ fn has_hidden_chars(text: &str) -> bool {
     }
     false
 }
+
+/// Default_Ignorable_Code_Point (DerivedCoreProperties.txt) and general
+/// category Cf (UnicodeData.txt) of Unicode 16.0, merged: characters that
+/// show nothing, or change how the text around them shows, in most
+/// renderers (SPEC-0005 AC118). The unassigned code points these ranges
+/// cover are default-ignorable too (U+2065, U+FFF0..U+FFF8, most of
+/// U+E0000..U+E0FFF), so a later Unicode version's additions there are
+/// hidden already. Kept identical in `oxgraft_core::memory` and
+/// `oxgraft_strategies::approval::rails`.
+const INVISIBLE: &[(char, char)] = &[
+    ('\u{ad}', '\u{ad}'),
+    ('\u{34f}', '\u{34f}'),
+    ('\u{600}', '\u{605}'),
+    ('\u{61c}', '\u{61c}'),
+    ('\u{6dd}', '\u{6dd}'),
+    ('\u{70f}', '\u{70f}'),
+    ('\u{890}', '\u{891}'),
+    ('\u{8e2}', '\u{8e2}'),
+    ('\u{115f}', '\u{1160}'),
+    ('\u{17b4}', '\u{17b5}'),
+    ('\u{180b}', '\u{180f}'),
+    ('\u{200b}', '\u{200f}'),
+    ('\u{202a}', '\u{202e}'),
+    ('\u{2060}', '\u{206f}'),
+    ('\u{3164}', '\u{3164}'),
+    ('\u{fe00}', '\u{fe0f}'),
+    ('\u{feff}', '\u{feff}'),
+    ('\u{ffa0}', '\u{ffa0}'),
+    ('\u{fff0}', '\u{fffb}'),
+    ('\u{110bd}', '\u{110bd}'),
+    ('\u{110cd}', '\u{110cd}'),
+    ('\u{13430}', '\u{1343f}'),
+    ('\u{1bca0}', '\u{1bca3}'),
+    ('\u{1d173}', '\u{1d17a}'),
+    ('\u{e0000}', '\u{e0fff}'),
+];
+
+/// Extended_Pictographic (emoji-data.txt, Unicode 16.0), approximated by
+/// the blocks that hold it, regional indicators (U+1F1E6..U+1F1FF) and skin
+/// tones (U+1F3FB..U+1F3FF) left out: what a zero-width joiner may join.
+const PICTOGRAPHIC: &[(char, char)] = &[
+    ('\u{a9}', '\u{a9}'),
+    ('\u{ae}', '\u{ae}'),
+    ('\u{203c}', '\u{203c}'),
+    ('\u{2049}', '\u{2049}'),
+    ('\u{2122}', '\u{2122}'),
+    ('\u{2139}', '\u{2139}'),
+    ('\u{2194}', '\u{21ff}'),
+    ('\u{2300}', '\u{23ff}'),
+    ('\u{24c2}', '\u{24c2}'),
+    ('\u{25a0}', '\u{27bf}'),
+    ('\u{2934}', '\u{2935}'),
+    ('\u{2b05}', '\u{2b55}'),
+    ('\u{3030}', '\u{3030}'),
+    ('\u{303d}', '\u{303d}'),
+    ('\u{3297}', '\u{3297}'),
+    ('\u{3299}', '\u{3299}'),
+    ('\u{1f000}', '\u{1f1e5}'),
+    ('\u{1f200}', '\u{1f3fa}'),
+    ('\u{1f400}', '\u{1faff}'),
+    ('\u{1fc00}', '\u{1fffd}'),
+];
 
 /// Whether `command` runs one of `names` as a command: the first word of a simple
 /// command, behind wrappers (`timeout 5 curl`, `xargs curl`), inside `sh -c`/`eval`
@@ -267,7 +331,28 @@ mod tests {
         ("a\u{ad}b", true),
         ("a\u{feff}", true),
         ("a\u{2028}b", true),
+        // SPEC-0005 AC118 (review fix 7): every Default_Ignorable_Code_Point
+        // and format (Cf) character, and a joiner between letters.
+        ("a\u{e0200}b", true),
+        ("a\u{34f}b", true),
+        ("a\u{17b4}b", true),
+        ("a\u{180b}b", true),
+        ("a\u{1d173}b", true),
+        ("a\u{fff9}b", true),
+        ("a\u{2065}b", true),
+        ("a\u{fff0}b", true),
+        ("a\u{1bca0}b", true),
+        ("a\u{13430}b", true),
+        ("\u{600}12", true),
+        ("\u{434}\u{200d}\u{430}", true),
+        ("\u{e9}\u{200d}\u{1F600}", true),
+        ("\u{1F600}\u{200d}\u{65e5}", true),
+        ("\u{1F3FD}\u{200d}\u{1F4BB}", true),
         ("family: \u{1F468}\u{200d}\u{1F469}\u{200d}\u{1F467}", false),
+        ("coder: \u{1F468}\u{1F3FD}\u{200d}\u{1F4BB}", false),
+        ("\u{1F3F3}\u{fe0f}\u{200d}\u{26a7}\u{fe0f}", false),
+        ("\u{2764}\u{fe0f}\u{200d}\u{1F525}", false),
+        ("\u{1F469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1F468}", false),
         ("likes \u{2764}\u{fe0f} emoji", false),
         ("\u{1F3F3}\u{fe0f}\u{200d}\u{1F308}", false),
         ("\u{1F44D}\u{1F3FD}", false),
