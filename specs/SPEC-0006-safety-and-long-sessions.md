@@ -888,3 +888,15 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `set -- sub ~; shift; rm -r "$1"`, `declare -n x=HOME; rm -r "$x"` and
   `f() { x=~; }; x=sub; f; rm -r "$x"` are rails; `x=build; x+=/cache;
   rm -r "$x"` is not.
+- **AC197** (review fix 404, amends AC190) Behind a command this doesn't
+  know, a signaller counts only where that command runs a program: right
+  after its own options (`fakeroot pkill x`), or after a run verb (`run`,
+  `exec`, `x`, `dlx`) with its options and at most one container, image or
+  script word (`uv run pkill x`, `npm exec -- killall node`,
+  `docker compose exec web pkill node`). `skill` counts only as a command
+  word; `command -v`/`-V` only looks a name up; `cd`, `mkdir`, `cp`, `mv`,
+  `touch`, `tee` and the like never run their words, nor do editors, test
+  runners and package managers for signallers. `cargo test skill`,
+  `pytest -k pkill`, `vim skill`, `npm test -- pkill`,
+  `cargo test --test e2e killall`, `command -v pkill`, `brew install pkill`
+  and `bash scripts/skill` are not rails.

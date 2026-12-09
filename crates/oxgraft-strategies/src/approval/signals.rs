@@ -37,9 +37,35 @@ pub(super) const SIGNALLERS: &[&str] =
     &["kill", "pkill", "killall", "killall5", "skill", "fuser", "taskkill", "stop-process", "spps"];
 
 /// Whether a word of `text` names a program that signals by name; a part that
-/// can't be inspected and mentions one is a rail.
+/// can't be inspected and mentions one is a rail. `skill`, a common word
+/// (`bash scripts/skill`), counts only where a command starts (review fix
+/// 404).
 pub(super) fn mentions_signaller(text: &str) -> bool {
-    words(text).any(|w| BY_NAME.contains(&w.as_str()) || matches!(w.as_str(), "taskkill" | "stop-process" | "spps"))
+    let mut command_word = true;
+    let mut word = String::new();
+    let mut hit = false;
+    let mut finish = |word: &mut String, command_word: bool| {
+        let w = super::wrappers::program(word.trim_matches(['"', '\''])).to_ascii_lowercase();
+        let by_name = BY_NAME.contains(&w.as_str()) && (w != "skill" || command_word);
+        hit |= by_name || matches!(w.as_str(), "taskkill" | "stop-process" | "spps");
+        word.clear();
+    };
+    for c in text.chars() {
+        let separator = matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`' | '$' | '\n');
+        if c.is_whitespace() || separator {
+            if !word.is_empty() {
+                finish(&mut word, command_word);
+                command_word = false;
+            }
+            command_word |= separator;
+        } else {
+            word.push(c);
+        }
+    }
+    if !word.is_empty() {
+        finish(&mut word, command_word);
+    }
+    hit
 }
 
 /// Whether `command` runs a program that finds pids by name (see [`FINDERS`]).
@@ -288,6 +314,50 @@ mod tests {
             "cargo test -- kill",
         ] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+    }
+
+    // Review fix 404, SPEC-0006 AC197: behind an unknown runner a signaller
+    // counts only where the runner runs a program (after its own options, or
+    // a run verb and one container, image or script word); `skill` only as a
+    // command; `command -v` looks up; editors, test runners and package
+    // managers take names as arguments.
+    #[test]
+    fn signaller_names_as_arguments_are_not_rails() {
+        for cmd in [
+            "cargo test skill",
+            "pytest -k skill",
+            "pytest -k pkill",
+            "cd skill",
+            "mkdir skill",
+            "vim skill",
+            "vim pkill.md",
+            "cp -r a skill",
+            "just skill",
+            "cargo run -- skill list",
+            "oxgraft skill list",
+            "bash scripts/skill",
+            "npm test -- pkill",
+            "cargo test --test e2e killall",
+            "command -v pkill",
+            "command -V killall",
+            "brew install pkill",
+        ] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+        for cmd in [
+            "skill -KILL node",
+            "uv run pkill python",
+            "fakeroot pkill node",
+            "npm exec -- killall node",
+            "docker exec -it app pkill node",
+            "docker compose exec web pkill node",
+            "kubectl exec pod -- killall node",
+            "uv run --with x pkill node",
+            "command pkill node",
+            "bash -c 'skill -KILL node'",
+        ] {
+            assert!(signals(cmd), "{cmd} should be a rail");
         }
     }
 }

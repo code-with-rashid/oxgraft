@@ -114,3 +114,18 @@ earlier rail test is unchanged.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 404)
+
+The recall of unknown runners judged every later word as a possible
+signaller, and `skill` is an ordinary word: `cargo test skill`,
+`pytest -k skill`, `cd skill`, `vim skill`, `oxgraft skill list`,
+`bash scripts/skill`, `npm test -- pkill`, `cargo test --test e2e killall`,
+`command -v pkill` and `brew install pkill` all asked. A signaller now
+counts behind an unknown runner only right after the runner's own options,
+or after a run verb (`run`, `exec`, `x`, `dlx`) and at most one container,
+image or script word; `skill` only as a command word; `command -v` is a
+lookup; `cd`, `mkdir`, `cp`, `mv`, `touch`, `tee` … join the programs that
+never run their words, and editors, test runners and package managers take
+signaller names as arguments (SPEC-0006 AC197). Test:
+`signaller_names_as_arguments_are_not_rails`.

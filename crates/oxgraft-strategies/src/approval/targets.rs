@@ -679,7 +679,14 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         }
         vars.learn(part, &args, certain);
         change_directory(&args, cx);
+        // `command -v pkill` looks the name up (review fix 404).
+        let lookup = args.first().is_some_and(|(v, _)| program(v) == "command")
+            && args[1..].iter().take_while(|(v, _)| v.starts_with('-')).any(|(v, _)| v.contains(['v', 'V']));
+        if lookup {
+            continue;
+        }
         let unwrapped = unwrap(part);
+
         // A shell, `source`, `eval` or `at` that runs code from a pipe, a
         // here-string or a substitution runs what feeds it (review fix 388).
         if reads_code(&args, &unwrapped) {
@@ -779,8 +786,31 @@ const RECALLED: &[&str] = &[
 const NOT_RUNNERS: &[&str] = &[
     "grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "jq", "yq", "gojq", "jaq", "git", "gh", "hg", "jj", "svn",
     "man", "info", "help", "tldr", "whatis", "apropos", "type", "which", "whereis", "cat", "less", "more", "head",
-    "tail", "wc", "ls", "test", "[", "[[", ":", "true", "false", "read",
+    "tail", "wc", "ls", "test", "[", "[[", ":", "true", "false", "read", "cd", "pushd", "mkdir", "cp", "mv", "ln",
+    "touch", "tee", "stat", "file", "realpath", "readlink", "basename", "dirname",
 ];
+
+/// Programs whose words name files, tests, targets or packages, not a program
+/// they run with its own arguments: a signaller's name among them is an
+/// argument (`vim pkill.md`, `pytest -k pkill`, `make killall`): review fix 404.
+const NOT_SIGNAL_RUNNERS: &[&str] = &[
+    "vim", "vi", "nvim", "nano", "emacs", "code", "pytest", "jest", "vitest", "mocha", "tox", "nox", "make", "just",
+    "task", "brew", "apt", "apt-get", "dnf", "yum", "pacman", "pip", "pip3",
+];
+
+/// Whether the words `between` an unknown runner's name and a signaller
+/// (`pkill`, `killall` …) are only the runner's own options, or end with a
+/// run verb (`run`, `exec`, `x`, `dlx`) followed by options and at most one
+/// word (a container, image or script): `fakeroot pkill x`, `uv run pkill x`,
+/// `npm exec -- killall node`, `docker compose exec web pkill node`. Not
+/// `cargo test killall`, `npm test -- pkill`, `brew install pkill`
+/// (review fix 404).
+fn runs_next(between: &[Word]) -> bool {
+    let verb = between.iter().rposition(|(v, _)| matches!(v.as_str(), "run" | "exec" | "x" | "dlx"));
+    let rest = verb.map_or(between, |at| &between[at + 1..]);
+    let words = rest.iter().filter(|(v, _)| !v.starts_with('-')).count();
+    words == 0 || (verb.is_some() && words == 1)
+}
 
 /// The recall fallback for a command [`unwrap`] doesn't know (review fix 389):
 /// an unknown wrapper (`uv run rm -r ~`, `fakeroot rm -r ~`, `xterm -e rm -r ~`)
@@ -799,8 +829,14 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         {
             return Some(why);
         }
-        // `uv run pkill x`, `npm exec -- killall node` (GRAFT-0195).
-        if signals::SIGNALLERS.contains(&program(&args[k].0).to_ascii_lowercase().as_str())
+        // `uv run pkill x`, `npm exec -- killall node` (GRAFT-0195): right
+        // where the runner runs a program, and not `skill`, a common word
+        // (`cargo test skill`) for a rarely installed program (review fix 404).
+        let signaller = program(&args[k].0).to_ascii_lowercase();
+        if signals::SIGNALLERS.contains(&signaller.as_str())
+            && signaller != "skill"
+            && !NOT_SIGNAL_RUNNERS.contains(&name.as_str())
+            && runs_next(&args[1..k])
             && let Some(why) = signals::signal_risk(&args[k..], cx.fed, vars.finds)
         {
             return Some(why);
