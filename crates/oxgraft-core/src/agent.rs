@@ -1599,7 +1599,7 @@ impl<'a> Agent<'a> {
                 // Keeps this session on one provider prompt cache (GRAFT-0146).
                 session_id: Some(session.id.clone()),
             };
-            let sent = std::time::Instant::now();
+            let sent_at = std::time::Instant::now();
             let completion = if self.config.stream {
                 // Both closures need `emit`; route retries through a cell (ADR 0007).
                 let emit_cell = std::cell::RefCell::new(&mut *emit);
@@ -1677,7 +1677,8 @@ impl<'a> Agent<'a> {
                 session.context_tokens = completion.usage.input_tokens + completion.usage.output_tokens;
                 // GRAFT-0188: name the cause when the prompt cache went cold.
                 let provider = self.backend(depth).0.id();
-                if let Some(miss) = crate::cache_watch::observe(session, provider, &request, sent, completion.usage) {
+                if let Some(miss) = crate::cache_watch::observe(session, provider, &request, sent_at, completion.usage)
+                {
                     emit(&miss);
                 }
             }
