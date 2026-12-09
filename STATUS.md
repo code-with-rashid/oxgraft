@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–699 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679 and 687–689 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679 and 687–689 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -119,6 +119,21 @@ CAP_CHOWN/DAC_OVERRIDE/FOWNER so docker-mounted checkouts stay writable; the
 nested-repo walk is cached with a 20 s budget (no entry caps); nested work trees
 can't be renamed inside the sandbox. Open gap: a repo config `[include]` of a
 workspace file lets a sandboxed command set `core.fsmonitor` (queued).
+Extensions (700–707), behaviour changes for the maintainer: writing subagents
+run no `verify_command`, and their hooks start in the parent workspace without
+secrets; hook scripts in the workspace, temp dir or sandbox-writable roots are
+pinned by SHA-256 at start-up, so a changed script stops its hook for the rest
+of the session (a matching pre_tool hook then blocks every matching call);
+hooks with no `tools` filter now fire for `task`, `tool_search` and `recall`,
+and `--deny-tool` hides those tools; `session_end` fires once; agent files
+listing Edit/Write/Bash give exactly those tools, and a list of only unknown
+names gives none; memory notes with variation selectors are refused;
+`{"decision": null}` means no decision. Questions: should top-level hooks also
+be able to drop secrets (opt-in `hide_secrets`)? should pinning cover files a
+program reads itself (Makefile, `package.json`) or warn on such hooks under
+sandboxed profiles? should allow/ask rules apply to `task` and the other
+internal tools (only deny-by-name is enforced)? should temp-dir hook scripts
+stay pinned?
 Compaction (670–677): with `trace_compaction` the task appears once; a model-free
 trace that wouldn't shrink the history is not used; an overflow from the newest
 tool results is recovered by cutting results in the summary request only;
