@@ -357,8 +357,8 @@ scripts) without letting a cloned repository run code unasked.
   is not run: a `pre_tool` hook counts as failed (the call is blocked) and
   any other hook is skipped, each with a warning naming the file. What a
   program reads by itself (a `Makefile`, a script another sources) is not
-  covered. How the command is read is amended by AC120-AC122; a file
-  changed while the hook runs, by AC123.
+  covered. How the command is read is amended by AC120-AC122 (on Windows,
+  AC124-AC125); a file changed while the hook runs, by AC123.
 - **AC114** (review fix, iteration 702) `task`, `tool_search` and `recall`,
   which the agent runs itself, meet `pre_tool` hooks (block, fail closed,
   `ask` to a person as for other tools) and `post_tool` hooks like any tool.
@@ -463,3 +463,29 @@ scripts) without letting a cloned repository run code unasked.
   the check. Running the checked bytes themselves (a private copy, or
   `/dev/fd/N`) would close the window but changes `$0`, which scripts use to
   find files next to them; that is left to a maintainer decision.
+- **AC124** (iteration 740, amends AC120-AC121) On Windows, where hooks run
+  in Git Bash, a word naming a file a hook could run (a program, a script, a
+  file read on stdin) or a `cd` (`env -C`, …) target is read as Git Bash
+  reads it, never joined onto the start directory when it starts with `/`
+  or `\`: `/c` or `/c/rest` (one letter) is `C:\rest`; `C:\x`, `C:/x` and
+  verbatim `\\?\C:\x` (a canonical workspace, so `$OXGRAFT_WORKSPACE/x.sh`)
+  are `C:\x`; `//server/share/x`, `\\server\share\x` and
+  `\\?\UNC\server\share\x` are `\\server\share\x`. Any other driveless root (`/usr`, `/opt`,
+  `/tmp`, `/home`, `/x.sh`), which Git Bash puts under its own install
+  directory, another `//` form (device paths such as `\\.\pipe`), and `C:x`
+  (relative to that drive's current directory) can't be read: the hook is
+  reported as AC121 says, and a later relative path after a `cd` to one of
+  them too. Oxgraft does not ask Git Bash (`cygpath`) where its root is: it
+  would run a program found on a `PATH` that may hold workspace entries
+  before any pin is taken, and the answer depends on a mount table Oxgraft
+  does not check; reporting fails closed. Elsewhere only a leading `/`
+  makes a path absolute, as before.
+- **AC125** (iteration 741, amends AC122) On Windows the `PATH` a hook gets
+  (`;`-separated, with `"` quoting) is read as Git Bash shows it to the
+  hook: `:`-separated, each `C:\x` entry as `/c/x` and a UNC one as
+  `//server/share`, so `$PATH` and `PATH=/c/bin:$PATH` in the command
+  split as `sh` splits them. Each `PATH` and `CDPATH` entry is then read as
+  a word is by AC124. An entry holding a `:` that is not a drive's makes
+  that `PATH` unknown; looking a program up past an entry that can't be read
+  reports the hook (AC121), and a relative `cd` with such a `CDPATH` entry
+  goes to an unknown directory.

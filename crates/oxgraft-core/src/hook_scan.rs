@@ -25,7 +25,9 @@ pub struct ScanEnv<'a> {
     /// The value of `OXGRAFT_WORKSPACE` the hook gets.
     pub workspace: &'a Path,
     /// The `PATH` the hook gets; `None` when it has none (the shell's
-    /// default then, outside any workspace).
+    /// default then, outside any workspace). On Windows it is in Windows
+    /// form (`C:\bin;D:\x`), as the process environment holds it; the scan
+    /// reads it as Git Bash shows it to the hook (`/c/bin:/d/x`).
     pub path: Option<String>,
     /// Another variable the hook inherits: `Some(None)` when unset (it then
     /// expands to nothing), `None` when its value at run time can't be known
@@ -76,7 +78,11 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
         out: HookFiles::default(),
         vars: HashMap::new(),
         tainted: false,
-        path: env.path.clone().map_or(Search::Unset, Search::Known),
+        path: match &env.path {
+            None => Search::Unset,
+            Some(p) if cfg!(windows) => windows_path_to_msys(p).map_or(Search::Unknown, Search::Known),
+            Some(p) => Search::Known(p.clone()),
+        },
         depth: 0,
     };
     s.run(command, Some(vec![env.start.to_path_buf()]));
@@ -542,6 +548,118 @@ impl Search {
 
 /// The directories the next command may run in; `None` when unknown.
 type Cwds = Option<Vec<PathBuf>>;
+
+/// Where a path word points, as the hook's shell opens it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    /// An absolute path, named the way this OS names it.
+    Absolute(PathBuf),
+    /// Relative to where the command runs.
+    Relative,
+    /// Can't be named for sure; why.
+    Unknown(&'static str),
+}
+
+/// Where `word` points when `sh` opens it; with `windows`, as Git Bash
+/// (MSYS2) does (SPEC-0005 AC124). A pure function of its arguments, so
+/// every platform tests the Windows reading; the scan passes `cfg!(windows)`.
+fn place(word: &str, windows: bool) -> Place {
+    if !windows {
+        return if word.starts_with('/') { Place::Absolute(PathBuf::from(word)) } else { Place::Relative };
+    }
+    if let Some(p) = msys_to_windows(word) {
+        return Place::Absolute(p);
+    }
+    if let Some(p) = windows_absolute(word) {
+        return Place::Absolute(PathBuf::from(p));
+    }
+    if word.starts_with("//") || word.starts_with(r"\\") {
+        return Place::Unknown("a path starting with `//` that names no network share (`//server/share`)");
+    }
+    if word.starts_with(['/', '\\']) {
+        return Place::Unknown(
+            "Git Bash puts a root such as `/usr`, `/tmp` or `/opt` under its own install directory, which Oxgraft \
+             does not guess",
+        );
+    }
+    let b = word.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return Place::Unknown("a path after a bare drive letter is relative to that drive's current directory");
+    }
+    Place::Relative
+}
+
+/// `s` when it is an absolute Windows path, as Windows names it: `X:\rest`
+/// or `\\server\share\rest`, with `\` separators and no verbatim `\\?\`
+/// prefix (a canonical workspace has one, and `$OXGRAFT_WORKSPACE/x.sh`
+/// then mixes separators, which a verbatim path does not allow); `None` for
+/// anything else, device paths (`\\.\`) included (SPEC-0005 AC124).
+fn windows_absolute(s: &str) -> Option<String> {
+    let s = s.replace('/', "\\");
+    let s = match (s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
+        (Some(unc), _) => format!(r"\\{unc}"),
+        (None, Some(rest)) => rest.to_string(),
+        (None, None) => s,
+    };
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return Some(format!("{}{}", s[..1].to_ascii_uppercase(), &s[1..]));
+    }
+    let mut parts = s.strip_prefix(r"\\")?.splitn(3, '\\');
+    let (server, share) = (parts.next()?, parts.next()?);
+    (!server.is_empty() && !share.is_empty() && server != "?" && server != ".").then_some(s)
+}
+
+/// Git Bash's drive form, `/c` or `/c/rest`, as the Windows path it names
+/// (`C:\rest`); `None` for anything else (SPEC-0005 AC124).
+fn msys_to_windows(s: &str) -> Option<PathBuf> {
+    let rest = s.strip_prefix('/')?;
+    let mut chars = rest.chars();
+    let drive = chars.next().filter(char::is_ascii_alphabetic)?;
+    let tail = chars.as_str();
+    if !(tail.is_empty() || tail.starts_with('/')) {
+        return None;
+    }
+    let tail = tail.trim_start_matches('/').replace('/', "\\");
+    Some(PathBuf::from(format!("{}:\\{tail}", drive.to_ascii_uppercase())))
+}
+
+/// A Windows `PATH` (`;`-separated with `"` quoting, as `split_paths` reads
+/// it there) as Git Bash shows it to a hook: `:`-separated, `C:\x` as `/c/x`
+/// (SPEC-0005 AC125). `None` when an entry holds a `:` that is not a drive's
+/// (`sh` would split it), so that `PATH` counts as unknown.
+fn windows_path_to_msys(path: &str) -> Option<String> {
+    let mut entries = vec![String::new()];
+    let mut quoted = false;
+    for c in path.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ';' if !quoted => entries.push(String::new()),
+            c => entries.last_mut().expect("starts with one entry").push(c),
+        }
+    }
+    let mut out = Vec::new();
+    for e in entries.iter().filter(|e| !e.is_empty()) {
+        let e = match windows_absolute(e) {
+            Some(w) if w.as_bytes()[1] == b':' => {
+                format!("/{}/{}", w[..1].to_ascii_lowercase(), w[3..].replace('\\', "/"))
+            }
+            Some(unc) => unc.replace('\\', "/"),
+            None => e.replace('\\', "/"),
+        };
+        if e.contains(':') {
+            return None;
+        }
+        out.push(e);
+    }
+    Some(out.join(":"))
+}
+
+/// The entries of a `PATH` or `CDPATH` value, split on `:` as `sh` splits
+/// them (Git Bash too).
+fn search_entries(path: &str) -> std::str::Split<'_, char> {
+    path.split(':')
+}
 
 fn union(a: &Cwds, b: &Cwds) -> Cwds {
     match (a, b) {
@@ -1226,18 +1344,18 @@ impl<'a> Scanner<'a> {
     fn file(&mut self, val: &Val, cwds: &Cwds, what: &str) {
         match val {
             Val::Known(text) if text.is_empty() => {}
-            Val::Known(text) => {
-                let p = Path::new(text);
-                if p.is_absolute() {
-                    self.out.files.push(p.to_path_buf());
-                } else if let Some(dirs) = cwds {
-                    for d in dirs {
-                        self.out.files.push(d.join(p));
+            Val::Known(text) => match place(text, cfg!(windows)) {
+                Place::Absolute(p) => self.out.files.push(p),
+                Place::Relative => match cwds {
+                    Some(dirs) => {
+                        for d in dirs {
+                            self.out.files.push(d.join(text));
+                        }
                     }
-                } else {
-                    self.unreadable(format!("{what} `{text}` is relative to a directory that can't be read"));
-                }
-            }
+                    None => self.unreadable(format!("{what} `{text}` is relative to a directory that can't be read")),
+                },
+                Place::Unknown(why) => self.unreadable(format!("{what} `{text}` can't be located: {why}")),
+            },
             Val::Opaque => {}
             Val::Unknown(why) => self.unreadable(format!("{what} can't be read: {why}")),
         }
@@ -1255,16 +1373,21 @@ impl<'a> Scanner<'a> {
         };
         let names: Vec<String> =
             if cfg!(windows) { vec![name.to_string(), format!("{name}.exe")] } else { vec![name.to_string()] };
-        for dir in std::env::split_paths(&path) {
-            let dirs: Vec<PathBuf> = if dir.is_absolute() {
-                vec![dir]
-            } else {
-                match cwds {
-                    Some(c) => c.iter().map(|c| c.join(&dir)).collect(),
+        for dir in search_entries(&path) {
+            let dirs: Vec<PathBuf> = match place(dir, cfg!(windows)) {
+                Place::Absolute(d) => vec![d],
+                Place::Relative => match cwds {
+                    Some(c) => c.iter().map(|c| c.join(dir)).collect(),
                     None => {
                         self.unreadable(format!("`{name}` is looked up in a relative `PATH` entry"));
                         return;
                     }
+                },
+                Place::Unknown(why) => {
+                    self.unreadable(format!(
+                        "`{name}` is looked up in the `PATH` entry `{dir}`, which can't be located: {why}"
+                    ));
+                    return;
                 }
             };
             let mut found = false;
@@ -1537,21 +1660,25 @@ impl<'a> Scanner<'a> {
 
     fn cd_target(&mut self, target: Option<&Val>, cwds: &Cwds) -> Cwds {
         let Some(Val::Known(t)) = target else { return None };
-        let p = Path::new(t);
-        if p.is_absolute() {
-            return Some(vec![p.to_path_buf()]);
+        match place(t, cfg!(windows)) {
+            Place::Absolute(p) => return Some(vec![p]),
+            // A directory that can't be located: relative paths after the
+            // `cd` are then reported as unreadable.
+            Place::Unknown(_) => return None,
+            Place::Relative => {}
         }
+        let p = Path::new(t);
         let cwds = cwds.as_ref()?;
         let mut out: Vec<PathBuf> = cwds.iter().map(|c| c.join(p)).collect();
         // CDPATH: a relative name may be found in another directory.
         if !t.starts_with("./") && !t.starts_with("../") && t != "." && t != ".." {
             match self.var("CDPATH", &Some(cwds.clone())) {
                 Val::Known(cdpath) if !cdpath.is_empty() => {
-                    for dir in std::env::split_paths(&cdpath) {
-                        if dir.is_absolute() {
-                            out.push(dir.join(p));
-                        } else {
-                            out.extend(cwds.iter().map(|c| c.join(&dir).join(p)));
+                    for dir in search_entries(&cdpath) {
+                        match place(dir, cfg!(windows)) {
+                            Place::Absolute(d) => out.push(d.join(p)),
+                            Place::Relative => out.extend(cwds.iter().map(|c| c.join(dir).join(p))),
+                            Place::Unknown(_) => return None,
                         }
                     }
                 }
@@ -1839,31 +1966,38 @@ impl<'a> Scanner<'a> {
 mod tests {
     use super::*;
 
+    /// What the test directories start with: a drive on Windows, where a
+    /// path needs one to be absolute (a driveless `/s` is unreadable there,
+    /// SPEC-0005 AC124).
+    const ROOT: &str = if cfg!(windows) { "C:" } else { "" };
+
     fn env_lookup(name: &str) -> Option<Option<String>> {
         match name {
-            "HOME" => Some(Some("/home/u".into())),
-            "TOOLS" => Some(Some("/opt/tools".into())),
+            "HOME" => Some(Some(format!("{ROOT}/home/u"))),
+            "TOOLS" => Some(Some(format!("{ROOT}/opt/tools"))),
             "SECRET_TOKEN" => None,
             _ => Some(None),
         }
     }
 
     fn scan_in(command: &str, path: Option<&str>) -> HookFiles {
-        let env = ScanEnv {
-            start: Path::new("/s"),
-            workspace: Path::new("/w"),
-            path: path.map(str::to_string),
-            lookup: &env_lookup,
-        };
+        let (start, workspace) = (PathBuf::from(format!("{ROOT}/s")), PathBuf::from(format!("{ROOT}/w")));
+        let env = ScanEnv { start: &start, workspace: &workspace, path: path.map(str::to_string), lookup: &env_lookup };
         scan(command, &env)
     }
 
     /// The files `command` runs, started in `/s` with workspace `/w` and no
-    /// `PATH` (so bare programs add nothing).
+    /// `PATH` (so bare programs add nothing); `/` separated, without `ROOT`.
     fn files(command: &str) -> Vec<String> {
         let out = scan_in(command, None);
         assert!(out.unreadable.is_empty(), "{command}: {:?}", out.unreadable);
-        out.files.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect()
+        out.files
+            .iter()
+            .map(|p| {
+                let p = p.to_string_lossy().replace('\\', "/");
+                p.strip_prefix(ROOT).unwrap_or(&p).to_string()
+            })
+            .collect()
     }
 
     fn unreadable(command: &str) -> Vec<String> {
@@ -1966,8 +2100,13 @@ mod tests {
         assert_eq!(files("sh ~/x.sh"), ["/home/u/x.sh"]);
         assert_eq!(files("D=sub; sh $D/x.sh"), ["/s/sub/x.sh"]);
         assert_eq!(files("export D=sub; sh \"$D/x.sh\""), ["/s/sub/x.sh"]);
-        // An unset variable is empty, as in `sh`.
-        assert_eq!(files("sh $NOPE/x.sh"), ["/x.sh"]);
+        // An unset variable is empty, as in `sh` (on Windows `/x.sh` is
+        // under Git Bash's own root: unreadable, SPEC-0005 AC124).
+        if cfg!(windows) {
+            assert!(!unreadable("sh $NOPE/x.sh").is_empty());
+        } else {
+            assert_eq!(files("sh $NOPE/x.sh"), ["/x.sh"]);
+        }
         // What Oxgraft sets for each call never names a workspace file.
         assert!(files(r#"jq . < "$OXGRAFT_TOOL_INPUT_FILE""#).is_empty());
         assert!(files(r#"echo "$OXGRAFT_TOOL" "$1" >> log"#).is_empty());
@@ -2003,6 +2142,88 @@ mod tests {
             assert!(out.files.is_empty() && !out.unreadable.is_empty(), "{out:?}");
         } else {
             assert_eq!(out.files, [PathBuf::from("/opt/x.sh")]);
+        }
+    }
+
+    // SPEC-0005 AC124 (iteration 740): on Windows a path word is read as
+    // Git Bash reads it. The mapping is tested here on every platform.
+    #[test]
+    fn git_bash_paths_map_to_windows_paths() {
+        assert_eq!(msys_to_windows("/c/Users/me/ws/hook.sh"), Some(PathBuf::from(r"C:\Users\me\ws\hook.sh")));
+        assert_eq!(msys_to_windows("/d"), Some(PathBuf::from(r"D:\")));
+        assert_eq!(msys_to_windows("/c//x/"), Some(PathBuf::from(r"C:\x\")));
+        for s in ["/opt/x.sh", "/usr", "/cd/x", "c/x", "//c/x", "/", "", "/1/x", "/é/x", r"/c\x"] {
+            assert_eq!(msys_to_windows(s), None, "{s}");
+        }
+        let abs = |s: &str| Place::Absolute(PathBuf::from(s));
+        assert_eq!(place("/c/ws/x.sh", true), abs(r"C:\ws\x.sh"));
+        assert_eq!(place(r"C:\ws/x.sh", true), abs(r"C:\ws\x.sh"));
+        assert_eq!(place("c:/ws/x.sh", true), abs(r"C:\ws\x.sh"));
+        // A canonical workspace is verbatim; `$OXGRAFT_WORKSPACE/x.sh` adds a `/`.
+        assert_eq!(place(r"\\?\C:\ws/x.sh", true), abs(r"C:\ws\x.sh"));
+        assert_eq!(place(r"\\?\UNC\srv\share\x.sh", true), abs(r"\\srv\share\x.sh"));
+        assert_eq!(place("//srv/share/x.sh", true), abs(r"\\srv\share\x.sh"));
+        assert_eq!(place(r"\\srv\share", true), abs(r"\\srv\share"));
+        for s in [
+            "/opt/x.sh",
+            "/tmp",
+            "/home/u/x",
+            "/usr/bin/env",
+            "/",
+            r"\x.sh",
+            "//srv",
+            "//",
+            r"\\.\pipe\x",
+            r"\\?\GLOBALROOT\x",
+            "C:x.sh",
+            "C:",
+        ] {
+            assert!(matches!(place(s, true), Place::Unknown(_)), "{s}");
+        }
+        for s in ["x.sh", "./x.sh", r"scripts\x.sh", "ab:c", ""] {
+            assert_eq!(place(s, true), Place::Relative, "{s}");
+        }
+        // Elsewhere only a leading `/` makes a path absolute, as before.
+        assert_eq!(place("/opt/x.sh", false), abs("/opt/x.sh"));
+        assert_eq!(place("/c/x", false), abs("/c/x"));
+        assert_eq!(place("C:/x", false), Place::Relative);
+        // The scan uses it for programs, scripts, redirections and `cd`.
+        // (`files` drops the `C:` the Windows test directories start with.)
+        let got = [files("sh /c/ws/hook.sh"), files("cd /c/ws && ./x.sh"), files("sh < /c/ws/x.sh")];
+        if cfg!(windows) {
+            assert_eq!(got, [["/ws/hook.sh"], ["/ws/./x.sh"], ["/ws/x.sh"]]);
+            assert!(!unreadable("cd /opt && ./x.sh").is_empty());
+            assert!(!unreadable("/usr/bin/env sh ./x.sh").is_empty());
+        } else {
+            assert_eq!(got, [["/c/ws/hook.sh"], ["/c/ws/./x.sh"], ["/c/ws/x.sh"]]);
+        }
+    }
+
+    // SPEC-0005 AC125 (iteration 741): the Windows `PATH` a hook gets is read
+    // as Git Bash shows it (`:`-separated, `/c/...`), so `PATH=/c/bin:$PATH`
+    // in the command splits the way `sh` splits it.
+    #[test]
+    fn windows_path_lists_read_as_git_bash_shows_them() {
+        assert_eq!(
+            windows_path_to_msys(r"C:\Windows\system32;d:\tools;bin;;C:\Program Files\Git\cmd").as_deref(),
+            Some("/c/Windows/system32:/d/tools:bin:/c/Program Files/Git/cmd")
+        );
+        assert_eq!(
+            windows_path_to_msys(r#""C:\a;b";\\?\C:\x;\\srv\share\bin"#).as_deref(),
+            Some("/c/a;b:/c/x://srv/share/bin")
+        );
+        assert_eq!(windows_path_to_msys("").as_deref(), Some(""));
+        // A `:` that isn't a drive's would split differently: unknown.
+        assert_eq!(windows_path_to_msys(r"C:x;D:\y"), None);
+        assert_eq!(windows_path_to_msys("/bin:bin:"), None);
+        // Each entry then maps back as a word does.
+        let entries: Vec<Place> = search_entries("/c/Windows:/opt/bin:bin").map(|e| place(e, true)).collect();
+        assert_eq!(entries[0], Place::Absolute(PathBuf::from(r"C:\Windows")));
+        assert!(matches!(entries[1], Place::Unknown(_)));
+        assert_eq!(entries[2], Place::Relative);
+        if cfg!(windows) {
+            // A program looked up past an entry that can't be located is unreadable.
+            assert!(!scan_in("lint", Some("C:\\nope-oxgraft-1;\\\\.\\pipe\\x")).unreadable.is_empty());
         }
     }
 

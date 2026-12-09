@@ -208,7 +208,7 @@ pub struct HookEnv<'a> {
 /// The content of the files hook commands run ([`crate::hook_scan`]) that
 /// lie inside a place the agent can write (the workspace, the temporary
 /// directory, the sandbox's writable paths), taken when the configuration
-/// loads (SPEC-0005 AC113, AC120-AC122). A hook runs outside any sandbox, so
+/// loads (SPEC-0005 AC113, AC120-AC122, AC124-AC125). A hook runs outside any sandbox, so
 /// a script the sandboxed model rewrote would run its text unconfined: a
 /// hook whose script changed (or appeared, or went away) since is refused
 /// instead, and one whose files changed while it ran is reported (AC123).
