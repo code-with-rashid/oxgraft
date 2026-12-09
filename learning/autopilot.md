@@ -148,7 +148,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-513 findings (513–518; M4 left, parity with old behaviour; Seatbelt fix 518 untested on macOS)
 - [x] (519–521) Close the pre-existing rails gaps the reviews noted: `xargs -I{} {}` running a found program, `$_`/`!$` after a glob that may name a signaller, `gh alias set x "!cmd"` shell aliases (coarse rules)
 - [x] Review 513–521 (report review-522: 4 serious — alias arguments, `gh alias set` flag order, git config via environment, more input-named-program forms —, 4 correctness, 5 minor)
-- [ ] Fix review-522 findings (522–533)
+- [x] Fix review-522 findings (522–533; M4 left; known gap `find … | xargs -n1 bash` script files)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
@@ -432,5 +432,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 09:55: review-513 fixed (513–518): nesting past the depth limit is a rail; growth checks robust under load; scratchpad marker and gitdir hardening.
 - 2026-12-09 10:20: leftover rails gaps closed (519–521: xargs-named programs, `$_`/history as command, gh/git shell aliases); 0 ask→allow on 54k corpus.
 - 2026-12-09 10:40: review of 513–521 found 4 more structural escapes (alias arguments, env-set git config, find -exec {}, parallel/sh/awk/while-read forms); fixes started. The pattern supports the STATUS design question (OS sandbox as the boundary).
+- 2026-12-09 11:00: review-522 fixed (522–533) with coarse rules; 0 ask→allow beyond the intended M2 relaxation; one more quadratic found and fixed.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
