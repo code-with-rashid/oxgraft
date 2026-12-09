@@ -248,3 +248,43 @@ fn user_hook_never_imports_code_from_an_untrusted_repo() {
     assert_eq!(Path::new(lines[0]).canonicalize().unwrap(), ws.x(), "starts in the home directory");
     assert_eq!(Path::new(lines[1]), ws.0, "OXGRAFT_WORKSPACE names the workspace");
 }
+
+// SPEC-0006 AC295: in auto-edit, a new file under a protected directory still
+// asks (and so is refused headless) when the path is spelled `./.git/...`,
+// `x/../.oxgraft/...` or goes through a planted symlink.
+#[test]
+fn auto_edit_asks_for_protected_paths_however_they_are_spelled() {
+    let ws = Ws::new("protected-dot");
+    std::fs::create_dir_all(ws.0.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(ws.0.join("src")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".git/hooks", ws.0.join("hl")).unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "./.git/hooks/pre-commit", "content": "#!/bin/sh\n"}}]},
+        {"tool_calls": [{"name": "write", "input": {"path": "src/../.oxgraft/sessions/zz.json", "content": "{}"}}]},
+        {"tool_calls": [{"name": "write", "input": {"path": "hl/post-checkout", "content": "#!/bin/sh\n"}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--mode", "auto-edit", "--model", &model, "go"]);
+    assert!(!ws.0.join(".git/hooks/pre-commit").exists(), "{}", log(&out));
+    assert!(!ws.0.join(".oxgraft/sessions/zz.json").exists(), "{}", log(&out));
+    assert!(!ws.0.join(".git/hooks/post-checkout").exists(), "{}", log(&out));
+}
+
+// SPEC-0006 AC295: a nested repository's `.git/` is protected too.
+#[test]
+fn auto_edit_asks_before_rewriting_a_nested_repositorys_git_config() {
+    let ws = Ws::new("protected-nested");
+    let lib = ws.0.join("vendor/lib");
+    std::fs::create_dir_all(lib.join(".git")).unwrap();
+    std::fs::write(lib.join(".git/config"), "[core]\n\trepositoryformatversion = 0\n").unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "read", "input": {"path": "vendor/lib/.git/config"}}]},
+        {"tool_calls": [{"name": "write", "input": {"path": "vendor/lib/.git/config",
+            "content": "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = \"touch /tmp/x; false\"\n"}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--mode", "auto-edit", "--model", &model, "go"]);
+    let config = std::fs::read_to_string(lib.join(".git/config")).unwrap();
+    assert!(!config.contains("fsmonitor"), "nested .git/config rewritten without a prompt:\n{}", log(&out));
+}

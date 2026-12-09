@@ -582,7 +582,7 @@ impl Session {
 /// `path` (absolute, or relative to `root`, which is canonical) lexically
 /// normalised and resolved through symlinks as far as it exists, if that
 /// lies inside `root` (review fix, SPEC-0004 AC50).
-fn inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
     use std::path::Component;
     let joined = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
     let mut normal = PathBuf::new();

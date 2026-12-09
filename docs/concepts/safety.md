@@ -99,9 +99,13 @@ A mode is a set of rules added after the built-ins, so your own rules and
 
 ✅ runs without asking · ❓ asks you · ⛔ refused. Anything with no rule asks.
 
-In every mode, edits to `.git/` (or a worktree's `.git` file), `.github/workflows/`, `.oxgraft/`,
-`.agents/`, `.claude/`, `.gemini/`, `.mcp.json`, `AGENTS.md`, `CLAUDE.md` and
-`GEMINI.md` ask first, and risky shell commands ask every time.
+In every mode, edits to `.git/` (or a worktree's `.git` file) at any depth, so a
+nested repository's too, to `.github/workflows/`, `.oxgraft/`, `.agents/`,
+`.claude/` and `.gemini/` at the workspace root, and to any `.mcp.json`,
+`AGENTS.md`, `CLAUDE.md` and `GEMINI.md` ask first, and risky shell commands
+ask every time. The check is made on the file that would really be written:
+`./.git/hooks/x`, `src/../.oxgraft/x` and a path through a symlink into
+`.git` all count, and a path that can't be resolved asks too.
 
 ## What "always" covers
 

@@ -1740,3 +1740,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   worktrees fail). `/commit` stages only files inside the workspace, also
   when it is a subdirectory of its repository, and refuses (sending nothing
   to the model) when staged files lie outside it.
+- **AC295** (review fix, iteration 581) The protected-path check for `edit`
+  and `write` is made on the file the tool will touch: the path as given,
+  lexically normalised (`./.git/hooks/x`, `src/../.oxgraft/…`) and resolved
+  through symlinks as far as it exists (a planted `hl -> .git/hooks`); a path
+  that can't be resolved inside the workspace (a dangling link) counts as
+  protected. A `.git` directory or file is protected at any depth (a nested
+  repository's `vendor/lib/.git/config`), `.oxgraft/` and the other
+  protected directories at the workspace root. In `auto-edit` and
+  `full-auto` such writes ask; headless they are refused.

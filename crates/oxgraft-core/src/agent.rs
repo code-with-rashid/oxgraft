@@ -1070,10 +1070,16 @@ impl<'a> Agent<'a> {
     }
 
     /// Self-modification and persistence paths (after Qwen Code's protected list).
-    fn is_protected(&self, path: &std::path::Path) -> bool {
+    /// Judged on the file the tool will actually touch (review fix, SPEC-0006
+    /// AC295): `path` as the model wrote it, normalised (`./.git/…`,
+    /// `src/../.oxgraft/…`) and resolved through symlinks as far as it exists;
+    /// a path that can't be resolved inside the workspace (a dangling link)
+    /// counts as protected, so it is asked about.
+    fn is_protected(&self, path: &str) -> bool {
         let root = self.config.workspace.canonicalize().unwrap_or_else(|_| self.config.workspace.clone());
+        let Ok(real) = crate::session::inside(&root, std::path::Path::new(path)) else { return true };
         // GRAFT-0127: macOS and Windows file systems ignore case, so `.GIT/config` is `.git/config`.
-        Self::protected_path(&root, path, cfg!(any(target_os = "macos", windows)))
+        Self::protected_path(&root, &real, cfg!(any(target_os = "macos", windows)))
     }
 
     fn protected_path(root: &std::path::Path, path: &std::path::Path, fold: bool) -> bool {
@@ -1083,11 +1089,13 @@ impl<'a> Agent<'a> {
         };
         let (root, path) = (norm(root), norm(path));
         let rel = path.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).unwrap_or(&path);
-        const DIRS: &[&str] = &[".oxgraft/", ".git/", ".github/workflows/", ".agents/", ".claude/", ".gemini/"];
-        // `.git` as a file too: a worktree's pointer to its git directory (GRAFT-0176).
-        const FILES: &[&str] = &[".git", ".mcp.json", "AGENTS.md", "CLAUDE.md", "GEMINI.md"];
+        const DIRS: &[&str] = &[".oxgraft/", ".github/workflows/", ".agents/", ".claude/", ".gemini/"];
+        // `.git` at any depth, as a directory (a nested repository's config and
+        // hooks, SPEC-0006 AC295) or a file (a worktree's pointer, GRAFT-0176).
+        const FILES: &[&str] = &[".mcp.json", "AGENTS.md", "CLAUDE.md", "GEMINI.md"];
         let files = FILES.iter().map(|f| if fold { f.to_lowercase() } else { f.to_string() });
-        DIRS.iter().any(|d| rel.starts_with(d))
+        rel.split('/').any(|c| c == ".git")
+            || DIRS.iter().any(|d| rel.starts_with(d))
             || files.into_iter().any(|f| rel == f || rel.ends_with(&format!("/{f}")))
     }
 
@@ -3623,7 +3631,8 @@ impl<'a> Agent<'a> {
         // that runs a shell command gets bash's per-command-prefix keys for the
         // expanded command, never a key for every future value of its parameters.
         let always_tool = if action.tool == "bash" { "bash" } else { name };
-        let protected = file.as_ref().is_some_and(|p| matches!(name, "edit" | "write") && self.is_protected(p));
+        let protected = matches!(name, "edit" | "write")
+            && input.get("path").and_then(Value::as_str).is_some_and(|p| self.is_protected(p));
         // Memory writes are asked about every time, like risk rails: no rule,
         // mode or "always" answer saves a note without the user's yes.
         let fresh = if memory_write {
@@ -4022,6 +4031,19 @@ mod protected_path_tests {
         assert!(!Agent::protected_path(root, Path::new("/w/Repo/src/main.rs"), true));
         // Windows separators.
         assert!(Agent::protected_path(Path::new("C:\\w\\Repo"), Path::new("C:\\w\\repo\\.Claude\\x.json"), true));
+    }
+
+    // SPEC-0006 AC295: `.git` is protected at any depth (a nested repository),
+    // `.oxgraft` only at the root.
+    #[test]
+    fn nested_git_directories_are_protected() {
+        let root = Path::new("/w/Repo");
+        for p in ["/w/Repo/vendor/lib/.git/config", "/w/Repo/a/b/.git/hooks/pre-commit", "/w/Repo/sub/.git"] {
+            assert!(Agent::protected_path(root, Path::new(p), false), "{p}");
+        }
+        for p in ["/w/Repo/src/.oxgraft/x", "/w/Repo/a.git/config", "/w/Repo/.gitignore", "/w/Repo/x/.github/y"] {
+            assert!(!Agent::protected_path(root, Path::new(p), false), "{p}");
+        }
     }
 }
 
