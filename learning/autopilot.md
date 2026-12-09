@@ -105,7 +105,13 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (370) GRAFT-0190 risk rails judge destructive commands by target (`find -delete`, `shred`, `truncate`, `git clean`, `chmod -R`, `rm -r ~`)
 - [x] (371) GRAFT-0193 checks Oxgraft runs fail when any pipeline stage fails (`cargo test | tail`)
 - [x] (372) GRAFT-0191 one tool-free wrap-up answer when the token budget or turn limit stops a run
-- [ ] Independent review of iterations 370–372 (target-aware rails, pipefail for checks, wrap-up answer)
+- [x] Independent review of iterations 370–372: 1 serious (command substitution slips the new target rails), 5 correctness/minor (fixes in flight as 373–378):
+  - [ ] (373) `rm -r $(echo ~)`, backticks, `find $(pwd) -delete`: substituted targets read as inside
+  - [ ] (374) `find ~ | xargs rm -r`: stdin-fed xargs targets not judged
+  - [ ] (375) `find . ! -name x -delete` and other operator orders escape the name-test exemption
+  - [ ] (376) `cd /abs/workspace && rm notes.txt` asks (rails don't know the workspace root)
+  - [ ] (377) broad globs with letters (`[a-z]*`), `builtin cd`, dynamic command words
+  - [ ] (378) wrap-up budget reserve can leave a run worse off; SIGPIPE warning for `| head` checks
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
   - [x] (341) a pre_tool hook can ask for approval (GRAFT-0184; after qwen-code)
@@ -340,5 +346,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 01:00: reviews of the check/hook launcher converged (last two found nothing serious); discovery found jcode and DeepCode; first reviews started (R31).
 - 2026-12-09 01:15: jcode (v1.5.0) and DeepCode (v2.4.0) reviewed and watched (28 harnesses); 13 candidates declined; proposed GRAFT-0188–0193. Implementing the three highest-value (0190 target-aware delete rails, 0193 pipefail for checks, 0191 wrap-up answer) next.
 - 2026-12-09 01:35: 0190 (target-aware delete rails, default-on tightening), 0193 (pipefail for checks) and 0191 (opt-in wrap-up answer) merged.
+- 2026-12-09 02:00: review of 370–372 done (1 serious: command substitution bypasses the new rails; not a regression, the old rails missed these too); fixes 373–378 started (R35).
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
