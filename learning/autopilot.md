@@ -175,7 +175,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Triage upstream releases: freehand v0.1.5 (630, GRAFT-0210 proposed); qwen-code v0.29.8 blocked (repo not readable from this session)
 - [x] GRAFT-0210: reproduce the stale checkpoint `index.lock` after a snapshot timeout; if confirmed, fix it (reproduced; 631–632, trial)
 - [x] Correctness review of oxgraft-tools built-in tools and skills (report review-tools: 1 serious — check-then-open race lets a sandboxed background command redirect `write`/`edit` outside the workspace or into `.git/hooks` —, 3 correctness — secret filter drops `GIT_CONFIG_KEY_n` but keeps `GIT_CONFIG_COUNT` (every git call fails), custom tools leave children running, `apply_patch` `@@` anchors match substrings —, 4 minor)
-- [ ] Fix review-tools 1, 5, 8 (file opening; from 640)
+- [x] Fix review-tools 1, 5, 8 (file opening; 640–642)
+- [ ] Hashline edit wrapper `current_text` reads by path (can block on a FIFO); open it through the workspace handle
 - [x] Fix review-tools 2, 3, 4, 6, 7 (645–649)
 - [x] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers: 3 correctness — Anthropic `model_context_window_exceeded` and OpenAI `length`/`content_filter` with tool calls lose the cut-off stop reason (cut-off calls execute), Anthropic in-stream `timeout_error`/`billing_error` not retried or classified —, 6 minor)
 - [x] Fix review-providers findings (615–623; finding 6 is proposed ADR 0022)
@@ -501,3 +502,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-10 03:40: freehand v0.1.5 triaged (630): GRAFT-0210 proposed (a SIGKILLed snapshot may leave `index.lock` and turn checkpoints off for good); qwen-code v0.29.8 can't be read here. Tools review running.
 - 2026-12-10 04:10: GRAFT-0210 (631–632): reproduced (a timeout-killed `git add` leaves `index.lock`; every later snapshot and restore failed); repo lock + stale-lock clearing, retry with off-after-3. review-tools fixes running.
 - 2026-12-10 04:40: review-tools 2–4, 6, 7 fixed (645–649): git works under env-provided config, custom tools' children killed with them, apply_patch anchors narrow and prefer whole lines, two output fixes. Finding 1 (write/edit race) in flight (640–644).
+- 2026-12-10 05:10: review-tools 1, 5, 8 fixed (640–642): write/edit open beneath a workspace handle with no symlink following (openat2, O_NOFOLLOW walk), links into protected paths refused, no FIFO hangs, clearer edit errors.

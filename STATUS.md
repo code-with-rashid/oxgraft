@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 645–649 (412–413, 424–429, 450–459 and 484–485 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642 and 645–649 (412–413, 424–429, 450–459, 484–485, 633–639 and 643–644 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -86,6 +86,12 @@ checkpoint repo and clear stale git `*.lock` files (a timeout kill used to
 leave `index.lock` and break checkpoints for every later run); a failed
 checkpoint is retried, and checkpoints switch off only after 3 in a row. An
 oxgraft older than this, or a hand-run git in that repo, doesn't take the lock.
+Tools (640–642): `write`/`edit` open files beneath a workspace handle without
+following links (a sandboxed background command swapping a parent dir for a
+link could redirect a write outside the workspace or into `.git/hooks`); a
+write through a link into a protected path is refused even if approved; file
+tools never block on a FIFO. Windows has a residual swap-and-swap-back window
+(SPEC-0002 AC107). The hashline edit wrapper still reads by path.
 Tools (645–649): git config from the environment no longer breaks git in
 `bash` (the set is kept whole, or hidden whole if an entry may hold a
 credential); every bash command runs in its own process group and is killed
