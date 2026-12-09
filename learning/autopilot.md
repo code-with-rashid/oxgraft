@@ -201,7 +201,10 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (774) Strict mode: refuse hooks when the hook shell isn't sh (PowerShell on Windows without Git Bash), since hook_scan models only sh (fail open today)
 - [x] (775) Flaky `sandbox::tests::config_files_whose_names_are_not_utf8_are_read_exactly`: "Text file busy" (ETXTBSY) when a fake `git` script is written then run while another test forks
 - [ ] Triage upstream releases: opencode v2.5.1, claude-code v2.1.341, pi v1.9.0, qwen-code v0.29.8 (watcher --git 2026-12-09 23:24)
-- [ ] Independent regression review of 758–772 (allowlist scanner, Seatbelt temp-dir pins, store coverage, agent `tools:` parsing): report review-regress7
+- [x] Independent regression review of 758–772 (allowlist scanner, Seatbelt temp-dir pins, store coverage, agent `tools:` parsing): report review-regress7: 8 serious, 5 correctness, 3 minor
+  - [ ] (790–794) scanner readings: `${x:-'}` in double quotes, `$'…'`/`$"…"` under dash, here-doc `\`-newline delimiter, shell-set variables (`OLDPWD`, `_`, `LINENO`, `BASH_REMATCH`, …), `{fd}<` redirections, `jobs -x`, empty script word, nesting depth cap, `complete`/quoted builtins
+  - [ ] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
+  - [ ] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
 - [x] (712–713) Triage upstream releases: oh-my-pi v19.4.10, codewhale v0.10.5 (watcher --git 2026-12-09 20:20)
 - [x] (714–716) Small fixes and GRAFT-0213 from that triage: `bash_output` splits a multibyte character between polls; gateway `400 … read body failed` not seen as a context overflow (GRAFT-0131); type-ahead text answers an approval prompt (GRAFT-0213, trial)
@@ -572,3 +575,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-09 23:21: Windows CI fix 2: `any_files` shares the helper that drops the exe variants.
 - 2026-12-09 23:21: macOS CI fix: the tools `write_script` test helper is Linux-only like its callers.
 - 2026-12-09 23:23: tick: watcher found opencode v2.5.1, claude-code v2.1.341, pi v1.9.0, qwen-code v0.29.8; triage agent started (R120). review-regress7 still running.
+- 2026-12-09 23:27: review-regress7 of 758–772: strict hook scanning's allowlist covers syntax but not shell-set variables, dash/bash reading differences, or programs with run-command options (git, xargs -I, jobs -x); 3 fix agents started (790–802, R121–R123). Three maintainer questions in STATUS.md.

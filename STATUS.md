@@ -189,6 +189,17 @@ question above: run hooks from the hashed bytes (private copy) and/or put hooks
 themselves in the sandbox. Question: which `/bin/sh` is the threat model? (macOS
 and Fedora are bash in POSIX mode, where aliases and arithmetic evaluation are
 live.)
+Review-regress7 (of 758–772) found the allowlist covers shell syntax only: 8
+serious holes (dash vs bash readings of `${x:-'}` / `$'…'` / here-doc `\`-newline,
+shell-set variables such as `$OLDPWD`/`$_` read from Oxgraft's env, `{fd}<`,
+`xargs -I`, git options that run programs (`grep -O`, `--upload-pack`, `GIT_DIR`,
+`-C`), `jobs -x`), fixes in flight (790–802). Questions: (1) strict mode still
+runs `make`, `npm run`, `cargo`, `pytest` whose behaviour comes from
+agent-writable files; should the docs say plainly that strict mode protects
+only the hook's own text? (2) should unknown programs keep running in strict
+mode with only path-looking arguments checked, or be refused unless listed?
+(3) which shells are in scope (dash, bash, bash --posix)? the fixes take the
+stricter reading where they differ.
 Review-regress6 fixes 768–772: under Seatbelt, directories above a hidden
 store in a temp dir or writable root can't be renamed; `~/.config/git/
 credentials`, `$XDG_CONFIG_HOME/git/credentials`, `AZURE_CONFIG_DIR` and `NETRC`
