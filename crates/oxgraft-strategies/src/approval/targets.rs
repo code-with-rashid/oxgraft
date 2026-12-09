@@ -117,6 +117,10 @@ enum Reach {
 /// path it names (review fix 376).
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
     let Settings { volatile, positional_volatile, set, values, bound } = settings(command);
+    // The text as the shell joins words split by quotes (review fix 474);
+    // only scanned again where it differs.
+    let plain = unquoted(command);
+    let quoted = plain.len() != command.len();
     let mut vars = Vars {
         volatile: Rc::new(volatile),
         positional_volatile,
@@ -126,9 +130,11 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         mentions: line_mentions_verb(command),
         line_verb: mentions_verb(command),
         finds: captures_pids(command),
-        ifs_line: ifs_persists(command) || ifs_persists(&unquoted(command)),
-        ifs_unknown: builds_names(&unquoted(command)),
-        functions: Rc::new(functions(command).into_iter().chain(functions(&unquoted(command))).collect()),
+        ifs_line: ifs_persists(command) || (quoted && ifs_persists(&plain)),
+        ifs_unknown: builds_names(&plain),
+        functions: Rc::new(
+            functions(command).into_iter().chain(if quoted { functions(&plain) } else { HashSet::new() }).collect(),
+        ),
         ..Vars::default()
     };
     // A line that keeps a finder's output and signals anything: the pids may
@@ -145,7 +151,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
     // -1`, `eval 'f(''){ kill "$@"; }'; f -1`).
     let evals = command.split(|c: char| c.is_whitespace() || ";&|(){}'\"`".contains(c)).any(|w| w == "eval");
     if (!vars.functions.is_empty() || evals)
-        && (signals::mentions_sender(command) || signals::mentions_sender(&unquoted(command)))
+        && (signals::mentions_sender(command) || (quoted && signals::mentions_sender(&plain)))
     {
         return Some(signals::SIGNALS);
     }
@@ -223,10 +229,21 @@ fn arithmetic_assigns(command: &str) -> bool {
                     && !(k > 0 && matches!(b[k - 1], b'=' | b'!' | b'<' | b'>') && !(k > 1 && b[k - 2] == b[k - 1]))
             })
     };
-    let arithmetic = command.match_indices("((").any(|(at, _)| {
-        let rest = &command[at + 2..];
-        assigns(&rest[..rest.find("))").unwrap_or(rest.len())])
-    });
+    // Each `((` up to the first `))` after it. A `((` inside that text ends
+    // at the same `))`, so its text is a part of the text already checked:
+    // go on from there, each byte checked once (review fix 479: a search
+    // from each of many `((` to the end of the line was quadratic).
+    let mut arithmetic = false;
+    let mut from = 0;
+    while let Some(open) = command[from..].find("((") {
+        let start = from + open + 2;
+        let end = command[start..].find("))").map_or(command.len(), |n| start + n);
+        if assigns(&command[start..end]) {
+            arithmetic = true;
+            break;
+        }
+        from = end;
+    }
     arithmetic || command.split(|c: char| c.is_whitespace() || ";&|(){}".contains(c)).any(|w| w == "let")
 }
 
@@ -4341,6 +4358,11 @@ mod tests {
             // from each `[` (quadratic: 1.2 s on CI at 20 000).
             format!("echo {}", "[a".repeat(40_000)),
             format!("echo {}", "!(a) ".repeat(20_000)),
+            // Review fix 479, SPEC-0006 AC234: each `((` searched to the end
+            // of the line for its `))` (3.1 s for 60 000 in a release build).
+            format!("echo {}", "((".repeat(60_000)),
+            format!("echo {}", "((a))".repeat(10_000)),
+            format!("echo {}", "function ".repeat(10_000)),
         ] {
             let (_, took) = timed(&cmd);
             assert!(took < std::time::Duration::from_secs(1), "{}… took {took:?}", &cmd[..20]);
@@ -4924,6 +4946,9 @@ mod tests {
             "echo $((X=-1)); kill $X",
             "((X-=2)); kill $X",
             "let X=-1; kill $X",
+            // Review fix 479, SPEC-0006 AC234: each `((` is still checked.
+            "echo $((1)) $(( (2) )) $((X=-1)); kill $X",
+            "echo $((((X=-1)))); kill $X",
         ]);
         assert_not_rails(&[
             "[ -n \"$(git status --porcelain)\" ] && echo dirty",

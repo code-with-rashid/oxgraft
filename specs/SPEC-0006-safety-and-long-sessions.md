@@ -1208,3 +1208,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   collating symbol (`[[:lower:]]`, `[[=r=]]`, `[[.r.]]`) matches any
   character, negated or not. `/bin/[[:lower:]]ill -9 -1`, `uv run
   /bin/k[[:lower:]]ll -9 -1` and `/bin/r[[:alpha:]] -r /home/me` are rails.
+- **AC234** (review fix 479, amends AC223) Arithmetic text is checked for
+  an assignment in time linear in the line: each `((` up to the first
+  `))` after it, going on from there. `echo ` followed by 60,000 `((` is
+  judged in well under a second (it took 3.1 s in a release build), and
+  `echo $((1)) $(( (2) )) $((X=-1)); kill $X` is still a rail.

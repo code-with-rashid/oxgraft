@@ -659,3 +659,14 @@ allowed. A class holding `[:…:]`, `[=…=]` or `[.….]` now matches any
 character, negated or not, which fails closed without modelling the
 classes (SPEC-0006 AC233). Test:
 `globs_and_expansions_where_a_runner_expects_its_program_are_judged`.
+
+## Review fix (iteration 479)
+
+468's `arithmetic_assigns` searched from each `((` to the end of the line
+for its `))`, so `echo ` and 60,000 `((` took 3.1 s in a release build
+(the same kind of scan as 473). A `((` inside a checked text ends at the
+same `))`, so the scan goes on from that `))` and checks each byte once:
+28 ms now (SPEC-0006 AC234). The text with quotes removed (474, 477) is
+built once and scanned only where it differs. Tests:
+`pathological_expansions_finish_quickly_and_fail_closed`,
+`substitutions_in_array_subscripts_are_rails`.
