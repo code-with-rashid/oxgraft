@@ -92,3 +92,15 @@ warning).
 ## Decision
 
 Pending.
+
+## Review fix (iteration 378)
+
+Pipefail has a known cost: a reader that stops early closes the pipe, the
+writer dies of SIGPIPE, and pipefail reports that, so `cargo test 2>&1 |
+head -50` exits 141 when the tests pass. Checks keep pipefail (a check that
+can't wrongly pass matters more), but when one pipes into `head`, or `grep`
+(`egrep`, `fgrep`, `rg`) with `-q`, `--quiet`, `--silent`, `-m N` or
+`--max-count`, a warning, once per process, says so and suggests `tail` or a
+file (SPEC-0003 AC129). Tests: hooks
+`early_readers_under_pipefail_are_warned_about_once`,
+`early_readers_are_head_and_quiet_or_bounded_greps`.

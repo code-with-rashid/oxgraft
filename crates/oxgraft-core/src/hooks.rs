@@ -511,18 +511,44 @@ fn probe_pipefail(shell: &Shell) -> bool {
 /// Whether a warning that checks can't see a pipeline's earlier stages was given.
 static PIPELINE_WARNED: AtomicBool = AtomicBool::new(false);
 
+/// Whether a warning that a check pipes into a reader that stops early was given.
+static SIGPIPE_WARNED: AtomicBool = AtomicBool::new(false);
+
 /// A warning, given once per process, that `command`, a check Oxgraft runs
 /// itself, has a pipeline that `shell` can't make fail on an earlier stage
 /// (no `set -o pipefail`: [`pipefail_supported`]), so it passes or fails on
-/// its last command alone (GRAFT-0193, SPEC-0003 AC113).
+/// its last command alone (GRAFT-0193, SPEC-0003 AC113). Where the shell has
+/// pipefail, a warning, also given once, that a check piping into a reader
+/// that stops early (`head`, `grep -q`, `grep -m N`) can fail although its
+/// command passed: the writer then dies of SIGPIPE (exit 141), which pipefail
+/// reports (review fix 378, SPEC-0003 AC129).
 pub fn pipeline_warning(shell: &Shell, command: &str) -> Option<String> {
-    pipeline_warning_once(shell, command, &PIPELINE_WARNED)
+    pipeline_warning_once(shell, command, &PIPELINE_WARNED, &SIGPIPE_WARNED)
 }
 
-fn pipeline_warning_once(shell: &Shell, command: &str, warned: &AtomicBool) -> Option<String> {
+fn pipeline_warning_once(
+    shell: &Shell,
+    command: &str,
+    warned: &AtomicBool,
+    sigpipe_warned: &AtomicBool,
+) -> Option<String> {
     // `a || b` is no pipeline; a quoted `|` may warn needlessly, never wrongly pass.
     let piped = command.replace("||", "").contains('|');
-    if !piped || pipefail_supported(shell) || warned.swap(true, Ordering::SeqCst) {
+    if !piped {
+        return None;
+    }
+    if pipefail_supported(shell) {
+        let reader = early_reader(command)?;
+        if sigpipe_warned.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        return Some(format!(
+            "the check `{command}` pipes into `{reader}`, which can stop reading before the command before it \
+             is done; with `set -o pipefail` that command then fails (SIGPIPE, exit 141) and so does the check, \
+             even when it passed. Pipe into `tail` instead, or write the output to a file and read that"
+        ));
+    }
+    if warned.swap(true, Ordering::SeqCst) {
         return None;
     }
     Some(format!(
@@ -530,6 +556,33 @@ fn pipeline_warning_once(shell: &Shell, command: &str, warned: &AtomicBool) -> O
          on the last command of a pipeline alone, so a failure earlier in it can go unnoticed",
         shell.program.display()
     ))
+}
+
+/// The first stage after a `|` in `command` that may stop reading early:
+/// `head`, or `grep` (also `egrep`, `fgrep`, `rg`) with `-q`, `--quiet`,
+/// `--silent`, `-m N` or `--max-count`. A rough reading of the text: a quoted
+/// `|` may warn needlessly.
+fn early_reader(command: &str) -> Option<&'static str> {
+    command.replace("||", "\n").split(['\n', ';', '&']).find_map(|list| {
+        list.split('|').skip(1).find_map(|stage| {
+            let mut words = stage.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-'));
+            let name = words.next()?.rsplit(['/', '\\']).next()?.trim_end_matches(".exe");
+            match name {
+                "head" => Some("head"),
+                "grep" | "egrep" | "fgrep" | "rg" => {
+                    let early = words.any(|w| {
+                        matches!(w, "--quiet" | "--silent")
+                            || w.starts_with("--max-count")
+                            || (w.starts_with('-')
+                                && !w.starts_with("--")
+                                && w[1..].chars().take_while(|c| c.is_ascii_alphabetic()).any(|c| c == 'q' || c == 'm'))
+                    });
+                    early.then_some(if name == "rg" { "rg" } else { "grep" })
+                }
+                _ => None,
+            }
+        })
+    })
 }
 
 /// Why a tracked command was stopped before it exited.
@@ -987,14 +1040,19 @@ mod tests {
         assert!(!pipefail_supported(&missing));
         let pwsh = Shell { program: "pwsh".into(), args: vec!["-Command".into()] };
         assert!(!pipefail_supported(&pwsh));
-        let warned = AtomicBool::new(false);
-        assert_eq!(pipeline_warning_once(&missing, "cargo test || exit 1", &warned), None);
-        let first = pipeline_warning_once(&missing, "cargo test | tail", &warned);
+        let (warned, sigpipe) = (AtomicBool::new(false), AtomicBool::new(false));
+        assert_eq!(pipeline_warning_once(&missing, "cargo test || exit 1", &warned, &sigpipe), None);
+        let first = pipeline_warning_once(&missing, "cargo test | tail", &warned, &sigpipe);
         assert!(first.is_some_and(|w| w.contains("`cargo test | tail`") && w.contains("pipefail")));
-        assert_eq!(pipeline_warning_once(&missing, "cargo test | tail", &warned), None);
+        assert_eq!(pipeline_warning_once(&missing, "cargo test | tail", &warned, &sigpipe), None);
+        // Without pipefail an early reader is harmless: no SIGPIPE warning.
+        let fresh = AtomicBool::new(true);
+        assert_eq!(pipeline_warning_once(&missing, "cargo test | head", &fresh, &sigpipe), None);
+        assert!(!sigpipe.load(Ordering::SeqCst));
         #[cfg(unix)]
         {
-            assert_eq!(pipeline_warning_once(&bash(), "cargo test | tail", &AtomicBool::new(false)), None);
+            let never = || AtomicBool::new(false);
+            assert_eq!(pipeline_warning_once(&bash(), "cargo test | tail", &never(), &never()), None);
             // dash 0.5.12 (Debian, Ubuntu `sh`) rejects the option: the check runs as before.
             let dash = Shell { program: "dash".into(), args: vec!["-c".into()] };
             if Command::new("dash")
@@ -1007,6 +1065,52 @@ mod tests {
                 let ws = std::env::temp_dir();
                 assert_eq!(run_check(&dash, "false | cat", &ws, 5, CheckKind::Check, &NEVER), (true, String::new()));
             }
+        }
+    }
+
+    // Review fix 378, SPEC-0003 AC129: under pipefail a check that pipes into
+    // a reader that stops early can fail although its command passed (SIGPIPE,
+    // 141); a warning, given once, says so.
+    #[cfg(unix)]
+    #[test]
+    fn early_readers_under_pipefail_are_warned_about_once() {
+        let ws = std::env::temp_dir();
+        // The failure the warning is about: `yes` passes, but `head` closes the pipe.
+        let (ok, _) = run_check(&bash(), "yes | head -1", &ws, 5, CheckKind::Check, &NEVER);
+        assert!(!ok, "the writer's SIGPIPE fails the check under pipefail");
+        let (warned, sigpipe) = (AtomicBool::new(false), AtomicBool::new(false));
+        let first = pipeline_warning_once(&bash(), "cargo test 2>&1 | head -50", &warned, &sigpipe);
+        assert!(first.as_deref().is_some_and(|w| w.contains("`head`") && w.contains("SIGPIPE")), "{first:?}");
+        assert_eq!(pipeline_warning_once(&bash(), "cargo test 2>&1 | head -50", &warned, &sigpipe), None, "once");
+        assert!(!warned.load(Ordering::SeqCst), "the no-pipefail warning is a separate one");
+    }
+
+    // Review fix 378, SPEC-0003 AC129: which readers stop early.
+    #[test]
+    fn early_readers_are_head_and_quiet_or_bounded_greps() {
+        for (command, reader) in [
+            ("cargo test 2>&1 | head -50", "head"),
+            ("cargo test | /usr/bin/head", "head"),
+            ("cargo test | grep -q 'test result: ok'", "grep"),
+            ("cargo test | grep -qE ok", "grep"),
+            ("cargo test | grep -m1 ok", "grep"),
+            ("cargo test | grep -m 1 ok", "grep"),
+            ("cargo test | grep --quiet ok", "grep"),
+            ("cargo test | grep --max-count=1 ok", "grep"),
+            ("make; cargo test | LC_ALL=C grep -q ok", "grep"),
+            ("cargo test | rg -q ok", "rg"),
+        ] {
+            assert_eq!(early_reader(command), Some(reader), "{command}");
+        }
+        for command in [
+            "cargo test | tail -20",
+            "cargo test | grep -v warning",
+            "cargo test | grep -c ok",
+            "cargo test || head -1 log",
+            "head -1 x | wc -l",
+            "cargo test 2>&1 | tee log",
+        ] {
+            assert_eq!(early_reader(command), None, "{command}");
         }
     }
 

@@ -471,3 +471,10 @@ trips. Every step is an event on the protocol stream.
 - **AC128** (review fix 378, amends AC124) The wrap-up request asks for the
   output limit the turns use at that point (raised after a reply cut off
   with nothing visible), not the configured one.
+- **AC129** (review fix 378, amends AC112) Where checks run with pipefail, a
+  check that pipes into a reader that may stop early (`head`, or `grep`,
+  `egrep`, `fgrep` or `rg` with `-q`, `--quiet`, `--silent`, `-m N` or
+  `--max-count`) gets a warning, given once per process when such a check
+  runs, that the command before it can die of SIGPIPE (exit 141) and fail the
+  check although it passed (`cargo test 2>&1 | head -50`), suggesting `tail`
+  or a file instead. The check itself runs as AC112 says.
