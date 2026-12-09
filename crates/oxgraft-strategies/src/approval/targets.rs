@@ -1969,6 +1969,10 @@ fn activates_virtualenv(operands: &[Word]) -> bool {
         && !path.contains(':')
         && (path.ends_with("/bin/activate") || path.ends_with("/Scripts/activate"))
         && path.split('/').all(|c| !c.is_empty() && c != "..")
+        // A virtualenv's own directory at the top of the workspace, not any
+        // `bin/activate` (review fix 472: `node_modules/x/bin/activate`).
+        && path.split('/').count() == 3
+        && matches!(path.split('/').next(), Some(".venv" | "venv" | "env" | ".env"))
 }
 
 /// Commands [`recall`] judges when an unknown command names them as a word.
@@ -4847,6 +4851,22 @@ mod tests {
         assert_not_rails(&[
             "case \"$1\" in a) X=1 Y=2 Z=3 W=4;; b) X=5 Y=6 Z=7 W=8;; esac; cargo build --features $X$Y$Z$W",
             "true && A= B= C= D= E= F= G= H= I= J=; cargo build $A$B$C$D$E$F$G$H$I$J",
+        ]);
+    }
+
+    // Review fix 472, SPEC-0006 AC227: only a virtualenv directory at the
+    // top of the workspace (`.venv`, `venv`, `env`, `.env`) is exempt.
+    #[test]
+    fn only_top_level_virtualenvs_are_activation_scripts() {
+        assert_rails(&[
+            "source node_modules/x/bin/activate && cd etc && rm hosts",
+            ". vendor/bin/activate; cd etc; rm hosts",
+            "source .venv/lib/bin/activate && cd etc && rm hosts",
+        ]);
+        assert_not_rails(&[
+            "source .venv/bin/activate && cd sub && rm -r build",
+            ". env/bin/activate && cd sub && rm -r build",
+            "source .env/Scripts/activate && cd sub && rm -r build",
         ]);
     }
 }

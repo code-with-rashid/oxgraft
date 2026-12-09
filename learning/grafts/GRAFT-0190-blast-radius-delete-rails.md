@@ -602,3 +602,12 @@ word) were free: 1.5 KB took 140 ms and 12 KB about a second in a release
 build. Each mix now costs the word's length and at most 4,096 are checked
 per command; past either the command is a rail (SPEC-0006 AC226). Test:
 `many_word_mixes_of_empty_values_are_judged_quickly`.
+
+## Review fix (iteration 472)
+
+446's exemption took any relative `…/bin/activate` as a virtualenv's, so
+`source node_modules/x/bin/activate`, a script a package ships, didn't
+make a later `cd` go anywhere. Only `.venv`, `venv`, `env` or `.env` at
+the top of the workspace, followed by `bin/activate` or
+`Scripts/activate`, is exempt now (SPEC-0006 AC227). Test:
+`only_top_level_virtualenvs_are_activation_scripts`.

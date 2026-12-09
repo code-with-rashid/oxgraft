@@ -1146,3 +1146,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   rail. A 12 KB line of 600 words, each of 1,024 mixes of empty or unknown
   values, is judged well under a second in a debug build (it took about a
   second in a release build).
+- **AC227** (review fix 472, amends AC216) The activate script exempt
+  from AC207 is only `DIR/bin/activate` or `DIR/Scripts/activate` where
+  `DIR` is `.venv`, `venv`, `env` or `.env` at the top of the workspace:
+  `source node_modules/x/bin/activate && cd etc && rm hosts` is a rail;
+  `source .venv/bin/activate && cd sub && rm -r build` is not.
