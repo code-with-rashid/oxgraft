@@ -424,7 +424,11 @@ each file it runs (the program when it is a path, such as
 `./scripts/lint.sh`; the script an interpreter runs, such as
 `sh "$OXGRAFT_WORKSPACE/hook.sh"` or `python3 tools/check.py`; a bare
 program wherever `PATH` could find it) that lies in the workspace, the
-temporary directory or a sandbox's writable path. If the agent (or anyone)
+temporary directory or a sandbox's writable path, or that a link in one of
+them leads to (`tools -> ../shared` in the workspace pins
+`./tools/lint.sh`). `trap`, `find -exec`, `function` bodies, `watch`,
+`flock`, `script -c`, `awk -f` and variables such as `BASH_ENV=./rc` and
+`LD_PRELOAD` are read too. If the agent (or anyone)
 changes, adds or removes that file later, the hook is not run: a `pre_tool`
 hook then blocks the call, and other hooks are skipped, each with a warning
 naming the file. Start Oxgraft again to run the new version. Only what the
@@ -433,10 +437,16 @@ command names is covered: what a program reads by itself (a `Makefile`,
 hooks to programs outside the workspace or use a sandboxed profile.
 
 When part of a command can't be read for sure (a `$(…)`, `$1`, a glob, a
-variable set by `read`), Oxgraft names the hook at start. If the workspace
+variable set by `read`, a script piped from `echo` or a here-document, a
+`<(…)`, `NODE_OPTIONS`), Oxgraft names the hook at start. If the workspace
 is untrusted or commands run in an OS sandbox, that hook is not run at all;
-write the path out, or use `$OXGRAFT_WORKSPACE`. In a trusted workspace
-without a sandbox it still runs.
+write the path out, or use `$OXGRAFT_WORKSPACE`. There, a program Oxgraft
+doesn't know that is given a workspace file (`uv run ./x.py`, `npx ./x.js`)
+is not run either, since it may run that file: call the interpreter
+(`python3 ./x.py`) instead. Formatters and linters given `.`, a directory
+or a glob (`cargo fmt`, `prettier --write .`, `ruff check src/`) still run.
+In a trusted workspace without a sandbox all of these still run (those
+that can't be read, with the warning).
 
 The check and the shell opening the file are two steps, so a sandboxed
 background command racing the hook could still swap the file in between.

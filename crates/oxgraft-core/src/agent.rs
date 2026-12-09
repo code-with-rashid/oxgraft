@@ -3664,6 +3664,22 @@ impl<'a> Agent<'a> {
         let Some((denied, grant)) = offer else { return first };
         let described = grant.describe();
         let offer_id = expansion_id(refused.len() + 1);
+        // SPEC-0005 AC133: hook files were pinned where the agent could write
+        // when the session started. A path made writable now (even for one
+        // command) that reaches a file a hook runs, unpinned, would let the
+        // agent rewrite what runs outside the sandbox: refused, not offered.
+        if let crate::sandbox_expansion::Grant::Write(dir) = &grant
+            && let Some((hook, file)) = self.config.hook_pins.unpinned_in(dir)
+        {
+            emit(&resolved_expansion(&offer_id, "deny", "policy", &described));
+            first.content.push_str(&format!(
+                "[note: the sandbox can't be expanded for `{denied}`: the hook `{hook}` runs {}, which Oxgraft did \
+                 not pin because the agent couldn't write it when the session started, and hooks run outside the \
+                 sandbox. Don't retry; tell the user what needs to run outside the sandbox.]\n",
+                file.display()
+            ));
+            return first;
+        }
         if !self.approver.is_person() {
             emit(&resolved_expansion(&offer_id, "deny", "policy", &described));
             first.content.push_str(&format!(

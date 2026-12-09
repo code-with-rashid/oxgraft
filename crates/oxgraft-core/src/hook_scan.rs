@@ -13,7 +13,12 @@
 //! or the command string of `sh -c`, read the same way). What can't be read
 //! for sure where the hook could run a file (a command substitution, a
 //! variable the command sets in a way that can't be followed, a glob, an
-//! unknown `cd`) is reported as unreadable instead of guessed.
+//! unknown `cd`, a script on stdin that is not a file, a process
+//! substitution) is reported as unreadable instead of guessed. `trap`, `find
+//! -exec`, `coproc` and `function` bodies are commands too; variables that
+//! make a program load a file (`BASH_ENV`, `LD_PRELOAD`, `NODE_OPTIONS`, …)
+//! are read as such; and the paths given to a program the scan doesn't know
+//! are kept apart, for strict hooks (SPEC-0005 AC128-AC132).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,6 +59,27 @@ pub struct HookFiles {
     pub files: Vec<PathBuf>,
     /// Why some file it could run can't be named.
     pub unreadable: Vec<String>,
+    /// Paths given to a program the scan doesn't know (`uv run ./x.py`,
+    /// `npx ./x.js`), with the program: it may run them. Where hooks are
+    /// strict, one the agent can write makes the hook unreadable
+    /// (SPEC-0005 AC132).
+    pub args: Vec<Given>,
+    /// Why a path given to such a program can't be named: unreadable only
+    /// where hooks are strict (AC132).
+    pub strict_unreadable: Vec<String>,
+}
+
+/// A path given to a program the scan doesn't know (SPEC-0005 AC132).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Given {
+    /// The path, as the program would open it.
+    pub path: PathBuf,
+    /// The program, as the command names it.
+    pub program: String,
+    /// The program's own file when the command names it by path (`./x.sh`),
+    /// from each place it may run: a pinned script decides what it does
+    /// with its arguments, as an interpreter's script does.
+    pub program_files: Vec<PathBuf>,
 }
 
 /// Variables Oxgraft sets for every hook that never name a file the
@@ -84,6 +110,7 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
             Some(p) => Search::Known(p.clone()),
         },
         depth: 0,
+        traps: Vec::new(),
     };
     s.run(command, Some(vec![env.start.to_path_buf()]));
     let mut out = s.out;
@@ -94,6 +121,13 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
         new
     });
     out.unreadable.dedup();
+    out.strict_unreadable.dedup();
+    let mut seen = Vec::new();
+    out.args.retain(|a| {
+        let new = !seen.contains(a);
+        seen.push(a.clone());
+        new
+    });
     out
 }
 
@@ -107,6 +141,11 @@ enum Part {
     Home,
     /// A command substitution: its text is a command too.
     Sub(String),
+    /// A process substitution, `<(…)` or `>(…)`: its text is a command too,
+    /// and its value a descriptor path that can't be pinned (AC129).
+    Proc(String),
+    /// `find -exec`'s `{}`: a file `find` finds (AC128).
+    Found,
     Unknown(String),
 }
 
@@ -448,6 +487,15 @@ fn lex(src: &str) -> Lexed {
                 }
                 i += 1;
             }
+            '<' | '>' if chars.get(i + 1) == Some(&'(') => {
+                // A process substitution: a word of its own (AC129).
+                let Some(end) = close_paren(&chars, i + 2) else {
+                    error = Some("an unclosed process substitution".into());
+                    break;
+                };
+                cur.get_or_insert_with(Word::default).parts.push(Part::Proc(chars[i + 2..end - 1].iter().collect()));
+                i = end;
+            }
             ';' | '&' | '|' | '<' | '>' | '(' | ')' => {
                 let fd = (c == '<' || c == '>')
                     && cur.as_ref().is_some_and(|w| {
@@ -456,6 +504,13 @@ fn lex(src: &str) -> Lexed {
                             && matches!(w.parts.as_slice(), [Part::Lit(s)] if s.chars().all(|c| c.is_ascii_digit()))
                     });
                 if fd {
+                    // `3< file`: another descriptor, not stdin (AC129).
+                    if c == '<'
+                        && let Some(Word { parts, .. }) = &cur
+                        && parts.first() != Some(&Part::Lit("0".into()))
+                    {
+                        toks.push(Tok::Op("fd"));
+                    }
                     cur = None;
                 } else {
                     end_word(&mut cur, &mut toks, &mut want_delim, &mut heredocs);
@@ -523,6 +578,8 @@ enum Stdin {
     File(Word),
     Text(Word),
     Here(String),
+    /// `<&N`: another descriptor, whatever it was opened on (AC129).
+    Dup,
 }
 
 #[derive(Debug, Default)]
@@ -692,6 +749,8 @@ struct Scanner<'a> {
     /// The `PATH` commands are looked up on.
     path: Search,
     depth: usize,
+    /// `trap` code set and not read yet, with where it was set (AC128).
+    traps: Vec<(String, Cwds)>,
 }
 
 /// Reserved words that may come before a command (`then ./x`).
@@ -759,7 +818,7 @@ const BUILTINS: &[&str] = &[
 
 /// Commands after which any variable may hold something the scan can't know.
 const TAINTS: &[&str] =
-    &["read", "mapfile", "readarray", "getopts", "eval", "source", ".", "set", "unset", "shift", "let", "trap"];
+    &["read", "mapfile", "readarray", "getopts", "eval", "source", ".", "set", "unset", "shift", "let"];
 
 /// A wrapper program: the options that take a value, those that take none,
 /// and how many plain words it takes before the command. An option not
@@ -769,7 +828,15 @@ struct Wrapper {
     value: &'static [&'static str],
     flags: &'static [&'static str],
     positional: usize,
+    /// Options whose value is shell code it runs (`flock -c`, `script -c`).
+    code: &'static [&'static str],
+    /// Options whose value is a file it loads or runs (`fakeroot -l`).
+    file: &'static [&'static str],
+    /// Options after which it runs no command (`chrt -p`, `taskset -p`).
+    stop: &'static [&'static str],
 }
+
+const W: Wrapper = Wrapper { names: NO, value: NO, flags: NO, positional: 0, code: NO, file: NO, stop: NO };
 
 const WRAPPERS: &[Wrapper] = &[
     Wrapper {
@@ -777,23 +844,32 @@ const WRAPPERS: &[Wrapper] = &[
         value: &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
         flags: &["-i", "--ignore-environment", "-0", "--null", "-v", "--debug"],
         positional: 0,
+        ..W
     },
-    Wrapper { names: &["exec"], value: &["-a"], flags: &["-c", "-l"], positional: 0 },
-    Wrapper { names: &["command", "builtin"], value: &[], flags: &["-p"], positional: 0 },
-    Wrapper { names: &["nohup", "chronic", "unbuffer"], value: &[], flags: &[], positional: 0 },
-    Wrapper { names: &["setsid"], value: &[], flags: &["-c", "--ctty", "-f", "--fork", "-w", "--wait"], positional: 0 },
-    Wrapper { names: &["nice"], value: &["-n", "--adjustment"], flags: &[], positional: 0 },
+    Wrapper { names: &["exec"], value: &["-a"], flags: &["-c", "-l"], positional: 0, ..W },
+    Wrapper { names: &["command", "builtin"], value: &[], flags: &["-p"], positional: 0, ..W },
+    Wrapper { names: &["nohup", "chronic", "unbuffer"], value: &[], flags: &[], positional: 0, ..W },
+    Wrapper {
+        names: &["setsid"],
+        value: &[],
+        flags: &["-c", "--ctty", "-f", "--fork", "-w", "--wait"],
+        positional: 0,
+        ..W
+    },
+    Wrapper { names: &["nice"], value: &["-n", "--adjustment"], flags: &[], positional: 0, ..W },
     Wrapper {
         names: &["time"],
         value: &["-f", "--format", "-o", "--output"],
         flags: &["-p", "--portability", "-v", "--verbose", "-a", "--append", "-q", "--quiet"],
         positional: 0,
+        ..W
     },
     Wrapper {
         names: &["timeout"],
         value: &["-s", "--signal", "-k", "--kill-after"],
         flags: &["--foreground", "--preserve-status", "-v", "--verbose"],
         positional: 1,
+        ..W
     },
     Wrapper {
         names: &["xargs"],
@@ -829,6 +905,7 @@ const WRAPPERS: &[Wrapper] = &[
             "--open-tty",
         ],
         positional: 0,
+        ..W
     },
     Wrapper {
         names: &["sudo", "doas"],
@@ -849,20 +926,415 @@ const WRAPPERS: &[Wrapper] = &[
             "-A",
         ],
         positional: 0,
+        ..W
     },
     Wrapper {
         names: &["stdbuf"],
         value: &["-i", "-o", "-e", "--input", "--output", "--error"],
         flags: &[],
         positional: 0,
+        ..W
     },
     Wrapper {
         names: &["ionice"],
         value: &["-c", "--class", "-n", "--classdata", "-p", "-P", "-u"],
         flags: &["-t", "--ignore"],
         positional: 0,
+        ..W
+    },
+    Wrapper {
+        names: &["flock"],
+        value: &["-w", "--timeout", "-E", "--conflict-exit-code"],
+        flags: &[
+            "-s",
+            "--shared",
+            "-x",
+            "-e",
+            "--exclusive",
+            "-u",
+            "--unlock",
+            "-n",
+            "--nb",
+            "--nonblock",
+            "-o",
+            "--close",
+            "-F",
+            "--no-fork",
+            "--verbose",
+            "--fcntl",
+        ],
+        positional: 1,
+        code: &["-c", "--command"],
+        ..W
+    },
+    Wrapper {
+        names: &["strace", "ltrace"],
+        value: &[
+            "-o",
+            "--output",
+            "-e",
+            "-s",
+            "--string-limit",
+            "-u",
+            "--user",
+            "-E",
+            "--env",
+            "-P",
+            "--trace-path",
+            "-I",
+            "-b",
+            "-X",
+            "-a",
+            "-S",
+            "-O",
+            "-U",
+            "-p",
+            "--attach",
+        ],
+        flags: &[
+            "-f",
+            "--follow-forks",
+            "-c",
+            "-C",
+            "-t",
+            "-T",
+            "-v",
+            "-V",
+            "-x",
+            "-y",
+            "-q",
+            "-r",
+            "-z",
+            "-Z",
+            "-k",
+            "-w",
+            "-d",
+            "-D",
+            "-n",
+            "-i",
+            "-h",
+            "-F",
+            "--seccomp-bpf",
+            "-l",
+        ],
+        ..W
+    },
+    Wrapper {
+        names: &["chrt"],
+        value: &["-T", "--sched-runtime", "-P", "--sched-period", "-D", "--sched-deadline"],
+        flags: &[
+            "-a",
+            "--all-tasks",
+            "-b",
+            "--batch",
+            "-d",
+            "--deadline",
+            "-f",
+            "--fifo",
+            "-i",
+            "--idle",
+            "-o",
+            "--other",
+            "-r",
+            "--rr",
+            "-R",
+            "--reset-on-fork",
+            "-v",
+            "--verbose",
+        ],
+        positional: 1,
+        stop: &["-p", "--pid", "-m", "--max"],
+        ..W
+    },
+    Wrapper {
+        names: &["taskset"],
+        flags: &["-a", "--all-tasks", "-c", "--cpu-list"],
+        positional: 1,
+        stop: &["-p", "--pid"],
+        ..W
+    },
+    Wrapper {
+        names: &["fakeroot"],
+        value: &["-s", "-i", "-b"],
+        flags: &["-u", "--unknown-is-real"],
+        file: &["-l", "--lib", "--faked"],
+        ..W
+    },
+    Wrapper { names: &["caffeinate"], value: &["-t", "-w"], flags: &["-d", "-i", "-m", "-s", "-u"], ..W },
+    Wrapper {
+        names: &["arch"],
+        value: &["-e", "-d"],
+        flags: &["-x86_64", "-arm64", "-arm64e", "-i386", "-32", "-64", "-c"],
+        ..W
+    },
+    Wrapper {
+        names: &["script"],
+        value: &[
+            "-T",
+            "--log-timing",
+            "-I",
+            "--log-in",
+            "-O",
+            "--log-out",
+            "-B",
+            "--log-io",
+            "-E",
+            "--echo",
+            "-m",
+            "--logging-format",
+            "-o",
+            "--output-limit",
+            "-F",
+        ],
+        flags: &[
+            "-a", "--append", "-e", "--return", "-f", "--flush", "-q", "--quiet", "--force", "-k", "-d", "-p", "-r",
+        ],
+        positional: 1,
+        code: &["-c", "--command"],
+        ..W
+    },
+    Wrapper { names: &["busybox"], ..W },
+    Wrapper {
+        names: &["watch"],
+        value: &["-n", "--interval", "-q", "--equexit"],
+        flags: &[
+            "-b",
+            "--beep",
+            "-c",
+            "--color",
+            "-C",
+            "--no-color",
+            "-d",
+            "--differences",
+            "-e",
+            "--errexit",
+            "-g",
+            "--chgexit",
+            "-p",
+            "--precise",
+            "-t",
+            "--no-title",
+            "-w",
+            "--no-wrap",
+            "-x",
+            "--exec",
+            "-r",
+            "--no-rerun",
+        ],
+        ..W
+    },
+    Wrapper {
+        names: &["systemd-run"],
+        value: &[
+            "-u",
+            "--unit",
+            "-p",
+            "--property",
+            "-E",
+            "--setenv",
+            "--description",
+            "--slice",
+            "-M",
+            "--machine",
+            "--uid",
+            "--gid",
+            "--nice",
+            "-H",
+            "--host",
+            "--service-type",
+            "--working-directory",
+            "--on-active",
+            "--on-boot",
+            "--on-startup",
+            "--on-unit-active",
+            "--on-unit-inactive",
+            "--on-calendar",
+            "--timer-property",
+        ],
+        flags: &[
+            "--user",
+            "--system",
+            "--scope",
+            "-t",
+            "--pty",
+            "-P",
+            "--pipe",
+            "-q",
+            "--quiet",
+            "--wait",
+            "-G",
+            "--collect",
+            "-d",
+            "--same-dir",
+            "--no-block",
+            "--no-ask-password",
+            "-r",
+            "--remain-after-exit",
+            "--send-sighup",
+        ],
+        stop: &["-S", "--shell"],
+        ..W
     },
 ];
+
+/// Programs whose arguments are data: files they read, write or format,
+/// never a script or a program they run (AC132). A formatter or linter may
+/// still load a configuration file by itself; AC113 leaves that uncovered.
+const DATA: &[&str] = &[
+    // Files and text.
+    "cat",
+    "tac",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ag",
+    "ls",
+    "tree",
+    "mkdir",
+    "rmdir",
+    "touch",
+    "rm",
+    "cp",
+    "mv",
+    "ln",
+    "chmod",
+    "chown",
+    "tee",
+    "sort",
+    "uniq",
+    "diff",
+    "cmp",
+    "comm",
+    "cut",
+    "paste",
+    "tr",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "date",
+    "sleep",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "shasum",
+    "base64",
+    "xxd",
+    "od",
+    "hexdump",
+    "gzip",
+    "gunzip",
+    "zip",
+    "unzip",
+    "git",
+    // Formatters and linters.
+    "rustfmt",
+    "gofmt",
+    "goimports",
+    "prettier",
+    "biome",
+    "dprint",
+    "black",
+    "isort",
+    "ruff",
+    "flake8",
+    "pylint",
+    "mypy",
+    "pyright",
+    "shfmt",
+    "shellcheck",
+    "clang-format",
+    "taplo",
+    "stylua",
+    "eslint",
+    "markdownlint",
+    "markdownlint-cli2",
+    "yamllint",
+    "hadolint",
+    "tsc",
+    "rubocop",
+    "swiftformat",
+    "ktlint",
+    "buf",
+    "actionlint",
+    "typos",
+    "codespell",
+    "cspell",
+    "vale",
+];
+
+/// Extensions of scripts and libraries a program may run or load: a bare
+/// word with one counts as a path (AC132).
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "ksh", "py", "pyw", "js", "mjs", "cjs", "ts", "mts", "cts", "tsx", "jsx", "rb", "pl",
+    "pm", "php", "lua", "awk", "sed", "tcl", "r", "ps1", "psm1", "bat", "cmd", "exe", "so", "dylib", "dll", "jar",
+];
+
+/// Variables whose value names a file a program loads (AC130): pinned.
+const LOAD_FILE_VARS: &[&str] =
+    &["BASH_ENV", "ENV", "PYTHONSTARTUP", "LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES"];
+
+/// Variables that make a program load code from places or options the scan
+/// can't name (AC130): unreadable unless empty.
+const LOAD_OTHER_VARS: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "PROMPT_COMMAND",
+    "ZDOTDIR",
+    "GCONV_PATH",
+];
+
+/// Whether `t`, given to a program the scan doesn't know, names a path it
+/// may run (AC132): a word with a path separator or a leading `./`, `../`
+/// or `.name`, a bare name with a script's extension, or one naming a file
+/// where the command runs. A bare `.`, a Go-style `./...` pattern, a URL
+/// and a scoped package name (`@org/pkg`) are data.
+fn path_like(t: &str, cwds: &Cwds) -> bool {
+    if t.is_empty() || t.contains("://") || t.starts_with('@') {
+        return false;
+    }
+    if matches!(t, "." | ".." | "./" | "../" | "...") || t.ends_with("/...") {
+        return false;
+    }
+    let sep = if cfg!(windows) { &['/', '\\'][..] } else { &['/'][..] };
+    if t.contains(sep) || t.strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_alphabetic() || c == '.')) {
+        return true;
+    }
+    if t.rsplit_once('.').is_some_and(|(_, ext)| SCRIPT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())) {
+        return true;
+    }
+    cwds.as_ref().is_some_and(|dirs| dirs.iter().any(|d| d.join(t).is_file()))
+}
+
+/// The file a program named by path is, from each of `cwds`.
+fn files_of(program: &str, cwds: &Cwds) -> Vec<PathBuf> {
+    match place(program, cfg!(windows)) {
+        Place::Absolute(p) => vec![p],
+        Place::Relative => cwds.iter().flatten().map(|d| d.join(program)).collect(),
+        Place::Unknown(_) => Vec::new(),
+    }
+}
 
 /// An interpreter kind, with how its options are read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1127,6 +1599,9 @@ impl<'a> Scanner<'a> {
         // `case` statements open, and whether a pattern (up to its `)`) is next.
         let mut cases = 0usize;
         let mut in_pattern = false;
+        // The next redirection is for a descriptor other than stdin.
+        let mut other_fd = false;
+        let traps = self.traps.len();
         let toks = &lexed.toks;
         let mut i = 0;
         while i <= toks.len() {
@@ -1176,22 +1651,26 @@ impl<'a> Scanner<'a> {
                         cmd.words.push(w.clone());
                     }
                 }
+                Some(Tok::Op("fd")) => other_fd = true,
                 Some(Tok::Op(
                     op @ ("<" | "<>" | ">" | ">>" | ">|" | "&>" | "&>>" | "<&" | ">&" | "<<" | "<<-" | "<<<"),
                 )) => {
                     if let Some(Tok::Word(target)) = toks.get(i + 1) {
                         self.subs(target, &cwds);
                         match *op {
+                            _ if other_fd => {}
                             "<" | "<>" => cmd.stdin = Some(Stdin::File(target.clone())),
                             "<<<" => cmd.stdin = Some(Stdin::Text(target.clone())),
                             "<<" | "<<-" => {
                                 let body = lexed.bodies.get(&(i + 1)).cloned().unwrap_or_default();
                                 cmd.stdin = Some(Stdin::Here(body));
                             }
+                            "<&" if !target.is("0") && !target.is("-") => cmd.stdin = Some(Stdin::Dup),
                             _ => {}
                         }
                         i += 1;
                     }
+                    other_fd = false;
                 }
                 _ => {
                     let sep = match tok {
@@ -1251,14 +1730,21 @@ impl<'a> Scanner<'a> {
             }
             i += 1;
         }
+        let end = union(&cwds, &pending);
+        // `trap` code runs when this shell ends (or on a signal): from where
+        // it was set or where the shell may be then (AC128).
+        let set: Vec<(String, Cwds)> = self.traps.drain(traps..).collect();
+        for (code, at) in set {
+            self.run(&code, union(&end, &at));
+        }
         self.depth -= 1;
-        union(&cwds, &pending)
+        end
     }
 
     /// Read the command substitutions in `w`: they are commands too.
     fn subs(&mut self, w: &Word, cwds: &Cwds) {
         for p in &w.parts {
-            if let Part::Sub(text) = p {
+            if let Part::Sub(text) | Part::Proc(text) = p {
                 let text = text.clone();
                 let saved = self.save(cwds, &None);
                 self.run(&text, cwds.clone());
@@ -1322,6 +1808,8 @@ impl<'a> Scanner<'a> {
                     _ => return Val::Unknown("`~`".into()),
                 },
                 Part::Sub(_) => return Val::Unknown("a command substitution".into()),
+                Part::Proc(_) => return Val::Unknown("a process substitution `<(…)`".into()),
+                Part::Found => return Val::Unknown("a file `find` finds".into()),
                 Part::Unknown(why) => return Val::Unknown(why.clone()),
             }
         }
@@ -1423,7 +1911,17 @@ impl<'a> Scanner<'a> {
                 return None;
             }
             if w.is("function") {
-                return None;
+                // `function NAME { …; }`: the body is a command (AC128).
+                k = (k + 2).min(words.len());
+                continue;
+            }
+            if w.is("coproc") {
+                // `coproc CMD`, or `coproc NAME { …; }` (AC128).
+                k += 1;
+                if words.get(k + 1).is_some_and(|n| n.is("{")) {
+                    k += 1;
+                }
+                continue;
             }
             break;
         }
@@ -1431,6 +1929,7 @@ impl<'a> Scanner<'a> {
         let mut local_path = None;
         let start = k;
         while k < words.len() && words[k].assign.is_some() {
+            self.loads(&words[k], cwds);
             k += 1;
         }
         if k == words.len() {
@@ -1462,6 +1961,15 @@ impl<'a> Scanner<'a> {
             }
             k += 1;
             let mut positional = wrapper.positional;
+            // `systemd-run` starts its command in `/` or `~` unless told
+            // otherwise (`-d`, `--working-directory`).
+            if name == "systemd-run" {
+                here = None;
+            }
+            let takes_value =
+                |o: &str| wrapper.value.contains(&o) || wrapper.code.contains(&o) || wrapper.file.contains(&o);
+            let is_flag = |o: &str| wrapper.flags.contains(&o) || wrapper.stop.contains(&o);
+            let mut exec = false;
             while let Some(w) = words.get(k) {
                 let text = match self.value(w, cwds) {
                     Val::Known(t) => t,
@@ -1481,6 +1989,7 @@ impl<'a> Scanner<'a> {
                     return None;
                 }
                 if name == "env" && w.assign.is_some() {
+                    self.loads(w, cwds);
                     if w.assign.as_deref() == Some("PATH") {
                         local_path = Some(Search::from(self.assigned(w, cwds)));
                     }
@@ -1494,12 +2003,21 @@ impl<'a> Scanner<'a> {
                 if text.starts_with('-') && text.len() > 1 {
                     // (option, its value: `None` when it takes none).
                     let mut taken: Option<(String, Option<Val>)> = None;
-                    if let Some(long) = text.strip_prefix("--") {
+                    if is_flag(&text) {
+                        // A whole word first: `arch -x86_64`.
+                        taken = Some((text.clone(), None));
+                    } else if takes_value(&text) {
+                        k += 1;
+                        taken = Some((
+                            text.clone(),
+                            Some(words.get(k).map_or(Val::Known(String::new()), |w| self.value(w, cwds))),
+                        ));
+                    } else if let Some(long) = text.strip_prefix("--") {
                         let (o, attached) = match long.split_once('=') {
                             Some((o, v)) => (format!("--{o}"), Some(v.to_string())),
                             None => (text.clone(), None),
                         };
-                        if wrapper.value.contains(&o.as_str()) {
+                        if takes_value(&o) {
                             let v = match attached {
                                 Some(a) => Val::Known(a),
                                 None => {
@@ -1508,14 +2026,14 @@ impl<'a> Scanner<'a> {
                                 }
                             };
                             taken = Some((o, Some(v)));
-                        } else if wrapper.flags.contains(&o.as_str()) {
+                        } else if is_flag(&o) {
                             taken = Some((o, None));
                         }
                     } else {
                         let letters: Vec<char> = text[1..].chars().collect();
                         for (n, l) in letters.iter().enumerate() {
                             let o = format!("-{l}");
-                            if wrapper.value.contains(&o.as_str()) {
+                            if takes_value(&o) {
                                 let rest: String = letters[n + 1..].iter().collect();
                                 let v = if rest.is_empty() {
                                     k += 1;
@@ -1526,7 +2044,10 @@ impl<'a> Scanner<'a> {
                                 taken = Some((o, Some(v)));
                                 break;
                             }
-                            if wrapper.flags.contains(&o.as_str()) || (name == "nice" && l.is_ascii_digit()) {
+                            if is_flag(&o) || (name == "nice" && l.is_ascii_digit()) {
+                                if wrapper.stop.contains(&o.as_str()) {
+                                    return None;
+                                }
                                 taken = Some((o, None));
                                 continue;
                             }
@@ -1548,6 +2069,33 @@ impl<'a> Scanner<'a> {
                             here = self.cd_target(value.as_ref(), &here);
                         }
                     }
+                    if wrapper.stop.contains(&opt.as_str()) {
+                        return None;
+                    }
+                    if wrapper.code.contains(&opt.as_str()) {
+                        // `flock F -c CMD`, `script -c CMD`: the command is shell code.
+                        match value {
+                            Some(Val::Known(code)) => {
+                                self.run(&code, here.clone());
+                            }
+                            Some(Val::Unknown(why)) => {
+                                self.unreadable(format!("`{name} {opt}` runs text that can't be read: {why}"))
+                            }
+                            _ => {}
+                        }
+                        return None;
+                    }
+                    if wrapper.file.contains(&opt.as_str())
+                        && let Some(v) = &value
+                    {
+                        self.file(v, &here, &format!("a file `{name}` loads"));
+                    }
+                    match (name.as_str(), opt.as_str()) {
+                        ("systemd-run", "-d" | "--same-dir") => here = cwds.clone(),
+                        ("systemd-run", "--working-directory") => here = self.cd_target(value.as_ref(), cwds),
+                        ("watch", "-x" | "--exec") => exec = true,
+                        _ => {}
+                    }
                     k += 1;
                     continue;
                 }
@@ -1560,6 +2108,25 @@ impl<'a> Scanner<'a> {
             }
             if name == "xargs" {
                 from_input = true;
+            }
+            if name == "watch" && !exec {
+                // `watch CMD…` hands its words, joined, to `sh -c`.
+                let mut code = String::new();
+                for w in &words[k..] {
+                    match self.value(w, &here) {
+                        Val::Known(t) => {
+                            code.push_str(&t);
+                            code.push(' ');
+                        }
+                        Val::Opaque => {}
+                        Val::Unknown(why) => {
+                            self.unreadable(format!("`watch` runs text that can't be read: {why}"));
+                            return None;
+                        }
+                    }
+                }
+                self.run(&code, here);
+                return None;
             }
         }
         let prog = words.get(k)?;
@@ -1605,6 +2172,7 @@ impl<'a> Scanner<'a> {
         } else if matches!(text.as_str(), "export" | "readonly" | "local" | "declare" | "typeset") {
             for w in args {
                 if let Some(name) = &w.assign {
+                    self.loads(w, &here);
                     let v = self.assigned(w, &here);
                     if name == "PATH" {
                         self.path = Search::from(v.clone());
@@ -1622,7 +2190,26 @@ impl<'a> Scanner<'a> {
         if TAINTS.contains(&text.as_str()) {
             self.tainted = true;
         }
-        let kind = kind?;
+        let name = file_name(&text);
+        if text == "trap" {
+            self.trap(args, &here);
+            return None;
+        }
+        if name == "find" {
+            self.find(args, &here);
+            return None;
+        }
+        if matches!(name.as_str(), "awk" | "gawk" | "mawk" | "nawk" | "sed" | "gsed" | "jq") {
+            self.script_options(&name, args, &here);
+            return None;
+        }
+        let Some(kind) = kind else {
+            if !BUILTINS.contains(&text.as_str()) && !DATA.contains(&name.as_str()) {
+                let program = if text.contains(sep) { files_of(&text, &here) } else { Vec::new() };
+                self.unknown_args(&text, &program, args, &cmd.stdin, &here);
+            }
+            return None;
+        };
         self.interpreter(kind, args, &cmd.stdin, &here, local_path, from_input, before);
         if kind == Kind::Source {
             self.tainted = true;
@@ -1687,6 +2274,228 @@ impl<'a> Scanner<'a> {
             }
         }
         Some(out)
+    }
+
+    /// A script piped into an interpreter (`cat ./x.sh | sh`): the files the
+    /// `cat` right before it names, recorded present or absent (AC113,
+    /// AC127). Any other command's output (`echo`, `printf`, `git show`, a
+    /// here-document through `cat`) is a script that can't be pinned
+    /// (AC129).
+    fn piped(&mut self, before: &[Vec<Word>], cwds: &Cwds) {
+        let Some(words) = before.last() else { return };
+        let program = words.first().map(|w| self.value(w, cwds));
+        let Some(Val::Known(program)) = program else {
+            self.unreadable("the script piped into it comes from a program that can't be read".into());
+            return;
+        };
+        if file_name(&program) != "cat" {
+            self.unreadable(format!(
+                "its script is the output of `{program}`, which can't be pinned; name the file (`sh ./x.sh`)"
+            ));
+            return;
+        }
+        let mut named = false;
+        for w in words.iter().skip(1) {
+            match self.value(w, cwds) {
+                Val::Known(t) if t == "-" => {
+                    self.unreadable("the script piped into it is `cat`'s own input".into());
+                    return;
+                }
+                Val::Known(t) if t.starts_with('-') && t.len() > 1 => {}
+                v => {
+                    named = true;
+                    self.file(&v, cwds, "a file piped into it");
+                }
+            }
+        }
+        if !named {
+            self.unreadable("the script piped into it is `cat`'s own input (a here-document or a pipe)".into());
+        }
+    }
+
+    /// An assignment `w` to a variable that makes a program load a file:
+    /// its files are recorded, or it is unreadable (AC130).
+    fn loads(&mut self, w: &Word, cwds: &Cwds) {
+        let Some(name) = w.assign.clone() else { return };
+        let file = LOAD_FILE_VARS.contains(&name.as_str());
+        if !file && !LOAD_OTHER_VARS.contains(&name.as_str()) {
+            return;
+        }
+        let bare = Word { assign: None, glob: false, ..w.clone() };
+        match self.value(&bare, cwds) {
+            Val::Known(v) if v.trim().is_empty() => {}
+            Val::Known(v) if file => {
+                // A list for the loader's variables; one path for the others.
+                let list = matches!(name.as_str(), "LD_PRELOAD" | "LD_AUDIT" | "DYLD_INSERT_LIBRARIES");
+                let parts: Vec<String> = if !list {
+                    vec![v]
+                } else if cfg!(windows) {
+                    v.split_whitespace().map(str::to_string).collect()
+                } else {
+                    v.split([':', ' ', '\t']).filter(|p| !p.is_empty()).map(str::to_string).collect()
+                };
+                for p in parts {
+                    self.file(&Val::Known(p), cwds, &format!("a file `{name}` loads"));
+                }
+            }
+            Val::Known(v) => {
+                self.unreadable(format!("`{name}={v}` makes a program load code from places Oxgraft can't name"))
+            }
+            Val::Opaque => {}
+            Val::Unknown(why) => {
+                self.unreadable(format!("`{name}`, which makes a program load code, can't be read: {why}"))
+            }
+        }
+    }
+
+    /// `trap CODE SIGNAL…`: the code runs later, as a command (AC128).
+    fn trap(&mut self, args: &[Word], cwds: &Cwds) {
+        let mut rest = args.iter();
+        let mut first = rest.next();
+        if first.is_some_and(|w| w.is("--")) {
+            first = rest.next();
+        }
+        let Some(w) = first else { return };
+        match self.value(w, cwds) {
+            // `-p`, `-l`, `-` (reset), or a signal number (reset them all).
+            Val::Known(t) if t.starts_with('-') || t.is_empty() || t.chars().all(|c| c.is_ascii_digit()) => {}
+            Val::Known(code) => self.traps.push((code, cwds.clone())),
+            Val::Opaque => {}
+            Val::Unknown(why) => self.unreadable(format!("`trap` runs text that can't be read: {why}")),
+        }
+    }
+
+    /// `find … -exec CMD … ;` (`-execdir`, `-ok`, `-okdir`): each CMD is a
+    /// command, with `{}` a file `find` finds; `-execdir` runs it in that
+    /// file's directory (AC128).
+    fn find(&mut self, args: &[Word], cwds: &Cwds) {
+        let mut i = 0;
+        while i < args.len() {
+            let Val::Known(t) = self.value(&args[i], cwds) else {
+                i += 1;
+                continue;
+            };
+            if !matches!(t.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                i += 1;
+                continue;
+            }
+            let mut words: Vec<Word> = Vec::new();
+            let mut j = i + 1;
+            while let Some(w) = args.get(j) {
+                let last_found = words.last().is_some_and(|l: &Word| l.parts == [Part::Found]);
+                if w.literal() == ";" || (w.literal() == "+" && last_found) {
+                    break;
+                }
+                words.push(if w.literal().contains("{}") {
+                    Word { parts: vec![Part::Found], ..Word::default() }
+                } else {
+                    w.clone()
+                });
+                j += 1;
+            }
+            let here = if t.ends_with("dir") { None } else { cwds.clone() };
+            self.command(Cmd { words, stdin: None }, &here, &[]);
+            i = j + 1;
+        }
+    }
+
+    /// `awk`, `sed` and `jq`: the program text is inline, but `-f FILE` runs
+    /// a file, and a library directory (`jq -L`, `gawk -l`) can't be named
+    /// (AC131). Other words are data.
+    fn script_options(&mut self, name: &str, args: &[Word], cwds: &Cwds) {
+        let awk = name.ends_with("awk");
+        let files: &[&str] = if awk {
+            &["-f", "--file", "-i", "--include", "-E", "--exec"]
+        } else if name == "jq" {
+            &["-f", "--from-file"]
+        } else {
+            &["-f", "--file"]
+        };
+        let dirs: &[&str] = if awk {
+            &["-l", "--load"]
+        } else if name == "jq" {
+            &["-L", "--library-path"]
+        } else {
+            NO
+        };
+        for (i, w) in args.iter().enumerate() {
+            let Val::Known(t) = self.value(w, cwds) else { continue };
+            if t == "--" {
+                break;
+            }
+            let (opt, attached) = match t.split_once('=') {
+                Some((o, v)) if t.starts_with("--") => (o.to_string(), Some(v.to_string())),
+                _ if !t.starts_with("--") && t.len() > 2 && t.starts_with('-') && t.is_char_boundary(2) => {
+                    (t[..2].to_string(), Some(t[2..].to_string()))
+                }
+                _ => (t.clone(), None),
+            };
+            if dirs.contains(&opt.as_str()) {
+                self.unreadable(format!("`{name} {opt}` loads code from a directory Oxgraft can't pin"));
+            } else if files.contains(&opt.as_str()) {
+                let v = match attached {
+                    Some(a) => Val::Known(a),
+                    None => args.get(i + 1).map_or(Val::Known(String::new()), |w| self.value(w, cwds)),
+                };
+                self.file(&v, cwds, &format!("the script `{name}` runs"));
+            }
+        }
+    }
+
+    /// The words given to a program the scan doesn't know: a path among them
+    /// is kept apart for strict hooks; a known interpreter among them runs as
+    /// one (`uv run python x.py`); a known data program ends them (`npx
+    /// prettier …`); `find`'s `{}` is unreadable (AC128, AC132).
+    fn unknown_args(&mut self, program: &str, files: &[PathBuf], args: &[Word], stdin: &Option<Stdin>, cwds: &Cwds) {
+        let sep = if cfg!(windows) { &['/', '\\'][..] } else { &['/'][..] };
+        for (i, w) in args.iter().enumerate() {
+            if w.parts.contains(&Part::Found) {
+                self.unreadable(format!(
+                    "`{program}` is given a file `find` finds, and Oxgraft doesn't know whether it runs it"
+                ));
+                return;
+            }
+            let bare = Word { assign: None, glob: if w.assign.is_some() { false } else { w.glob }, ..w.clone() };
+            let Val::Known(text) = self.value(&bare, cwds) else { continue };
+            let mut t = text.as_str();
+            if t.starts_with('-') {
+                match t.split_once('=') {
+                    Some((_, v)) => t = v,
+                    None => continue,
+                }
+            }
+            if w.assign.is_none() && !t.contains(sep) {
+                if interpreter(t).is_some_and(|k| k != Kind::Source) {
+                    self.command(Cmd { words: args[i..].to_vec(), stdin: stdin.clone() }, cwds, &[]);
+                    return;
+                }
+                if DATA.contains(&file_name(t).as_str()) {
+                    return;
+                }
+            }
+            if !path_like(t, cwds) {
+                continue;
+            }
+            let given = |path: PathBuf| Given { path, program: program.to_string(), program_files: files.to_vec() };
+            match place(t, cfg!(windows)) {
+                Place::Absolute(p) => self.out.args.push(given(p)),
+                Place::Relative => match cwds {
+                    Some(dirs) => {
+                        for d in dirs {
+                            self.out.args.push(given(d.join(t)));
+                        }
+                    }
+                    None => self
+                        .out
+                        .strict_unreadable
+                        .push(format!("`{program}` is given `{t}`, relative to a directory that can't be read")),
+                },
+                Place::Unknown(why) => self
+                    .out
+                    .strict_unreadable
+                    .push(format!("`{program}` is given `{t}`, which can't be located: {why}")),
+            }
+        }
     }
 
     /// Read an interpreter's options: what it runs.
@@ -1867,7 +2676,19 @@ impl<'a> Scanner<'a> {
             }
             i += 1;
         }
-        let script = script.unwrap_or(if code_next { Script::Code } else { Script::Stdin });
+        let mut script = script.unwrap_or(if code_next { Script::Code } else { Script::Stdin });
+        // A script named by a descriptor path: stdin's is stdin; another
+        // descriptor can't be named (AC129).
+        if let Script::File(at) = script
+            && let Val::Known(t) = self.value(&args[at], &here)
+        {
+            if matches!(t.as_str(), "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") && kind != Kind::Source {
+                script = Script::Stdin;
+            } else if t.starts_with("/dev/fd/") || t.starts_with("/proc/") || t == "/dev/stdin" {
+                self.unreadable(format!("the script `{t}` is a descriptor, which can't be pinned"));
+                return;
+            }
+        }
         match script {
             Script::File(at) => {
                 let val = self.value(&args[at], &here);
@@ -1933,28 +2754,11 @@ impl<'a> Scanner<'a> {
                         let body = body.clone();
                         self.run(&body, here);
                     }
-                    Some(_) => {}
-                    None if !before.is_empty() => {
-                        // `cat ./x.sh | sh`: the files the commands before it name.
-                        for words in before {
-                            for w in words.iter().skip(1) {
-                                match self.value(w, &here) {
-                                    Val::Known(t) if t.starts_with('-') => {}
-                                    Val::Known(t) => {
-                                        let v = Val::Known(t);
-                                        let before = self.out.files.len();
-                                        self.file(&v, &here, "a file piped into it");
-                                        let added: Vec<PathBuf> = self.out.files.drain(before..).collect();
-                                        self.out.files.extend(added.into_iter().filter(|p| p.is_file()));
-                                    }
-                                    Val::Opaque => {}
-                                    Val::Unknown(why) => {
-                                        self.unreadable(format!("the script piped into it can't be read: {why}"))
-                                    }
-                                }
-                            }
-                        }
+                    Some(Stdin::Dup) => {
+                        self.unreadable("its script comes from another file descriptor (`<&N`)".into());
                     }
+                    Some(_) => {}
+                    None if !before.is_empty() => self.piped(before, &here),
                     None => {}
                 }
             }
@@ -2227,6 +3031,194 @@ mod tests {
         }
     }
 
+    /// The paths given to programs the scan doesn't know, `/`-separated,
+    /// without `ROOT`; and why some can't be named.
+    fn args(command: &str) -> (Vec<String>, Vec<String>) {
+        let out = scan_in(command, None);
+        assert!(out.unreadable.is_empty(), "{command}: {:?}", out.unreadable);
+        let args = out
+            .args
+            .iter()
+            .map(|g| {
+                let p = &g.path;
+                let p = p.to_string_lossy().replace('\\', "/");
+                p.strip_prefix(ROOT).unwrap_or(&p).to_string()
+            })
+            .collect();
+        (args, out.strict_unreadable)
+    }
+
+    // SPEC-0005 AC127 (review-regress5, iteration 742): a script piped in
+    // that is absent is recorded too, so it is pinned as absent.
+    #[test]
+    fn absent_piped_scripts_are_recorded() {
+        assert_eq!(files("cat ./absent-oxgraft.sh | sh"), ["/s/./absent-oxgraft.sh"]);
+        assert_eq!(files("cat a.sh b.sh | bash -s"), ["/s/a.sh", "/s/b.sh"]);
+    }
+
+    // SPEC-0005 AC128 (iteration 742): `trap`, `find -exec`, `coproc` and
+    // `function` bodies are commands.
+    #[test]
+    fn trap_find_coproc_and_function_bodies_are_commands() {
+        assert_eq!(files("trap ./x EXIT; true"), ["/s/./x"]);
+        assert_eq!(files("trap 'sh ./x' EXIT INT"), ["/s/./x"]);
+        assert_eq!(files("trap -- 'rm -f t' EXIT; ./y"), ["/s/./y"]);
+        assert!(files("trap - EXIT").is_empty() && files("trap -p").is_empty() && files("trap 1 2").is_empty());
+        // A trap runs when the shell ends: where it may be then counts too.
+        assert_eq!(files("trap ./x EXIT; cd sub"), ["/s/sub/./x", "/s/./x"]);
+        assert_eq!(files(r"find . -name '*.rs' -exec ./fmt.sh \;"), ["/s/./fmt.sh"]);
+        assert_eq!(files(r"find . -exec rustfmt {} +"), Vec::<String>::new());
+        assert_eq!(files(r#"find src -type f -execdir "$OXGRAFT_WORKSPACE/x" \; -print"#), ["/w/x"]);
+        assert_eq!(files(r#"find . -exec sh -c 'prettier --write "$1"' _ {} \;"#), Vec::<String>::new());
+        assert_eq!(files("coproc ./x"), ["/s/./x"]);
+        assert_eq!(files("coproc fmt { ./x; }"), ["/s/./x"]);
+        assert_eq!(files("function f { ./x.sh; }; f"), ["/s/./x.sh"]);
+        assert_eq!(files("function f() { ./x.sh; }; f"), ["/s/./x.sh"]);
+        assert_eq!(files("f() { ./x.sh; }; f"), ["/s/./x.sh"]);
+        for command in [
+            r"find . -name x -exec sh {} \;",
+            r"find . -exec {} \;",
+            r"find . -exec ./run-all {} +",
+            r"find . -ok bash {} \;",
+            "trap \"$1\" EXIT",
+            "trap \"$(cat t)\" EXIT",
+        ] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+    }
+
+    // SPEC-0005 AC129 (iteration 742): a script on stdin that is not a file
+    // (a pipe from anything but `cat FILE`, a here-document or text piped
+    // through `cat`, another descriptor) and a process substitution used as
+    // a script are unreadable; `/dev/stdin` is stdin.
+    #[test]
+    fn stdin_that_is_not_a_file_is_unreadable() {
+        for command in [
+            "cat <<EOF | sh\n./x\nEOF\n",
+            "echo ./x | sh",
+            "printf './x' | sh",
+            "printf './x' | python3",
+            "git show HEAD:x.sh | bash",
+            "curl -fsS https://example.com/x | sh",
+            "cat x.sh | tee log | sh",
+            "bash <(cat ./x)",
+            "source <(cat ./x)",
+            ". <(./gen)",
+            "exec 3< ./x; sh <&3",
+            "sh <&3",
+            "sh /dev/fd/3",
+            "sh /proc/self/fd/3",
+        ] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+        // The command inside a process substitution is a command too.
+        assert!(scan_in("diff <(./gen a) b.txt", None).files.iter().any(|f| f.ends_with("gen")));
+        assert!(files("diff <(sort a) <(sort b)").is_empty(), "process substitutions as data");
+        assert_eq!(files("sh /dev/stdin < ./x"), ["/s/./x"]);
+        assert_eq!(files("bash /dev/fd/0 < ./x"), ["/s/./x"]);
+        // A descriptor other than 0 opened on a file is not stdin.
+        assert!(files("sh 3< ./x").is_empty());
+        assert_eq!(files("sh 0< ./x"), ["/s/./x"]);
+    }
+
+    // SPEC-0005 AC130 (iteration 742): variables that make a program load a
+    // file: pinned when the value names files, unreadable when it can't.
+    #[test]
+    fn variables_that_load_files() {
+        assert_eq!(files("BASH_ENV=./rc bash -c true"), ["/s/./rc"]);
+        assert_eq!(files("ENV=./rc sh -i"), ["/s/./rc"]);
+        assert_eq!(files("LD_PRELOAD=./x.so true"), ["/s/./x.so"]);
+        assert_eq!(files("LD_PRELOAD='./a.so ./b.so' true"), ["/s/./a.so", "/s/./b.so"]);
+        assert_eq!(files("export PYTHONSTARTUP=./s.py; python3"), ["/s/./s.py"]);
+        assert_eq!(files("env DYLD_INSERT_LIBRARIES=./x.dylib ls"), ["/s/./x.dylib"]);
+        for command in [
+            "NODE_OPTIONS='--require ./x.js' node -e 1",
+            "PERL5OPT=-Mx perl -e 1",
+            "RUBYOPT=-r./x ruby -e 1",
+            "PYTHONPATH=. python3 -c 'import x'",
+            "export LD_LIBRARY_PATH=./lib; true",
+            "env PROMPT_COMMAND=./x bash -i",
+            "BASH_ENV=\"$1\" bash -c true",
+        ] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+        assert!(files("NODE_OPTIONS= node x.js") == ["/s/x.js"], "an empty value loads nothing");
+    }
+
+    // SPEC-0005 AC131 (iteration 742): more wrappers, read with their options.
+    #[test]
+    fn more_wrappers() {
+        assert_eq!(files("flock /tmp/l ./x"), ["/s/./x"]);
+        assert_eq!(files("flock -n -w 5 /tmp/l sh ./x"), ["/s/./x"]);
+        assert_eq!(files("flock /tmp/l -c './x --fix'"), ["/s/./x"]);
+        assert_eq!(files("strace -f -o /tmp/t ./x"), ["/s/./x"]);
+        assert_eq!(files("chrt -f 10 ./x"), ["/s/./x"]);
+        assert!(files("chrt -p 10 123").is_empty());
+        assert_eq!(files("taskset -c 0-3 ./x"), ["/s/./x"]);
+        assert_eq!(files("taskset 0x1 ./x"), ["/s/./x"]);
+        assert_eq!(files("fakeroot -- ./x"), ["/s/./x"]);
+        assert_eq!(files("fakeroot -l ./lib.so ./x"), ["/s/./lib.so", "/s/./x"]);
+        assert_eq!(files("caffeinate -i ./x"), ["/s/./x"]);
+        assert_eq!(files("arch -x86_64 ./x"), ["/s/./x"]);
+        assert_eq!(files("arch -arm64 -e A=1 sh ./x"), ["/s/./x"]);
+        assert_eq!(files("script -qc ./x /dev/null"), ["/s/./x"]);
+        assert_eq!(files("script -q -c 'sh ./x' log"), ["/s/./x"]);
+        assert_eq!(files("script -q /dev/null ./x"), ["/s/./x"], "BSD: the command after the file");
+        assert_eq!(files("busybox sh ./x"), ["/s/./x"]);
+        assert_eq!(files("watch -n 5 ./x"), ["/s/./x"]);
+        assert_eq!(files("watch 'sh ./x | head'"), ["/s/./x"]);
+        assert_eq!(files("watch -x sh ./x"), ["/s/./x"]);
+        assert_eq!(files("systemd-run --user -d ./x"), ["/s/./x"]);
+        assert_eq!(files("awk -f ./x.awk data.txt"), ["/s/./x.awk"]);
+        assert_eq!(files("gawk --file=./x.awk -v a=1 data"), ["/s/./x.awk"]);
+        assert_eq!(files("sed -f ./x.sed -i data"), ["/s/./x.sed"]);
+        assert_eq!(files("jq -f ./q.jq data.json"), ["/s/./q.jq"]);
+        assert!(files("awk '{print $1}' data/x.txt").is_empty() && files("sed -i 's/a/b/' src/x.rs").is_empty());
+        for command in ["systemd-run --user ./x", "jq -L ./lib -n 'import \"m\" as m; 1'", "strace --frob ./x"] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+    }
+
+    // SPEC-0005 AC132 (iteration 742): what a program the scan doesn't know
+    // is given that names a path is kept apart (strict hooks refuse one the
+    // agent can write); a bare `.`, a glob, a directory pattern, a URL or a
+    // package name is data, and so is what a known formatter or a data
+    // program is given. An interpreter named among the words runs as one.
+    #[test]
+    fn paths_given_to_unknown_programs_are_kept_apart() {
+        let (a, _) = args("uv run ./x.py");
+        assert_eq!(a, ["/s/./x.py"]);
+        assert_eq!(args("npx ./x.js").0, ["/s/./x.js"]);
+        assert_eq!(args("uv run x.py").0, ["/s/x.py"], "a script's extension");
+        assert_eq!(args("mytool --config=./c.toml run").0, ["/s/./c.toml"]);
+        assert_eq!(args(r#"mytool "$OXGRAFT_WORKSPACE/x""#).0, ["/w/x"]);
+        assert_eq!(args("./hook.sh ./other.sh").0, ["/s/./other.sh"]);
+        for data in [
+            "cargo fmt --all",
+            "prettier --write .",
+            "npx prettier --write src/a.ts",
+            "ruff check .",
+            "ruff check src/x.py",
+            "uv run ruff format src/",
+            "cargo clippy -- -D warnings",
+            "go vet ./...",
+            "mytool *.rs",
+            "mytool https://example.com/a/b",
+            "pnpm add @org/pkg",
+            "git add src/x.rs",
+            "cat ./x",
+            "grep -r foo src/",
+            "rustfmt src/main.rs",
+            "mytool \"$OXGRAFT_TOOL_INPUT_FILE\"",
+        ] {
+            assert!(args(data).0.is_empty(), "{data}: {:?}", args(data));
+        }
+        // An interpreter among the words runs as one.
+        assert_eq!(files("uv run python -m tools.check").len(), 4);
+        assert_eq!(files("npx tsx ./x.ts"), ["/s/./x.ts"]);
+        assert_eq!(files("poetry run python x.py"), ["/s/x.py"]);
+    }
+
     // Malformed and truncated commands are read without panicking.
     #[test]
     fn odd_commands_do_not_panic() {
@@ -2297,6 +3289,36 @@ mod tests {
             "then",
             "if",
             "{ }",
+            "<(",
+            "sh <(",
+            "sh >(x)",
+            "trap",
+            "trap --",
+            "find -exec",
+            "find . -exec {}",
+            "watch",
+            "watch -x",
+            "flock",
+            "flock -c",
+            "script -c",
+            "awk -f",
+            "awk -éx",
+            "mytool -é=./x",
+            "jq -L",
+            "sed -f",
+            "BASH_ENV=",
+            "LD_PRELOAD=: true",
+            "function",
+            "function f",
+            "coproc",
+            "coproc x {",
+            "3<",
+            "sh <&",
+            "cat | sh",
+            "| sh",
+            "uv run python",
+            "systemd-run -d",
+            "chrt -p",
         ];
         for command in odd {
             let _ = scan_in(command, Some("/bin:bin:"));

@@ -352,13 +352,15 @@ scripts) without letting a cloned repository run code unasked.
   its first argument that is not an option, in each part of the command
   split at `;`, `&`, `|` and newlines, after `VAR=value` words and `env`,
   `exec`, `command`, `nohup`, `nice`, `time`; an interpreter given `-c`,
-  `-e` or `-m` runs no file. A file absent then is recorded as absent.
+  `-e` or `-m` runs no file. A file absent then is recorded as absent (a
+  script piped in too, AC127).
   Before each run, a hook whose recorded file changed, appeared or went away
   is not run: a `pre_tool` hook counts as failed (the call is blocked) and
   any other hook is skipped, each with a warning naming the file. What a
   program reads by itself (a `Makefile`, a script another sources) is not
   covered. How the command is read is amended by AC120-AC122 (on Windows,
-  AC124-AC125); a file changed while the hook runs, by AC123.
+  AC124-AC125) and AC127-AC132; which files lie inside, by AC126; a file
+  changed while the hook runs, by AC123; a sandbox expansion, by AC133.
 - **AC114** (review fix, iteration 702) `task`, `tool_search` and `recall`,
   which the agent runs itself, meet `pre_tool` hooks (block, fail closed,
   `ask` to a person as for other tools) and `post_tool` hooks like any tool.
@@ -411,7 +413,9 @@ scripts) without letting a cloned repository run code unasked.
   lines; a `*` in a name matches any text; later lines win) starts from
   every subagent tool and turns off those set to `false`; a value other
   than `true` or `false` turns that tool off with a warning (fail closed),
-  and a name that is no subagent tool is ignored with a warning.
+  and a name that is no subagent tool is ignored with a warning. How the
+  block is read (comments, an unindented list, a block with no valid
+  entry) is amended by AC134.
 - **AC120** (review fix, iteration 730, amends AC113) A hook command is read
   as `sh` reads it: words split with quotes and escapes (`sh "./my hook.sh"`
   is one file); `$OXGRAFT_WORKSPACE` and `${OXGRAFT_WORKSPACE}` (quoted or
@@ -430,7 +434,8 @@ scripts) without letting a cloned repository run code unasked.
   --require F`; `deno run`; `pwsh -File F`; an option it doesn't know is
   taken to maybe have a value, and that word is recorded too); `sh -c CMD`,
   `eval`, here-documents, `<<<` strings and command substitutions are read
-  as commands; `sh < F` and a script piped in (`cat F | sh`) record `F`;
+  as commands; `sh < F` and a script piped in (`cat F | sh`) record `F`
+  (amended by AC127 and AC129);
   `python3 -m a.b` records `a/__init__.py`, `a/b.py`, `a/b/__init__.py` and
   `a/b/__main__.py` where it starts. `-c`, `-e` and similar inline code
   record no file.
@@ -499,3 +504,114 @@ scripts) without letting a cloned repository run code unasked.
   that `PATH` unknown; looking a program up past an entry that can't be read
   reports the hook (AC121), and a relative `cd` with such a `CDPATH` entry
   goes to an unknown directory.
+- **AC126** (review-regress5, iteration 742; amends AC113 and AC122) A file
+  a hook runs counts as inside the workspace, the temporary directory or a
+  writable path (and is pinned) when a command that can write there could
+  change what its path names: the path as written, from where the hook
+  starts, with `.` and `..` taken as text, lies inside; or it does with its
+  links resolved; or a link met on the way (the file itself, a directory
+  above it, or a link a link points to) sits in a directory inside. So
+  `sh ./tools/lint.sh` with `tools -> ../shared` is pinned, and a sandboxed
+  command that replaces `tools` with a directory holding its own `lint.sh`
+  gets the hook refused. The same rule decides which `PATH` entries a hook
+  started outside the workspace keeps (a symlinked `node_modules/.bin` is
+  removed) and which places a bare program is pinned in. It is the rule
+  the sandbox applies to git config files (SPEC-0006).
+- **AC127** (iteration 742; amends AC120) A script piped into an
+  interpreter from `cat` (`cat ./x.sh | sh`) is recorded whether or not it
+  exists, so one absent at start is pinned as absent and refused once it
+  appears.
+- **AC128** (iteration 742; amends AC120) These are read as commands too:
+  the code `trap` is given (`trap ./x EXIT`, `trap 'sh ./x' EXIT`; from
+  where it was set and from where the shell may be when it ends), the
+  command after `find`'s `-exec`, `-execdir`, `-ok` and `-okdir` (up to
+  `;` or `{} +`; `-execdir`'s from an unknown directory), `coproc CMD` and
+  `coproc NAME { … }`, and a `function NAME { … }` body. `find`'s `{}` is
+  a file that can't be named: given to an interpreter as its script, run as
+  the program, or given to a program that is neither an interpreter nor a
+  data program (AC132), it makes the hook unreadable (AC121).
+- **AC129** (iteration 742; amends AC120) A script an interpreter reads on
+  stdin that is not a file can't be pinned and makes the hook unreadable:
+  the output of any program but `cat FILE…` piped in (`echo ./x | sh`,
+  `printf …`, `git show …`, a here-document or `-` through `cat`), another
+  descriptor (`sh <&3`; a redirection of a descriptor other than 0, such
+  as `3< F`, is not stdin), a descriptor path other than stdin's
+  (`/dev/fd/3`, `/proc/…`), and a process substitution used as a script
+  (`bash <(cat ./x)`, `source <(…)`), whose command is still read.
+  `/dev/stdin` and `/dev/fd/0` as an interpreter's script mean its stdin
+  (`sh /dev/stdin < ./x` records `./x`).
+- **AC130** (iteration 742; amends AC120) An assignment (before a command,
+  through `env`, `export` and the like, or alone) to a variable that makes
+  a program load a file is read: `BASH_ENV`, `ENV` and `PYTHONSTARTUP`
+  name one file, `LD_PRELOAD` (`:`- or space-separated), `LD_AUDIT` and
+  `DYLD_INSERT_LIBRARIES` a list; each is recorded as a file the hook runs.
+  `NODE_OPTIONS`, `NODE_PATH`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`,
+  `RUBYOPT`, `RUBYLIB`, `PYTHONPATH`, `PYTHONHOME`, `JAVA_TOOL_OPTIONS`,
+  `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `LD_LIBRARY_PATH`,
+  `DYLD_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`, `PROMPT_COMMAND`, `ZDOTDIR`
+  and `GCONV_PATH` make it load code from options or directories that
+  can't be pinned: any non-empty value makes the hook unreadable, as does a
+  value of either kind that can't be read.
+- **AC131** (iteration 742; amends AC120) More wrappers are skipped with
+  their options: `flock [opts] FILE CMD` (and `flock FILE -c CMD`, whose
+  text is a command), `strace`/`ltrace`, `chrt [opts] PRIO CMD` and
+  `taskset [opts] MASK CMD` (with `-p`, no command), `fakeroot` (its `-l`
+  and `--faked` files are recorded), `caffeinate`, macOS `arch -x86_64`
+  (and `-arm64`, `-e VAR=value`), `script -c CMD` (Linux; the text is a
+  command) and `script [opts] FILE CMD` (BSD), `busybox APPLET`, `watch`
+  (its words joined are a command; with `-x`, a command as given) and
+  `systemd-run` (from an unknown directory unless `-d` or
+  `--working-directory`). `awk -f F` (and `gawk --file`, `-i`, `-E`), `sed
+  -f F` and `jq -f F` record `F`; `gawk -l` and `jq -L` load code from a
+  directory and are unreadable; their other words are data. An option a
+  wrapper is not known to take stays unreadable (AC121).
+- **AC132** (iteration 742; amends AC121) Where hooks are strict (an
+  untrusted workspace, or commands that run in an OS sandbox), a hook is
+  also not run when a program the scan doesn't know is given a path the
+  agent can write (inside by AC126) that is not a directory: `uv run
+  ./x.py`, `npx ./x.js`, `mytool --config=./x.toml`. Such a program may run
+  what it is given outside the sandbox, as a wrapper does, and no list of
+  wrappers is complete; refusing the unknown is the fail-closed choice.
+  What counts as a path: a word (or the value after `=` of an option) with
+  a `/` (also `\` on Windows) or a leading `./`, `../` or `.name`; a bare
+  word with a script's or library's extension (`.sh`, `.py`, `.js`, `.ts`,
+  `.rb`, `.pl`, `.php`, `.lua`, `.ps1`, `.so`, `.dll`, `.jar`, …); or a
+  bare word naming a file where the command runs. Not a path: `.`, `..`, a
+  Go-style `./...` pattern, a glob (the files a formatter formats), a URL,
+  a scoped package name (`@org/pkg`), a variable Oxgraft sets per call,
+  and a word whose value can't be read (`"$1"`). A directory is data: no
+  program runs a directory as a script by itself. Known programs whose
+  words are data end the check: files and text tools (`cat`, `grep`,
+  `rg`, `ls`, `cp`, `mv`, `rm`, `git`, …) and formatters and linters
+  (`rustfmt`, `gofmt`, `prettier`, `black`, `ruff`, `eslint`, `shfmt`,
+  `shellcheck`, `mypy`, `tsc`, …), also after a runner (`npx prettier
+  --write src/a.ts`, `uv run ruff check src/x.py`). A known interpreter
+  among the words runs as one (`uv run python -m tools.check`, `npx tsx
+  x.ts`): its script is recorded in every mode. A program named by path
+  whose own file is pinned (`./hook.sh ./other.sh`) decides what it does
+  with its words, as an interpreter's script does. So `cargo fmt --all`,
+  `prettier --write .`, `ruff check .`, `npm test` and `make lint` still
+  run. In a trusted workspace without a sandbox this check is off (AC121:
+  the repository's own code runs unconfined there anyway). Not covered, as
+  AC113 says: what a known program loads by itself (`prettier.config.js`,
+  a `Makefile`, `build.rs`), and inline code (`python3 -c 'import x'`).
+- **AC133** (iteration 745; amends GRAFT-0178's offer, SPEC-0006 AC130) The
+  files hooks run that are not pinned (no writable place reached them when
+  the configuration loaded), and paths given to programs the scan doesn't
+  know, are kept. A sandbox expansion, once or for the session, whose
+  writable path would reach one of them (by AC126) is not offered: it is
+  refused by policy with a note naming the hook and the file, since with it
+  the agent could rewrite what that hook runs outside the sandbox. Hooks
+  not run at all (AC121) don't count. Pins are not taken again during a
+  session.
+- **AC134** (review-regress5, iteration 743; amends AC117 and AC119) In a
+  named agent's front matter, the lines after a top-level `tools:` with no
+  value are its block when they are indented, or start with `-` (a YAML
+  list at the key's own indent: `tools:` then `- Read` lines), or are
+  comments or blank. Comment and blank lines (and trailing ` # …`
+  comments) are dropped before the form is chosen: all `- name` lines is a
+  list; no `-` line is the map form (AC119). A block that mixes `- name`
+  and map lines, a list naming no tool, a map with no `name: value` line,
+  or lines after `tools: null` give the agent no tools, with a warning
+  saying why (fail closed), never every tool. A block holding only
+  comments is empty: every subagent tool, as AC119 says for `tools:`.

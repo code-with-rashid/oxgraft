@@ -204,6 +204,21 @@ fn run_turns(
     turns: Vec<Value>,
     writing: bool,
 ) -> Run {
+    run_turns_with(d, approval, approver, expansion, session, turns, writing, |_| {})
+}
+
+/// [`run_turns`], with `configure` changing the agent's configuration first.
+#[allow(clippy::too_many_arguments)]
+fn run_turns_with(
+    d: &Dirs,
+    approval: &str,
+    approver: &dyn Approver,
+    expansion: bool,
+    session: &mut Session,
+    turns: Vec<Value>,
+    writing: bool,
+    configure: impl FnOnce(&mut AgentConfig),
+) -> Run {
     let script: Script = serde_json::from_value(json!({ "turns": turns })).unwrap();
     let provider = Recording { inner: Mock::new(script), seen: Mutex::new(Vec::new()) };
     let toolkit = toolkit(approval);
@@ -214,6 +229,7 @@ fn run_turns(
     if expansion {
         config.sandbox_expansion = Some(d.settings());
     }
+    configure(&mut config);
     let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
     let tools: Vec<Box<dyn Tool>> = vec![Box::new(FakeBash(seen.clone()))];
     let mut agent = Agent::new(&toolkit, &provider, tools, approver, config);
@@ -702,4 +718,41 @@ fn a_session_grant_is_dropped_when_a_repository_appears_in_it() {
         "{:?}",
         r.events
     );
+}
+
+// SPEC-0005 AC133 (review-regress5, iteration 745): hooks run outside the
+// sandbox, and their files are pinned only where the agent could write when
+// the session started. An expansion (once or for the session) that would make
+// a file a hook runs writable, unpinned, is refused without asking.
+#[test]
+fn an_expansion_over_an_unpinned_hook_file_is_refused() {
+    let d = Dirs::new("hookfile");
+    std::fs::write(d.outside().join("lint.sh"), "exit 0\n").unwrap();
+    let hook = oxgraft_core::hooks::Hook {
+        event: oxgraft_core::hooks::HookEvent::PostTool,
+        tools: vec!["bash".into()],
+        command: format!("sh {}", d.outside().join("lint.sh").display()),
+        timeout_secs: 5,
+        start_in: None,
+        cwd: None,
+    };
+    let pins = oxgraft_core::hooks::Pins::take(&[hook], &d.ws(), &[], true);
+    for answer in [Expand::Once, Expand::Session] {
+        let person = Person::new(vec![], vec![answer]);
+        let mut session = Session::new("mock", "test", &d.ws());
+        session.ephemeral = true;
+        let turns = vec![
+            json!({"tool_calls": [{"name": "bash", "input": {"command": touch(&d.outside(), "a")}}]}),
+            json!({"text": "done"}),
+        ];
+        let pins = std::sync::Arc::new(pins.clone());
+        let r = run_turns_with(&d, "allow_all", &person, true, &mut session, turns, false, |c| c.hook_pins = pins);
+        assert!(person.asked.lock().unwrap().is_empty(), "not offered");
+        assert_eq!(r.writable.len(), 1, "not re-run");
+        assert!(!d.outside().join("a").exists());
+        assert!(r.results[0].1.contains("lint.sh") && r.results[0].1.contains("hook"), "{:?}", r.results);
+        let want = format!("write {}", d.outside().display());
+        assert_eq!(expansion_events(&r.events), vec![("deny".into(), "policy".into(), want)]);
+        assert!(session.sandbox_grants.is_empty());
+    }
 }

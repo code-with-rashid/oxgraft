@@ -180,13 +180,119 @@ impl Drop for PrivateStartDir {
 }
 
 /// `path` (a `PATH` value) without relative entries and entries inside
-/// `workspace` (SPEC-0005 AC75).
+/// `workspace` (SPEC-0005 AC75): inside by the rule of [`Roots::reach`], so
+/// an entry that is a link in the workspace (a symlinked `node_modules/.bin`)
+/// or runs through one is removed too (AC126).
 pub fn path_outside(workspace: &Path, path: &std::ffi::OsStr) -> std::ffi::OsString {
-    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
-    let kept: Vec<std::path::PathBuf> = std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute() && !dir.canonicalize().unwrap_or_else(|_| dir.clone()).starts_with(&ws))
-        .collect();
+    let roots = Roots::new(workspace, &[]);
+    let kept: Vec<std::path::PathBuf> =
+        std::env::split_paths(path).filter(|dir| dir.is_absolute() && !roots.reach(dir)).collect();
     std::env::join_paths(kept).unwrap_or_default()
+}
+
+/// The places the agent can write, as given and with links resolved
+/// (SPEC-0005 AC113, AC126).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Roots {
+    given: Vec<std::path::PathBuf>,
+    real: Vec<std::path::PathBuf>,
+}
+
+impl Roots {
+    fn new(workspace: &Path, roots: &[std::path::PathBuf]) -> Self {
+        let given: Vec<std::path::PathBuf> =
+            std::iter::once(workspace.to_path_buf()).chain(roots.iter().cloned()).map(|p| lexical(&p)).collect();
+        let real = given.iter().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone())).collect();
+        Self { given, real }
+    }
+
+    /// Whether `dir` lies in a root, as given or with links resolved.
+    fn holds(&self, dir: &Path) -> bool {
+        let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        self.given.iter().chain(&self.real).any(|r| dir.starts_with(r) || real.starts_with(r))
+    }
+
+    /// Whether a command that can write the roots can change what `path`
+    /// (as the shell opens it) names (SPEC-0005 AC126): the path as written,
+    /// with `.` and `..` taken lexically, lies in a root; or it does once
+    /// its links are resolved; or a link met on the way (the file itself, a
+    /// directory above it, or a link a link points to) sits in a directory
+    /// inside a root, where the command could replace it with a directory or
+    /// file of its own. This is the rule `repo_paths` in `oxgraft-tools`'
+    /// sandbox applies to git config files.
+    fn reach(&self, path: &Path) -> bool {
+        let lex = lexical(path);
+        self.given.iter().chain(&self.real).any(|r| lex.starts_with(r))
+            || self.holds(&resolve(path))
+            || links_on_the_way(path).iter().any(|dir| self.holds(dir))
+    }
+}
+
+/// `path` with `.` dropped and `..` taking off the name before it, as text.
+fn lexical(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(c);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The directories holding each link met while `path` is opened, links a
+/// link points to included, in the order the system meets them.
+fn links_on_the_way(path: &Path) -> Vec<std::path::PathBuf> {
+    use std::path::Component;
+    // Push the start of `p` onto `out` (when it is absolute) and its names onto `todo`, next one last.
+    fn add(p: &Path, out: &mut std::path::PathBuf, todo: &mut Vec<std::ffi::OsString>) {
+        if p.has_root() {
+            *out = std::path::PathBuf::new();
+        }
+        let mut names = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::Prefix(_) | Component::RootDir => out.push(c),
+                c => names.push(c.as_os_str().to_os_string()),
+            }
+        }
+        todo.extend(names.into_iter().rev());
+    }
+    let mut dirs = Vec::new();
+    let mut out = std::path::PathBuf::new();
+    let mut todo = Vec::new();
+    add(path, &mut out, &mut todo);
+    let mut hops = 0;
+    while let Some(name) = todo.pop() {
+        if name == "." {
+            continue;
+        }
+        if name == ".." {
+            out.pop();
+            continue;
+        }
+        let next = out.join(&name);
+        // Nothing there: the rest are names, not links.
+        let Ok(meta) = next.symlink_metadata() else { break };
+        if !meta.file_type().is_symlink() {
+            out = next;
+            continue;
+        }
+        dirs.push(out.clone());
+        hops += 1;
+        let Ok(target) = std::fs::read_link(&next) else { break };
+        if hops > 40 {
+            break;
+        }
+        add(&target, &mut out, &mut todo);
+    }
+    dirs
 }
 
 /// How [`Hook::run_in`] runs a hook beyond its own settings.
@@ -219,6 +325,11 @@ pub struct Pins {
     /// Hooks not run at all: (command, why).
     refused: Vec<(String, String)>,
     warnings: Vec<String>,
+    /// Files hooks run (or paths given to a program Oxgraft doesn't know)
+    /// that no root reached when the pins were taken, so they are not
+    /// pinned: (command, path). A sandbox expansion that would reach one is
+    /// refused ([`Self::unpinned_in`], SPEC-0005 AC133).
+    unpinned: Vec<(String, std::path::PathBuf)>,
 }
 
 /// What the files a hook runs were like just before it started: compared
@@ -233,10 +344,13 @@ impl Pins {
     /// sure where it could run a file gets a warning ([`Self::warnings`]);
     /// with `strict` (an untrusted workspace, or commands that run in an OS
     /// sandbox) it is not run at all (SPEC-0005 AC121).
+    ///
+    /// A file is inside when a command that can write there can change what
+    /// its path names ([`Roots::reach`], AC126). With `strict`, a path given
+    /// to a program Oxgraft doesn't know that lies inside (and is not a
+    /// directory) also makes the hook unreadable (AC132).
     pub fn take(hooks: &[Hook], workspace: &Path, roots: &[std::path::PathBuf], strict: bool) -> Self {
-        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        let roots: Vec<std::path::PathBuf> =
-            std::iter::once(workspace).chain(roots.iter().map(|r| r.as_path())).map(real).collect();
+        let roots = Roots::new(workspace, roots);
         // A secret-looking variable is hidden from a writing subagent's hooks,
         // so its value then is not the one seen now.
         let secrets = secret_env_names();
@@ -257,15 +371,36 @@ impl Pins {
                 path: path.map(|p| p.to_string_lossy().into_owned()),
                 lookup: &lookup,
             };
-            let found = crate::hook_scan::scan(&hook.command, &env);
+            let mut found = crate::hook_scan::scan(&hook.command, &env);
             for file in found.files {
-                let resolved = resolve(&file);
-                if !roots.iter().any(|r| resolved.starts_with(r)) {
+                if !roots.reach(&file) {
+                    out.unpin(&hook.command, file);
                     continue;
                 }
                 let entry = (hook.command.clone(), file.clone(), content_digest(&file));
                 if !out.pins.contains(&entry) {
                     out.pins.push(entry);
+                }
+            }
+            if strict {
+                found.unreadable.append(&mut found.strict_unreadable);
+            }
+            for given in found.args {
+                // A directory is data: no program runs one as a script. A
+                // pinned script decides what it does with its arguments, as
+                // an interpreter's script does.
+                let pinned = !given.program_files.is_empty() && given.program_files.iter().all(|p| roots.reach(p));
+                if given.path.is_dir() || pinned {
+                    continue;
+                }
+                if !roots.reach(&given.path) {
+                    out.unpin(&hook.command, given.path);
+                } else if strict {
+                    found.unreadable.push(format!(
+                        "`{}` is given {}, which the agent can write, and Oxgraft doesn't know whether it runs it",
+                        given.program,
+                        given.path.display()
+                    ));
                 }
             }
             if found.unreadable.is_empty() {
@@ -296,6 +431,24 @@ impl Pins {
             }
         }
         out
+    }
+
+    fn unpin(&mut self, command: &str, path: std::path::PathBuf) {
+        let entry = (command.to_string(), path);
+        if !self.unpinned.contains(&entry) {
+            self.unpinned.push(entry);
+        }
+    }
+
+    /// A file a hook runs that is not pinned (no root reached it when the
+    /// pins were taken) but that a command able to write `dir` could change,
+    /// as (command, file): a sandbox expansion that makes `dir` writable
+    /// would let the agent rewrite what that hook runs outside the sandbox,
+    /// so it is refused (SPEC-0005 AC133).
+    pub fn unpinned_in(&self, dir: &Path) -> Option<(&str, &Path)> {
+        let roots = Roots::new(dir, &[]);
+        let refused = |c: &str| self.refused.iter().any(|(r, _)| r == c);
+        self.unpinned.iter().find(|(c, p)| !refused(c) && roots.reach(p)).map(|(c, p)| (c.as_str(), p.as_path()))
     }
 
     /// `Err` naming the first pinned script of `hook` that changed; else
@@ -1515,6 +1668,132 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0005 AC126 (review-regress5, iteration 742): a script reached
+    // through a link the agent can replace is pinned, though the link points
+    // outside every root: swapping the link for a directory holding a
+    // planted script is refused. The same rule removes a linked `PATH`
+    // entry from a hook's `PATH`.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_behind_a_workspace_link_is_pinned() {
+        let base = std::env::temp_dir().join(format!("oxgraft-hook-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["ws", "shared", "bin"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let base = base.canonicalize().unwrap();
+        let ws = base.join("ws");
+        std::fs::write(base.join("shared/lint.sh"), "exit 0\n").unwrap();
+        std::fs::write(base.join("bin/fmt"), "").unwrap();
+        std::os::unix::fs::symlink("../shared", ws.join("tools")).unwrap();
+        std::os::unix::fs::symlink(base.join("shared/lint.sh"), ws.join("lint2.sh")).unwrap();
+        let h = Hook { command: "sh ./tools/lint.sh".into(), ..hook("") };
+        let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], true);
+        assert!(pins.warnings().is_empty(), "{:?}", pins.warnings());
+        assert!(!pins.is_empty(), "the script behind the link is pinned");
+        let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
+        let run = |h: &Hook| h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
+        assert_eq!(run(&h), HookResult::Ok);
+        // What a sandboxed command can do: replace the link with a directory.
+        std::fs::remove_file(ws.join("tools")).unwrap();
+        std::fs::create_dir(ws.join("tools")).unwrap();
+        std::fs::write(ws.join("tools/lint.sh"), "exit 0 # planted\n").unwrap();
+        let HookResult::Failed(why) = run(&h) else { panic!("a planted script ran") };
+        assert!(why.contains("changed since Oxgraft started"), "{why}");
+        // The script itself a link out of the workspace.
+        let roots = Roots::new(&ws, &[]);
+        assert!(roots.reach(&ws.join("lint2.sh")));
+        assert!(roots.reach(&ws.join("./x/../lint2.sh")));
+        // A link outside every root, to a place outside: not reached.
+        std::os::unix::fs::symlink(base.join("shared"), base.join("out-link")).unwrap();
+        assert!(!roots.reach(&base.join("out-link/lint.sh")));
+        assert!(!roots.reach(&base.join("shared/lint.sh")));
+        // A link outside that points to a link inside the workspace.
+        std::os::unix::fs::symlink(base.join("shared"), ws.join("hop")).unwrap();
+        std::os::unix::fs::symlink(ws.join("hop"), base.join("via")).unwrap();
+        assert!(roots.reach(&base.join("via/lint.sh")));
+        // A symlinked `node_modules/.bin` in the workspace is no `PATH` entry
+        // a hook started elsewhere keeps, and a program there is reached.
+        std::fs::create_dir_all(ws.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(base.join("bin"), ws.join("node_modules/.bin")).unwrap();
+        let path = std::env::join_paths([base.join("bin"), ws.join("node_modules/.bin")]).unwrap();
+        assert_eq!(path_outside(&ws, &path), base.join("bin").into_os_string());
+        assert!(roots.reach(&ws.join("node_modules/.bin/fmt")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // SPEC-0005 AC132 (review-regress5, iteration 742): where hooks are
+    // strict, a program Oxgraft doesn't know given a path the agent can
+    // write (not a directory) is not run; common formatter and linter hooks
+    // still are, and a trusted workspace without a sandbox only warns about
+    // what AC121 names, never about this.
+    #[cfg(unix)]
+    #[test]
+    fn strict_hooks_refuse_unknown_programs_given_workspace_files() {
+        let base = std::env::temp_dir().join(format!("oxgraft-hook-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("ws/src")).unwrap();
+        std::fs::create_dir_all(base.join("out")).unwrap();
+        let base = base.canonicalize().unwrap();
+        let ws = base.join("ws");
+        for f in ["x.py", "hook.sh", "other.sh", "src/a.ts"] {
+            std::fs::write(ws.join(f), "exit 0\n").unwrap();
+        }
+        let refused = |command: &str, strict: bool| {
+            let pins = Pins::take(&[Hook { command: command.into(), ..hook("") }], &ws, &[], strict);
+            pins.refused.iter().any(|(c, _)| c == command)
+        };
+        for command in
+            ["uv run ./x.py", "uv run x.py", "npx ./src/a.ts", "mytool --config=./x.py", "flock /tmp/l uv run ./x.py"]
+        {
+            assert!(refused(command, true), "{command}");
+            assert!(!refused(command, false), "{command}: a trusted workspace without a sandbox runs it");
+        }
+        for command in [
+            "cargo fmt --all",
+            "prettier --write .",
+            "npx prettier --write src/a.ts",
+            "ruff check src/",
+            "uv run ruff check .",
+            "mytool src",
+            "./hook.sh ./other.sh",
+            "sh ./hook.sh ./other.sh",
+        ] {
+            assert!(!refused(command, true), "{command}");
+        }
+        // Outside every root: not refused, but kept for expansions (AC133).
+        let outside = format!("uv run {}", base.join("out/x.py").display());
+        let pins = Pins::take(&[Hook { command: outside.clone(), ..hook("") }], &ws, &[], true);
+        assert!(pins.refused.is_empty());
+        assert!(pins.unpinned_in(&base.join("out")).is_some_and(|(c, _)| c == outside));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // SPEC-0005 AC133 (iteration 745): the files hooks run that are not
+    // pinned are kept, so a sandbox expansion that would make one writable
+    // can be refused.
+    #[cfg(unix)]
+    #[test]
+    fn unpinned_hook_files_are_named_for_expansions() {
+        let base = std::env::temp_dir().join(format!("oxgraft-hook-unpinned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["ws", "shared", "other"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let base = base.canonicalize().unwrap();
+        std::fs::write(base.join("shared/lint.sh"), "exit 0\n").unwrap();
+        std::os::unix::fs::symlink(base.join("shared"), base.join("other/link")).unwrap();
+        let command = format!("sh {}", base.join("shared/lint.sh").display());
+        let pins = Pins::take(&[Hook { command: command.clone(), ..hook("") }], &base.join("ws"), &[], true);
+        assert!(pins.is_empty(), "outside every root: not pinned");
+        let (c, f) = pins.unpinned_in(&base.join("shared")).expect("named");
+        assert_eq!((c, f), (command.as_str(), base.join("shared/lint.sh").as_path()));
+        assert!(pins.unpinned_in(&base).is_some());
+        assert!(pins.unpinned_in(&base.join("other")).is_none(), "a link elsewhere is not on its way");
+        assert!(pins.unpinned_in(&base.join("ws")).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // SPEC-0005 AC123 (review fix, iteration 731): a pinned file swapped

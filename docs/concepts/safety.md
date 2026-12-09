@@ -478,6 +478,9 @@ question in an interactive session:
   - paths you can't write to yourself (root-owned, a read-only mount): the
     sandbox couldn't be set up with them. If the re-run's sandbox still
     can't be set up, the command did not run and nothing is kept.
+  - a path that would make writable a file one of your hooks runs that
+    Oxgraft did not pin at start (hooks run outside the sandbox, so the
+    agent could rewrite what they run), or a link on the way to one.
 
   macOS's `/System/Volumes/Data/...` and `/private/...` forms are checked
   like the plain paths. Hosts must be names (no IP addresses, `localhost` or
