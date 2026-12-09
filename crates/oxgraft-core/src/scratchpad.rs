@@ -56,7 +56,10 @@ impl Settings {
 /// top-level run plans it (review fix M2): the binary hands it to its
 /// approval rails, which core can't reach.
 #[derive(Clone)]
-pub struct Notify(pub std::sync::Arc<dyn Fn(Option<&Path>) + Send + Sync>);
+pub struct Notify(pub std::sync::Arc<NotifyFn>);
+
+/// What a [`Notify`] calls.
+pub type NotifyFn = dyn Fn(Option<&Path>) + Send + Sync;
 
 impl std::fmt::Debug for Notify {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -38,7 +38,7 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 
 Pending maintainer review.
 
-## Review fixes (review 498, iterations 503-507)
+## Review fix (review 498, iteration 506)
 
 - M5 (iteration 506, tests only): `pathological_expansions_finish_quickly_and_fail_closed`
   and four similar tests held each judgement to 1-1.5 s, which a debug
