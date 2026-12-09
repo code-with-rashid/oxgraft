@@ -505,3 +505,13 @@ known literal value, a command that expands anything unquoted is a rail
 (SPEC-0006 AC217). Splitting on every punctuation character instead was
 rejected: `IFS` may be `.`, `-` or a letter. Test:
 `unquoted_expansions_split_on_an_unknown_ifs_are_rails`.
+
+## Review fix (iteration 463)
+
+Aliases were not modelled (`alias` was only a builtin that changes the
+shell in the 443 list), but dash expands an alias defined in an `sh -c`
+script in its later lines: `alias x='rm -r'`⏎`x /home/me`,
+`alias echo='rm -r'`⏎`echo /home/me` and `alias x=kill`⏎`x -1` were
+allowed. Any alias definition is now a rail (SPEC-0006 AC218), the
+simplest rule the review offered; tracking what later words an alias
+replaces would be more modelling. Test: `alias_definitions_are_rails`.

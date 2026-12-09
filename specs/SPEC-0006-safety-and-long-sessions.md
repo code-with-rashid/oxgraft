@@ -1060,3 +1060,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `true && IFS=,; X=rm,-r,/home/me; $X`, `read IFS; X=…; uv run $X` and
   `IFS=, :; X=…; uv run $X` are rails; `while IFS= read -r f; do rm "$f";
   done < files.txt` and `IFS=,; X=a,b; echo $X` are not.
+- **AC218** (review fix 463, amends AC169) A command that defines an alias
+  (`alias NAME=VALUE`, behind `eval`, `command`, a reserved word or in a
+  shell script, or an assignment to `BASH_ALIASES`) is a rail: `dash`
+  expands it in later lines of the same script, where it reads as another
+  command. `alias x='rm -r'⏎x /home/me` and `alias x=kill⏎x -1` are rails;
+  `alias`, `alias ll` and `git config alias.co checkout` are not.

@@ -66,6 +66,7 @@ const PERMISSIONS: &str = "it changes permissions or owners recursively outside 
 const CLEAN_IGNORED: &str = "it deletes ignored files too (`git clean -x`), such as local settings and secrets";
 const UNINSPECTABLE: &str = "it deletes or overwrites files and can't be inspected";
 const TOO_LARGE: &str = "it expands to more text than can be inspected (variables, brace lists or printed text)";
+const ALIAS: &str = "it defines an alias, which changes what later commands run in ways that can't be inspected";
 const SPLIT: &str =
     "it changes how words are split (`IFS`) and expands variables unquoted, so its commands can't be inspected";
 
@@ -1484,6 +1485,10 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         // A command that never runs its words (`echo`, `cp`, `grep` …) is
         // judged once, unexpanded: no value of its variables makes it
         // destroy or signal anything (review fix 443).
+        // `BASH_ALIASES[x]='rm -r'` defines an alias (review fix 463).
+        if part.contains("BASH_ALIASES") {
+            return Some(ALIAS);
+        }
         if inert(part) {
             // What it would print still counts against the line's budget.
             if !cx.spend(vars.widest(part)) {
@@ -1572,6 +1577,11 @@ fn step(
         }
         return None;
     };
+    // `alias x='rm -r'`: the shell expands it in later lines of the same
+    // script, where it reads as another command (review fix 463).
+    if args.first().is_some_and(|(v, _)| program(v) == "alias") && args[1..].iter().any(|(v, _)| v.contains('=')) {
+        return Some(ALIAS);
+    }
     // `CDPATH=/ cd etc`, `export CDPATH=/; cd etc`: a `cd` may go anywhere
     // from here on (review fix 382).
     // So may one after `shopt -s cdable_vars` (`cd etc` goes to `$etc`),
@@ -4234,5 +4244,22 @@ mod tests {
             "IFS=,; X=a,b; echo $X",
             "true && IFS=,; X=build; rm -r \"$X\"",
         ]);
+    }
+
+    // Review fix 463, SPEC-0006 AC218: an alias definition is a rail; the
+    // shell expands it in later lines of the script, unseen.
+    #[test]
+    fn alias_definitions_are_rails() {
+        assert_rails(&[
+            "alias x='rm -r'\nx /home/me",
+            "alias echo='rm -r'\necho /home/me",
+            "alias x=kill\nx -1",
+            "alias x='rm -r' y=ls",
+            "eval \"alias x='rm -r'\"\nx ~",
+            "sh -c \"alias x='rm -r'\nx ~\"",
+            "command alias x=kill",
+            "BASH_ALIASES[x]='rm -r'",
+        ]);
+        assert_not_rails(&["alias", "alias ll", "git config alias.co checkout", "grep -rn alias src"]);
     }
 }
