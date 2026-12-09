@@ -214,6 +214,42 @@ fn marker_text(workspace: &Path) -> String {
     workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf()).to_string_lossy().to_string()
 }
 
+/// The most of a [`MARKER`] prune reads: a workspace path and a newline.
+const MARKER_CAP: u64 = 4096;
+
+/// What `dir`'s [`MARKER`] says, read only if it is a plain file (not a
+/// link, pipe or device: a command in the sandbox can replace it), opened
+/// without following links or blocking (Unix), and at most [`MARKER_CAP`]
+/// bytes (review fix M1, iteration 516). `None` otherwise.
+fn read_marker(dir: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let path = dir.join(MARKER);
+    let before = std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
+    }
+    let file = options.open(&path).ok()?;
+    let after = file.metadata().ok().filter(|m| m.is_file())?;
+    // Swapped for another file between the two looks.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (before, after);
+    let mut text = String::new();
+    file.take(MARKER_CAP).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 /// Create `dir` (`0700`) if it is missing, the first time a call names it,
 /// with a [`MARKER`] naming `workspace` (best effort: without one, prune
 /// leaves it to the sweep). An existing one must be a plain directory (not
@@ -346,7 +382,7 @@ pub fn remove(settings: &Settings, session_id: &str, workspace: &Path) -> Vec<St
         if !ours || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
             continue;
         }
-        let marked = std::fs::read_to_string(path.join(MARKER)).ok();
+        let marked = read_marker(&path);
         if marked.as_deref().map(str::trim_end) != Some(marker_text(workspace).as_str()) {
             problems.push(format!(
                 "kept the scratchpad {}: it is not marked as this workspace's (removed after 30 days unused)",
@@ -686,6 +722,44 @@ mod tests {
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes.iter().all(|n| n.contains("not marked as this workspace's")), "{notes:?}");
         assert!(remove(&s, "../x", &t.ws()).is_empty() && remove(&s, "", &t.ws()).is_empty());
+    }
+
+    // SPEC-0003 AC171 (review fix M1, iteration 516): prune reads a marker
+    // only if it is a plain file, without following a link, blocking on a
+    // pipe or reading past 4 KiB; any other is kept as unmarked.
+    #[cfg(unix)]
+    #[test]
+    fn prune_reads_only_a_plain_small_marker() {
+        let t = Tmp::new("marker-kinds");
+        let root = t.0.join("scratchpad");
+        let s = Settings { root: root.clone() };
+        let id = "20261209-111111-aaaa";
+        let pad = |hash: &str| {
+            let dir = root.join(format!("{id}-{hash}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        // A link to a file that names the workspace, a link to an endless
+        // device, a named pipe, and a marker padded past the cap.
+        let named = t.0.join("named");
+        std::fs::write(&named, marker_text(&t.ws()) + "\n").unwrap();
+        std::os::unix::fs::symlink(&named, pad("00000001").join(MARKER)).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", pad("00000002").join(MARKER)).unwrap();
+        let fifo = pad("00000003").join(MARKER);
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()));
+        let padded = marker_text(&t.ws()) + &"x".repeat(1 << 20) + "\n";
+        std::fs::write(pad("00000004").join(MARKER), padded).unwrap();
+        std::fs::write(pad("00000005").join(MARKER), marker_text(&t.ws()) + "\n").unwrap();
+        let start = std::time::Instant::now();
+        let notes = remove(&s, id, &t.ws());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert!(notes.iter().all(|n| n.contains("not marked as this workspace's")), "{notes:?}");
+        for hash in ["00000001", "00000002", "00000003", "00000004"] {
+            assert!(root.join(format!("{id}-{hash}")).is_dir(), "{hash} kept");
+        }
+        assert!(!root.join(format!("{id}-00000005")).exists(), "a plain marker still works");
+        assert!(named.exists());
     }
 
     #[test]

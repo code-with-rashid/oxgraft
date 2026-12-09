@@ -231,3 +231,13 @@ subagent is its worktree, so a pad first used by a writer was marked for
 `AgentConfig::scratchpad_workspace` now carries the top-level workspace into
 the writer and both calls use it (SPEC-0003 AC170). Test:
 `a_writer_marks_the_scratchpad_as_the_users_workspace`.
+
+Review fix (iteration 516, review 513 M1): `remove` read the marker with
+`read_to_string`, following links and without a cap, so a command in the
+pad could replace it with a link to `/dev/zero` (prune runs out of memory)
+or a FIFO (prune hangs). It is now read only if `symlink_metadata` says
+plain file, opened `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` on Unix (rustix,
+already in the tree), the handle checked to be the same regular file, and
+at most 4 KiB read; anything else is kept as unmarked (SPEC-0003 AC171).
+With the old read, the new test hung. Test:
+`prune_reads_only_a_plain_small_marker`.

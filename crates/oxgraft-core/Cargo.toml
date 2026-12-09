@@ -20,6 +20,11 @@ toml.workspace = true
 wait-timeout = "0.2"
 url = "2"
 
+[target.'cfg(unix)'.dependencies]
+# Open the scratchpad marker without following links or blocking on a pipe
+# (scratchpad.rs); already in the tree through oxgraft-tools.
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+
 [dev-dependencies]
 oxgraft-providers.workspace = true
 oxgraft-strategies.workspace = true

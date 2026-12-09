@@ -664,3 +664,9 @@ trips. Every step is an event on the protocol stream.
 - **AC170** (review fix C2, iteration 515) The marker names the user's
   workspace even when a writing subagent, which runs in its worktree, is
   the first to use the scratchpad, so prune in the workspace removes it.
+- **AC171** (review fix M1, iteration 516) Prune reads a scratchpad's
+  marker only if it is a plain file: not through a link, never blocking on
+  a named pipe (opened non-blocking on Unix, the open handle checked to be
+  the same file), and at most 4 KiB of it. A link, pipe or device there is
+  kept as unmarked, so a sandboxed command can't make prune hang or run
+  out of memory.

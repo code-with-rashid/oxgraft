@@ -609,6 +609,7 @@ dependencies = [
  "oxgraft-seams",
  "oxgraft-strategies",
  "oxgraft-tools",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",
