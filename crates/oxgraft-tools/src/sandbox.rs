@@ -1114,6 +1114,11 @@ mod tests {
         flock(&other, FlockOperation::LockShared).unwrap();
         drop(a);
         assert!(ws.join("AGENTS.md").is_file() && ws.join(".github/workflows").is_dir());
+        // B's guard ends. Unlocked explicitly, as a guard's drop does: closing the
+        // descriptor alone doesn't release the lock while a child that another
+        // test is spawning right now still has a copy of it (until its `exec`),
+        // and the next guard would then not find itself alone.
+        flock(&other, FlockOperation::Unlock).unwrap();
         drop(other);
         // A user's own empty file next to them stays, even if the record names it.
         std::fs::write(ws.join("notes.md"), "").unwrap();
