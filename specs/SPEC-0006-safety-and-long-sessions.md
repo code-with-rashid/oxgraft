@@ -1492,3 +1492,16 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   2>/dev/null 5 kill -9 -1`) no longer hides the command: the options are
   read without it (a wrapper with no command after them is read as
   before).
+- **AC271** (GRAFT-0190, review fix C3, iteration 529) Configuration
+  every later git command reads is a rail when it may run a program:
+  `git config [scope] [set|--add] KEY VALUE` of a program-running or
+  code-bringing key (`core.fsmonitor`, `core.pager`, `core.sshCommand`,
+  `core.hooksPath`, `include.path`, `submodule.*.update` …; aliases are
+  judged by AC262/AC264), and a write by redirect, `tee`, `cp`, `mv`,
+  `ln`, `install`, `dd`, `sed` or `rsync` to `.git/config`, `.git/hooks`,
+  `.gitconfig` or `git/config` (`printf '[alias]…' >> .git/config`).
+  Reads and removals (`--get`, `--list`, `--unset`), other keys
+  (`user.email`, `pull.rebase`) and a plain everyday pager or editor
+  (`git config --global core.editor vim`, `core.pager less`) stay allowed.
+  In a sandboxed session `.git` and home are read-only anyway; this
+  covers `sandbox = "none"` and other unconfined runs.

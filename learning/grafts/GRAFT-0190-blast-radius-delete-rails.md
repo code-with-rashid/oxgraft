@@ -754,3 +754,13 @@ naming an alias, a program-running key or an expansion, any
 `GIT_CONFIG_PARAMETERS`, a config-file variable other than `/dev/null`,
 and `--config-env` of such a key are a rail (SPEC-0006 AC266). Test:
 `git_config_from_the_environment_is_judged`.
+
+Review fix (iteration 529, review 522 C3): only `-c` settings were judged,
+so `git config core.fsmonitor 'kill -9 -1'` (run by every later `git
+status`), `core.pager`, `core.sshCommand`, `include.path ../x` and
+`printf '[alias]\n\tk = !kill -9 -1\n' >> .git/config` were allowed.
+Coarse rule: `git config KEY VALUE` of a program-running key and a write
+to git's config files or hooks are a rail; reads, other keys and a plain
+pager or editor stay allowed (SPEC-0006 AC271). It matters outside the OS
+sandbox, which keeps `.git` and home read-only. Test:
+`persistent_git_program_settings_are_rails`.

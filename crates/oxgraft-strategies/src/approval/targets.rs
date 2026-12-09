@@ -1156,6 +1156,99 @@ fn env_git_config(part: &str) -> bool {
     assigned || config_env
 }
 
+/// Whether `part` is `git config` setting a key that names a program git
+/// runs, or a file or directory that brings code ([`git_key_runs_programs`]:
+/// `core.pager`, `core.fsmonitor`, `core.sshCommand`, `core.hooksPath`,
+/// `include.path` …), to a value: every later git command runs it (review
+/// fix C3, iteration 529). Aliases are judged as scripts instead
+/// ([`alias_scripts`]); reads (`--get`, `--list`, `get` …) and removals set
+/// nothing.
+fn persistent_git_programs(part: &str) -> bool {
+    let words: Vec<String> = raw_words(part).into_iter().map(unquoted).collect();
+    let Some(git) = words.iter().position(|w| assignment_name(w).is_none()) else { return false };
+    if program(&words[git]) != "git" {
+        return false;
+    }
+    // Past git's global options to the subcommand.
+    let mut k = git + 1;
+    while let Some(w) = words.get(k) {
+        match w.as_str() {
+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => k += 2,
+            _ if w.starts_with('-') => k += 1,
+            _ => break,
+        }
+    }
+    if words.get(k).map(String::as_str) != Some("config") {
+        return false;
+    }
+    const VALUED: &[&str] = &["-f", "--file", "--blob", "--type", "--default", "--comment", "--value"];
+    const READS: &[&str] = &[
+        "get",
+        "list",
+        "unset",
+        "remove-section",
+        "rename-section",
+        "edit",
+        "--get",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--get-color",
+        "--get-colorbool",
+        "--list",
+        "-l",
+        "--unset",
+        "--unset-all",
+        "--remove-section",
+        "--rename-section",
+        "--edit",
+        "-e",
+    ];
+    let mut operands = Vec::new();
+    let mut j = k + 1;
+    while let Some(w) = words.get(j) {
+        if READS.contains(&w.as_str()) {
+            return false;
+        }
+        if VALUED.contains(&w.as_str()) {
+            j += 2;
+            continue;
+        }
+        if !w.starts_with('-') && !(operands.is_empty() && w == "set") {
+            operands.push(w.as_str());
+        }
+        j += 1;
+    }
+    match operands.as_slice() {
+        [key, value, ..] => {
+            let key = key.to_ascii_lowercase();
+            // An everyday pager or editor by its plain name stays allowed
+            // (`git config --global core.editor vim`).
+            let viewer =
+                (key == "core.pager" || key == "core.editor" || key == "sequence.editor" || key.starts_with("pager."))
+                    && matches!(*value, "less" | "more" | "cat" | "vim" | "vi" | "nvim" | "nano" | "emacs" | "delta");
+            !key.starts_with("alias.") && !viewer && git_key_runs_programs(&key, Some(value))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `part` writes a git configuration file or hook (`.git/config`,
+/// `.git/hooks/…`, `~/.gitconfig`, `~/.config/git/config`) by a redirect or
+/// a file tool (`tee`, `cp`, `mv`, `ln`, `install`, `dd`, `sed -i`): later
+/// git commands may then run what it holds (review fix C3, iteration 529).
+fn writes_git_config(part: &str) -> bool {
+    let marked = [".git/config", ".git/hooks", ".gitconfig", "git/config"].iter().any(|m| part.contains(m));
+    if !marked {
+        return false;
+    }
+    let words = raw_words(part);
+    let tool = words.iter().find(|w| assignment_name(w).is_none()).is_some_and(|w| {
+        matches!(program(&unquoted(w)).as_str(), "tee" | "cp" | "mv" | "ln" | "install" | "dd" | "sed" | "rsync")
+    });
+    tool || part.contains(">>") || writes_output(part)
+}
+
 /// The shell commands `part` defines as `gh` or `git` aliases, the leading
 /// `!` removed: `gh alias set NAME '!cmd'`, `gh alias set --shell NAME
 /// cmd`, `git config [set] [--global …] alias.NAME '!cmd'` and `git -c
@@ -2266,6 +2359,12 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         // `git --config-env=alias.k=K k`: git config from the environment
         // (review fix S3, iteration 524).
         if env_git_config(part) {
+            return Some(GIT_CONFIG);
+        }
+        // `git config core.fsmonitor 'kill -9 -1'`, `printf '[alias]…' >>
+        // .git/config`: configuration every later git command reads
+        // (review fix C3, iteration 529).
+        if persistent_git_programs(part) || writes_git_config(part) {
             return Some(GIT_CONFIG);
         }
         // `git -c core.pager='rm -r ~' log` (review fix 482).
@@ -6576,6 +6675,42 @@ mod tests {
             "find . -name '*.py' | xargs --null black",
             "ls | xargs -r 2>/dev/null echo",
             "timeout 2>/dev/null 60 cargo test",
+        ]);
+    }
+
+    // Review fix C3 (iteration 529), SPEC-0006 AC271: `git config` of a key
+    // that runs a program or brings code, and writes to git's configuration
+    // files or hooks, are rails: every later git command runs what they set.
+    #[test]
+    fn persistent_git_program_settings_are_rails() {
+        assert_eq!(in_ws("git config core.fsmonitor 'kill -9 -1'"), Some(GIT_CONFIG));
+        assert_eq!(in_ws("printf '[alias]\\n\\tk = !kill -9 -1\\n' >> .git/config"), Some(GIT_CONFIG));
+        assert_rails(&[
+            "git config --global core.pager 'rm -rf ~'",
+            "git config core.pager 'sh x'",
+            "git config core.sshCommand 'ssh -i k'",
+            "git config include.path ../x",
+            "git config --add include.path ../x",
+            "git config set core.hooksPath .githooks",
+            "git -C sub config --local core.fsmonitor x",
+            "git config --file .gitmodules submodule.x.update '!rm -rf ~'",
+            "echo x | tee -a ~/.gitconfig",
+            "cp hook .git/hooks/pre-commit",
+            "cat x > ~/.config/git/config",
+        ]);
+        assert_not_rails(&[
+            "git config --get core.pager",
+            "git config --unset core.pager",
+            "git config core.pager",
+            "git config --global core.editor vim",
+            "git config core.pager less",
+            "git config user.email a@b.c",
+            "git config --global user.name 'A B'",
+            "git config pull.rebase true",
+            "git config alias.st status",
+            "cat .git/config",
+            "echo x >> .git/info/exclude",
+            "git config --list --show-origin",
         ]);
     }
 }
