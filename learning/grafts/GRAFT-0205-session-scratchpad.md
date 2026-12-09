@@ -241,3 +241,12 @@ already in the tree), the handle checked to be the same regular file, and
 at most 4 KiB read; anything else is kept as unmarked (SPEC-0003 AC171).
 With the old read, the new test hung. Test:
 `prune_reads_only_a_plain_small_marker`.
+
+Review fix (iteration 517, review 513 M2): 509 dropped every read-only path
+under the pad, so a workspace `.git` file with `gitdir: $PAD/gd` left that
+gitdir writable (live: `GDWROTE`); before 509 it was read-only. Now only the
+pad's own protected names are skipped (`read_only_paths_but`): what the
+workspace's or an expansion's names resolve to inside the pad stays
+read-only, and the directories leading to it can't be renamed (checked live
+under bubblewrap; the rest of the pad stays writable) (SPEC-0006 AC258).
+Test: `a_gitdir_in_the_scratchpad_named_by_the_workspace_stays_read_only`.

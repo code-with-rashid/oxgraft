@@ -1372,3 +1372,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   test fails. It passes with four busy loops on four cores (12 of 12 runs,
   debug and release), and still fails with the quadratic subscript scan of
   review fix 473 put back.
+- **AC258** (GRAFT-0205, GRAFT-0133, review fix M2, iteration 517) AC251
+  covers only the scratchpad's own entries: what the workspace's or an
+  expansion's protected names resolve to inside the scratchpad (a
+  workspace `.git` file whose `gitdir:` is there) stays read-only, with the
+  directories leading to it, as before 509.
