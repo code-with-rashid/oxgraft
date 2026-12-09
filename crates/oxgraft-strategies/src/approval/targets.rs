@@ -752,6 +752,13 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
     if value.len() == ANY.len_utf8() && value.starts_with(ANY) {
         return if cx.fed { Reach::Fed } else { Reach::Inside };
     }
+    // `{~,x}`, `{x,/etc}`: each alternative of a brace list is a target of
+    // its own (review fix 390).
+    if pattern.contains(ANY)
+        && let Some(words) = brace_alternatives(value)
+    {
+        return worst(words.iter().map(|w| reach(w, &alternative_pattern(w), cx)));
+    }
     let unknown = if cx.fed { Reach::Fed } else { Reach::Unknown };
     // A lone `$` (or one at the end) is what is left of a substitution that
     // couldn't be read: only known when it runs (review fix 373).
@@ -808,6 +815,81 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
         return Reach::Whole;
     }
     Reach::Inside
+}
+
+/// How many words a brace list may expand to before it is read as one.
+const MAX_ALTERNATIVES: usize = 64;
+
+/// The words the first comma brace list of `value` (`{a,b}`, not `${x}` or
+/// `{a..z}`) expands to, each expanded again; `None` when there is none
+/// (review fix 390).
+fn brace_alternatives(value: &str) -> Option<Vec<String>> {
+    let bytes = value.as_bytes();
+    let mut open = 0;
+    while let Some(at) = value[open..].find('{').map(|k| open + k) {
+        let (mut depth, mut commas, mut close) = (0usize, Vec::new(), None);
+        for (k, &b) in bytes.iter().enumerate().skip(at) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(k);
+                        break;
+                    }
+                }
+                b',' if depth == 1 => commas.push(k),
+                _ => {}
+            }
+        }
+        let close = close?;
+        if (at > 0 && bytes[at - 1] == b'$') || commas.is_empty() {
+            open = at + 1;
+            continue;
+        }
+        let (prefix, suffix) = (&value[..at], &value[close + 1..]);
+        let mut words = Vec::new();
+        let mut from = at + 1;
+        for end in commas.into_iter().chain([close]) {
+            let word = format!("{prefix}{}{suffix}", &value[from..end]);
+            match brace_alternatives(&word) {
+                Some(more) => words.extend(more),
+                None => words.push(word),
+            }
+            if words.len() > MAX_ALTERNATIVES {
+                return None;
+            }
+            from = end + 1;
+        }
+        return Some(words);
+    }
+    None
+}
+
+/// The pattern of a word a brace list or extglob expanded to: an expansion
+/// makes it all [`ANY`], a glob character is [`ANY`].
+fn alternative_pattern(word: &str) -> String {
+    if word.contains(['$', '`']) {
+        return ANY.to_string();
+    }
+    word.chars().map(|c| if matches!(c, '*' | '?' | '[') { ANY } else { c }).collect()
+}
+
+/// Where a set of alternatives lies taken together: outside when any is, or
+/// when they lie in different places that aren't inside (review fix 390).
+fn worst(reaches: impl Iterator<Item = Reach>) -> Reach {
+    let mut seen: Vec<Reach> = Vec::new();
+    for r in reaches.filter(|r| *r != Reach::Inside) {
+        if !seen.contains(&r) {
+            seen.push(r);
+        }
+    }
+    match seen.as_slice() {
+        [] => Reach::Inside,
+        [one] => *one,
+        _ if seen.contains(&Reach::Fed) && !seen.contains(&Reach::Outside) => Reach::Fed,
+        _ => Reach::Outside,
+    }
 }
 
 /// Whether the path component `v` is a glob that names nothing: it has a glob
@@ -1708,6 +1790,34 @@ mod tests {
             "echo rm -r ~",
             "cargo test rm",
         ]);
+    }
+
+    // Review fix 390, SPEC-0006 AC172: each alternative of a brace list is a
+    // target of its own.
+    #[test]
+    fn brace_alternatives_are_targets_of_their_own() {
+        assert_rails(&[
+            "rm -r {~,x}",
+            "rm -r {~/.ssh,x}",
+            "rm {x,~/.bashrc}",
+            "rm -r {/etc,x}",
+            "rm -r x{,/..}",
+            "rm -r {a,{b,~}}",
+            "shred -u {notes,~/.netrc}",
+            "rm -r {build,.}",
+            "chmod -R 000 {src,..}",
+            "find {build,~} -delete",
+        ]);
+        assert_not_rails(&[
+            "rm -r {build,dist}",
+            "rm -r {build,dist}/cache",
+            "rm -r target/{debug,release}",
+            "rm {a,b}.o",
+            "rm -r '{~,x}'",
+            "find . -name x -exec rm {} +",
+        ]);
+        assert_eq!(brace_alternatives("a{b,c{d,e}}f").unwrap(), ["abf", "acdf", "acef"]);
+        assert_eq!(brace_alternatives("${x}{a..c}"), None);
     }
 
     #[test]

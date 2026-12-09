@@ -769,3 +769,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `expect -c 'spawn rm -r ~'` are rails. Printers, pattern tools and
   version control (`echo`, `grep`, `rg`, `jq`, `git`, `gh` …) are not read
   this way, so `git commit -m 'drop rm -r ~'` is not a rail.
+- **AC172** (review fix 390, amends AC159 and AC164) Each word an unquoted
+  comma brace list expands to is a target of its own, nested lists too: the
+  word lies outside when any alternative does, or when they lie in
+  different places that aren't inside. `rm -r {~,x}`, `rm {x,~/.bashrc}`,
+  `rm -r {/etc,x}`, `rm -r x{,/..}` and `find {build,~} -delete` are rails;
+  `rm -r {build,dist}`, `rm -r target/{debug,release}` and `rm -r '{~,x}'`
+  are not.

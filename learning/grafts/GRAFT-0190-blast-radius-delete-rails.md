@@ -259,3 +259,11 @@ later destructive verb as that command, and walks each argument that holds
 a command line mentioning one as a script. Printers, pattern tools and
 version control are left out so commit messages and searches stay quiet
 (SPEC-0006 AC171). Test: `unknown_wrappers_are_judged_from_their_destructive_words`.
+
+## Review fix (iteration 390)
+
+A brace list read as one named word, so an alternative starting with `~` or
+`/` hid behind a harmless first one: `rm -r {~,x}`, `rm {x,~/.bashrc}`,
+`rm -r {/etc,x}` passed. `reach` now expands comma brace lists lexically
+(nested, at most 64 words) and takes the worst alternative (SPEC-0006
+AC172). Test: `brace_alternatives_are_targets_of_their_own`.
