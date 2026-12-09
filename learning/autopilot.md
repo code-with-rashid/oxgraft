@@ -159,7 +159,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-core2 findings (559–568)
 - [x] Third correctness review (report review-core3: 2 serious — a planted session file widens `--resume last` past the trust gate; `undo` from a planted session writes outside the workspace —, 3 correctness — piped chat input answers approvals, untrusted limits, trace compaction doubles the task —, 2 minor edit-format matches)
 - [x] Fix review-core3 findings (569–576)
-- [ ] Planted-workspace audit: everything Oxgraft reads from a cloned repo (config, hooks, MCP servers, skills, instructions files, .oxgraft state, git config, sandbox expansion) checked against the trust gate; fix confirmed bugs (577+)
+- [x] Planted-workspace audit (report review-planted: 3 high — submodule filter runs at session start, user MCP servers run repo code via cwd, planted `core.worktree` leaks `~/.ssh` through `/commit` —, 2 medium — protected paths by spelling and nested `.git`, `.oxgraft` symlinks —, 2 low; trust gate itself sound)
+- [ ] Fix review-planted findings (577–588)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
@@ -457,3 +458,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 15:30: review-core2 fixes (559–568): dangling symlinks out of the workspace refused, MCP stdio/HTTP robustness, hook variables by bytes with `_FILE` spill, checkpoints exact under .gitattributes and inside nested repos, untrusted workspaces can't turn checkpoints off. Open: nested-repo symlinks/special files not captured; untrusted `context_window`/`max_session_tokens` still settable.
 - 2026-12-09 16:10: third review: 7 confirmed bugs; two serious ones trust session files in the workspace (resume restores mode/allow rules, undo writes outside). Fixing fail-closed.
 - 2026-12-09 16:50: review-core3 fixes (569–576): planted session files can't widen a resume in an untrusted workspace or make undo leave the workspace; piped chat declines approvals; untrusted config only tightens budgets; trace compaction keeps one task copy; edit-format ambiguity and indentation fixes. Trade-off: undo of a session that changed files outside the workspace, or whose workspace moved, is now refused.
+- 2026-12-09 17:30: planted-workspace audit: 7 confirmed issues, 3 high (code execution via submodule git config and MCP server cwd; key leak via planted core.worktree). Fixing fail-closed.
