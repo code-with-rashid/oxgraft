@@ -170,7 +170,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-regress 1, 2, 5, 6 (607–612)
 - [x] Fix review-regress 3, 4 (checkpoints; after the review-grafts206 fixes land)
 - [x] Regression review of 599–614 (report review-regress2: 1 high since 567 — `hash-object --stdin-paths` unquotes a nested path starting with `"`, so a snapshot reads any file outside the workspace —, 1 medium — symlinked `.gitignore` read whole every snapshot —, 1 low-medium — names ending in CR —, 1 low, 3 unconfirmed)
-- [ ] Fix review-regress2 findings (from 630)
+- [x] Fix review-regress2 findings (624–628)
+- [ ] `changed_files` and other `git()` callers trim `-z` output (leading space on the first path lost); reproduce and fix
 - [x] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers: 3 correctness — Anthropic `model_context_window_exceeded` and OpenAI `length`/`content_filter` with tool calls lose the cut-off stop reason (cut-off calls execute), Anthropic in-stream `timeout_error`/`billing_error` not retried or classified —, 6 minor)
 - [x] Fix review-providers findings (615–623; finding 6 is proposed ADR 0022)
 - [x] Adversarial review of the GRAFT-0206–0209 trials (report review-grafts206: 1 high — `restore --only-agent` loses a renamed file —, 4 medium — rename conflicts missed, whitespace-ambiguous edit falls through to the typographic tier, user edits during a turn attributed to the agent, apply_patch rewrites context lines —, 5 low)
@@ -491,3 +492,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-10 01:20: review-grafts206 fixes (599–606): renames tracked in checkpoint diffs, `pre-turn N` snapshots so only tool-time changes count as the agent's (older sessions' turns are conflicts until --force), whitespace ambiguity stops the typographic tier, apply_patch keeps context lines, already-applied note only near the closest match, file-list escaping and caps.
 - 2026-12-10 01:50: review-regress 3–4 fixes (613–614): old gitlink checkpoints restore every other path and name the submodule dirs as NOT restored (`--only-agent` counts them as conflicts); nested-repo stat cache cuts an unchanged 16k-file snapshot from 1.14 s to 0.15 s. Regression queue empty.
 - 2026-12-10 02:40: review-providers fixes (615–623): cut-off replies (context window, `length`) no longer run their tool calls; in-stream provider errors classified by documented status; SSE line deadline and 16 MiB cap; BOM; object arguments; ADR 0022 proposed for unknown event types. review-regress2 fixes in flight (from 630).
+- 2026-12-10 03:10: review-regress2 fixes (624–628): nested-repo paths reach git literally (a `"`-prefixed path could read any file outside the workspace), rule fingerprint no-follow and capped, CR names skipped, cheaper `--only-agent` gitlink scan, failed check-ignore not cached.
