@@ -4927,6 +4927,8 @@ mod tests {
     // it can't be renamed. In the whole profile these rules come after the
     // writes allowed and before the read-only paths, so the templates'
     // write allowance can't reopen a protected path.
+    // Unix only: the expected profile text uses `/` joins (Seatbelt is macOS).
+    #[cfg(unix)]
     #[test]
     fn seatbelt_denies_moving_hidden_paths() {
         let ws = PathBuf::from("/Users/me/ws");
