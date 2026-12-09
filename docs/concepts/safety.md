@@ -232,7 +232,17 @@ workspace (`[include] path = ../shared.gitconfig`, `includeIf` whatever its
 condition; a missing one gets an empty placeholder file) are read-only too,
 and the directories leading to them
 (a nested work tree included) can't be renamed, so a repository can't be
-moved aside and replaced by a writable copy. To find nested repositories
+moved aside and replaced by a writable copy. Paths are resolved as the
+kernel resolves them: in `../later/../local.inc` a missing `later` gets a
+read-only placeholder directory and an existing one can't be renamed, so it
+can't be swapped for a link that sends git elsewhere. A hooks directory is
+taken from every config file followed, so one an `onbranch:` include names
+is read-only before the branch changes. Each config file is read by git
+once and remembered until it changes, which keeps the lookup to a few
+milliseconds per command. A config git only warns about (an include naming
+a directory, which is then only kept from being replaced) doesn't stop the
+sandbox; a protected path whose name isn't valid UTF-8 does, since it can't
+be named to bubblewrap or Seatbelt exactly. To find nested repositories
 Oxgraft walks the whole workspace before each sandboxed command, gitignored
 directories too (a command could write `.gitignore`); directories that haven't
 changed since the last walk cost one `lstat` each, so a 250,000-file

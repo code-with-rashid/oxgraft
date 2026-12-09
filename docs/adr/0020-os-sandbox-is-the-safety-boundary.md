@@ -178,6 +178,29 @@ Not covered (AC359): includes added later from outside the workspace,
 includes of a repository the command creates, a `~/` include read under
 another `HOME`, and nested repositories below extra writable paths.
 
+An independent review of that lookup (iterations 734–738, SPEC-0006
+AC370–AC377) found a sandbox escape and three smaller faults, each
+reproduced first. The escape (confirmed with bubblewrap): paths were folded
+lexically, so with `include.path = ../later/../local.inc` and `later`
+missing only `local.inc` was protected, and a command could make `later` a
+link and write the file git really read. Paths are now resolved as the
+kernel does; a missing directory a `..` steps out of gets a read-only
+placeholder, and an existing one is pinned (AC372, AC373). A config file
+whose name isn't UTF-8 was handed to git re-encoded and read as "no
+includes"; it is now passed as bytes, git failing on a file that exists
+refuses, and any protected path that can't be named exactly to bubblewrap
+or Seatbelt refuses the sandbox (AC370, AC371). The lookups no longer run
+git in each repository: the system and global files are listed once per
+command, each file is read alone once and remembered by its identity,
+times and size, and `core.hooksPath` is taken from every file followed
+(AC374; 21 repositories went from about 70–90 ms to about 3 ms per command,
+AC376). Config git only warns about (a directory include, an include it
+can't expand, many includes outside the workspace) no longer refuses the
+sandbox (AC375). Still open (AC377): settings the user's later git takes
+from another `HOME`, `GIT_CONFIG_GLOBAL` or `-c`; an empty global or system
+config inside a writable root; file systems that don't keep change times;
+and macOS, unconfirmed.
+
 Neither layer protects the workspace's own files (`rm -r src`). Checkpoints
 cover that. The default profile today has `sandbox = "none"`. Windows has no
 OS sandbox.
