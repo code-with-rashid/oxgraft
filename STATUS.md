@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679 and 687–689 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707 and 710–711 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679 and 687–689 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -117,8 +117,15 @@ repos). macOS Seatbelt `/dev/tty` and Mach-service exposure is unconfirmed and
 unfixed (ADR 0020 known gaps). Follow-ups (692–699): as root the sandbox keeps
 CAP_CHOWN/DAC_OVERRIDE/FOWNER so docker-mounted checkouts stay writable; the
 nested-repo walk is cached with a 20 s budget (no entry caps); nested work trees
-can't be renamed inside the sandbox. Open gap: a repo config `[include]` of a
-workspace file lets a sandboxed command set `core.fsmonitor` (queued).
+can't be renamed inside the sandbox. 710–711 close the `[include]` gap: config
+files the workspace's repos read or include (any `includeIf` condition) are
+read-only in the sandbox, a missing one as an empty placeholder file; a
+symlink on the way, a broken config or >10 levels / >64 files refuses the
+sandbox (SPEC-0006 AC355–AC359). Maintainer question: on a Mac without the
+Command Line Tools the `/usr/bin/git` stub now refuses the sandbox (unconfirmed;
+should `trusted_git` skip the stub?). Also: is refusing a symlinked include
+target in the workspace acceptable, and is the placeholder file for a missing
+include preferred over a read-only parent or refusal?
 Extensions (700–707), behaviour changes for the maintainer: writing subagents
 run no `verify_command`, and their hooks start in the parent workspace without
 secrets; hook scripts in the workspace, temp dir or sandbox-writable roots are
