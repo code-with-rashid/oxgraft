@@ -515,7 +515,7 @@ mod tests {
             assert!(signals(cmd), "{cmd} should be a rail");
         }
         for cmd in [
-            "for p in 1 2; do kill $p; done",
+            "for p in 4312 4313; do kill $p; done",
             "sh -c 'kill \"$(cat server.pid)\"'",
             "pgrep -f server; for f in *.pid; do kill $(cat $f); done",
             "while read p; do kill $p; done < server.pids",

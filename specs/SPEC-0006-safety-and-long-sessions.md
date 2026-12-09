@@ -1560,3 +1560,22 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   a git configuration key (`git config 2>/dev/null core.pager id`) is
   judged as if it weren't there. `sh -c 'echo hi' 2>/dev/null` and `xargs
   -n1 echo < list.txt` stay allowed.
+- **AC278** (GRAFT-0195, GRAFT-0190, review fixes S3 and C3, iteration
+  536) One rule for a command word only known when it runs, on any line:
+  a `for` name over plain words holds each of them, so `for c in kill; do
+  $c -9 -1; done` and `for t in -1; do kill $t; done` are judged as `kill
+  -9 -1` and `kill -1` (and `for py in python3.11 python3.12; do $py -m
+  pytest; done` as each Python); the output of a command substitution, or
+  a value built from one, as the program (`$(compgen -c | grep ^kil) -9
+  -1`, `p=$(printf 'ki%s' ll); $p -9 -1`, `"$(printf kil)l"`, `set --
+  $(…); "$1"`) is a rail, and a `mapfile`/`read` array element is judged
+  like the name (AC269); a substitution alone as the whole command runs
+  its output like `eval`: printed text is walked, other output is a rail
+  where the line reaches out (`eval "$(ssh-agent -s)"` stays allowed);
+  `${NAME:-DEFAULT}` of a name the line doesn't set is judged as DEFAULT
+  (`${N:-kill} -9 -1` asks, `cc=${CC:-gcc}; $cc …` doesn't). Environment
+  variables (`$EDITOR`) and a substitution before a literal program name
+  (`$(npm bin)/eslint`) stay allowed. A git configuration key only known
+  when it runs (`git config "$k" id`, `core.$x`, `git -c "$k=id"`) is a
+  rail, as a dynamic `GIT_CONFIG_KEY_n` is (AC266). `kill $p` over a
+  loop of `1 2` now reads `kill 1`, which AC186 makes a rail.

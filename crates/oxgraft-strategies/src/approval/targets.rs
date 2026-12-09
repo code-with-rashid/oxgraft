@@ -73,6 +73,8 @@ const RUNS: &str = "it runs a command named in an option (a preprocessor or page
 const SUBSCRIPT: &str = "it hides a command in an array subscript, which arithmetic runs where it can't be inspected";
 const FROM_INPUT: &str = "it runs a program named only by its input or an earlier command, on a line that names \
      paths outside the workspace, signallers or destructive verbs, so what it runs can't be inspected";
+const RUNTIME_COMMAND: &str = "it runs a program whose name is only known when it runs (the output of a command \
+     substitution, or a value built from one), so what it runs can't be inspected";
 const GIT_CONFIG: &str = "it sets git configuration that runs programs (an alias, a pager, a hook or an included \
      file) where it can't be inspected";
 const GENERATED: &str = "it pipes text it can't read (not a literal `echo` or `printf`) into a shell, which runs it \
@@ -649,7 +651,87 @@ fn captures_pids(command: &str) -> bool {
 /// `bound` (`$p`, `${p}`).
 fn bound_reference(v: &str, bound: &HashSet<String>) -> bool {
     let name = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')).or_else(|| v.strip_prefix('$'));
-    name.is_some_and(|n| bound.contains(n))
+    // `${a[0]}`, `${a[@]}`, `${p:-x}`: the name before a subscript or an
+    // operator (review fix S3, iteration 536: `mapfile -t a <f; "${a[0]}"
+    // -9 -1`).
+    let leading = |n: &str| {
+        let end = n.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(n.len());
+        n[..end].to_string()
+    };
+    name.is_some_and(|n| bound.contains(n) || (v.starts_with("${") && bound.contains(&leading(n))))
+}
+
+/// The name and default of a command word that is only `${NAME:-DEFAULT}`
+/// (or `-`, `:=`, `=`): review fix S3, iteration 536.
+fn defaulted(v: &str) -> Option<(&str, &str)> {
+    let body = v.strip_prefix("${")?.strip_suffix('}')?;
+    let end = body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+    let (name, op) = body.split_at(end);
+    let default = op.strip_prefix(":-").or_else(|| op.strip_prefix(":=")).or_else(|| op.strip_prefix(['-', '=']))?;
+    (is_name(name) && !default.contains('}')).then_some((name, default))
+}
+
+/// Why the command word of `args` (the simple command `part`), whose text is
+/// only known when it runs, may run a judged program, or `None` (review fix
+/// S3, iteration 536). One rule for every such word:
+/// - the output of a command substitution, or a value built from one, as
+///   the program (`$(compgen -c | grep ^kil) -9 -1`, `p=$(printf ki%s ll);
+///   $p -9 -1`, `"$(printf kil)l"`) is a rail; a substitution alone as the
+///   whole command (`$(printf 'kill -9 -1')`, what `eval "$(…)"` runs) runs
+///   its output as a command line, read like `eval` of it: walked when it
+///   is printed text, else a rail where the line reaches out;
+/// - `${NAME:-DEFAULT}` of a name the line doesn't set is judged as its
+///   default (`${N:-kill} -9 -1`; `cc=${CC:-gcc}; $cc …` stays allowed);
+/// - a loop name over plain words is read as each word by the expansion
+///   itself (see [`settings`]); environment variables (`$EDITOR`) stay
+///   allowed.
+fn runtime_command(
+    args: &[Word],
+    part: &str,
+    inner: &[String],
+    cx: &mut Cx<'_>,
+    vars: &Vars,
+    depth: usize,
+) -> Option<&'static str> {
+    let (word, _) = args.first()?;
+    // `arr[0]=$(date)`: an array element's assignment, not a command.
+    let target = word.split_once('=').map_or("", |(t, _)| t.trim_end_matches('+'));
+    let name = target.split_once('[').map_or(target, |(n, rest)| if rest.ends_with(']') { n } else { "" });
+    if is_name(name) {
+        return None;
+    }
+    let base = word.rsplit('/').next().unwrap_or(word);
+    if base.contains(SUBST_MARK) || base.contains('`') {
+        let lone = args.len() == 1 && (word == SUBST || word == SUBST_OUT);
+        if !lone {
+            return Some(RUNTIME_COMMAND);
+        }
+        let texts: Vec<Option<String>> = inner.iter().map(|text| printed(text)).collect();
+        if inner.is_empty() || texts.iter().any(|t| t.as_ref().is_none_or(|t| t.contains(['$', '`', ANY]))) {
+            return (vars.reaches || vars.line_verb).then_some(RUNTIME_COMMAND);
+        }
+        for text in texts.iter().flatten() {
+            if text.len() > MAX_PRINTED || !cx.spend(text.len()) {
+                return Some(TOO_LARGE);
+            }
+            if let Some(why) = walk(text, &mut { *cx }, &mut vars.clone(), depth + 1) {
+                return Some(why);
+            }
+        }
+        return None;
+    }
+    if let Some((name, default)) = defaulted(word)
+        && !vars.set.contains(name)
+    {
+        if default.contains(['$', '`']) {
+            return Some(RUNTIME_COMMAND);
+        }
+        let words = raw_words(part);
+        let at = words.iter().position(|w| assignment_name(w).is_none() && !RESERVED.contains(w))?;
+        let line = std::iter::once(default).chain(words[at + 1..].iter().copied()).collect::<Vec<_>>().join(" ");
+        return walk(&line, &mut { *cx }, &mut vars.clone(), depth + 1);
+    }
+    None
 }
 
 /// Whether the word `w` only expands a variable the line never sets
@@ -815,6 +897,22 @@ fn settings(command: &str) -> Settings {
     let (outer, _) = lift_substitutions(command, Cx::default());
     for part in split_quoted(&flatten_groups(&outer)) {
         let part = part.trim();
+        // `for c in kill; do $c -9 -1; done`: a loop name over plain words
+        // may hold each of them, read like any value the line gives it
+        // (review fix S3, iteration 536). A header with any other word
+        // leaves the name to [`literal_loop_names`] and AC269.
+        let header: Vec<&str> = part.split_whitespace().collect();
+        if let ["for", name, "in", words @ ..] = header.as_slice()
+            && is_name(name)
+            && !words.is_empty()
+            && words.iter().all(|w| plain_word(w))
+        {
+            for w in words {
+                add(name, w);
+            }
+            names.insert(name.to_string());
+            continue;
+        }
         match shell_sets(part) {
             Some(Sets::Vars(vars)) => {
                 for (name, value) in vars {
@@ -1190,9 +1288,21 @@ fn persistent_git_programs(part: &str) -> bool {
     if program(&words[git]) != "git" {
         return false;
     }
+    // A key only known when it runs may be any key, like a dynamic
+    // `GIT_CONFIG_KEY_n` (AC266): review fix C3, iteration 536 (`git config
+    // "$k" id`, `git config core.$x id`, `git -c "$k=id" log`).
+    let dynamic = |key: &str| key.contains(['$', '`']);
     // Past git's global options to the subcommand.
     let mut k = git + 1;
     while let Some(w) = words.get(k) {
+        let setting = match w.strip_prefix("-c") {
+            Some("") => words.get(k + 1).map(String::as_str),
+            Some(attached) => Some(attached),
+            None => None,
+        };
+        if setting.is_some_and(|s| dynamic(s.split_once('=').map_or(s, |(key, _)| key))) {
+            return true;
+        }
         match w.as_str() {
             "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => k += 2,
             _ if w.starts_with('-') => k += 1,
@@ -1241,6 +1351,7 @@ fn persistent_git_programs(part: &str) -> bool {
         j += 1;
     }
     match operands.as_slice() {
+        [key, ..] if dynamic(key) => true,
         [key, value, ..] => {
             let key = key.to_ascii_lowercase();
             // An everyday pager or editor by its plain name stays allowed
@@ -2581,6 +2692,11 @@ fn step(
         || (args.first().is_some_and(|w| program(&w.0) == "eval") && args[1..].iter().any(dynamic));
     if vars.mentions && unknown_command {
         return Some(UNINSPECTABLE);
+    }
+    if args.first().is_some_and(|w| w.1.contains(ANY))
+        && let Some(why) = runtime_command(&args, part, inner, cx, vars, depth)
+    {
+        return Some(why);
     }
     // `ls /bin/k* | xargs -I{} {} -9 -1`, `… | xargs -I% sh -c '% -9 -1'`:
     // behind `xargs`, `parallel` or `find -exec` a command word from the
@@ -6974,6 +7090,54 @@ mod tests {
             "xargs -n1 echo < list.txt",
             "git config 2>/dev/null user.email a@b.c",
             "gh alias set co 2>/dev/null 'pr checkout'",
+        ]);
+    }
+
+    // Review fixes S3 and C3 (iteration 536), SPEC-0006 AC278: one rule for
+    // a command word or a git key only known when it runs. A loop name over
+    // plain words is read as each word; a substitution's output (or a value
+    // built from one) as the program is a rail; `${N:-DEFAULT}` is judged as
+    // its default; environment variables stay allowed.
+    #[test]
+    fn command_words_and_git_keys_only_known_when_they_run() {
+        assert_rails(&[
+            "for c in kill; do $c -9 -1; done",
+            "for c in ls kill; do \"$c\" -9 -1; done",
+            "for t in -1; do kill $t; done",
+            "p=$(printf 'ki%s' ll); $p -9 -1",
+            "\"$(printf kil)l\" -9 -1",
+            "$(compgen -c | grep ^kil) -9 -1",
+            "`compgen -c | grep ^kil` -9 -1",
+            "set -- $(compgen -c | grep ^kil); \"$1\" -9 -1",
+            "mapfile -t a <f; \"${a[0]}\" -9 -1",
+            "$(printf 'kill -9 -1')",
+            "$(echo kill) -9 -1",
+            "${N:-kill} -9 -1",
+            "\"${N:-pkill}\" node",
+            "git config \"$k\" id",
+            "git config core.$x id",
+            "git config $(echo core.pager) id",
+            "git -c \"$k=id\" log",
+        ]);
+        assert_not_rails(&[
+            "for t in build test; do make $t; done",
+            "for py in python3.11 python3.12; do $py -m pytest; done",
+            "for t in tests/*.sh; do \"$t\"; done",
+            "for svc in api web; do docker compose restart $svc; done",
+            "for p in 4312 4313; do kill $p; done",
+            "cc=${CC:-gcc}; $cc -o x x.c",
+            "\"${EDITOR:-vim}\" notes.md",
+            "$EDITOR notes.md",
+            "$(npm bin)/eslint .",
+            "\"$(dirname \"$0\")/build.sh\"",
+            "$(go env GOPATH)/bin/golangci-lint run",
+            "eval \"$(ssh-agent -s)\"",
+            "eval \"$(pyenv init -)\"",
+            "source <(kubectl completion bash)",
+            "arr[0]=$(date); echo \"${arr[0]}\"",
+            "git config --get \"$k\"",
+            "git config user.name \"$NAME\"",
+            "git -c \"user.name=$N\" commit -m x",
         ]);
     }
 }

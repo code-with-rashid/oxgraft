@@ -377,3 +377,16 @@ time from facts gathered once per word, with the same verdicts (the r59–r61
 corpora are unchanged). Everyday build, test, xargs, find and loop commands
 are pinned as allowed. Tests: `review_522_checks_grow_linearly`,
 `everyday_commands_stay_allowed_beside_review_522_rails`.
+
+Review fix (iteration 536, review 534 S3 and C3): command words whose
+value the line knows or builds escaped the signaller rail: AC269's
+plain-word loop exemption let `for c in kill; do $c -9 -1; done` through
+without judging its values, and a substitution as the program (`p=$(printf
+'ki%s' ll); $p -9 -1`, `$(compgen -c | grep ^kil) -9 -1`) was only a rail
+where the line quoted a destructive verb. One rule now covers them
+(`runtime_command`): a `for` name over plain words holds each word as a
+value the expansion reads, a substitution's output as the program is a
+rail (a lone substitution runs like `eval` of it), and `${NAME:-DEFAULT}`
+is judged as DEFAULT. A git configuration key with an expansion is a rail,
+like AC266's environment keys. SPEC-0006 AC278. Test:
+`command_words_and_git_keys_only_known_when_they_run`.
