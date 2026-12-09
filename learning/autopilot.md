@@ -133,6 +133,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review 400–416 fallback/profile findings: broken fallback member turns retryable into fatal, rests vs retries, merged cut-off text, chat fallback silent, allowlist and subagents, safety line in prompt overrides (430+)
 - [x] Review of iterations 417–439 (value sets in the rails, runner fail-closed, fallback chain fixes, profile allowlist/prompt fixes)
 - [x] Fix review 417–439 findings with coarse fail-closed rules (shift past the end, special-builtin prefix assignments, mix enumeration slow and noisy, quoted pid finders, runner option values) (440+)
+- [ ] Review of iterations 440–461 (coarse rails rules, per-conversation fallback rests, sentinel signal ignore, saved-output lock)
+- [ ] ADR 0019 (proposed): reasoning-token count on the thinking line (STATUS Next up 4)
 - [x] Discovery: first reviews of freehand (microsoft/FreeHand) and janus; 13 non-harnesses ignored; grafts started:
   - [x] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
   - [x] (415) GRAFT-0199 minimal-scaffolding eval profile (tool allowlist + system-prompt override)
