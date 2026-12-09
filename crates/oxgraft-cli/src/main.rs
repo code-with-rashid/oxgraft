@@ -2033,7 +2033,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
     out
 }
 
-use oxgraft_core::git::NO_SUBMODULES;
+use oxgraft_core::git::{NO_SUBMODULES, STAGED_SUBMODULES};
 
 /// `/commit` (GRAFT-0103, after Aider's /commit): commit the staged changes, or
 /// when nothing is staged, changes to tracked files plus the new files this
@@ -2067,7 +2067,7 @@ fn commit_with_message(
     };
     let mut left_out: Vec<String> = Vec::new();
     let we_staged =
-        !has_staged(git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet", NO_SUBMODULES])?)?;
+        !has_staged(git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet", STAGED_SUBMODULES])?)?;
     if we_staged {
         let untracked = String::from_utf8_lossy(&git(&["ls-files", "--others", "--exclude-standard", "-z"])?.stdout)
             .split('\0')
@@ -2127,7 +2127,8 @@ fn commit_staged(
     model: &str,
 ) -> Result<String, String> {
     use oxgraft_seams::{CompletionRequest, Message};
-    if git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet", NO_SUBMODULES])?.status.code() == Some(0)
+    if git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet", STAGED_SUBMODULES])?.status.code()
+        == Some(0)
     {
         return Err("nothing to commit".into());
     }
@@ -2145,7 +2146,7 @@ fn commit_staged(
         "--name-only",
         "--no-renames",
         "-z",
-        NO_SUBMODULES,
+        STAGED_SUBMODULES,
     ])?;
     let outside: Vec<String> = String::from_utf8_lossy(&staged.stdout)
         .split('\0')
@@ -2159,12 +2160,12 @@ fn commit_staged(
         ));
     }
     let files = String::from_utf8_lossy(
-        &git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only", NO_SUBMODULES])?.stdout,
+        &git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only", STAGED_SUBMODULES])?.stdout,
     )
     .trim()
     .to_string();
     let diff: String = String::from_utf8_lossy(
-        &git(&["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", NO_SUBMODULES])?.stdout,
+        &git(&["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", STAGED_SUBMODULES])?.stdout,
     )
     .chars()
     .take(30_000)

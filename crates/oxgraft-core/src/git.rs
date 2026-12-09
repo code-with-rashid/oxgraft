@@ -63,6 +63,12 @@ fn base(cmd: &mut Command) -> &mut Command {
 /// carries, so git never looks inside a submodule (SPEC-0006 AC293).
 pub const NO_SUBMODULES: &str = "--ignore-submodules=all";
 
+/// For `diff --cached` only (index against `HEAD`; review fix, SPEC-0004
+/// AC62): a staged submodule bump (the gitlink itself) counts as a change,
+/// while the submodule's work tree, and so its config, is never looked at.
+/// `=all` would hide the bump, so `/commit` said "nothing to commit".
+pub const STAGED_SUBMODULES: &str = "--ignore-submodules=dirty";
+
 /// Environment variables that point git at another repository, index or work
 /// tree than the one found from the directory; [`harden_in`] removes them so
 /// the repository is always the one that holds the workspace (SPEC-0006 AC294).

@@ -157,3 +157,14 @@ regular file. SPEC-0006 AC298; tests
 `commit_with_a_fifo_gitattributes_fails_instead_of_hanging`,
 `commit_with_a_pipe_for_gitattributes_fails_within_its_bound`,
 `pipes_git_would_wait_on_are_refused_or_timed_out`.
+
+## Review fix (iteration 610): staged submodule bumps
+
+review-regress 5: `--ignore-submodules=all` also hid a staged gitlink change,
+so `/commit` with only a submodule bump staged said "nothing to commit" (or,
+with other tracked changes, staged and committed those too). The index-vs-HEAD
+checks in `/commit` (the staged test, the staged name list and the diff sent
+to the model) now use `--ignore-submodules=dirty`, which compares the gitlink
+but never enters the submodule's work tree; work-tree commands keep `=all`.
+SPEC-0004 AC62; test `commit_a_staged_submodule_bump` (a real submodule bump,
+with a dirty submodule carrying a clean filter that must not run).

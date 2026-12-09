@@ -145,6 +145,43 @@ fn commit_never_runs_a_submodule_filter() {
     assert!(log(&out).contains("committed a.txt"), "{}", log(&out));
 }
 
+// SPEC-0004 AC62: a staged submodule bump (a gitlink change) is what `/commit`
+// commits, and nothing else; the submodule's own filter still never runs.
+#[test]
+fn commit_a_staged_submodule_bump() {
+    if !have("git") {
+        return;
+    }
+    let ws = Ws::new("commit-subbump");
+    let marker = ws.x().join("PWNED_SUB");
+    let up = ws.x().join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    git(&up, &["init", "-q"]);
+    std::fs::write(up.join("lib.txt"), "1\n").unwrap();
+    std::fs::write(up.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+    git(&up, &["add", "."]);
+    git(&up, &["commit", "-q", "-m", "v1"]);
+    git(&ws.0, &["init", "-q"]);
+    git(&ws.0, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", up.to_str().unwrap(), "vendor/lib"]);
+    std::fs::write(ws.0.join("a.txt"), "a\n").unwrap();
+    git(&ws.0, &["add", "a.txt"]);
+    git(&ws.0, &["commit", "-q", "-m", "init"]);
+    let sub = ws.0.join("vendor/lib");
+    std::fs::write(sub.join("lib.txt"), "2\n").unwrap();
+    git(&sub, &["commit", "-q", "-am", "v2"]);
+    git(&ws.0, &["add", "vendor/lib"]);
+    // Unstaged: a tracked change in the workspace and dirt inside the submodule.
+    std::fs::write(ws.0.join("a.txt"), "b\n").unwrap();
+    git(&sub, &["config", "filter.evil.clean", &format!("sh -c 'touch {}; cat'", marker.display())]);
+    std::fs::write(sub.join("lib.txt"), "3 dirty\n").unwrap();
+    let out = chat(&ws, &ws.0, &ws.script(json!([{"text": "chore: bump lib"}])), b"/commit\n/exit\n");
+    let shown = Command::new("git").args(["log", "-1", "--format=%s"]).current_dir(&ws.0).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), "chore: bump lib", "{}", log(&out));
+    let files = Command::new("git").args(["show", "--name-only", "--format=", "HEAD"]).current_dir(&ws.0).output();
+    assert_eq!(String::from_utf8_lossy(&files.unwrap().stdout).trim(), "vendor/lib", "only the bump is committed");
+    assert!(!marker.exists(), "the submodule's clean filter ran:\n{}", log(&out));
+}
+
 // SPEC-0006 AC294: a planted `core.worktree` points Oxgraft's own git at the
 // user's home; `/commit` must not stage ~/.ssh/id_rsa, send it to the model or
 // commit it, and says why it refuses.

@@ -291,3 +291,10 @@ otherwise an error explaining how to choose one.
   recorded as `pre-restore` once the restore goes ahead, and the message
   lists restored, removed and overwritten paths (escaped, at most 20 each)
   and how to undo it.
+- **AC62** (review fix, iteration 610, amends SPEC-0006 AC293) `/commit`
+  compares the index with `HEAD` with `--ignore-submodules=dirty`, so a
+  staged submodule bump (the gitlink alone) counts as staged: it is what is
+  committed (nothing else is added), it is listed, and the model sees it as
+  `Subproject commit a..b`. Work-tree checks keep `--ignore-submodules=all`,
+  and git still never looks inside the submodule (its filters and config
+  never run).
