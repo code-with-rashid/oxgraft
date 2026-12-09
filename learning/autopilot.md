@@ -136,8 +136,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Review of iterations 440–461 (coarse rails rules, per-conversation fallback rests, sentinel signal ignore, saved-output lock)
 - [ ] Fix review 440–461 findings with coarse rules: uncertain IFS, aliases, functions forwarding to kill, NOT_RUNNERS that run commands, same-line symlinks, `mv`/`rsync --delete` (462+)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
-  - [ ] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
-  - [ ] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
+  - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
+  - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
 - [x] ADR 0019 (proposed): reasoning-token count on the thinking line (STATUS Next up 4); GRAFT-0201 proposed
 - [x] Discovery: first reviews of freehand (microsoft/FreeHand) and janus; 13 non-harnesses ignored; grafts started:
   - [x] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
@@ -404,5 +404,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 06:20: ADR 0019 (reasoning-token count, proposed) and GRAFT-0201 written; needs maintainer acceptance (seam change: optional `Usage.reasoning_tokens`).
 - 2026-12-09 06:45: review of 440–461: no regressions from 440–449 (fallback LRU, sentinel and saved-output fixes held up), but 3 older structural gaps (uncertain IFS, aliases under dash `sh -c`, functions forwarding args to `kill`) that 443 exposed more widely; fixes 462+ with coarse fail-closed rules (R51).
 - 2026-12-09 06:55: reviewed opencode v2.5.0 and deepagents-code 0.2.19; proposals GRAFT-0202, 0203 started (490–491).
+- 2026-12-09 06:45: GRAFT-0202 and 0203 implemented as trials (490–491).
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
