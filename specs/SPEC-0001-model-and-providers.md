@@ -564,3 +564,11 @@ provider-neutral conversation model and a small `Provider` trait.
   tool calls make it tool use. So core runs no call of a cut-off reply
   (they are refused as possibly incomplete) and does not re-ask the model
   about a cut-off call as malformed.
+- **AC133** (review fix, iteration 615, amends AC8) An error event inside
+  an Anthropic-format stream (Anthropic, Vertex, Bedrock) is classified by
+  the HTTP status Anthropic documents for its error type, and carries that
+  status: `timeout_error` (504), `api_error` (500), `rate_limit_error`
+  (429) and `overloaded_error` (529) are retried and move a fallback chain;
+  `billing_error` (402) is a quota error (not retried; the chain's quota
+  rule applies); authentication and permission errors are auth errors. An
+  unknown type stays a client error with no status.

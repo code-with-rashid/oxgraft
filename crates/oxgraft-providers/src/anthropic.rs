@@ -429,13 +429,18 @@ impl StreamState {
             }
             Some("message_stop") => self.done = true,
             Some("error") => {
-                let kind = match v.pointer("/error/type").and_then(Value::as_str) {
-                    Some("overloaded_error" | "api_error" | "rate_limit_error") => ErrorKind::Transient,
-                    Some("authentication_error" | "permission_error") => ErrorKind::Auth,
-                    _ => ErrorKind::BadRequest,
-                };
                 let message = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("stream error");
-                return Err(ProviderError::new(self.provider, kind, format!("stream error: {message}")));
+                let mut err =
+                    ProviderError::new(self.provider, ErrorKind::BadRequest, format!("stream error: {message}"));
+                // An error event carries the error type Anthropic documents
+                // for each HTTP status, not the status itself: take the
+                // documented status, so retries and a fallback chain treat it
+                // as the same error sent before the stream (SPEC-0001 AC133).
+                if let Some(status) = v.pointer("/error/type").and_then(Value::as_str).and_then(error_type_status) {
+                    err.kind = crate::http::classify(status);
+                    err.status = Some(status);
+                }
+                return Err(err);
             }
             _ => {} // ping and future event types
         }
@@ -450,6 +455,24 @@ impl StreamState {
         self.message["content"] = Value::Array(self.blocks.into_iter().filter(|b| !b.is_null()).collect());
         parse_response_as(&self.message, self.provider)
     }
+}
+
+/// The HTTP status Anthropic documents for an error `type`
+/// (docs.anthropic.com, "Errors"), for errors sent inside a stream.
+fn error_type_status(kind: &str) -> Option<u16> {
+    Some(match kind {
+        "invalid_request_error" => 400,
+        "authentication_error" => 401,
+        "billing_error" => 402,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        "request_too_large" => 413,
+        "rate_limit_error" => 429,
+        "api_error" => 500,
+        "timeout_error" => 504,
+        "overloaded_error" => 529,
+        _ => return None,
+    })
 }
 
 impl Anthropic {
@@ -775,5 +798,34 @@ mod tests {
         });
         assert_eq!(parse_response(&v).unwrap().stop, StopReason::MaxTokens);
         assert_eq!(parse_response_as(&v, "vertex").unwrap().stop, StopReason::MaxTokens);
+    }
+
+    // SPEC-0001 AC133 (review fix, iteration 615): an error event in the
+    // stream is classified like the HTTP status Anthropic documents for its
+    // type: timeouts are retried and move a fallback chain, a billing error
+    // is a quota error.
+    #[test]
+    fn stream_error_types_carry_their_documented_status() {
+        let error = |kind: &str| {
+            let mut state = StreamState::default();
+            state.apply(r#"{"type":"message_start","message":{"content":[],"usage":{}}}"#, &mut |_| {}).unwrap();
+            let event = json!({"type": "error", "error": {"type": kind, "message": "m"}}).to_string();
+            state.apply(&event, &mut |_| {}).unwrap_err()
+        };
+        for (kind, status) in
+            [("timeout_error", 504), ("overloaded_error", 529), ("api_error", 500), ("rate_limit_error", 429)]
+        {
+            let e = error(kind);
+            assert!(e.retryable(), "{kind}: {e:?}");
+            assert_eq!(e.status, Some(status), "{kind}");
+            assert!(crate::fallback::Cause::of(&e).is_some(), "{kind}: the chain moves");
+        }
+        let billing = error("billing_error");
+        assert!(!billing.retryable());
+        assert_eq!(crate::fallback::Cause::of(&billing), Some(crate::fallback::Cause::Quota));
+        assert_eq!(error("authentication_error").kind, ErrorKind::Auth);
+        assert_eq!(error("invalid_request_error").kind, ErrorKind::BadRequest);
+        let unknown = error("some_future_error");
+        assert_eq!((unknown.kind, unknown.status), (ErrorKind::BadRequest, None));
     }
 }
