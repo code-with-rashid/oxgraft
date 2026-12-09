@@ -670,3 +670,23 @@ same `))`, so the scan goes on from that `))` and checks each byte once:
 built once and scanned only where it differs. Tests:
 `pathological_expansions_finish_quickly_and_fail_closed`,
 `substitutions_in_array_subscripts_are_rails`.
+
+## Review fix (iteration 480)
+
+470 counted only deletes written after the link on the line, so a delete
+that runs later anyway (`trap 'rm -r x/*' EXIT; ln -s /home/me x`, `(sleep
+1; rm -r x/*) & ln -s /home/me x`) and overwrites through the link (`ln -s
+/home/me/.bashrc x; echo > x`, `mv /home/me/.bashrc x; : > x`) were
+allowed. Coarsely: a `trap` or a background `&` makes a delete anywhere on
+the line count for every part, and an output redirect (not to `/dev/null`
+or a descriptor), `tee`, `cp`, `dd`, `install` or `sed -i` counts as a
+delete for the `ln`/`mv` rule (SPEC-0006 AC235). Test:
+`links_moves_and_archivers_that_delete_outside_are_rails`.
+
+## Review fix (iteration 481)
+
+470 counted the word `clean` as a delete, so `ln -sf
+"$(pwd)/target/release/app" ~/.local/bin/app && cargo clean` asked.
+`cargo clean`/`make clean` delete build output, not what a link names;
+the word no longer counts (SPEC-0006 AC236). Test:
+`links_moves_and_archivers_that_delete_outside_are_rails`.

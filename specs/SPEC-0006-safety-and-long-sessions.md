@@ -1213,3 +1213,18 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `))` after it, going on from there. `echo ` followed by 60,000 `((` is
   judged in well under a second (it took 3.1 s in a release build), and
   `echo $((1)) $(( (2) )) $((X=-1)); kill $X` is still a rail.
+- **AC235** (review fix 480, amends AC225) For the `ln`/`mv` rule of
+  AC225, a write counts as a delete: an output redirect anywhere in the
+  text (not to `/dev/null`, the terminal or another descriptor), `tee`,
+  `cp`, `dd`, `install` or `sed -i`; and a delete or write anywhere on a
+  line with a `trap` or a command in the background (`&`) counts for every
+  part, as it may run after the link. `trap 'rm -r x/*' EXIT; ln -s
+  /home/me x`, `(sleep 1; rm -r x/*) & ln -s /home/me x`, `ln -s
+  /home/me/.bashrc x; echo > x`, `ln /home/me/.bashrc x; : > x` and `mv
+  /home/me/.bashrc x; : > x` are rails; `ln -s build/app bin/app && cargo
+  build > build.log` and `ln -s ~/.config/app/settings.json settings.json
+  2>/dev/null; cargo build 2>&1 | tail` are not.
+- **AC236** (review fix 481, amends AC225) `clean` (`cargo clean`, `make
+  clean`) is not a delete for the `ln`/`mv` rule: `ln -sf
+  "$(pwd)/target/release/app" ~/.local/bin/app && cargo clean` is not a
+  rail.

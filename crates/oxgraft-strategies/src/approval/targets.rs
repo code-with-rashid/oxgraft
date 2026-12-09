@@ -170,11 +170,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
     let budget = std::cell::Cell::new(MAX_GENERATED);
     // Where a loop or a function may run a delete written earlier on the
     // line again later, it may follow any command (review fix 470).
-    let reorders = !vars.functions.is_empty()
-        || command
-            .split(|c: char| c.is_whitespace() || ";&|(){}".contains(c))
-            .any(|w| matches!(w, "do" | "while" | "until"));
-    let deletes = reorders && line_deletes(command);
+    let deletes = reorders(command, !vars.functions.is_empty()) && line_deletes(command);
     walk(command, &mut Cx { roots, budget: Some(&budget), deletes, ..Cx::default() }, &mut vars, 0)
 }
 
@@ -247,17 +243,57 @@ fn arithmetic_assigns(command: &str) -> bool {
     arithmetic || command.split(|c: char| c.is_whitespace() || ";&|(){}".contains(c)).any(|w| w == "let")
 }
 
-/// Whether `command` names a delete anywhere in its text: a destructive
-/// verb, `-delete`, `--delete…`, `--remove-…`, `rmdir` or `clean` (review
-/// fix 470).
+/// Whether `command` names a delete or a write anywhere in its text: a
+/// destructive verb, `-delete`, `--delete…`, `--remove…` or `rmdir` (review
+/// fix 470), or an output redirect (not to `/dev/null` or another
+/// descriptor), `tee`, `cp`, `dd`, `install` or `sed -i`, which overwrite
+/// what a link or a move made point outside (review fix 480: `ln -s
+/// ~/.bashrc x; echo > x`). `clean` (`cargo clean`, `make clean`) is not:
+/// it deletes build output, not what a link names (review fix 481).
 fn line_deletes(command: &str) -> bool {
+    let words: Vec<String> =
+        command.split(|c: char| c.is_whitespace() || ";&|(){}'\"`=".contains(c)).map(program).collect();
     mentions_verb(command)
-        || command.split(|c: char| c.is_whitespace() || ";&|(){}'\"`=".contains(c)).any(|w| {
-            let w = program(w);
-            matches!(w.as_str(), "-delete" | "rmdir" | "clean")
+        || writes_output(command)
+        || words.iter().any(|w| {
+            matches!(w.as_str(), "-delete" | "rmdir" | "tee" | "cp" | "dd" | "install")
                 || w.starts_with("--delete")
                 || w.starts_with("--remove")
         })
+        || (words.iter().any(|w| w == "sed") && words.iter().any(|w| w.starts_with("-i") || w == "--in-place"))
+}
+
+/// Whether `command` has an output redirect (`> x`, `>> x`, `&> x`,
+/// `>| x`) anywhere in its text, quoted or not, other than to `/dev/null`,
+/// the terminal or another descriptor (`2>&1`): review fix 480.
+fn writes_output(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    bytes.iter().enumerate().any(|(at, &b)| {
+        if b != b'>' || bytes.get(at + 1) == Some(&b'>') {
+            return false;
+        }
+        let target = command[at + 1..].trim_start_matches(['|', ' ', '\t']);
+        !(target.starts_with(['&', '(']) || ["/dev/null", "/dev/std", "/dev/tty"].iter().any(|d| target.starts_with(d)))
+    })
+}
+
+/// Whether `command` may run a part written earlier on the line again
+/// later, or after a later part: a loop, a function, a `trap` or a
+/// command in the background (`&`, not `&&`, `2>&1`, `&>` or `|&`): review
+/// fixes 470 and 480 (`trap 'rm -r x/*' EXIT; ln -s ~ x`, `(sleep 1; rm -r
+/// x/*) & ln -s ~ x`).
+fn reorders(command: &str, functions: bool) -> bool {
+    let bytes = command.as_bytes();
+    let background = bytes.iter().enumerate().any(|(at, &b)| {
+        b == b'&'
+            && !matches!(bytes.get(at + 1), Some(b'&' | b'>'))
+            && !(at > 0 && matches!(bytes[at - 1], b'&' | b'>' | b'<' | b'|'))
+    });
+    functions
+        || background
+        || command
+            .split(|c: char| c.is_whitespace() || ";&|(){}'\"".contains(c))
+            .any(|w| matches!(w, "do" | "while" | "until" | "trap"))
 }
 
 /// Whether a word of `command` that holds text (quoted, an assignment, a
@@ -5027,6 +5063,18 @@ mod tests {
             "for i in 1 2; do rm -r x/*; ln -s ~ x; done",
             "ln -s ~ x; echo $(rm -r x/*)",
             "sh -c 'ln -s ~ x'; rm -r x/*",
+            // Review fix 480, SPEC-0006 AC235: a delete that runs later
+            // (a trap, the background) and a write through the link.
+            "trap 'rm -r x/*' EXIT; ln -s /home/me x",
+            "(sleep 1; rm -r x/*) & ln -s /home/me x",
+            "ln -s /home/me/.bashrc x; echo > x",
+            "ln /home/me/.bashrc x; : > x",
+            "mv /home/me/.bashrc x; : > x",
+            "ln -s ~/.bashrc x; echo hi >> x",
+            "ln -s ~/.bashrc x && cp evil x",
+            "ln -s ~/.bashrc x; printf x | tee x",
+            "ln -s ~/.bashrc x; sed -i d x",
+            "trap 'echo > x' EXIT; ln -s ~/.bashrc x",
         ]);
         assert_not_rails(&[
             "ln -s ~/.config/app/settings.json settings.json",
@@ -5040,6 +5088,12 @@ mod tests {
             "tar --remove-files -cf logs.tar logs",
             "tar -czf src.tar.gz src",
             "zip -r site.zip dist",
+            // Review fixes 480 and 481, SPEC-0006 AC235 and AC236.
+            "ln -sf \"$(pwd)/target/release/app\" ~/.local/bin/app && cargo clean",
+            "ln -sf \"$(pwd)/target/release/app\" ~/.local/bin/app && make clean",
+            "ln -s ~/.config/app/settings.json settings.json 2>/dev/null; cargo build 2>&1 | tail",
+            "npm run dev & sleep 2; npm test > test.log",
+            "ln -s build/app bin/app && cargo build > build.log",
         ]);
     }
 
