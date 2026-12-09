@@ -845,8 +845,9 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
     for (v, _) in &args[1..] {
         // `--run=rm -r ~`, `x='rm -r ~'`: the value after `=` too.
         for text in std::iter::once(v.as_str()).chain(v.split_once('=').map(|(_, t)| t)) {
+            // A signaller too: `nix-shell --run 'pkill node'` (review fix 405).
             if text.contains(char::is_whitespace)
-                && mentions_verb(text)
+                && (mentions_verb(text) || signals::mentions_any_signaller(text))
                 && let Some(why) = walk(text, &mut { cx }, &mut vars.clone(), depth + 1)
             {
                 return Some(why);

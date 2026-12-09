@@ -68,6 +68,13 @@ pub(super) fn mentions_signaller(text: &str) -> bool {
     hit
 }
 
+/// Whether a word of `text` names any program this module judges (`kill`
+/// included): an argument holding a command line that does is walked as a
+/// script (review fix 405).
+pub(super) fn mentions_any_signaller(text: &str) -> bool {
+    words(text).any(|w| SIGNALLERS.contains(&w.as_str()))
+}
+
 /// Whether `command` runs a program that finds pids by name (see [`FINDERS`]).
 pub(super) fn finds_pids(command: &str) -> bool {
     words(command).any(|w| FINDERS.contains(&w.as_str()))
@@ -358,6 +365,24 @@ mod tests {
             "bash -c 'skill -KILL node'",
         ] {
             assert!(signals(cmd), "{cmd} should be a rail");
+        }
+    }
+
+    // Review fix 405, SPEC-0006 AC198: an argument of an unknown runner that
+    // holds a command line naming a signaller is walked as a script.
+    #[test]
+    fn signallers_in_runner_scripts_ask() {
+        for cmd in [
+            "nix-shell --run 'pkill node'",
+            "tmux new -d 'killall node'",
+            "nix-shell --run='kill -9 -1'",
+            "screen -dm sh -c 'kill $PPID'",
+            "watch -n 5 'taskkill /im node.exe'",
+        ] {
+            assert!(signals(cmd), "{cmd} should be a rail");
+        }
+        for cmd in ["nix-shell --run 'cargo test'", "tmux new -d 'kill %1'", "tmux new -d 'npm run dev'"] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }
     }
 }

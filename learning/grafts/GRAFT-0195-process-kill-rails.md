@@ -129,3 +129,11 @@ lookup; `cd`, `mkdir`, `cp`, `mv`, `touch`, `tee` … join the programs that
 never run their words, and editors, test runners and package managers take
 signaller names as arguments (SPEC-0006 AC197). Test:
 `signaller_names_as_arguments_are_not_rails`.
+
+## Review fix (iteration 405)
+
+The recall walked a runner's argument as a script only when it mentioned a
+destructive verb, so `nix-shell --run 'pkill node'` and
+`tmux new -d 'killall node'` were allowed. It now walks one that names any
+signaller, `kill` included (SPEC-0006 AC198). Test:
+`signallers_in_runner_scripts_ask`.

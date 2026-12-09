@@ -900,3 +900,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `pytest -k pkill`, `vim skill`, `npm test -- pkill`,
   `cargo test --test e2e killall`, `command -v pkill`, `brew install pkill`
   and `bash scripts/skill` are not rails.
+- **AC198** (review fix 405, amends AC190) An argument of a command this
+  doesn't know that holds a command line naming a signaller (`kill`
+  included) is walked as a script, like one naming a destructive verb:
+  `nix-shell --run 'pkill node'`, `tmux new -d 'killall node'` and
+  `nix-shell --run='kill -9 -1'` are rails; `tmux new -d 'kill %1'` is not.
