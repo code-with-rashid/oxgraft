@@ -1442,3 +1442,18 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   assignment, an `export` or an `env` word (`GIT_CONFIG_COUNT=1
   GIT_CONFIG_KEY_0=alias.k GIT_CONFIG_VALUE_0='!rm -rf ~' git k`). Other
   keys (`safe.directory`) stay allowed.
+- **AC267** (GRAFT-0195, GRAFT-0042, review fixes S4 and C1, iteration
+  525) AC260 holds on any line, not only one that reaches out (a program
+  name built from pieces or found through `PATH` names nothing outside):
+  behind `xargs`, `parallel` or `find -exec` a command word from the input
+  or any expansion is a rail (`compgen -c | grep ^kil | xargs -I{} {} -9
+  -1`, `cat progs | xargs -I{} {} --version`), as are `find … -exec {} …`
+  (`-execdir`, `-ok`, `-okdir`), a `find -exec` script whose `$0` is the
+  found path, and GNU `parallel` with no command, an `-I` command or
+  arguments from a file (`ls /bin/k* | parallel`). An input that is only
+  paths a `find` of the workspace prints (starting points `.` or `./…`,
+  no `..`, links not followed, no `-printf`/`-ls`, no `cd` out before it)
+  names programs in the workspace and stays allowed (`find . -name '*.sh'
+  | xargs -I{} {} --check`), as do literal programs (`git ls-files | xargs
+  -I{} cp {} out/`) and `xargs` with only redirections (`xargs <
+  list.txt`, which runs `echo`).

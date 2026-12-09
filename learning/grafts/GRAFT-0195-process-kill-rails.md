@@ -300,3 +300,16 @@ path, a destructive verb or a signaller they are a rail (SPEC-0006 AC261).
 Corpus (54 140 commands, with 519): 0 rail-to-allowed, 172
 allowed-to-rail, all reproducers or random fuzz with a leading `!word`.
 Test: `earlier_words_as_a_command_word_are_rails_where_the_line_reaches_out`.
+
+Review fixes (iteration 525, review 522 S4 and C1): 519's rule only held
+on a line that "reaches out", which a name built from pieces or found
+through `PATH` avoids (`compgen -c | grep ^kil | xargs -I{} {} -9 -1`,
+`printf '%s%s\n' ki ll | xargs -I{} {} -9 -1`), and `find /bin -name
+'k*' -exec {} -9 -1 \;` and `ls /bin/k* | parallel` were never judged.
+Coarse rule: behind `xargs`, `parallel` or `find -exec` an input-named
+command word is a rail on any line, as are `find -exec {}` and opaque
+`parallel` (no command, `-I`, `-a`); only input that is paths printed by
+a `find` of the workspace stays allowed (SPEC-0006 AC267). Corpus (54 224
+commands): 0 rail-to-allowed; the allowed-to-rail ones are fuzz lines
+with `xargs` before an expansion. Test:
+`programs_named_by_input_are_rails_on_any_line`.

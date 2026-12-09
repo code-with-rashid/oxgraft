@@ -1992,6 +1992,13 @@ struct Cx<'a> {
     /// (behind `then`, `do`, `||` …): what they set is only known when they
     /// run (review fix 403).
     uncertain: bool,
+    /// Behind `xargs`, `parallel` or `find -exec`: a command word that is
+    /// an expansion may be a program the input names (review fix S4,
+    /// iteration 525).
+    input: bool,
+    /// That input is the paths a `find` of the workspace printed
+    /// ([`workspace_find`]), so a program it names is one in the workspace.
+    listed: bool,
     /// What is left of the line's [`MAX_GENERATED`] (none: no limit).
     budget: Option<&'a std::cell::Cell<usize>>,
     /// The line may delete something (see [`line_deletes`]) after this
@@ -2338,11 +2345,12 @@ fn step(
         return Some(UNINSPECTABLE);
     }
     // `ls /bin/k* | xargs -I{} {} -9 -1`, `… | xargs -I% sh -c '% -9 -1'`:
-    // behind `xargs` or `parallel` a command word from the input (or any
-    // expansion) may be any program the line lists, finds or globs; on a
-    // line that names an outside path, a destructive verb or a signaller it
-    // is a rail (review fix 519).
-    if cx.fed && vars.reaches && args.first().is_some_and(|w| w.1.contains(ANY)) {
+    // behind `xargs`, `parallel` or `find -exec` a command word from the
+    // input (or any expansion) may be any program the line lists, finds or
+    // globs (review fix 519). It is a rail on any line (review fix C1,
+    // iteration 525: `compgen -c | grep ^kil | xargs -I{} {} -9 -1` named
+    // nothing outside), unless the input is a `find` of the workspace.
+    if (cx.fed || cx.input) && !cx.listed && args.first().is_some_and(|w| w.1.contains(ANY)) {
         return Some(FROM_INPUT);
     }
     // `ls /bin/k*; $_ -9 -1`, `ls /bin/k*; !$ -9 -1`: a command word taken
@@ -2421,7 +2429,32 @@ fn step(
         Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
             // A part of only assignments and redirections (`FOO=1 > out.txt`)
             // has no command word (review fix 400).
-            let fed = cx.fed || args.first().is_some_and(|a| matches!(program(&a.0).as_str(), "xargs" | "parallel"));
+            let feeder = args.first().map(|a| program(&a.0)).unwrap_or_default();
+            let feeds = matches!(feeder.as_str(), "xargs" | "parallel");
+            // `xargs < list.txt`: only redirections (no assignment, which
+            // xargs would run as a program, and no here-string), so `xargs`
+            // runs `echo` with the words it reads.
+            let echoes = feeder == "xargs"
+                && inner.strip_suffix(&format!(" {ANY}")).is_some_and(|text| {
+                    !text.trim().is_empty()
+                        && !text.contains(['=', ANY])
+                        && !text.contains("<<")
+                        && command_args(text).is_some_and(|words| words.is_empty())
+                });
+            let inner = if echoes { format!("echo {ANY}") } else { inner };
+            let fed = cx.fed || feeds;
+            // Review fix S4 (iteration 525): `find -exec sh -c '"$0" -9 -1'
+            // {} \;` names its program by input too; a `find` of the
+            // workspace, or one piped into `xargs`, lists workspace paths.
+            let input = cx.input || fed || feeder == "find";
+            // Not after a `cd` out of the workspace (`cd /bin && find .`).
+            let here = !cx.away && !cx.cdpath;
+            let listed = match feeder.as_str() {
+                _ if cx.input || cx.fed => cx.listed,
+                "find" => here && workspace_find(part),
+                _ if feeds => here && piped.is_some_and(workspace_find),
+                _ => false,
+            };
             // What runs behind a reserved word other than `if` and `time`
             // (`then`, `do`, `else`, a `case` arm) may not run, or run
             // again; a new process keeps nothing (review fix 403).
@@ -2432,7 +2465,7 @@ fn step(
                     Some("if" | "time" | "eval" | "command" | "builtin")
                 );
             let uncertain = same && (cx.uncertain || !certain || conditional);
-            let mut nested = Cx { fed, uncertain, ..*cx };
+            let mut nested = Cx { fed, input, listed, uncertain, ..*cx };
             // `env -C DIR`, `env --chdir=DIR` run the command there like
             // a `cd` (review fix 391).
             if let Some(dir) = env_chdir(&args) {
@@ -2466,6 +2499,12 @@ fn step(
             }
         }
         Unwrapped::Opaque => {
+            // `find /bin -name 'k*' -exec {} -9 -1 \;`, `ls /bin/k* |
+            // parallel`: a program named by the input (review fix S4,
+            // iteration 525).
+            if names_program_by_input(&args, part, *cx) {
+                return Some(FROM_INPUT);
+            }
             if mentions_verb(part) {
                 return Some(UNINSPECTABLE);
             }
@@ -2475,6 +2514,48 @@ fn step(
         }
     }
     None
+}
+
+/// Whether the simple command `args` (as written in `part`), which
+/// [`unwrap`] found opaque, runs a program its input names: `find … -exec
+/// {} …` (`-execdir`, `-ok`, `-okdir`; not over the workspace, see
+/// [`workspace_find`]) or GNU `parallel` with no command, a command from
+/// `-I`, or arguments from a file (review fix S4, iteration 525).
+fn names_program_by_input(args: &[Word], part: &str, cx: Cx<'_>) -> bool {
+    match args.first().map(|a| program(&a.0)).as_deref() {
+        Some("find") => {
+            args.windows(2)
+                .any(|w| matches!(w[0].0.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") && w[1].0.contains("{}"))
+                && !(!cx.away && !cx.cdpath && workspace_find(part))
+        }
+        Some("parallel") => true,
+        _ => false,
+    }
+}
+
+/// Whether `part` is a `find` whose output is only paths in the workspace:
+/// every starting point is `.` or starts with `./` (none: `.`), with no
+/// `..`, expansion, `-L`/`-H`/`-follow` (links followed out) or action that
+/// prints other text (`-printf`, `-ls`, `-fprint` …): review fix C1,
+/// iteration 525. A program named by such a path is one in the workspace.
+fn workspace_find(part: &str) -> bool {
+    let Some(args) = command_args(part.trim()) else { return false };
+    let Some(((name, _), rest)) = args.split_first() else { return false };
+    if program(name) != "find" {
+        return false;
+    }
+    let expression = |v: &str| v.starts_with('-') || matches!(v, "(" | ")" | "!" | ",");
+    let starts = rest.iter().take_while(|(v, _)| !expression(v));
+    let inside = |(v, p): &Word| {
+        v == p && (v == "." || v.starts_with("./")) && !v.split('/').any(|c| c == "..") && !v.contains(['$', '`'])
+    };
+    starts.clone().all(inside)
+        && !rest.iter().any(|(v, _)| {
+            matches!(
+                v.as_str(),
+                "-L" | "-H" | "-follow" | "-printf" | "-ls" | "-fls" | "-fprint" | "-fprint0" | "-fprintf"
+            )
+        })
 }
 
 /// Whether `operands` of `source`/`.` are only a virtualenv's activate script
@@ -2736,7 +2817,9 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         }
         // `… | xargs -I{} uv run {} -9 -1`: the program from the input (review
         // fix 519); `ls /bin/k*; uv run $_ -9 -1` (review fix 520).
-        if (cx.fed || recalls_earlier_words(word)) && vars.reaches && glob_programs(word).is_empty() {
+        if (((cx.fed || cx.input) && !cx.listed) || (recalls_earlier_words(word) && vars.reaches))
+            && glob_programs(word).is_empty()
+        {
             return Some(FROM_INPUT);
         }
         if !in_container && let Some(why) = judge(&args[at..], cx) {
@@ -5935,8 +6018,6 @@ mod tests {
             "ls /bin/k* | xargs -I{} echo {}",
             "ls ~/bin | xargs -n1 basename",
             "find . -name '*.sh' 2>/dev/null | xargs -I{} {} --check",
-            "cat progs | xargs -I{} {} --version",
-            "ls /home/me/ws/bin | xargs -I{} {} --version",
             "git diff --name-only | xargs -I{} sh -c 'wc -l {}'",
             "find ~/notes -name '*.md' | xargs grep -l todo",
         ]);
@@ -6139,6 +6220,43 @@ mod tests {
             "GIT_CONFIG_GLOBAL=/dev/null git commit -m x",
             "git --config-env=user.name=N commit -m x",
             "GIT_PAGER=cat git log",
+        ]);
+    }
+
+    // Review fixes S4 and C1 (iteration 525), SPEC-0006 AC267: a program
+    // named by the input of `xargs`, `parallel` or `find -exec` is a rail on
+    // any line, unless the input is a `find` of the workspace.
+    #[test]
+    fn programs_named_by_input_are_rails_on_any_line() {
+        assert_eq!(in_ws("find /bin -name 'k*' -exec {} -9 -1 \\;"), Some(FROM_INPUT));
+        assert_eq!(in_ws("compgen -c | grep ^kil | xargs -I{} {} -9 -1"), Some(FROM_INPUT));
+        assert_rails(&[
+            "find /bin -name 'k*' -execdir {} -9 -1 \\;",
+            "find /bin -name 'k*' -ok {} -9 -1 \\;",
+            "find /bin -name 'k*' -exec sh -c '\"$0\" -9 -1' {} \\;",
+            "cd /bin && find . -name 'k*' -exec {} -9 -1 \\;",
+            "cd /bin && find . -name 'k*' | xargs -I{} {} -9 -1",
+            "ls /bin/k* | parallel",
+            "ls /bin/k* | parallel -I X X -9 -1",
+            "printf '%s%s\\n' ki ll | xargs -I{} {} -9 -1",
+            "cd \"$(dirname \"$(command -v ls)\")\"; ls k* | xargs -I{} ./{} -9 -1",
+            "cd; ls .local/bin | xargs -I{} .local/bin/{} -9 -1",
+            "cat progs | xargs -I{} {} --version",
+            "find src -name '*.sh' | xargs -I{} {}",
+            "find ./.. -name k | xargs -I{} {}",
+            "find -L . -name k | xargs -I{} {}",
+            "find . -printf '%f\\n' | xargs -I{} {}",
+        ]);
+        assert_not_rails(&[
+            "find . -name '*.sh' 2>/dev/null | xargs -I{} {} --check",
+            "find . -name '*.sh' -exec {} --check \\;",
+            "find ./scripts -name '*.sh' -print0 | xargs -0 -I{} {}",
+            "find . -name '*.o' -exec rm {} \\;",
+            "find . -name '*.rs' -exec rustfmt {} +",
+            "git ls-files | xargs -I{} cp {} out/",
+            "printf '%s\\n' a b | parallel echo {}",
+            "parallel echo ::: a b",
+            "ls *.md | xargs -I{} sh -c 'wc -l {}'",
         ]);
     }
 }
