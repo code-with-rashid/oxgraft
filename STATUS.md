@@ -159,6 +159,15 @@ Windows hook paths (740–741): Git Bash drive paths (`/c/x`) and verbatim
 (`/usr`, `/opt`, `/bin/sh`) are reported unreadable, so on Windows a hook
 written as `/usr/bin/env ...` or `/bin/sh ./x.sh` is refused where the workspace
 is untrusted or sandboxed (write `env`/`sh` by name). Untested on Windows.
+Open (review-regress5, fixes 742–757 in flight): a hook script reached through
+a workspace symlink to an outside dir is not pinned; some hook forms (`trap`,
+`find -exec`, `echo ./x | sh`, `BASH_ENV=`, unknown wrappers) are not seen;
+named-agent `tools:` lists in YAML compact form or with a comment give the
+agent every tool (regression from 728); on macOS a `.env` can probably be
+read after `mv`/`ln` (unconfirmed). Questions: judge "inside a root" for hook
+pins by the path as written? refuse unknown wrappers with `./path` arguments
+in strict mode? treat every non-literal stdin to a shell as unreadable? can
+someone with a Mac check `mv .env x; cat x` under the Seatbelt profile?
 Triage follow-ups (714–716), behaviour changes: `bash_output` holds back a
 split UTF-8 character until the next poll; a gateway `400 … read body failed`
 compacts and retries once, and a 402/429 never counts as a context overflow;
