@@ -20,6 +20,10 @@
 //! - `git clean` with `-x`/`-X` (ignored files: local config, secrets) or a
 //!   path or `-C` outside the workspace is a rail unless it is a dry run (`-n`).
 //!
+//! A command or process substitution (`$(…)`, `` `…` ``, `<(…)`) is a word
+//! only known when it runs, or outside when its own text names a path outside
+//! (`$(echo ~)`); its commands are judged on their own (review fix 373).
+//!
 //! A named path inside the workspace (`rm -r target/`, `truncate -s 0 app.log`,
 //! `git clean -fd`, `find build -name '*.o' -delete`) is left to the normal
 //! rules. The rails don't know the workspace root, so an absolute path into the
@@ -67,8 +71,17 @@ fn walk(command: &str, mut away: bool, depth: usize) -> Option<&'static str> {
     if depth > 5 {
         return mentions_verb(command).then_some(UNINSPECTABLE);
     }
-    // Command and process substitutions start new commands.
-    let flat: String = command.chars().map(|c| if matches!(c, '(' | ')' | '`') { ';' } else { c }).collect();
+    // Command and process substitutions start new commands: each is walked on
+    // its own and stands for a word only known when it runs in the outer one
+    // (review fix 373: flattening them left `rm -r $(echo ~)` the target `$`).
+    let (outer, inner) = lift_substitutions(command);
+    for inner in &inner {
+        if let Some(why) = walk(inner, away, depth + 1) {
+            return Some(why);
+        }
+    }
+    // Subshells and groups: `(cd / && rm -r etc)`.
+    let flat: String = outer.chars().map(|c| if matches!(c, '(' | ')') { ';' } else { c }).collect();
     for part in split_quoted(&flat) {
         let part = part.trim().trim_start_matches(['$', '!']).trim();
         let Some(args) = command_args(part) else {
@@ -98,6 +111,108 @@ fn walk(command: &str, mut away: bool, depth: usize) -> Option<&'static str> {
     None
 }
 
+/// Stands for a command or process substitution whose output is only known
+/// when it runs; [`SUBST_OUT`] for one that names a path outside the workspace
+/// (`$(echo ~)`, `$(ls -d ~/*)`), read like `$HOME`.
+const SUBST: &str = "${OXGRAFT_SUBST}";
+const SUBST_OUT: &str = "${OXGRAFT_SUBST_OUT}";
+
+/// `command` with each `$(…)`, `` `…` ``, `<(…)` and `>(…)` (not in single
+/// quotes; process substitutions not in double quotes either) replaced by
+/// [`SUBST`] or [`SUBST_OUT`], and the substitutions' texts. An unclosed one
+/// runs to the end.
+fn lift_substitutions(command: &str) -> (String, Vec<String>) {
+    let bytes = command.as_bytes();
+    let (mut outer, mut inner) = (String::new(), Vec::new());
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let open = if escaped || single {
+            None
+        } else if b == b'$' && next == Some(b'(') {
+            Some((i + 2, b')'))
+        } else if b == b'`' {
+            Some((i + 1, b'`'))
+        } else if !double && matches!(b, b'<' | b'>') && next == Some(b'(') {
+            Some((i + 2, b')'))
+        } else {
+            None
+        };
+        if let Some((from, close)) = open {
+            let end = if close == b'`' { closing_backtick(bytes, from) } else { closing_paren(bytes, from) };
+            let text = &command[from..end.unwrap_or(bytes.len())];
+            outer.push_str(&command[copied..i]);
+            outer.push_str(if names_outside(text) { SUBST_OUT } else { SUBST });
+            inner.push(text.to_string());
+            i = end.map_or(bytes.len(), |e| e + 1);
+            copied = i;
+            continue;
+        }
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' && !single {
+            escaped = true;
+        } else if b == b'\'' && !double {
+            single = !single;
+        } else if b == b'"' && !single {
+            double = !double;
+        }
+        i += 1;
+    }
+    outer.push_str(&command[copied.min(bytes.len())..]);
+    (outer, inner)
+}
+
+/// The `)` that closes a `(` just before `from`, honouring quotes and nesting.
+fn closing_paren(bytes: &[u8], from: usize) -> Option<usize> {
+    let (mut single, mut double, mut escaped, mut depth) = (false, false, false, 1usize);
+    for (k, &b) in bytes.iter().enumerate().skip(from) {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' && !single {
+            escaped = true;
+        } else if b == b'\'' && !double {
+            single = !single;
+        } else if b == b'"' && !single {
+            double = !double;
+        } else if !single && !double && b == b'(' {
+            depth += 1;
+        } else if !single && !double && b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(k);
+            }
+        }
+    }
+    None
+}
+
+/// The unescaped backtick that closes one just before `from`.
+fn closing_backtick(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut escaped = false;
+    for (k, &b) in bytes.iter().enumerate().skip(from) {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'`' {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// Whether a substitution's text names a path outside the workspace in an
+/// argument (`echo ~`, `ls -d ~/*`, `cd .. && pwd`): its output likely does too.
+fn names_outside(text: &str) -> bool {
+    split_quoted(text)
+        .iter()
+        .filter_map(|part| command_args(part))
+        .any(|args| args.iter().skip(1).any(|(v, p)| !v.starts_with('-') && reach(v, p, false) == Reach::Outside))
+}
+
 fn mentions_verb(part: &str) -> bool {
     part.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}'))
         .map(|w| program(w.trim_matches(['"', '\''])))
@@ -125,8 +240,13 @@ fn reach(value: &str, pattern: &str, away: bool) -> Reach {
     if value.len() == ANY.len_utf8() && value.starts_with(ANY) {
         return Reach::Inside;
     }
+    // A lone `$` (or one at the end) is what is left of a substitution that
+    // couldn't be read: only known when it runs (review fix 373).
+    if value == "$" || value.ends_with('$') {
+        return Reach::Unknown;
+    }
     if pattern.contains(ANY) && value.contains(['$', '`']) {
-        let home = ["$HOME", "${HOME}"]
+        let home = ["$HOME", "${HOME}", SUBST_OUT]
             .iter()
             .any(|h| value.strip_prefix(h).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
         return if home { Reach::Outside } else { Reach::Unknown };
@@ -480,6 +600,46 @@ mod tests {
             assert_eq!(p.decide(&act(cmd)), Decision::Allow, "{cmd}");
             assert!(p.needs_fresh_yes(&act(cmd)).is_none(), "{cmd}");
         }
+    }
+
+    // Review fix 373, SPEC-0006 AC161: a command or process substitution is a
+    // word only known when it runs (outside when its text names a path outside),
+    // never the inside target `$`; its own commands are judged too.
+    #[test]
+    fn substitutions_are_targets_only_known_when_they_run() {
+        for cmd in [
+            "rm -r $(echo ~)",
+            "rm -r `echo ~`",
+            "rm -r \"$(echo ~)/x\"",
+            "rm -r $(ls -d ~/*)",
+            "find $(pwd) -delete",
+            "find \"$(pwd)\" -delete",
+            "chmod -R 000 $(echo ~)",
+            "shred -u $(echo ~/.ssh/id_rsa)",
+            "git clean -fd $(echo ..)",
+            "cd $(echo ~) && rm -r x",
+            // Also: nested, process substitutions, inside a payload.
+            "rm $(echo $(echo ~/.bashrc))",
+            "rm -r <(echo x)",
+            "sh -c 'rm -r $(echo ~)'",
+            "echo $(rm -r ~)",
+            "x=\"$(find ~ -delete)\"",
+            "rm -r $(",
+        ] {
+            assert!(shell_risk(cmd).is_some(), "{cmd} should be a rail");
+        }
+        for cmd in [
+            "echo $(pwd)",
+            "rm -f $(mktemp -u)",
+            "rm \"$(basename x.o)\"",
+            "echo '$(rm -r ~)'",
+            "echo \"\\$(rm -r ~)\"",
+            "cat <(git diff)",
+            "rm build-$(date +%s).log",
+        ] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+        assert_eq!(lift_substitutions("a $(b (c)) `d` <(e) '$(f)'").1, ["b (c)", "d", "e"]);
     }
 
     #[test]

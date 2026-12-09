@@ -658,3 +658,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `find build -name '*.o' -delete`, `find . -name '*.pyc' -delete`,
   `chmod -R u+w scripts`, `rm -r /tmp/x`, and a non-recursive `chmod` of a
   file in home.
+- **AC161** (review fix 373, amends AC159) A command or process substitution
+  (`$(…)`, a backtick pair, `<(…)`, `>(…)`) in a target is a path only known
+  when it runs, or a path outside the workspace when an argument in its own
+  text is one (`$(echo ~)`, `$(ls -d ~/*)`), never a named path inside: `rm
+  -r $(echo ~)`, `` rm -r `echo ~` ``, `rm -r "$(echo ~)/x"`, `find $(pwd)
+  -delete`, `chmod -R 000 $(echo ~)`, `shred -u $(echo ~/.ssh/id_rsa)`, `git
+  clean -fd $(echo ..)` and `cd $(echo ~) && rm -r x` are rails. The
+  substitution's own commands are judged as well (`echo $(rm -r ~)`); one in
+  single quotes or escaped is text.

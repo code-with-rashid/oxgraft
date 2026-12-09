@@ -123,3 +123,15 @@ change), `workspace_local_destructive_commands_are_not_rails`,
 ## Decision
 
 Pending.
+
+## Review fix (iteration 373)
+
+Command substitutions were flattened into separate commands before the
+targets were read, so `rm -r $(echo ~)` left the target `$`, a "named path
+inside". Each `$(…)`, backtick pair, `<(…)` and `>(…)` (outside single
+quotes) is now replaced by a placeholder that reads as a path only known when
+it runs, or as outside when the substitution's own arguments name a path
+outside (`$(echo ~)`, `$(ls -d ~/*)`), and its text is walked on its own; a
+lone or trailing `$` is unknown too (SPEC-0006 AC161). Test:
+`substitutions_are_targets_only_known_when_they_run` (the review's ten
+command lines).
