@@ -112,7 +112,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [ ] (376) `cd /abs/workspace && rm notes.txt` asks (rails don't know the workspace root)
   - [ ] (377) broad globs with letters (`[a-z]*`), `builtin cd`, dynamic command words
   - [ ] (378) wrap-up budget reserve can leave a run worse off; SIGPIPE warning for `| head` checks
-- [ ] (379) GRAFT-0188 name the cause of prompt-cache misses (jcode)
+- [x] (379) GRAFT-0188 name the cause of prompt-cache misses (jcode)
 - [x] (380) GRAFT-0189 grep hits name their enclosing symbol (jcode); seen-line folding needs an ADR
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
@@ -350,5 +350,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 01:35: 0190 (target-aware delete rails, default-on tightening), 0193 (pipefail for checks) and 0191 (opt-in wrap-up answer) merged.
 - 2026-12-09 02:00: review of 370–372 done (1 serious: command substitution bypasses the new rails; not a regression, the old rails missed these too); fixes 373–378 started (R35).
 - 2026-12-09 01:25: tick: 373–378 in flight; started 0188 and 0189 in parallel (R36, R37).
+- 2026-12-09: 0189 (grep_symbols, ADR 0018 proposed) and 0188 (cache-miss causes, reporting only) merged. 0188 found evidence for `pin_system_prompt` (0160): unpinned prompts make every changed-workspace chat turn a harness-caused cache miss.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).

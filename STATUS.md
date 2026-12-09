@@ -171,7 +171,12 @@ renders them (`pnpm site:dev`) and so does GitHub.
 1. Real-model smoke tests (Anthropic, OpenAI-compatible, Ollama), streaming on and off.
 2. agentic-arena adapter for `oxgraft run --json`, then evaluate edit formats
    (GRAFT-0001/0015/0024/0038) and `fewer-prompts` vs default.
-3. ROADMAP backlog is done as trials. Image input (GRAFT-0177, ADR 0014)
+3. Prompt-cache misses are now reported with their cause (GRAFT-0188, `cache_miss`
+   event; reporting only). Its tests show the unpinned system prompt (git
+   status, AGENTS.md) makes every changed-workspace chat turn a harness-caused
+   miss and `pin_system_prompt` (0160) avoids it: measure with a real model
+   before changing the default.
+4. ROADMAP backlog is done as trials. Image input (GRAFT-0177, ADR 0014)
    needs a real vision-model check; sandbox expansion on denial (GRAFT-0178,
    ADR 0015) needs a hands-on check of the prompt. Bedrock and Vertex
    (GRAFT-0182/0183) need a check against real accounts. Bedrock now also reads AWS
