@@ -153,7 +153,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    // SPEC-0005 AC113 (GRAFT-0194)
+    // SPEC-0005 AC60 (GRAFT-0194)
     #[test]
     fn pipes_and_huge_command_and_agent_files_are_skipped_and_named() {
         let ws = std::env::temp_dir().join(format!("oxgraft-cmds-special-{}", std::process::id()));

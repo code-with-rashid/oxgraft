@@ -273,7 +273,7 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(20)).expect("skill discovery blocked")
     }
 
-    // SPEC-0005 AC111 (GRAFT-0194)
+    // SPEC-0005 AC58 (GRAFT-0194)
     #[cfg(unix)]
     #[test]
     fn a_pipe_named_skill_md_is_skipped_without_blocking() {
@@ -299,7 +299,7 @@ mod tests {
         assert!(out.is_error && out.content.contains("not a regular file"), "{}", out.content);
     }
 
-    // SPEC-0005 AC112 (GRAFT-0194)
+    // SPEC-0005 AC59 (GRAFT-0194)
     #[test]
     fn oversized_frontmatter_and_bodies_are_skipped_and_named() {
         let f = Fixture::new("skills-large");

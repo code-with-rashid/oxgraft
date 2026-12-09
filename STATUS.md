@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–396._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–399._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -46,6 +46,13 @@ now asks once), broad globs like `a*`, and a variable command word reaching
 home, root or `..` (`"$EDITOR" ~/x` and `$CARGO … ../x` now ask, and
 `--yes` refuses them) (0190). A further review (382–386) closed `cd` behind
 shell keywords, braces, `eval` or `time`, and `${HOME…}` operators.
+Fixes 387–396 add pipe-to-shell, same-line variables, unknown runners
+(`ssh host 'rm -r ~/x'` and `docker run img rm -r /data` now ask) and
+follow `cd` inside the workspace (fewer asks). New default-on trials:
+`pkill`/`killall`/`kill -1`/`kill $(pgrep …)` ask and `--yes` refuses them
+(0195); skills, commands and agents are read only from small regular files
+and skips are named in doctor and at startup (0194); grep says when it
+skipped files and bash names the signal that killed a command (0196).
 
 **Opt-in trials waiting for real-model evaluation** (all off by default):
 `pin_system_prompt` (0160), `defer_mcp_tools` (0167), `compact_at` (0168), `recall` (0169), `memory` (0170), `parallel_reads` (0173), `diagnostics_after_edit` (0175), `sandbox_network` (0174, ADR 0013), `writing_subagents` (0176, `oxgraft worktree list|apply|discard`), `sandbox_expansion` (0178, ADR 0015), `finish_checklist` (0179), `read_images` (0181, ADR 0016), `report_changed_files` (0185), Bedrock AWS profiles (0186), Vertex ADC (0187), `wrap_up_on_limit` (0191), `stale_results_stop` (0192), `grep_symbols` (0189; seen-line folding proposed in ADR 0018),

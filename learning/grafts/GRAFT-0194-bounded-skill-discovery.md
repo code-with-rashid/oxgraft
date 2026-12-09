@@ -64,7 +64,7 @@ reuse `special_file` from `files.rs` where possible. Consider applying the same
 size bound to `agents.rs` and `commands.rs`, which already require regular
 files but read them whole.
 
-Done (iteration 397, SPEC-0005 AC111-AC114):
+Done (iteration 397, SPEC-0005 AC58-AC61):
 
 - `oxgraft_tools::util::{read_regular, read_regular_prefix}` with a typed
   `ReadSkip` (missing, not regular, too large, unreadable/non-UTF-8): the

@@ -123,8 +123,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Adversarial review of the target rails after 382–386 (is the parse-based approach converging?)
 - [x] Fix the rails review findings (pipe-to-shell, variable-held commands, unknown wrappers, braces, env -C, find -exec chmod, verbs, extglob, cd-depth false positives) (387+)
 - [x] Triage upstream releases: codex rust-v0.175.0, claude-code v2.1.340, gemini-cli v0.73.0 (watcher 2026-12-09); grafts started:
-  - [ ] (397) GRAFT-0194 skill discovery reads only small regular files (a FIFO SKILL.md hangs `oxgraft doctor`)
-  - [ ] (398) GRAFT-0196 a search or command cut short is never reported as a clean negative
+  - [x] (397) GRAFT-0194 skill discovery reads only small regular files (a FIFO SKILL.md hangs `oxgraft doctor`)
+  - [x] (398) GRAFT-0196 a search or command cut short is never reported as a clean negative
   - [x] (399) GRAFT-0195 risk rails ask before signalling processes beyond the command's own
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
@@ -372,5 +372,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 02:25: rails review done (~630 probes): direct rm/find/cd grammar converged; three indirection gaps remain (pipe-to-shell, commands held in variables, unknown runners like `uv run`). Fixes 387+ started (R41). Design question for the maintainer in STATUS.
 - 2026-12-09 02:50: fixes 387–396 merged (all 10 findings); what still escapes and the sandbox-vs-parser question recorded in STATUS Known problems.
 - 2026-12-09 03:10: reviewed codex rust-v0.175.0, claude-code v2.1.340, gemini-cli v0.73.0; proposals GRAFT-0194–0196, all started (397–399).
+- 2026-12-09 03:30: GRAFT-0194, 0195, 0196 merged as trials (default-on: skill discovery reads only small regular files; kill rails; incomplete grep / killed command flagged).
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).

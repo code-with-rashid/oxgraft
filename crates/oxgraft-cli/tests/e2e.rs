@@ -518,7 +518,7 @@ fn doctor_reports_problems_and_readiness() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("FAIL approvals"));
 }
 
-// SPEC-0005 AC111, AC114 (GRAFT-0194): a pipe named SKILL.md in a cloned repo
+// SPEC-0005 AC58, AC61 (GRAFT-0194): a pipe named SKILL.md in a cloned repo
 // neither hangs `doctor` nor a session's start, and both name it.
 #[cfg(unix)]
 #[test]
