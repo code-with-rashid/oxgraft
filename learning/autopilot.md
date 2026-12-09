@@ -188,6 +188,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Regression review of 615–691 (report review-regress3: 1 high — `--cap-drop ALL` stops root writing a checkout it doesn't own (docker `-v $PWD`) —, 2 medium — nested-repo walk refuses big workspaces (gitignored node_modules, >64 repos); nested-repo protection bypassable by rename —, 1 low-medium — hooksPath lookup inherits `GIT_DIR` —, low items; providers, checkpoints, tools, sessions, compaction, web_fetch sound)
 - [x] Fix review-regress3 findings (692–699)
 - [x] (710–711) Sandbox gap (confirmed by the 692–699 agent): a workspace repo config `[include] path = ../shared.gitconfig` lets a sandboxed command set `core.fsmonitor`, which the user's next `git status` runs unconfined; keep config files included from inside the workspace read-only (and `includeIf` targets)
+- [ ] Independent regression review of 700–711 (hook pinning, writer hooks, internal-tool guard, config-include lookup): report review-regress4
+- [ ] Triage upstream releases: oh-my-pi v19.4.10, codewhale v0.10.5 (watcher --git 2026-12-09 20:20)
 - [x] Review of extension points (report review-extensions: 2 serious — a writing subagent's `verify_command` runs unsandboxed; hooks run workspace scripts the sandboxed model can rewrite, unconfined with every secret —, 3 correctness — `task` skips pre-call checks (`--deny-tool task` not enforced), `worktree apply` follows `diff.noprefix`/`diff.relative` into the wrong file, `session_end` fires per subagent —, 3 minor)
 - [x] Fix review-extensions findings (700–707)
 - [x] Fix review-sandbox 4, 7 (web_fetch; 690–691)
