@@ -131,7 +131,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Discovery: first reviews of freehand (microsoft/FreeHand) and janus; 13 non-harnesses ignored; grafts started:
   - [x] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
   - [x] (415) GRAFT-0199 minimal-scaffolding eval profile (tool allowlist + system-prompt override)
-  - [ ] (416) GRAFT-0200 opt-in model fallback chain with rests
+  - [x] (416) GRAFT-0200 opt-in model fallback chain with rests
   - [ ] GRAFT-0198 model-directed context pruning (needs an ADR and 0199's results first)
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
