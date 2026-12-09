@@ -356,3 +356,10 @@ tools beat many overlapping ones) that is safe by default.
   hunk applies (any tier), each of its context lines (` ` or a bare empty
   line) keeps the file's own text at the matched place: its typographic
   punctuation and trailing whitespace stay; only `+` lines go in as given.
+- **AC105** (review fix, iteration 603; amends AC100) The typographic tier
+  costs about one scan of the file: when neither the file nor the old text
+  has a character the table changes it answers "not found" without copying
+  anything; otherwise it builds the ASCII reading once per edit call (once
+  for all entries of a batch) and maps a span back by walking the file,
+  with no per-byte offset table. On a 10 MB ASCII file a failing edit
+  spends less than half its time in this tier.

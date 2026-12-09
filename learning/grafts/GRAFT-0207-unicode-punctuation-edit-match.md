@@ -147,3 +147,14 @@ their curly quotes, dashes or NBSPs (and, in the exact tier, their trailing
 whitespace). Each hunk now remembers which new lines are context and takes
 those from the file at the matched place; only `+` lines go in as given
 (SPEC-0002 AC104). Test: `apply_patch::tests::context_lines_keep_the_files_text`.
+
+## Review fix (iteration 603)
+
+Every failing edit built an ASCII copy of the file plus a `Vec<usize>` with one
+entry per byte (about 9n bytes; 124 of 174 ms on a 10 MB file), even for pure
+ASCII text and old text, where the answer is already known. The tier now
+returns at once when neither side has a mapped character, reads an ASCII file
+in place, builds the ASCII copy once per call (once per batch, not per entry)
+and maps spans back by walking the file (SPEC-0002 AC105). Tests: files
+`no_match_edit_on_a_large_file_is_fast`; typographic
+`spans_map_back_without_an_offset_table`.

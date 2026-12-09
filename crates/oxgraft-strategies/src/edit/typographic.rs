@@ -34,27 +34,54 @@ pub(crate) fn contains(line: &str, needle: &str) -> bool {
 /// Characters outside the matched span are untouched. `None` when there is
 /// no such place or more than one (overlapping matches count).
 pub(crate) fn replace_unique(text: &str, search: &str, replace: &str) -> Option<String> {
+    // Neither side changes when read as ASCII: the exact search that already
+    // failed is the whole answer, and nothing is copied (review fix,
+    // SPEC-0002 AC105).
+    let text_changes = has_typographic(text);
+    if !text_changes && !has_typographic(search) {
+        return None;
+    }
     let needle: String = search.chars().map(plain).collect();
     if needle.is_empty() {
         return None;
     }
-    // The normalised text, and for each of its bytes the byte in `text` where
-    // the character it belongs to starts (plus the end).
-    let mut norm = String::with_capacity(text.len());
-    let mut offset = Vec::with_capacity(text.len() + 1);
-    for (at, c) in text.char_indices() {
-        let p = plain(c);
-        offset.extend(std::iter::repeat_n(at, p.len_utf8()));
-        norm.push(p);
-    }
-    offset.push(text.len());
+    let owned: String;
+    let norm = if text_changes {
+        owned = text.chars().map(plain).collect();
+        owned.as_str()
+    } else {
+        text
+    };
     let start = norm.find(&needle)?;
     let next = start + norm[start..].chars().next().map_or(1, char::len_utf8);
-    if norm[next..].contains(&needle) || replayed(&norm, start, &needle, replace) {
+    if norm[next..].contains(&needle) || replayed(norm, start, &needle, replace) {
         return None; // ambiguous (never guess), or already applied
     }
-    let (from, to) = (offset[start], offset[start + needle.len()]);
+    let end = start + needle.len();
+    let (from, to) = if text_changes { original_span(text, start, end)? } else { (start, end) };
     Some(format!("{}{replace}{}", &text[..from], &text[to..]))
+}
+
+/// The byte span in `text` of the span `start..end` of `text` read as
+/// ASCII. One character maps to one, so both are walked together: no
+/// per-byte offset table.
+fn original_span(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let (mut at_norm, mut from) = (0, None);
+    for (at, c) in text.char_indices() {
+        if at_norm == start {
+            from = Some(at);
+        }
+        if at_norm == end {
+            return from.map(|from| (from, at));
+        }
+        at_norm += plain(c).len_utf8();
+    }
+    from.map(|from| (from, text.len()))
+}
+
+/// Whether `text` has a character that [`plain`] changes.
+fn has_typographic(text: &str) -> bool {
+    !text.is_ascii() && text.chars().any(|c| plain(c) != c)
 }
 
 /// Whether `norm` (the file read as ASCII) already reads as `replace` (read
@@ -75,14 +102,35 @@ fn replayed(norm: &str, start: usize, needle: &str, replace: &str) -> bool {
 mod tests {
     use super::*;
 
+    // SPEC-0002 AC105 (review fix R5): spans map back across multi-byte
+    // characters (before, inside and at the end of the match), an ASCII-only
+    // text and search are answered without copying, and a typographic search
+    // in an ASCII text still matches.
+    #[test]
+    fn spans_map_back_without_an_offset_table() {
+        assert_eq!(replace_unique("é “a” — b", "\"a\" - b", "x").as_deref(), Some("é x"));
+        assert_eq!(replace_unique("“a” — b\nc", "\"a\" -", "x").as_deref(), Some("x b\nc"));
+        assert_eq!(replace_unique("say \"hi\"", "say “hi”", "x").as_deref(), Some("x"));
+        assert_eq!(replace_unique("plain ascii text", "missing", "x"), None);
+        let big = "let value = compute(alpha, beta); // a comment here\n".repeat(200_000);
+        let t = std::time::Instant::now();
+        assert_eq!(replace_unique(&big, "nope - nothing", "x"), None);
+        let ascii = t.elapsed();
+        let t = std::time::Instant::now();
+        assert!(!big.contains("nope - nothing"));
+        let scan = t.elapsed();
+        // No normalised copy and no offset table: about one scan of the text.
+        assert!(ascii < scan * 20 + std::time::Duration::from_millis(20), "{ascii:?} vs a scan in {scan:?}");
+    }
+
     // SPEC-0002 AC103 (review fix R3): a replayed edit that typographised its
     // old text and added text after (or before) it is not matched again.
     #[test]
     fn a_replayed_edit_does_not_match() {
         let (search, replace) = ("say \"hi\" now", "say “hi” now\nand then wave");
-        let once = replace_unique("intro\nsay \"hi\" now\nend\n", search, replace).unwrap();
-        assert_eq!(once, "intro\nsay “hi” now\nand then wave\nend\n");
-        assert_eq!(replace_unique(&once, search, replace), None);
+        // What the first application (an exact match) left.
+        let once = "intro\nsay “hi” now\nand then wave\nend\n";
+        assert_eq!(replace_unique(once, search, replace), None);
         let before = "first “a”\nsay “hi” now\n";
         assert_eq!(replace_unique(before, search, "first \"a\"\nsay “hi” now"), None);
         // Only the punctuation changes: applied as before (no added text).

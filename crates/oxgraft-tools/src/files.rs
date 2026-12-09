@@ -638,25 +638,63 @@ fn plain_punctuation(c: char) -> char {
 /// added text; failing lets the GRAFT-0206 note say so (review fix,
 /// SPEC-0002 AC103).
 fn typographic_span(base: &str, old: &str, new: &str) -> Option<(usize, usize)> {
-    let needle: String = old.chars().map(plain_punctuation).collect();
-    if needle.is_empty() {
-        return None;
+    AsciiView::new(base).span(old, new)
+}
+
+/// Whether `text` has a character that [`plain_punctuation`] changes.
+fn has_typographic(text: &str) -> bool {
+    !text.is_ascii() && text.chars().any(|c| plain_punctuation(c) != c)
+}
+
+/// A file read with typographic punctuation as ASCII, built once per edit
+/// call (a batch looks up every entry in the same one). A file without such
+/// punctuation is not copied, and no per-byte offset table is kept: spans
+/// are mapped back by walking the file once (review fix, SPEC-0002 AC105).
+struct AsciiView<'a> {
+    base: &'a str,
+    /// `None` when reading as ASCII changes nothing.
+    norm: Option<String>,
+}
+
+impl<'a> AsciiView<'a> {
+    fn new(base: &'a str) -> Self {
+        let norm = has_typographic(base).then(|| base.chars().map(plain_punctuation).collect());
+        AsciiView { base, norm }
     }
-    // The normalised text, and for each of its bytes the byte in `base` where
-    // the character it belongs to starts (plus the end).
-    let mut norm = String::with_capacity(base.len());
-    let mut offset = Vec::with_capacity(base.len() + 1);
-    for (at, c) in base.char_indices() {
-        let p = plain_punctuation(c);
-        offset.extend(std::iter::repeat_n(at, p.len_utf8()));
-        norm.push(p);
+
+    /// See [`typographic_span`].
+    fn span(&self, old: &str, new: &str) -> Option<(usize, usize)> {
+        // Neither side changes when read as ASCII: the exact search that
+        // already failed is the whole answer.
+        if self.norm.is_none() && !has_typographic(old) {
+            return None;
+        }
+        let needle: String = old.chars().map(plain_punctuation).collect();
+        if needle.is_empty() {
+            return None;
+        }
+        let norm = self.norm.as_deref().unwrap_or(self.base);
+        let start = norm.find(&needle)?;
+        if repeats_from(norm, start, &needle) || replayed(norm, start, &needle, new) {
+            return None; // ambiguous (never guess), or already applied
+        }
+        let end = start + needle.len();
+        if self.norm.is_none() {
+            return Some((start, end));
+        }
+        // One character maps to one, so walk both texts together.
+        let (mut at_norm, mut from) = (0, None);
+        for (at, c) in self.base.char_indices() {
+            if at_norm == start {
+                from = Some(at);
+            }
+            if at_norm == end {
+                return from.map(|from| (from, at));
+            }
+            at_norm += plain_punctuation(c).len_utf8();
+        }
+        from.map(|from| (from, self.base.len()))
     }
-    offset.push(base.len());
-    let start = norm.find(&needle)?;
-    if repeats_from(&norm, start, &needle) || replayed(&norm, start, &needle, new) {
-        return None; // ambiguous (never guess), or already applied
-    }
-    Some((offset[start], offset[start + needle.len()]))
 }
 
 /// Whether `norm` (the file read as ASCII) already reads as `new` (read as
@@ -696,6 +734,7 @@ fn apply_batch(
     };
     let mut spans = Vec::with_capacity(list.len());
     let mut missing: Vec<String> = Vec::new();
+    let mut ascii: Option<AsciiView> = None;
     let not_found = |missing: Vec<String>| Err((NoMatch, missing.join("\n")));
     for (i, e) in list.iter().enumerate() {
         let n = i + 1;
@@ -714,7 +753,8 @@ fn apply_batch(
         }
         let Some(start) = base.find(old.as_str()) else {
             // GRAFT-0207: typographic quotes, dashes and spaces read as ASCII.
-            if let Some((from, to)) = typographic_span(base, &old, &new.replace("\r\n", "\n")) {
+            let view = ascii.get_or_insert_with(|| AsciiView::new(base));
+            if let Some((from, to)) = view.span(&old, &new.replace("\r\n", "\n")) {
                 *typographic = true;
                 spans.push((from, to, new.replace("\r\n", "\n"), n));
                 continue;
@@ -1111,6 +1151,31 @@ mod tests {
         // Only the punctuation changes: still applied.
         let out = f.run(&Edit, json!({"path": "a.md", "old_string": "say \"hi\" now", "new_string": "say ‘hi’ now"}));
         assert!(!out.is_error, "{}", out.content);
+    }
+
+    // SPEC-0002 AC105 (review fix R5): a no-match edit on a large ASCII file
+    // does not spend most of its time in the typographic tier (no normalised
+    // copy, no per-byte offset table), and spans still map back across
+    // multi-byte text.
+    #[test]
+    fn no_match_edit_on_a_large_file_is_fast() {
+        let f = Fixture::new("r5");
+        let line = "let value = compute(alpha, beta); // a comment here\n";
+        f.file("big.rs", &line.repeat((MAX_EDIT_BYTES as usize - 1024) / line.len()));
+        let text = std::fs::read_to_string(f.dir.join("big.rs")).unwrap();
+        let t = std::time::Instant::now();
+        let out = f.run(&Edit, json!({"path": "big.rs", "old_string": "nope - “nothing”", "new_string": "x"}));
+        let total = t.elapsed();
+        let t = std::time::Instant::now();
+        assert_eq!(typographic_span(&text, "nope - \"nothing\"", "x"), None);
+        assert_eq!(typographic_span(&text, "nope - “nothing”", "x"), None);
+        let span = t.elapsed();
+        assert_eq!(out.error_kind, Some(ToolErrorKind::NoMatch), "{}", out.content);
+        assert!(span * 2 < total, "typographic tier dominates: {span:?} of {total:?}");
+        // Mapping back: multi-byte before, inside and at the end of the span.
+        assert_eq!(typographic_span("é “a” — b", "\"a\" - b", "x"), Some(("é ".len(), "é “a” — b".len())));
+        assert_eq!(typographic_span("“a” — b\nc", "\"a\" -", "x"), Some((0, "“a” —".len())));
+        assert_eq!(typographic_span("say \"hi\"", "say “hi”", "x"), Some((0, 8)));
     }
 
     // GRAFT-0086: whitespace-tolerant fallback for old_string.
