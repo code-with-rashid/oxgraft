@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–399 and 414–416 (400–413 in progress)._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–416 (412–413 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -216,7 +216,11 @@ renders them (`pnpm site:dev`) and so does GitHub.
   `rsync --delete` with outside paths verbs. Side effects of 387–396:
   unknown tools with a quoted destructive command (`ssh host 'rm -r ~/x'`,
   `docker run img rm -r /data`) now ask; `cd` into a symlinked subdir is
-  judged by name.
+  judged by name. Review of 387–399 fixed a panic (`FOO=1 > out.txt` under
+an allow rule), exponential expansion (27 s on a 138-char line), and `cd`/
+variable tracking that ignored subshells, `||`, failed `cd`s and `unset`
+(400–411); `cargo test skill` no longer asks; container `exec` paths are
+not host targets; the bash tool drops an inherited `CDPATH`.
 
 - **Review of iterations 352–358** found one serious regression from the
   new process groups (Ctrl-C waited out a check's timeout while a
