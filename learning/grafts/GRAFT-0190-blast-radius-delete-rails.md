@@ -443,3 +443,13 @@ live in a hash map shared between copies, with only the names set since a
 copy kept apart; line-wide sets are shared too, and the values kept per
 name are capped (SPEC-0006 AC209). Test:
 `many_assignments_are_judged_in_linear_time`.
+
+## Review fix (iteration 440)
+
+`shift 3` past the end of the positional parameters emptied them, but a
+POSIX shell (and bash) leaves them unchanged, so
+`set -- /../../etc; shift 3; rm -r "sub$1"` and
+`set -- -1 x; shift 3; kill "$1"` were allowed. Coarse rule: any `shift`
+with a count may leave the parameters as they were, move them down or
+make them anything (SPEC-0006 AC210). Test:
+`counted_shifts_may_leave_the_parameters_as_they_were`.

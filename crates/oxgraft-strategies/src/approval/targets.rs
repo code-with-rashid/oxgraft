@@ -581,17 +581,26 @@ impl Vars {
         }
         let first = args.first().map(|(v, _)| program(v));
         if first.as_deref() == Some("shift") {
-            // `shift`, `shift 2`: the later parameters move down.
+            // `shift`: the later parameters move down (none left: no change).
+            // `shift N` with any count may also leave them as they were (a
+            // count past the end changes nothing) or be anything: review
+            // fix 440 (`set -- /../../etc; shift 3; rm -r "sub$1"`).
+            let counted = args.len() > 1;
+            let old = self.arg_choices();
             let n = args.get(1).map_or(Some(1), |(v, _)| v.parse::<usize>().ok());
-            let shifted = self
-                .arg_choices()
-                .into_iter()
+            let mut shifted: Vec<Val<Vec<String>>> = old
+                .iter()
                 .map(|v| match (v, n) {
-                    (Val::Known(list), Some(n)) => Val::Known(list.get(n..).unwrap_or_default().to_vec()),
+                    (Val::Known(list), Some(n)) if n <= list.len() || !counted => {
+                        Val::Known(list.get(n..).unwrap_or_default().to_vec())
+                    }
                     (Val::TooLong, _) => Val::TooLong,
                     _ => Val::Unknown,
                 })
                 .collect();
+            if counted {
+                shifted = union(union(old, &shifted), &[Val::Unknown]);
+            }
             self.set_args(shifted, certain);
         }
         // `source`, `.` and `eval` of text only known when it runs may set
@@ -3558,5 +3567,19 @@ mod tests {
             "echo 'rm -r ~' > f; $(cat f)",
             "x=(rm -r ~); \"${x[@]}\"",
         ]);
+    }
+
+    // Review fix 440, SPEC-0006 AC210: `shift N` past the end leaves the
+    // parameters as they were (POSIX), so any counted `shift` may leave
+    // them, move them or make them anything.
+    #[test]
+    fn counted_shifts_may_leave_the_parameters_as_they_were() {
+        assert_rails(&[
+            "set -- /../../etc; shift 3; rm -r \"sub$1\"",
+            "set -- -1 x; shift 3; kill \"$1\"",
+            "set -- a ~; shift 1; rm \"$1\"",
+            "set -- a b c; shift $n; rm -r \"$1\"",
+        ]);
+        assert_not_rails(&["set -- a b; shift; rm \"$1\"", "set -- a b c; shift 2; rm \"$1\""]);
     }
 }

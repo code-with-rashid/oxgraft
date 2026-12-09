@@ -989,3 +989,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (200 KB) in a group, a loop or alone is judged in well under 2 s in a
   debug build (it was quadratic: 3.5 s, and 33 s once every value a name may
   hold was followed).
+- **AC210** (review fix 440, amends AC208) `shift` with a count may leave
+  the positional parameters as they were (a count past the end changes
+  nothing in POSIX shells), move them down or make them anything, and each
+  is judged: `set -- /../../etc; shift 3; rm -r "sub$1"` and
+  `set -- -1 x; shift 3; kill "$1"` are rails; `set -- a b; shift; rm "$1"`
+  is not.
