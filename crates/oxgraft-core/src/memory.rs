@@ -204,37 +204,50 @@ pub fn render(entries: &[Entry]) -> Option<String> {
 }
 
 /// Bidi controls and invisible characters: a note the user approves must read
-/// as what it is (GRAFT-0157). The set is the one the approval rails refuse
-/// (`has_hidden_chars` in the strategies crate, which core can't depend on):
-/// bidi controls, zero-width and other invisible format characters, Hangul
-/// fillers, U+180E, Unicode tags and every variation selector, except one
-/// emoji presentation selector (U+FE0E/U+FE0F) right after a visible
-/// non-ASCII character. A run of selectors, or the supplementary selectors
-/// (U+E0100..U+E01EF), can carry bytes no one sees (SPEC-0005 AC116, review
-/// fix, iteration 705).
+/// as what it is (GRAFT-0157). The rule is the approval rails' one
+/// (`has_hidden_chars` in the strategies crate, which core can't depend on;
+/// both copies are checked against the same test vector, SPEC-0005 AC118):
+/// controls other than tab, newline and CR, bidi controls, zero-width and
+/// other invisible format characters, Hangul fillers, U+180E, Unicode tags
+/// and every variation selector are hidden, except one emoji presentation
+/// selector (U+FE0E/U+FE0F) right after a visible non-ASCII character, and a
+/// zero-width joiner between two visible non-ASCII characters (emoji
+/// sequences such as a family). A run of selectors, or the supplementary
+/// selectors (U+E0100..U+E01EF), can carry bytes no one sees (SPEC-0005
+/// AC116, review fixes, iterations 705 and 727).
 fn has_hidden(text: &str) -> bool {
-    let mut prev: Option<char> = None;
-    for c in text.chars() {
+    let chars: Vec<char> = text.chars().collect();
+    // A visible character a selector or joiner may follow: not ASCII, not a
+    // selector, not a joiner (a character that is itself hidden returned already).
+    let visible =
+        |c: char| !c.is_ascii() && !matches!(c, '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|p| chars[p]);
         let hidden = match c {
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' => {
-                true
-            }
-            '\u{feff}' | '\u{ad}' | '\u{061c}' | '\u{2028}' | '\u{2029}' => true,
+            '\t' | '\n' | '\r' => false,
+            c if c.is_control() => true,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}' => true,
+            '\u{200b}' | '\u{200c}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{ad}' | '\u{2028}' | '\u{2029}' => true,
             '\u{180e}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' => true,
             '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{fe00}'..='\u{fe0d}' => true,
-            '\u{fe0e}' | '\u{fe0f}' => !prev.is_some_and(|p| !p.is_ascii() && !is_selector(p)),
+            // One emoji presentation selector, right after a visible character.
+            '\u{fe0e}' | '\u{fe0f}' => !prev.is_some_and(visible),
+            // A joiner between two visible characters; one presentation selector
+            // may sit before it (a rainbow flag).
+            '\u{200d}' => {
+                let before = match prev {
+                    Some('\u{fe0e}' | '\u{fe0f}') => i.checked_sub(2).map(|p| chars[p]),
+                    p => p,
+                };
+                !(before.is_some_and(visible) && chars.get(i + 1).is_some_and(|&n| visible(n)))
+            }
             _ => false,
         };
         if hidden {
             return true;
         }
-        prev = Some(c);
     }
     false
-}
-
-fn is_selector(c: char) -> bool {
-    matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Prefixes of common credential formats, masked even when the value is not
@@ -418,6 +431,52 @@ mod tests {
     // SPEC-0005 AC116 (review fix, iteration 705): variation selectors and
     // the other invisible format characters the approval rails refuse can't
     // smuggle text into a note; one emoji presentation selector is fine.
+    // SPEC-0005 AC118 (review fix, iteration 727): one hidden-character rule
+    // for the approval rails and memory notes. This vector is duplicated,
+    // unchanged, in `oxgraft_core::memory` and
+    // `oxgraft_strategies::approval::rails` (core can't depend on
+    // strategies); keep the two copies identical.
+    const HIDDEN_VECTOR: &[(&str, bool)] = &[
+        ("echo \u{202e}hello", true),
+        ("ls\u{200b} -la", true),
+        ("git\u{e0041} status", true),
+        ("echo a\u{1b}[2Jb", true),
+        ("\u{2066}x\u{2069}", true),
+        ("ls \u{200d}x", true),
+        ("\u{1F600}\u{fe01}\u{fe02}\u{fe03}\u{fe0f}\u{fe0f}", true),
+        ("\u{1F600}\u{fe0f}\u{fe0f}", true),
+        ("\u{2764}\u{fe0f}\u{fe0f}\u{fe0f}", true),
+        ("a\u{fe00}b", true),
+        ("x\u{fe0f}", true),
+        ("\u{fe0f}", true),
+        ("\u{1F600}\u{e0100}", true),
+        ("\u{1F600}\u{200d}", true),
+        ("\u{1F600}\u{200d}x", true),
+        ("a\u{200d}\u{1F600}", true),
+        ("\u{1F600}\u{200d}\u{200d}\u{1F600}", true),
+        ("\u{1F600}\u{200d}\u{fe0f}", true),
+        ("a\u{180e}b", true),
+        ("a\u{3164}b", true),
+        ("a\u{115f}b", true),
+        ("a\u{ad}b", true),
+        ("a\u{feff}", true),
+        ("a\u{2028}b", true),
+        ("family: \u{1F468}\u{200d}\u{1F469}\u{200d}\u{1F467}", false),
+        ("likes \u{2764}\u{fe0f} emoji", false),
+        ("\u{1F3F3}\u{fe0f}\u{200d}\u{1F308}", false),
+        ("\u{1F44D}\u{1F3FD}", false),
+        ("caf\u{e9} \u{65e5}\u{672c}", false),
+        ("a\tb\r\n", false),
+        ("plain ascii", false),
+    ];
+
+    #[test]
+    fn hidden_characters_follow_the_shared_rule() {
+        for (text, hidden) in HIDDEN_VECTOR {
+            assert_eq!(has_hidden(text), *hidden, "{text:?}");
+        }
+    }
+
     #[test]
     fn notes_refuse_variation_selectors_and_fillers() {
         let s = Secrets::default();
@@ -431,6 +490,9 @@ mod tests {
             assert!(prepare(bad, &s).is_err(), "{bad:?}");
         }
         assert_eq!(prepare("likes \u{2764}\u{fe0f} emoji", &s).unwrap(), "likes \u{2764}\u{fe0f} emoji");
+        // SPEC-0005 AC118: a family emoji (joiners between emoji) is a note.
+        let family = "family \u{1F468}\u{200d}\u{1F469}\u{200d}\u{1F467}";
+        assert_eq!(prepare(family, &s).unwrap(), family);
     }
 
     // SPEC-0005 AC32: stores live in the data dir, keyed per workspace (or

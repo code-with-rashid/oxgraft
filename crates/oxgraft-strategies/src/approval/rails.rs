@@ -150,27 +150,43 @@ pub fn shell_risk_in(command: &str, roots: &[String]) -> Option<&'static str> {
 
 /// Whether `text` holds characters that change what it looks like without
 /// showing: controls other than tab/newline/CR, bidi controls, zero-width and
-/// other invisible formatting characters, Unicode tags (U+E0000 block) and
-/// supplementary variation selectors. A zero-width joiner or a variation selector
-/// right after a non-ASCII character (emoji sequences) is allowed.
+/// other invisible formatting characters, Hangul fillers, Unicode tags
+/// (U+E0000 block) and variation selectors. One emoji presentation selector
+/// (U+FE0E/U+FE0F) right after a visible non-ASCII character, and a
+/// zero-width joiner between two of them (emoji sequences), are allowed. The
+/// same rule, checked against the same test vector, refuses memory notes in
+/// `oxgraft_core::memory` (SPEC-0005 AC118, review fix, iteration 727).
 fn has_hidden_chars(text: &str) -> bool {
-    let mut prev: Option<char> = None;
-    for c in text.chars() {
-        let after_non_ascii = prev.is_some_and(|p| !p.is_ascii());
+    let chars: Vec<char> = text.chars().collect();
+    // A visible character a selector or joiner may follow: not ASCII, not a
+    // selector, not a joiner (a character that is itself hidden returned already).
+    let visible =
+        |c: char| !c.is_ascii() && !matches!(c, '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}');
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|p| chars[p]);
         let hidden = match c {
             '\t' | '\n' | '\r' => false,
             c if c.is_control() => true,
             '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}' => true,
             '\u{200b}' | '\u{200c}' | '\u{2060}'..='\u{2064}' | '\u{feff}' | '\u{ad}' | '\u{2028}' | '\u{2029}' => true,
             '\u{180e}' | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' => true,
-            '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' => true,
-            '\u{200d}' | '\u{fe00}'..='\u{fe0f}' => !after_non_ascii,
+            '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' | '\u{fe00}'..='\u{fe0d}' => true,
+            // One emoji presentation selector, right after a visible character.
+            '\u{fe0e}' | '\u{fe0f}' => !prev.is_some_and(visible),
+            // A joiner between two visible characters; one presentation selector
+            // may sit before it (a rainbow flag).
+            '\u{200d}' => {
+                let before = match prev {
+                    Some('\u{fe0e}' | '\u{fe0f}') => i.checked_sub(2).map(|p| chars[p]),
+                    p => p,
+                };
+                !(before.is_some_and(visible) && chars.get(i + 1).is_some_and(|&n| visible(n)))
+            }
             _ => false,
         };
         if hidden {
             return true;
         }
-        prev = Some(c);
     }
     false
 }
@@ -220,6 +236,52 @@ fn command_name(word: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SPEC-0005 AC118 (review fix, iteration 727): one hidden-character rule
+    // for the approval rails and memory notes. This vector is duplicated,
+    // unchanged, in `oxgraft_core::memory` and
+    // `oxgraft_strategies::approval::rails` (core can't depend on
+    // strategies); keep the two copies identical.
+    const HIDDEN_VECTOR: &[(&str, bool)] = &[
+        ("echo \u{202e}hello", true),
+        ("ls\u{200b} -la", true),
+        ("git\u{e0041} status", true),
+        ("echo a\u{1b}[2Jb", true),
+        ("\u{2066}x\u{2069}", true),
+        ("ls \u{200d}x", true),
+        ("\u{1F600}\u{fe01}\u{fe02}\u{fe03}\u{fe0f}\u{fe0f}", true),
+        ("\u{1F600}\u{fe0f}\u{fe0f}", true),
+        ("\u{2764}\u{fe0f}\u{fe0f}\u{fe0f}", true),
+        ("a\u{fe00}b", true),
+        ("x\u{fe0f}", true),
+        ("\u{fe0f}", true),
+        ("\u{1F600}\u{e0100}", true),
+        ("\u{1F600}\u{200d}", true),
+        ("\u{1F600}\u{200d}x", true),
+        ("a\u{200d}\u{1F600}", true),
+        ("\u{1F600}\u{200d}\u{200d}\u{1F600}", true),
+        ("\u{1F600}\u{200d}\u{fe0f}", true),
+        ("a\u{180e}b", true),
+        ("a\u{3164}b", true),
+        ("a\u{115f}b", true),
+        ("a\u{ad}b", true),
+        ("a\u{feff}", true),
+        ("a\u{2028}b", true),
+        ("family: \u{1F468}\u{200d}\u{1F469}\u{200d}\u{1F467}", false),
+        ("likes \u{2764}\u{fe0f} emoji", false),
+        ("\u{1F3F3}\u{fe0f}\u{200d}\u{1F308}", false),
+        ("\u{1F44D}\u{1F3FD}", false),
+        ("caf\u{e9} \u{65e5}\u{672c}", false),
+        ("a\tb\r\n", false),
+        ("plain ascii", false),
+    ];
+
+    #[test]
+    fn hidden_characters_follow_the_shared_rule() {
+        for (text, hidden) in HIDDEN_VECTOR {
+            assert_eq!(has_hidden_chars(text), *hidden, "{text:?}");
+        }
+    }
 
     // GRAFT-0157: hidden characters are a rail; emoji sequences are not.
     #[test]

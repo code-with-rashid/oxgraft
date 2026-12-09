@@ -370,7 +370,7 @@ scripts) without letting a cloned repository run code unasked.
   zero-width and other invisible format characters, Hangul fillers, U+180E,
   Unicode tags, U+2028/U+2029 and every variation selector (U+FE00..U+FE0F,
   U+E0100..U+E01EF), except one U+FE0E or U+FE0F right after a visible
-  non-ASCII character (an emoji's presentation).
+  non-ASCII character (an emoji's presentation). Amended by AC118.
 - **AC117** (review fix, iteration 706) A named agent's `tools` list (comma,
   flow `[…]` or block `- …` form) maps names without case, Claude Code's
   included (`Read`, `Grep`, `Glob`, `LS`, `Edit`, `MultiEdit`, `Write`,
@@ -379,3 +379,13 @@ scripts) without letting a cloned repository run code unasked.
   with a warning at start. A list that maps to no tool gives the agent no
   tools, never all of them; only an agent with no `tools` key gets every
   subagent tool.
+- **AC118** (review fix, iteration 727, amends AC116 and GRAFT-0157's rail)
+  Memory notes and the approval rails judge hidden characters by one rule,
+  checked in both crates against the same test vector: controls other than
+  tab, newline and CR, bidi controls, zero-width and other invisible format
+  characters, Hangul fillers, U+180E, Unicode tags and every variation
+  selector are hidden, except one U+FE0E or U+FE0F right after a visible
+  non-ASCII character (not a selector or joiner) and a zero-width joiner
+  between two visible non-ASCII characters (one presentation selector may
+  come before it). A family emoji is a note; a run of selectors after an
+  emoji (`😀` U+FE01 U+FE02 …) is hidden in a command too.
