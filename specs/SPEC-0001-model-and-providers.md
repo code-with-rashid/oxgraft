@@ -527,3 +527,12 @@ provider-neutral conversation model and a small `Provider` trait.
   configured model in `usage_by_model`, and the turn meter's cost (`price`)
   and the compaction window stay the configured model's. Attributing them
   to the serving model needs a seam change (an ADR), not done.
+- **AC126** (review fix 448, amends AC119) A fallback model's rest for
+  rejecting a request (`rejected`, 5 minutes) holds only for that
+  conversation (the request's session id): a subagent's context overflow
+  doesn't rest the model for its parent or other subagents.
+- **AC127** (review fix 448, amends AC124) The chain remembers the serving
+  model of at most 256 conversations; past that it forgets the one used
+  longest ago (a tool loop's request counts as a use), never all of them at
+  once, so a live tool loop isn't moved back to the configured model
+  mid-loop.

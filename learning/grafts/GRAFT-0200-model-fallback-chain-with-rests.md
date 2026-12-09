@@ -218,3 +218,15 @@ the loop never sends images, so no fallback gets one) and now documented.
 Attributing usage to the serving model needs the provider seam to report
 which model served a completion: a seam change for a maintainer's ADR, not
 made in a review fix. Documented in SPEC-0001 AC125 and on `Chain`.
+
+## Review fix (iteration 448)
+
+A `rejected` rest (5 minutes, for a fallback model that can't take a
+request) was chain-wide, so one subagent's context overflow rested the
+model for its parent too; and the per-conversation memory of the serving
+model was cleared outright at 256 entries, which could move a live tool
+loop back to the configured model mid-loop. Rejections now rest a model
+for that conversation only, and both maps forget the entry used longest
+ago (SPEC-0001 AC126, AC127). Tests:
+`a_rejection_rests_the_model_for_that_conversation_only`,
+`a_live_tool_loop_keeps_its_model_past_the_bound`.

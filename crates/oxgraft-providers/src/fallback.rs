@@ -149,7 +149,12 @@ pub struct Chain {
     /// The model that answered the latest request, per conversation (the
     /// request's session id), so a subagent never moves its parent's tool
     /// loop (SPEC-0001 AC124). Only fallback models are kept.
-    served: Mutex<HashMap<Option<String>, usize>>,
+    served: Mutex<Recent<Option<String>, usize>>,
+    /// Fallback models that rejected a conversation's request ([`Cause::Rejected`])
+    /// and until when: such a rest holds for that conversation only, so a
+    /// subagent's context overflow doesn't rest the model for its parent
+    /// (SPEC-0001 AC126).
+    rejected: Mutex<Recent<(Option<String>, usize), u64>>,
     notify: Arc<dyn Fn(&Notice) + Send + Sync>,
     clock: Clock,
     cancel: Option<Arc<AtomicBool>>,
@@ -159,7 +164,15 @@ impl Chain {
     /// `members[0]` is the configured model; `notify` hears of each switch.
     pub fn new(members: Vec<Member>, notify: Arc<dyn Fn(&Notice) + Send + Sync>) -> Self {
         let rests = Mutex::new(members.iter().map(|_| None).collect());
-        Self { members, rests, served: Mutex::default(), notify, clock: Box::new(now_ms), cancel: None }
+        Self {
+            members,
+            rests,
+            served: Mutex::new(Recent::new(MAX_CONVERSATIONS)),
+            rejected: Mutex::new(Recent::new(MAX_CONVERSATIONS)),
+            notify,
+            clock: Box::new(now_ms),
+            cancel: None,
+        }
     }
 
     /// Use another clock (unix milliseconds), for tests.
@@ -174,12 +187,14 @@ impl Chain {
         self
     }
 
-    /// Whether model `i` may be asked now; with `probe`, a soft rest doesn't
-    /// count (see [`Rest::soft`]).
-    fn awake(&self, i: usize, now: u64, images: bool, probe: bool) -> bool {
+    /// Whether model `i` may be asked now for the conversation `session`;
+    /// with `probe`, a soft rest doesn't count (see [`Rest::soft`]).
+    fn awake(&self, i: usize, now: u64, images: bool, probe: bool, session: &Option<String>) -> bool {
+        let rejected = self.rejected.lock().unwrap_or_else(|e| e.into_inner()).get(&(session.clone(), i)).copied();
         let rests = self.rests.lock().unwrap_or_else(|e| e.into_inner());
         let member = &self.members[i];
         rests[i].as_ref().is_none_or(|r| r.until_ms <= now || (probe && r.soft()))
+            && rejected.is_none_or(|until| until <= now)
             && (!images || member.provider.accepts_images(&member.model))
     }
 
@@ -209,7 +224,8 @@ impl Chain {
         let order = self.order(request);
         // No model awake: the ones on a soft rest are asked anyway.
         let start = (self.clock)();
-        let probe = !order.iter().any(|&i| self.awake(i, start, images, false));
+        let session = &request.session_id;
+        let probe = !order.iter().any(|&i| self.awake(i, start, images, false, session));
         // The configured model's failure in this call, and the latest one.
         let mut head: Option<ProviderError> = None;
         let mut last: Option<ProviderError> = None;
@@ -217,7 +233,7 @@ impl Chain {
         while at < order.len() {
             let i = order[at];
             let now = (self.clock)();
-            if !self.awake(i, now, images, probe) {
+            if !self.awake(i, now, images, probe, session) {
                 at += 1;
                 continue;
             }
@@ -233,10 +249,10 @@ impl Chain {
                     if i == 0 {
                         served.remove(&request.session_id);
                     } else {
-                        // Bounded: a long chat with many subagents forgets the oldest.
-                        if served.len() >= MAX_CONVERSATIONS {
-                            served.clear();
-                        }
+                        // Bounded: a long chat with many subagents forgets
+                        // the conversation used longest ago, never all of
+                        // them at once (a live tool loop would move back to
+                        // the head mid-loop, SPEC-0001 AC127).
                         served.insert(request.session_id.clone(), i);
                     }
                     drop(served);
@@ -259,11 +275,14 @@ impl Chain {
             };
             let now = (self.clock)();
             let rest_ms = cause.rest_ms(&err, now);
-            {
+            if cause == Cause::Rejected {
+                // This conversation's request, not the model (SPEC-0001 AC126).
+                self.rejected.lock().unwrap_or_else(|e| e.into_inner()).insert((session.clone(), i), now + rest_ms);
+            } else {
                 let mut rests = self.rests.lock().unwrap_or_else(|e| e.into_inner());
                 for (j, m) in self.members.iter().enumerate() {
                     if j == i || (cause == Cause::Auth && m.key == member.key) {
-                        let hinted = err.retry_after_ms.is_some() && cause != Cause::Rejected;
+                        let hinted = err.retry_after_ms.is_some();
                         rests[j] = Some(Rest { until_ms: now + rest_ms, error: err.clone(), hinted });
                     }
                 }
@@ -271,7 +290,7 @@ impl Chain {
             if self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(err);
             }
-            match (at + 1..order.len()).find(|&k| self.awake(order[k], now, images, probe)) {
+            match (at + 1..order.len()).find(|&k| self.awake(order[k], now, images, probe, session)) {
                 Some(next) => {
                     (self.notify)(&Notice {
                         from: member.label.clone(),
@@ -385,6 +404,45 @@ impl Provider for Chain {
 
     fn stream(&self, request: &CompletionRequest, on_text: &mut dyn FnMut(&str)) -> Result<Completion, ProviderError> {
         self.run(request, &mut |p, r| p.stream(r, on_text))
+    }
+}
+
+/// A map of at most `cap` entries that forgets the one used longest ago
+/// when full (SPEC-0001 AC127).
+struct Recent<K, V> {
+    map: HashMap<K, (V, u64)>,
+    tick: u64,
+    cap: usize,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V> Recent<K, V> {
+    fn new(cap: usize) -> Self {
+        Self { map: HashMap::new(), tick: 0, cap }
+    }
+
+    /// The value of `key`, which counts as a use.
+    fn get(&mut self, key: &K) -> Option<&V> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.map.get_mut(key).map(|(v, used)| {
+            *used = tick;
+            &*v
+        })
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.tick += 1;
+        if !self.map.contains_key(&key)
+            && self.map.len() >= self.cap
+            && let Some(oldest) = self.map.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone())
+        {
+            self.map.remove(&oldest);
+        }
+        self.map.insert(key, (value, self.tick));
+    }
+
+    fn remove(&mut self, key: &K) {
+        self.map.remove(key);
     }
 }
 
@@ -847,5 +905,55 @@ mod tests {
         let chain = chain.with_cancel(cancel);
         assert_eq!(chain.complete(&req()).unwrap_err().status, Some(429));
         assert!(log.lock().unwrap().is_empty());
+    }
+
+    // Review fix 448, SPEC-0001 AC126: a fallback model that rejected one
+    // conversation's request (a subagent's context overflow) rests for that
+    // conversation only, not for its parent.
+    #[test]
+    fn a_rejection_rests_the_model_for_that_conversation_only() {
+        let (chain, _, _) = chain(vec![
+            member("a", "ka", serde_json::json!([{"error": "rate_limit", "retry_after_ms": 600_000}])),
+            member("b", "kb", serde_json::json!([{"error": "context_overflow"}, {"text": "b for the parent"}])),
+            member("c", "kc", serde_json::json!([{"text": "c for the subagent"}, {"text": "c again"}])),
+        ]);
+        let mut sub = req();
+        sub.session_id = Some("sub".into());
+        assert_eq!(text(&chain.complete(&sub).unwrap()), "c for the subagent");
+        let mut parent = req();
+        parent.session_id = Some("parent".into());
+        assert_eq!(text(&chain.complete(&parent).unwrap()), "b for the parent");
+        // The subagent still skips the model that rejected it.
+        assert_eq!(text(&chain.complete(&sub).unwrap()), "c again");
+    }
+
+    // Review fix 448, SPEC-0001 AC127: past 256 conversations the one used
+    // longest ago is forgotten, never a live tool loop's model.
+    #[test]
+    fn a_live_tool_loop_keeps_its_model_past_the_bound() {
+        let others = MAX_CONVERSATIONS;
+        let b_turns: Vec<serde_json::Value> =
+            (0..others + 3).map(|i| serde_json::json!({"text": format!("b{i}")})).collect();
+        let (chain, _, clock) = chain(vec![
+            member("a", "ka", serde_json::json!([{"error": "rate_limit", "retry_after_ms": 1_000}, {"text": "a"}])),
+            member("b", "kb", serde_json::Value::Array(b_turns)),
+        ]);
+        let mut parent = req();
+        parent.session_id = Some("parent".into());
+        assert_eq!(text(&chain.complete(&parent).unwrap()), "b0");
+        parent
+            .messages
+            .push(Message { role: oxgraft_seams::Role::User, content: vec![Block::tool_result("t", "x", false)] });
+        for n in 0..others {
+            if n == others / 2 {
+                // The parent's tool loop goes on meanwhile.
+                assert!(text(&chain.complete(&parent).unwrap()).starts_with('b'));
+            }
+            let mut sub = req();
+            sub.session_id = Some(format!("sub{n}"));
+            assert!(text(&chain.complete(&sub).unwrap()).starts_with('b'));
+        }
+        clock.fetch_add(2_000, Ordering::Relaxed);
+        assert!(text(&chain.complete(&parent).unwrap()).starts_with('b'), "the loop stays on b");
     }
 }
