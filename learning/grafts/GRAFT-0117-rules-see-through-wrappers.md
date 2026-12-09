@@ -344,3 +344,15 @@ program of its own. A git subcommand missing from that list would lose the
 still denied by `git push*`, as `git pushy` is: that is the rule's own glob.
 SPEC-0006 AC114; tests `deny_rules_resist_known_shell_bypasses`,
 `more_wrappers_are_unwrapped`.
+
+Review fix (iteration 535, review 534 S1 and S2): 528 removed
+redirections among a wrapper's options only, so the same trick reopened
+wherever another helper read operands: `sh -c 2>/dev/null 'git clean
+-fdx'`, `bash -c >/dev/null 'kill -9 -1'`, `xargs sh -c '$0 -9 -1' <
+progs`, `gh alias set k 2>/dev/null '!kill -9 -1'` and `git config
+2>/dev/null core.pager id` were allowed. A simple command's words are now
+made once without their redirections (`command_tokens`), and every
+operand reader uses that view: `unwrap` and all wrapper readers, the
+`sh -c` script arguments, and the alias, git configuration, `IFS` and
+inert-command readers (`raw_words`). SPEC-0006 AC277. Test:
+`redirections_anywhere_hide_no_script_alias_or_key`.

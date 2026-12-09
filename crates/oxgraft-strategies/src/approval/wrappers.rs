@@ -1397,7 +1397,13 @@ pub(super) const SHELLS: &[&str] = &[
 
 /// What the simple command `part` runs (see [`Unwrapped`]).
 pub fn unwrap(part: &str) -> Unwrapped {
-    let Some(toks) = tokens(part) else {
+    // Every operand below is read from the command's words without its
+    // redirections, wherever they stand: `2>/dev/null git push` (review fix
+    // 231), `xargs 2>/dev/null -I{} {} …` (review fix 528), `sh -c
+    // 2>/dev/null 'kill -9 -1'` and `xargs sh -c '$0 …' < progs` (review fix
+    // S1, iteration 535). A payload is still the source from its command
+    // word on, so the redirections after it stay with it.
+    let Some(toks) = command_tokens(part) else {
         return Unwrapped::Opaque;
     };
     let Some(first) = toks.first() else {
@@ -1405,9 +1411,8 @@ pub fn unwrap(part: &str) -> Unwrapped {
     };
     // Leading redirections (`2>/dev/null git push`, `>f curl x`, `</dev/null wget x`)
     // come before the command word: what follows is the command (review fix 231).
-    let redirections = leading_redirections(part, &toks);
-    if redirections > 0 {
-        return rest_source(part, &toks, redirections);
+    if !part[..first.start].trim().is_empty() {
+        return Unwrapped::Payload(part[first.start..].to_string());
     }
     // Function definitions run their body when called (review fix 231):
     // `function f { git push; }`, `function f() …`, `f() { git push; }`, `f () …`.
@@ -1455,33 +1460,20 @@ pub fn unwrap(part: &str) -> Unwrapped {
         n => Some(program(&literal_first(&part[first.start..]))).filter(|l| is_wrapper(l)).unwrap_or(n),
     };
     if let Some((_, spec, positionals)) = PREFIXES.iter().find(|(n, _, _)| *n == name) {
-        // A redirection may stand among the options (`xargs 2>/dev/null -I{}
-        // {} …`, `timeout <x 5 cmd`): the options are read without them
-        // (review fix 528). `read` gives where the options end and the
-        // command starts, reading only the tokens `kept`, as an index into
-        // `toks`.
-        let read = |kept: &[usize]| -> Option<(usize, Vec<Seen>)> {
-            let words: Vec<Token> = kept.iter().map(|&k| toks[k].clone()).collect();
-            let (mut i, seen) = parse_options(&words, 1, spec)?;
-            for _ in 0..*positionals {
-                // `chrt -m` has no priority: only skip a number there.
-                if name == "chrt" && !words.get(i).is_some_and(|t| t.value.parse::<i64>().is_ok()) {
-                    break;
-                }
-                i += 1;
-            }
-            if name == "sudo" {
-                i += words.iter().skip(i).take_while(|t| is_assignment(&t.value)).count();
-            }
-            Some((kept.get(i).copied().unwrap_or(toks.len()), seen))
-        };
-        // Without a command after them, read as before (`xargs <<< x`).
-        let all: Vec<usize> = (0..toks.len()).collect();
-        let Some((start, seen)) =
-            read(&unredirected(part, &toks)).filter(|(start, _)| *start < toks.len()).or_else(|| read(&all))
-        else {
+        // Where the options end and the command starts.
+        let Some((mut start, seen)) = parse_options(&toks, 1, spec) else {
             return Unwrapped::Opaque;
         };
+        for _ in 0..*positionals {
+            // `chrt -m` has no priority: only skip a number there.
+            if name == "chrt" && !toks.get(start).is_some_and(|t| t.value.parse::<i64>().is_ok()) {
+                break;
+            }
+            start += 1;
+        }
+        if name == "sudo" {
+            start += toks.iter().skip(start).take_while(|t| is_assignment(&t.value)).count();
+        }
         let run = rest(part, &toks, start);
         // `sudo -s`, `sudo -i`, `doas -s` with no command start a shell that reads stdin.
         let shell = match name.as_str() {
@@ -1540,23 +1532,33 @@ pub fn unwrap(part: &str) -> Unwrapped {
     }
 }
 
-/// The indices of the tokens of `part` that aren't redirections or their
-/// targets (`2>/dev/null`, `< file`, `2> log`).
-fn unredirected(part: &str, toks: &[Token]) -> Vec<usize> {
-    let mut kept = Vec::new();
-    let mut i = 0;
-    while let Some(t) = toks.get(i) {
+/// The words of the simple command `part` without its redirections and their
+/// targets (`2>/dev/null`, `< file`, `2> log`), wherever they stand: the one
+/// view every reader of a command's operands uses (review fixes 528 and S1/S2,
+/// iteration 535). `None` when a quote is left open.
+fn command_tokens(part: &str) -> Option<Vec<Token>> {
+    let mut toks = tokens(part)?;
+    let mut skip = false;
+    toks.retain(|t| {
+        if std::mem::take(&mut skip) {
+            return false;
+        }
         let raw = &part[t.start..];
         let n = redirection_op(raw);
         if n == 0 {
-            kept.push(i);
-            i += 1;
-        } else {
-            let attached = raw[n..].starts_with(|c: char| !c.is_whitespace());
-            i += if attached { 1 } else { 2 };
+            return true;
         }
-    }
-    kept
+        // `2>/dev/null` carries its target; `2> /dev/null` takes the next word.
+        skip = !raw[n..].starts_with(|c: char| !c.is_whitespace());
+        false
+    });
+    Some(toks)
+}
+
+/// The words of the simple command `part` as written (quotes kept), without
+/// its redirections ([`command_tokens`]); `None` when a quote is left open.
+pub(super) fn source_words(part: &str) -> Option<Vec<&str>> {
+    Some(command_tokens(part)?.iter().map(|t| &part[t.start..t.end]).collect())
 }
 
 /// The source from token `i` on (quotes kept), or `Plain` when there is none.
@@ -2606,7 +2608,7 @@ fn shell_script(toks: &[Token]) -> Result<(usize, String), Unwrapped> {
 /// The words after the script of a `sh -c SCRIPT ARGS…` part, `$0` first
 /// (review fix 396), or `None` when `part` is no such shell call.
 pub(super) fn shell_script_args(part: &str) -> Option<Vec<String>> {
-    let toks = tokens(part)?;
+    let toks = command_tokens(part)?;
     let c = command_word(part, &toks);
     let name = program(&toks.get(c)?.value);
     if !SHELLS.contains(&name.as_str()) || name == "fish" {

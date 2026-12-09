@@ -55,7 +55,7 @@ use std::rc::Rc;
 use super::signals;
 use super::wrappers::{
     ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, git_key_runs_programs, here_strings,
-    prefix_assignments, program, shell_script_args, shell_sets, split_quoted, text_words, unwrap,
+    prefix_assignments, program, shell_script_args, shell_sets, source_words, split_quoted, text_words, unwrap,
 };
 
 const DELETES: &str =
@@ -1394,8 +1394,16 @@ fn plain_word(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/+[".contains(&b))
 }
 
-/// The words of `part` as written, split at whitespace outside quotes.
+/// The words of the simple command `part` as written (quotes kept), without
+/// its redirections and their targets wherever they stand: every reader of
+/// operands here (git and gh aliases, git configuration, `IFS`, inert
+/// commands) sees `git config 2>/dev/null core.pager id` as `git config
+/// core.pager id` (review fix S2, iteration 535). With a quote left open, the
+/// text split at whitespace outside quotes.
 fn raw_words(part: &str) -> Vec<&str> {
+    if let Some(words) = source_words(part) {
+        return words;
+    }
     let mut out = Vec::new();
     let (mut single, mut double, mut escaped) = (false, false, false);
     let mut start = None;
@@ -6926,5 +6934,46 @@ mod tests {
         for shape in shapes {
             assert_linear(shape, 250);
         }
+    }
+
+    // Review fix S1/S2 (iteration 535), SPEC-0006 AC277: a redirection
+    // anywhere in a simple command is left out of the one view of its words
+    // that every check reads, so it no longer hides a shell's script, a
+    // wrapper's command, an alias body or a git configuration key.
+    #[test]
+    fn redirections_anywhere_hide_no_script_alias_or_key() {
+        assert_rails(&[
+            "sh -c 2>/dev/null 'git clean -fdx'",
+            "sh -c 2>/dev/null 'pkill node'",
+            "sh -c 2>/dev/null 'shred -u ~/.ssh/id_rsa'",
+            "sh -c 2>/dev/null 'chmod -R 777 ~'",
+            "sh -c 2>/dev/null 'git config core.pager id'",
+            "sh -c 2>/dev/null 'echo \"$C\" | sh'",
+            "bash -c >/dev/null 'kill -9 -1'",
+            "dash -c 2>/dev/null 'kill -9 -1'",
+            "bash -c 2> /dev/null 'kill -9 -1'",
+            "env|timeout 5|busybox sh -c 2>/dev/null 'kill -9 -1'",
+            "find . -exec sh -c 2>/dev/null 'kill -9 -1' \\;",
+            "bash -c 'kill -9 \"$1\"' >/dev/null _ -1",
+            "eval 2>/dev/null 'kill -9 -1'",
+            "xargs sh -c '$0 -9 -1' < progs",
+            "xargs -n1 sh -c < cmds",
+            "gh alias set k 2>/dev/null '!kill -9 -1'",
+            "gh 2>/dev/null alias set k '!kill -9 -1'",
+            "gh alias 2>/dev/null import x.yml",
+            "git config alias.k 2>/dev/null '!kill -9 -1'",
+            "git config 2>/dev/null core.pager id",
+            "git 2>/dev/null config core.pager id",
+            "git -c 2>/dev/null alias.k='!kill -9 -1' k",
+            "git -c 2>/dev/null core.pager='rm -rf ~' log",
+        ]);
+        assert_not_rails(&[
+            "sh -c 'echo hi' 2>/dev/null",
+            "bash -c 2>/dev/null 'make test' > log.txt",
+            "git log 2>/dev/null | head",
+            "xargs -n1 echo < list.txt",
+            "git config 2>/dev/null user.email a@b.c",
+            "gh alias set co 2>/dev/null 'pr checkout'",
+        ]);
     }
 }

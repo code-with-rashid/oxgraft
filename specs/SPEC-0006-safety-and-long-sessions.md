@@ -1549,3 +1549,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   'pr checkout'`, `git config alias.st status` and `for f in src/*.rs; do
   …; done`. A word with many `=` (an awk program, `x=a=b=…`) is judged in
   linear time: the text after each `=` is no longer split again.
+- **AC277** (GRAFT-0117, GRAFT-0190, GRAFT-0195, review fixes S1 and S2,
+  iteration 535) Every check reads one view of a simple command's words,
+  built where its words are made: without its redirections and their
+  targets, wherever they stand. A redirection between a shell's `-c` and
+  its script (`sh -c 2>/dev/null 'git clean -fdx'`, `bash -c >/dev/null
+  'kill -9 -1'`), after the script (`xargs sh -c '$0 -9 -1' < progs`
+  gives no `$0`), inside an alias definition (`gh alias set k 2>/dev/null
+  '!kill -9 -1'`, `git -c 2>/dev/null alias.k='!kill -9 -1' k`) or before
+  a git configuration key (`git config 2>/dev/null core.pager id`) is
+  judged as if it weren't there. `sh -c 'echo hi' 2>/dev/null` and `xargs
+  -n1 echo < list.txt` stay allowed.
