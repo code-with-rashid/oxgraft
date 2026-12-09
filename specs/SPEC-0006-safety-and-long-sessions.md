@@ -1592,3 +1592,21 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   | xargs kill -9` and `xargs kill <<< -1` ask, `echo 4312 | xargs kill`
   doesn't. Loop values are read by AC278. `kill $!`, `kill %1` and `kill
   $pid` stay allowed.
+- **AC280** (GRAFT-0190, review fixes C2 and C4, iteration 538) AC271's
+  writes are judged by one predicate on each place a command writes: an
+  output redirect's target, the destination of `cp`, `mv`, `ln`,
+  `install` or `rsync` (`-t` or the last operand), `tee`'s files, `dd
+  of=`, the files of `sed -i`/`perl -i`, and the directory `tar -C` or
+  `unzip -d` extracts into. A destination is marked when, normalized
+  (`//`, `/./`, `..`, any case), it is `.git` itself or lies under it in
+  `hooks` or `config`/`config.worktree` at any depth (submodule and
+  worktree gitdirs: `.git/modules/s/config`,
+  `.git/worktrees/w/config.worktree`), is a `.gitconfig` or `git/config`,
+  is relative after a `cd` into `.git` (`cd .git/hooks && cp ../../x
+  pre-commit`, `cd .git; echo … >> config`), has a glob that matches such
+  a name (`.gi?/hooks`, `hook[s]`), or holds an expansion on a line that
+  names `.git`, `gitconfig`, `GIT_DIR` or `--git-dir`/`--git-path`
+  (`d=.git/hooks; cp x $d/p`). Reads stay allowed: `cp .git/config
+  /tmp/x`, `cp .git/hooks/pre-commit.sample /tmp/`, `cat .git/config >
+  /tmp/c`, `sed -n 1,5p .git/config`, `cp .git/config .git/config.bak`,
+  and writes near other dot files (`.gitignore`, `.github`).

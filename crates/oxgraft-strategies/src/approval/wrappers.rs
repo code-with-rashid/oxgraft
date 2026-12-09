@@ -2166,6 +2166,27 @@ pub(super) fn text_words(part: &str) -> Vec<String> {
     }
 }
 
+/// The files the output redirections of `part` write (`> f`, `>>f`, `&> f`,
+/// `2>f`, `>| f`; not `>&2` or a process substitution), each as a word:
+/// its value and [`Token::pattern`] (review fix C2, iteration 538).
+pub(super) fn output_targets(part: &str) -> Vec<(String, String)> {
+    let Some(toks) = tokens(part) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (k, t) in toks.iter().enumerate() {
+        let raw = &part[t.start..t.end];
+        let n = redirection_op(raw);
+        if n == 0 || !raw[..n].contains('>') || raw[..n].ends_with(">&") || raw[..n].starts_with('<') {
+            continue;
+        }
+        if n < raw.len() {
+            out.push((t.value.get(n..).unwrap_or_default().to_string(), t.pattern.chars().skip(n).collect()));
+        } else if let Some(next) = toks.get(k + 1) {
+            out.push((next.value.clone(), next.pattern.clone()));
+        }
+    }
+    out
+}
+
 /// The texts the here-strings of `part` feed to its stdin (`<<< 'rm -r ~'`,
 /// `<<<x`), quotes removed (review fix 388).
 pub(super) fn here_strings(part: &str) -> Vec<String> {

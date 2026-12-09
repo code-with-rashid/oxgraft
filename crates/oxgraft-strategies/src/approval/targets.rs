@@ -156,6 +156,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         line_verb: mentions_verb(command),
         finds: captures_pids(command),
         pid_reads: only_pid_reads(command),
+        mentions_git: mentions_git_dir(command),
         ifs_line: ifs_persists(command) || (quoted && ifs_persists(&plain)),
         ifs_unknown: builds_names(&plain),
         functions: Rc::new(
@@ -552,6 +553,10 @@ struct Vars {
     /// shell's jobs (see [`only_pid_reads`]): a `kill` of another one's
     /// output may signal anything (review fix C1, iteration 537).
     pid_reads: bool,
+    /// The line mentions `.git` or `gitconfig` anywhere, in any case: an
+    /// expansion in a path it writes may be a git configuration file or
+    /// hook (review fix C2, iteration 538).
+    mentions_git: bool,
 }
 
 /// How many names a copy of [`Names`] keeps apart from the shared ones
@@ -1393,20 +1398,186 @@ fn persistent_git_programs(part: &str) -> bool {
     }
 }
 
-/// Whether `part` writes a git configuration file or hook (`.git/config`,
-/// `.git/hooks/…`, `~/.gitconfig`, `~/.config/git/config`) by a redirect or
-/// a file tool (`tee`, `cp`, `mv`, `ln`, `install`, `dd`, `sed -i`): later
-/// git commands may then run what it holds (review fix C3, iteration 529).
-fn writes_git_config(part: &str) -> bool {
-    let marked = [".git/config", ".git/hooks", ".gitconfig", "git/config"].iter().any(|m| part.contains(m));
-    if !marked {
-        return false;
+/// Whether `command` names `.git` as a path component (not `.gitignore`,
+/// `.github`), `gitconfig`, `GIT_DIR` or `git rev-parse --git-dir`/
+/// `--git-path`, in any case (review fix C2, iteration 538).
+fn mentions_git_dir(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    ["gitconfig", "git_dir", "git-dir", "git-path", "git_common_dir", "git-common-dir"]
+        .iter()
+        .any(|m| lower.contains(m))
+        || lower.match_indices(".git").any(|(at, _)| {
+            !lower[at + 4..].starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
+}
+
+/// Whether the simple command `args` (as written in `part`) writes a file
+/// git runs or reads configuration from: `.git/config`, `.git/hooks/…`, the
+/// same in a submodule's or a worktree's gitdir (`.git/modules/*/config`,
+/// `.git/worktrees/*/config.worktree`), `.git` itself (`tar -C .git`), or a
+/// global `.gitconfig` or `git/config` (review fix C3, iteration 529). One
+/// predicate on each place it writes (review fixes C2 and C4, iteration
+/// 538): the target of an output redirect, the destination of `cp`, `mv`,
+/// `ln`, `install` or `rsync` (`-t` or the last operand), the operands of
+/// `tee`, `of=` of `dd`, the files of `sed -i`/`perl -i`, and the directory
+/// `tar -C`/`unzip -d` extracts into. Paths are normalized (`//`, `/./`,
+/// `..`, case), a relative path after a `cd` into `.git` lies in it, and a
+/// glob or expansion may be any name: on a line that mentions `.git` an
+/// expansion may be any path. Reads (`cp .git/config /tmp/x`, `cat
+/// .git/config > /tmp/c`, `sed -n … .git/config`) write nothing marked.
+fn writes_git_config(args: &[Word], part: &str, cx: Cx<'_>, mentions_git: bool) -> bool {
+    write_destinations(args, part).iter().any(|w| marked_git_path(w, cx.git_level, mentions_git))
+}
+
+/// The places the simple command `args` (as written in `part`) writes, as
+/// [`writes_git_config`] lists them.
+fn write_destinations(args: &[Word], part: &str) -> Vec<Word> {
+    let mut out = super::wrappers::output_targets(part);
+    let Some((name, rest)) = args.split_first() else { return out };
+    let here = || (".".to_string(), ".".to_string());
+    let tool = program(&name.0).to_ascii_lowercase();
+    match tool.as_str() {
+        "cp" | "mv" | "ln" | "install" | "rsync" | "gcp" | "gmv" => {
+            let mut target = None;
+            let mut operands = Vec::new();
+            let mut options = true;
+            let mut i = 0;
+            while let Some(w) = rest.get(i) {
+                i += 1;
+                let v = w.0.as_str();
+                if !options || !v.starts_with('-') || v == "-" {
+                    operands.push(w.clone());
+                } else if v == "--" {
+                    options = false;
+                } else if let Some(dir) = v.strip_prefix("--target-directory") {
+                    target = match dir.strip_prefix('=') {
+                        Some(d) => Some((d.to_string(), w.1.get(19..).unwrap_or(d).to_string())),
+                        None => rest.get(i).cloned(),
+                    };
+                    i += usize::from(dir.is_empty());
+                } else if tool != "rsync" && !v.starts_with("--") && v.contains('t') && !v.contains('T') {
+                    let after = &v[v.find('t').unwrap_or(0) + 1..];
+                    target = if after.is_empty() {
+                        i += 1;
+                        rest.get(i - 1).cloned()
+                    } else {
+                        Some((after.to_string(), after.to_string()))
+                    };
+                }
+            }
+            match (target, operands.len()) {
+                (Some(t), _) => out.push(t),
+                (None, 0) => {}
+                (None, 1) => out.push(here()),
+                (None, _) => out.extend(operands.pop()),
+            }
+        }
+        "tee" => out.extend(rest.iter().filter(|w| !w.0.starts_with('-')).cloned()),
+        "dd" => out.extend(rest.iter().filter_map(|(v, p)| {
+            Some((v.strip_prefix("of=")?.to_string(), p.strip_prefix("of=").unwrap_or(p).to_string()))
+        })),
+        "sed" | "gsed" | "perl" | "ruby" => {
+            let in_place = rest.iter().any(|(v, _)| {
+                v == "--in-place"
+                    || v.starts_with("--in-place=")
+                    || (v.starts_with('-') && !v.starts_with("--") && v.contains('i'))
+            });
+            if in_place {
+                out.extend(rest.iter().filter(|w| !w.0.starts_with('-')).cloned());
+            }
+        }
+        "tar" | "gtar" | "bsdtar" => {
+            for (k, (v, p)) in rest.iter().enumerate() {
+                if v == "-C" || v == "--directory" {
+                    out.extend(rest.get(k + 1).cloned());
+                } else if let Some(d) = v.strip_prefix("--directory=") {
+                    out.push((d.to_string(), p.get(12..).unwrap_or(d).to_string()));
+                } else if let Some(d) = v.strip_prefix("-C").filter(|d| !d.is_empty()) {
+                    out.push((d.to_string(), d.to_string()));
+                }
+            }
+            if rest.iter().any(|(v, _)| v == "-x" || v == "--extract" || (!v.starts_with("--") && v.contains('x'))) {
+                out.push(here());
+            }
+        }
+        "unzip" => match rest.iter().position(|(v, _)| v == "-d") {
+            Some(k) => out.extend(rest.get(k + 1).cloned()),
+            None => out.push(here()),
+        },
+        _ => {}
     }
-    let words = raw_words(part);
-    let tool = words.iter().find(|w| assignment_name(w).is_none()).is_some_and(|w| {
-        matches!(program(&unquoted(w)).as_str(), "tee" | "cp" | "mv" | "ln" | "install" | "dd" | "sed" | "rsync")
-    });
-    tool || part.contains(">>") || writes_output(part)
+    out
+}
+
+/// Whether the path `word` (value and pattern) is one [`writes_git_config`]
+/// marks. `git_level` is how deep in a `.git` directory an earlier `cd`
+/// went (see [`cd_git_level`]).
+fn marked_git_path(word: &Word, git_level: Option<usize>, mentions_git: bool) -> bool {
+    let (value, pattern) = (word.0.to_ascii_lowercase(), &word.1);
+    let expands = value.contains(['$', '`']);
+    if expands && mentions_git {
+        return true;
+    }
+    let dynamic = pattern.contains(ANY);
+    // A name as written, or a glob that matches it.
+    let is = |comp: &str, name: &str| {
+        comp == name || (dynamic && comp.contains(['*', '?', '[']) && glob_matches(comp.as_bytes(), name.as_bytes()))
+    };
+    let absolute = value.starts_with(['/', '~']);
+    let mut comps: Vec<&str> = Vec::new();
+    // Relative to a directory in `.git`: that many names below it.
+    let mut inside = if absolute { None } else { git_level };
+    for comp in value.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if comps.pop().is_none() {
+                    inside = inside.and_then(|l| l.checked_sub(1)).filter(|l| *l > 0);
+                }
+            }
+            c => comps.push(c),
+        }
+    }
+    if inside.is_some() {
+        return true;
+    }
+    let last = comps.last().copied().unwrap_or_default();
+    if is(last, ".gitconfig") || (comps.len() >= 2 && is(comps[comps.len() - 2], "git") && is(last, "config")) {
+        return true;
+    }
+    comps.iter().enumerate().any(|(k, c)| {
+        is(c, ".git") && {
+            let below = &comps[k + 1..];
+            below.is_empty() || below.iter().any(|c| is(c, "hooks") || is(c, "config") || is(c, "config.worktree"))
+        }
+    })
+}
+
+/// How deep in a `.git` directory the working directory is after the
+/// simple command `args` when it is a `cd` (`cd .git`: 1, `cd .git/hooks`:
+/// 2, then `cd ..`: 1), given the depth `level` before it; `None` outside
+/// one. Read from the text alone (review fix C2, iteration 538).
+fn cd_git_level(args: &[Word], level: Option<usize>) -> Option<usize> {
+    let skip = args
+        .iter()
+        .take_while(|(v, _)| matches!(v.as_str(), "builtin" | "command" | "--") || RESERVED.contains(&v.as_str()))
+        .count();
+    let Some(((name, _), rest)) = args[skip..].split_first() else { return level };
+    if !matches!(program(name).as_str(), "cd" | "pushd" | "chdir") {
+        return level;
+    }
+    let Some((dir, _)) = rest.iter().find(|(v, _)| !v.starts_with('-') || v == "-") else { return None };
+    let dir = dir.to_ascii_lowercase();
+    let mut at = if dir.starts_with(['/', '~']) || dir == "-" { None } else { level };
+    for comp in dir.split('/') {
+        at = match comp {
+            "" | "." => at,
+            ".." => at.and_then(|l| l.checked_sub(1)).filter(|l| *l > 0),
+            ".git" => Some(at.map_or(1, |l| l + 1)),
+            _ => at.map(|l| l + 1),
+        };
+    }
+    at
 }
 
 /// The shell commands `part` defines as `gh` or `git` aliases, the leading
@@ -2371,6 +2542,9 @@ struct Cx<'a> {
     listed: bool,
     /// What is left of the line's [`MAX_GENERATED`] (none: no limit).
     budget: Option<&'a std::cell::Cell<usize>>,
+    /// How deep in a `.git` directory an earlier `cd` went, if it went
+    /// into one (see [`cd_git_level`]): review fix C2, iteration 538.
+    git_level: Option<usize>,
     /// The line may delete something (see [`line_deletes`]) after this
     /// command: a link to, or a move of, a path outside the workspace may be
     /// what it deletes (review fix 470).
@@ -2570,7 +2744,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         // `git config core.fsmonitor 'kill -9 -1'`, `printf '[alias]…' >>
         // .git/config`: configuration every later git command reads
         // (review fix C3, iteration 529).
-        if persistent_git_programs(part) || writes_git_config(part) {
+        if persistent_git_programs(part) {
             return Some(GIT_CONFIG);
         }
         // `git -c core.pager='rm -r ~' log` (review fix 482).
@@ -2758,6 +2932,11 @@ fn step(
     }
     if let Some(why) = judge(&args, *cx) {
         return Some(why);
+    }
+    // `cp x .git/hooks/p`, `printf '[alias]…' >> .git/config` (review fixes
+    // C3, iteration 529, and C2/C4, iteration 538).
+    if writes_git_config(&args, part, *cx, vars.mentions_git) {
+        return Some(GIT_CONFIG);
     }
     // Processes signalled beyond the command's own (GRAFT-0195); a loop or
     // `read` variable on a line that keeps a finder's output holds pids
@@ -3974,6 +4153,7 @@ fn env_chdir(args: &[Word]) -> Option<Word> {
 
 /// Moves `cx` where the `cd` `args` goes, if it is one (review fix 395).
 fn change_directory(args: &[Word], cx: &mut Cx<'_>) {
+    cx.git_level = cd_git_level(args, cx.git_level);
     match cd_effect(args, *cx) {
         Some(None) => cx.away = true,
         Some(Some(depth)) if !cx.away => cx.depth = depth,
@@ -7256,6 +7436,55 @@ mod tests {
             "xargs kill <<< 4312",
             "cat pids.txt | xargs kill",
             "xargs kill < pids.txt",
+        ]);
+    }
+
+    // Review fixes C2 and C4 (iteration 538), SPEC-0006 AC280: one
+    // normalized predicate on the places a command writes marks git's
+    // configuration files and hooks; reads of them stay allowed.
+    #[test]
+    fn git_config_and_hook_writes_are_judged_by_where_they_write() {
+        assert_rails(&[
+            "cd .git/hooks && cp ../../x pre-commit",
+            "cd .git; echo '[core]pager=id' >> config",
+            "cd sub/.git/hooks && echo x > p",
+            "cp x .git//hooks/p",
+            "cp x .git/./hooks/p",
+            "d=.git/hooks; cp x $d/p",
+            "cp x .git/hook[s]/p",
+            "cp x .gi?/hooks/p",
+            "cp x .git/HOOKS/p",
+            "cp x .GIT/hooks/p",
+            "cp x .git/modules/s/hooks/p",
+            "echo x >> .git/modules/s/config",
+            "echo x > .git/worktrees/w/config.worktree",
+            "tar xf h.tar -C .git",
+            "unzip h.zip -d .git/hooks",
+            "cp -t .git/hooks scripts/pre-commit",
+            "ln -s ../../scripts/pre-commit .git/hooks/pre-commit",
+            "mv .git/hooks/pre-commit.sample .git/hooks/pre-commit",
+            "echo x | tee -a .git/config",
+            "sed -i 's/a/b/' .git/config",
+            "dd if=x of=.git/config",
+            "echo x >> $HOME/.gitconfig",
+            "cp x ~/.config/git/config",
+            "cp x \"$GIT_DIR/hooks/p\"",
+            "cp x \"$(git rev-parse --git-path hooks)/pre-commit\"",
+        ]);
+        assert_not_rails(&[
+            "cp .git/config /tmp/config.bak",
+            "cp .git/hooks/pre-commit.sample /tmp/",
+            "cat .git/config > /tmp/c",
+            "sed -n 1,5p .git/config",
+            "cp .git/config .git/config.bak",
+            "cat .gitignore > $TMP/x",
+            "cp -r .github/workflows \"$OUT\"",
+            "cd .git && ls && cd .. && echo x > config",
+            "cp config.yaml $DIST/config",
+            "echo '# x' >> .gitignore",
+            "tar xzf release.tar.gz",
+            "unzip -o artifacts.zip -d build",
+            "rsync -avt src/ dst/",
         ]);
     }
 }

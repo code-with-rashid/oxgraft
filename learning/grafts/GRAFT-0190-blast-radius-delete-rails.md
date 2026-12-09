@@ -773,3 +773,17 @@ substitution was walked as its unexpanded text, so `git config alias.k
 An alias value with an expansion or substitution outside single quotes is
 now a rail on any line (SPEC-0006 AC272). Test:
 `alias_bodies_from_expansions_are_rails`.
+
+Review fix (iteration 538, review 534 C2 and C4): 529's write check
+tested substrings of the whole command, so it missed `cp x .git//hooks/p`,
+`.git/HOOKS`, `.gi?/hooks`, `d=.git/hooks; cp x $d/p`, `cd .git/hooks &&
+cp ../../x pre-commit`, submodule and worktree gitdirs, `tar -C .git` and
+`unzip -d .git/hooks`, while it asked for reads such as `cp .git/config
+/tmp/x` and `sed -n 1,5p .git/config` (the marker was in the source). It
+is now one predicate on each place a command writes (redirect targets,
+`cp`/`mv`/`ln`/`install`/`rsync` destinations, `tee`, `dd of=`, `sed -i`,
+`tar -C`, `unzip -d`), judged after variables are expanded, on a
+normalized path (`//`, `/./`, `..`, case), with a tracked `cd` into
+`.git`, glob matching, and expansions marked on lines that name the git
+directory. SPEC-0006 AC280. Test:
+`git_config_and_hook_writes_are_judged_by_where_they_write`.
