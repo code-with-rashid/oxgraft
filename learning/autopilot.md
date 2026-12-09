@@ -194,7 +194,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Independent regression review of 714–738 (report review-regress5: 3 serious — hook script behind a workspace symlink never pinned, compact/commented `tools:` lists give an agent every tool, Seatbelt `.env` readable after `mv`/`ln` (unconfirmed); 2 correctness fail-opens in hook_scan; 6 minor)
 - [x] (742–745) Fix review-regress5 hook/agent/approval findings (1, 2, 3, 4, 9, 11-pins)
 - [x] (750–757) Fix review-regress5 sandbox/hidden-char/bash/overflow findings (5, 6, 7, 8, 10, 11-sandbox)
-- [ ] MCP `path_outside` (crates/oxgraft-tools/src/mcp.rs) still uses the canonical-only rule, so a symlinked workspace `PATH` entry stays on an MCP server's `PATH`; share the 742 rule (path as written, resolved, or a link inside a root)
+- [ ] (758–759) MCP `path_outside` (crates/oxgraft-tools/src/mcp.rs) still uses the canonical-only rule, so a symlinked workspace `PATH` entry stays on an MCP server's `PATH`; share the 742 rule (path as written, resolved, or a link inside a root)
+- [ ] Independent regression review of 740–757 (Windows hook paths, hook_scan forms and strict rule, link-aware pins, expansion refusal, agent tools blocks, Seatbelt write denies, moved-store hiding, Default_Ignorable rule): report review-regress6
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
 - [x] (712–713) Triage upstream releases: oh-my-pi v19.4.10, codewhale v0.10.5 (watcher --git 2026-12-09 20:20)
 - [x] (714–716) Small fixes and GRAFT-0213 from that triage: `bash_output` splits a multibyte character between polls; gateway `400 … read body failed` not seen as a context overflow (GRAFT-0131); type-ahead text answers an approval prompt (GRAFT-0213, trial)
