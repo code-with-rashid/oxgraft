@@ -162,3 +162,12 @@ Hooks share the checks' sentinel (GRAFT-0039): a group member that keeps the
 group's id taken until the hook ends, so the group signalled after a reaped
 hook shell is never one that reused the id (SPEC-0003 AC106). A redirected
 background command a hook keeps is unaffected: the sentinel just exits.
+
+## Review fix (iteration 362)
+
+A hook in its own process group that touched the terminal (a `stop` hook's
+`git push` asking for a passphrase) was stopped by SIGTTIN/SIGTTOU and hung
+silently. Hooks now run like checks (GRAFT-0039): stdin from `/dev/null`,
+`GIT_TERMINAL_PROMPT=0`, and through `setsid` where installed, so they have
+no controlling terminal and `/dev/tty` fails at once (SPEC-0005 AC56). Test:
+hooks `checks_and_hooks_never_wait_on_the_terminal`.

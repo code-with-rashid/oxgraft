@@ -1472,12 +1472,14 @@ fn read_message(input: &mut dyn BufRead) -> std::io::Result<Option<String>> {
 
 /// Run a command the user typed with `!` in chat (GRAFT-0058): the user's own
 /// action, so no approval; same shell as the bash tool; 5-minute limit.
-/// Ctrl-C (`cancel`) stops it and whatever it started.
+/// As a command typed at the terminal (review fix 362): on Unix it stays in
+/// the terminal's foreground job, so it can prompt there and gets Ctrl-C
+/// itself; Ctrl-C (`cancel`) also stops its shell from here.
 fn run_user_command(ws: &Path, command: &str, cancel: &std::sync::atomic::AtomicBool) -> (bool, String) {
+    use oxgraft_core::hooks::{CheckKind, Shell, run_check};
     let (program, args) = oxgraft_tools::shell_program();
     cancel.store(false, std::sync::atomic::Ordering::SeqCst);
-    let result =
-        oxgraft_core::hooks::run_check(&oxgraft_core::hooks::Shell { program, args }, command, ws, 300, false, cancel);
+    let result = run_check(&Shell { program, args }, command, ws, 300, CheckKind::UserCommand, cancel);
     cancel.store(false, std::sync::atomic::Ordering::SeqCst);
     result
 }

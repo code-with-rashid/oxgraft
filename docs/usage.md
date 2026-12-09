@@ -541,12 +541,24 @@ hides secrets from the command's own environment; on Linux, a command could
 still read Oxgraft's environment through `/proc` unless it runs in the
 `sandboxed` profile (which gets its own process namespace).
 
-`verify_command`, `--until` and a `!command` in chat stop whatever they
-started when they end: on Linux and macOS they run in their own process group,
-which is killed when the check exits, times out or is interrupted with Ctrl-C,
-so a `npm run dev &` in a check does not keep running. On Windows the process
-tree is ended only at a timeout or interrupt; a process the check left running
-after it exited normally keeps running there.
+`verify_command` and `--until` stop whatever they started when they end: on
+Linux and macOS they run in their own process group, which is killed when the
+check exits, times out or is interrupted with Ctrl-C, so a `npm run dev &` in
+a check does not keep running. On Windows the process tree is ended only at a
+timeout or interrupt; a process the check left running after it exited
+normally keeps running there.
+
+Checks and hooks never wait on the terminal: their stdin is `/dev/null`, git
+gets `GIT_TERMINAL_PROMPT=0`, and where `setsid` is installed (most Linux
+systems) they run without a controlling terminal, so `sudo` or an ssh
+passphrase prompt fails at once instead of hanging. On macOS, which has no
+`setsid`, such a command is stopped until its timeout or Ctrl-C. Use a
+credential helper, `ssh-agent` or `sudo -n` in checks and hooks.
+
+A `!command` you type in chat is yours and runs as if typed at the terminal:
+it can prompt there (`!sudo make install`, `!git push` with a passphrase),
+and Ctrl-C reaches it directly. Only its shell is killed at its 5-minute
+limit, so stop background jobs it starts yourself.
 
 ## Project instructions and skills
 

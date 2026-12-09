@@ -124,7 +124,6 @@ impl Hook {
         output: Option<&str>,
         cancel: &AtomicBool,
     ) -> HookResult {
-        let mut cmd = tracked_command(shell, &self.command);
         let event_name = match event {
             HookEvent::PreTool => "pre_tool",
             HookEvent::PostTool => "post_tool",
@@ -135,24 +134,27 @@ impl Hook {
         };
         let capture = matches!(event, HookEvent::UserPrompt | HookEvent::SessionStart);
         let decides = event == HookEvent::PreTool;
-        cmd.current_dir(workspace)
-            .stdout(if capture || decides { Stdio::piped() } else { Stdio::null() })
-            .stderr(Stdio::piped())
-            .env("OXGRAFT_HOOK_EVENT", event_name)
-            .env("OXGRAFT_TOOL", tool);
-        let text: String = input.chars().take(100_000).collect();
-        match event {
-            HookEvent::UserPrompt => cmd.env("OXGRAFT_PROMPT", text),
-            HookEvent::Stop => cmd.env("OXGRAFT_FINAL_MESSAGE", text),
-            _ => cmd.env("OXGRAFT_TOOL_INPUT", text),
-        };
-        if let Some(out) = output {
-            cmd.env("OXGRAFT_TOOL_OUTPUT", out.chars().take(100_000).collect::<String>());
-        }
         // Its own process group, stopped at a timeout or interrupt, and after
         // exit only if something it left behind still held its output open
-        // (review fix 358, SPEC-0005 AC54).
-        let mut tracked = match spawn_tracked(&mut cmd) {
+        // (review fix 358, SPEC-0005 AC54); never waiting on the terminal
+        // (review fix 362, SPEC-0005 AC56).
+        let spawned = spawn_tracked(shell, &self.command, true, |cmd| {
+            cmd.current_dir(workspace)
+                .stdout(if capture || decides { Stdio::piped() } else { Stdio::null() })
+                .stderr(Stdio::piped())
+                .env("OXGRAFT_HOOK_EVENT", event_name)
+                .env("OXGRAFT_TOOL", tool);
+            let text: String = input.chars().take(100_000).collect();
+            match event {
+                HookEvent::UserPrompt => cmd.env("OXGRAFT_PROMPT", text),
+                HookEvent::Stop => cmd.env("OXGRAFT_FINAL_MESSAGE", text),
+                _ => cmd.env("OXGRAFT_TOOL_INPUT", text),
+            };
+            if let Some(out) = output {
+                cmd.env("OXGRAFT_TOOL_OUTPUT", out.chars().take(100_000).collect::<String>());
+            }
+        });
+        let mut tracked = match spawned {
             Ok(c) => c,
             Err(e) => return HookResult::Failed(format!("hook `{}` could not start: {e}", self.command)),
         };
@@ -372,32 +374,49 @@ pub fn secret_env_names() -> Vec<String> {
         .collect()
 }
 
-/// Run a check command. `scrub` hides secret-looking environment variables: use
-/// it whenever the command runs code the model may have written (verify_command,
-/// `--until`), not for the user's own commands.
+/// Whose command [`run_check`] runs (review fix 362, SPEC-0003 AC107).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckKind {
+    /// A check Oxgraft runs itself (`verify_command`, `--until`, the finish
+    /// check), which runs code the model may have written: secret-looking
+    /// environment variables are hidden, and it runs isolated from the
+    /// terminal in its own process group (see [`spawn_tracked`]).
+    Check,
+    /// A `!command` the user typed in chat: their own action, run as a command
+    /// typed at the terminal is. Nothing is hidden, and on Unix it stays in
+    /// Oxgraft's process group, the terminal's foreground job, so it can prompt
+    /// there (`sudo`, an ssh passphrase) and gets the terminal's Ctrl-C itself.
+    UserCommand,
+}
+
+/// Run a check command (see [`CheckKind`]).
 ///
-/// On Unix the check runs in its own process group, and the whole group is
-/// stopped when the check ends, times out or `cancel` is set, so a command it
-/// left in the background (`npm run dev &`) does not outlive it; on Windows
-/// the process tree is ended with `taskkill /T` at a timeout or cancel, while
-/// the shell still runs (review fix 355, SPEC-0003 AC102-AC103). Its own
-/// group no longer gets the terminal's Ctrl-C, so `cancel` is polled instead.
+/// On Unix a [`CheckKind::Check`] runs in its own process group, and the
+/// whole group is stopped when the check ends, times out or `cancel` is set,
+/// so a command it left in the background (`npm run dev &`) does not outlive
+/// it; on Windows the process tree is ended with `taskkill /T` at a timeout or
+/// cancel, while the shell still runs (review fix 355, SPEC-0003
+/// AC102-AC103). Its own group no longer gets the terminal's Ctrl-C, so
+/// `cancel` is polled instead. A [`CheckKind::UserCommand`] on Unix has no
+/// group of its own: at a timeout or cancel only its shell is killed.
 pub fn run_check(
     shell: &Shell,
     command: &str,
     workspace: &Path,
     timeout_secs: u64,
-    scrub: bool,
+    kind: CheckKind,
     cancel: &AtomicBool,
 ) -> (bool, String) {
-    let mut cmd = tracked_command(shell, command);
-    if scrub {
-        for name in secret_env_names() {
-            cmd.env_remove(name);
+    let isolated = kind == CheckKind::Check;
+    let spawned = spawn_tracked(shell, command, isolated, |cmd| {
+        if isolated {
+            for name in secret_env_names() {
+                cmd.env_remove(name);
+            }
         }
-    }
-    cmd.current_dir(workspace).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut tracked = match spawn_tracked(&mut cmd) {
+        cmd.current_dir(workspace).stdout(Stdio::piped()).stderr(Stdio::piped());
+    });
+    let mut tracked = match spawned {
         Ok(c) => c,
         Err(e) => return (false, format!("could not start `{command}`: {e}")),
     };
@@ -449,8 +468,12 @@ enum Stopped {
 /// A check or hook started with [`spawn_tracked`].
 struct Tracked {
     child: std::process::Child,
-    /// The shell's pid; on Unix also its process group's id.
+    /// The shell's pid; on Unix also its process group's id when `own_tree`.
     pid: u32,
+    /// Its process tree is stopped as a whole: its own process group on Unix
+    /// (not a user's `!command` there), `taskkill /T` on Windows. Only then is
+    /// it listed in `RUNNING_CHECKS`.
+    own_tree: bool,
     /// Unix: the write end of the pipe the group's sentinel reads (see
     /// [`SENTINEL`]). Dropped only after the group was signalled and forgotten.
     sentinel: Option<std::process::ChildStdin>,
@@ -468,34 +491,77 @@ struct Tracked {
 #[cfg(unix)]
 const SENTINEL: &str = r#"exec 3<&0; (exec >/dev/null 2>&1; read x <&3) & exec 3<&-; exec "$@" </dev/null"#;
 
-/// The command that runs `line` with `shell` as a tracked check or hook.
-fn tracked_command(shell: &Shell, line: &str) -> Command {
-    #[cfg(unix)]
-    {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-c", SENTINEL, "sh"]).arg(&shell.program).args(&shell.args).arg(line);
-        c
-    }
-    #[cfg(not(unix))]
-    shell.command(line)
+/// The `setsid` program, at a fixed system path (not looked up on `PATH`).
+#[cfg(unix)]
+fn setsid_program() -> Option<&'static str> {
+    ["/usr/bin/setsid", "/bin/setsid"].into_iter().find(|p| Path::new(p).is_file())
 }
 
-/// Start `cmd` (from [`tracked_command`]) in its own process group (Unix)
-/// and list it in `RUNNING_CHECKS`, so it and whatever it starts can be
-/// stopped together (review fix 355; hooks too since review fix 358).
-fn spawn_tracked(cmd: &mut Command) -> std::io::Result<Tracked> {
+/// Start `line` with `shell`, after `configure` set its environment, working
+/// directory and output. Its stdin is `/dev/null`.
+///
+/// `isolated` (checks Oxgraft runs itself, and hooks) means it must never
+/// wait on the terminal (review fix 362, SPEC-0003 AC107): `GIT_TERMINAL_PROMPT=0`,
+/// and on Unix it runs in its own process group with a sentinel ([`SENTINEL`]),
+/// listed in `RUNNING_CHECKS` so it and whatever it starts can be stopped
+/// together (review fixes 355, 358, 361). Where `setsid` is installed (Linux;
+/// not macOS) that group leads a new session with no controlling terminal, so
+/// opening `/dev/tty` (`sudo`, an ssh passphrase) fails at once; `setsid`
+/// starts it in place, since Oxgraft's child never leads a process group,
+/// and its pid stays the shell's. Without `setsid`, a background process
+/// group that touches the terminal is stopped (SIGTTIN, SIGTTOU) until its
+/// timeout or an interrupt ends it. No `unsafe` is needed either way.
+///
+/// Not `isolated` (the user's `!command`): on Unix it stays in Oxgraft's
+/// process group, as a command typed at the terminal; not listed, as a second
+/// Ctrl-C reaches it from the terminal anyway.
+fn spawn_tracked(
+    shell: &Shell,
+    line: &str,
+    isolated: bool,
+    configure: impl FnOnce(&mut Command),
+) -> std::io::Result<Tracked> {
     #[cfg(unix)]
-    {
+    let mut cmd = if isolated {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0).stdin(Stdio::piped());
-    }
+        let mut c = match setsid_program() {
+            Some(setsid) => {
+                let mut c = Command::new(setsid);
+                c.arg("/bin/sh");
+                c
+            }
+            None => {
+                let mut c = Command::new("/bin/sh");
+                c.process_group(0);
+                c
+            }
+        };
+        c.args(["-c", SENTINEL, "sh"]).arg(&shell.program).args(&shell.args).arg(line);
+        c.stdin(Stdio::piped());
+        c
+    } else {
+        let mut c = shell.command(line);
+        c.stdin(Stdio::null());
+        c
+    };
     #[cfg(not(unix))]
-    cmd.stdin(Stdio::null());
+    let mut cmd = {
+        let mut c = shell.command(line);
+        c.stdin(Stdio::null());
+        c
+    };
+    if isolated {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+    }
+    configure(&mut cmd);
     let mut child = cmd.spawn()?;
     let pid = child.id();
     let sentinel = child.stdin.take();
-    track_check(pid, true);
-    Ok(Tracked { child, pid, sentinel })
+    let own_tree = isolated || cfg!(not(unix));
+    if own_tree {
+        track_check(pid, true);
+    }
+    Ok(Tracked { child, pid, own_tree, sentinel })
 }
 
 /// Wait for a command started with `spawn_tracked` to exit, in short slices
@@ -526,7 +592,9 @@ fn wait_tracked(
             Ok(status)
         }
         Err(why) => {
-            stop_check_tree(t.pid);
+            if t.own_tree {
+                stop_check_tree(t.pid);
+            }
             let _ = t.child.kill();
             let _ = t.child.wait();
             track_check(t.pid, false);
@@ -543,7 +611,7 @@ fn wait_tracked(
 /// can't be found once the shell is gone (SPEC-0003 AC102).
 fn end_tracked(t: Tracked, stop_group: bool) {
     #[cfg(unix)]
-    if stop_group {
+    if stop_group && t.own_tree {
         stop_check_tree(t.pid);
     }
     track_check(t.pid, false);
@@ -739,17 +807,24 @@ mod tests {
     fn a_background_process_holding_output_cannot_stall_a_check() {
         let ws = std::env::temp_dir();
         let started = Instant::now();
-        let (ok, text) = run_check(&Shell::default(), "sleep 5 & echo checked; exit 0", &ws, 1, true, &NEVER);
+        let (ok, text) =
+            run_check(&Shell::default(), "sleep 5 & echo checked; exit 0", &ws, 1, CheckKind::Check, &NEVER);
         assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
         assert!(!ok, "a check whose output was cut off must fail: {text}");
         assert!(text.contains("checked") && text.contains("still held its output open"), "{text}");
         // A redirected background command passes, and output is kept.
-        let (ok, text) =
-            run_check(&Shell::default(), "sleep 5 >/dev/null 2>&1 & echo fine; echo warn 1>&2", &ws, 1, true, &NEVER);
+        let (ok, text) = run_check(
+            &Shell::default(),
+            "sleep 5 >/dev/null 2>&1 & echo fine; echo warn 1>&2",
+            &ws,
+            1,
+            CheckKind::Check,
+            &NEVER,
+        );
         assert!(ok, "{text}");
         assert_eq!(text, "fine\nwarn");
         // A failing check still fails with its output.
-        let (ok, text) = run_check(&Shell::default(), "echo broken; exit 3", &ws, 5, true, &NEVER);
+        let (ok, text) = run_check(&Shell::default(), "echo broken; exit 3", &ws, 5, CheckKind::Check, &NEVER);
         assert!(!ok && text == "broken", "{text}");
     }
 
@@ -783,7 +858,7 @@ mod tests {
             ("exit", "sleep 5 >/dev/null 2>&1 & echo $! > bg.pid; echo done", 5, true),
         ] {
             let started = Instant::now();
-            let (ok, text) = run_check(&Shell::default(), command, &ws, timeout, true, &NEVER);
+            let (ok, text) = run_check(&Shell::default(), command, &ws, timeout, CheckKind::Check, &NEVER);
             assert_eq!(ok, passes, "{name}: {text}");
             assert!(started.elapsed() < Duration::from_secs(4), "{name} took {:?}", started.elapsed());
             let pid = std::fs::read_to_string(ws.join("bg.pid")).unwrap().trim().to_string();
@@ -810,7 +885,7 @@ mod tests {
         });
         let started = Instant::now();
         let command = "sleep 5 >/dev/null 2>&1 & echo $! > bg.pid; sleep 5";
-        let (ok, text) = run_check(&Shell::default(), command, &ws, 30, true, &cancel);
+        let (ok, text) = run_check(&Shell::default(), command, &ws, 30, CheckKind::Check, &cancel);
         setter.join().unwrap();
         assert!(!ok && text.contains("was interrupted"), "{text}");
         assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
@@ -917,7 +992,7 @@ mod tests {
         let command = "sleep 5 & echo $! > bg.pid; echo started";
         let (cancel, setter) = interrupt_soon();
         let started = Instant::now();
-        let (ok, text) = run_check(&Shell::default(), command, &ws, 4, true, &cancel);
+        let (ok, text) = run_check(&Shell::default(), command, &ws, 4, CheckKind::Check, &cancel);
         setter.join().unwrap();
         let took = started.elapsed();
         let pid = std::fs::read_to_string(ws.join("bg.pid")).unwrap().trim().to_string();
@@ -961,9 +1036,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_checks_group_stays_reserved_until_it_ends() {
-        let mut cmd = tracked_command(&Shell::default(), "exit 3");
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        let mut tracked = spawn_tracked(&mut cmd).unwrap();
+        let mut tracked = spawn_tracked(&Shell::default(), "exit 3", true, |cmd| {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        })
+        .unwrap();
         let pid = tracked.pid;
         let status = wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(5), None).ok().unwrap();
         assert_eq!(status.code(), Some(3), "the shell's own exit status is seen");
@@ -975,6 +1051,57 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!group_exists(pid), "the group {pid} outlived the check");
+    }
+
+    /// Fields 5 (process group) and 6 (session) of `/proc/<pid>/stat`.
+    #[cfg(target_os = "linux")]
+    fn group_and_session(stat: &str) -> (String, String) {
+        let rest: Vec<&str> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+        (rest[2].to_string(), rest[3].to_string())
+    }
+
+    // Review fix 362, SPEC-0003 AC107 and SPEC-0005 AC56: checks and hooks
+    // can't stop on the terminal (SIGTTIN/SIGTTOU, a silent hang): their stdin
+    // is /dev/null, git won't prompt, and where `setsid` is installed they run
+    // in a session of their own, with no controlling terminal at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checks_and_hooks_never_wait_on_the_terminal() {
+        let ws = std::env::temp_dir();
+        let probe = r#"read -r s < /proc/$$/stat; set -- $s; echo "$$ $5 $6 ${GIT_TERMINAL_PROMPT-unset}"; [ -t 0 ] && echo stdin-is-a-tty; exit 0"#;
+        let isolated = Path::new("/usr/bin/setsid").exists() || Path::new("/bin/setsid").exists();
+        let judge = |out: &str| {
+            let f: Vec<&str> = out.split_whitespace().collect();
+            assert_eq!(f.len(), 4, "{out}");
+            assert_eq!(f[0], f[1], "not the leader of its own group: {out}");
+            if isolated {
+                assert_eq!(f[0], f[2], "not in a session of its own: {out}");
+            }
+            assert_eq!(f[3], "0", "GIT_TERMINAL_PROMPT: {out}");
+        };
+        let (ok, out) = run_check(&Shell::default(), probe, &ws, 5, CheckKind::Check, &NEVER);
+        assert!(ok, "{out}");
+        judge(&out);
+        let mut h = hook(probe);
+        h.event = HookEvent::UserPrompt;
+        match h.run(&Shell::default(), &ws, HookEvent::UserPrompt, "", "task", None, &NEVER) {
+            HookResult::Context(out) => judge(&out),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Review fix 362, SPEC-0003 AC107: the user's own `!command` runs as
+    // before 355, in Oxgraft's process group (the terminal's foreground job),
+    // so it can prompt at the terminal (`sudo`, an ssh passphrase).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_users_own_command_stays_in_the_foreground() {
+        let ws = std::env::temp_dir();
+        let ours = group_and_session(&std::fs::read_to_string("/proc/self/stat").unwrap());
+        let probe = r#"read -r s < /proc/$$/stat; set -- $s; echo "$5 $6""#;
+        let (ok, out) = run_check(&Shell::default(), probe, &ws, 5, CheckKind::UserCommand, &NEVER);
+        assert!(ok, "{out}");
+        assert_eq!(out, format!("{} {}", ours.0, ours.1), "the user's command left Oxgraft's process group");
     }
 
     #[test]

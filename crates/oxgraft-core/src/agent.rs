@@ -1846,7 +1846,7 @@ impl<'a> Agent<'a> {
                         check,
                         &self.config.workspace,
                         600,
-                        true,
+                        crate::hooks::CheckKind::Check,
                         &self.config.cancel,
                     );
                     if !ok {
@@ -2041,7 +2041,7 @@ impl<'a> Agent<'a> {
                     command,
                     &self.config.workspace,
                     300,
-                    true,
+                    crate::hooks::CheckKind::Check,
                     &self.config.cancel,
                 );
                 gate.verified();

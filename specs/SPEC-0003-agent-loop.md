@@ -368,3 +368,18 @@ trips. Every step is an event on the protocol stream.
   unrelated one that reused the id. The group is signalled before the check is
   forgotten and its sentinel let go; stopping all running checks (a second
   Ctrl-C, SIGTERM, SIGHUP) holds the list meanwhile.
+- **AC107** (review fix 362, amends AC102 and AC103) A check Oxgraft runs
+  itself never waits on the terminal: its stdin is `/dev/null`, it gets
+  `GIT_TERMINAL_PROMPT=0`, and on Unix where `setsid` is installed at
+  `/usr/bin/setsid` or `/bin/setsid` (Linux; not macOS) its process group
+  leads a new session with no controlling terminal, so a program that opens
+  `/dev/tty` (`sudo`, an ssh passphrase prompt) fails at once instead of being
+  stopped by SIGTTIN or SIGTTOU as a background job, a silent hang. Without
+  `setsid` such a check is stopped until its timeout or an interrupt ends it.
+  A `!command` the user types in chat is the user's own action and runs as a
+  command typed at the terminal does, as before AC102: on Unix in Oxgraft's
+  process group (the terminal's foreground job), so it can prompt there and
+  gets the terminal's Ctrl-C itself; its environment is not scrubbed and
+  `GIT_TERMINAL_PROMPT` is left alone. Without a group of its own, only its
+  shell is killed at its timeout or on an interrupt (AC104 still applies); on
+  Windows it is ended as a check is.

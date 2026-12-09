@@ -204,3 +204,10 @@ scripts) without letting a cloned repository run code unasked.
   while a running hook's output is waited for after its shell exited (AC53)
   stops the wait and the hook's group promptly, and the hook fails as
   interrupted, instead of waiting out the hook's timeout.
+- **AC56** (review fix 362, after SPEC-0003 AC107) A hook never waits on the
+  terminal: its stdin is `/dev/null`, it gets `GIT_TERMINAL_PROMPT=0`, and on
+  Unix where `setsid` is installed it runs in a session of its own with no
+  controlling terminal, so a `stop` hook's `git push` that wants a passphrase
+  fails at once instead of hanging stopped as a background job. Without
+  `setsid` (macOS) such a hook is stopped until its timeout or an interrupt
+  ends it.

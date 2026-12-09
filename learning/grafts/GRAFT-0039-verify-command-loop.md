@@ -94,3 +94,23 @@ until the group was signalled and the check forgotten; then the pipe is
 closed and the sentinel exits (also if Oxgraft dies). No `unsafe`, no new
 dependency (SPEC-0003 AC106). Test: hooks
 `a_checks_group_stays_reserved_until_it_ends`.
+
+## Review fix (iteration 362)
+
+In their own process group (iteration 355) checks became a background job
+of the terminal: a program that opened `/dev/tty` (`sudo`, an ssh passphrase)
+was stopped by SIGTTIN/SIGTTOU, which `wait_timeout` doesn't see, so the run
+hung silently, and the user's own `!sudo make install` or `!git push` could
+no longer prompt. Now `run_check` takes a `CheckKind`. A `UserCommand` (chat
+`!command`) runs as before 355, in Oxgraft's process group, unscrubbed, with
+only its shell killed at a timeout or interrupt. A `Check` gets stdin from
+`/dev/null` and `GIT_TERMINAL_PROMPT=0`, and where `setsid` is installed at
+`/usr/bin/setsid` or `/bin/setsid` it starts through it, in a new session
+with no controlling terminal, so `/dev/tty` fails with ENXIO at once. The
+child is never a group leader, so `setsid` runs in place (no fork) and the
+pid stays the shell's. Chosen over polling `/proc/<pid>/stat` for a stopped
+member (Linux only, and every member of the group would need scanning).
+macOS has no `setsid`: there such a check is stopped until its timeout or
+Ctrl-C, as documented (SPEC-0003 AC107). Tests: hooks
+`checks_and_hooks_never_wait_on_the_terminal`,
+`the_users_own_command_stays_in_the_foreground`.
