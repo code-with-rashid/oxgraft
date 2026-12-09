@@ -213,3 +213,13 @@ scratchpad made before its workspace moved, or by a writing subagent in a
 worktree first, is now kept until the sweep (SPEC-0003 AC169). Tests:
 `session::prune_tests::prune_removes_scratchpads_best_effort` (a copied
 workspace), `scratchpad::tests::sweeps_old_scratchpads_only`.
+
+Review fix (iteration 512, review 508 M3): the rails judge the scratchpad
+lexically, like the workspace, so a link planted there in an earlier call
+(`ln -s ~ $PAD/h`) made `rm -r $PAD/h/Documents`, `find $PAD/h -delete` and
+the like silent. Under bubblewrap or Seatbelt that is harmless (the target
+stays read-only), but with `sandbox = "none"` the pad was still offered and
+the deletes really happened. Coarse fix: the binary adds the scratchpad to
+the rails' extra roots only when the profile's sandbox confines writes
+(`confines_writes`); unconfined, deletes there ask like any outside path
+(SPEC-0006 AC255). Tests (CLI): `scratch_notify_tests::*`.

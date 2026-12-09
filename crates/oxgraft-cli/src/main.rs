@@ -498,6 +498,27 @@ fn scratch_roots() -> &'static oxgraft_strategies::approval::ExtraRoots {
     ROOTS.get_or_init(Default::default)
 }
 
+/// Whether `sandbox` confines shell commands' writes (an OS sandbox), as
+/// opposed to running them with the user's full authority.
+fn confines_writes(sandbox: &dyn oxgraft_seams::Sandbox) -> bool {
+    let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![String::new()] };
+    matches!(sandbox.confinement(&probe), oxgraft_seams::Confinement::Restricted { .. })
+}
+
+/// What core calls when it plans the session's scratchpad (GRAFT-0205). The
+/// rails judge paths in it like the workspace (review fix M2, iteration
+/// 503) only when `confined`: the rails judge the scratchpad lexically, so
+/// a link planted there in an earlier call (`ln -s ~ $PAD/h`) leads a
+/// delete out of it, which only the OS sandbox stops (review fix M3,
+/// iteration 512). The OS sandbox protects no names in it (review fix C1,
+/// iteration 509).
+fn scratch_notify(confined: bool) -> oxgraft_core::scratchpad::Notify {
+    oxgraft_core::scratchpad::Notify(std::sync::Arc::new(move |dir| {
+        scratch_roots().set(&dir.filter(|_| confined).into_iter().collect::<Vec<_>>());
+        oxgraft_tools::set_sandbox_scratchpad(dir);
+    }))
+}
+
 /// `sandbox_network`: hosts sandboxed commands may reach through the egress
 /// proxy (GRAFT-0174); empty leaves every sandbox as it is. `ws`: the
 /// workspace shell commands run in, so the target rails read an absolute path
@@ -1103,12 +1124,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         match oxgraft_core::scratchpad::Settings::for_current_user() {
             Some(settings) => {
                 config.scratchpad = Some(settings);
-                config.scratchpad_notify = Some(oxgraft_core::scratchpad::Notify(std::sync::Arc::new(|dir| {
-                    scratch_roots().set(&dir.into_iter().collect::<Vec<_>>());
-                    // Review fix C1 (iteration 509): the OS sandbox protects
-                    // no names in it.
-                    oxgraft_tools::set_sandbox_scratchpad(dir);
-                })));
+                config.scratchpad_notify = Some(scratch_notify(confines_writes(toolkit.sandbox.as_ref())));
             }
             // Fail closed: nowhere outside the workspace to put it.
             None => eprintln!("oxgraft: warning: scratchpad is off: no user data directory (set OXGRAFT_DATA_DIR)"),
@@ -3295,5 +3311,33 @@ mod approval_indicator_tests {
             "plain prompts still offer it"
         );
         indicator::clear();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod scratch_notify_tests {
+    use oxgraft_strategies::approval::shell_risk_in;
+
+    // Review fix M3 (iteration 512), SPEC-0006 AC255: the rails judge the
+    // scratchpad like the workspace only when an OS sandbox confines writes;
+    // with `sandbox = "none"` a delete there asks like any outside path.
+    #[test]
+    fn the_rails_learn_the_scratchpad_only_under_an_os_sandbox() {
+        let pad = std::path::PathBuf::from("/home/me/.local/share/oxgraft/scratchpad/20261209-000000-m3m3-0123abcd");
+        let ws = vec!["/home/me/ws".to_string()];
+        let cmd = format!("rm -r {}/h/Documents", pad.display());
+        (super::scratch_notify(false).0)(Some(&pad));
+        assert!(shell_risk_in(&cmd, &super::scratch_roots().with(&ws)).is_some(), "unconfined: a rail");
+        (super::scratch_notify(true).0)(Some(&pad));
+        assert!(shell_risk_in(&cmd, &super::scratch_roots().with(&ws)).is_none(), "confined: inside");
+        (super::scratch_notify(true).0)(None);
+        assert!(shell_risk_in(&cmd, &super::scratch_roots().with(&ws)).is_some());
+    }
+
+    #[test]
+    fn only_an_os_sandbox_confines_writes() {
+        let sandboxes = oxgraft_strategies::sandboxes();
+        let confines: Vec<bool> = sandboxes.iter().map(|s| super::confines_writes(s.as_ref())).collect();
+        assert_eq!(confines, [false, true], "none, workspace_write");
     }
 }

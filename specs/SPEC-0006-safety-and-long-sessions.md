@@ -1353,3 +1353,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   may take at most 6 times as long plus 20 ms (linear is about 4 times,
   quadratic about 16), besides the 5 s bound per judgement. Reintroducing
   the quadratic subscript scan of review fix 473 fails it.
+- **AC255** (GRAFT-0205, review fix M3, iteration 512) AC247 holds only
+  when the profile's sandbox confines writes (an OS sandbox): with `sandbox
+  = "none"` the rails don't learn the scratchpad, so a delete there
+  (`rm -r <scratchpad>/h/Documents`, where `h` may be a link planted by an
+  earlier call) asks like any path outside the workspace.
