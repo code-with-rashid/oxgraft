@@ -589,3 +589,7 @@ provider-neutral conversation model and a small `Provider` trait.
 - **AC136** (review fix, iteration 615, amends AC8) A byte order mark
   (U+FEFF) at the very start of a server-sent-event stream is dropped, so
   the first event is read; one anywhere else is data.
+- **AC137** (review fix, iteration 615, amends AC4 and AC8) A streamed
+  OpenAI-compatible tool call whose `arguments` is a JSON object (or array)
+  rather than a string keeps those arguments, as a blocking reply does; it
+  is never replaced with `{}`.

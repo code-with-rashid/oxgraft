@@ -435,10 +435,15 @@ impl StreamState {
                 slot["id"] = json!(id);
             }
             for key in ["name", "arguments"] {
-                if let Some(piece) = call.pointer(&format!("/function/{key}")).and_then(Value::as_str) {
-                    let current = slot["function"][key].as_str().unwrap_or_default().to_string();
-                    slot["function"][key] = json!(current + piece);
-                }
+                let piece = match call.pointer(&format!("/function/{key}")) {
+                    Some(Value::String(piece)) => piece.clone(),
+                    // Arguments sent as a JSON object, not a string: kept as
+                    // its JSON text, as the blocking path keeps it (SPEC-0001 AC137).
+                    Some(v @ (Value::Object(_) | Value::Array(_))) if key == "arguments" => v.to_string(),
+                    _ => continue,
+                };
+                let current = slot["function"][key].as_str().unwrap_or_default().to_string();
+                slot["function"][key] = json!(current + &piece);
             }
         }
         if let Some(reason) = choice.get("finish_reason").filter(|r| !r.is_null()) {
@@ -824,5 +829,23 @@ mod tests {
         assert_eq!(error(r#"{"error":{"code":401,"message":"no key"}}"#).kind, ErrorKind::Auth);
         let credit = error(r#"{"error":{"code":429,"message":"Insufficient credit on this key"}}"#);
         assert_eq!((credit.kind, credit.status), (ErrorKind::BadRequest, Some(429)));
+    }
+
+    // SPEC-0001 AC137 (review fix, iteration 615): streamed arguments given
+    // as a JSON object are kept, as in a blocking reply.
+    #[test]
+    fn streamed_object_arguments_are_kept() {
+        let mut state = StreamState::default();
+        for c in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":{"path":"x"}}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            state.apply("ollama", c, &mut |_| {}).unwrap();
+        }
+        let c = state.finish("ollama").unwrap();
+        assert_eq!(
+            c.content,
+            vec![Block::ToolUse { id: "a".into(), name: "read".into(), input: json!({"path": "x"}) }]
+        );
     }
 }
