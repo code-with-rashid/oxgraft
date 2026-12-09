@@ -1523,3 +1523,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   never text the line gives, and history expansions are off in a
   non-interactive shell, so their rails only add prompts (kept as cheap
   insurance against a shell that expands them).
+- **AC274** (GRAFT-0195, GRAFT-0042, review fix M2, iteration 532)
+  AC256's five levels count scripts and substitutions only (`$(…)`, `sh
+  -c`, `eval`, a fed shell). A wrapper whose command is the rest of its
+  own text (`timeout`, `nice`, `env`, `nohup`, `stdbuf`, `ionice`,
+  `setsid`, `time`, `xargs`, an assignment, a group, a function body) is
+  counted apart, up to 32 in all, so `timeout 60 nice -n 10 env FOO=1
+  nohup stdbuf -oL bash -c 'echo hi'` and junk such as `echo {{{{{{{{{{`
+  are judged as before AC256 (they asked since), while 33 wrappers or six
+  script levels are still a rail. The reason says which limit: "it nests
+  scripts more than five deep (command substitutions, `sh -c`, `eval`) or
+  wrappers more than 32 deep".

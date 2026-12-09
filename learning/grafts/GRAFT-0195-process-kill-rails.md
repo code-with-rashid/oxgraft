@@ -355,3 +355,14 @@ stay (they only add prompts; the history ones are cheap insurance), the
 wording is corrected in AC261 and the code, and AC273 states it. Test:
 `earlier_word_rails_hold_in_any_shell`. (The iterations log row of 520
 still carries the old wording.)
+
+Review fix (iteration 532, review 522 M2): 513's depth limit counted each
+wrapper as a level, so `timeout 60 nice -n 10 env FOO=1 nohup stdbuf -oL
+bash -c 'echo hi'` and brace or extglob junk (`echo {{{{{{{{{{`) asked
+"it nests commands …". Wrappers (a payload that is the rest of the text)
+now count apart, up to 32, and only scripts and substitutions count toward
+the five levels; the reason names both limits (SPEC-0006 AC274). Corpus:
+the 13 distinct lines that turned allowed were all allowed before 513
+(checked against 1ac480b) and are junk of this kind. Test:
+`wrappers_count_apart_from_nesting_levels` (five script levels behind 30
+wrappers are read to the bottom in a debug test thread).

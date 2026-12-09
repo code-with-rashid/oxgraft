@@ -65,8 +65,8 @@ const OVERWRITES: &str =
 const PERMISSIONS: &str = "it changes permissions or owners recursively outside the workspace or across all of it";
 const CLEAN_IGNORED: &str = "it deletes ignored files too (`git clean -x`), such as local settings and secrets";
 const UNINSPECTABLE: &str = "it deletes or overwrites files and can't be inspected";
-const TOO_DEEP: &str =
-    "it nests commands (substitutions, `sh -c`, `eval`) deeper than can be inspected, so what it runs is unknown";
+const TOO_DEEP: &str = "it nests scripts more than five deep (command substitutions, `sh -c`, `eval`) or wrappers \
+     more than 32 deep, so what it runs can't be inspected";
 const TOO_LARGE: &str = "it expands to more text than can be inspected (variables, brace lists or printed text)";
 const ALIAS: &str = "it defines an alias, which changes what later commands run in ways that can't be inspected";
 const RUNS: &str = "it runs a command named in an option (a preprocessor or pager), which can't be inspected";
@@ -81,6 +81,19 @@ const INTERPRETED: &str =
     "it runs interpreter code that starts other commands (`system`, `exec`, a pipe), which can't be inspected";
 const SPLIT: &str =
     "it changes how words are split (`IFS`) and expands variables unquoted, so its commands can't be inspected";
+
+/// How many levels of substitutions and scripts (`$(…)`, `sh -c`, `eval`)
+/// the walk reads (review fix, iteration 513).
+const MAX_LEVELS: usize = 5;
+
+/// What one wrapper step adds to the walk's depth: wrappers (`timeout`,
+/// `nice`, `env`, `nohup`, `xargs`, groups) are counted apart from
+/// [`MAX_LEVELS`], in the depth's multiples of this (review fix M2,
+/// iteration 532).
+const WRAPPER: usize = 64;
+
+/// How many wrapper steps the walk follows in all.
+const MAX_WRAPPERS: usize = 32;
 
 /// How many bytes of text the walk of one command line may generate in all
 /// (variable expansions, brace and extglob alternatives, `echo`/`printf`
@@ -2254,8 +2267,9 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
     // Past the depth limit nothing is read, so nothing is known about what
     // runs: a rail whatever the text names (review fix, iteration 513: the
     // old fallback checked destructive verbs only, so `kill -9 -1` six
-    // substitutions deep was allowed).
-    if depth > 5 {
+    // substitutions deep was allowed). Wrappers count apart, with a limit of
+    // their own (review fix M2, iteration 532).
+    if depth % WRAPPER > MAX_LEVELS || depth / WRAPPER > MAX_WRAPPERS {
         return Some(TOO_DEEP);
     }
     // A script run by `sh -c`, `eval`, `timeout` … is a line of its own: a
@@ -2655,6 +2669,11 @@ fn step(
             }
         }
     }
+    // A wrapper's command (`timeout 5 X`, `nice X`, `env A=1 X`, `xargs X`,
+    // a group or function body) is the rest of this text: it costs a wrapper
+    // step, not a nesting level, which a script (`sh -c`, `eval`) does
+    // (review fix M2, iteration 532).
+    let level = if matches!(unwrapped, Unwrapped::Payload(_)) { WRAPPER } else { 1 };
     match unwrapped {
         Unwrapped::Plain => {
             if let Some(why) = recall(&args, *cx, vars, depth) {
@@ -2721,7 +2740,7 @@ fn step(
                     Val::TooLong => (vec![Val::TooLong], vec![Val::TooLong]),
                 };
             }
-            if let Some(why) = walk(&inner, &mut nested, &mut nested_vars, depth + 1) {
+            if let Some(why) = walk(&inner, &mut nested, &mut nested_vars, depth + level) {
                 return Some(why);
             }
             // `if cd ~`, `eval cd /`, `time cd /` move this shell; `sh -c`,
@@ -6791,5 +6810,33 @@ mod tests {
             "env -i _=/bin/kill sh -c '$_ -9 -1'",
         ]);
         assert_not_rails(&["sh -c 'mkdir -p build && cd $_'", "echo hi; !ls"]);
+    }
+
+    // Review fix M2 (iteration 532), SPEC-0006 AC274: wrappers count apart
+    // from the five levels of scripts and substitutions, up to 32 of them,
+    // so an everyday wrapper chain isn't too deep; past either limit the
+    // line is a rail.
+    #[test]
+    fn wrappers_count_apart_from_nesting_levels() {
+        assert_not_rails(&[
+            "timeout 60 nice -n 10 env FOO=1 nohup stdbuf -oL bash -c 'echo hi'",
+            "timeout 5 nice ionice -c3 setsid nohup env A=1 stdbuf -oL time cargo test",
+            "echo {{{{{{{{{{",
+            "x=ab; @(a|b)@(a|b)@(a|b)@(a|b)@(a|b)@(a|b)@(a|b)@(a|b)@(a|b)@(a|b)",
+        ]);
+        assert_eq!(in_ws(&format!("{}date", "nice ".repeat(33))), Some(TOO_DEEP));
+        assert!(in_ws(&format!("{}kill -9 -1", "nice ".repeat(31))).is_some());
+        // Five script levels, each behind six wrappers (30 in all), still
+        // read to the bottom without running out of stack.
+        let mut cmd = "kill -9 -1".to_string();
+        for _ in 0..5 {
+            cmd = format!("{}sh -c {}", "nice ".repeat(6), shell_quote(&cmd));
+        }
+        assert_eq!(in_ws(&cmd), Some(signals::SIGNALS), "{cmd}");
+        let mut deep = "date".to_string();
+        for _ in 0..6 {
+            deep = format!("timeout 5 sh -c {}", shell_quote(&deep));
+        }
+        assert_eq!(in_ws(&deep), Some(TOO_DEEP));
     }
 }
