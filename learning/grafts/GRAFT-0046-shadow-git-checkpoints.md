@@ -83,3 +83,19 @@ they are named, never listed as restored or forced). Fail-closed intent of
 `agent_only_restore_counts_old_gitlinks_as_conflicts`,
 `checkpoints_with_gitlinks_restore_the_rest` (was
 `checkpoints_with_gitlinks_refuse_to_restore`).
+
+Review fix (iteration 614, review-regress #4): capturing nested repositories
+by content (iteration 567) re-read and re-hashed every byte of every
+submodule or cloned repo on every snapshot (one per turn): 16,000 files of
+16 KiB took 1.14 s per unchanged snapshot against 0.08 s for the same plain
+files. A per-repository stat cache in the checkpoint git dir (size, mtime,
+mode; on Unix also ctime, inode, device; like git's index, with git's
+racily-clean rule) now skips unchanged files whose index entry still holds
+the cached blob, and `check-ignore` runs only for files not in the cache
+while the ignore rule files' contents are unchanged. Git still never runs
+inside the nested repo. Now 0.15 s (release; plain 0.08 s); the remaining
+cost is the walk and one `ls-files` per nested repo (SPEC-0004 AC65).
+Limitation, as in git: on non-Unix platforms a same-size edit that puts the
+mtime back is missed. Tests:
+`unchanged_nested_repo_snapshots_do_not_reread_every_byte`,
+`nested_repo_stat_cache_hashes_only_changed_files`.

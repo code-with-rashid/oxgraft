@@ -29,6 +29,78 @@ const RAW_ATTRIBUTES: &str = "* -text -eol -ident -filter -working-tree-encoding
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// Directory in the checkpoint git dir holding one stat cache per nested
+/// repository (SPEC-0004 AC65).
+const STAT_CACHE_DIR: &str = "oxgraft-stat";
+
+/// A file whose mtime is this close to the start of a snapshot (or later) is
+/// not trusted from the stat cache: it may still be changing within the
+/// file system's timestamp granularity (git's "racily clean" case; 2 s
+/// covers FAT).
+const RACY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The stat data a nested repository's file is matched on, like the stat
+/// data in git's index (SPEC-0004 AC65): size, mtime and mode everywhere;
+/// on Unix also ctime (which a write moves even when the mtime is put
+/// back), inode and device. On other platforms only size, mtime and the
+/// read-only flag: a same-size edit whose mtime is put back is missed there,
+/// as it is by git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stat {
+    size: u64,
+    mtime: i128,
+    ctime: i128,
+    ino: u64,
+    dev: u64,
+    mode: u32,
+}
+
+/// Nanoseconds since the Unix epoch (negative before it).
+fn nanos(time: std::time::SystemTime) -> Option<i128> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i128::try_from(d.as_nanos()).ok(),
+        Err(e) => i128::try_from(e.duration().as_nanos()).ok().map(|n| -n),
+    }
+}
+
+impl Stat {
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        let mtime = nanos(meta.modified().ok()?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ctime = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+            Some(Self { size: meta.len(), mtime, ctime, ino: meta.ino(), dev: meta.dev(), mode: meta.mode() })
+        }
+        #[cfg(not(unix))]
+        {
+            let mode = u32::from(meta.permissions().readonly());
+            Some(Self { size: meta.len(), mtime, ctime: 0, ino: 0, dev: 0, mode })
+        }
+    }
+
+    fn line(&self, blob: &str, path: &str) -> String {
+        let Self { size, mtime, ctime, ino, dev, mode } = self;
+        format!("{blob} {size} {mtime} {ctime} {ino} {dev} {mode}\t{path}\n")
+    }
+
+    /// One line of a stat cache file: (path, (stat, blob)).
+    fn parse(line: &str) -> Option<(String, (Self, String))> {
+        let (fields, path) = line.split_once('\t')?;
+        let f: Vec<&str> = fields.split(' ').collect();
+        let [blob, size, mtime, ctime, ino, dev, mode] = f.as_slice() else { return None };
+        let stat = Self {
+            size: size.parse().ok()?,
+            mtime: mtime.parse().ok()?,
+            ctime: ctime.parse().ok()?,
+            ino: ino.parse().ok()?,
+            dev: dev.parse().ok()?,
+            mode: mode.parse().ok()?,
+        };
+        Some((path.to_string(), (stat, blob.to_string())))
+    }
+}
+
 /// The rule files git opens in each workspace directory it walks.
 const RULE_FILES: [&str; 2] = [".gitignore", ".gitattributes"];
 
@@ -298,6 +370,7 @@ impl Checkpoints {
         for repo in &nested {
             self.add_by_content(repo)?;
         }
+        self.prune_stat_caches(&nested);
         let has_head = self.git(&["rev-parse", "-q", "--verify", "HEAD"]).is_ok();
         let unchanged =
             has_head && self.git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"]).is_ok();
@@ -570,13 +643,79 @@ impl Checkpoints {
         Ok(found)
     }
 
+    /// The stat cache file of nested repository `repo`.
+    fn stat_cache(&self, repo: &str) -> PathBuf {
+        self.git_dir.join(STAT_CACHE_DIR).join(format!("{:016x}", fnv(repo)))
+    }
+
+    /// Remove the stat caches of nested repositories that are gone.
+    fn prune_stat_caches(&self, nested: &[String]) {
+        let keep: std::collections::HashSet<PathBuf> = nested.iter().map(|r| self.stat_cache(r)).collect();
+        let Ok(entries) = std::fs::read_dir(self.git_dir.join(STAT_CACHE_DIR)) else { return };
+        for entry in entries.flatten() {
+            if !keep.contains(&entry.path()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// A fingerprint of the ignore rules that apply to the files of nested
+    /// repository `repo`: the path and contents of every rule file
+    /// `check-ignore` reads for them (`.gitignore` in the workspace
+    /// directories above it and `found` below it, the checkpoint repo's
+    /// `info/exclude` and git's default global excludes file). Contents, not
+    /// stat data: rule files are small, and a just-written one is then never
+    /// racily clean. `None` when one can't be read (or is not a regular file).
+    fn rules_fingerprint(&self, repo: &str, mut found: Vec<PathBuf>) -> Option<String> {
+        let mut dir = self.workspace.clone();
+        found.push(dir.join(".gitignore"));
+        let mut parts: Vec<&str> = repo.split('/').collect();
+        parts.pop();
+        for part in parts {
+            dir.push(part);
+            found.push(dir.join(".gitignore"));
+        }
+        found.push(self.git_dir.join("info/exclude"));
+        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        found.extend(var("XDG_CONFIG_HOME").map(|d| d.join("git/ignore")));
+        found.extend(var("HOME").map(|d| d.join(".config/git/ignore")));
+        found.sort();
+        let mut bytes = Vec::new();
+        for file in &found {
+            bytes.extend_from_slice(file.to_string_lossy().as_bytes());
+            match std::fs::metadata(file) {
+                Ok(meta) if meta.is_file() => {
+                    let content = std::fs::read(file).ok()?;
+                    bytes.extend_from_slice(format!("\0{}\0", content.len()).as_bytes());
+                    bytes.extend_from_slice(&content);
+                }
+                Ok(_) => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => bytes.extend_from_slice(b"\0-\0"),
+                Err(_) => return None,
+            }
+        }
+        let hash =
+            bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3));
+        Some(format!("{hash:016x}"))
+    }
+
     /// Put the files of the nested repository `repo` into the index by content,
     /// as ordinary files: every regular file below it except `.git` entries and
     /// what the workspace's or its own ignore rules exclude. Index entries
     /// under it that are gone (or an old gitlink for it) are dropped.
-    fn add_by_content(&self, repo: &str) -> Result<(), String> {
+    ///
+    /// A file whose stat data (see [`Stat`]) matches what the stat cache
+    /// recorded when it was last hashed, and whose index entry still holds
+    /// that blob, is not read again: without this every snapshot re-read
+    /// every byte of every nested repository (review fix, SPEC-0004 AC65).
+    /// Git never runs inside the nested repository. Returns how many files
+    /// were hashed.
+    fn add_by_content(&self, repo: &str) -> Result<usize, String> {
+        let start = nanos(std::time::SystemTime::now()).unwrap_or(i128::MAX);
+        let trusted_before = start.saturating_sub(i128::try_from(RACY.as_nanos()).unwrap_or(i128::MAX));
         let excluded: Vec<&str> = EXCLUDES.iter().map(|e| e.trim_end_matches('/')).collect();
-        let mut files: Vec<(String, bool)> = Vec::new();
+        let mut files: Vec<(String, bool, Option<Stat>)> = Vec::new();
+        let mut rule_files = Vec::new();
         let mut stack = vec![(self.workspace.join(repo), repo.to_string())];
         while let Some((dir, rel)) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -594,41 +733,91 @@ impl Checkpoints {
                         stack.push((entry.path(), child));
                     }
                 } else if meta.is_file() {
-                    files.push((child, executable(&meta)));
+                    if name == ".gitignore" {
+                        rule_files.push(entry.path());
+                    }
+                    files.push((child, executable(&meta), Stat::of(&meta)));
                 }
             }
         }
-        if !files.is_empty() {
-            let list: Vec<u8> = files.iter().flat_map(|(p, _)| p.bytes().chain([0])).collect();
+        let cache_file = self.stat_cache(repo);
+        let text = std::fs::read_to_string(&cache_file).unwrap_or_default();
+        let (first, rest) = text.split_once('\n').unwrap_or_default();
+        let cache: std::collections::HashMap<String, (Stat, String)> = rest.lines().filter_map(Stat::parse).collect();
+        let rules = self.rules_fingerprint(repo, rule_files);
+        // A path in the cache was not ignored when it was cached; under the
+        // same rule files it still isn't, so only the others are checked.
+        let rules_unchanged = rules.as_deref().is_some_and(|r| first.strip_prefix("rules ") == Some(r));
+        let check: Vec<&str> =
+            files.iter().map(|(p, ..)| p.as_str()).filter(|p| !rules_unchanged || !cache.contains_key(*p)).collect();
+        if !check.is_empty() {
+            let list: Vec<u8> = check.iter().flat_map(|p| p.bytes().chain([0])).collect();
             // `check-ignore` exits 1 when nothing is ignored.
             let ignored =
                 self.git_with_input(&["check-ignore", "--no-index", "-z", "--stdin"], Some(&list)).unwrap_or_default();
             let ignored: std::collections::HashSet<&str> = ignored.split('\0').collect();
-            files.retain(|(p, _)| !ignored.contains(p.as_str()));
+            files.retain(|(p, ..)| !ignored.contains(p.as_str()));
         }
         let mut info = Vec::new();
         let literal = format!(":(literal){repo}");
-        let indexed = self.git(&["ls-files", "-z", "--", &literal])?;
-        let keep: std::collections::HashSet<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-        for gone in indexed.split('\0').filter(|p| !p.is_empty() && !keep.contains(p)) {
+        // `<mode> <blob> <stage>\t<path>` per entry.
+        let indexed = self.git(&["ls-files", "-s", "-z", "--", &literal])?;
+        let indexed: std::collections::HashMap<&str, (&str, &str)> = indexed
+            .split('\0')
+            .filter_map(|e| e.split_once('\t'))
+            .filter_map(|(meta, path)| {
+                let mut f = meta.split(' ');
+                Some((path, (f.next()?, f.next()?)))
+            })
+            .collect();
+        let keep: std::collections::HashSet<&str> = files.iter().map(|(p, ..)| p.as_str()).collect();
+        for gone in indexed.keys().filter(|p| !keep.contains(*p)) {
             info.extend_from_slice(format!("0 {}\t{gone}\0", "0".repeat(40)).as_bytes());
         }
-        if !files.is_empty() {
-            let paths: Vec<u8> = files.iter().flat_map(|(p, _)| p.bytes().chain(*b"\n")).collect();
+        let mode_of = |exec: bool| if exec { "100755" } else { "100644" };
+        // Each file's blob: from the cache when its stat data and index entry
+        // still match, else hashed below.
+        let mut blobs: Vec<Option<String>> = files
+            .iter()
+            .map(|(path, exec, stat)| {
+                let (cached_stat, blob) = cache.get(path)?;
+                let fresh = stat.as_ref().is_some_and(|s| s == cached_stat && s.mtime < trusted_before);
+                (fresh && indexed.get(path.as_str()) == Some(&(mode_of(*exec), blob.as_str()))).then(|| blob.clone())
+            })
+            .collect();
+        let todo: Vec<usize> = (0..files.len()).filter(|&i| blobs[i].is_none()).collect();
+        if !todo.is_empty() {
+            let paths: Vec<u8> = todo.iter().flat_map(|&i| files[i].0.bytes().chain(*b"\n")).collect();
             let hashes = self.git_with_input(&["hash-object", "-w", "--no-filters", "--stdin-paths"], Some(&paths))?;
             let hashes: Vec<&str> = hashes.lines().collect();
-            if hashes.len() != files.len() {
-                return Err(format!("git hash-object returned {} ids for {} files", hashes.len(), files.len()));
+            if hashes.len() != todo.len() {
+                return Err(format!("git hash-object returned {} ids for {} files", hashes.len(), todo.len()));
             }
-            for ((path, exec), hash) in files.iter().zip(hashes) {
-                let mode = if *exec { "100755" } else { "100644" };
-                info.extend_from_slice(format!("{mode} {hash}\t{path}\0").as_bytes());
+            for (&i, hash) in todo.iter().zip(hashes) {
+                let (path, exec, _) = &files[i];
+                info.extend_from_slice(format!("{} {hash}\t{path}\0", mode_of(*exec)).as_bytes());
+                blobs[i] = Some(hash.to_string());
             }
         }
         if !info.is_empty() {
             self.git_with_input(&["update-index", "-z", "--index-info"], Some(&info))?;
         }
-        Ok(())
+        // Only files old enough not to be racily clean go in the cache.
+        let mut lines = format!("rules {}\n", rules.as_deref().unwrap_or("-"));
+        for ((path, _, stat), blob) in files.iter().zip(&blobs) {
+            if let (Some(stat), Some(blob)) = (stat, blob)
+                && stat.mtime < trusted_before
+            {
+                lines.push_str(&stat.line(blob, path));
+            }
+        }
+        // Best effort: without a cache the next snapshot only hashes again.
+        let _ = std::fs::create_dir_all(self.git_dir.join(STAT_CACHE_DIR));
+        let tmp = cache_file.with_extension("tmp");
+        if std::fs::write(&tmp, lines).and_then(|()| std::fs::rename(&tmp, &cache_file)).is_err() {
+            let _ = std::fs::remove_file(&cache_file);
+        }
+        Ok(todo.len())
     }
 }
 
@@ -1281,6 +1470,121 @@ mod tests {
         assert_eq!(done.left_alone, ["vendor/lib"]);
         assert!(done.forced.is_empty() && done.removed.is_empty(), "{done:?}");
         assert_eq!((main.as_str(), lib.as_str()), ("v1\n", "agent edit in the submodule\n"));
+    }
+
+    /// Average time of three unchanged snapshots of `n` files of 32 KiB under
+    /// `third_party/big`, a nested repository or a plain directory. The files
+    /// are a minute old, as a checked-out dependency is (not racily clean).
+    fn unchanged_snapshot_secs(name: &str, n: usize, nested: bool) -> f64 {
+        let (ws, git_dir) = (fresh(name), fresh(&format!("{name}-git")));
+        let d = ws.join("third_party/big");
+        let body = "x".repeat(32 * 1024);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for i in 0..n {
+            let sub = d.join(format!("d{}", i / 200));
+            std::fs::create_dir_all(&sub).unwrap();
+            let file = sub.join(format!("f{i}.c"));
+            std::fs::write(&file, format!("{i}{body}")).unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+        }
+        if nested {
+            sh(&d, &["init", "-q"]);
+            sh(&d, &["add", "."]);
+            sh(&d, &["commit", "-q", "-m", "x"]);
+        }
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let first = cp.snapshot("start").unwrap();
+        let t = std::time::Instant::now();
+        for i in 0..3 {
+            assert_eq!(cp.snapshot(&format!("turn {i}")).unwrap(), first, "unchanged");
+        }
+        let secs = t.elapsed().as_secs_f64() / 3.0;
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        secs
+    }
+
+    // SPEC-0004 AC65 (review fix, iteration 614): an unchanged snapshot of
+    // a nested repository costs about what plain files cost (a stat cache,
+    // not a re-read of every byte), at n and at 16n files.
+    #[test]
+    fn unchanged_nested_repo_snapshots_do_not_reread_every_byte() {
+        if !git_available() {
+            return;
+        }
+        let n = 200;
+        let plain = unchanged_snapshot_secs("growth-plain", 16 * n, false);
+        let small = unchanged_snapshot_secs("growth-nested-n", n, true);
+        let big = unchanged_snapshot_secs("growth-nested-16n", 16 * n, true);
+        eprintln!("unchanged snapshot: plain 16n {plain:.3} s; nested n {small:.3} s, 16n {big:.3} s");
+        // Generous bounds for loaded CI machines (here: plain 16n 0.06 s;
+        // nested 16n 0.12 s with the cache, 0.6 s re-reading every byte).
+        assert!(big < plain * 2.0 + 0.15, "nested 16n {big:.3} s vs plain 16n {plain:.3} s");
+        assert!(big < small * 1.5 + 0.1, "nested n {small:.3} s, 16n {big:.3} s");
+    }
+
+    // SPEC-0004 AC65 (review fix, iteration 614): the stat cache skips only
+    // files whose size, mtime, mode (and on Unix ctime, inode and device)
+    // are unchanged; a same-size edit with the mtime put back is still
+    // captured (ctime moves), and a recent file is never trusted from it.
+    #[test]
+    fn nested_repo_stat_cache_hashes_only_changed_files() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir) = (fresh("statcache"), fresh("statcache-git"));
+        let lib = ws.join("vendor/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        sh(&lib, &["init", "-q"]);
+        for i in 0..5 {
+            std::fs::write(lib.join(format!("f{i}.c")), format!("file {i}\n")).unwrap();
+        }
+        // Old enough that the cache may trust them (not racily clean).
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let age = |p: &Path, t: std::time::SystemTime| {
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        for i in 0..5 {
+            age(&lib.join(format!("f{i}.c")), old);
+        }
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let hashed = |cp: &Checkpoints| cp.add_by_content("vendor/lib").unwrap();
+        let first = (hashed(&cp), cp.snapshot("t0").unwrap());
+        let again = hashed(&cp);
+        // Same size, mtime put back: only the ctime (and on Windows nothing) moves.
+        std::fs::write(lib.join("f1.c"), "FILE 1\n").unwrap();
+        age(&lib.join("f1.c"), old);
+        let after_edit = hashed(&cp);
+        let after = cp.snapshot("t1").unwrap();
+        let changed = cp.changed_files(&first.1, &after).unwrap();
+        // A file with a recent mtime is hashed every time until it is old.
+        std::fs::write(lib.join("f2.c"), "fresh\n").unwrap();
+        let recent = (hashed(&cp), hashed(&cp));
+        // A new ignore rule (old mtime, so trusted) still drops a cached file.
+        std::fs::write(lib.join(".gitignore"), "f3.c\n").unwrap();
+        age(&lib.join(".gitignore"), old);
+        let before_rule = cp.snapshot("t2").unwrap();
+        let after_rule = cp.snapshot("t3").unwrap();
+        std::fs::write(lib.join(".gitignore"), "# now f4\nf4.c\n").unwrap();
+        age(&lib.join(".gitignore"), old);
+        let rule_changed = cp.snapshot("t4").unwrap();
+        let ignored = (cp.changed_files(&after, &after_rule).unwrap(), cp.changed_files(&after_rule, &rule_changed));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert_eq!(first.0, 5, "first snapshot hashes everything");
+        assert_eq!(again, 0, "unchanged files are not re-read");
+        if cfg!(unix) {
+            assert_eq!(after_edit, 1, "a same-size edit with the old mtime is caught by its ctime");
+            assert_eq!(changed, ["vendor/lib/f1.c"]);
+        }
+        assert_eq!(recent, (1, 1), "a racily clean file is re-hashed");
+        assert_eq!(before_rule, after_rule, "unchanged");
+        assert_eq!(ignored.0, ["vendor/lib/.gitignore", "vendor/lib/f2.c", "vendor/lib/f3.c"]);
+        assert_eq!(
+            ignored.1.unwrap(),
+            ["vendor/lib/.gitignore", "vendor/lib/f3.c", "vendor/lib/f4.c"],
+            "an edited rule file is seen even when the cache holds the files"
+        );
     }
 
     #[test]

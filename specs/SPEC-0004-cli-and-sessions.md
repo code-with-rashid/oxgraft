@@ -344,3 +344,17 @@ otherwise an error explaining how to choose one.
   `--force` it is refused, naming them, and nothing changes; with it the
   other paths are restored and those directories are left as they are and
   named (not listed as restored or overwritten).
+- **AC65** (review fix, iteration 614; amends AC47) Files in nested
+  repositories are not re-read on every snapshot: a file whose size, mtime
+  and mode (on Unix also ctime, inode and device) match what a per-repository
+  stat cache in the checkpoint repo recorded when it was last hashed, and
+  whose index entry still holds that blob, keeps that blob; and while the
+  ignore rule files that apply (their paths and contents) are unchanged,
+  only files not in the cache are checked against them. A file whose mtime
+  is less than 2 s before the snapshot is never trusted from the cache
+  (racily clean, as in git). An unchanged snapshot of n or 16n nested files
+  then costs about what the same plain files cost, not time proportional to
+  their bytes. Git still never runs inside the nested repository. As with
+  git's index, an edit that keeps the size and puts the mtime back is
+  caught on Unix by the ctime; on other platforms it is missed until the
+  file's size or mtime changes.
