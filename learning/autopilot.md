@@ -114,12 +114,12 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (378) wrap-up budget reserve can leave a run worse off; SIGPIPE warning for `| head` checks
 - [x] (379) GRAFT-0188 name the cause of prompt-cache misses (jcode)
 - [x] (380) GRAFT-0189 grep hits name their enclosing symbol (jcode); seen-line folding needs an ADR
-- [x] Independent review of iterations 373–380: 1 serious (a `cd` behind `if`/`{`/`eval`/`time` slips the target rails), 4 others (fixes in flight as 382–386):
-  - [ ] (382) `if cd ~; then rm -r x; fi`, `{ cd ~; rm -r x; }`, `eval cd /; rm -r etc`, `CDPATH=/ cd etc`
-  - [ ] (383) `rm ${HOME%/}/.bashrc` and other `${HOME…}` operators; broad `find -name` patterns; root equal to home
-  - [ ] (384) wrap-up estimate stale after a mid-run compaction
-  - [ ] (385) grep_symbols headers use up the match budget
-  - [ ] (386) cache watch rehashes the whole history every request
+- [x] Independent review of iterations 373–380: 1 serious (a `cd` behind `if`/`{`/`eval`/`time` slips the target rails), 4 others (fixed as 382–386):
+  - [x] (382) `if cd ~; then rm -r x; fi`, `{ cd ~; rm -r x; }`, `eval cd /; rm -r etc`, `CDPATH=/ cd etc`
+  - [x] (383) `rm ${HOME%/}/.bashrc` and other `${HOME…}` operators; broad `find -name` patterns; root equal to home
+  - [x] (384) wrap-up estimate stale after a mid-run compaction
+  - [x] (385) grep_symbols headers use up the match budget
+  - [x] (386) cache watch rehashes the whole history every request
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
@@ -362,5 +362,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 01:55: merging 373–378 after 0188 broke the build (two `sent` variables); fixed in 8cbbefc. Review of 373–380 and GRAFT-0192 started (R39, R38).
 - 2026-12-09 02:10: review of 373–380 done (1 serious: `cd` behind shell keywords slips the rails); fixes 382–386 started (R40).
 - 2026-12-09: GRAFT-0192 merged (opt-in `stale_results_stop`); all six jcode/DeepCode proposals are now trials.
+- 2026-12-09: fixes 382–386 merged.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
