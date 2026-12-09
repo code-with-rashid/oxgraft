@@ -1636,10 +1636,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
 - **AC282** (GRAFT-0190, review fix M1, iteration 540) AC271 lets
   everyday settings of program-running keys through: an empty value
   (`core.pager ''`); `true`/`false` for `core.fsmonitor` (git's own
-  daemon) and `pager.<cmd>`; a known pager or editor by its name with
-  plain options (`core.pager 'less -R'`, `core.editor 'code --wait'`,
-  `'emacs -nw'`, `pager.diff 'delta --dark'`); git's own credential
-  helpers with plain options (`store`, `cache --timeout=3600`,
+  daemon) and `pager.<cmd>`; a known pager or editor by its bare name
+  with listed options, AC286 (`core.pager 'less -R'`, `core.editor
+  'code --wait'`, `'emacs -nw'`, `pager.diff 'delta --dark'`); git's own
+  credential helpers likewise (`store`, `cache --timeout=3600`,
   `osxkeychain`, `manager`); `gpg.program gpg2`; and a URL rewrite with
   no transport helper in the key or value
   (`url.git@github.com:.insteadOf https://github.com/`). Any other
@@ -1670,3 +1670,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   and a glob only matches a dot name when it starts with `.`, as the
   shell globs (`cp /dev/null ~/*` and `cp x */hooks/p` don't write to
   `.git`; `cp x .gi?/hooks/p` does).
+- **AC286** (GRAFT-0190, review-544 fix S2, iteration 545) AC282's
+  everyday pager, editor and credential helper is a bare program name,
+  found in `PATH` (no `/`, `~`, `\` or expansion), with only options
+  listed for it that change how it shows text or waits (`less -R`,
+  `-FRX`, `--use-color`; `code --wait`; `emacs -nw`; `delta --dark`;
+  `cache --timeout=3600` or `--timeout 7200`). A path (`/tmp/less`,
+  `./less`, `~/bin/less`) or any other option (`delta --pager=id`,
+  `emacs --load=x.el`, `less --lesskey-src=k`, `less -O ~/.bashrc`, `code
+  --extensions-dir=d`, `store --file=f`) asks, as it did before AC282.

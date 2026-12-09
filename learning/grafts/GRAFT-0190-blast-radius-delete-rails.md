@@ -822,3 +822,11 @@ let `*` match dot names, so `cp /dev/null ~/*` read as a write to
 `~/.gitconfig`. A glob now matches a dot name only when it starts with
 `.`, as the shell globs (`cp x .gi?/hooks/p` still asks). SPEC-0006
 AC285. Test: `git_config_and_hook_writes_are_judged_by_where_they_write`.
+
+Review fix (iteration 545, review-544 S2, a regression from 540): AC282
+accepted any program whose basename was a known viewer and any plain
+option, so `git config --global core.pager /tmp/less` (an agent-written
+program) and `core.pager 'delta --pager=id'` were allowed. The value now
+has to be a bare name found in `PATH` with only options listed for that
+program (`less -R`, `code --wait`, `cache --timeout 7200`). SPEC-0006
+AC286. Test: `everyday_git_programs_are_bare_names_with_listed_options`.

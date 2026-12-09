@@ -1280,87 +1280,155 @@ fn git_program_settings(part: &str) -> Vec<String> {
 }
 
 /// Pagers and editors an everyday `core.pager`, `core.editor`,
-/// `sequence.editor` or `pager.<cmd>` names (review fix M1, iteration 540).
-const VIEWERS: &[&str] = &[
-    "less",
-    "more",
-    "most",
-    "cat",
-    "bat",
-    "delta",
-    "diff-so-fancy",
-    "vim",
-    "vi",
-    "nvim",
-    "gvim",
-    "mvim",
-    "nano",
-    "pico",
-    "micro",
-    "emacs",
-    "emacsclient",
-    "code",
-    "code-insiders",
-    "codium",
-    "cursor",
-    "subl",
-    "mate",
-    "zed",
-    "hx",
-    "helix",
-    "kak",
-    "kate",
-    "gedit",
-    "notepad",
-    "notepad++",
-    "idea",
-    "nova",
-    "bbedit",
+/// `sequence.editor` or `pager.<cmd>` names (review fix M1, iteration 540),
+/// each with the options it may take there: ones that only change how it
+/// shows text or waits, none that names a file it loads or writes or a
+/// program it runs (review fix S2, iteration 545: `delta --pager=id`,
+/// `emacs --load=x.el`, `less --lesskey-src=k`, `less -O ~/.bashrc`).
+const VIEWERS: &[(&str, &[&str])] = &[
+    ("less", &[]),
+    ("more", &[]),
+    ("most", &[]),
+    ("cat", &[]),
+    ("bat", &["-p", "--plain", "--paging=never", "--paging=always", "-n", "--number"]),
+    (
+        "delta",
+        &[
+            "--dark",
+            "--light",
+            "-s",
+            "--side-by-side",
+            "-n",
+            "--line-numbers",
+            "--navigate",
+            "--color-only",
+            "--hyperlinks",
+            "--keep-plus-minus-markers",
+        ],
+    ),
+    ("diff-so-fancy", &[]),
+    ("vim", &["-f", "--nofork", "--clean"]),
+    ("vi", &["-f"]),
+    ("nvim", &["-f", "--clean"]),
+    ("gvim", &["-f", "--nofork"]),
+    ("mvim", &["-f", "--nofork"]),
+    ("nano", &["-w"]),
+    ("pico", &["-w"]),
+    ("micro", &[]),
+    ("emacs", &["-nw", "--no-window-system", "-Q", "-q", "--no-init-file"]),
+    ("emacsclient", &["-t", "-c", "-nw", "--tty", "--create-frame"]),
+    ("code", &["--wait", "-w", "--new-window", "-n", "--reuse-window", "-r"]),
+    ("code-insiders", &["--wait", "-w", "--new-window", "-n", "--reuse-window", "-r"]),
+    ("codium", &["--wait", "-w", "--new-window", "-n", "--reuse-window", "-r"]),
+    ("cursor", &["--wait", "-w", "--new-window", "-n", "--reuse-window", "-r"]),
+    ("subl", &["--wait", "-w", "--new-window", "-n"]),
+    ("mate", &["--wait", "-w"]),
+    ("zed", &["--wait", "-w", "--new", "-n"]),
+    ("hx", &[]),
+    ("helix", &[]),
+    ("kak", &[]),
+    ("kate", &["-b", "--block", "-n", "--new"]),
+    ("gedit", &["-w", "--wait", "-s", "--standalone", "--new-window"]),
+    ("notepad", &[]),
+    ("notepad++", &["-multiInst", "-notabbar", "-nosession", "-noPlugin"]),
+    ("idea", &["--wait"]),
+    ("nova", &["--wait", "-w"]),
+    ("bbedit", &["--wait", "-w", "--resume", "--new-window"]),
 ];
 
-/// git's own credential helpers (review fix M1, iteration 540).
-const CREDENTIAL_HELPERS: &[&str] = &[
-    "store",
-    "cache",
-    "osxkeychain",
-    "manager",
-    "manager-core",
-    "libsecret",
-    "wincred",
-    "gnome-keyring",
-    "git-credential-manager",
+/// git's own credential helpers (review fix M1, iteration 540), with the
+/// options each may take there (review fix S2, iteration 545; `cache`
+/// takes `--timeout`, below).
+const CREDENTIAL_HELPERS: &[(&str, &[&str])] = &[
+    ("store", &[]),
+    ("cache", &[]),
+    ("osxkeychain", &[]),
+    ("manager", &[]),
+    ("manager-core", &[]),
+    ("libsecret", &[]),
+    ("wincred", &[]),
+    ("gnome-keyring", &[]),
+    ("git-credential-manager", &[]),
 ];
+
+/// Whether the words of a viewer or credential-helper setting name a
+/// program from `known` by its bare name, found in `PATH` (no `/`, `~`, `\`
+/// or expansion: `/tmp/less` or `./less` may be a program the line wrote),
+/// with only options `known` lists for it (review fix S2, iteration 545).
+/// `less`, `more` and `most` also take display letters (`-R`, `-FRX`, `-S`,
+/// `--RAW-CONTROL-CHARS` …; not `-O`, `-k`, `--lesskey-src`), `cache` its
+/// `--timeout`.
+fn names_known_program(words: &[&str], known: &[(&str, &[&str])]) -> bool {
+    let Some((first, options)) = words.split_first() else { return false };
+    let bare = first.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+        && !first.starts_with(['-', '.']);
+    let Some((name, flags)) = known.iter().find(|(name, _)| name == first).filter(|_| bare) else {
+        return false;
+    };
+    let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    let mut k = 0;
+    while let Some(w) = options.get(k) {
+        k += 1;
+        let ok = flags.contains(w)
+            || match *name {
+                "less" | "more" | "most" => {
+                    w.strip_prefix('-')
+                        .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b"RrFXSKiIMmNnQqcsweE".contains(&b)))
+                        || matches!(
+                            *w,
+                            "--RAW-CONTROL-CHARS"
+                                | "--raw-control-chars"
+                                | "--quit-if-one-screen"
+                                | "--no-init"
+                                | "--chop-long-lines"
+                                | "--ignore-case"
+                                | "--LONG-PROMPT"
+                                | "--quiet"
+                                | "--mouse"
+                                | "--use-color"
+                        )
+                }
+                "cache" if w.strip_prefix("--timeout=").is_some_and(digits) => true,
+                "cache" if *w == "--timeout" && options.get(k).is_some_and(|v| digits(v)) => {
+                    k += 1;
+                    true
+                }
+                _ => false,
+            };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
 
 /// Whether `git config KEY VALUE` (`key` lowercased) is an everyday setting
 /// of a program-running key that runs nothing the user didn't pick by name
 /// (review fix M1, iteration 540): an empty value; `true`/`false` for
 /// `core.fsmonitor` (git's own daemon) and `pager.<cmd>`; a pager or editor
-/// from [`VIEWERS`], or a built-in credential helper, by its name and plain
-/// options (`less -R`, `code --wait`, `cache --timeout=3600`); `gpg` or
-/// `gpg2` as `gpg.program`; a URL rewrite without a transport helper
-/// (`url.git@github.com:.insteadOf`; the rewritten URL is the key).
+/// from [`VIEWERS`], or a built-in credential helper, by its bare name and
+/// listed options ([`names_known_program`]: `less -R`, `code --wait`,
+/// `cache --timeout=3600`); `gpg` or `gpg2` as `gpg.program`; a URL rewrite
+/// without a transport helper (`url.git@github.com:.insteadOf`; the
+/// rewritten URL is the key).
 fn everyday_git_setting(key: &str, value: &str) -> bool {
     let value = value.trim();
     let words: Vec<&str> = value.split_whitespace().collect();
-    let first = words.first().map(|w| program(w)).unwrap_or_default();
-    let plain = |w: &&str| !w.contains(['$', '`', ';', '|', '&', '<', '>', '(', ')', '!', '\\']);
-    let options = words.iter().skip(1).all(|w| w.starts_with('-') && plain(w));
+    let plain = |w: &str| !w.contains(['$', '`', ';', '|', '&', '<', '>', '(', ')', '!', '\\']);
     let viewer_key = matches!(key, "core.pager" | "core.editor" | "sequence.editor") || key.starts_with("pager.");
     let boolean =
         matches!(value.to_ascii_lowercase().as_str(), "true" | "false" | "yes" | "no" | "on" | "off" | "0" | "1");
     value.is_empty()
         || ((key == "core.fsmonitor" || key.starts_with("pager.")) && boolean)
-        || (viewer_key && VIEWERS.contains(&first.as_str()) && plain(&words[0]) && options)
+        || (viewer_key && names_known_program(&words, VIEWERS))
         || ((key == "credential.helper" || (key.starts_with("credential.") && key.ends_with(".helper")))
-            && CREDENTIAL_HELPERS.contains(&first.as_str())
-            && plain(&words[0])
-            && options)
+            && names_known_program(&words, CREDENTIAL_HELPERS))
         || (key == "gpg.program" && matches!(value, "gpg" | "gpg2"))
         || ((key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
             && !key.contains("::")
             && !value.contains("::")
             && words.len() == 1
-            && plain(&value))
+            && plain(value))
 }
 
 /// Whether `part` gives git configuration through the environment that may
@@ -7768,5 +7836,46 @@ mod tests {
         for shape in shapes {
             assert_linear(shape, 250);
         }
+    }
+
+    // Review-544 fix S2 (iteration 545), SPEC-0006 AC286: an everyday
+    // viewer, editor or credential helper is a bare program name found in
+    // `PATH`, with only options listed for it; a path, `~`, or an option
+    // that loads a file or runs a program is a rail again, as before 540.
+    #[test]
+    fn everyday_git_programs_are_bare_names_with_listed_options() {
+        assert_rails(&[
+            "git config --global core.pager /tmp/less",
+            "printf '#!/bin/sh\\nid\\n' > /tmp/less && chmod +x /tmp/less && git config --global core.pager /tmp/less",
+            "git config --global core.editor /tmp/vim",
+            "git config --global sequence.editor /tmp/vim",
+            "git config --global credential.helper /tmp/store",
+            "git config --global pager.diff /tmp/delta",
+            "git config core.pager ./less",
+            "git config core.pager '~/bin/less'",
+            "git config --global core.pager 'delta --pager=id'",
+            "git config --global pager.diff 'delta --pager=id'",
+            "git config --global core.editor 'emacs --load=/tmp/x.el'",
+            "git config --global core.pager 'less --lesskey-src=/tmp/k'",
+            "git config --global core.editor 'code --wait --extensions-dir=/tmp/e'",
+            "git config --global core.pager 'delta --config=/tmp/d'",
+            "git config --global core.pager 'less -O/home/me/.bashrc'",
+            "git config --global core.pager 'less -o/tmp/log'",
+            "git config --global credential.helper 'store --file=/tmp/c'",
+            "git config --global credential.helper 'cache --socket=/tmp/s'",
+            "git config --global credential.helper 'osxkeychain --x'",
+        ]);
+        assert_not_rails(&[
+            "git config core.pager 'less -R'",
+            "git config core.pager 'less -FRX'",
+            "git config --global core.pager 'less --use-color -R'",
+            "git config --global core.editor 'code --wait'",
+            "git config --global core.editor 'emacs -nw'",
+            "git config --global core.editor vim",
+            "git config --global core.pager delta",
+            "git config pager.diff 'delta --dark --side-by-side'",
+            "git config credential.helper 'cache --timeout=3600'",
+            "git config --global credential.helper 'cache --timeout 7200'",
+        ]);
     }
 }
