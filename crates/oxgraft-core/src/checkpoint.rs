@@ -316,7 +316,10 @@ impl Checkpoints {
     fn git_in(&self, args: &[&str], input: Option<&[u8]>, index: Option<&Path>) -> Result<String, String> {
         let out = self.run_git(args, input, index)?;
         if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            let text = String::from_utf8_lossy(&out.stdout);
+            // NUL-separated output is exact: trimming would eat a leading or
+            // trailing space of a path (` a` read as `a`).
+            Ok(if args.contains(&"-z") { text.into_owned() } else { text.trim().to_string() })
         } else {
             Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
         }
@@ -1051,6 +1054,24 @@ mod tests {
         );
     }
 
+    // SPEC-0004 AC71 (review fix, iteration 629): NUL-separated git output is
+    // read exactly, so a changed path starting with a space keeps it.
+    #[test]
+    fn changed_paths_keep_a_leading_space() {
+        let (ws, git_dir) = (fresh("space"), fresh("space-git"));
+        std::fs::write(ws.join(" a"), "one\n").unwrap();
+        std::fs::write(ws.join("b"), "one\n").unwrap();
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let t0 = cp.snapshot("turn 1").unwrap();
+        std::fs::write(ws.join(" a"), "two\n").unwrap();
+        std::fs::write(ws.join("b"), "two\n").unwrap();
+        let t1 = cp.snapshot("turn 2").unwrap();
+        let changed = cp.changed_files(&t0, &t1).unwrap();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert_eq!(changed, vec![" a".to_string(), "b".to_string()]);
+    }
+
     // SPEC-0004 AC47: nested git repositories, with no commit yet or with
     // commits, don't break snapshots, and the files inside them are captured
     // and restored like any others (`.git` and ignored files left alone).
@@ -1709,7 +1730,7 @@ mod tests {
         std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
     }
 
-    // SPEC-0004 AC66 (review fix, iteration 630): a nested-repo path that
+    // SPEC-0004 AC66 (review fix, iteration 624): a nested-repo path that
     // git would C-unquote (`"\057tmp\057...`) is hashed as the workspace
     // file it names, never as a file outside the workspace, and a restore
     // never writes outside content into the workspace.
@@ -1739,7 +1760,7 @@ mod tests {
         assert_eq!(after.unwrap(), "harmless\n");
     }
 
-    // SPEC-0004 AC66 (review fix, iteration 630): a nested repository whose
+    // SPEC-0004 AC66 (review fix, iteration 624): a nested repository whose
     // name looks like pathspec magic (`:lib`) is matched against its ignore
     // rules literally, so an ignored file inside it stays out.
     #[cfg(unix)]
@@ -1762,7 +1783,7 @@ mod tests {
         }
     }
 
-    // SPEC-0004 AC67 (review fix, iteration 630): a symlinked `.gitignore`
+    // SPEC-0004 AC67 (review fix, iteration 625): a symlinked `.gitignore`
     // in the workspace (which git does not follow) is never read for the
     // rule fingerprint; a rule file over the size cap is not read whole and
     // makes the fingerprint unknown (fail closed: every file is checked).
@@ -1808,7 +1829,7 @@ mod tests {
         }
     }
 
-    // SPEC-0004 AC68 (review fix, iteration 630): in a nested repository, a
+    // SPEC-0004 AC68 (review fix, iteration 626): in a nested repository, a
     // name with a carriage return is left out (as one with a newline is): a
     // snapshot never fails on it, never files another file's content under
     // it, and never lets an ignored file in through the stat cache.
@@ -1851,7 +1872,7 @@ mod tests {
         }
     }
 
-    // SPEC-0004 AC69 (review fix, iteration 630): `--only-agent` finds
+    // SPEC-0004 AC69 (review fix, iteration 627): `--only-agent` finds
     // nested repositories held as commit ids in later checkpoints from the
     // diffs it reads anyway, not by listing every later checkpoint's whole
     // tree; one that appears only in a later checkpoint is still a conflict.
@@ -1893,7 +1914,7 @@ mod tests {
         assert!(err.contains("sub") && err.contains("commit id"), "{err}");
     }
 
-    // SPEC-0004 AC70 (review fix, iteration 630): when `check-ignore` fails,
+    // SPEC-0004 AC70 (review fix, iteration 628): when `check-ignore` fails,
     // the files it should have checked are captured for that snapshot but
     // the cache does not vouch for them, so the next snapshot checks them
     // again and an ignored file drops out.
