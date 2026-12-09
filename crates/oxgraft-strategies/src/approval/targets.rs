@@ -4687,14 +4687,26 @@ mod tests {
     #[test]
     fn many_assignments_are_judged_in_linear_time() {
         let names = |n: usize| (0..n).map(|i| format!("a{i}=1; ")).collect::<String>();
-        for cmd in [
-            format!("{{ {}}}; rm $a1", names(20_000)),
-            format!("{}rm $a1", names(20_000)),
-            format!("for i in 1; do {}rm -f $a1; done", names(20_000)),
-        ] {
-            let (why, took) = timed(&cmd);
-            assert_eq!(why, None, "{}…", &cmd[..30]);
-            assert!(took < std::time::Duration::from_secs(2), "{}… took {took:?}", &cmd[..30]);
+        let shapes = |n: usize| {
+            [
+                format!("{{ {}}}; rm $a1", names(n)),
+                format!("{}rm $a1", names(n)),
+                format!("for i in 1; do {}rm -f $a1; done", names(n)),
+            ]
+        };
+        // Judged by growth, not only by a clock: doubling the line at most
+        // about doubles the time (quadratic would quadruple it), so a slow CI
+        // machine doesn't fail it (macOS took 2.06 s where Linux takes 0.9 s).
+        for (half, full) in shapes(10_000).iter().zip(shapes(20_000).iter()) {
+            let (_, small) = timed(half);
+            let (why, took) = timed(full);
+            assert_eq!(why, None, "{}…", &full[..30]);
+            assert!(
+                took < small * 3 + std::time::Duration::from_millis(300),
+                "{}… took {took:?} vs {small:?}",
+                &full[..30]
+            );
+            assert!(took < std::time::Duration::from_secs(8), "{}… took {took:?}", &full[..30]);
         }
     }
 
