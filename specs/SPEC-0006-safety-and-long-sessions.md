@@ -955,3 +955,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `kubectl exec -n prod pod -- pkill node` and
   `pgrep node | uv run xargs kill` are rails; `npm install killall` and
   `go test -run killall ./...` are not.
+- **AC206** (review fix 420, amends AC201) A command counts as run in a
+  container only when `exec` is the subcommand (`docker exec`,
+  `docker container exec`, `docker compose exec`, `kubectl exec`), after
+  only global options this knows (`kubectl -n prod exec`,
+  `docker compose --file dev.yml exec`); an option it doesn't know before
+  it fails closed. `docker run --rm --name exec -v "$HOME:$HOME" alpine
+  rm "$HOME/.bashrc"` is a rail.

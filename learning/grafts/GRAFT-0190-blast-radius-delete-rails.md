@@ -403,3 +403,10 @@ notes.md` asked. A command word that only expands a variable the line never
 sets (by assignment, `read`, `for`, `printf -v`, `mapfile` …) comes from the
 environment and can't be that text, so it no longer counts (SPEC-0006
 AC202). Test: `environment_commands_are_not_text_on_the_line`.
+
+## Review fix (iteration 420)
+
+A command counted as run in a container when `exec` was any of its words,
+so `docker run --rm --name exec -v "$HOME:$HOME" alpine rm "$HOME/.bashrc"`
+was allowed. `exec` must now be the subcommand, after only global options
+this knows (SPEC-0006 AC206). Test: `container_exec_must_be_the_subcommand`.

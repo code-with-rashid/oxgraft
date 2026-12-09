@@ -896,6 +896,62 @@ fn runs_next(between: &[Word]) -> bool {
     }
 }
 
+/// Whether `name` with the words `rest` runs a command in a container
+/// (`docker exec`, `docker compose exec`, `kubectl -n prod exec`): `exec`
+/// must be its subcommand, after only global options this knows, not a word
+/// anywhere (review fix 420: `docker run --name exec … rm "$HOME/.bashrc"`).
+fn container_exec(name: &str, rest: &[Word]) -> bool {
+    const VALUED: &[&str] = &[
+        "-n",
+        "--namespace",
+        "--context",
+        "--cluster",
+        "--kubeconfig",
+        "-H",
+        "--host",
+        "-c",
+        "--config",
+        "-f",
+        "--file",
+        "-p",
+        "--project-name",
+        "--project-directory",
+        "--env-file",
+        "-s",
+        "--server",
+        "--user",
+        "--token",
+        "--profile",
+        "--remote",
+        "--project",
+        "--log-level",
+        "-l",
+    ];
+    const FLAGS: &[&str] = &["--debug", "-D", "--tls", "--tlsverify", "--insecure-skip-tls-verify", "--compatibility"];
+    if !matches!(name, "docker" | "podman" | "nerdctl" | "kubectl" | "oc" | "lxc" | "incus") {
+        return false;
+    }
+    let mut words = rest.iter().map(|(v, _)| v.as_str());
+    // `docker compose exec`, `docker container exec`.
+    let mut group = matches!(name, "docker" | "podman" | "nerdctl");
+    while let Some(v) = words.next() {
+        if VALUED.contains(&v) {
+            words.next();
+        } else if FLAGS.contains(&v) || (v.starts_with("--") && v.contains('=')) {
+            continue;
+        } else if v == "exec" {
+            return true;
+        } else if group && matches!(v, "compose" | "container") {
+            group = false;
+        } else {
+            // Another subcommand, or an option this doesn't know: it may
+            // take the next word as its value (fail closed).
+            return false;
+        }
+    }
+    false
+}
+
 /// The recall fallback for a command [`unwrap`] doesn't know (review fix 389):
 /// an unknown wrapper (`uv run rm -r ~`, `fakeroot rm -r ~`, `xterm -e rm -r ~`)
 /// is judged as the command from each later word that is a destructive verb,
@@ -910,8 +966,7 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
     // `docker exec app rm -r /app/node_modules`, `kubectl exec pod -- rm -r
     // /data/tmp`: paths in a container are not the host's (review fix 408).
     // What it signals is still judged: a container may share the host's pids.
-    let in_container = matches!(name.as_str(), "docker" | "podman" | "nerdctl" | "kubectl" | "oc" | "lxc" | "incus")
-        && args[1..].iter().any(|(v, _)| v == "exec");
+    let in_container = container_exec(&name, &args[1..]);
     // `pgrep x | uv run xargs kill`: words from stdin (review fix 419).
     let mut fed = false;
     for k in 1..args.len() {
@@ -2993,6 +3048,24 @@ mod tests {
             "docker exec app rm -r /tmp/x && rm -r ~",
             "docker exec app sh -c 'pkill node'",
             "docker cp app:/x . && rm -r ../x",
+        ]);
+    }
+
+    // Review fix 420, SPEC-0006 AC206: a container runs the command only
+    // when `exec` is the subcommand, not a word anywhere.
+    #[test]
+    fn container_exec_must_be_the_subcommand() {
+        assert_rails(&[
+            "docker run --rm --name exec -v \"$HOME:$HOME\" alpine rm \"$HOME/.bashrc\"",
+            "docker run --rm -e MODE=x --entrypoint exec img rm -r ~",
+            "podman run -v ~:/h img exec rm -r ~/x",
+            "kubectl --weird exec pod -- rm -r ~",
+        ]);
+        assert_not_rails(&[
+            "docker container exec app rm -r /app/cache",
+            "kubectl -n prod exec pod -- rm -r /data/tmp",
+            "docker compose --file dev.yml exec web rm -r /srv/cache",
+            "kubectl --context=staging exec pod -- rm -r /data/tmp",
         ]);
     }
 
