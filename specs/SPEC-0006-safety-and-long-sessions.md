@@ -1579,3 +1579,16 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   when it runs (`git config "$k" id`, `core.$x`, `git -c "$k=id"`) is a
   rail, as a dynamic `GIT_CONFIG_KEY_n` is (AC266). `kill $p` over a
   loop of `1 2` now reads `kill 1`, which AC186 makes a rail.
+- **AC279** (GRAFT-0195, review fix C1, iteration 537) A `kill` target
+  only known when it runs is judged as one that may be `-1`, `0` or a
+  process group, a rail: the output of a command substitution or
+  arithmetic when the line's substitutions do anything but read a file or
+  the shell's jobs (`kill -9 $(echo -1)`, `$((-1))`; `kill $(cat
+  server.pid)`, `kill "$(< x.pid)"` and `kill $(jobs -p)` stay allowed), a
+  `-` before an expansion (`-${N:-1}`, `-- -$PGID`), a default that is
+  such a target (`${N:-1}`), and words `xargs` reads from input other than
+  a file (`cat pids | xargs kill` and `xargs kill < pids` stay allowed,
+  like `kill $(cat pids)`). Literal input is read as its words: `echo -1
+  | xargs kill -9` and `xargs kill <<< -1` ask, `echo 4312 | xargs kill`
+  doesn't. Loop values are read by AC278. `kill $!`, `kill %1` and `kill
+  $pid` stay allowed.

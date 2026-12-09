@@ -98,7 +98,7 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 /// word) signals processes beyond its own, or `None`. `fed` is whether its
 /// arguments also come from stdin (`xargs kill`), `finds` whether the line keeps
 /// the output of a [`FINDERS`] program (review fix 409).
-pub(super) fn signal_risk(args: &[(String, String)], fed: bool, finds: bool) -> Option<&'static str> {
+pub(super) fn signal_risk(args: &[(String, String)], fed: bool, finds: bool, pid_reads: bool) -> Option<&'static str> {
     let (name, rest) = args.split_first()?;
     let lower = |w: &(String, String)| w.0.to_ascii_lowercase();
     let program = super::wrappers::program(&name.0).to_ascii_lowercase();
@@ -114,7 +114,7 @@ pub(super) fn signal_risk(args: &[(String, String)], fed: bool, finds: bool) -> 
             matches!(v.trim_start_matches(['/', '-']), "im" | "fi") && v.len() > 2
         }),
         "stop-process" | "spps" => stop_process(rest),
-        "kill" => kill(rest, fed, finds),
+        "kill" => kill(rest, fed, finds, pid_reads),
         _ => false,
     };
     hit.then_some(SIGNALS)
@@ -137,7 +137,10 @@ fn stop_process(rest: &[(String, String)]) -> bool {
 }
 
 /// `kill [-s SIG | -n NUM | -SIG] [--] TARGET…` (and PowerShell's `kill -Name`).
-fn kill(rest: &[(String, String)], fed: bool, finds: bool) -> bool {
+/// `pid_reads` is whether every command substitution of the line only reads
+/// a file or the shell's jobs (`$(cat server.pid)`, `$(< x.pid)`, `$(jobs
+/// -p)`): review fix C1, iteration 537.
+fn kill(rest: &[(String, String)], fed: bool, finds: bool, pid_reads: bool) -> bool {
     if rest.iter().any(|(v, _)| matches!(v.as_str(), "-l" | "-L" | "--list" | "--table" | "--help" | "--version")) {
         return false;
     }
@@ -185,10 +188,38 @@ fn kill(rest: &[(String, String)], fed: bool, finds: bool) -> bool {
         // fix 418: `sh -c 'kill $(pgrep x)'`).
         // In quotes it left `$;pgrep x;` (review fix 444).
         let found = (t.contains("${OXGRAFT_SUBST") || t.ends_with('$') || t.contains("$;")) && finds;
-        (group && numeric) || shell || found
+        // A target only known when it runs that may be `-1`, `0` or a group
+        // (review fix C1, iteration 537): the output of a substitution or
+        // arithmetic other than a pid file or the shell's jobs (`kill -9
+        // $(echo -1)`, `$((-1))`), a `-` before an expansion (`-$x`,
+        // `-${N:-1}`), a default that is such a target (`${N:-1}`), and
+        // words `xargs` reads from its input (`… | xargs kill`).
+        let computed = (t.contains("${OXGRAFT_SUBST") || t.ends_with('$') || t.contains("$;")) && !pid_reads;
+        let negated = t.starts_with('-') && t.contains(['$', '`']);
+        let fed_word = t.contains(super::wrappers::ANY);
+        (group && numeric) || shell || found || computed || negated || fed_word || default_beyond(t)
     };
 
     targets.iter().any(|t| beyond(t)) || (fed && finds)
+}
+
+/// Whether the target `t` holds an expansion with a default
+/// (`${N:-1}`, `${N:=0}`, `${N-1}`) whose default is `0`, `1`, a negative
+/// number or itself an expansion: review fix C1, iteration 537.
+fn default_beyond(t: &str) -> bool {
+    t.match_indices("${").any(|(at, _)| {
+        let body = &t[at + 2..];
+        let body = &body[..body.find('}').unwrap_or(body.len())];
+        let end = body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len());
+        let op = &body[end..];
+        let Some(default) =
+            op.strip_prefix(":-").or_else(|| op.strip_prefix(":=")).or_else(|| op.strip_prefix(['-', '=']))
+        else {
+            return false;
+        };
+        let bare = default.strip_prefix('-').unwrap_or(default);
+        default.contains('$') || default.starts_with('-') || matches!(bare.trim_start_matches('0'), "" | "1")
+    })
 }
 
 #[cfg(test)]

@@ -390,3 +390,14 @@ rail (a lone substitution runs like `eval` of it), and `${NAME:-DEFAULT}`
 is judged as DEFAULT. A git configuration key with an expansion is a rail,
 like AC266's environment keys. SPEC-0006 AC278. Test:
 `command_words_and_git_keys_only_known_when_they_run`.
+
+Review fix (iteration 537, review 534 C1): `kill` judged literal targets
+only, and `xargs kill` only when a finder fed it, so `kill -9 $(echo -1)`,
+`kill -9 $((-1))`, `kill -9 -${N:-1}` and `echo -1 | xargs kill -9` were
+allowed. A target only known when it runs is now a rail when it may be
+`-1`, `0` or a group: a substitution or arithmetic on a line whose
+substitutions do more than read a file or the jobs, a `-` before an
+expansion, a beyond default, and `xargs` input other than a file; literal
+`echo`/`printf`/here-string input is read as its words. Pid files, `$!`,
+`%1`, `$(jobs -p)` and `$pid` stay allowed. SPEC-0006 AC279. Test:
+`kill_targets_only_known_when_they_run`.

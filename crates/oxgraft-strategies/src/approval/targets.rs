@@ -155,6 +155,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         mentions: line_mentions_verb(command),
         line_verb: mentions_verb(command),
         finds: captures_pids(command),
+        pid_reads: only_pid_reads(command),
         ifs_line: ifs_persists(command) || (quoted && ifs_persists(&plain)),
         ifs_unknown: builds_names(&plain),
         functions: Rc::new(
@@ -547,6 +548,10 @@ struct Vars {
     /// but those only set by `for NAME in` plain words (see
     /// [`literal_loop_names`]): review fix S4, iteration 527.
     input_names: Rc<HashSet<String>>,
+    /// Every command substitution of the line only reads a file or the
+    /// shell's jobs (see [`only_pid_reads`]): a `kill` of another one's
+    /// output may signal anything (review fix C1, iteration 537).
+    pid_reads: bool,
 }
 
 /// How many names a copy of [`Names`] keeps apart from the shared ones
@@ -645,6 +650,29 @@ fn captures_pids(command: &str) -> bool {
         });
         quoted || (signals::finds_pids(part) && (piped || substituted || part.contains('>')))
     })
+}
+
+/// Whether every command substitution of `command` (not nested ones) only
+/// reads files or the shell's jobs: `cat`, `head`, `tail`, `<` or `jobs`
+/// (`kill $(cat server.pid)`, `kill $(jobs -p)`): review fix C1, iteration
+/// 537.
+fn only_pid_reads(command: &str) -> bool {
+    let reads = |text: &str| {
+        let text = text.trim_start();
+        let file = text.starts_with('<') && !text.starts_with("<(") && !text[1..].contains(['$', '`', '(', '|', '&']);
+        let program = text.split_whitespace().next().is_some_and(|w| matches!(w, "cat" | "head" | "tail" | "jobs"))
+            && !text.contains(['|', '&', '`'])
+            && !text.contains("$(");
+        file || program
+    };
+    // A script whose groups were flattened holds `$(x)` as `$;x;` (review
+    // fix 418).
+    let flattened = command.match_indices("$;").all(|(at, _)| {
+        let text = &command[at + 2..];
+        reads(&text[..text.find(';').unwrap_or(text.len())])
+    });
+    let (_, inner) = lift_substitutions(command, Cx::default());
+    flattened && inner.iter().all(|text| !text.contains(';') && reads(text))
 }
 
 /// Whether the word value `v` is only an expansion of one of the names
@@ -2400,6 +2428,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
     // xargs kill'`); on the outer line its `|` was quoted (review fix 418).
     if depth > 0 {
         vars.finds = vars.finds || captures_pids(command);
+        vars.pid_reads = vars.pid_reads && only_pid_reads(command);
     }
     // Command and process substitutions start new commands: each is walked on
     // its own and stands for a word only known when it runs in the outer one
@@ -2658,7 +2687,9 @@ fn step(
     // `/bin/r[m] -r ~`, `/usr/bin/pkil? node`: a glob that may name a judged
     // program is also judged as each such program (review fix 467).
     for resolved in glob_readings(&args) {
-        if let Some(why) = judge(&resolved, *cx).or_else(|| signals::signal_risk(&resolved, cx.fed, vars.finds)) {
+        if let Some(why) =
+            judge(&resolved, *cx).or_else(|| signals::signal_risk(&resolved, cx.fed, vars.finds, vars.pid_reads))
+        {
             return Some(why);
         }
     }
@@ -2747,7 +2778,7 @@ fn step(
     } else {
         &args
     };
-    if let Some(why) = signals::signal_risk(signalled, cx.fed, vars.finds) {
+    if let Some(why) = signals::signal_risk(signalled, cx.fed, vars.finds, vars.pid_reads) {
         return Some(why);
     }
     vars.learn(part, &args, certain);
@@ -2824,6 +2855,18 @@ fn step(
                         && command_args(text).is_some_and(|words| words.is_empty())
                 });
             let inner = if echoes { format!("echo {ANY}") } else { inner };
+            // `echo -1 | xargs kill -9`, `xargs kill <<< -1`: a `kill` fed
+            // literal text reads that text; one fed a file (`cat pids |
+            // xargs kill`, `xargs kill < pids`) reads it like `kill $(cat
+            // pids)`; any other input is a target only known when it runs
+            // (review fix C1, iteration 537).
+            let kills = feeder == "xargs"
+                && command_args(&inner).is_some_and(|a| a.first().is_some_and(|w| program(&w.0) == "kill"));
+            let inner = match literal_feed(part, piped) {
+                Some(words) if kills => inner.replace(ANY, &words),
+                None if kills && feeds_file(part, piped) => inner.replace(ANY, SUBST),
+                _ => inner,
+            };
             let fed = cx.fed || feeds;
             // Review fix S4 (iteration 525): `find -exec sh -c '"$0" -9 -1'
             // {} \;` names its program by input too; a `find` of the
@@ -2896,6 +2939,42 @@ fn step(
         }
     }
     None
+}
+
+/// The words a literal here-string of `part`, or a literal `echo`/`printf`
+/// piped into it (`piped`), feed to its stdin, joined by spaces; `None`
+/// when there is none or one expands anything (review fix C1, iteration
+/// 537).
+fn literal_feed(part: &str, piped: Option<&str>) -> Option<String> {
+    let strings = here_strings(part);
+    let text = if strings.is_empty() { printed(piped?.trim())? } else { strings.join(" ") };
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!words.is_empty() && !words.contains(['$', '`', ANY])).then_some(words)
+}
+
+/// Whether the stdin of `part` is a file: a `cat`, `head` or `tail` of
+/// named files piped into it (`piped`), or a `<` redirect without a pipe
+/// (review fix C1, iteration 537).
+fn feeds_file(part: &str, piped: Option<&str>) -> bool {
+    let plain = |text: &str| !text.contains(['$', '`', ANY, '|', '<', '>']);
+    match piped {
+        Some(prev) => {
+            let prev = prev.trim();
+            plain(prev)
+                && prev
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|w| matches!(program(w).as_str(), "cat" | "head" | "tail"))
+                && prev.split_whitespace().count() > 1
+        }
+        None => part.split_whitespace().any(|w| {
+            let target = w.trim_start_matches(|c: char| c.is_ascii_digit());
+            target.starts_with('<')
+                && !target.starts_with("<<")
+                && !target.starts_with("<(")
+                && !target.starts_with("<&")
+        }),
+    }
 }
 
 /// Whether the simple command `args` (as written in `part`), which
@@ -3342,7 +3421,7 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
                 && signaller != "skill"
                 && !NOT_SIGNAL_RUNNERS.contains(&name.as_str())
                 && runs_next(&args[1..k])
-                && let Some(why) = signals::signal_risk(here, fed || cx.fed, vars.finds)
+                && let Some(why) = signals::signal_risk(here, fed || cx.fed, vars.finds, vars.pid_reads)
             {
                 return Some(why);
             }
@@ -7138,6 +7217,45 @@ mod tests {
             "git config --get \"$k\"",
             "git config user.name \"$NAME\"",
             "git -c \"user.name=$N\" commit -m x",
+        ]);
+    }
+
+    // Review fix C1 (iteration 537), SPEC-0006 AC279: a `kill` target only
+    // known when it runs that may be `-1`, `0` or a process group is a rail;
+    // pid files, the shell's jobs, `$!`, `%1` and literal pids stay allowed.
+    #[test]
+    fn kill_targets_only_known_when_they_run() {
+        assert_rails(&[
+            "kill -9 $(echo -1)",
+            "kill -9 `echo -1`",
+            "kill -9 $((-1))",
+            "kill -9 -${N:-1}",
+            "kill -9 ${N:-1}",
+            "kill ${PID:-0}",
+            "kill -- -$PGID",
+            "sh -c 'kill -9 $(echo -1)'",
+            "echo -1 | xargs kill -9",
+            "printf '%s\\n' -1 | xargs kill",
+            "xargs kill -9 <<< -1",
+            "seq -1 0 | xargs kill",
+            "x=$(date); kill $(cat a.pid)",
+        ]);
+        assert_not_rails(&[
+            "kill $!",
+            "kill %1",
+            "kill 4312",
+            "kill -9 $pid",
+            "kill -s TERM $SERVER_PID",
+            "kill ${PID:-4312}",
+            "kill $(cat server.pid)",
+            "kill \"$(< server.pid)\"",
+            "kill $(jobs -p)",
+            "kill -TERM $(cat .pid) 2>/dev/null || true",
+            "[ -f app.pid ] && kill $(cat app.pid) && rm app.pid",
+            "echo 4312 | xargs kill",
+            "xargs kill <<< 4312",
+            "cat pids.txt | xargs kill",
+            "xargs kill < pids.txt",
         ]);
     }
 }
