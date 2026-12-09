@@ -153,6 +153,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-534 findings structurally (535–544): one redirection-free view of each simple command, one rule for runtime command words, one normalized git-write check
 - [x] Review 535–544 (report review-544: 11 serious — 2 regressions from relaxations (viewer basenames, symlinked hooks), 2 new classes (dash `&>`, `.git/commondir`), 7 variant classes of listed forms —, 5 correctness, 5 minor, 3 performance; token-layer axes held)
 - [x] Fix review-544 regressions and cheap classes (545–552): S1, S2, S3, S4, over-asking, quadratics; record the rest as advisory gaps for ADR 0020
+- [ ] Independent correctness review outside the rails: providers (streaming, retry/fallback, SigV4/eventstream), session store and compaction, secrets masking; fix confirmed bugs (553+)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
