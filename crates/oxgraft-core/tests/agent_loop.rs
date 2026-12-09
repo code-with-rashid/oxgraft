@@ -5398,3 +5398,152 @@ fn a_fork_without_pinning_is_unchanged() {
     assert!(!events.iter().any(|e| matches!(e, Event::InstructionsUpdated { .. })));
     assert_eq!(harness_misses(&events), Vec::<String>::new(), "nothing changed, so the cache holds");
 }
+
+/// Run `script` with `argument_repair` set as given, under `approval` with the
+/// headless `answer` (GRAFT-0204).
+fn run_repair(
+    ws: &Ws,
+    approval: &str,
+    answer: Answer,
+    repair: bool,
+    script: serde_json::Value,
+) -> (Vec<Event>, Session) {
+    let script: Script = serde_json::from_value(script).unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit(approval);
+    let approver = Fixed(answer);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.argument_repair = repair;
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    (events, session)
+}
+
+fn tool_inputs(events: &[Event]) -> Vec<serde_json::Value> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolCall { input, .. } => Some(input.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// SPEC-0003 AC162, AC163 (GRAFT-0204, after Command Code's argument repair):
+// with `argument_repair`, an alias and a numeric string are repaired instead of
+// re-asked; the `tool_input_repaired` event comes right before the repaired
+// `tool_call`, the result starts with the note, and the history keeps the call
+// as the model sent it.
+#[test]
+fn argument_repair_fixes_slips_and_tells_the_model() {
+    let ws = Ws::new("repair-on");
+    std::fs::write(ws.0.join("a.txt"), "alpha\nbeta\n").unwrap();
+    let (events, session) = run_repair(
+        &ws,
+        "allow_all",
+        Answer::Yes,
+        true,
+        json!({"turns": [
+            {"tool_calls": [
+                {"name": "read", "input": {"file_path": "a.txt", "limit": "1"}},
+                {"name": "bash", "input": {"cmd": "echo hi"}}
+            ]},
+            {"text": "done"}
+        ]}),
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("malformed"))));
+    assert_eq!(tool_inputs(&events), vec![json!({"path": "a.txt", "limit": 1}), json!({"command": "echo hi"})]);
+    let repaired: Vec<(String, Vec<String>)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolInputRepaired { tool, repairs, .. } => Some((tool.clone(), repairs.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        repaired,
+        vec![
+            (
+                "read".to_string(),
+                vec![
+                    "`file_path` renamed to `path`".to_string(),
+                    "`limit` was the string \"1\"; read as the integer 1".to_string()
+                ]
+            ),
+            ("bash".to_string(), vec!["`cmd` renamed to `command`".to_string()]),
+        ]
+    );
+    for (i, e) in events.iter().enumerate() {
+        if let Event::ToolInputRepaired { id, .. } = e {
+            assert!(matches!(&events[i + 1], Event::ToolCall { id: call, .. } if call == id), "{events:?}");
+        }
+    }
+    let results = tool_results(&events);
+    assert!(results[0].0 && results[0].1.starts_with("[Arguments repaired before the call: `file_path` renamed"));
+    assert!(results[0].1.contains("alpha") && !results[0].1.contains("beta"), "{:?}", results[0]);
+    assert!(results[1].1.starts_with("[Arguments repaired before the call: `cmd` renamed to `command`."));
+    assert!(results[1].1.contains("hi"));
+    let history = serde_json::to_string(&session.messages).unwrap();
+    assert!(history.contains("\"file_path\":\"a.txt\"") && history.contains("\"limit\":\"1\""), "{history}");
+    assert!(history.contains("\"cmd\":\"echo hi\""), "the call is kept as sent: {history}");
+}
+
+// SPEC-0003 AC164 (GRAFT-0204): off (the default), the same slip is re-asked as
+// a malformed call, exactly as before, and nothing is repaired.
+#[test]
+fn without_argument_repair_slips_are_reasked() {
+    let ws = Ws::new("repair-off");
+    std::fs::write(ws.0.join("a.txt"), "alpha\n").unwrap();
+    assert!(!AgentConfig::new("mock", ws.0.clone()).argument_repair);
+    let (events, _) = run_repair(
+        &ws,
+        "allow_all",
+        Answer::Yes,
+        false,
+        json!({"turns": [
+            {"tool_calls": [{"name": "read", "input": {"file_path": "a.txt"}}]},
+            {"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}]},
+            {"text": "done"}
+        ]}),
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Warning { message } if message.contains("missing required field(s): path"))),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::ToolInputRepaired { .. })));
+    assert_eq!(tool_inputs(&events), vec![json!({"path": "a.txt"})]);
+    assert!(!tool_results(&events)[0].1.contains("repaired"));
+}
+
+// SPEC-0006 AC239 (GRAFT-0204): approvals judge the repaired call, so a deny
+// rule on a path still catches it when it was sent under an alias.
+#[test]
+fn approvals_see_repaired_arguments() {
+    let ws = Ws::new("repair-deny");
+    std::fs::write(ws.0.join("secret.env"), "KEY=1\n").unwrap();
+    let (events, _) = run_repair(
+        &ws,
+        "ordered_rules",
+        Answer::No,
+        true,
+        json!({"turns": [
+            {"tool_calls": [
+                {"name": "read", "input": {"file_path": "secret.env"}},
+                {"name": "bash", "input": {"cmd": "cat secret.env"}}
+            ]},
+            {"text": "ok"}
+        ]}),
+    );
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 2, "{events:?}");
+    for (ok, output) in &results {
+        assert!(!ok && output.contains("Denied by the approval policy"), "{output}");
+        assert!(output.starts_with("[Arguments repaired before the call:"), "{output}");
+        assert!(!output.contains("KEY=1"));
+    }
+}

@@ -231,6 +231,12 @@ pub struct AgentConfig {
     /// Replaces the base instructions at the top of the system prompt
     /// (GRAFT-0199, from a profile's `system_prompt`). `None`: Oxgraft's own.
     pub base_prompt: Option<String>,
+    /// Repair unambiguous argument slips before a call is checked and run
+    /// (GRAFT-0204, after Command Code): a JSON string for an array or object
+    /// parameter, a numeric or boolean string, a lone value for an array, and
+    /// a few aliases of built-in tools' parameters (`cmd` for `command`). The
+    /// result starts with a note naming each repair. Off by default (trial).
+    pub argument_repair: bool,
 }
 
 impl AgentConfig {
@@ -280,6 +286,7 @@ impl AgentConfig {
             price: None,
             tool_allowlist: None,
             base_prompt: None,
+            argument_repair: false,
         }
     }
 
@@ -491,9 +498,11 @@ const MAX_REQUERIES: u32 = 2;
 /// JSON object (e.g. unparseable arguments), or a missing required field.
 /// `eager_mcp`: the session sends its MCP catalog whole, so `tool_search` is
 /// explained rather than called unknown (GRAFT-0203 review fix C7).
-fn malformed_calls(reply: &Message, specs: &[ToolSpec], eager_mcp: bool) -> Vec<(String, String)> {
+/// `repair`: judge each call as `argument_repair` will hand it to the tool
+/// (GRAFT-0204), so a slip the repair fixes is not re-asked.
+fn malformed_calls(reply: &Message, specs: &[ToolSpec], eager_mcp: bool, repair: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for (id, name, input) in reply.tool_uses() {
+    for (id, name, sent) in reply.tool_uses() {
         if eager_mcp && name == crate::deferred::TOOL_SEARCH && !specs.iter().any(|s| s.name == name) {
             out.push((id.to_string(), crate::deferred::NOT_NEEDED.to_string()));
             continue;
@@ -503,6 +512,8 @@ fn malformed_calls(reply: &Message, specs: &[ToolSpec], eager_mcp: bool) -> Vec<
             out.push((id.to_string(), format!("unknown tool `{name}`; available tools: {}", names.join(", "))));
             continue;
         };
+        let repaired = repair.then(|| crate::tool_input::repair(name, sent, &spec.input_schema)).flatten();
+        let input = repaired.as_ref().map_or(sent, |(v, _)| v);
         let Some(object) = input.as_object() else {
             out.push((id.to_string(), format!("the input for `{name}` is not a valid JSON object")));
             continue;
@@ -1846,7 +1857,7 @@ impl<'a> Agent<'a> {
                 }
                 checked.retain(|t| self.offered(&t.name, depth));
                 let eager_mcp = depth == 0 && self.config.defer_mcp_tools && !deferring;
-                let errors = malformed_calls(&bad, &checked, eager_mcp);
+                let errors = malformed_calls(&bad, &checked, eager_mcp, self.config.argument_repair);
                 if errors.is_empty() {
                     break;
                 }
@@ -1902,7 +1913,9 @@ impl<'a> Agent<'a> {
             }
             // GRAFT-0044 (AC95): optional nulls the schema rejects are dropped from what
             // the tool receives (and the `tool_call` event shows); the history keeps the
-            // call as the model sent it.
+            // call as the model sent it. GRAFT-0204 (AC162): with `argument_repair`
+            // the same holds for repaired arguments; `repairs` keeps the notes by call id.
+            let mut repairs: HashMap<String, Vec<String>> = HashMap::new();
             let calls: Vec<(String, String, Value)> = assistant
                 .tool_uses()
                 .into_iter()
@@ -1910,8 +1923,17 @@ impl<'a> Agent<'a> {
                     let repaired = specs
                         .iter()
                         .find(|s| s.name == n)
-                        .and_then(|s| crate::tool_input::drop_rejected_nulls(v, &s.input_schema));
-                    (i.to_string(), n.to_string(), repaired.unwrap_or_else(|| v.clone()))
+                        .and_then(|s| crate::tool_input::preflight(n, v, &s.input_schema, self.config.argument_repair));
+                    let input = match repaired {
+                        Some((input, notes)) => {
+                            if !notes.is_empty() {
+                                repairs.insert(i.to_string(), notes);
+                            }
+                            input
+                        }
+                        None => v.clone(),
+                    };
+                    (i.to_string(), n.to_string(), input)
                 })
                 .collect();
             session.messages.push(assistant);
@@ -2160,9 +2182,17 @@ impl<'a> Agent<'a> {
                     // Reads change no files, so `changed_files` stays as it is.
                     let covered = auto_check && changed_files;
                     let batch = &calls[index..end];
-                    for ((id, name, _), (events, output)) in
+                    for ((id, name, _), (events, mut output)) in
                         batch.iter().zip(self.run_batch(session, &mut state, batch, &mut gate, &checks, covered))
                     {
+                        if let Some(notes) = repairs.get(id) {
+                            emit(&Event::ToolInputRepaired {
+                                id: id.clone(),
+                                tool: name.clone(),
+                                repairs: notes.clone(),
+                            });
+                            output.content.insert_str(0, &crate::tool_input::repair_note(notes));
+                        }
                         for event in &events {
                             emit(event);
                         }
@@ -2193,6 +2223,10 @@ impl<'a> Agent<'a> {
                 // GRAFT-0162: changes the automatic check will verify after this turn pass the gate.
                 let kind = self.gate_kind(&name, &input, &checks);
                 let covered = auto_check && (changed_files || matches!(name.as_str(), "edit" | "write"));
+                let repaired = repairs.get(&id);
+                if let Some(notes) = repaired {
+                    emit(&Event::ToolInputRepaired { id: id.clone(), tool: name.clone(), repairs: notes.clone() });
+                }
                 emit(&Event::ToolCall { id: id.clone(), tool: name.clone(), input: input.clone() });
                 if name == "todo"
                     && let Some(items) = input["items"].as_array()
@@ -2229,6 +2263,11 @@ impl<'a> Agent<'a> {
                     run_changed |= kind == crate::verify_gate::Kind::Mutation && !output.is_error;
                     output
                 };
+                // GRAFT-0204 (AC162): the model sees what was repaired, whatever the outcome.
+                let mut output = output;
+                if let Some(notes) = repaired {
+                    output.content.insert_str(0, &crate::tool_input::repair_note(notes));
+                }
                 // Known secret values never enter the history or the event stream (GRAFT-0145).
                 let output = ToolOutput { content: self.config.secrets.mask(&output.content), ..output };
                 let output = self.admit_tool_images(session, &results, output, depth);

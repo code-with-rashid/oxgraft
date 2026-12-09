@@ -2,7 +2,7 @@
 id: GRAFT-0204
 title: Repair common tool-argument slips before validation and tell the model
 kind: adopt
-status: proposed
+status: trial
 seam: tools
 donor: command-code
 donor_version: "npm@1.96.1"
@@ -63,15 +63,54 @@ real parameter).
 
 ## Implementation
 
-Not started. Extends GRAFT-0044's preflight in `oxgraft-core/src/tool_input.rs`
-behind an opt-in (`argument_repair`). Same recording rule as 0044: the history
-keeps the model's call unchanged (append-only), the `tool_call` event carries
-the repaired input, which is what approvals, hooks, loop guards and the tool
-see; the result text starts with a short note naming each repair. Aliases come
-from each tool's own definition (tools declare them), not a global table, so
-MCP tools get type coercion only. Approval rules must match the repaired
-input; a test should show a deny rule on `command` still catches a call sent
-as `cmd`. Clean-room: built from the public docs only.
+Iteration 496. Opt-in, off by default: `argument_repair = true` in the config
+(`AgentConfig::argument_repair`); a core extension of GRAFT-0044's preflight,
+not a strategy, in `crates/oxgraft-core/src/tool_input.rs` (`repair`,
+`preflight`, `repair_note`) with small hooks in `agent.rs`. Clean room: built
+from the public docs and changelog only; no Command Code code was read.
+
+What it does:
+- Runs before the malformed-call check (GRAFT-0044, SPEC-0003 AC8), so a slip
+  it fixes costs no re-ask; a call still malformed after repair is re-asked as
+  before.
+- Coercion, top-level properties only, and only when the property schema has
+  one plain `type` (no `enum`, `const`, `$ref` or composition) and the value
+  has another type: a string holding exactly a JSON array/object; an exact
+  integer string (`"5"`; not `"05"`, `" 5"`, `"5.0"`); a plain decimal for
+  `number` (no exponent); `"true"`/`"false"`; a lone scalar for an array whose
+  `items` type matches. String-typed properties are never touched, so a path
+  or command is never rewritten; a valid call is used byte for byte as sent
+  (unit truth table `valid_calls_are_never_repaired`).
+- Aliases: a small table in `tool_input.rs` for the built-in tools only
+  (`file_path`/`filePath` → `path` for read/write/edit, `contents` → `content`,
+  `cmd` → `command`, `query`/`regex` → `pattern` for grep), applied only when
+  the schema has the canonical name and not the alias, the canonical name was
+  not sent, and exactly one alias was. **Deviation:** the plan said tools
+  declare their own aliases; that would add to the `Tool`/`ToolSpec` seam
+  (ADR needed), and a schema extension keyword would be sent to providers, some
+  of which reject unknown keywords. The table keyed by built-in tool name keeps
+  the seams unchanged; MCP and custom tools get type coercion only. Moving the
+  aliases onto tools is left for an ADR if the trial is promising.
+- Recording: the history keeps the model's call unchanged (append-only); the
+  `tool_call` event carries the repaired input, which is what approvals,
+  hooks, loop guards and the tool see. A new protocol event
+  `tool_input_repaired { id, tool, repairs }` (added, nothing renamed;
+  protocol 1) comes right before that `tool_call`. The tool result starts with
+  `[Arguments repaired before the call: … Send them in this form next time.]`
+  whatever the outcome (also on a denial), so the model learns the shape.
+- Not done: markdown-wrapped path stripping and null-placeholder handling
+  beyond GRAFT-0044 (both change string values, which this trial never does),
+  telemetry counters, and a consolidated correction for still-missing fields
+  (the AC8 re-ask already names them).
+
+SPEC-0003 AC162-AC164, SPEC-0006 AC239; tests `tool_input::tests::repair_truth_table`,
+`valid_calls_are_never_repaired`, `aliases_are_renamed_only_when_unambiguous`,
+`preflight_drops_nulls_then_repairs_only_when_on` (unit),
+`argument_repair_fixes_slips_and_tells_the_model`,
+`without_argument_repair_slips_are_reasked`,
+`approvals_see_repaired_arguments` (core, mock provider; a deny rule on
+`secret.env` still catches `file_path` and `cmd` calls). Evaluation needs an
+open-weight model through an OpenAI-compatible preset (re-ask counts per task).
 
 ## Evaluation
 

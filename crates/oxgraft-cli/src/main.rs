@@ -1085,6 +1085,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.verify_prompt = cfg.verify_prompt;
     config.parallel_reads = cfg.parallel_reads;
     config.report_changed_files = cfg.report_changed_files;
+    config.argument_repair = cfg.argument_repair;
     config.writing_subagents = cfg.writing_subagents;
     if cfg.sandbox_expansion {
         let user_config_dir = config::user_config_path().and_then(|p| p.parent().map(Path::to_path_buf));
@@ -1653,6 +1654,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "verify_prompt", cfg.verify_prompt),
         format!("{:<20} {}", "parallel_reads", cfg.parallel_reads),
         format!("{:<20} {}", "report_changed_files", cfg.report_changed_files),
+        format!("{:<20} {}", "argument_repair", cfg.argument_repair),
         format!("{:<20} {}", "grep_symbols", cfg.grep_symbols),
         format!("{:<20} {}", "writing_subagents", cfg.writing_subagents),
         format!("{:<20} {}", "sandbox_expansion", cfg.sandbox_expansion),

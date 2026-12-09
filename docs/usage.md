@@ -282,6 +282,7 @@ price = { input = 3.0, output = 15.0, cached_input = 0.3 }   # USD per million t
 context_window = 200000        # compaction at 80%; 0 disables
 verify_prompt = false          # trial: without a verify_command, ask the model to check its work by running it, from a clean state
 report_changed_files = false   # trial: after a bash command or post_tool hook, name the files you read that it changed on disk (read them again before editing)
+argument_repair = false        # trial: repair unambiguous tool-argument slips (a JSON string for an array, "5" for an integer, `cmd` for `command`, `file_path` for `path`) instead of asking the model again; the result starts with a note naming each repair
 grep_symbols = false           # trial: grep puts `@@ in fn parse_header` (the enclosing function, class or impl; best effort) before hits in source files
 parallel_reads = false         # trial: run consecutive read/ls/glob/grep/map calls of one reply concurrently (up to 8) when none needs an approval prompt; results stay in call order
 compact_at = 0                 # trial: also compact once a request reaches this many tokens (e.g. 400000 on 1M-token models); 0 = off

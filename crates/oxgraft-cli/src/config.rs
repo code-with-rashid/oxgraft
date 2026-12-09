@@ -72,6 +72,10 @@ pub struct FileConfig {
     /// Name the read files a `bash` command or `post_tool` hook changed on
     /// disk in its tool result (GRAFT-0185, trial; default false).
     pub report_changed_files: Option<bool>,
+    /// Repair unambiguous tool-argument slips (a JSON string for an array,
+    /// `"5"` for an integer, `cmd` for `command`) before a call is checked,
+    /// and tell the model in the result (GRAFT-0204, trial; default false).
+    pub argument_repair: Option<bool>,
     /// Have `grep` name the definition enclosing its hits in source files
     /// (`@@ in fn parse_header`; GRAFT-0189, trial; default false).
     pub grep_symbols: Option<bool>,
@@ -195,6 +199,8 @@ pub struct Config {
     pub verify_prompt: bool,
     pub parallel_reads: bool,
     pub report_changed_files: bool,
+    /// GRAFT-0204: repair tool-argument slips before validation.
+    pub argument_repair: bool,
     /// GRAFT-0189: `grep` names the definition enclosing its hits.
     pub grep_symbols: bool,
     pub recall: bool,
@@ -300,6 +306,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         verify_prompt: false,
         parallel_reads: false,
         report_changed_files: false,
+        argument_repair: false,
         grep_symbols: false,
         recall: false,
         memory: false,
@@ -661,6 +668,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.parallel_reads {
             cfg.parallel_reads = v;
+            used = true;
+        }
+        if let Some(v) = layer.argument_repair {
+            cfg.argument_repair = v;
             used = true;
         }
         if let Some(v) = layer.report_changed_files {

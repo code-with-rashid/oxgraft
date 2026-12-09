@@ -601,3 +601,30 @@ trips. Every step is an event on the protocol stream.
   warning.
 - **AC161** Without `pin_system_prompt` nothing is pinned in a source or a
   fork, and a fork's first turn is unchanged.
+
+### Tool-argument repair (GRAFT-0204, iteration 496; trial, off by default)
+
+- **AC162** With `argument_repair = true`, before a call is checked (AC8)
+  and run, each top-level argument whose schema has one plain `type` (no
+  `enum`, `const`, `$ref` or composition) and whose value has another type is
+  repaired when the slip is unambiguous: a string that parses as exactly a
+  JSON array or object for an `array` or `object` parameter; a string that is
+  exactly an integer (`"5"`, not `"05"`, `" 5"` or `"5.0"`) for `integer`, or
+  a plain decimal (`"1.5"`, no exponent) for `number`; `"true"`/`"false"` for
+  `boolean`; a lone scalar for an `array` whose `items` have that scalar's
+  type. A string-typed argument is never changed, and a call that needs no
+  repair is used exactly as sent. The repaired input is what the `tool_call`
+  event, approvals, hooks, loop guards and the tool see; the history keeps
+  the call as the model sent it. A `tool_input_repaired` event (`id`, `tool`,
+  `repairs`) comes right before that `tool_call`, and the tool result starts
+  with `[Arguments repaired before the call: <repairs>. Send them in this form
+  next time.]`, whatever the outcome.
+- **AC163** With `argument_repair`, a built-in tool's argument sent under a
+  known alias is renamed to its canonical name (`file_path`/`filePath` →
+  `path` for `read`, `write`, `edit`; `contents` → `content` for `write`;
+  `cmd` → `command` for `bash`; `query`/`regex` → `pattern` for `grep`), only
+  when the schema has the canonical name and not the alias, the canonical
+  name was not sent, and exactly one alias of it was. MCP and custom tools get
+  no aliases.
+- **AC164** Without `argument_repair` (the default) nothing is repaired: the
+  slips of AC162 and AC163 are malformed calls, re-asked as before (AC8).

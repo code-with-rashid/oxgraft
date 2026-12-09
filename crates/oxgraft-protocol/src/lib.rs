@@ -201,6 +201,15 @@ pub enum Event {
         #[serde(default)]
         rest_secs: u64,
     },
+    /// With `argument_repair` (GRAFT-0204): the arguments of call `id` were
+    /// repaired before it ran; `repairs` names each repair, as the note at the
+    /// start of its result does. Comes right before that call's `tool_call`,
+    /// whose `input` is the repaired one (what approvals, hooks and the tool see).
+    ToolInputRepaired {
+        id: String,
+        tool: String,
+        repairs: Vec<String>,
+    },
     SessionFinished {
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,6 +318,11 @@ mod tests {
             Event::RubricGraded { round: 2, passed: false, criteria: Vec::new(), error: Some("malformed".into()) },
             Event::FinishChecklist { source: "built_in".into() },
             Event::WrapUp { limit: "max_turns".into() },
+            Event::ToolInputRepaired {
+                id: "4".into(),
+                tool: "bash".into(),
+                repairs: vec!["`cmd` renamed to `command`".into()],
+            },
             Event::CacheMiss {
                 reason: "system_changed".into(),
                 harness_caused: true,

@@ -1253,3 +1253,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   signaller or judged program). `alias ll='ls -la'` and `alias g='grep
   -rn' l=ls` are not rails; `alias l='ls '`, `alias g=git`, `alias
   x=xargs`, `alias cd=ls` and `alias ll='ls -la' x='rm -r'` are.
+- **AC239** (GRAFT-0204, iteration 496) With `argument_repair`, approval
+  rules, risk rails and `pre_tool` hooks judge the repaired arguments
+  (SPEC-0003 AC162-AC163), never the call as sent: `read` with `file_path:
+  "secret.env"` and `bash` with `cmd: "cat secret.env"` are denied by the
+  default `*.env` rule exactly as with `path` and `command`. A repair never
+  changes a string argument, so which file or command a call targets changes
+  only through an alias rename.
