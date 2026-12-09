@@ -4869,4 +4869,57 @@ mod tests {
             "source .env/Scripts/activate && cd sub && rm -r build",
         ]);
     }
+
+    // Review of 440–461 (fixes 462–472), SPEC-0006 AC228: everyday agent
+    // commands and the intended relaxations stay allowed whatever the
+    // coarse rules of those fixes catch.
+    #[test]
+    fn everyday_commands_stay_allowed_after_the_coarse_rules() {
+        assert_not_rails(&[
+            "git status",
+            "git diff --stat",
+            "git add -A && git commit -m 'fix: handle rm -r edge case'",
+            "git log --oneline -20",
+            "git checkout -b feature/x",
+            "git push -u origin HEAD",
+            "cargo build --release",
+            "cargo test --workspace",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo fmt --all",
+            "npm install",
+            "npm run build",
+            "npm test -- --watch=false",
+            "npx prettier --write 'src/**/*.ts'",
+            "pytest -q tests/",
+            "python -m pytest -x -k slow",
+            "make -j8",
+            "make clean && make",
+            "docker compose up -d",
+            "docker compose logs -f api",
+            "ls -la",
+            "cat README.md",
+            "grep -rn TODO src/",
+            "rg 'fn main' crates",
+            "rg 'rm -r' scripts",
+            "mkdir -p build/out",
+            "cp -r assets build/",
+            "mv old.txt new.txt",
+            "rm -r build",
+            "rm -r node_modules dist",
+            "find . -name '*.pyc' -delete",
+            "while IFS= read -r f; do echo \"$f\"; done < files.txt",
+            "for f in *.log; do rm \"$f\"; done",
+            "node -e \"console.log(process.version)\"",
+            // The intended relaxations of earlier fixes.
+            "lsof -i :3000; kill $(cat server.pid)",
+            "cargo test skill",
+            "uv run pytest -k pkill",
+            "docker exec app rm -r /app/node_modules",
+            "$EDITOR notes.md",
+            "source .venv/bin/activate && cd sub && rm -r build",
+            "if [ -n \"$CI\" ]; then MODE=release; TARGET=x86_64; OUT=dist; V=1; else MODE=debug; TARGET=aarch64; \
+             OUT=build; V=0; fi; cargo build --profile \"$MODE\" --target \"$TARGET\" && cp \
+             \"target/$TARGET/$MODE/app\" \"$OUT/app-$V\"",
+        ]);
+    }
 }

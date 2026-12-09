@@ -1151,3 +1151,15 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `DIR` is `.venv`, `venv`, `env` or `.env` at the top of the workspace:
   `source node_modules/x/bin/activate && cd etc && rm hosts` is a rail;
   `source .venv/bin/activate && cd sub && rm -r build` is not.
+- **AC228** (review of 440–461, with fixes 462–472) The coarse rules of
+  AC217–AC227 leave everyday agent commands allowed: `git status`, `git
+  add -A && git commit -m 'fix: handle rm -r edge case'`, `cargo test
+  --workspace`, `npm run build`, `npx prettier --write 'src/**/*.ts'`,
+  `pytest -q tests/`, `make clean && make`, `docker compose up -d`, `rg
+  'rm -r' scripts`, `cp -r assets build/`, `mv old.txt new.txt`, `rm -r
+  build`, `find . -name '*.pyc' -delete`, `while IFS= read -r f; do echo
+  "$f"; done < files.txt` and the like, and the relaxations of earlier
+  fixes (`lsof -i :3000; kill $(cat server.pid)`, `cargo test skill`, `uv
+  run pytest -k pkill`, `docker exec app rm -r /app/node_modules`,
+  `$EDITOR notes.md`, `source .venv/bin/activate && cd sub && rm -r
+  build`, branch-configured build scripts).
