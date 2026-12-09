@@ -328,7 +328,7 @@ repo = "microsoft/FreeHand"
 license = "MIT"
 language = "Python"
 policy = "adapt"
-last_reviewed = "v0.1.4"
+last_reviewed = "v0.1.5"
 tag_pattern = '^v\d+\.\d+\.\d+$'
 focus = ["model_managed_context", "turn_meter", "minimal_scaffolding"]
 

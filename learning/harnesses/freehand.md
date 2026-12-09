@@ -3,7 +3,7 @@ id: freehand
 repo: microsoft/FreeHand
 license: MIT
 policy: adapt
-last_reviewed: "v0.1.4"
+last_reviewed: "v0.1.5"
 status: partial
 ---
 
@@ -24,6 +24,7 @@ sandbox and no approval prompt by design. Terminal, browser (`freehand web`), de
 First review at `v0.1.4` (2026-12-08, [114545c](https://github.com/microsoft/FreeHand/commit/114545c3dfeaaa4c89a002c44178c88658ffd7d1))
 from README, `docs/`, CHANGELOG, and source where marked **Verified** (policy permits). Partial: the desktop app,
 web UI, ACP, providers and the paper itself were not reviewed; benchmark claims are the authors', not verified.
+v0.1.5 reviewed from its [CHANGELOG](https://github.com/microsoft/FreeHand/blob/v0.1.5/CHANGELOG.md) only.
 
 Base: https://github.com/microsoft/FreeHand/blob/v0.1.4
 
@@ -58,6 +59,16 @@ Base: https://github.com/microsoft/FreeHand/blob/v0.1.4
   should answer for its own defaults. Proposed as GRAFT-0199 (an eval profile, not a default).
 - **Safety refusals are terminal**: the refused response is discarded, not retried, not routed to another model.
   Recorded as an acceptance criterion of GRAFT-0200 (model fallback), where it matters.
+- **v0.1.5: a stale `index.lock` in the snapshot store is cleared, and one failed checkpoint no longer turns
+  `/undo` off for the rest of the session** (#439,
+  [CHANGELOG](https://github.com/microsoft/FreeHand/blob/v0.1.5/CHANGELOG.md)). Oxgraft switches checkpoints off
+  for the run on the first failed snapshot and never clears a lock, and its own timeout kills `git add` with
+  SIGKILL, so one timeout can leave checkpoints off in that workspace for good (by reading). Proposed as GRAFT-0210.
+- v0.1.5 also, already covered in Oxgraft: terminal control sequences stripped from replies, reasoning and command
+  output (#420; GRAFT-0091), the state directory made `0700` and tightened if an older version left it open (#412;
+  GRAFT-0095, sessions `0700`/`0600`), a last-resort summary when compaction is off and the context would overflow
+  (Oxgraft compacts by default and retries on overflow, GRAFT-0023/0131), a crashed persistent MCP server restarted
+  on the next call (#153).
 - Already in Oxgraft: model-set per-call timeout (`timeout_secs`), process-group kill, full output saved for
   oversized results (GRAFT-0060/0152), workspace trust for instructions (GRAFT-0019/0118), tool-pair repair (0020),
   session lock (0126).
@@ -76,9 +87,15 @@ Base: https://github.com/microsoft/FreeHand/blob/v0.1.4
   with GPT-6 Sol; Claude Code 41.6% vs 34.9% with Sonnet 5.5), so minimal scaffolding is not a safe default for a
   harness that serves any model.
 - macOS and Linux only; native Windows "coming soon".
+- Fixed in v0.1.5, worth a test in Oxgraft: undoing a case-only rename (`Foo.txt` to `foo.txt`) on a case-insensitive
+  drive with case-sensitive snapshots (WSL on `/mnt/c`) removed both names (#425,
+  [CHANGELOG](https://github.com/microsoft/FreeHand/blob/v0.1.5/CHANGELOG.md)). Testable statement: "restoring
+  across a case-only rename on a case-insensitive filesystem keeps the file's content". Not checked for Oxgraft's
+  `restore` / `--only-agent`.
 
 ## Change log of our reviews
 
 | Date | Upstream range | Reviewer | Summary |
 |---|---|---|---|
 | 2026-12-09 | first review at v0.1.4 | discovery triage agent | Python, MIT, Microsoft Research. One bash tool, ~200-word descriptive prompt, a meter after each turn, the model edits its own transcript file (reverted if the API rejects it; removed items traced out of view), compaction off by default; no sandbox, no approvals. Paper claims wins on frontier models, losses on weaker ones. Proposed GRAFT-0197 to GRAFT-0199 |
+| 2026-12-09 | v0.1.4..v0.1.5 | release triage agent | CHANGELOG only. Last-resort summary when compaction is off and the window would overflow; terminal control sequences stripped in the TUI; `~/.freehand` made 0700; MCP daemon crash restart and error fixes; case-only rename undo on case-insensitive drives; stale snapshot `index.lock` no longer disables `/undo`. Proposed GRAFT-0210 (recover checkpoints from a stale lock / one-off failure) |
