@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–584 (412–413, 424–429, 450–459 and 484–485 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–587 (412–413, 424–429, 450–459 and 484–485 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -74,7 +74,9 @@ workspace the user's own hooks and MCP servers now start in the home
 directory with a filtered PATH (hooks get `OXGRAFT_WORKSPACE`; a formatter
 hook needs `cd "$OXGRAFT_WORKSPACE"`). `verify_command` still runs in the
 workspace by design; turning it off in untrusted workspaces is the
-fail-closed option if wanted.
+fail-closed option if wanted. The same holds for `finish_check`, and a
+user-configured language server runs the repository's build scripts once a
+`diagnostics` call is approved (review-planted2, not changed).
 
 **Docs:** `docs/README.md` is the entry point: getting started, a no-key
 tutorial with the `mock:` model, six concept pages with Mermaid diagrams
