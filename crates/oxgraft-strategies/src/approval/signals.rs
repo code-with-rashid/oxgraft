@@ -76,6 +76,14 @@ pub(super) fn mentions_any_signaller(text: &str) -> bool {
     words(text).any(|w| SIGNALLERS.contains(&w.as_str()))
 }
 
+/// Whether a word of `text` names a program that sends signals (`kill`,
+/// `pkill`, `taskkill` …; `skill` only where a command starts), not one that
+/// only finds pids: on a line that keeps a finder's output, any such word is
+/// a rail, however the pids reach it (review fix 466).
+pub(super) fn mentions_sender(text: &str) -> bool {
+    words(text).any(|w| w == "kill") || mentions_signaller(text)
+}
+
 /// Whether `command` runs a program that finds pids by name (see [`FINDERS`]).
 pub(super) fn finds_pids(command: &str) -> bool {
     words(command).any(|w| FINDERS.contains(&w.as_str()))

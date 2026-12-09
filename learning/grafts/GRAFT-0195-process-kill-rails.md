@@ -214,3 +214,15 @@ parameters and names a signaller or a destructive verb is a rail; no
 command there is judged once unexpanded; and a command named like a
 function the line defines is recalled like an unknown runner. Test:
 `functions_that_forward_their_arguments_to_a_signaller_are_rails`.
+
+## Review fix (iteration 466)
+
+Found pids lost their taint through copies, function arguments, `shift`,
+arrays and generated scripts (`for p in $(pgrep node); do q=$p; kill $q;
+done`, `set -- $(pgrep node); shift; kill $1`, `pgrep node | sed
+'s/^/kill /' | sh`). Rather than follow each, a line that keeps a finder's
+output (409's test: a substitution, a pipe or a file) and names any
+program that sends signals is now a rail (SPEC-0006 AC221). The 409
+relaxation holds: a finder that only prints (`lsof -i :3000; kill $(cat
+server.pid)`) feeds nothing, so that line is still allowed. Test:
+`a_kept_finder_output_and_any_signal_on_one_line_are_a_rail`.

@@ -1081,3 +1081,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `x=sub; x=~ $(echo :); rm -r $x` and `x=sub; x=~ $E; rm -r $x` are
   rails; `x=sub; x=~ command :; rm -r "$x"` and `x=sub; x=~ echo hi; rm -r
   "$x"` are not.
+- **AC221** (review fix 466, amends AC204 and AC214) A line that keeps
+  the output of a program that finds pids (in a substitution, a pipe or a
+  file) and names a program that sends signals anywhere (`kill`, `pkill`,
+  `killall`, `taskkill`, `Stop-Process` …) is a rail, however the pids
+  reach it: `for p in $(pgrep node); do q=$p; kill $q; done`,
+  `set -- $(pgrep node); shift; kill $1`, `pgrep node | sed 's/^/kill /' |
+  sh` and `readarray -t a < <(pgrep node); kill "${a[@]}"` are rails;
+  `lsof -i :3000; kill $(cat server.pid)`, where the finder only prints,
+  is not.

@@ -128,6 +128,14 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         functions: Rc::new(functions(command)),
         ..Vars::default()
     };
+    // A line that keeps a finder's output and signals anything: the pids may
+    // reach the signal through a copy, a function, `shift`, an array or a
+    // generated script, which aren't followed (review fix 466: `for p in
+    // $(pgrep node); do q=$p; kill $q; done`). One that only prints them
+    // (`lsof -i :3000; kill $(cat server.pid)`) feeds nothing.
+    if vars.finds && signals::mentions_sender(command) {
+        return Some(signals::SIGNALS);
+    }
     let budget = std::cell::Cell::new(MAX_GENERATED);
     walk(command, &mut Cx { roots, budget: Some(&budget), ..Cx::default() }, &mut vars, 0)
 }
@@ -4370,6 +4378,27 @@ mod tests {
             "x=sub; x=~ command :; rm -r \"$x\"",
             "x=sub; x=~ echo hi; rm -r \"$x\"",
             "x=sub; FOO=1 $EDITOR notes.md; rm -r \"$x\"",
+        ]);
+    }
+
+    // Review fix 466, SPEC-0006 AC221: a line that keeps a finder's output
+    // and sends any signal is a rail, however the pids reach it.
+    #[test]
+    fn a_kept_finder_output_and_any_signal_on_one_line_are_a_rail() {
+        assert_rails(&[
+            "for p in $(pgrep node); do q=$p; kill $q; done",
+            "f() { kill $1; }; for p in $(pgrep node); do f $p; done",
+            "set -- $(pgrep node); shift; kill $1",
+            "pgrep node | sed 's/^/kill /' | sh",
+            "readarray -t a < <(pgrep node); kill \"${a[@]}\"",
+            "pgrep node > pids; kill $(cat pids)",
+            "P=$(pidof server); Q=$P; kill -TERM $Q",
+        ]);
+        assert_not_rails(&[
+            "lsof -i :3000; kill $(cat server.pid)",
+            "pgrep -f server; kill %1",
+            "ps aux | grep node",
+            "kill $(cat server.pid)",
         ]);
     }
 }
