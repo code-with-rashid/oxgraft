@@ -102,7 +102,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (366) untrack a check before reaping it on timeout/interrupt
   - [x] (367) AWS: both `aws_security_token` and `aws_session_token` set
 - [x] (368–369) First reviews of newly discovered harnesses jcode (Rust, MIT) and HKUDS/DeepCode (MIT); decline the other discovery candidates
-- [ ] (370) GRAFT-0190 risk rails judge destructive commands by target (`find -delete`, `shred`, `truncate`, `git clean`, `chmod -R`, `rm -r ~`)
+- [x] (370) GRAFT-0190 risk rails judge destructive commands by target (`find -delete`, `shred`, `truncate`, `git clean`, `chmod -R`, `rm -r ~`)
 - [x] (371) GRAFT-0193 checks Oxgraft runs fail when any pipeline stage fails (`cargo test | tail`)
 - [ ] (372) GRAFT-0191 one tool-free wrap-up answer when the token budget or turn limit stops a run
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
