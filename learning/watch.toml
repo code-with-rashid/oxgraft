@@ -43,7 +43,7 @@ repo = "anomalyco/opencode"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v2.5.0"
+last_reviewed = "v2.5.1"
 tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["approval", "sessions", "server_api"]
 
@@ -54,7 +54,7 @@ repo = "anthropics/claude-code"
 license = "proprietary"
 language = "TypeScript"
 policy = "reference"
-last_reviewed = "v2.1.340"
+last_reviewed = "v2.1.341"
 focus = ["context", "skills", "hooks", "subagents"]
 notes = "The public repo holds issues, plugins and the changelog, not the source."
 
@@ -75,7 +75,7 @@ repo = "earendil-works/pi"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v1.8.0"
+last_reviewed = "v1.9.0"
 focus = ["minimal_tools", "sessions", "compaction"]
 
 [[harness]]
@@ -150,7 +150,7 @@ repo = "QwenLM/qwen-code"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.29.7"
+last_reviewed = "v0.29.8"
 tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["context", "tools"]
 

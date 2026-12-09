@@ -3,7 +3,7 @@ id: pi
 repo: earendil-works/pi
 license: MIT
 policy: adapt
-last_reviewed: "v1.8.0"
+last_reviewed: "v1.9.0"
 status: reviewed
 ---
 
@@ -11,10 +11,10 @@ status: reviewed
 
 [earendil-works/pi](https://github.com/earendil-works/pi) · MIT · policy `adapt`
 
-Reviewed at `v1.8.0` (first review `v1.6.0`) from upstream docs, the coding-agent CHANGELOG (and source where marked **Verified**, policy permitting).
+Reviewed at `v1.9.0` (first review `v1.6.0`) from upstream docs, the coding-agent CHANGELOG (and source where marked **Verified**, policy permitting).
 Claims without "Verified" are what the docs say.
 
-Base: https://github.com/earendil-works/pi/blob/v1.8.0 — core harness in `packages/coding-agent`, provider layer in `packages/ai`. v1.6.0 → v1.8.0 notes: [CHANGELOG.md](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/CHANGELOG.md) (1.6.1, 1.7.0, 1.8.0).
+Base: https://github.com/earendil-works/pi/blob/v1.9.0 — core harness in `packages/coding-agent`, provider layer in `packages/ai`. v1.6.0 → v1.9.0 notes: [CHANGELOG.md](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/CHANGELOG.md) (1.6.1, 1.7.0, 1.8.0, 1.9.0).
 
 ## By seam
 
@@ -33,6 +33,7 @@ Base: https://github.com/earendil-works/pi/blob/v1.8.0 — core harness in `pack
 | session (v1.8.0) | Resume command reported to the terminal (OSC 7577) repeats the restriction flags pi was started with (`--tools`, `--exclude-tools`, `--no-tools`, `--no-extensions`, `--system-prompt`, …) so a resumed session cannot get more access than the original (1.7.0). Terminal loss without SIGHUP (EPIPE/EIO) now runs the SIGHUP cleanup (saves aborted turn, kills bash children), exits 129 and records a `terminal_lost` crash record shown at next start (1.8.0). `/tree` branch summaries now include the abandoned branch's prompt. **Verified** (args.ts, crash-log.ts) | Strength | [args.ts](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/src/cli/args.ts#L59-L92), [crash-log.ts](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/src/core/crash-log.ts) |
 | extension | In-process TS extensions (~20 events), npm/git packages, project trust for `.pi/*` | Strength; no capability boundary | [extensions.md](https://github.com/earendil-works/pi/blob/v1.6.0/packages/coding-agent/docs/extensions.md) |
 | extension (v1.8.0) | Built-in MCP client (`packages/mcp`, present since before v1.6.0; missed in the first review) now also speaks the stateless MCP revision `2026-07-28` (fallback when a server rejects `initialize`); MCP tool annotations (`readOnlyHint`, `destructiveHint`) exposed to permission extensions; `pi.appendUsage()` lets extensions count subagent usage; `after_provider_response` fires for 4xx/5xx and retries | Strength; approvals still only via extensions | [mcp.md](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/mcp.md#protocol-versions) |
+| extension (v1.9.0) | Codemode scripts look tools up with `api()` (signatures, an index for large namespaces, search); the callable tools and connected MCP servers move from the `codemode` description to a stable system-prompt section, `codemode.inlineBudget` defaults to 0; MCP tools whose parameter names providers reject are reached only through codemode; stdio MCP helper processes stop with a server that exits | Strength (stable tool description keeps the prompt cache); claimed, not measured | [CHANGELOG 1.9.0](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/CHANGELOG.md), [codemode.md](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/docs/codemode.md) |
 | delegation | Deliberately none | Limitation | [README](https://github.com/earendil-works/pi/blob/v1.6.0/README.md) |
 
 ## Strengths worth grafting
@@ -48,6 +49,10 @@ Base: https://github.com/earendil-works/pi/blob/v1.8.0 — core harness in `pack
 - (v1.6.1–1.8.0) Retry in-stream transient failures that have no HTTP status (`finish_reason: "error"`, `api_error` events, empty responses) ([retry.ts](https://github.com/earendil-works/pi/blob/v1.8.0/packages/ai/src/utils/retry.ts#L60-L160)). **Verified**
 - (v1.8.0) On terminal loss, run normal shutdown (save the aborted turn, kill children) and leave a record the next start reports ([CHANGELOG 1.8.0](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/CHANGELOG.md), [crash-log.ts](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/src/core/crash-log.ts)). Claimed; record type **Verified**
 
+- (v1.9.0) An MCP tool whose parameter name providers reject (`$vectorSearch`) no longer makes every request fail: it is kept out of the direct tool list (reached from codemode) and `/mcp` says why ([CHANGELOG 1.9.0](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/CHANGELOG.md)). Oxgraft passed MCP schemas unchanged, so one such tool would break every Anthropic or Bedrock request; it is now left out with a warning (SPEC-0005 AC161, iteration 777).
+- (v1.9.0) A stdio MCP server's wrapper or helper processes no longer outlive a server that exited on its own ([CHANGELOG 1.9.0](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/CHANGELOG.md)). **Verified in Oxgraft (our code):** our client killed only the server process, never its group, so `npx`-style helpers survived both a stopped and an exited server; fixed (SPEC-0005 AC160, iteration 777).
+- (v1.9.0) An invalid `keybindings.json` warns at startup and falls back to defaults instead of being ignored silently ([#12735](https://github.com/earendil-works/pi/issues/12735)). Oxgraft has no keybindings file; its config files are parsed with `deny_unknown_fields` and fail loudly.
+
 ## Limitations to avoid
 
 - Destructive bash runs without any prompt when no extension is installed.
@@ -55,6 +60,8 @@ Base: https://github.com/earendil-works/pi/blob/v1.8.0 — core harness in `pack
 - In-process extensions can read credentials and session history.
 - (v1.8.0) Overflow detection is message-regex based: a provider that rewords its error, or truncates silently (Ollama), is not detected; the source says so ([overflow.ts](https://github.com/earendil-works/pi/blob/v1.8.0/packages/ai/src/utils/overflow.ts)). **Verified**
 - (v1.8.0) MCP permission decisions rest on server-declared `readOnlyHint`/`destructiveHint`, which an untrusted server controls ([mcp.md](https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/docs/mcp.md#permissions)).
+- (v1.9.0) Codemode resolves a tool name written in any case or punctuation (`tools.Bash`, `tools.MCP__Docs__search`) to "the one tool it names" instead of failing with "Did you mean" ([CHANGELOG 1.9.0](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/CHANGELOG.md)): loose name matching means a permission rule written for one spelling has to be checked against the resolved tool, never the name the script wrote.
+- (v1.9.0) Before 1.9.0 the MCP OAuth callback server threw on a request target that was not a URL (now answers 400): a local listener any process can reach must treat its input as hostile.
 - (v1.6.0–1.8.0) Release cadence is high and much of each release is provider/model churn and TUI fixes; a large share of fixes (1.6.1–1.8.0) are retry/overflow misclassifications, so pattern lists need continuous upkeep.
 
 ## Change log of our reviews
@@ -63,3 +70,4 @@ Base: https://github.com/earendil-works/pi/blob/v1.8.0 — core harness in `pack
 |---|---|---|---|
 | 2026-11-25 | first review at v1.6.0 | research agent for the Oxgraft build session | batched edits with repair, file lists across compaction, session tree; no approval or sandbox |
 | 2026-12-08 | v1.6.0 → v1.8.0 | autopilot review agent | overflow compact-and-retry with per-provider patterns, in-stream retry classifier, Git Bash command via env var (8 KB truncation), resume keeps restriction flags, terminal-loss shutdown; MCP stateless revision; still no built-in approval or sandbox |
+| 2026-12-09 | v1.8.0 → v1.9.0 (coding-agent CHANGELOG 1.9.0) | autopilot review agent | Codemode `api()` lookup and a shorter description (tool list moves to a system-prompt section), Google AI Ultra sign-in, ranked/labelled models, llama.cpp fixes. Taken: MCP tools with parameter names providers reject kept from the request (Oxgraft sent them, breaking every Anthropic/Bedrock request: now left out with a warning, SPEC-0005 AC161) and stdio MCP helpers stopped with their server (verified in Oxgraft: only the server was killed; now its process group, also when it exits by itself, SPEC-0005 AC160). Still no built-in approval or sandbox |

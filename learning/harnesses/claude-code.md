@@ -3,7 +3,7 @@ id: claude-code
 repo: anthropics/claude-code
 license: proprietary
 policy: reference
-last_reviewed: "v2.1.340"
+last_reviewed: "v2.1.341"
 status: reviewed
 ---
 
@@ -13,7 +13,7 @@ status: reviewed
 
 > The public repo holds issues, plugins and the changelog, not the source.
 
-Reviewed at `v2.1.340` from upstream docs and the changelog (and source where marked **Verified**, policy permitting).
+Reviewed at `v2.1.341` from upstream docs and the changelog (and source where marked **Verified**, policy permitting).
 Claims without "Verified" are what the docs say.
 
 > Closed source: everything below is from public documentation and the changelog (docs read 2026-11-25; the docs are unversioned). Nothing could be verified against code.
@@ -49,6 +49,9 @@ Claims without "Verified" are what the docs say.
 - Definition files are bounded: a project or plugin skill, command or agent whose frontmatter is over 64 KB is not loaded, and the status view names the file (2.1.340). [changelog](https://github.com/anthropics/claude-code/blob/v2.1.340/CHANGELOG.md)
 - `mv` is not treated as a plain file edit: the auto-accept-edits mode asks before every `mv`, since it can overwrite or move files out of view (2.1.340). [changelog](https://github.com/anthropics/claude-code/blob/v2.1.340/CHANGELOG.md)
 - A search cut short is not a negative: a killed `grep`/`diff` is no longer reported as "No matches found" / "Files differ" (2.1.340). [changelog](https://github.com/anthropics/claude-code/blob/v2.1.340/CHANGELOG.md)
+- A `customHeadersHelper` setting runs a command whose output adds HTTP headers to model requests, for gateways that need a short-lived token (2.1.341). Oxgraft reads provider keys from the environment only and has no helper command (verified: no such setting in `crates/oxgraft-cli/src/config.rs`) → GRAFT-0214 (proposed). [changelog](https://github.com/anthropics/claude-code/blob/v2.1.341/CHANGELOG.md)
+- Managed policy fails closed on a bad remote layer: MDM and `managed-settings.json` rules now apply when the server-delivered settings hold nothing valid, and `sandbox.failIfUnavailable` can stop startup (2.1.341). Oxgraft has no managed layer. [changelog](https://github.com/anthropics/claude-code/blob/v2.1.341/CHANGELOG.md)
+- Maintenance commands are bounded: `claude doctor`, `update`, `/status` and plugin installs no longer hang up to 10 minutes when npm or git doesn't answer (2.1.341). Oxgraft's `doctor` runs no git or npm; MCP `initialize` has a 30 s bound. [changelog](https://github.com/anthropics/claude-code/blob/v2.1.341/CHANGELOG.md)
 
 ## Limitations to avoid
 
@@ -63,6 +66,10 @@ Claims without "Verified" are what the docs say.
 - Until 2.1.336, a repeated permission answer in a transcript over 5 MB could re-run a finished tool call (approvals were not idempotent). [changelog](https://github.com/anthropics/claude-code/blob/v2.1.339/CHANGELOG.md)
 - Until 2.1.340, `kill`/`pkill` commands Claude ran could end its own session (or crash the desktop app): process-signalling commands reach the harness unless something stops them. [changelog](https://github.com/anthropics/claude-code/blob/v2.1.340/CHANGELOG.md)
 - Until 2.1.340, a killed `grep` was reported as "No matches found", i.e. an incomplete search read as a clean negative. [changelog](https://github.com/anthropics/claude-code/blob/v2.1.340/CHANGELOG.md)
+- Until 2.1.341, a top-level `"defaultMode": "default"` in managed or user settings started sessions in auto mode: a setting meant to be the safest choice selected a less safe one. [changelog](https://github.com/anthropics/claude-code/blob/v2.1.341/CHANGELOG.md)
+- Until 2.1.341, MDM / `managed-settings.json` rules (except one) were ignored when the server-delivered settings held nothing valid: one broken policy layer silently disabled another. [changelog](https://github.com/anthropics/claude-code/blob/v2.1.341/CHANGELOG.md)
+- Until 2.1.341, failed Xcode, Swift and Gradle test runs whose output was piped through another command were not marked failed (a pipeline's status is its last stage's). Oxgraft's `bash` tool has the same property: no `pipefail`, so `cargo test | tail` reports exit 0; the output still shows the failures. Not changed (pipefail turns `yes | head` into a failure); left as a maintainer question. [changelog](https://github.com/anthropics/claude-code/blob/v2.1.341/CHANGELOG.md)
+- Until 2.1.341, Claude worked outside its worktree after a rewind or message edit in the desktop app, and `pkill` on macOS could end other sessions. Oxgraft asks before signalling processes beyond the command's own (GRAFT-0195). [changelog](https://github.com/anthropics/claude-code/blob/v2.1.341/CHANGELOG.md)
 - Until 2.1.340, a mistyped managed setting (`maxEffortLevel`, `forceLoginMethod`) was ignored without a warning. [changelog](https://github.com/anthropics/claude-code/blob/v2.1.340/CHANGELOG.md)
 
 ## Change log of our reviews
@@ -73,3 +80,4 @@ Claims without "Verified" are what the docs say.
 | 2026-11-25 | v2.1.331 → v2.1.332 (release notes) | Oxgraft build session (Claude Code) | Named-pipe reads no longer hang (→ GRAFT-0092), hook output over ~50k characters shortened (→ GRAFT-0093), shorter-summary retry when compaction is cut off, wildcard-rule matching made linear |
 | 2026-12-08 | v2.1.332 → v2.1.339 (CHANGELOG 2.1.333–2.1.339; reference policy, no source) | autopilot review agent | Mixed-line-ending and non-round-trippable-encoding edit fixes, compaction thrash/give-up reporting, 400K compaction point on 1M models, 30 s git-status bound, Glob `./` fix, headless fail-closed on unchecked actions. **Verified in Oxgraft (our code, not theirs):** our edit tool has the same mixed CRLF/LF and lossy-UTF-8 bugs, our Glob misses `./`-prefixed patterns, our startup `git status` has no timeout, our compaction has no thrash breaker |
 | 2026-12-09 | v2.1.339 → v2.1.340 (CHANGELOG 2.1.340; reference policy, no source) | autopilot review agent | acceptEdits asks before `mv`, 64 KB frontmatter cap for skills/commands/agents, killed `grep`/`diff` no longer reported as no match, agent-run `kill`/`pkill` no longer ends the session, resume after a mid-response kill keeps messages, `-p` warns when it can't save the transcript, mistyped managed settings warn. **Verified in Oxgraft (our code, not theirs):** a FIFO named `SKILL.md` in `.agents/skills/<x>/` hangs `oxgraft doctor` (killed by `timeout 15`, exit 124) because skill discovery reads it with no type or size check (→ GRAFT-0194); grep skips files over 5 MB, unreadable files and walk errors silently and still answers `no matches` (→ GRAFT-0196); risk rails have no rule for `kill -1`, `pkill`, `killall` (→ GRAFT-0195) |
+| 2026-12-09 | v2.1.340 → v2.1.341 (CHANGELOG 2.1.341; reference policy, no source) | autopilot review agent | `customHeadersHelper` for gateway tokens (→ GRAFT-0214, proposed: Oxgraft has no credential helper), managed rules no longer dropped when the server layer is empty, `"defaultMode": "default"` no longer starts auto mode, doctor/update bounded when npm or git hang, compaction with many large images and "Autocompact is thrashing" after large reads fixed, piped test failures marked failed, pkill on macOS no longer ends other sessions, background-session and scheduled-task fixes. Oxgraft: `doctor` runs no git/npm; compaction thrash breaker exists (0119); `bash` has no `pipefail` (maintainer question, not changed) |

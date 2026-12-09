@@ -3,7 +3,7 @@ id: opencode
 repo: anomalyco/opencode
 license: MIT
 policy: adapt
-last_reviewed: "v2.5.0"
+last_reviewed: "v2.5.1"
 status: reviewed
 ---
 
@@ -11,7 +11,7 @@ status: reviewed
 
 [anomalyco/opencode](https://github.com/anomalyco/opencode) · MIT · policy `adapt`
 
-Reviewed at `v2.4.6` (full V2 review) and then `v2.5.0` (delta, see below) from upstream docs, `CHANGELOG.md` (which covers v2.0.26 onward), the commit log, and source where
+Reviewed at `v2.4.6` (full V2 review) and then `v2.5.0` and `v2.5.1` (deltas, see below) from upstream docs, `CHANGELOG.md` (which covers v2.0.26 onward), the commit log, and source where
 marked **Verified** (policy permits). Claims without "Verified" are what the docs or changelog say.
 
 **V2 is a rewrite.** The agent now runs as a background service (`packages/core`, Effect-based, SQLite store) that the
@@ -84,6 +84,14 @@ Agent-relevant changes, **Verified** in the commits named:
   has no managed config layer; its sandbox already runs `/usr/bin/sandbox-exec` and a trusted `bwrap` only (0134).
 - **Allow rules over install sources fail closed**: wildcards never match a Git/URL source, aliases resolve to the
   real package, unparseable specs blocked when any deny exists ([#69172](https://github.com/anomalyco/opencode/pull/69172)).
+- **An OpenAI structured refusal ends the step as a content-filter result** ("Provider blocked the response"), not as
+  ordinary text (v2.5.1, [#69281](https://github.com/anomalyco/opencode/pull/69281);
+  [CHANGELOG v2.5.1](https://github.com/anomalyco/opencode/blob/v2.5.1/CHANGELOG.md)). Oxgraft ignored
+  `message.refusal` / `delta.refusal`, so a refusal ended as an empty, successful turn (verified by reading
+  `openai.rs`); fixed in iteration 776 (SPEC-0001 AC141).
+- **A subscription plan limit is a quota error with its reset time, not retried** (v2.5.1,
+  [#69369](https://github.com/anomalyco/opencode/pull/69369)). Oxgraft already fails fast on quota and billing errors
+  (GRAFT-0156); it does not show a reset time.
 - Code Mode: put MCP tools behind one `execute` tool to cut per-request tool-schema tokens (claimed; not measured by us). [tools.mdx](https://github.com/anomalyco/opencode/blob/v2.4.6/services/site/src/docs/content/tools.mdx#execute)
 
 ## Limitations to avoid
@@ -101,6 +109,10 @@ Agent-relevant changes, **Verified** in the commits named:
   [#69132](https://github.com/anomalyco/opencode/pull/69132)): a policy file's location must not be user-settable.
 - Before v2.5.0 a fork or revert cleared the instruction state, so the next step started a new baseline and missed the
   prompt cache ([#69000](https://github.com/anomalyco/opencode/pull/69000)).
+- Before v2.5.1 an OpenAI structured refusal finished as normal text, so a refused step looked like a completed
+  one ([#69281](https://github.com/anomalyco/opencode/pull/69281)); Oxgraft had the same gap (fixed, SPEC-0001 AC141).
+- Before v2.5.1 a reverted message cut the queue at the wrong place, so queued and steered prompts after it could be
+  lost or misplaced ([#68219](https://github.com/anomalyco/opencode/pull/68219)); Oxgraft has no prompt queue.
 - Background compaction can spend tokens on summaries that are never used (docs).
 - Fixed in V2 (was a V1 limitation): an AGENTS.md no longer hides a nested CLAUDE.md; choice is per directory.
 
@@ -111,3 +123,4 @@ Agent-relevant changes, **Verified** in the commits named:
 | 2026-11-25 | first review at v1.19.6 | research agent for the Oxgraft build session | 9-matcher edit fallback, model-aware apply_patch, doom_loop prompt; no sandbox, permissive defaults |
 | 2026-12-08 | v1.19.6 → v2.4.6 (V2 rewrite, ~8.3k commits) | autopilot review agent | Service/client rewrite; docs moved to services/site. Verified: non-UTF-8 edit refusal, 3-tier edit tolerance with permission-aware miss hint, overflow compact-and-retry, shell timeout→background, fail-closed shell scanner, live AGENTS.md deltas. Policies layer; background subagents and compaction. Regressions: external_directory allowed by default, LSP and doom_loop removed |
 | 2026-12-09 | v2.4.6 → v2.5.0 (141 commits) | autopilot review agent | Mostly TUI/desktop/provider work. Verified: forks/reverts rebuild the instruction state at their boundary (→ GRAFT-0202), remote MCP pooled by default, `plugin.use` checked against what npm installs (wildcards never match URL sources), managed config located from the machine not the env, typed `invalid-output` and timeout scopes. No sandbox or default-permission change |
+| 2026-12-09 | v2.5.0 → v2.5.1 (CHANGELOG v2.5.1) | autopilot review agent | Point release, mostly desktop/TUI. Core: OpenAI structured refusals end as a content-filter result (Oxgraft had the same gap, verified by reading `openai.rs`: fixed, SPEC-0001 AC141, iteration 776), plan limits as quota errors with reset time (Oxgraft already fails fast, 0156), MCP Apps `ui://` resources kept from the model (Oxgraft lists no resources), reverts cut queued prompts at the right place (no queue here), `.cmd`/`.bat` arguments with a line break fail cleanly on Windows (not checked in Oxgraft; Rust's std escapes batch arguments itself). No sandbox or permission change |

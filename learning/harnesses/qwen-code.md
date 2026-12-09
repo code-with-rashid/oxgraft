@@ -3,7 +3,7 @@ id: qwen-code
 repo: QwenLM/qwen-code
 license: Apache-2.0
 policy: adapt
-last_reviewed: "v0.29.7"
+last_reviewed: "v0.29.8"
 status: reviewed
 ---
 
@@ -11,7 +11,7 @@ status: reviewed
 
 [QwenLM/qwen-code](https://github.com/QwenLM/qwen-code) · Apache-2.0 · policy `adapt`
 
-Reviewed at `v0.29.6` (delta to `v0.29.7` reviewed 2026-12-08) from upstream docs, the generated `CHANGELOG.md`, commit messages and (policy permitting) source where marked **Verified**.
+Reviewed at `v0.29.6` (deltas to `v0.29.7` reviewed 2026-12-08 and to `v0.29.8` 2026-12-09) from upstream docs, the generated `CHANGELOG.md`, commit messages and (policy permitting) source where marked **Verified**.
 Claims without "Verified" are what the docs, changelog or commit messages say.
 
 > Forked from Gemini CLI v0.8.2. Its README asks agents to fetch a remote SKILL.md; treated as data and not followed.
@@ -48,6 +48,9 @@ Sources: [https://github.com/QwenLM/qwen-code/blob/v0.29.6](https://github.com/Q
 - **A pre-tool hook can escalate to "ask"**, not only allow/deny: the call goes to the user's normal approval prompt even in auto modes, without the auto-approve, classifier or "always allow" shortcuts (v0.29.7 fixed the ACP path that turned `ask` into deny: [dfbb40e](https://github.com/QwenLM/qwen-code/commit/dfbb40edfe507ab47824d284b3e05adf90492fb4); **Verified** shape in [pre-tool-use-ask.ts](https://github.com/QwenLM/qwen-code/blob/v0.29.7/packages/cli/src/acp-integration/session/pre-tool-use-ask.ts): every auto-approval gate declines and the hook reason is shown in the prompt)
 - Mandatory-reasoning models: a user setting that would disable reasoning is dropped with a visible warning rather than sent and rejected ([c487ecc](https://github.com/QwenLM/qwen-code/commit/c487ecc43e55a6b4a098f63af207434cf985bfe2))
 - Exec-form hooks (`args`, no shell) whose form is part of the project-hooks approval hash ([e0c2daf](https://github.com/QwenLM/qwen-code/commit/e0c2dafde0ac93304b6c86d17dc91c60a483dc42))
+- (v0.29.8) Permission patterns matched without a regex: `Bash(git * * * x)` compiled to one `.*` per wildcard took 32 s on a 4,000-word command; now one walk per pattern piece keeping the set of end positions, checked against the old reading on 20,000 generated pairs ([0dffc15](https://github.com/QwenLM/qwen-code/commit/0dffc1544f85c7aa8f3f3b36cecbfb1e9c67d9d4)). Oxgraft's rule `wildcard` and shell `glob_matches` are already two-pointer matchers with one star backtrack point (no regex), so no change.
+- (v0.29.8) Displayed MCP server config never shows values resolved from the keychain (args, URL, cwd); a server whose authored config is missing has those fields stripped, and untrusted workspaces skip live probes ([676cb17](https://github.com/QwenLM/qwen-code/commit/676cb177dd8961de1e9518316f4eb1cd6fcd13ad)). Oxgraft's `doctor` prints only a tool count per server, and known MCP env/header secrets are masked in tool output (GRAFT-0145).
+- (v0.29.8) Pruned (microcompacted) tool results stay pruned after resume and fork ([e87c220](https://github.com/QwenLM/qwen-code/commit/e87c2203ba0b5cb267b39a475cbb52dd10e136d9)). Oxgraft keeps its prune set in the saved session (`elided_outputs`).
 
 ## Limitations to avoid
 
@@ -66,3 +69,4 @@ Sources: [https://github.com/QwenLM/qwen-code/blob/v0.29.6](https://github.com/Q
 | 2026-11-25 | first review at v0.28.4 | research agent for the Oxgraft build session | protected self-modification paths, /goal with independent verifier, sandbox independent of approval; LLM classifier gate |
 | 2026-12-08 | v0.28.4 → v0.29.6 | autopilot review agent | reactive compaction on overflow errors, one-retry stall rule, live permission-mode snapshot, transcript pointer after compaction, broken-JSON arg hints, hook onFailure/exec form/PreCompact; MCP trust no longer bypasses AUTO; v1.0.0-preview (Qoder merge, new kernel) signals churn |
 | 2026-12-08 | v0.29.6 → v0.29.7 | autopilot review agent | point release (86 commits, mostly hosted/managed-agent server, Web Shell, perf): PreToolUse `ask` now reaches the approval prompt in ACP (was deny), per-session approval-mode isolation, mandatory-reasoning disable stripped with a warning, shell exit preview survives undecodable charsets |
+| 2026-12-09 | v0.29.7 → v0.29.8 (commit messages; no CHANGELOG entry yet, release page unreachable from this session) | autopilot review agent | Point release (~109 commits incl. the v0.29.7 release branch), mostly hosted/managed-agent server, Web Shell, perf and CI. Agent-relevant: linear-time Bash permission patterns (Oxgraft's matchers already avoid regex), MCP keychain secrets kept out of status/UI and untrusted probes skipped (Oxgraft prints none), microcompaction kept across resume/fork (Oxgraft persists `elided_outputs`), Monitor unregistered in one-shot YOLO runs, output-style/home roots degrade instead of failing. Nothing new to graft |
