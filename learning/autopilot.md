@@ -169,6 +169,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Regression review of today's non-rails fixes (report review-regress: 2 high — no session in or above $HOME with user hooks/MCP; user MCP servers and hooks silently re-rooted at $HOME —, 3 medium — old submodule checkpoints unrestorable, nested-repo rehash every turn, `/commit` of a submodule bump —, 1 low)
 - [x] Fix review-regress 1, 2, 5, 6 (607–612)
 - [x] Fix review-regress 3, 4 (checkpoints; after the review-grafts206 fixes land)
+- [ ] Regression review of 599–614 (grafts206 and checkpoint fixes; report review-regress2)
+- [ ] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers)
 - [x] Adversarial review of the GRAFT-0206–0209 trials (report review-grafts206: 1 high — `restore --only-agent` loses a renamed file —, 4 medium — rename conflicts missed, whitespace-ambiguous edit falls through to the typographic tier, user edits during a turn attributed to the agent, apply_patch rewrites context lines —, 5 low)
 - [x] Fix review-grafts206 findings (599–606)
 - [x] Capability-gap research: proposed GRAFT-0206 (edit already-applied hint, opencode), 0207 (typographic punctuation edit match, codex), 0208 (restore only agent-changed paths, opencode), 0209 (compaction file lists, pi)
