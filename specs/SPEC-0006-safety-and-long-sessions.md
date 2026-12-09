@@ -2439,3 +2439,22 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   a store inside an extra writable root stays unreadable after its
   directory is renamed (the rename happens on the host); and `NETRC`,
   `AZURE_CONFIG_DIR` and `$XDG_CONFIG_HOME/git/credentials` are hidden.
+- **AC393** (review fix, iteration 800; amends SPEC-0005 AC119 and
+  SPEC-0004 AC11) A UTF-8 byte order mark at the start of a named agent's
+  or a custom command's file (common from Windows editors) is skipped
+  before its front matter is looked for, so the agent's `tools`, `name`
+  and `description` and the command's `description` are read, and the
+  front matter is not part of the body. Before, `\u{feff}---` hid the
+  front matter and the agent got every subagent tool.
+- **AC394** (review fix, iteration 801; amends SPEC-0005 AC119, AC147) A
+  file that starts with `---` (after a BOM) whose front matter can't be
+  read exactly gives a named agent no tools, with a warning saying why
+  (fail closed, as SPEC-0005 AC147 does for a `tools` value), never every
+  tool: a first line that is not a bare `---` fence (`---x`; trailing
+  spaces or `\r` are allowed), a line inside that starts with `---` or
+  `...` but is not a fence (before, `---x` ended the front matter early,
+  hiding the keys below it), no closing `---` line, or a top-level key in
+  a form not read (an explicit `? key`, a double-quoted key with escapes
+  such as `"tool\x73"`, a tag, anchor, alias or `<<` merge key, a flow
+  collection), any of which could stand for `tools`. A custom command
+  with such front matter keeps the whole file as its body.

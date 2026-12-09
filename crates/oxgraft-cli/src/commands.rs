@@ -79,22 +79,65 @@ fn scan(workspace: &Path) -> (Vec<CustomCommand>, Vec<(PathBuf, String)>) {
     (found, skipped)
 }
 
-fn front_matter(text: &str) -> Option<(&str, &str)> {
-    let rest = text.strip_prefix("---")?;
-    let end = rest.find("\n---")?;
-    Some((&rest[..end], rest[end + 4..].trim_start_matches(['-', '\r', '\n'])))
+/// `text` without a leading UTF-8 byte order mark, which Windows editors
+/// often write and which would hide the front matter (review fix,
+/// SPEC-0006 AC393).
+fn unbom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// Whether `line` (without its newline) is a front-matter fence: exactly
+/// `---`, with trailing spaces or a `\r` allowed.
+fn fence(line: &str) -> bool {
+    line.trim_end_matches([' ', '\t', '\r']) == "---"
+}
+
+/// The front matter and body of a command or agent file (after a leading
+/// BOM, AC393). `Ok(None)`: the file doesn't start with `---`, so it has no
+/// front matter. `Err(why)`: it starts with `---` but the front matter
+/// can't be read exactly: the first line is not a fence (`---x`), no line
+/// closes it, or a line in it starts a YAML document marker (`---x`,
+/// `...`), where a reader stopping early or late would see other keys
+/// (review fix, SPEC-0006 AC394).
+pub(crate) fn front_matter(text: &str) -> Result<Option<(&str, &str)>, String> {
+    let text = unbom(text);
+    if !text.starts_with("---") {
+        return Ok(None);
+    }
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    if !fence(first) {
+        return Err(format!("its first line `{}` is not a front-matter fence (`---`)", first.trim_end()));
+    }
+    let mut at = 0;
+    for line in rest.split_inclusive('\n') {
+        let bare = line.trim_end_matches('\n');
+        if fence(bare) {
+            let body = rest[at + line.len()..].trim_start_matches(['\r', '\n']);
+            return Ok(Some((&rest[..at], body)));
+        }
+        if bare.starts_with("---") || bare.starts_with("...") {
+            return Err(format!("its front matter has a line `{}` that is not a `---` fence", bare.trim_end()));
+        }
+        at += line.len();
+    }
+    Err("its front matter has no closing `---` line".into())
 }
 
 pub(crate) fn front_matter_field(text: &str, key: &str) -> Option<String> {
-    let (fm, _) = front_matter(text)?;
+    let (fm, _) = front_matter(text).ok().flatten()?;
     fm.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
         (k.trim() == key).then(|| v.trim().trim_matches(['"', '\'']).to_string())
     })
 }
 
+/// The file without its front matter. Front matter that can't be read
+/// (AC394) is kept: the file is all body (without a BOM).
 pub(crate) fn body(text: &str) -> &str {
-    front_matter(text).map_or(text, |(_, b)| b)
+    match front_matter(text) {
+        Ok(Some((_, b))) => b,
+        _ => unbom(text),
+    }
 }
 
 /// If `line` is `/name args` for a known command, the expanded prompt.
@@ -184,6 +227,31 @@ mod tests {
             #[cfg(unix)]
             assert!(ours.iter().any(|(p, r)| p.ends_with("pipe.md") && r.contains("not a regular file")));
         }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC393, AC394 (review fix, iterations 800, 801): a command file's
+    // BOM is skipped, so its front matter is dropped and its description
+    // read; front matter that can't be read exactly is kept as body.
+    #[test]
+    fn command_front_matter_skips_a_byte_order_mark() {
+        let text = "\u{feff}---\ndescription: Bommed\n---\nDo $ARGUMENTS.\n";
+        assert_eq!(front_matter_field(text, "description").as_deref(), Some("Bommed"));
+        assert_eq!(body(text), "Do $ARGUMENTS.\n");
+        assert_eq!(body("\u{feff}Plain.\n"), "Plain.\n");
+        assert_eq!(front_matter("Plain.\n"), Ok(None));
+        let early = "---\ndescription: a\n---x\nb: c\n---\nBody.\n";
+        assert!(front_matter(early).unwrap_err().contains("`---x`"));
+        assert_eq!(front_matter_field(early, "description"), None);
+        assert_eq!(body(early), early);
+        assert!(front_matter("---\na: b\n").unwrap_err().contains("no closing"));
+        let ws = std::env::temp_dir().join(format!("oxgraft-cmds-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".agents/commands")).unwrap();
+        std::fs::write(ws.join(".agents/commands/bom.md"), text).unwrap();
+        let found = discover(&ws);
+        assert_eq!(found.iter().find(|c| c.name == "bom").unwrap().description, "Bommed");
+        assert_eq!(expand(&ws, "/bom it").unwrap(), "Do it.");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

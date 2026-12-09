@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use oxgraft_core::SubagentType;
 
-use crate::commands::{body, front_matter_field, home, read_file};
+use crate::commands::{body, front_matter, front_matter_field, home, read_file};
 
 const DIRS: &[&str] = &[".agents/agents", ".claude/agents"];
 /// Tool names an agent file may list, Claude Code's (`Read`, `Edit`,
@@ -66,9 +66,19 @@ enum Listed {
 }
 
 fn listed_tools(text: &str) -> Listed {
-    let Some(fm) = text.strip_prefix("---").and_then(|rest| rest.find("\n---").map(|end| &rest[..end])) else {
-        return Listed::All;
+    // A leading BOM is skipped, and front matter that can't be read
+    // exactly gives no tools (review fix, SPEC-0006 AC393, AC394).
+    let fm = match front_matter(text) {
+        Ok(Some((fm, _))) => fm,
+        Ok(None) => return Listed::All,
+        Err(why) => return Listed::Invalid(why),
     };
+    // A top-level key written in a form not read here (explicit `? key`,
+    // escapes in a double-quoted key, a tag, anchor, alias or merge key, a
+    // flow collection) could be `tools`: no tools (AC394).
+    if let Some(line) = fm.lines().find(|l| !l.starts_with([' ', '\t', '#']) && unreadable_key(l)) {
+        return Listed::Invalid(format!("its front matter has a key Oxgraft can't read exactly (`{}`)", line.trim()));
+    }
     // A top-level key: no indentation (review fix, iteration 728); quoted
     // or not (`"tools":`, `'tools':`; review fix, SPEC-0005 AC146).
     let key = |l: &str| -> Option<String> {
@@ -145,6 +155,18 @@ fn listed_tools(text: &str) -> Listed {
             })
             .collect(),
     )
+}
+
+/// Whether a top-level front-matter line starts its key in a form [`listed_tools`]
+/// doesn't read (SPEC-0006 AC394): an explicit key (`? tools`), a
+/// double-quoted key with escapes (`"tool\x73"`), a tag, anchor or alias
+/// (`!!str tools`, `&a tools`, `*a`), a merge key (`<<`) or a flow
+/// collection, any of which may stand for `tools`.
+fn unreadable_key(line: &str) -> bool {
+    if line.starts_with(['?', '!', '&', '*', '{', '[', '|', '>', '%', '@', '`']) || line.starts_with("<<") {
+        return true;
+    }
+    line.strip_prefix('"').is_some_and(|rest| rest.split('"').next().is_some_and(|k| k.contains('\\')))
 }
 
 /// A name or value without the spaces, brackets and quotes around it.
@@ -548,6 +570,80 @@ mod tests {
         ];
         for (name, fm) in bad {
             write(name, &format!("description: {name}\n{fm}"));
+        }
+        let ws = ws.canonicalize().unwrap();
+        let (found, notes) = discover_noting(&ws, true);
+        for (name, _) in bad {
+            let tools = found.iter().find(|a| a.name == name).unwrap().tools.clone();
+            assert_eq!(tools, Some(Vec::new()), "{name}: no tools, never all");
+            assert!(
+                notes.iter().any(|m| m.contains(&format!("`{name}`")) && m.contains("no tools")),
+                "{name}: {notes:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC393 (review fix, iteration 800): a UTF-8 BOM before the
+    // front matter (common from Windows editors) is skipped, so its `tools`,
+    // `name` and `description` count and the body is the instructions.
+    #[test]
+    fn a_byte_order_mark_does_not_hide_agent_front_matter() {
+        let fm = "\u{feff}---\nname: bommed\ndescription: has a BOM\ntools: [Read]\n---\nDo it.\n";
+        assert_eq!(listed_tools(fm), Listed::List(vec!["Read".into()]));
+        assert_eq!(listed_tools("\u{feff}---\r\ntools: Grep\r\n---\r\nDo it.\r\n"), Listed::List(vec!["Grep".into()]));
+        let ws = std::env::temp_dir().join(format!("oxgraft-agents-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".agents/agents")).unwrap();
+        std::fs::write(ws.join(".agents/agents/file.md"), fm).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        let (found, notes) = discover_noting(&ws, true);
+        let a = found.iter().find(|a| a.name == "bommed").expect("named from its front matter");
+        assert_eq!(a.tools.as_deref(), Some(&["read".to_string()][..]));
+        assert_eq!(a.description, "has a BOM");
+        assert_eq!(a.instructions, "Do it.");
+        assert!(notes.is_empty(), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC394 (review fix, iteration 801): a file that starts with
+    // `---` but whose front matter can't be read exactly (a first line or a
+    // line inside that is not a bare `---` fence, no closing fence, an
+    // explicit, escaped, tagged, anchored or merge key) gives the agent no
+    // tools with a warning, never every tool.
+    #[test]
+    fn unreadable_agent_front_matter_fails_closed() {
+        let bad = [
+            ("fence-x", "---x\ntools: [Read]\n---\nDo it.\n"),
+            ("early-end", "---\ndescription: d\n---x\ntools: [Read]\n---\nDo it.\n"),
+            ("doc-end", "---\ndescription: d\n...\ntools: [Read]\n---\nDo it.\n"),
+            ("unclosed", "---\ntools: [Read]\nDo it.\n"),
+            ("escaped", "---\n\"to\\u006fls\": [Read]\n---\nDo it.\n"),
+            ("escaped-x", "---\n\"tool\\x73\": [Read]\n---\nDo it.\n"),
+            ("explicit", "---\n? tools\n: [Read]\n---\nDo it.\n"),
+            ("tagged", "---\n!!str tools: [Read]\n---\nDo it.\n"),
+            ("anchored", "---\n&k tools: [Read]\n---\nDo it.\n"),
+            ("merge", "---\n<<: {tools: [Read]}\n---\nDo it.\n"),
+            ("flow", "---\n{tools: [Read]}\n---\nDo it.\n"),
+            ("bom-escaped", "\u{feff}---\n\"tool\\u0073\": [Read]\n---\nDo it.\n"),
+        ];
+        for (name, text) in bad {
+            assert!(matches!(listed_tools(text), Listed::Invalid(_)), "{name}: {:?}", listed_tools(text));
+        }
+        // What is still read: no front matter, a fence with trailing spaces,
+        // a quoted key without escapes, `---` inside an indented value.
+        assert_eq!(listed_tools("No front matter.\n"), Listed::All);
+        assert_eq!(listed_tools("--- \ntools: [Read]\n---  \nDo it.\n"), Listed::List(vec!["Read".into()]));
+        assert_eq!(listed_tools("---\n\"tools\": [Read]\n---\n"), Listed::List(vec!["Read".into()]));
+        assert_eq!(
+            listed_tools("---\ndescription: |\n  --- a rule\ntools: [Grep]\n---\n"),
+            Listed::List(vec!["Grep".into()])
+        );
+        let ws = std::env::temp_dir().join(format!("oxgraft-agents-badfm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".agents/agents")).unwrap();
+        for (name, text) in bad {
+            std::fs::write(ws.join(format!(".agents/agents/{name}.md")), text).unwrap();
         }
         let ws = ws.canonicalize().unwrap();
         let (found, notes) = discover_noting(&ws, true);

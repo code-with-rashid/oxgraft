@@ -739,7 +739,10 @@ at most 1 MiB of each is read.
 Named subagents: put `<name>.md` in `.agents/agents/` or `.claude/agents/`
 (front matter `description` and optional `tools`, body = instructions). The
 `task` tool can then start it by name. Subagents are always read-only; a
-repository's agents load only in trusted workspaces.
+repository's agents load only in trusted workspaces. A byte order mark before
+the front matter is skipped; front matter Oxgraft can't read exactly (no
+closing `---` line, a `---x` line, an escaped or `? key`) gives the agent no
+tools, with a warning.
 
 ## Memory
 

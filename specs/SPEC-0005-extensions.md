@@ -420,7 +420,8 @@ scripts) without letting a cloned repository run code unasked.
   and a name that is no subagent tool is ignored with a warning. How the
   block is read (comments, an unindented list, a block with no valid
   entry) is amended by AC134; quoted keys and flow maps by AC146; values
-  that can't be read by AC147.
+  that can't be read by AC147; a byte order mark and front matter that
+  can't be read exactly by SPEC-0006 AC393 and AC394.
 - **AC120** (review fix, iteration 730, amends AC113) A hook command is read
   as `sh` reads it: words split with quotes and escapes (`sh "./my hook.sh"`
   is one file); `$OXGRAFT_WORKSPACE` and `${OXGRAFT_WORKSPACE}` (quoted or
