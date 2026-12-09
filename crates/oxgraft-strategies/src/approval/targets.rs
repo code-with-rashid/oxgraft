@@ -88,7 +88,36 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
 /// The workspace root `root` as the rails compare it with absolute paths
 /// (forward slashes, no trailing one, no `\\?\` prefix); empty for a root
 /// that is a file system root (`/`, `C:\`), which would make every path inside.
+///
+/// Also empty when the root is the home directory or holds it: `~/.ssh` is
+/// outside, so `/home/me/.ssh` must be too (review fix 383).
 pub fn workspace_roots(root: &std::path::Path) -> Vec<String> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|h| !h.is_empty())
+        .map(std::path::PathBuf::from);
+    roots_beside_home(root, home.as_deref())
+}
+
+/// [`workspace_roots`] with the home directory given.
+fn roots_beside_home(root: &std::path::Path, home: Option<&std::path::Path>) -> Vec<String> {
+    let Some(text) = root_text(root) else { return Vec::new() };
+    if let Some(home) = home.and_then(root_text) {
+        let n = text.len();
+        let holds = home
+            .get(..n)
+            .is_some_and(|h| if super::CASE_INSENSITIVE_PATHS { h.eq_ignore_ascii_case(&text) } else { h == text })
+            && (home.len() == n || home.as_bytes()[n] == b'/');
+        if holds {
+            return Vec::new();
+        }
+    }
+    vec![text]
+}
+
+/// `root` as an absolute path with forward slashes and no trailing one, or
+/// `None` for a relative path, a file system root or one with `..`.
+fn root_text(root: &std::path::Path) -> Option<String> {
     let text = root.to_string_lossy();
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
     let text = text.trim_end_matches('/');
@@ -96,7 +125,7 @@ pub fn workspace_roots(root: &std::path::Path) -> Vec<String> {
     let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     let named = text.split('/').skip(1).any(|c| !c.is_empty() && c != "." && c != "..");
     let absolute = text.starts_with('/') || drive;
-    if absolute && named && !text.split('/').any(|c| c == "..") { vec![text.to_string()] } else { Vec::new() }
+    (absolute && named && !text.split('/').any(|c| c == "..")).then(|| text.to_string())
 }
 
 /// What is known where a simple command runs.
@@ -392,9 +421,12 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
         return unknown;
     }
     if pattern.contains(ANY) && value.contains(['$', '`']) {
-        let home = ["$HOME", "${HOME}", SUBST_OUT]
-            .iter()
-            .any(|h| value.strip_prefix(h).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+        // `$HOME.bak`, `${HOME:-x}`, `${HOME%/}`, `${HOME?}`: home whatever the
+        // operator does to it (review fix 383); `$HOMEDIR` is another name.
+        let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let home =
+            ["$HOME", "${HOME"].iter().any(|h| value.strip_prefix(h).is_some_and(|rest| !rest.starts_with(ident)))
+                || value.strip_prefix(SUBST_OUT).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
         return if home { Reach::Outside } else { unknown };
     }
     // A path under the workspace root is judged by what it names there
@@ -622,10 +654,18 @@ fn find(rest: &[Word], cx: Cx<'_>) -> Option<&'static str> {
     const ACTIONS: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-okdir"];
     let first_action = tail.iter().position(|(v, _)| ACTIONS.contains(&v.as_str())).unwrap_or(tail.len());
     let operators = tail.iter().any(|(v, _)| matches!(v.as_str(), "!" | "-not" | "-o" | "-or" | ","));
+    // A pattern that matches (nearly) anything names nothing: `-iname '*e*'`,
+    // `-name '[a-z]*'`, `-path './*'` (review fix 383).
+    let names = |test: &str, pattern: &str| {
+        pattern.chars().any(char::is_alphanumeric)
+            && if test.contains("path") || test.contains("regex") {
+                pattern.split('/').any(|c| !c.is_empty() && c != "." && !broad(c))
+            } else {
+                !broad(pattern)
+            }
+    };
     let named = !operators
-        && tail[..first_action]
-            .windows(2)
-            .any(|w| TESTS.contains(&w[0].0.as_str()) && w[1].0.chars().any(char::is_alphanumeric));
+        && tail[..first_action].windows(2).any(|w| TESTS.contains(&w[0].0.as_str()) && names(&w[0].0, &w[1].0));
     let dot: Word = (".".into(), ".".into());
     let starts = if starts.is_empty() { vec![&dot] } else { starts };
     starts
@@ -1109,6 +1149,53 @@ mod tests {
         ] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }
+    }
+
+    // Review fix 383, SPEC-0006 AC168: `${HOME…}` with an operator is home;
+    // a broad `find` name pattern names nothing; a workspace root that is (or
+    // holds) home is no root.
+    #[test]
+    fn home_expansions_broad_find_names_and_home_roots_are_outside() {
+        for cmd in [
+            "rm ${HOME:-x}/.bashrc",
+            "rm ${HOME%/}/.bashrc",
+            "shred -u ${HOME%/}/.ssh/id_rsa",
+            "truncate -s0 ${HOME?}/.bash_history",
+            "rm \"${HOME:?}/.netrc\"",
+            "rm ${HOME#x}/.profile",
+            "rm ${HOME/x/y}/.profile",
+            "rm $HOME.bak",
+            // M2: a name test that matches (nearly) anything.
+            "find . -iname '*e*' -delete",
+            "find . -name '[a-z]*' -delete",
+            "find . -name '*' -delete",
+            "find . -path './*' -delete",
+            "find . -name '?*' -exec rm {} +",
+        ] {
+            assert!(shell_risk(cmd).is_some(), "{cmd} should be a rail");
+        }
+        for cmd in [
+            "rm \"$HOMEDIR\"/x",
+            "rm ${HOMEDIR}/x",
+            "find . -name '*.pyc' -delete",
+            "find . -name x -delete",
+            "find . -path './build/*' -delete",
+            "find . -regex '.*\\.o' -delete",
+        ] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+        // M3: like `~/.ssh`, `/home/me/.ssh` is outside when the workspace is home.
+        let home = std::path::Path::new("/home/me");
+        assert!(roots_beside_home(std::path::Path::new("/home/me"), Some(home)).is_empty());
+        assert!(roots_beside_home(std::path::Path::new("/home/me/"), Some(home)).is_empty());
+        assert!(roots_beside_home(std::path::Path::new("/home"), Some(home)).is_empty());
+        assert_eq!(roots_beside_home(std::path::Path::new("/home/me/ws"), Some(home)), ["/home/me/ws"]);
+        assert_eq!(roots_beside_home(std::path::Path::new("/home/meta"), Some(home)), ["/home/meta"]);
+        assert_eq!(roots_beside_home(std::path::Path::new("/srv/ws"), None), ["/srv/ws"]);
+        let windows = std::path::Path::new("C:\\Users\\me");
+        assert!(roots_beside_home(std::path::Path::new("\\\\?\\C:\\Users\\me"), Some(windows)).is_empty());
+        let roots = roots_beside_home(home, Some(home));
+        assert!(super::super::shell_risk_in("rm -r /home/me/.ssh", &roots).is_some());
     }
 
     #[test]

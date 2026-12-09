@@ -207,3 +207,15 @@ nested `away` when the wrapper runs in the same shell (reserved words,
 parentheses. Also: once `CDPATH` appears on the line, every `cd` leaves
 (`CDPATH=/ cd etc && rm -r x`). A strict tightening (SPEC-0006 AC167).
 Test: `cds_behind_keywords_groups_eval_and_time_leave_the_workspace`.
+
+## Review fix (iteration 383)
+
+`${HOME` with an operator (`${HOME:-x}`, `${HOME%/}`, `${HOME?}`) read as a
+path only known when it runs, so a single-file `rm`, `shred` or `truncate`
+of a dotfile passed. Now `$HOME`/`${HOME` followed by any non-name
+character is home. Also from the review: a `find` name test with a broad
+pattern (`-iname '*e*'`, `-name '[a-z]*'`) no longer counts as naming
+anything, and a workspace root that is (or holds) the home directory is not
+used, so absolute paths into home stay outside like `~` paths. A strict
+tightening (SPEC-0006 AC168). Test:
+`home_expansions_broad_find_names_and_home_roots_are_outside`.

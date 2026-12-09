@@ -721,3 +721,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   substitution doesn't move the outer shell. Once `CDPATH` appears on the
   line (`CDPATH=/ cd etc`, `export CDPATH=/; cd etc`), every `cd` counts as
   leaving.
+- **AC168** (review fix 383, amends AC159, AC163 and AC166) `$HOME` or
+  `${HOME` followed by anything but a name character is under home whatever
+  the operator does (`rm ${HOME:-x}/.bashrc`, `rm ${HOME%/}/.bashrc`,
+  `shred -u ${HOME%/}/.ssh/id_rsa`, `truncate -s0 ${HOME?}/.bash_history`
+  are rails; `$HOMEDIR` is another variable). A `find` name test whose
+  pattern is a broad glob (AC164; for `-path` and `-regex`, every component)
+  names nothing (`find . -iname '*e*' -delete`, `find . -name '[a-z]*'
+  -delete` are rails). A workspace root that is the home directory, or holds
+  it, is not used as a root (AC166), so `/home/me/.ssh` is outside like
+  `~/.ssh`.
