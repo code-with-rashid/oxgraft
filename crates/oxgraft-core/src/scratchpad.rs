@@ -1,0 +1,450 @@
+//! A per-session scratchpad directory outside the workspace (GRAFT-0205,
+//! after Command Code's session scratchpad; clean room, from its docs only).
+//!
+//! With the `scratchpad` trial on, each session gets
+//! `<data dir>/scratchpad/<session id>-<workspace hash>`, a private (`0700`)
+//! directory for throwaway scripts, notes and intermediate output that should
+//! not land in the project. The system prompt names it once (the path is
+//! fixed for the session, so the prompt stays cache-stable); writing
+//! subagents of the session get the same path; after a compaction the
+//! history's new first message lists what it holds (names and sizes, capped).
+//! The directory is created lazily, by the first tool call that names it.
+//!
+//! Fail closed, where the donor fails open: the scratchpad is offered only
+//! when it lies outside the workspace (and the workspace outside it), its
+//! path goes through no protected name, and, under an OS sandbox, it can be
+//! added to the sandbox's writable paths (the same mechanism as a sandbox
+//! expansion, GRAFT-0178). Otherwise the session runs without it and a
+//! warning says why; shell commands are never run unconfined for it.
+//!
+//! Cleanup: removed with its session (`oxgraft sessions prune`), and any
+//! scratchpad untouched for [`MAX_AGE`] is swept when a session starts one.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use oxgraft_seams::{Command, Confinement, Sandbox};
+
+use crate::sandbox_expansion::{Expanded, Grants, PROTECTED_NAMES};
+
+/// Scratchpads not modified for this long are removed (Command Code's 30 days).
+pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Entries named in the post-compaction listing.
+const MANIFEST_ENTRIES: usize = 20;
+/// How deep and how many entries the listing walks at most.
+const MANIFEST_DEPTH: usize = 4;
+const MANIFEST_SCAN: usize = 2000;
+
+/// The `scratchpad` trial's settings (off when `AgentConfig` has none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// Where the scratchpads live: `<data dir>/scratchpad`.
+    pub root: PathBuf,
+}
+
+impl Settings {
+    /// Under Oxgraft's per-user data directory, if there is one.
+    pub fn for_current_user() -> Option<Self> {
+        crate::checkpoint::data_dir().map(|d| Self { root: d.join("scratchpad") })
+    }
+}
+
+/// FNV-1a: a stable hash (unlike `DefaultHasher`) for directory names.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The scratchpad's directory name for a session: `<id>-<8 hex digits of the
+/// workspace path>`, so sessions of different workspaces never share one.
+/// `None` for an id that can't safely name a directory.
+pub fn dir_name(session_id: &str, workspace: &Path) -> Option<String> {
+    let plain = !session_id.is_empty()
+        && session_id.len() <= 64
+        && session_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !plain {
+        return None;
+    }
+    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    Some(format!("{session_id}-{:08x}", fnv(ws.to_string_lossy().as_bytes()) as u32))
+}
+
+/// Whether `name` looks like a scratchpad's (what the sweep may remove).
+fn is_scratchpad_name(name: &str) -> bool {
+    let Some((id, hash)) = name.rsplit_once('-') else { return false };
+    hash.len() == 8
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(unix)]
+fn make_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn make_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+/// The scratchpad path for a session, checked but not created (see
+/// [`ensure`]); `Err` says why the session runs without one. Also sweeps
+/// scratchpads older than [`MAX_AGE`] (best effort).
+pub fn plan(settings: &Settings, session_id: &str, workspace: &Path, sandbox: &dyn Sandbox) -> Result<PathBuf, String> {
+    let root = &settings.root;
+    if !root.is_absolute() {
+        return Err(format!("its directory {} is not an absolute path", root.display()));
+    }
+    let name = dir_name(session_id, workspace)
+        .ok_or_else(|| format!("the session id `{session_id}` can't name a directory"))?;
+    if !root.is_dir() {
+        std::fs::create_dir_all(root).map_err(|e| format!("could not create {}: {e}", root.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let root = root.canonicalize().map_err(|e| format!("{} is not accessible: {e}", root.display()))?;
+    let ws =
+        workspace.canonicalize().map_err(|e| format!("workspace {} is not accessible: {e}", workspace.display()))?;
+    if root.starts_with(&ws) || ws.starts_with(&root) {
+        return Err(format!(
+            "{} and the workspace {} overlap; it must be outside the workspace",
+            root.display(),
+            ws.display()
+        ));
+    }
+    let dir = root.join(name);
+    if let Some(p) = dir.iter().filter_map(|c| c.to_str()).find(|c| PROTECTED_NAMES.contains(c)) {
+        return Err(format!("its path {} goes through `{p}`, which stays read-only", dir.display()));
+    }
+    let shown = dir.to_string_lossy().to_string();
+    let probe = Command { program: "shell".into(), args: vec![String::new()] };
+    if let Confinement::Restricted { .. } = sandbox.confinement(&probe) {
+        let grants = Grants { writable: vec![shown.clone()], hosts: Vec::new() };
+        match Expanded::new(sandbox, grants).confinement(&probe) {
+            Confinement::Restricted { writable, .. } if writable.contains(&shown) => {}
+            _ => return Err("the OS sandbox could not add it to the paths commands may write".into()),
+        }
+    }
+    sweep(&root, &dir, SystemTime::now());
+    Ok(dir)
+}
+
+/// Create `dir` (`0700`) if it is missing, the first time a call names it.
+/// An existing one must be a plain directory (not a link) that only its
+/// owner can use; otherwise `Err` and it is not used.
+pub fn ensure(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            Err(format!("{} is not a plain directory", dir.display()))
+        }
+        Ok(m) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if m.permissions().mode() & 0o077 != 0 {
+                    return Err(format!("{} is open to other users", dir.display()));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = m;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            make_private_dir(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))
+        }
+        Err(e) => Err(format!("{} is not accessible: {e}", dir.display())),
+    }
+}
+
+/// Whether any string in `input` names `dir` (so the call may use it).
+pub fn mentioned(input: &serde_json::Value, dir: &Path) -> bool {
+    let dir = dir.to_string_lossy();
+    match input {
+        serde_json::Value::String(s) => s.contains(dir.as_ref()),
+        serde_json::Value::Array(items) => items.iter().any(|v| mentioned(v, Path::new(dir.as_ref()))),
+        serde_json::Value::Object(map) => map.values().any(|v| mentioned(v, Path::new(dir.as_ref()))),
+        _ => false,
+    }
+}
+
+/// Remove scratchpads under `root` not modified since `now - MAX_AGE`, except
+/// `keep`. Only directories (never links) with a scratchpad's name.
+fn sweep(root: &Path, keep: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if path == keep || !name.to_str().is_some_and(is_scratchpad_name) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > MAX_AGE);
+        if meta.is_dir() && !meta.file_type().is_symlink() && old {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Remove a session's scratchpad, if it has one (with the session).
+pub fn remove(settings: &Settings, session_id: &str, workspace: &Path) -> std::io::Result<()> {
+    let Some(name) = dir_name(session_id, workspace) else { return Ok(()) };
+    let dir = settings.root.join(name);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => std::fs::remove_dir_all(&dir),
+        _ => Ok(()),
+    }
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+/// What `dir` holds, for the first message after a compaction: at most
+/// [`MANIFEST_ENTRIES`] files with their sizes, by path. Names and sizes
+/// only, never contents. `None` when it is missing or empty.
+pub fn manifest(dir: &Path) -> Option<String> {
+    let mut files: Vec<(String, u64)> = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut scanned = 0;
+    while let Some((at, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&at) else { continue };
+        for entry in entries.flatten() {
+            scanned += 1;
+            if scanned > MANIFEST_SCAN {
+                break;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                if depth + 1 < MANIFEST_DEPTH {
+                    stack.push((entry.path(), depth + 1));
+                }
+                continue;
+            }
+            let rel =
+                entry.path().strip_prefix(dir).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            files.push((rel, meta.len()));
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort();
+    let total = files.len();
+    let shown: Vec<String> = files.iter().take(MANIFEST_ENTRIES).map(|(n, s)| format!("{n} ({})", size(*s))).collect();
+    let more =
+        if total > MANIFEST_ENTRIES { format!(", and {} more", total - MANIFEST_ENTRIES) } else { String::new() };
+    Some(format!("\n\n[Your scratchpad {} still holds {total} file(s): {}{more}.]", dir.display(), shown.join(", ")))
+}
+
+/// The system prompt's note about the scratchpad (the same for every turn).
+pub fn prompt_note(dir: &Path) -> String {
+    format!(
+        "\nScratchpad: {} is this session's scratch directory, outside the workspace, for throwaway scripts, notes \
+         and intermediate output that should not end up in the project. Use it from bash commands with this \
+         absolute path (the file tools only reach the workspace); bash may write there even in the sandbox. Your \
+         writing subagents share it. It is deleted with the session or after 30 days unused, so never put \
+         deliverables there: anything the user asked for belongs in the workspace.\n",
+        dir.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxgraft_seams::{Strategy, StrategyInfo};
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(name: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("oxgraft-scratch-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(d.join("ws")).unwrap();
+            Tmp(d.canonicalize().unwrap())
+        }
+        fn settings(&self) -> Settings {
+            Settings { root: self.0.join("data/scratchpad") }
+        }
+        fn ws(&self) -> PathBuf {
+            self.0.join("ws")
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Fixed(Confinement);
+    static INFO: StrategyInfo = StrategyInfo {
+        id: "fixed",
+        seam: oxgraft_seams::Seam::Sandbox,
+        summary: "",
+        provenance: oxgraft_seams::Provenance::original("test"),
+    };
+    impl Strategy for Fixed {
+        fn info(&self) -> &StrategyInfo {
+            &INFO
+        }
+    }
+    impl Sandbox for Fixed {
+        fn confinement(&self, _: &Command) -> Confinement {
+            self.0.clone()
+        }
+    }
+    fn closed() -> Fixed {
+        Fixed(Confinement::Restricted { writable: Vec::new(), network: false, allowed_hosts: Vec::new() })
+    }
+
+    #[test]
+    fn plans_a_private_dir_outside_the_workspace_created_lazily() {
+        // GRAFT-0205, SPEC-0006 AC240.
+        let t = Tmp::new("plan");
+        let dir = plan(&t.settings(), "20261209-101010-abcd", &t.ws(), &closed()).unwrap();
+        assert!(dir.starts_with(t.0.join("data/scratchpad")) && !dir.starts_with(t.ws()), "{}", dir.display());
+        assert!(dir.file_name().unwrap().to_str().unwrap().starts_with("20261209-101010-abcd-"));
+        assert!(!dir.exists(), "created lazily, not when planned");
+        // Same session and workspace: same path; another workspace: another one.
+        assert_eq!(plan(&t.settings(), "20261209-101010-abcd", &t.ws(), &closed()).unwrap(), dir);
+        std::fs::create_dir_all(t.0.join("ws2")).unwrap();
+        assert_ne!(plan(&t.settings(), "20261209-101010-abcd", &t.0.join("ws2"), &closed()).unwrap(), dir);
+        ensure(&dir).unwrap();
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        ensure(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_unsafe_places() {
+        // GRAFT-0205, SPEC-0006 AC241: fail closed.
+        let t = Tmp::new("refuse");
+        let id = "20261209-101010-abcd";
+        // Inside the workspace, or holding it.
+        let inside = Settings { root: t.ws().join("scratch") };
+        assert!(plan(&inside, id, &t.ws(), &closed()).unwrap_err().contains("outside the workspace"));
+        let holding = Settings { root: t.0.clone() };
+        assert!(plan(&holding, id, &t.ws(), &closed()).unwrap_err().contains("overlap"));
+        // Relative root, odd session id, protected names on the way.
+        assert!(plan(&Settings { root: "rel".into() }, id, &t.ws(), &closed()).unwrap_err().contains("absolute"));
+        assert!(plan(&t.settings(), "../x", &t.ws(), &closed()).unwrap_err().contains("can't name"));
+        let git = Settings { root: t.0.join(".git/scratch") };
+        assert!(plan(&git, id, &t.ws(), &closed()).unwrap_err().contains("`.git`"));
+        // A link or a file in its place, or a directory open to others, is not used.
+        let dir = plan(&t.settings(), id, &t.ws(), &closed()).unwrap();
+        std::fs::write(&dir, "x").unwrap();
+        assert!(ensure(&dir).unwrap_err().contains("not a plain directory"));
+        std::fs::remove_file(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(t.ws(), &dir).unwrap();
+            assert!(ensure(&dir).unwrap_err().contains("not a plain directory"));
+            std::fs::remove_file(&dir).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(ensure(&dir).unwrap_err().contains("open to other users"));
+        }
+    }
+
+    #[test]
+    fn the_sandbox_gets_the_scratchpad_as_a_writable_path() {
+        // GRAFT-0205, SPEC-0006 AC240: the scratchpad is added through the
+        // sandbox's writable paths, besides the sandbox's own.
+        let t = Tmp::new("sandbox");
+        let id = "20261209-101010-abcd";
+        assert!(plan(&t.settings(), id, &t.ws(), &closed()).is_ok());
+        assert!(plan(&t.settings(), id, &t.ws(), &Fixed(Confinement::None)).is_ok());
+        // What commands get: the sandbox's own writable paths plus the scratchpad.
+        let dir = plan(&t.settings(), id, &t.ws(), &closed()).unwrap();
+        let grants = Grants { writable: vec![dir.to_string_lossy().to_string()], hosts: Vec::new() };
+        let probe = Command { program: "shell".into(), args: vec!["true".into()] };
+        let inner = Fixed(Confinement::Restricted {
+            writable: vec!["/elsewhere".into()],
+            network: false,
+            allowed_hosts: Vec::new(),
+        });
+        assert_eq!(
+            Expanded::new(&inner, grants).confinement(&probe),
+            Confinement::Restricted {
+                writable: vec!["/elsewhere".into(), dir.to_string_lossy().to_string()],
+                network: false,
+                allowed_hosts: Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn sweeps_old_scratchpads_only() {
+        // GRAFT-0205, SPEC-0006 AC242.
+        let t = Tmp::new("sweep");
+        let root = t.0.join("data/scratchpad");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["20250101-000000-aaaa-0123abcd", "notes", "20250101-000000-bbbb-0123abcd"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join("20250101-000000-cccc-0123abcd"), "a file").unwrap();
+        let keep = root.join("20250101-000000-bbbb-0123abcd");
+        sweep(&root, &keep, SystemTime::now() + MAX_AGE + Duration::from_secs(60));
+        assert!(!root.join("20250101-000000-aaaa-0123abcd").exists(), "old: swept");
+        assert!(root.join("notes").exists(), "not a scratchpad's name: kept");
+        assert!(keep.exists(), "the session's own: kept");
+        assert!(root.join("20250101-000000-cccc-0123abcd").exists(), "not a directory: kept");
+        // Recent ones stay.
+        std::fs::create_dir_all(root.join("20250101-000000-dddd-0123abcd")).unwrap();
+        sweep(&root, &keep, SystemTime::now());
+        assert!(root.join("20250101-000000-dddd-0123abcd").exists());
+        // Removed with its session.
+        let s = Settings { root: root.clone() };
+        let dir = plan(&s, "20261209-101010-eeee", &t.ws(), &closed()).unwrap();
+        ensure(&dir).unwrap();
+        std::fs::write(dir.join("x.py"), "print(1)").unwrap();
+        remove(&s, "20261209-101010-eeee", &t.ws()).unwrap();
+        assert!(!dir.exists());
+        remove(&s, "20261209-101010-eeee", &t.ws()).unwrap();
+    }
+
+    #[test]
+    fn manifest_lists_names_and_sizes_capped() {
+        // GRAFT-0205, SPEC-0003 AC166.
+        let t = Tmp::new("manifest");
+        let dir = t.0.join("pad");
+        assert_eq!(manifest(&dir), None);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        assert_eq!(manifest(&dir), None, "empty");
+        std::fs::write(dir.join("a.py"), "print(1)\n").unwrap();
+        std::fs::write(dir.join("sub/data.csv"), vec![b'x'; 2048]).unwrap();
+        let m = manifest(&dir).unwrap();
+        assert!(m.contains("holds 2 file(s): a.py (9 B), sub/data.csv (2.0 KB)."), "{m}");
+        for i in 0..25 {
+            std::fs::write(dir.join(format!("f{i:02}.txt")), "").unwrap();
+        }
+        let m = manifest(&dir).unwrap();
+        assert!(m.contains("holds 27 file(s)") && m.ends_with(", and 7 more.]"), "{m}");
+        assert!(!m.contains("print(1)"), "names and sizes only");
+    }
+
+    #[test]
+    fn names_and_mentions() {
+        // GRAFT-0205.
+        assert!(is_scratchpad_name("20261209-101010-abcd-0123abcd"));
+        assert!(!is_scratchpad_name("notes") && !is_scratchpad_name("x-0123abc") && !is_scratchpad_name("-0123abcd"));
+        assert_eq!(dir_name("a/b", Path::new("/")), None);
+        assert_eq!(dir_name("", Path::new("/")), None);
+        let dir = Path::new("/data/scratchpad/s-0123abcd");
+        assert!(mentioned(&serde_json::json!({"command": "python3 /data/scratchpad/s-0123abcd/a.py"}), dir));
+        assert!(mentioned(&serde_json::json!({"x": ["/data/scratchpad/s-0123abcd"]}), dir));
+        assert!(!mentioned(&serde_json::json!({"command": "ls /data/scratchpad"}), dir));
+        assert!(prompt_note(dir).contains("/data/scratchpad/s-0123abcd is this session's scratch directory"));
+    }
+}

@@ -2,7 +2,7 @@
 id: GRAFT-0205
 title: Give each session a scratchpad directory outside the workspace
 kind: adopt
-status: proposed
+status: trial
 seam: session
 donor: command-code
 donor_version: "npm@1.96.1"
@@ -58,15 +58,63 @@ task in twenty.
 
 ## Implementation
 
-Not started. Fail closed where Command Code fails open: the directory lives in
-the user data dir, `0700`, created with a fresh name per session; if that
-fails, the feature is off and the model is told so. Approval: a rule after
-deny/ask that allows `read`/`write`/`edit` whose canonical path is inside the
-scratchpad. Sandbox: added as a writable root for `workspace_write` (GRAFT-0025)
-and named in the sandbox prompt (0147). Context: path in the system prompt; a
-manifest (names and sizes, capped) in the compaction summary. Subagents get
-the same path. Shell commands get it as `OXGRAFT_SCRATCHPAD`. No seam change
-expected; check whether the compaction manifest needs one.
+Iteration 497. Opt-in, off by default: `scratchpad = true` in the user config
+or a trusted workspace (an untrusted workspace's setting is ignored with a
+warning, since it widens the sandbox). `AgentConfig::scratchpad`
+(`Settings { root }`, `<data dir>/scratchpad`); core module
+`crates/oxgraft-core/src/scratchpad.rs` with small hooks in `agent.rs`,
+`session.rs` (`Session::scratchpad`, never saved; prune removes it) and the
+CLI. No seam change. Clean room: built from the public docs only.
+
+What it does:
+- Path: `<data dir>/scratchpad/<session id>-<8 hex of the workspace path>`
+  (the hash keeps sessions of different workspaces apart). Planned at the
+  start of each top-level run, created `0700` lazily by the first tool call
+  that names it. Not offered in `--ephemeral` runs.
+- Fail closed (where Command Code fails open), with a warning `no scratchpad
+  in this session: <why>` and nothing changed: root not absolute; root and
+  workspace overlap; a protected name (`.git`, `.oxgraft`, …) on the path; an
+  id that can't name a directory. An existing scratchpad that is a link, a
+  file or open to other users is never made writable, and a call naming it
+  is not run.
+- Sandbox: joins the writable paths of each call through the same
+  `Expanded` wrapper as a sandbox expansion (GRAFT-0178), also on a
+  re-run after an expansion; under `none` nothing changes. Plan checks the
+  wrapped confinement really holds it.
+- Context: one note at the end of the system prompt, the same every turn
+  (pinned prompts included), so the prompt cache holds. After a compaction
+  the new first message lists the files it holds (names and sizes, at most
+  20, never contents).
+- Subagents: writing subagents (GRAFT-0176) get the parent's path and note;
+  read-only subagents don't (no shell to use it with).
+- Cleanup: removed with its session by `oxgraft sessions prune`; others
+  untouched for 30 days are swept when a session plans its scratchpad (only
+  real directories named like a scratchpad).
+
+Deviations from the plan:
+- **File tools do not reach it, and no approval rule changes.** `read`,
+  `write` and `edit` resolve paths inside the workspace only
+  (`oxgraft-tools` `resolve`, through `ToolContext::workspace`); letting them
+  reach a second root needs a `ToolContext` change, i.e. an ADR. The model is
+  told to use the scratchpad from bash with its absolute path. So read-only
+  subagents can't use it yet; that is the main thing an ADR would add.
+- **No `OXGRAFT_SCRATCHPAD` variable**: the bash tool's environment is not
+  reachable from core without a seam change (and `set_var` is `unsafe`); the
+  absolute path in the prompt does the job.
+- **Not named in the sandbox note** (0147): the scratchpad note itself says
+  bash may write there even in the sandbox, so the sandbox note stays as it
+  was.
+- **Forks get a fresh scratchpad**, not a copy (a fork is a new session).
+
+SPEC-0003 AC165-AC167, SPEC-0006 AC240-AC243. Tests: `scratchpad::tests::*`
+(unit: planning, refusals, sweep, removal, manifest),
+`the_scratchpad_is_named_once_and_created_by_its_first_use`,
+`the_scratchpad_is_lazy_and_off_by_default`,
+`sandboxed_commands_may_write_the_scratchpad`, `an_unsafe_scratchpad_is_refused`,
+`compaction_lists_the_scratchpad`, `writing_subagents_share_the_scratchpad`
+(core, mock provider), `untrusted_workspaces_cannot_turn_on_the_scratchpad`
+(CLI config). Evaluating the hypothesis needs a real model: count stray
+workspace files not in the final diff with and without the setting.
 
 ## Evaluation
 

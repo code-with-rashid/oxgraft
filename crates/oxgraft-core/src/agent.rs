@@ -237,6 +237,11 @@ pub struct AgentConfig {
     /// a few aliases of built-in tools' parameters (`cmd` for `command`). The
     /// result starts with a note naming each repair. Off by default (trial).
     pub argument_repair: bool,
+    /// Give each session a scratchpad directory outside the workspace, named
+    /// in the system prompt, writable by sandboxed commands, shared with
+    /// writing subagents and listed after a compaction (GRAFT-0205, after
+    /// Command Code; see `scratchpad`). `None`: off (the default; trial).
+    pub scratchpad: Option<crate::scratchpad::Settings>,
 }
 
 impl AgentConfig {
@@ -287,6 +292,7 @@ impl AgentConfig {
             tool_allowlist: None,
             base_prompt: None,
             argument_repair: false,
+            scratchpad: None,
         }
     }
 
@@ -1116,6 +1122,9 @@ impl<'a> Agent<'a> {
         let role = kind.map(|t| format!("{}\n\nTask:\n", t.instructions.trim())).unwrap_or_default();
         let allowed = kind.map(|t| t.tools.clone()).filter(|t| !t.is_empty());
         let (outcome, changes) = if writer {
+            // GRAFT-0205: a writing subagent shares its parent's scratchpad (a
+            // read-only one has no shell to use it with).
+            sub.scratchpad.clone_from(&session.scratchpad);
             match self.run_writer(&mut sub, &role, prompt, label, allowed, emit) {
                 Ok(done) => done,
                 Err(output) => return output,
@@ -1277,10 +1286,57 @@ impl<'a> Agent<'a> {
     /// The system prompt for a top-level turn of `session`: its pinned prompt
     /// when `pin_system_prompt` is on and one is saved (GRAFT-0160), else a fresh one.
     fn session_system_prompt(&self, session: &Session, depth: u32) -> String {
-        match session.pinned_prompt.clone().filter(|_| self.config.pin_system_prompt && depth == 0) {
+        let mut prompt = match session.pinned_prompt.clone().filter(|_| self.config.pin_system_prompt && depth == 0) {
             Some(pinned) => self.with_settings(pinned, depth),
             None => self.system_prompt_at(depth),
+        };
+        // GRAFT-0205: the session's scratchpad, the same text every turn.
+        if let Some(dir) = &session.scratchpad {
+            prompt.push_str(&crate::scratchpad::prompt_note(dir));
         }
+        prompt
+    }
+
+    /// GRAFT-0205: plan the session's scratchpad at the start of a top-level
+    /// run, or say why it runs without one (fail closed).
+    fn plan_scratchpad(&self, session: &mut Session, emit: &mut dyn FnMut(&Event)) {
+        let Some(settings) = &self.config.scratchpad else { return };
+        if session.scratchpad.is_some() {
+            return;
+        }
+        let planned = if session.ephemeral {
+            Err("an ephemeral run writes nothing".to_string())
+        } else {
+            crate::scratchpad::plan(settings, &session.id, &self.config.workspace, self.toolkit.sandbox.as_ref())
+        };
+        match planned {
+            Ok(dir) => session.scratchpad = Some(dir),
+            Err(why) => emit(&Event::Warning { message: format!("no scratchpad in this session: {why}") }),
+        }
+    }
+
+    /// GRAFT-0205: the sandbox grants for a call: the session's expansions
+    /// when `expanding`, plus the scratchpad, created by the first call that
+    /// names it. `Err`: the call names a scratchpad that is not safe to use
+    /// (replaced by a link, open to others), so it must not run (fail closed).
+    fn call_grants(
+        &self,
+        session: &Session,
+        input: &Value,
+        expanding: bool,
+    ) -> Result<crate::sandbox_expansion::Grants, String> {
+        let mut grants = if expanding { session.sandbox_grants.clone() } else { Default::default() };
+        let Some(dir) = &session.scratchpad else { return Ok(grants) };
+        let named = crate::scratchpad::mentioned(input, dir);
+        if !named && std::fs::symlink_metadata(dir).is_err() {
+            return Ok(grants);
+        }
+        match crate::scratchpad::ensure(dir) {
+            Ok(()) => grants.writable.push(dir.to_string_lossy().to_string()),
+            Err(why) if named => return Err(why),
+            Err(_) => {}
+        }
+        Ok(grants)
     }
 
     /// With `pin_system_prompt` (GRAFT-0160): pin the system prompt at the
@@ -1448,6 +1504,9 @@ impl<'a> Agent<'a> {
             emit(&Event::Warning {
                 message: format!("closed {repaired} unanswered tool call(s) left by an interrupted run"),
             });
+        }
+        if depth == 0 {
+            self.plan_scratchpad(session, emit);
         }
         // Image bytes the request will carry besides this message's (review
         // fix M2 of iterations 282-296): every image still in the history.
@@ -2789,15 +2848,18 @@ impl<'a> Agent<'a> {
             session.pinned_prompt = None;
             session.shown_instructions = None;
         }
+        // GRAFT-0205: what the scratchpad still holds (names and sizes, capped).
+        let scratch = session.scratchpad.as_deref().and_then(crate::scratchpad::manifest).unwrap_or_default();
         let first = if by_model {
             format!(
-                "{task}\n\n[Context was compacted. Your handover summary of the work so far:]\n{summary}{recall_note}\n\n\
-                 Continue the task from where you left off."
+                "{task}\n\n[Context was compacted. Your handover summary of the work so far:]\n{summary}{recall_note}\
+                 {scratch}\n\nContinue the task from where you left off."
             )
         } else {
             let after = if kept.is_empty() { "" } else { " The most recent messages follow unchanged." };
+            let scratch = if scratch.is_empty() { scratch } else { format!("{}\n", scratch.trim_start()) };
             format!(
-                "{task}\n\n[Context was compacted. The earlier work, as a trace:]\n{summary}{recall_note}\n\
+                "{task}\n\n[Context was compacted. The earlier work, as a trace:]\n{summary}{recall_note}\n{scratch}\
                  Continue the task from where you left off.{after}"
             )
         };
@@ -2944,13 +3006,25 @@ impl<'a> Agent<'a> {
                 };
                 let expanding = self.expansion_applies(state, name);
                 let dropped = if expanding { self.recheck_grants(session, input, emit) } else { String::new() };
+                // GRAFT-0205 (SPEC-0006 AC241): the scratchpad joins the writable
+                // paths through the same wrapper as a sandbox expansion.
+                let grants = match self.call_grants(session, input, expanding) {
+                    Ok(grants) => grants,
+                    Err(why) => {
+                        emit(&Event::Warning { message: format!("scratchpad not used: {why}") });
+                        return ToolOutput::error(format!(
+                            "Not executed: this call uses the scratchpad, which is not safe to use ({why}). Work \
+                             in the workspace instead."
+                        ));
+                    }
+                };
                 let env = self.tool_env(session);
                 let widened;
-                let env = if expanding && !session.sandbox_grants.is_empty() {
-                    widened = crate::sandbox_expansion::Expanded::new(env.sandbox, session.sandbox_grants.clone());
-                    ToolEnv { sandbox: &widened, ..env }
-                } else {
+                let env = if grants.is_empty() {
                     env
+                } else {
+                    widened = crate::sandbox_expansion::Expanded::new(env.sandbox, grants);
+                    ToolEnv { sandbox: &widened, ..env }
                 };
                 let ran = run_tool(ready.tool, name, input, ready.file.as_deref(), &env);
                 let output = self.complete_call(session, state, name, ready, ran, emit);
@@ -3110,6 +3184,10 @@ impl<'a> Agent<'a> {
         emit(&resolved_expansion(&offer_id, "allow", "user", &described));
         let mut grants = session.sandbox_grants.clone();
         grants.add(&grant);
+        // GRAFT-0205: the re-run keeps the scratchpad the first run had.
+        if let Some(dir) = session.scratchpad.as_ref().filter(|d| d.exists() && crate::scratchpad::ensure(d).is_ok()) {
+            grants.writable.push(dir.to_string_lossy().to_string());
+        }
         // Every check again (hooks, rules, risk rails, prompts) but the loop
         // guard, which already counted this call (review fix C3).
         // Its approval events carry `<call id>:rerun` (review fix M2).

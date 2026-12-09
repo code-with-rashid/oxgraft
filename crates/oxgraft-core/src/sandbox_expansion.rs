@@ -25,7 +25,7 @@ const MAX_CANDIDATES: usize = 4;
 /// `READ_ONLY_DIRS`/`READ_ONLY_FILES` in `oxgraft-tools`' sandbox.rs, and
 /// core's `protected_path`) plus key stores and `.github` (a grant holding
 /// `.github` could create `.github/workflows`).
-const PROTECTED_NAMES: &[&str] = &[
+pub(crate) const PROTECTED_NAMES: &[&str] = &[
     ".git",
     ".github",
     ".oxgraft",

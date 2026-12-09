@@ -89,6 +89,11 @@ pub struct Session {
     /// Never saved: a resumed or forked session starts without them.
     #[serde(skip)]
     pub sandbox_grants: crate::sandbox_expansion::Grants,
+    /// With `scratchpad` (GRAFT-0205): this session's scratchpad directory,
+    /// planned at the start of each run (never saved; the path is the same
+    /// every time). Writing subagents get their parent's.
+    #[serde(skip)]
+    pub scratchpad: Option<PathBuf>,
     /// Top-level requests that missed the prompt cache (GRAFT-0188), and how
     /// many of those Oxgraft caused by changing the cached prefix.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -208,6 +213,7 @@ impl Session {
             mcp_tools_eager: None,
             approved_by_hand: Vec::new(),
             sandbox_grants: Default::default(),
+            scratchpad: None,
             cache_misses: 0,
             harness_cache_misses: 0,
             cache_watch: Default::default(),
@@ -281,6 +287,10 @@ impl Session {
                 let archive = dir.join(format!("{id}.archive.jsonl"));
                 if archive.exists() {
                     std::fs::remove_file(archive)?;
+                }
+                // Its scratchpad (GRAFT-0205), wherever the data dir is.
+                if let Some(settings) = crate::scratchpad::Settings::for_current_user() {
+                    crate::scratchpad::remove(&settings, id, workspace)?;
                 }
                 let backups = dir.join(id);
                 if backups.is_dir() {

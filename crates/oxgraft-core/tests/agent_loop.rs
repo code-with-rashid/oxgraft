@@ -5547,3 +5547,242 @@ fn approvals_see_repaired_arguments() {
         assert!(!output.contains("KEY=1"));
     }
 }
+
+/// Records each request's system prompt and first message (GRAFT-0205).
+struct SystemRecording {
+    inner: Mock,
+    seen: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl oxgraft_seams::Provider for SystemRecording {
+    fn id(&self) -> &str {
+        "mock"
+    }
+
+    fn complete(
+        &self,
+        req: &oxgraft_seams::CompletionRequest,
+    ) -> Result<oxgraft_seams::Completion, oxgraft_seams::ProviderError> {
+        let first = req.messages.first().map(|m| m.text()).unwrap_or_default();
+        self.seen.lock().unwrap().push((req.system.clone(), first));
+        self.inner.complete(req)
+    }
+}
+
+/// A scratchpad run (GRAFT-0205): `data` holds the scratchpads (outside the
+/// workspace); `script` gets the session's scratchpad path.
+struct ScratchRun {
+    events: Vec<Event>,
+    /// (system prompt, first message) per request.
+    seen: Vec<(String, String)>,
+    session: Session,
+    dir: PathBuf,
+}
+
+fn run_scratch(
+    ws: &Ws,
+    data: &Ws,
+    sandbox: &str,
+    approver: &dyn oxgraft_core::Approver,
+    script: impl FnOnce(&std::path::Path) -> serde_json::Value,
+    configure: impl FnOnce(&mut AgentConfig, &mut Session),
+) -> ScratchRun {
+    let mut session = Session::new("mock", "test", &ws.0);
+    let root = data.0.join("scratchpad");
+    let dir = root.join(oxgraft_core::scratchpad::dir_name(&session.id, &ws.0).unwrap());
+    let provider =
+        SystemRecording { inner: Mock::new(serde_json::from_value(script(&dir)).unwrap()), seen: Default::default() };
+    let toolkit = toolkit_with("allow_all", sandbox);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.scratchpad = Some(oxgraft_core::scratchpad::Settings { root });
+    configure(&mut config, &mut session);
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), approver, config);
+    agent.sleep = |_| {};
+    let mut events = Vec::new();
+    agent.run(&mut session, "task", &mut |e| events.push(e.clone()));
+    let seen = provider.seen.into_inner().unwrap();
+    ScratchRun { events, seen, session, dir }
+}
+
+// SPEC-0003 AC165 (GRAFT-0205, after Command Code's session scratchpad): with
+// `scratchpad`, the system prompt names the session's scratchpad once, the
+// same on every request; the first command that names it creates it (0700)
+// outside the workspace and can write there.
+#[test]
+fn the_scratchpad_is_named_once_and_created_by_its_first_use() {
+    let (ws, data) = (Ws::new("scratch-on"), Ws::new("scratch-on-data"));
+    let run = run_scratch(
+        &ws,
+        &data,
+        "none",
+        &Fixed(Answer::Yes),
+        |dir| {
+            let d = dir.display();
+            json!({"turns": [
+                {"tool_calls": [{"name": "ls", "input": {}}]},
+                {"tool_calls": [{"name": "bash", "input": {"command": format!("printf hi > {d}/note.txt && cat {d}/note.txt")}}]},
+                {"text": "done"}
+            ]})
+        },
+        |_, _| {},
+    );
+    let note = format!("Scratchpad: {} is this session's scratch directory", run.dir.display());
+    assert_eq!(run.seen.len(), 3);
+    assert!(run.seen.iter().all(|(system, _)| system.matches(&note).count() == 1), "{:?}", run.seen[0].0);
+    assert!(run.seen.windows(2).all(|w| w[0].0 == w[1].0), "the system prompt stays byte-stable");
+    assert_eq!(std::fs::read_to_string(run.dir.join("note.txt")).unwrap(), "hi");
+    assert!(!run.dir.starts_with(&ws.0) && !ws.0.join("note.txt").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&run.dir).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    assert_eq!(run.session.scratchpad.as_deref(), Some(run.dir.as_path()));
+    assert!(tool_results(&run.events).iter().all(|(ok, _)| *ok));
+}
+
+// SPEC-0003 AC165, SPEC-0006 AC241 (GRAFT-0205): created lazily, so a run
+// that never names it leaves nothing behind; off (the default) or in an
+// ephemeral run, nothing is named or created, and an ephemeral run says why.
+#[test]
+fn the_scratchpad_is_lazy_and_off_by_default() {
+    let (ws, data) = (Ws::new("scratch-lazy"), Ws::new("scratch-lazy-data"));
+    let script =
+        |_: &std::path::Path| json!({"turns": [{"tool_calls": [{"name": "ls", "input": {}}]}, {"text": "ok"}]});
+    let run = run_scratch(&ws, &data, "none", &Fixed(Answer::Yes), script, |_, _| {});
+    assert!(run.seen[0].0.contains("Scratchpad:") && !run.dir.exists(), "named, not created");
+    assert!(AgentConfig::new("mock", ws.0.clone()).scratchpad.is_none());
+    let run = run_scratch(&ws, &data, "none", &Fixed(Answer::Yes), script, |c, _| c.scratchpad = None);
+    assert!(run.seen.iter().all(|(system, _)| !system.contains("Scratchpad:")));
+    assert!(run.session.scratchpad.is_none());
+    let run = run_scratch(&ws, &data, "none", &Fixed(Answer::Yes), script, |_, s| s.ephemeral = true);
+    assert!(run.seen.iter().all(|(system, _)| !system.contains("Scratchpad:")));
+    assert!(run.events.iter().any(
+        |e| matches!(e, Event::Warning { message } if message == "no scratchpad in this session: an ephemeral run writes nothing")
+    ));
+}
+
+// SPEC-0006 AC240 (GRAFT-0205): under the OS sandbox, commands may write the
+// scratchpad: it joins the sandbox's writable paths for the session.
+#[test]
+fn sandboxed_commands_may_write_the_scratchpad() {
+    let (ws, data) = (Ws::new("scratch-sandbox"), Ws::new("scratch-sandbox-data"));
+    let run = run_scratch(
+        &ws,
+        &data,
+        "workspace_write",
+        &Fixed(Answer::Yes),
+        |dir| {
+            json!({"turns": [
+                {"tool_calls": [{"name": "bash", "input": {"command": format!("printf hi > {}/a.txt", dir.display())}}]},
+                {"text": "done"}
+            ]})
+        },
+        |_, _| {},
+    );
+    let unavailable = run
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::ToolResult { error_kind: Some(k), .. } if k == "sandbox_unavailable"));
+    if unavailable {
+        return; // no OS sandbox on this machine: bash refuses every command
+    }
+    let results = tool_results(&run.events);
+    assert!(results[0].0, "{results:?}");
+    assert_eq!(std::fs::read_to_string(run.dir.join("a.txt")).unwrap(), "hi");
+}
+
+// SPEC-0006 AC241 (GRAFT-0205): a scratchpad replaced by a link (or open to
+// other users) is not used: a call that names it does not run.
+#[cfg(unix)]
+#[test]
+fn an_unsafe_scratchpad_is_refused() {
+    let (ws, data) = (Ws::new("scratch-link"), Ws::new("scratch-link-data"));
+    let target = data.0.join("elsewhere");
+    std::fs::create_dir_all(&target).unwrap();
+    let run = run_scratch(
+        &ws,
+        &data,
+        "none",
+        &Fixed(Answer::Yes),
+        |dir| {
+            std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, dir).unwrap();
+            json!({"turns": [
+                {"tool_calls": [{"name": "bash", "input": {"command": format!("printf x > {}/a.txt", dir.display())}}]},
+                {"text": "done"}
+            ]})
+        },
+        |_, _| {},
+    );
+    let results = tool_results(&run.events);
+    assert!(!results[0].0 && results[0].1.contains("Not executed: this call uses the scratchpad"), "{results:?}");
+    assert!(!target.join("a.txt").exists());
+}
+
+// SPEC-0003 AC166 (GRAFT-0205): after a compaction, the new first message
+// lists what the scratchpad holds (names and sizes, never contents).
+#[test]
+fn compaction_lists_the_scratchpad() {
+    let (ws, data) = (Ws::new("scratch-compact"), Ws::new("scratch-compact-data"));
+    let run = run_scratch(
+        &ws,
+        &data,
+        "none",
+        &Fixed(Answer::Yes),
+        |dir| {
+            std::fs::create_dir_all(dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            std::fs::write(dir.join("probe.py"), "print('secret body')\n").unwrap();
+            json!({"turns": [
+                {"tool_calls": [{"name": "ls", "input": {}}]},
+                {"text": "SUMMARY: listed the workspace"},
+                {"text": "all done"}
+            ]})
+        },
+        |c, _| c.context_window = Some(10),
+    );
+    assert_eq!(run.session.compactions, 1);
+    let first = run.session.messages[0].text();
+    assert!(
+        first.contains(&format!("[Your scratchpad {} still holds 1 file(s): probe.py (21 B).]", run.dir.display())),
+        "{first}"
+    );
+    assert!(!first.contains("secret body"));
+}
+
+// SPEC-0003 AC167 (GRAFT-0205): a writing subagent is told about its
+// parent's scratchpad (the same path); a read-only one, which has no shell,
+// is not.
+#[test]
+fn writing_subagents_share_the_scratchpad() {
+    let Some(ws) = git_ws("scratch-writer") else { return };
+    let data = Ws::new("scratch-writer-data");
+    let run = run_scratch(
+        &ws,
+        &data,
+        "workspace_write",
+        &Fixed(Answer::Yes),
+        |_| {
+            json!({"turns": [
+                {"tool_calls": [{"name": "task", "input": {"description": "w", "prompt": "write", "isolation": "worktree"}}]},
+                {"text": "REPORT: nothing to do"},
+                {"tool_calls": [{"name": "task", "input": {"description": "r", "prompt": "look"}}]},
+                {"text": "REPORT: looked"},
+                {"text": "done"}
+            ]})
+        },
+        |c, _| c.writing_subagents = true,
+    );
+    let note = format!("Scratchpad: {} is this session's", run.dir.display());
+    let child = |prompt: &str| run.seen.iter().find(|(_, first)| first.starts_with(prompt)).map(|(s, _)| s.clone());
+    // Without an OS sandbox writing subagents are refused (SPEC-0003 AC72).
+    let Some(writer) = child("write") else { return };
+    assert!(writer.contains(&note), "{writer}");
+    assert!(!child("look").expect("the read-only subagent ran").contains("Scratchpad:"));
+    assert!(run.seen[0].0.contains(&note));
+}

@@ -628,3 +628,22 @@ trips. Every step is an event on the protocol stream.
   no aliases.
 - **AC164** Without `argument_repair` (the default) nothing is repaired: the
   slips of AC162 and AC163 are malformed calls, re-asked as before (AC8).
+
+### Session scratchpad (GRAFT-0205, iteration 497; trial, off by default)
+
+- **AC165** With `scratchpad = true` (user config or a trusted workspace),
+  each top-level session that is not ephemeral gets a scratchpad directory
+  `<data dir>/scratchpad/<session id>-<8 hex digits of the workspace path>`,
+  outside the workspace. The system prompt names it once, with the same text
+  on every request of the session (cache-stable). It is created (`0700`) by
+  the first tool call that names its path, not before; a run that never
+  names it leaves nothing behind. Without the setting, or in an ephemeral run
+  (which warns `no scratchpad in this session: an ephemeral run writes
+  nothing`), nothing is named or created.
+- **AC166** After a compaction, the new first message lists what the
+  scratchpad still holds: `[Your scratchpad <dir> still holds N file(s):
+  <name> (<size>), …]`, at most 20 files (then `, and K more`), names and
+  sizes only, never contents; nothing when it is missing or empty.
+- **AC167** A writing subagent (`isolation: "worktree"`) is told about its
+  parent session's scratchpad, the same path; a read-only subagent, which
+  has no shell, is not.

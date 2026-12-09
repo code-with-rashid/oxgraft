@@ -109,6 +109,10 @@ pub struct FileConfig {
     /// for the session; only a person at the prompt can approve (GRAFT-0178,
     /// trial; default false). User config or trusted workspaces only.
     pub sandbox_expansion: Option<bool>,
+    /// Give each session a scratchpad directory outside the workspace, in the
+    /// user data dir, that sandboxed commands may write (GRAFT-0205, trial;
+    /// default false). User config or trusted workspaces only.
+    pub scratchpad: Option<bool>,
     /// Before the model finishes a turn that changed files, send it a short
     /// self-review checklist once (GRAFT-0179, trial; default false): `true`
     /// for the built-in list, or the path of a checklist file (at most 4 KiB).
@@ -217,6 +221,8 @@ pub struct Config {
     pub writing_subagents: bool,
     /// GRAFT-0178: offer a one-command sandbox expansion on a denial.
     pub sandbox_expansion: bool,
+    /// GRAFT-0205: a per-session scratchpad outside the workspace.
+    pub scratchpad: bool,
     /// GRAFT-0179: the pre-finish checklist, loaded (`None`: off).
     pub finish_checklist: Option<oxgraft_core::finish_checklist::Checklist>,
     /// Where a checklist file came from, for `oxgraft config`.
@@ -316,6 +322,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         sandbox_network: Vec::new(),
         writing_subagents: false,
         sandbox_expansion: false,
+        scratchpad: false,
         finish_checklist: None,
         finish_checklist_file: None,
         wrap_up_on_limit: false,
@@ -506,6 +513,14 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                 ws_path.display()
             ));
             c.finish_checklist = Some(ChecklistSetting::On(true));
+        }
+        // GRAFT-0205: the scratchpad adds a writable path outside the
+        // workspace to the sandbox, so it is the user's choice too.
+        if !is_trusted && c.scratchpad.take().is_some() {
+            cfg.warnings.push(format!(
+                "ignoring `scratchpad` in {}: workspace not trusted (set it in the user config)",
+                ws_path.display()
+            ));
         }
         // GRAFT-0178: offering to widen the sandbox is the user's choice.
         if !is_trusted && c.sandbox_expansion.take().is_some() {
@@ -717,6 +732,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.writing_subagents {
             cfg.writing_subagents = v;
+            used = true;
+        }
+        if let Some(v) = layer.scratchpad {
+            cfg.scratchpad = v;
             used = true;
         }
         if let Some(v) = layer.sandbox_expansion {
@@ -991,6 +1010,28 @@ mod tests {
         let cfg = resolve(&ws, &flags).unwrap();
         assert!(!cfg.trusted && !cfg.sandbox_expansion);
         assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `sandbox_expansion`")), "{:?}", cfg.warnings);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC243 (GRAFT-0205): off by default, and an untrusted workspace
+    // can't turn the scratchpad on.
+    #[test]
+    fn untrusted_workspaces_cannot_turn_on_the_scratchpad() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-scratch-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        assert!(!resolve(&ws, &flags).unwrap().scratchpad);
+        std::fs::write(ws.join(".oxgraft/config.toml"), "scratchpad = true\n").unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(!cfg.trusted && !cfg.scratchpad);
+        assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `scratchpad`")), "{:?}", cfg.warnings);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

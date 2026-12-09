@@ -1260,3 +1260,23 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   default `*.env` rule exactly as with `path` and `command`. A repair never
   changes a string argument, so which file or command a call targets changes
   only through an alias rename.
+- **AC240** (GRAFT-0205, iteration 497) Under an OS sandbox, the session's
+  scratchpad (SPEC-0003 AC165) is added to the writable paths of the
+  session's tool calls through the same wrapper as a sandbox expansion
+  (GRAFT-0178), so sandboxed commands may write there; nothing else outside
+  the workspace becomes writable, and no approval rule changes (file tools
+  still reach only the workspace).
+- **AC241** (GRAFT-0205) Fail closed: the scratchpad is not offered, with a
+  warning `no scratchpad in this session: <why>`, when its directory is not
+  an absolute path, it and the workspace overlap, its path goes through a
+  protected name (`.git`, `.oxgraft`, …), or the session id can't name a
+  directory; commands then run confined exactly as without it. A scratchpad
+  that is replaced by a link or a file, or is open to other users, is not
+  made writable, and a call that names it is not run (`Not executed: this
+  call uses the scratchpad, which is not safe to use (<why>)`).
+- **AC242** (GRAFT-0205) A scratchpad is removed with its session
+  (`oxgraft sessions prune`), and when a session plans its scratchpad, others
+  not modified for 30 days are removed; only directories (never links) whose
+  name has a scratchpad's shape are swept.
+- **AC243** (GRAFT-0205) An untrusted workspace's `scratchpad = true` is
+  ignored with a warning; it is off by default.

@@ -1086,6 +1086,13 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.parallel_reads = cfg.parallel_reads;
     config.report_changed_files = cfg.report_changed_files;
     config.argument_repair = cfg.argument_repair;
+    if cfg.scratchpad {
+        match oxgraft_core::scratchpad::Settings::for_current_user() {
+            Some(settings) => config.scratchpad = Some(settings),
+            // Fail closed: nowhere outside the workspace to put it.
+            None => eprintln!("oxgraft: warning: scratchpad is off: no user data directory (set OXGRAFT_DATA_DIR)"),
+        }
+    }
     config.writing_subagents = cfg.writing_subagents;
     if cfg.sandbox_expansion {
         let user_config_dir = config::user_config_path().and_then(|p| p.parent().map(Path::to_path_buf));
@@ -1658,6 +1665,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "grep_symbols", cfg.grep_symbols),
         format!("{:<20} {}", "writing_subagents", cfg.writing_subagents),
         format!("{:<20} {}", "sandbox_expansion", cfg.sandbox_expansion),
+        format!("{:<20} {}", "scratchpad", cfg.scratchpad),
         format!(
             "{:<20} {}",
             "finish_checklist",
