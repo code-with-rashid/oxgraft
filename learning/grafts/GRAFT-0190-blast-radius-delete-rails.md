@@ -638,3 +638,14 @@ expansion), as a relative path names workspace files, not a system
 program (SPEC-0006 AC230). Tests:
 `globs_and_expansions_where_a_runner_expects_its_program_are_judged`,
 `everyday_commands_stay_allowed_after_the_coarse_rules`.
+
+## Review fix (iteration 476)
+
+468 took `[$(` anywhere as a substitution in an array subscript, so
+everyday log lines (`echo "[$(date +%T)] building" && cargo build`, `log()
+{ echo "[$(date)] $*"; }`) asked, and `${arr[$((i+1))]}` did too, as `$((`
+read as a substitution. A `[` now needs a name character before it, or
+arithmetic (`((`) on the line, and `$((` whose first `)` starts `))` is
+arithmetic; `$((rm -r ~) )`, a substitution to bash, still counts. The scan
+stays one pass from the right (SPEC-0006 AC231). Test:
+`substitutions_in_array_subscripts_are_rails`.

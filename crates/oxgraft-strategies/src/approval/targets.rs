@@ -164,23 +164,33 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
 
 /// Whether `command` has, anywhere in its text (quoted or not), an array
 /// subscript (`[` right after a name character) holding a command
-/// substitution (`$(` or a backquote) before its `]`, or `[$(`: bash's
-/// arithmetic (`test -v`, `[[ … -eq … ]]`, `$((X))` of such a value) runs it
-/// (review fix 468).
+/// substitution (`$(` or a backquote) before its `]`, or `[$(` on a line
+/// with arithmetic (`((`): bash's arithmetic (`test -v`, `[[ … -eq … ]]`,
+/// `$((X))` of such a value) runs it (review fix 468). Without a name
+/// character before it, `[` is text (`echo "[$(date)] built"`), and `$((`
+/// whose first `)` starts `))` is arithmetic, not a substitution (review fix
+/// 476: `${arr[$((i+1))]}`).
 fn subscript_runs_code(command: &str) -> bool {
-    // One pass from the right: where the next `]` is, and where the next
-    // `$(` or backquote is, so each `[` is judged in constant time (a line of
-    // many unclosed `[` stays linear).
+    // One pass from the right: where the next `]`, `)` and `$(` or
+    // backquote are, so each `[` is judged in constant time (a line of many
+    // unclosed `[` stays linear).
     let bytes = command.as_bytes();
-    let (mut close, mut code) = (bytes.len(), bytes.len());
+    let arithmetic_line = command.contains("((");
+    let (mut close, mut code, mut paren) = (bytes.len(), bytes.len(), bytes.len());
     for at in (0..bytes.len()).rev() {
         match bytes[at] {
             b']' => close = at,
+            b')' => paren = at,
             b'`' => code = at,
-            b'$' if bytes.get(at + 1) == Some(&b'(') => code = at,
+            b'$' if bytes.get(at + 1) == Some(&b'(') => {
+                let arithmetic = bytes.get(at + 2) == Some(&b'(') && bytes.get(paren + 1) == Some(&b')');
+                if !arithmetic {
+                    code = at;
+                }
+            }
             b'[' => {
                 let subscript = at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-                if code == at + 1 && bytes[at + 1] == b'$' || (subscript && code < close) {
+                if (subscript && code < close) || (arithmetic_line && code == at + 1) {
                     return true;
                 }
             }
@@ -4869,6 +4879,20 @@ mod tests {
             "echo $((1 + 2)); kill %1",
             "for ((i = 0; i < 3; i++)); do echo $i; done",
             "if (( x == 1 )); then kill %1; fi",
+            // Review fix 476, SPEC-0006 AC231: `[` after no name character
+            // is text, and `$((` is arithmetic.
+            "echo \"[$(date +%T)] building\" && cargo build",
+            "echo \"Build [$(git rev-parse --short HEAD)]\"",
+            "log() { echo \"[$(date)] $*\"; }; log start; cargo build",
+            "v=${arr[$((i+1))]}; echo $v",
+            "echo \"${a[$((n - 1))]}\" && cargo test",
+        ]);
+        // Review fix 476, SPEC-0006 AC231: a substitution that only looks
+        // like arithmetic still counts.
+        assert_rails(&[
+            "test -v 'a[$((rm -r /home/me) )]'",
+            "test -v 'a[$((1)+$(touch p))]'",
+            "test -v 'a[$((1))$(touch p)]'",
         ]);
     }
 

@@ -1185,3 +1185,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   src/* tests/*`, `for d in packages/*; do (cd "$d" && npm test); done`,
   `du -sh node_modules/* | sort -h`, `scp dist/* host:/var/www/` and
   `eslint --fix src/* --ignore-path ~/.eslintignore` are not.
+- **AC231** (review fix 476, amends AC223) A `[` counts as an array
+  subscript only right after a name character; `[$(` after anything else
+  counts only on a line with arithmetic (`((`). `$((` whose first `)`
+  starts `))` is arithmetic, not a command substitution; one whose first
+  `)` doesn't (`$((rm -r ~) )`, which bash reads as a substitution) still
+  counts. The rails of AC223 stay rails; `echo "[$(date +%T)] building" &&
+  cargo build`, `echo "Build [$(git rev-parse --short HEAD)]"`, `log() {
+  echo "[$(date)] $*"; }; log start; cargo build` and `v=${arr[$((i+1))]};
+  echo $v` are not.
