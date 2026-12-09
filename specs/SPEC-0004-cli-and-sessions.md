@@ -307,3 +307,9 @@ otherwise an error explaining how to choose one.
   session file that was skipped (AC57) and saved after it: that is an error
   naming the skipped file and saying to pass an id. Skipped files older than
   the chosen session are still only warnings.
+- **AC59** (review fix, iteration 599; amends AC58) A rename counts as a
+  change to both its source and its destination (no rename detection in
+  the checkpoint diffs, nor in the file list `commit` sends the model). An
+  agent's rename, plain or with an edit, is undone by `--only-agent`: the
+  source comes back and the destination is removed. A rename by the user of
+  a path the agent changed (or created by its own rename) is a conflict.

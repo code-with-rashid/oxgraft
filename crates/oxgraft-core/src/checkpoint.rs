@@ -399,9 +399,15 @@ impl Checkpoints {
         Ok(())
     }
 
-    /// Paths changed between two checkpoints, relative to the workspace.
+    /// Paths changed between two checkpoints, relative to the workspace. A
+    /// rename lists both its source and its destination (`--no-renames`):
+    /// with rename detection git names only the destination, so an
+    /// agent-only restore would never bring the source back and a user's
+    /// rename of an agent-edited file would not show as a conflict (review
+    /// fix, SPEC-0004 AC59).
     pub fn changed_files(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
-        let out = self.git(&["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", from, to])?;
+        let out =
+            self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", from, to])?;
         Ok(out.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
     }
 
@@ -892,6 +898,68 @@ mod tests {
         );
         assert_eq!(got, ("original\n".to_string(), false, true));
         assert!(err.contains("nothing was restored") && old_records.len() == 1, "{err}");
+    }
+
+    // SPEC-0004 AC59 (review fix R6): a rename by the agent, plain or with an
+    // edit, is undone: the source comes back and the destination is removed.
+    #[test]
+    fn agent_only_restore_undoes_an_agent_rename() {
+        if !git_available() {
+            return;
+        }
+        for edited in [false, true] {
+            let (ws, git_dir) = (fresh("r6"), fresh("r6-git"));
+            let text = "the user's precious content\nline 2\nline 3\nline 4\nline 5\n";
+            std::fs::write(ws.join("a.txt"), text).unwrap();
+            let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+            let mut records = Vec::new();
+            record(&cp, &mut records, "start");
+            std::fs::rename(ws.join("a.txt"), ws.join("b.txt")).unwrap(); // agent: mv a.txt b.txt
+            if edited {
+                std::fs::write(ws.join("b.txt"), format!("{text}line 6\n")).unwrap();
+            }
+            record(&cp, &mut records, "turn 1");
+            let done = cp.restore_agent_changes(&mut records, 0, false);
+            let got = (std::fs::read_to_string(ws.join("a.txt")).ok(), ws.join("b.txt").exists());
+            let _ = std::fs::remove_dir_all(&ws);
+            let _ = std::fs::remove_dir_all(&git_dir);
+            let done = done.unwrap();
+            assert_eq!((done.restored, done.removed), (vec!["a.txt".to_string()], vec!["b.txt".to_string()]));
+            assert_eq!(got, (Some(text.to_string()), false), "edited: {edited}");
+        }
+    }
+
+    // SPEC-0004 AC59 (review fix R6b): a rename by the user of a file the
+    // agent changed, or of one the agent itself renamed, is a conflict.
+    #[test]
+    fn a_user_rename_of_an_agent_file_is_a_conflict() {
+        if !git_available() {
+            return;
+        }
+        for agent_renamed in [false, true] {
+            let (ws, git_dir) = (fresh("r6b"), fresh("r6b-git"));
+            std::fs::write(ws.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+            let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+            let mut records = Vec::new();
+            record(&cp, &mut records, "start");
+            let agent_file = if agent_renamed {
+                std::fs::rename(ws.join("a.txt"), ws.join("b.txt")).unwrap();
+                "b.txt"
+            } else {
+                std::fs::write(ws.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+                "a.txt"
+            };
+            record(&cp, &mut records, "turn 1");
+            std::fs::rename(ws.join(agent_file), ws.join("c.txt")).unwrap(); // the user, between runs
+            record(&cp, &mut records, "start");
+            let done = cp.restore_agent_changes(&mut records, 0, false);
+            let back = (ws.join("a.txt").exists(), ws.join("c.txt").exists());
+            let _ = std::fs::remove_dir_all(&ws);
+            let _ = std::fs::remove_dir_all(&git_dir);
+            let err = done.unwrap_err();
+            assert!(err.contains(agent_file) && err.contains("--force"), "{err}");
+            assert_eq!(back, (false, true), "refused: nothing changed (agent renamed: {agent_renamed})");
+        }
     }
 
     // SPEC-0006 AC299, SPEC-0004 AC58 (GRAFT-0209, GRAFT-0208): only turn and

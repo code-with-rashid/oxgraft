@@ -125,3 +125,14 @@ SPEC-0004 AC58. Tests: `checkpoint::tests::agent_only_restore_keeps_the_users_ch
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 599)
+
+The checkpoint diffs used git's rename detection, so a rename listed only its
+destination: `--only-agent` removed an agent-renamed file without bringing the
+source back (both were gone), and a user's rename of an agent-edited file was
+not a conflict, so the restore resurrected the file the user had moved.
+`changed_files` now passes `--no-renames` (and so does the file list `commit`
+sends the model), so a rename is a change to both paths (SPEC-0004 AC59).
+Tests: `checkpoint::tests::agent_only_restore_undoes_an_agent_rename`,
+`a_user_rename_of_an_agent_file_is_a_conflict`.
