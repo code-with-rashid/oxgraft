@@ -42,9 +42,10 @@ const RACY: std::time::Duration = std::time::Duration::from_secs(2);
 /// The stat data a nested repository's file is matched on, like the stat
 /// data in git's index (SPEC-0004 AC65): size, mtime and mode everywhere;
 /// on Unix also ctime (which a write moves even when the mtime is put
-/// back), inode and device. On other platforms only size, mtime and the
-/// read-only flag: a same-size edit whose mtime is put back is missed there,
-/// as it is by git.
+/// back), inode and device. On other platforms size, mtime, creation time
+/// and the read-only flag: a same-size edit in place whose mtime is put back
+/// (as Windows `copy` over an existing file does) is missed there, as it is
+/// by git.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stat {
     size: u64,
@@ -74,8 +75,11 @@ impl Stat {
         }
         #[cfg(not(unix))]
         {
+            // The creation time stands in for the ctime: it usually moves
+            // when a new file replaces the old one (SPEC-0004 AC70).
+            let created = meta.created().ok().and_then(nanos).unwrap_or(0);
             let mode = u32::from(meta.permissions().readonly());
-            Some(Self { size: meta.len(), mtime, ctime: 0, ino: 0, dev: 0, mode })
+            Some(Self { size: meta.len(), mtime, ctime: created, ino: 0, dev: 0, mode })
         }
     }
 
@@ -100,6 +104,10 @@ impl Stat {
         Some((path.to_string(), (stat, blob.to_string())))
     }
 }
+
+/// The most bytes of one ignore rule file read for the stat cache's rule
+/// fingerprint (SPEC-0004 AC67); a larger one makes the fingerprint unknown.
+const RULE_FILE_CAP: u64 = 1024 * 1024;
 
 /// The rule files git opens in each workspace directory it walks.
 const RULE_FILES: [&str; 2] = [".gitignore", ".gitattributes"];
@@ -306,6 +314,29 @@ impl Checkpoints {
     /// Run git with `input` (if any) on its stdin and, if given, `index` as
     /// the index file in place of the checkpoint repo's own.
     fn git_in(&self, args: &[&str], input: Option<&[u8]>, index: Option<&Path>) -> Result<String, String> {
+        let out = self.run_git(args, input, index)?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+        }
+    }
+
+    /// Run git as [`Self::git_in`] does, returning its output whatever its
+    /// exit status (an error only when it could not run or timed out).
+    fn run_git(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        index: Option<&Path>,
+    ) -> Result<std::process::Output, String> {
+        #[cfg(test)]
+        {
+            tests::GIT_CALLS.with(|c| c.set(c.get() + 1));
+            if tests::FAIL_GIT.with(std::cell::Cell::get).is_some_and(|f| args.contains(&f)) {
+                return Err(format!("git {} failed: injected by a test", args.join(" ")));
+            }
+        }
         let hooks = self.git_dir.join("oxgraft-no-hooks");
         // The shared hardening (GRAFT-0125), with hooks pointed at our own empty dir.
         let mut cmd = Command::new("git");
@@ -335,22 +366,15 @@ impl Checkpoints {
         // Bounded (review fix, SPEC-0004 AC57): git opens the workspace's
         // `.gitignore` and `.gitattributes` files, and one that is a named pipe
         // (a tarball can carry one) would block it, and the session, for good.
-        let timeout = if matches!(args.first(), Some(&"ls-files" | &"check-ignore")) { LIST_TIMEOUT } else { TIMEOUT };
-        let out = match crate::git::output_with_input(&mut cmd, input, timeout) {
-            Ok(out) => out,
-            Err(crate::git::RunError::Spawn(e)) => return Err(format!("git is not available: {e}")),
-            Err(crate::git::RunError::TimedOut) => {
-                return Err(format!(
-                    "git {} took longer than {} s (is a .gitignore or .gitattributes file a pipe?)",
-                    args.first().unwrap_or(&""),
-                    timeout.as_secs()
-                ));
-            }
-        };
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+        let command = args.first().copied().unwrap_or("");
+        let timeout = if matches!(command, "ls-files" | "check-ignore") { LIST_TIMEOUT } else { TIMEOUT };
+        match crate::git::output_with_input(&mut cmd, input, timeout) {
+            Ok(out) => Ok(out),
+            Err(crate::git::RunError::Spawn(e)) => Err(format!("git is not available: {e}")),
+            Err(crate::git::RunError::TimedOut) => Err(format!(
+                "git {command} took longer than {} s (is a .gitignore or .gitattributes file a pipe?)",
+                timeout.as_secs()
+            )),
         }
     }
 
@@ -459,21 +483,18 @@ impl Checkpoints {
     ) -> Result<AgentRestore, String> {
         let target = records.get(number).ok_or_else(|| format!("no checkpoint {number}"))?.commit.clone();
         let (in_target, mut gitlinks) = self.restorable(&target)?;
-        // Checkpoints saved before iteration 567 hold a nested repository
-        // with commits only as a commit id: what changed inside it can't be
-        // told or put back, so it is a conflict (review fix, SPEC-0004 AC64).
-        let mut seen = std::collections::HashSet::from([target.clone()]);
-        for record in &records[number + 1..] {
-            if seen.insert(record.commit.clone()) {
-                gitlinks.extend(self.restorable(&record.commit)?.1);
-            }
-        }
-        gitlinks.sort();
-        gitlinks.dedup();
-        let safety = self.snapshot("before restore")?;
         let (mut agent, mut others) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for i in number + 1..records.len() {
-            let changed = self.changed_files(&records[i - 1].commit, &records[i].commit)?;
+            let changes = self.changes(&records[i - 1].commit, &records[i].commit)?;
+            // Checkpoints saved before iteration 567 hold a nested repository
+            // with commits only as a commit id: what changed inside it can't
+            // be told or put back, so it is a conflict (review fix, SPEC-0004
+            // AC64). One in a later checkpoint is either in the target or
+            // added by the diff from the checkpoint before it, so the diffs
+            // read here find them all without listing each later tree
+            // (review fix, SPEC-0004 AC69).
+            gitlinks.extend(changes.iter().filter(|(_, link)| *link).map(|(p, _)| p.clone()));
+            let changed = changes.into_iter().map(|(p, _)| p);
             if !is_agent_label(&records[i].label) {
                 others.extend(changed);
                 continue;
@@ -493,6 +514,9 @@ impl Checkpoints {
                 agent.insert(path);
             }
         }
+        gitlinks.sort();
+        gitlinks.dedup();
+        let safety = self.snapshot("before restore")?;
         let last = &records.last().ok_or("no checkpoints")?.commit;
         others.extend(self.changed_files(last, &safety)?);
         agent.retain(|p| !gitlinks.iter().any(|link| under(p, link)));
@@ -588,6 +612,28 @@ impl Checkpoints {
         Ok(out.split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect())
     }
 
+    /// Like [`Self::changed_files`], with whether `to` holds each path as a
+    /// gitlink (a nested repository saved only as a commit id).
+    fn changes(&self, from: &str, to: &str) -> Result<Vec<(String, bool)>, String> {
+        // `--ignore-submodules=none` beats the hardening's
+        // `diff.ignoreSubmodules=all`, which would hide gitlinks; between two
+        // commits it only compares their ids.
+        let args =
+            ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--raw", "-z"];
+        let out = self.git(&[&args[..], &[from, to]].concat())?;
+        // `:<old mode> <new mode> <old id> <new id> <status>\0<path>\0` per path.
+        let mut fields = out.split('\0');
+        let mut changes = Vec::new();
+        while let Some(meta) = fields.next() {
+            if meta.is_empty() {
+                continue;
+            }
+            let path = fields.next().ok_or_else(|| format!("git diff --raw: no path after `{meta}`"))?;
+            changes.push((path.to_string(), meta.split(' ').nth(1) == Some("160000")));
+        }
+        Ok(changes)
+    }
+
     /// The patch between two checkpoints (GRAFT-0088).
     pub fn diff_patch(&self, from: &str, to: &str) -> Result<String, String> {
         self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", from, to])
@@ -665,27 +711,45 @@ impl Checkpoints {
     /// directories above it and `found` below it, the checkpoint repo's
     /// `info/exclude` and git's default global excludes file). Contents, not
     /// stat data: rule files are small, and a just-written one is then never
-    /// racily clean. `None` when one can't be read (or is not a regular file).
-    fn rules_fingerprint(&self, repo: &str, mut found: Vec<PathBuf>) -> Option<String> {
+    /// racily clean. `None` when one can't be read, is not a regular file or
+    /// is over [`RULE_FILE_CAP`] (read no further: fail closed, every file is
+    /// then checked). A symlinked rule file in the workspace is fingerprinted
+    /// as a link, never followed: git does not read it either, and following
+    /// it could read a huge or endless file (review fix, SPEC-0004 AC67).
+    fn rules_fingerprint(&self, repo: &str, found: Vec<PathBuf>) -> Option<String> {
+        // (path, in the work tree): git follows a symlinked `info/exclude` or
+        // global excludes file, but not a `.gitignore` in the work tree.
+        let mut found: Vec<(PathBuf, bool)> = found.into_iter().map(|f| (f, true)).collect();
         let mut dir = self.workspace.clone();
-        found.push(dir.join(".gitignore"));
+        found.push((dir.join(".gitignore"), true));
         let mut parts: Vec<&str> = repo.split('/').collect();
         parts.pop();
         for part in parts {
             dir.push(part);
-            found.push(dir.join(".gitignore"));
+            found.push((dir.join(".gitignore"), true));
         }
-        found.push(self.git_dir.join("info/exclude"));
+        found.push((self.git_dir.join("info/exclude"), false));
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        found.extend(var("XDG_CONFIG_HOME").map(|d| d.join("git/ignore")));
-        found.extend(var("HOME").map(|d| d.join(".config/git/ignore")));
+        found.extend(var("XDG_CONFIG_HOME").map(|d| (d.join("git/ignore"), false)));
+        found.extend(var("HOME").map(|d| (d.join(".config/git/ignore"), false)));
         found.sort();
         let mut bytes = Vec::new();
-        for file in &found {
+        for (file, in_tree) in &found {
+            let in_tree = *in_tree;
             bytes.extend_from_slice(file.to_string_lossy().as_bytes());
-            match std::fs::metadata(file) {
+            let meta = if in_tree { std::fs::symlink_metadata(file) } else { std::fs::metadata(file) };
+            match meta {
+                Ok(meta) if in_tree && meta.file_type().is_symlink() => bytes.extend_from_slice(b"\0link\0"),
                 Ok(meta) if meta.is_file() => {
-                    let content = std::fs::read(file).ok()?;
+                    // Capped: a "regular" file such as `/proc/self/pagemap`
+                    // reports size 0 and never ends.
+                    let mut content = Vec::new();
+                    let opened = std::fs::File::open(file).ok()?;
+                    std::io::Read::read_to_end(&mut std::io::Read::take(opened, RULE_FILE_CAP + 1), &mut content)
+                        .ok()?;
+                    if content.len() as u64 > RULE_FILE_CAP {
+                        return None;
+                    }
                     bytes.extend_from_slice(format!("\0{}\0", content.len()).as_bytes());
                     bytes.extend_from_slice(&content);
                 }
@@ -721,10 +785,12 @@ impl Checkpoints {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
                 let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
-                // Names git can't take through --stdin-paths (newlines) or that
-                // aren't UTF-8 are left out; so are links and special files.
+                // Names git can't take through --stdin-paths (a newline ends
+                // the line, a carriage return before it is dropped) or that
+                // aren't UTF-8 are left out, consistently on every snapshot
+                // (SPEC-0004 AC68); so are links and special files.
                 let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
-                if name == ".git" || name.contains('\n') {
+                if name == ".git" || name.contains(['\n', '\r']) {
                     continue;
                 }
                 let child = format!("{rel}/{name}");
@@ -743,20 +809,37 @@ impl Checkpoints {
         let cache_file = self.stat_cache(repo);
         let text = std::fs::read_to_string(&cache_file).unwrap_or_default();
         let (first, rest) = text.split_once('\n').unwrap_or_default();
-        let cache: std::collections::HashMap<String, (Stat, String)> = rest.lines().filter_map(Stat::parse).collect();
-        let rules = self.rules_fingerprint(repo, rule_files);
+        // Split on `\n` only: `lines()` would also drop a `\r` (AC68).
+        let cache: std::collections::HashMap<String, (Stat, String)> =
+            rest.split('\n').filter_map(Stat::parse).collect();
+        let mut rules = self.rules_fingerprint(repo, rule_files);
         // A path in the cache was not ignored when it was cached; under the
         // same rule files it still isn't, so only the others are checked.
         let rules_unchanged = rules.as_deref().is_some_and(|r| first.strip_prefix("rules ") == Some(r));
         let check: Vec<&str> =
             files.iter().map(|(p, ..)| p.as_str()).filter(|p| !rules_unchanged || !cache.contains_key(*p)).collect();
         if !check.is_empty() {
-            let list: Vec<u8> = check.iter().flat_map(|p| p.bytes().chain([0])).collect();
-            // `check-ignore` exits 1 when nothing is ignored.
-            let ignored =
-                self.git_with_input(&["check-ignore", "--no-index", "-z", "--stdin"], Some(&list)).unwrap_or_default();
-            let ignored: std::collections::HashSet<&str> = ignored.split('\0').collect();
-            files.retain(|(p, ..)| !ignored.contains(p.as_str()));
+            // With `-z` the paths are taken as they are (no C-unquoting), and
+            // `./` first stops a name like `:(top)lib` being read as pathspec
+            // magic (which `check-ignore` refuses, so nothing was ignored;
+            // it refuses `--literal-pathspecs` too); git echoes each path as
+            // given (SPEC-0004 AC66).
+            let list: Vec<u8> =
+                check.iter().flat_map(|p| b"./".iter().chain(p.as_bytes()).chain(&[0])).copied().collect();
+            let out = self.run_git(&["check-ignore", "--no-index", "-z", "--stdin"], Some(&list), None);
+            // `check-ignore` exits 0 when some path is ignored, 1 when none is.
+            match out {
+                Ok(out) if matches!(out.status.code(), Some(0 | 1)) => {
+                    let ignored = String::from_utf8_lossy(&out.stdout);
+                    let ignored: std::collections::HashSet<&str> =
+                        ignored.split('\0').filter_map(|p| p.strip_prefix("./")).collect();
+                    files.retain(|(p, ..)| !ignored.contains(p.as_str()));
+                }
+                // The files are captured this time, but the cache must not
+                // vouch for them: with no rule fingerprint the next snapshot
+                // checks every file again (review fix, SPEC-0004 AC70).
+                _ => rules = None,
+            }
         }
         let mut info = Vec::new();
         let literal = format!(":(literal){repo}");
@@ -787,7 +870,11 @@ impl Checkpoints {
             .collect();
         let todo: Vec<usize> = (0..files.len()).filter(|&i| blobs[i].is_none()).collect();
         if !todo.is_empty() {
-            let paths: Vec<u8> = todo.iter().flat_map(|&i| files[i].0.bytes().chain(*b"\n")).collect();
+            // `./` first: git C-unquotes a `--stdin-paths` line that starts
+            // with `"`, which could name any file outside the workspace
+            // (review fix, SPEC-0004 AC66); it never unquotes this one.
+            let paths: Vec<u8> =
+                todo.iter().flat_map(|&i| b"./".iter().chain(files[i].0.as_bytes()).chain(b"\n")).copied().collect();
             let hashes = self.git_with_input(&["hash-object", "-w", "--no-filters", "--stdin-paths"], Some(&paths))?;
             let hashes: Vec<&str> = hashes.lines().collect();
             if hashes.len() != todo.len() {
@@ -843,6 +930,13 @@ fn same(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::session::Touched;
+
+    thread_local! {
+        /// git commands run on this thread.
+        pub(super) static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// A git argument (say a subcommand) whose commands fail on this thread.
+        pub(super) static FAIL_GIT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    }
 
     fn git_available() -> bool {
         Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success())
@@ -1594,5 +1688,234 @@ mod tests {
         assert_eq!(plain_path(Path::new(r"\\?\C:\x\y")), PathBuf::from(r"C:\x\y"));
         assert_eq!(plain_path(Path::new(r"\\?\UNC\srv\x")), PathBuf::from(r"\\?\UNC\srv\x"));
         assert_eq!(plain_path(Path::new("/tmp/x")), PathBuf::from("/tmp/x"));
+    }
+
+    /// The paths in the last checkpoint, in order.
+    fn head_paths(cp: &Checkpoints) -> Vec<String> {
+        let out = cp.git(&["ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD"]).unwrap();
+        out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect()
+    }
+
+    /// A nested repository at `rel` in `ws` (a `.git` file is enough).
+    fn nested_at(ws: &Path, rel: &str) -> PathBuf {
+        let dir = ws.join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".git"), "gitdir: nowhere\n").unwrap();
+        dir
+    }
+
+    fn set_old(path: &Path) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+    }
+
+    // SPEC-0004 AC66 (review fix, iteration 630): a nested-repo path that
+    // git would C-unquote (`"\057tmp\057...`) is hashed as the workspace
+    // file it names, never as a file outside the workspace, and a restore
+    // never writes outside content into the workspace.
+    #[cfg(unix)]
+    #[test]
+    fn quoted_nested_paths_never_read_outside_the_workspace() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir, outside) = (fresh("quoted"), fresh("quoted-git"), fresh("quoted-outside"));
+        std::fs::write(outside.join("s.txt"), "TOP SECRET outside the workspace\n").unwrap();
+        let dir = format!("\"{}", outside.to_str().unwrap().replace('/', "\\057"));
+        let lib = nested_at(&ws, &dir);
+        std::fs::write(lib.join("s.txt\""), "harmless\n").unwrap();
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let first = cp.snapshot("t0");
+        let blob = cp.git(&["cat-file", "blob", &format!("HEAD:{dir}/s.txt\"")]);
+        std::fs::write(lib.join("s.txt\""), "changed\n").unwrap();
+        let restored = first.as_ref().map(|c| cp.restore(c));
+        let after = std::fs::read_to_string(lib.join("s.txt\""));
+        for d in [&ws, &git_dir, &outside] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        assert!(first.is_ok(), "{first:?}");
+        assert_eq!(blob.as_deref(), Ok("harmless"), "the checkpoint holds the workspace file");
+        assert!(restored.is_ok_and(|r| r.is_ok()));
+        assert_eq!(after.unwrap(), "harmless\n");
+    }
+
+    // SPEC-0004 AC66 (review fix, iteration 630): a nested repository whose
+    // name looks like pathspec magic (`:lib`) is matched against its ignore
+    // rules literally, so an ignored file inside it stays out.
+    #[cfg(unix)]
+    #[test]
+    fn nested_repo_names_are_not_pathspec_magic() {
+        if !git_available() {
+            return;
+        }
+        for name in [":lib", ":(top)lib", ":!lib", "*lib"] {
+            let (ws, git_dir) = (fresh("magic"), fresh("magic-git"));
+            let lib = nested_at(&ws, name);
+            std::fs::write(lib.join(".gitignore"), "/secret\n").unwrap();
+            std::fs::write(lib.join("secret"), "ignored\n").unwrap();
+            std::fs::write(lib.join("kept"), "kept\n").unwrap();
+            let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+            let got = cp.snapshot("t0").map(|_| head_paths(&cp));
+            let _ = std::fs::remove_dir_all(&ws);
+            let _ = std::fs::remove_dir_all(&git_dir);
+            assert_eq!(got.unwrap(), [format!("{name}/.gitignore"), format!("{name}/kept")], "{name}");
+        }
+    }
+
+    // SPEC-0004 AC67 (review fix, iteration 630): a symlinked `.gitignore`
+    // in the workspace (which git does not follow) is never read for the
+    // rule fingerprint; a rule file over the size cap is not read whole and
+    // makes the fingerprint unknown (fail closed: every file is checked).
+    #[test]
+    fn rule_fingerprint_does_not_follow_links_or_read_huge_files() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir) = (fresh("rulecap"), fresh("rulecap-git"));
+        nested_at(&ws, "vendor/lib");
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let cap = 1024 * 1024;
+        let small = cp.rules_fingerprint("vendor/lib", Vec::new());
+        let huge = std::fs::File::create(ws.join(".gitignore")).unwrap();
+        huge.set_len(cap + 1).unwrap();
+        drop(huge);
+        let big = cp.rules_fingerprint("vendor/lib", Vec::new());
+        let at_cap = std::fs::File::options().write(true).open(ws.join(".gitignore")).unwrap();
+        at_cap.set_len(cap).unwrap();
+        drop(at_cap);
+        let capped = cp.rules_fingerprint("vendor/lib", Vec::new());
+        #[cfg(unix)]
+        let linked = {
+            let target = git_dir.join("elsewhere");
+            std::fs::write(&target, "one\n").unwrap();
+            std::fs::remove_file(ws.join(".gitignore")).unwrap();
+            std::os::unix::fs::symlink(&target, ws.join(".gitignore")).unwrap();
+            let a = cp.rules_fingerprint("vendor/lib", Vec::new());
+            // Changing (or growing) the target changes nothing: it is never read.
+            std::fs::File::options().write(true).open(&target).unwrap().set_len(64 << 20).unwrap();
+            let b = cp.rules_fingerprint("vendor/lib", Vec::new());
+            (a, b)
+        };
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert!(small.is_some());
+        assert_eq!(big, None, "a rule file over the cap is not trusted");
+        assert!(capped.is_some_and(|c| Some(&c) != small.as_ref()));
+        #[cfg(unix)]
+        {
+            assert!(linked.0.is_some());
+            assert_eq!(linked.0, linked.1, "a symlinked .gitignore is not followed");
+        }
+    }
+
+    // SPEC-0004 AC68 (review fix, iteration 630): in a nested repository, a
+    // name with a carriage return is left out (as one with a newline is): a
+    // snapshot never fails on it, never files another file's content under
+    // it, and never lets an ignored file in through the stat cache.
+    #[cfg(unix)]
+    #[test]
+    fn carriage_return_names_in_nested_repos_are_left_out() {
+        if !git_available() {
+            return;
+        }
+        // `x\r` alone, then with `x`.
+        let (ws, git_dir) = (fresh("cr"), fresh("cr-git"));
+        let lib = nested_at(&ws, "vendor/lib");
+        std::fs::write(ws.join("top.txt"), "top\n").unwrap();
+        std::fs::write(lib.join("x\r"), "carriage\n").unwrap();
+        std::fs::write(lib.join("y\rz"), "middle\n").unwrap();
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let alone = cp.snapshot("t0").map(|_| head_paths(&cp));
+        std::fs::write(lib.join("x"), "plain\n").unwrap();
+        let pair = cp.snapshot("t1").map(|_| head_paths(&cp));
+        let x = cp.git(&["cat-file", "blob", "HEAD:vendor/lib/x"]);
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert_eq!(alone.unwrap(), ["top.txt"], "only the skipped names in the nested repo");
+        assert_eq!(pair.unwrap(), ["top.txt", "vendor/lib/x"]);
+        assert_eq!(x.as_deref(), Ok("plain"));
+
+        // An ignored `a` next to `a\r` stays out on every snapshot.
+        let (ws, git_dir) = (fresh("cr-ign"), fresh("cr-ign-git"));
+        let lib = nested_at(&ws, "vendor/lib");
+        for (name, body) in [(".gitignore", "/a\n"), ("a", "SECRET ignored\n"), ("a\r", "other\n")] {
+            std::fs::write(lib.join(name), body).unwrap();
+            set_old(&lib.join(name));
+        }
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let snaps: Vec<_> = (0..3).map(|i| cp.snapshot(&format!("t{i}")).map(|_| head_paths(&cp))).collect();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        for snap in snaps {
+            assert_eq!(snap.unwrap(), ["vendor/lib/.gitignore"]);
+        }
+    }
+
+    // SPEC-0004 AC69 (review fix, iteration 630): `--only-agent` finds
+    // nested repositories held as commit ids in later checkpoints from the
+    // diffs it reads anyway, not by listing every later checkpoint's whole
+    // tree; one that appears only in a later checkpoint is still a conflict.
+    #[test]
+    fn agent_only_restore_does_not_list_every_later_tree() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir) = (fresh("scan"), fresh("scan-git"));
+        for i in 0..20 {
+            std::fs::write(ws.join(format!("f{i}.txt")), "v0\n").unwrap();
+        }
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        let mut records = Vec::new();
+        record(&cp, &mut records, "start");
+        for i in 0..20 {
+            std::fs::write(ws.join(format!("f{i}.txt")), "agent\n").unwrap();
+            record(&cp, &mut records, &format!("turn {}", i + 1));
+        }
+        let later = records.len() - 1;
+        GIT_CALLS.with(|c| c.set(0));
+        let done = cp.restore_agent_changes(&mut records, 0, false);
+        let calls = GIT_CALLS.with(std::cell::Cell::get);
+        // A later checkpoint with a gitlink (saved before iteration 567).
+        std::fs::write(ws.join("f0.txt"), "agent again\n").unwrap();
+        let head = cp.snapshot("t").unwrap();
+        cp.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{head},sub")]).unwrap();
+        cp.git(&["commit", "-q", "-m", "turn 99"]).unwrap();
+        let commit = cp.git(&["rev-parse", "HEAD"]).unwrap();
+        let touched = Some(Touched { paths: Vec::new(), any: true });
+        records.push(crate::session::CheckpointRecord { label: "turn 99".into(), commit, touched });
+        let refused = cp.restore_agent_changes(&mut records, 0, false);
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert_eq!(done.unwrap().restored.len(), 20);
+        // One diff per later checkpoint plus a constant, not three commands each.
+        assert!(calls <= later + 25, "{calls} git commands for {later} later checkpoints");
+        let err = refused.unwrap_err();
+        assert!(err.contains("sub") && err.contains("commit id"), "{err}");
+    }
+
+    // SPEC-0004 AC70 (review fix, iteration 630): when `check-ignore` fails,
+    // the files it should have checked are captured for that snapshot but
+    // the cache does not vouch for them, so the next snapshot checks them
+    // again and an ignored file drops out.
+    #[test]
+    fn a_failed_ignore_check_is_not_cached() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir) = (fresh("ignfail"), fresh("ignfail-git"));
+        let lib = nested_at(&ws, "vendor/lib");
+        for (name, body) in [(".gitignore", "/a\n"), ("a", "SECRET ignored\n"), ("b", "kept\n")] {
+            std::fs::write(lib.join(name), body).unwrap();
+            set_old(&lib.join(name));
+        }
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        FAIL_GIT.with(|f| f.set(Some("check-ignore")));
+        let failed = cp.snapshot("t0").map(|_| head_paths(&cp));
+        FAIL_GIT.with(|f| f.set(None));
+        let next = cp.snapshot("t1").map(|_| head_paths(&cp));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&git_dir);
+        assert_eq!(failed.unwrap(), ["vendor/lib/.gitignore", "vendor/lib/a", "vendor/lib/b"]);
+        assert_eq!(next.unwrap(), ["vendor/lib/.gitignore", "vendor/lib/b"]);
     }
 }

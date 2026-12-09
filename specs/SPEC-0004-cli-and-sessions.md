@@ -357,4 +357,37 @@ otherwise an error explaining how to choose one.
   their bytes. Git still never runs inside the nested repository. As with
   git's index, an edit that keeps the size and puts the mtime back is
   caught on Unix by the ctime; on other platforms it is missed until the
-  file's size or mtime changes.
+  file's size or mtime changes. Known limit: the 2 s racily-clean window is
+  measured against the local clock, not the file system's (git uses its
+  index file's mtime), so on a network file system whose clock lags by more
+  than 2 s a same-size write in the same timestamp tick can be missed.
+- **AC66** (review fix, iteration 630; amends AC47) Paths of files in
+  nested repositories reach git literally: a name git would C-unquote on a
+  `--stdin-paths` line (one starting with `"`, such as
+  `"\057tmp\057x/s.txt"`) is hashed as the workspace file it names, never as
+  a file outside the workspace, and a name that looks like pathspec magic
+  (`:lib`, `:(top)lib`, `:!lib`) is checked against the ignore rules as
+  itself, so an ignored file below it stays out.
+- **AC67** (review fix, iteration 630; amends AC65) The ignore-rule
+  fingerprint never follows a symlinked `.gitignore` in the workspace (git
+  does not read one either; it counts as a link) and reads at most 1 MiB of
+  any rule file: a larger one (or an endless one such as
+  `/proc/self/pagemap`) makes the fingerprint unknown, so every file is
+  checked against the rules, as with no cache.
+- **AC68** (review fix, iteration 630; amends AC47) A file in a nested
+  repository whose name contains a carriage return (or a newline) is left
+  out of every checkpoint, consistently: a snapshot never fails on it,
+  never stores another file's content under it, and the stat cache never
+  lets an ignored file in through it.
+- **AC69** (review fix, iteration 630; amends AC64) `--only-agent` finds
+  nested repositories that later checkpoints hold only as commit ids from
+  the diffs between consecutive checkpoints it reads anyway, not by listing
+  every later checkpoint's whole tree; one that appears only in a later
+  checkpoint is still a conflict.
+- **AC70** (review fix, iteration 630; amends AC65) When the ignore check
+  for a nested repository fails, its files are captured for that snapshot
+  but the stat cache records no rule fingerprint, so the next snapshot
+  checks every file again and an ignored one drops out. On platforms
+  without a ctime (Windows) the stat data also includes the creation time,
+  which a new file put in place of an old one usually changes (not within
+  NTFS's few-second name tunnelling, and not an in-place copy).
