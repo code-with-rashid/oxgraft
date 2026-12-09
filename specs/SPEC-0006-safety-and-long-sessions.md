@@ -1228,3 +1228,18 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   clean`) is not a delete for the `ln`/`mv` rule: `ln -sf
   "$(pwd)/target/release/app" ~/.local/bin/app && cargo clean` is not a
   rail.
+- **AC237** (review fix 482, amends AC224 and AC225) The options AC224 and
+  AC225 judge count in the GNU abbreviations their programs accept: `tar
+  --rem…` (`--remove-files`), `rsync --remov…` and `--remove-sent-files`
+  (its old name), `man`/`ack --pag…` (`--pager`) and `man --ht…`
+  (`--html`); `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS`, `SSH_ASKPASS` and
+  `GIT_SSH` name a command, and so does the value of `git -c KEY=VALUE`
+  where the key names a program git runs (`core.pager`, `diff.external`,
+  `core.sshCommand`, `core.editor` …), which is judged as a script. `tar
+  --remove -czf x.tgz /home/me/docs`, `rsync -a --remove-sent-files
+  /home/me/docs/ x/`, `man --pag='rm -r /home/me' ls`,
+  `GIT_EXTERNAL_DIFF='rm -r /home/me' git diff` and `git -c
+  core.pager='rm -r /home/me' log` are rails; `man --path ls`, `git -c
+  core.pager=less log`, `git -c user.name='rm -r ~' commit -m x`, `rsync
+  -a --remote-option=--x src/ host:dst/` and `gh issue list --page 2` are
+  not.

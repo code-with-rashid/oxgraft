@@ -54,8 +54,8 @@ use std::rc::Rc;
 
 use super::signals;
 use super::wrappers::{
-    ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, here_strings, prefix_assignments, program,
-    shell_script_args, shell_sets, split_quoted, text_words, unwrap,
+    ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, git_key_runs_programs, here_strings,
+    prefix_assignments, program, shell_script_args, shell_sets, split_quoted, text_words, unwrap,
 };
 
 const DELETES: &str =
@@ -841,9 +841,17 @@ fn runs_commands(name: &str, words: &[&str]) -> bool {
         "jj" => (has("util") && has("exec")) || starts("--config"),
         "hg" => starts("--config"),
         "svn" => starts("--config-option"),
-        "man" => words
-            .iter()
-            .any(|w| w.starts_with("-P") || w.starts_with("-H") || takes_command(w) || w.starts_with("--html")),
+        // `--pag` and `--ht` are GNU abbreviations of `--pager` and
+        // `--html` (review fix 482).
+        "man" => words.iter().any(|w| {
+            let option = w.split_once('=').map_or(*w, |(o, _)| o);
+            w.starts_with("-P")
+                || w.starts_with("-H")
+                || takes_command(w)
+                || abbreviates_pager(w)
+                || (option.len() >= 4 && "--html".starts_with(option))
+        }),
+        "ack" => words.iter().any(|w| abbreviates_pager(w)),
         _ => false,
     }
 }
@@ -854,16 +862,67 @@ const COMMAND_OPTIONS: &[&str] = &["--pre", "--pager"];
 
 /// Whether `word` is one of the [`COMMAND_OPTIONS`], alone or with `=`.
 fn takes_command(word: &str) -> bool {
-    COMMAND_OPTIONS.iter().any(|o| word.strip_prefix(o).is_some_and(|rest| rest.is_empty() || rest.starts_with('=')))
+    let option = word.split_once('=').map_or(word, |(o, _)| o);
+    COMMAND_OPTIONS.contains(&option)
+}
+
+/// Whether `word` is `--pager` or an abbreviation of it `man` and `ack`
+/// accept (`--pag`, `--page`): review fix 482. Not for every program:
+/// `--page 2` is a common option.
+fn abbreviates_pager(word: &str) -> bool {
+    let option = word.split_once('=').map_or(word, |(o, _)| o);
+    option.len() >= 5 && "--pager".starts_with(option)
 }
 
 /// Whether the name of a variable a program reads a command from
 /// (`MANPAGER`, `GIT_EDITOR`, `GIT_SSH_COMMAND`, `LESSOPEN` …): its value
 /// is judged as a script (review fix 469).
 fn names_a_command(name: &str) -> bool {
-    ["PAGER", "EDITOR", "VISUAL", "BROWSER", "COMMAND", "_CMD", "LESSOPEN", "LESSCLOSE", "RUNNER", "SHELL", "HOOK"]
-        .iter()
-        .any(|n| name.contains(n))
+    // `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_SSH` too (review
+    // fix 482).
+    [
+        "PAGER",
+        "EDITOR",
+        "VISUAL",
+        "BROWSER",
+        "COMMAND",
+        "_CMD",
+        "LESSOPEN",
+        "LESSCLOSE",
+        "RUNNER",
+        "SHELL",
+        "HOOK",
+        "DIFF",
+        "ASKPASS",
+        "GIT_SSH",
+    ]
+    .iter()
+    .any(|n| name.contains(n))
+}
+
+/// The values of `git -c KEY=VALUE` in `part` whose key names a program git
+/// runs (`core.pager`, `diff.external`, `core.sshCommand` …; see
+/// [`git_key_runs_programs`]), quotes removed: review fix 482.
+fn git_program_settings(part: &str) -> Vec<String> {
+    let words = raw_words(part);
+    if !words.iter().any(|w| program(w) == "git") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (k, w) in words.iter().enumerate() {
+        let setting = match w.strip_prefix("-c") {
+            Some("") => words.get(k + 1).copied(),
+            Some(attached) => Some(attached),
+            None => None,
+        };
+        if let Some((key, value)) =
+            setting.map(unquoted).and_then(|s| s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            && git_key_runs_programs(&key, Some(&value))
+        {
+            out.push(value);
+        }
+    }
+    out
 }
 
 /// Whether `word` is written plainly: letters, digits and `._-/+[`, so no
@@ -1818,6 +1877,14 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 && names_a_command(name)
                 && (mentions_verb(value) || signals::mentions_any_signaller(value))
                 && let Some(why) = walk(value, &mut { *cx }, &mut vars.clone(), depth + 1)
+            {
+                return Some(why);
+            }
+        }
+        // `git -c core.pager='rm -r ~' log` (review fix 482).
+        for value in git_program_settings(part) {
+            if (mentions_verb(&value) || signals::mentions_any_signaller(&value))
+                && let Some(why) = walk(&value, &mut { *cx }, &mut vars.clone(), depth + 1)
             {
                 return Some(why);
             }
@@ -3308,10 +3375,19 @@ fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
         // deletes on the far side or of what they read (review fix 470).
         "rsync" | "tar" | "bsdtar" | "gtar" | "zip" => {
             let flags: Vec<&str> = rest.iter().map(|(v, _)| v.as_str()).filter(|v| v.starts_with('-')).collect();
-            let deletes = flags.iter().any(|f| match program(&name.0).as_str() {
-                "rsync" => f.starts_with("--del") || f.starts_with("--remove-source"),
-                "zip" => *f == "--move" || (!f.starts_with("--") && f.contains('m')),
-                _ => f.starts_with("--remove-files"),
+            // GNU abbreviations too (review fix 482: `tar --remove`, `rsync
+            // --remove-sent-files`, its old name).
+            let deletes = flags.iter().any(|f| {
+                let option = f.split_once('=').map_or(*f, |(o, _)| o);
+                match program(&name.0).as_str() {
+                    "rsync" => {
+                        f.starts_with("--del")
+                            || f.starts_with("--remove")
+                            || (option.len() >= 7 && "--remove-source-files".starts_with(option))
+                    }
+                    "zip" => *f == "--move" || (!f.starts_with("--") && f.contains('m')),
+                    _ => f.starts_with("--remove-files") || (option.len() >= 5 && "--remove-files".starts_with(option)),
+                }
             });
             // Every word that isn't an option: operands and option values
             // (`-C ~`, `-f x.tar`) alike, fail closed.
@@ -5027,6 +5103,23 @@ mod tests {
             "svn --config-option 'config:helpers:editor-cmd=rm -r ~' commit",
             "gh alias set --shell x 'rm -r ~'",
             "tar --checkpoint=1 --checkpoint-action=exec='rm -r ~' -cf x.tar src",
+            // Review fix 482, SPEC-0006 AC237: abbreviations, more variables
+            // and settings that name a command.
+            "tar --remove -czf x.tgz /home/me/docs",
+            "tar --rem -czf x.tgz /home/me/docs",
+            "rsync -a --remove-sent-files /home/me/docs/ x/",
+            "rsync -a --remov /home/me/docs/ x/",
+            "man --pag='rm -r /home/me' ls",
+            "man --ht='rm -r /home/me' ls",
+            "ack --pag='rm -r ~' x",
+            "GIT_EXTERNAL_DIFF='rm -r /home/me' git diff",
+            "GIT_ASKPASS='rm -r /home/me' git push",
+            "GIT_SSH='pkill node' git fetch",
+            "git -c core.pager='rm -r /home/me' log",
+            "git -c diff.external='rm -r /home/me' diff",
+            "git -c core.sshCommand='rm -r /home/me' fetch",
+            "git -c core.pager=\"pkill node\" log",
+            "timeout 5 git -c core.editor='rm -r ~' commit",
         ]);
         assert_not_rails(&[
             "rg 'rm -r ~' scripts",
@@ -5039,6 +5132,14 @@ mod tests {
             "GIT_PAGER=cat git log -5",
             "EDITOR=vim git commit",
             "tar -czf x.tar.gz src",
+            "man --path ls",
+            "git -c core.pager=less log",
+            "git -c user.name='rm -r ~' commit -m x",
+            "git -c core.quotepath=off status",
+            "rsync -a --remote-option=--x src/ host:dst/",
+            "GIT_DIFF_OPTS=-u git diff",
+            "gh issue list --page 2",
+            "mytool --page=3 out",
         ]);
     }
 

@@ -690,3 +690,16 @@ delete for the `ln`/`mv` rule (SPEC-0006 AC235). Test:
 `cargo clean`/`make clean` delete build output, not what a link names;
 the word no longer counts (SPEC-0006 AC236). Test:
 `links_moves_and_archivers_that_delete_outside_are_rails`.
+
+## Review fix (iteration 482)
+
+469 and 470 matched the options they judge exactly, but GNU getopt takes
+unambiguous prefixes: `tar --remove -czf x.tgz /home/me/docs`, `man
+--pag='rm -r /home/me' ls` and rsync's old `--remove-sent-files` were
+allowed, as were `GIT_EXTERNAL_DIFF=…`/`GIT_ASKPASS=…` and `git -c
+core.pager='rm -r /home/me' log` (the deny-rule reading of git config,
+AC53, isn't a rail). The judged options now count in their unambiguous
+abbreviations (only for `man`/`ack` for `--pager`: `--page 2` is common
+elsewhere), the variable list has `DIFF`, `ASKPASS` and `GIT_SSH`, and the
+value of a program-running `git -c` key is judged as a script (SPEC-0006
+AC237). Test: `commands_named_in_options_and_configuration_are_judged`.
