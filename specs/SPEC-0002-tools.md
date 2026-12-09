@@ -453,3 +453,7 @@ tools beat many overlapping ones) that is safe by default.
   was dropped, so the result and the saved full output never get U+FFFD for
   a character on the head/tail boundary; when bytes were dropped, the head
   and tail are cut back to whole characters at the gap.
+- **AC118** (review fix, iteration 650; extends AC109) The `hashline` edit
+  wrapper reads the current file the same way: opened without blocking and
+  only if the opened handle is a regular file, so a FIFO swapped in never
+  hangs the session.

@@ -384,3 +384,28 @@ fn other_tools_and_formats_pass_through() {
     assert_eq!(tools[0].spec(&Hashline).description, "ls a file.");
     assert_eq!(INFO.provenance.graft, Some("GRAFT-0172"));
 }
+
+// SPEC-0002 AC118 (review fix, iteration 650): the hashline wrapper never
+// blocks reading a FIFO where a file was.
+#[cfg(unix)]
+#[test]
+fn current_text_never_blocks_on_a_fifo() {
+    let dir = std::env::temp_dir().join(format!("oxgraft-hashline-fifo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("plain.txt");
+    std::fs::write(&file, "a\r\nb\n").unwrap();
+    assert_eq!(current_text(&file).as_deref(), Some("a\nb\n"));
+    let fifo = dir.join("f.txt");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    if !made.is_ok_and(|s| s.success()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = fifo.clone();
+    std::thread::spawn(move || tx.send(current_text(&path)).unwrap());
+    let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(got.expect("current_text blocked on a FIFO"), None);
+}

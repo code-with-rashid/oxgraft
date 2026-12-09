@@ -413,8 +413,34 @@ fn key(ctx: &ToolContext<'_>, input: &Value) -> Option<PathBuf> {
 
 /// The file's text with `\r\n` folded to `\n`, if it is valid UTF-8.
 fn current_text(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = read_regular(path)?;
     String::from_utf8(bytes).ok().map(|t| if t.contains("\r\n") { t.replace("\r\n", "\n") } else { t })
+}
+
+/// Read `path` only if it is a regular file, judged on the opened handle and
+/// opened without blocking, so a FIFO swapped in never hangs the session
+/// (SPEC-0002 AC118).
+fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // `O_NONBLOCK`: an open of a FIFO with no writer returns at once.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x0004;
+        options.custom_flags(O_NONBLOCK);
+    }
+    let mut file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 fn shown(path: &str) -> String {
