@@ -841,3 +841,8 @@ Review fix (iteration 547, review-544 S3): `.git/commondir` (and a
 worktree's `gitdir`) point git at another gitdir, whose config and hooks
 then run; writes to them are now marked, reads stay allowed. SPEC-0006
 AC288. Test: `gitdir_pointer_files_are_marked`.
+
+Review fix (iteration 548, review-544 S1): dash splits `a &>f b` into `a
+&` and `>f b`; a line with `&>` is also judged that way (`true &>/dev/null
+git -C ~ clean -fdx`). SPEC-0006 AC289. Test:
+`a_line_with_and_redirect_is_also_judged_as_dash_reads_it`.

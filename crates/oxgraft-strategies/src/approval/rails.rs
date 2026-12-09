@@ -35,6 +35,15 @@ pub fn shell_risk_in(command: &str, roots: &[String]) -> Option<&'static str> {
     if has_hidden_chars(command) {
         return Some("it contains hidden or direction-changing characters (shown escaped)");
     }
+    // The tool runs `sh`, and dash reads `a &>f b` as `a &` then `>f b`:
+    // `b` runs. The rails read `&>` as bash does (one redirect), so a line
+    // with one is also judged as dash reads it, and a rail either way is a
+    // rail (review fix S1, iteration 548: `true &>/dev/null kill -9 -1`).
+    if command.contains("&>")
+        && let Some(why) = shell_risk_in(&command.replace("&>", "& >"), roots)
+    {
+        return Some(why);
+    }
     let words = words(command);
     let has = |names: &[&str]| words.iter().any(|w| names.contains(&w.as_str()));
     let flags: Vec<&str> = words.iter().map(String::as_str).filter(|w| w.starts_with('-')).collect();

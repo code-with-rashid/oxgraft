@@ -429,3 +429,8 @@ the 240 realistic lines in review 534's list no line moves from allow to
 ask. SPEC-0006 AC285. Tests: `command_words_and_git_keys_only_known_when_they_run`,
 `kill_targets_only_known_when_they_run`,
 `git_config_and_hook_writes_are_judged_by_where_they_write`.
+
+Review fix (iteration 548, review-544 S1): `true &>/dev/null kill -9 -1`
+runs `kill` under dash, which reads `&>` as `&` then `>`; a line with
+`&>` is now also judged as dash reads it. SPEC-0006 AC289. Test:
+`a_line_with_and_redirect_is_also_judged_as_dash_reads_it`.

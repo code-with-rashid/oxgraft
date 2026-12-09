@@ -1693,3 +1693,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`.git/commondir`, `.git/worktrees/w/gitdir`): they point git at
   another gitdir whose config and hooks then run. Reads stay allowed
   (`cat .git/commondir`).
+- **AC289** (GRAFT-0195, GRAFT-0190, review-544 fix S1, iteration 548)
+  The tool runs `sh`, and dash reads `a &>f b` as `a &` followed by `>f
+  b`, which runs `b`. A line holding `&>` is also judged with each `&>`
+  read as `& >`, and a rail in either reading is a rail (`true &>/dev/null
+  kill -9 -1`, `true &>/dev/null git config core.pager id`). `cargo build
+  &>/dev/null` and `npm test &> test.log` stay allowed.

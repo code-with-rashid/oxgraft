@@ -8004,4 +8004,28 @@ mod tests {
         ]);
         assert_not_rails(&["cat .git/commondir", "cat .git/commondir > /tmp/c", "cp .git/worktrees/w/gitdir /tmp/g"]);
     }
+
+    // Review-544 fix S1 (iteration 548), SPEC-0006 AC289: dash reads `a
+    // &>f b` as `a &` then `>f b`, so a line with `&>` is also judged that
+    // way; a rail in either reading is a rail.
+    #[test]
+    fn a_line_with_and_redirect_is_also_judged_as_dash_reads_it() {
+        assert_rails(&[
+            "true &>/dev/null kill -9 -1",
+            "true &>>/dev/null kill -9 -1",
+            "true &>/dev/null git config core.pager id",
+            "true &>/dev/null cp x .git/hooks/pre-commit",
+            "true &>/dev/null git -C ~ clean -fdx",
+            "true &>/dev/null pkill node",
+            "true &>/dev/null chmod -R 777 ~",
+            "true &>/dev/null shred -u ~/.ssh/id_rsa",
+            "true &>/dev/null sh -c 'kill -9 -1'",
+        ]);
+        assert_not_rails(&[
+            "cargo build &>/dev/null",
+            "npm test &> test.log",
+            "make &>build.log && ./run-tests",
+            "python3 -m pytest &>/dev/null || echo failed",
+        ]);
+    }
 }
