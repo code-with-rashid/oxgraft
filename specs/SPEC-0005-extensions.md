@@ -377,8 +377,8 @@ scripts) without letting a cloned repository run code unasked.
   `Bash`, `Skill`), to Oxgraft's tools, writer tools included; a read-only
   subagent still gets only its read-only tools. An unknown name is left out
   with a warning at start. A list that maps to no tool gives the agent no
-  tools, never all of them; only an agent with no `tools` key gets every
-  subagent tool.
+  tools, never all of them; only an agent with no `tools` key, or an empty
+  or null one (AC119), gets every subagent tool.
 - **AC118** (review fix, iteration 727, amends AC116 and GRAFT-0157's rail)
   Memory notes and the approval rails judge hidden characters by one rule,
   checked in both crates against the same test vector: controls other than
@@ -389,3 +389,13 @@ scripts) without letting a cloned repository run code unasked.
   between two visible non-ASCII characters (one presentation selector may
   come before it). A family emoji is a note; a run of selectors after an
   emoji (`😀` U+FE01 U+FE02 …) is hidden in a command too.
+- **AC119** (review fix, iteration 728, amends AC117) Only a top-level
+  `tools` key of the front matter counts (one under another key, indented,
+  is not the agent's list). An empty or null value (`tools:` with nothing
+  under it, `tools: null`, `tools: ~`) means every subagent tool, as Claude
+  Code treats it; an explicit empty list (`tools: []`) still gives none.
+  OpenCode's map form (`tools:` followed by indented `name: true|false`
+  lines; a `*` in a name matches any text; later lines win) starts from
+  every subagent tool and turns off those set to `false`; a value other
+  than `true` or `false` turns that tool off with a warning (fail closed),
+  and a name that is no subagent tool is ignored with a warning.

@@ -44,22 +44,88 @@ pub fn discover_noting(workspace: &Path, trusted: bool) -> (Vec<SubagentType>, V
     (found, notes)
 }
 
-/// The `tools` an agent file lists: a comma list (`tools: Read, Grep`), a
-/// flow list (`[Read, Grep]`) or a block list (`- Read` lines). `None` when
-/// the key is absent.
-fn listed_tools(text: &str) -> Option<Vec<String>> {
-    let fm = text.strip_prefix("---").and_then(|rest| rest.find("\n---").map(|end| &rest[..end]))?;
+/// The `tools` an agent file gives, read from its top-level front-matter key
+/// (an indented `tools:` belongs to another key).
+#[derive(Debug, PartialEq)]
+enum Listed {
+    /// No `tools` key, or an empty or null value (`tools:`, `tools: null`,
+    /// `tools: ~`): every subagent tool, as Claude Code inherits all.
+    All,
+    /// A comma list (`tools: Read, Grep`), a flow list (`[Read, Grep]`) or a
+    /// block list (`- Read` lines).
+    List(Vec<String>),
+    /// OpenCode's map (`write: false` lines): every subagent tool, with the
+    /// ones set to `false` turned off, in order (a `*` in a name matches any
+    /// text). The value is as written.
+    Map(Vec<(String, String)>),
+}
+
+fn listed_tools(text: &str) -> Listed {
+    let Some(fm) = text.strip_prefix("---").and_then(|rest| rest.find("\n---").map(|end| &rest[..end])) else {
+        return Listed::All;
+    };
     let mut lines = fm.lines();
-    let value = lines.by_ref().find_map(|l| {
+    let found = lines.by_ref().find_map(|l| {
+        // Only a top-level key: no indentation (review fix, iteration 728).
+        if l.starts_with([' ', '\t']) {
+            return None;
+        }
         let (k, v) = l.split_once(':')?;
         (k.trim() == "tools").then(|| v.trim().to_string())
-    })?;
+    });
+    let Some(value) = found else { return Listed::All };
     let clean = |t: &str| t.trim().trim_matches(['[', ']', '"', '\'']).trim().to_string();
-    let mut names: Vec<String> = value.split(',').map(clean).filter(|t| !t.is_empty()).collect();
-    if value.is_empty() {
-        names = lines.map_while(|l| l.trim_start().strip_prefix('-').map(clean)).filter(|t| !t.is_empty()).collect();
+    // A trailing YAML comment is not a name.
+    let value = value.split(" #").next().unwrap_or("").trim().to_string();
+    if !value.is_empty() && !matches!(value.as_str(), "null" | "Null" | "NULL" | "~") {
+        return Listed::List(value.split(',').map(clean).filter(|t| !t.is_empty()).collect());
     }
-    Some(names)
+    // The value is on the indented lines that follow, if any.
+    let nested: Vec<&str> = lines
+        .take_while(|l| l.starts_with([' ', '\t']) || l.trim().is_empty())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if nested.is_empty() || !value.is_empty() {
+        return Listed::All;
+    }
+    if nested.iter().all(|l| l.trim_start().starts_with('-')) {
+        return Listed::List(
+            nested.iter().map(|l| clean(l.trim_start().trim_start_matches('-'))).filter(|t| !t.is_empty()).collect(),
+        );
+    }
+    Listed::Map(
+        nested
+            .iter()
+            .map(|l| match l.split_once(':') {
+                Some((k, v)) => (clean(k), clean(v.split(" #").next().unwrap_or(""))),
+                None => (clean(l), String::new()),
+            })
+            .collect(),
+    )
+}
+
+/// Whether `name` matches `pattern`, where `*` matches any text.
+fn glob_match(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern.eq_ignore_ascii_case(name),
+        Some((head, rest)) => {
+            let lower = name.to_ascii_lowercase();
+            let head = head.to_ascii_lowercase();
+            lower.starts_with(&head)
+                && (0..=lower.len() - head.len()).any(|i| glob_match(rest, &lower[head.len() + i..]))
+        }
+    }
+}
+
+/// Every subagent tool, in the order [`TOOL_NAMES`] gives them.
+fn all_tools() -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for (_, tool) in TOOL_NAMES {
+        if !all.iter().any(|t| t == tool) {
+            all.push((*tool).to_string());
+        }
+    }
+    all
 }
 
 /// Agent files not loaded because they are not regular files, are too large or
@@ -107,28 +173,73 @@ fn scan(workspace: &Path, trusted: bool) -> (Vec<SubagentType>, Vec<(PathBuf, St
                     .chars()
                     .take(200)
                     .collect();
-                // A list the agent gives bounds it, even when nothing in it is a
-                // subagent tool: never "every tool" (fail closed).
-                let tools = listed_tools(&text).map(|listed| {
-                    let mut tools: Vec<String> = Vec::new();
-                    for t in listed {
-                        match TOOL_NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(&t)) {
-                            Some((_, tool)) if !tools.iter().any(|x| x == tool) => tools.push((*tool).to_string()),
-                            Some(_) => {}
-                            None => notes.push(format!(
-                                "agent `{name}` ({}): tool `{t}` is not a subagent tool; it is left out",
-                                path.display()
-                            )),
+                let tools = match listed_tools(&text) {
+                    Listed::All => None,
+                    // A list the agent gives bounds it, even when nothing in it is a
+                    // subagent tool: never "every tool" (fail closed).
+                    Listed::List(listed) => {
+                        let mut tools: Vec<String> = Vec::new();
+                        for t in listed {
+                            match TOOL_NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(&t)) {
+                                Some((_, tool)) if !tools.iter().any(|x| x == tool) => tools.push((*tool).to_string()),
+                                Some(_) => {}
+                                None => notes.push(format!(
+                                    "agent `{name}` ({}): tool `{t}` is not a subagent tool; it is left out",
+                                    path.display()
+                                )),
+                            }
                         }
+                        if tools.is_empty() {
+                            notes.push(format!(
+                                "agent `{name}` ({}): none of its tools is a subagent tool, so it gets no tools",
+                                path.display()
+                            ));
+                        }
+                        Some(tools)
                     }
-                    if tools.is_empty() {
-                        notes.push(format!(
-                            "agent `{name}` ({}): none of its tools is a subagent tool, so it gets no tools",
-                            path.display()
-                        ));
+                    // OpenCode's map: every tool, those set to `false` off. A
+                    // value that is not `true` or `false` turns the tool off
+                    // too, with a warning (fail closed; review fix, iteration 728).
+                    Listed::Map(entries) => {
+                        let mut on = all_tools();
+                        let mut enabled: Vec<bool> = vec![true; on.len()];
+                        for (key, value) in entries {
+                            let set = match value.to_ascii_lowercase().as_str() {
+                                "true" => true,
+                                "false" => false,
+                                _ => {
+                                    notes.push(format!(
+                                        "agent `{name}` ({}): tool `{key}` is set to `{value}`, not true or false; \
+                                         it is turned off",
+                                        path.display()
+                                    ));
+                                    false
+                                }
+                            };
+                            let mut matched = false;
+                            for (n, tool) in TOOL_NAMES {
+                                if glob_match(&key, n) {
+                                    matched = true;
+                                    if let Some(i) = on.iter().position(|t| t == tool) {
+                                        enabled[i] = set;
+                                    }
+                                }
+                            }
+                            if !matched && !key.contains('*') {
+                                notes.push(format!(
+                                    "agent `{name}` ({}): tool `{key}` is not a subagent tool; it is ignored",
+                                    path.display()
+                                ));
+                            }
+                        }
+                        let mut i = 0;
+                        on.retain(|_| {
+                            i += 1;
+                            enabled[i - 1]
+                        });
+                        Some(on)
                     }
-                    tools
-                });
+                };
                 found.push(SubagentType { name, description, instructions, tools });
             }
         }
@@ -203,6 +314,40 @@ mod tests {
         assert_eq!(tools("open"), None);
         assert!(notes.iter().any(|n| n.contains("`WebFetch`") && n.contains("left out")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("`web`") && n.contains("gets no tools")), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0005 AC119 (review fix, iteration 728): an empty or null `tools`
+    // inherits every subagent tool (as in Claude Code); OpenCode's map form
+    // turns tools off by name; only a top-level `tools` key counts.
+    #[test]
+    fn agent_tool_lists_read_null_maps_and_only_top_level_keys() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-agents-forms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".agents/agents")).unwrap();
+        let write = |name: &str, fm: &str| {
+            std::fs::write(ws.join(format!(".agents/agents/{name}.md")), format!("---\n{fm}---\nDo it.\n")).unwrap()
+        };
+        write("empty", "description: empty\ntools:\n");
+        write("null", "description: null\ntools: null\n");
+        write("tilde", "description: tilde\ntools: ~\n");
+        write("map", "description: map\ntools:\n  write: false\n  Bash: false\n  edit: true\n  webfetch: false\n");
+        write("glob", "description: glob\ntools:\n  \"*\": false\n  read: true\n");
+        write("odd", "description: odd\ntools:\n  write: ask\n");
+        write("nested", "description: nested\nmetadata:\n  tools: Read\n");
+        let ws = ws.canonicalize().unwrap();
+        let (found, notes) = discover_noting(&ws, true);
+        let tools = |n: &str| found.iter().find(|a| a.name == n).unwrap().tools.clone();
+        let v = |t: &[&str]| Some(t.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(tools("empty"), None, "an empty value inherits every tool");
+        assert_eq!(tools("null"), None);
+        assert_eq!(tools("tilde"), None);
+        assert_eq!(tools("map"), v(&["read", "ls", "glob", "grep", "map", "skill", "edit"]));
+        assert_eq!(tools("glob"), v(&["read"]));
+        assert_eq!(tools("odd"), v(&["read", "ls", "glob", "grep", "map", "skill", "edit", "bash"]), "fail closed");
+        assert_eq!(tools("nested"), None, "a nested `tools` key is not the agent's list");
+        assert!(notes.iter().any(|n| n.contains("`webfetch`") && n.contains("not a subagent tool")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("`odd`") && n.contains("`ask`")), "{notes:?}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

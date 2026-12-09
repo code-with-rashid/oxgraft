@@ -53,7 +53,13 @@ and the smallest fix. Say "no problems found" if there are none.
 ```
 
 - `tools` can only **narrow** the read-only set; write tools listed there are
-  dropped.
+  dropped (a writing subagent may use the ones listed). Claude Code's names
+  (`Read`, `Grep`, `Edit`, `Bash`, …) work. An empty `tools:` (or `null`)
+  means every tool, as in Claude Code; a list in which nothing is a subagent
+  tool gives none. OpenCode's map form (`write: false` lines under `tools:`)
+  turns the tools set to `false` off and keeps the rest; a value other than
+  `true` or `false` turns that tool off, with a warning. Only a top-level
+  `tools:` key counts.
 - A repository's agents load only in [trusted](safety.md#trusted-workspaces)
   workspaces; your home directory's always load.
 - In chat, `/agents` lists what loaded; `oxgraft doctor` says when a repo's
