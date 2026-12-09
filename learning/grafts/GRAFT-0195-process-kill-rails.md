@@ -434,3 +434,10 @@ Review fix (iteration 548, review-544 S1): `true &>/dev/null kill -9 -1`
 runs `kill` under dash, which reads `&>` as `&` then `>`; a line with
 `&>` is now also judged as dash reads it. SPEC-0006 AC289. Test:
 `a_line_with_and_redirect_is_also_judged_as_dash_reads_it`.
+
+Review fix (iteration 551, review-544 C4): `$(which python3) -m venv
+.venv` and `"$(command -v node)" server.js` asked; a substitution that
+only locates a program by a bare name is now judged as that program
+(`$(which kill) -9 -1` still asks). `xargs -a pids kill` reads the file
+like `xargs kill < pids`. SPEC-0006 AC290. Test:
+`located_programs_and_xargs_arg_files_are_judged_as_written`.

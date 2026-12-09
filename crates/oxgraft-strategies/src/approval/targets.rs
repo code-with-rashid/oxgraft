@@ -712,6 +712,20 @@ fn defaulted(v: &str) -> Option<(&str, &str)> {
     (is_name(name) && !default.contains('}')).then_some((name, default))
 }
 
+/// The program a substitution's text `text` only locates by its bare name:
+/// `which NAME`, `command -v NAME`, `type -P NAME` or `type -p NAME`
+/// (review fix C4, iteration 551).
+fn located_program(text: &str) -> Option<&str> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let name = match words.as_slice() {
+        ["which", name] | ["command", "-v", name] | ["type", "-P" | "-p", name] => *name,
+        _ => return None,
+    };
+    let bare = name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+        && !name.starts_with(['-', '.']);
+    bare.then_some(name)
+}
+
 /// Why the command word of `args` (the simple command `part`), whose text is
 /// only known when it runs, may run a judged program, or `None` (review fix
 /// S3, iteration 536). One rule for every such word:
@@ -729,7 +743,7 @@ fn defaulted(v: &str) -> Option<(&str, &str)> {
 fn runtime_command(
     args: &[Word],
     part: &str,
-    inner: &[String],
+    inner: Substs<'_>,
     cx: &mut Cx<'_>,
     vars: &Vars,
     depth: usize,
@@ -747,15 +761,33 @@ fn runtime_command(
     }
     let base = word.rsplit('/').next().unwrap_or(word);
     if base.contains(SUBST_MARK) || base.contains('`') {
+        // `$(which python3) -m venv .venv`, `"$(command -v node)" x.js`:
+        // the path of a program named on the line, judged as that program
+        // (review fix C4, iteration 551).
+        let words = raw_words(part);
+        if (word == SUBST || word == SUBST_OUT)
+            && inner.own
+            && let Some(at) = words.iter().position(|w| assignment_name(w).is_none() && !RESERVED.contains(w))
+            && [SUBST, SUBST_OUT].contains(&unquoted(words[at]).as_str())
+            && let Some(before) = (words[at].as_ptr() as usize).checked_sub(part.as_ptr() as usize)
+            && let Some(program) = part
+                .get(..before)
+                .and_then(|text| inner.texts.get(stand_ins(text)))
+                .and_then(|text| located_program(text))
+        {
+            let line = std::iter::once(program).chain(words[at + 1..].iter().copied()).collect::<Vec<_>>();
+            return walk(&line.join(" "), &mut { *cx }, &mut vars.clone(), depth + 1);
+        }
         let lone = args.len() == 1 && (word == SUBST || word == SUBST_OUT);
         if !lone {
             return Some(RUNTIME_COMMAND);
         }
-        let texts: Vec<Option<String>> = inner.iter().map(|text| printed(text)).collect();
-        if inner.is_empty() || texts.iter().any(|t| t.as_ref().is_none_or(|t| t.contains(['$', '`', ANY]))) {
+        // Read once for the whole line, each text once: `p=$(echo a);
+        // $p;`×n read all n at each `$p` (review fix P1, iteration 550).
+        let Some(texts) = inner.printed() else {
             return (vars.reaches || vars.line_verb).then_some(RUNTIME_COMMAND);
-        }
-        for text in texts.iter().flatten() {
+        };
+        for text in texts.iter() {
             if text.len() > MAX_PRINTED || !cx.spend(text.len()) {
                 return Some(TOO_LARGE);
             }
@@ -2943,7 +2975,17 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
     let outer_deletes = cx.deletes;
     let inner_deletes = inner.iter().any(|text| line_deletes(text));
     let last_delete = parts.iter().rposition(|p| line_deletes(p));
+    // Each part's own substitutions, in order, when every stand-in on the
+    // line is one `lift_substitutions` left (review fix C5/P1, iteration
+    // 550: a lone `$(…)` walked every substitution of the line, so `$(echo
+    // a); `×1000 took a second and then ran out of budget).
+    let aligned = stand_ins(&flat) == inner.len();
+    let line_printed = std::cell::OnceCell::new();
+    let mut seen = 0;
     for (k, part) in parts.iter().enumerate() {
+        let count = if aligned { stand_ins(part) } else { 0 };
+        let own = if aligned { inner.get(seen..seen + count) } else { None };
+        seen += count;
         cx.deletes = outer_deletes || inner_deletes || last_delete.is_some_and(|last| k < last);
         // Whether the command runs whenever the line gets there, in this
         // shell: not in a group or function body, after `&&` or `||`, in a
@@ -2982,6 +3024,13 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             return Some(FROM_INPUT);
         }
         let part = part.trim().trim_start_matches('!').trim();
+        // A reading the expansion left as written has this part's own
+        // substitutions; one where a variable brought a stand-in in, any of
+        // the line's.
+        let substs = |reading: &str| match own {
+            Some(texts) if reading == part => Substs { texts, own: true, line_printed: &line_printed },
+            _ => Substs { texts: &inner, own: false, line_printed: &line_printed },
+        };
         // Variables set earlier on the line stand for their values (review
         // fix 387); one that may hold more than one value is read with each
         // (review fix 422: `true && F=~/.bashrc; rm $F`), and what the
@@ -3070,7 +3119,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             if !cx.spend(vars.widest(part)) {
                 return Some(TOO_LARGE);
             }
-            if let Some(why) = step(part, piped, &inner, certain, cx, vars, depth) {
+            if let Some(why) = step(part, piped, substs(part), certain, cx, vars, depth) {
                 return Some(why);
             }
             continue;
@@ -3099,7 +3148,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             },
         };
         if let [part] = readings.as_slice() {
-            if let Some(why) = step(part, piped, &inner, certain, cx, vars, depth) {
+            if let Some(why) = step(part, piped, substs(part), certain, cx, vars, depth) {
                 return Some(why);
             }
             continue;
@@ -3115,7 +3164,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 return Some(TOO_LARGE);
             }
             let (mut c, mut v) = (base_cx, base_vars.clone());
-            if let Some(why) = step(part, piped, &inner, certain, &mut c, &mut v, depth) {
+            if let Some(why) = step(part, piped, substs(""), certain, &mut c, &mut v, depth) {
                 return Some(why);
             }
             if n == 0 {
@@ -3134,12 +3183,12 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
 
 /// Judges the simple command `part` (variables expanded) of a line [`walk`]
 /// reads, and learns what it sets: `piped` is the command whose output feeds
-/// it, `inner` the substitutions of the line, `certain` whether it runs
+/// it, `inner` its substitutions (see [`Substs`]), `certain` whether it runs
 /// whenever the line gets there, in this shell.
 fn step(
     part: &str,
     piped: Option<&str>,
-    inner: &[String],
+    inner: Substs<'_>,
     certain: bool,
     cx: &mut Cx<'_>,
     vars: &mut Vars,
@@ -3299,7 +3348,7 @@ fn step(
             feeds.extend(texts);
         }
         if part.contains(SUBST_MARK) {
-            feeds.extend(inner.iter().map(|text| printed(text)));
+            feeds.extend(inner.texts.iter().map(|text| printed(text)));
         }
         // More output than can be read (review fix 401).
         if feeds.iter().flatten().any(|text| text.len() > MAX_PRINTED || !cx.spend(text.len())) {
@@ -3447,6 +3496,20 @@ fn literal_feed(part: &str, piped: Option<&str>) -> Option<String> {
 /// (review fix C1, iteration 537).
 fn feeds_file(part: &str, piped: Option<&str>) -> bool {
     let plain = |text: &str| !text.contains(['$', '`', ANY, '|', '<', '>']);
+    // `xargs -a pids kill`, `xargs --arg-file=pids kill`: the file, read
+    // like `xargs kill < pids` (review fix C4, iteration 551).
+    let words: Vec<&str> = part.split_whitespace().collect();
+    let options = words.iter().position(|w| program(w) == "xargs").map_or(&[][..], |at| {
+        let end = words[at + 1..].iter().position(|w| program(w) == "kill").map_or(words.len(), |k| at + 1 + k);
+        &words[at + 1..end]
+    });
+    let named = |file: Option<&&str>| file.is_some_and(|f| !f.is_empty() && plain(f));
+    if options.iter().enumerate().any(|(k, w)| match *w {
+        "-a" | "--arg-file" => named(options.get(k + 1)),
+        _ => named(w.strip_prefix("--arg-file=").or_else(|| w.strip_prefix("-a").filter(|f| !f.is_empty())).as_ref()),
+    }) {
+        return true;
+    }
     match piped {
         Some(prev) => {
             let prev = prev.trim();
@@ -4223,6 +4286,48 @@ impl Sep {
     fn chains(self) -> bool {
         self.and && !(self.seq || self.or || self.pipe || self.background)
     }
+}
+
+/// The substitutions a simple command [`step`] judges may expand: `own`
+/// when `texts` are its own, in order (review fix C5, iteration 550), else
+/// every substitution of the line (a variable may hold any one's output).
+#[derive(Debug, Clone, Copy)]
+struct Substs<'a> {
+    texts: &'a [String],
+    own: bool,
+    /// What [`Substs::printed`] found for every substitution of the line,
+    /// kept for the walk of the line.
+    line_printed: &'a std::cell::OnceCell<Option<Vec<String>>>,
+}
+
+impl<'a> Substs<'a> {
+    /// The distinct texts the substitutions print ([`printed`]), or `None`
+    /// when there are none or one prints anything else, or text that
+    /// expands.
+    fn printed(&self) -> Option<std::borrow::Cow<'a, [String]>> {
+        let read = |texts: &[String]| {
+            let mut out: Vec<String> = Vec::new();
+            let mut seen = HashSet::new();
+            for text in texts {
+                let text = printed(text).filter(|t| !t.contains(['$', '`', ANY]))?;
+                if seen.insert(text.clone()) {
+                    out.push(text);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        };
+        if self.own {
+            read(self.texts).map(std::borrow::Cow::Owned)
+        } else {
+            self.line_printed.get_or_init(|| read(self.texts)).as_deref().map(std::borrow::Cow::Borrowed)
+        }
+    }
+}
+
+/// How many stand-ins for substitutions ([`SUBST`], [`SUBST_OUT`],
+/// [`MKTEMP`]) `text` holds.
+fn stand_ins(text: &str) -> usize {
+    text.matches(SUBST_MARK).count() + text.matches(MKTEMP).count()
 }
 
 /// Stands for a command or process substitution whose output is only known
@@ -8026,6 +8131,35 @@ mod tests {
             "npm test &> test.log",
             "make &>build.log && ./run-tests",
             "python3 -m pytest &>/dev/null || echo failed",
+        ]);
+    }
+
+    // Review-544 fix C4 (iteration 551), SPEC-0006 AC290: a substitution
+    // that only locates a program by name is judged as that program, and
+    // `xargs -a FILE` reads FILE like `xargs … < FILE`.
+    #[test]
+    fn located_programs_and_xargs_arg_files_are_judged_as_written() {
+        assert_not_rails(&[
+            "$(which python3) -m venv .venv",
+            "\"$(command -v node)\" server.js",
+            "$(type -P node) server.js",
+            "$(which python3)",
+            "xargs -a pids kill",
+            "xargs --arg-file=pids kill -9",
+            "xargs -a pids -n 1 kill",
+        ]);
+        assert_rails(&[
+            "$(which kill) -9 -1",
+            "$(command -v rm) -rf ~",
+            "\"$(which git)\" -C ~ clean -fdx",
+            "$(which python3) -c 'import os; os.system(\"kill -9 -1\")'",
+            "2>$(which ls) $(printf kill) -9 -1",
+            "$(which ./kill) -9 -1",
+            "$(which $k) -9 -1",
+            "x=$(which ls); y=$(printf kill); $y -9 -1",
+            "xargs -a pids kill -9 -1",
+            "xargs -a \"$f\" kill -9",
+            "echo -1 | xargs -a pids kill",
         ]);
     }
 }

@@ -1699,3 +1699,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   read as `& >`, and a rail in either reading is a rail (`true &>/dev/null
   kill -9 -1`, `true &>/dev/null git config core.pager id`). `cargo build
   &>/dev/null` and `npm test &> test.log` stay allowed.
+- **AC290** (GRAFT-0195, review-544 fix C4, iteration 551) A command word
+  that is only a substitution locating a program by a bare name (`which
+  NAME`, `command -v NAME`, `type -P NAME`) is judged as that program:
+  `$(which python3) -m venv .venv` and `"$(command -v node)" server.js`
+  stay allowed, `$(which kill) -9 -1` asks. `xargs -a FILE kill` and
+  `xargs --arg-file=FILE kill` read FILE like `xargs kill < FILE` (AC279).
