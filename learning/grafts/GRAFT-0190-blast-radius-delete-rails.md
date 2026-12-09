@@ -122,7 +122,9 @@ change), `workspace_local_destructive_commands_are_not_rails`,
 
 ## Decision
 
-Pending.
+Pending. Whether the rails keep growing or become an advisory question
+layer behind the OS sandbox is proposed in
+[ADR 0020](../../docs/adr/0020-os-sandbox-is-the-safety-boundary.md).
 
 ## Review fix (iteration 373)
 

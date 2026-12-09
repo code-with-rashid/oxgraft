@@ -62,7 +62,9 @@ skipped files and bash names the signal that killed a command (0196).
 (0164).
 Proposed and waiting for the maintainer: ADR 0017 (model-directed context
 pruning, GRAFT-0198; request-view stubs, stored history untouched), ADR 0018,
-ADR 0019 (reasoning-token count, GRAFT-0201; optional `Usage.reasoning_tokens`).
+ADR 0019 (reasoning-token count, GRAFT-0201; optional `Usage.reasoning_tokens`),
+ADR 0020 (the OS sandbox as the safety boundary with advisory shell rails;
+answers the "target rails vs indirection" design question under Known problems).
 
 **Docs:** `docs/README.md` is the entry point: getting started, a no-key
 tutorial with the `mock:` model, six concept pages with Mermaid diagrams
@@ -211,7 +213,7 @@ renders them (`pnpm site:dev`) and so does GitHub.
   encoded code (`base64 -d | sh`), code written to a file then run,
   interpreters (`perl -e 'system(...)'`, `python3 -c`), `for`/`read`/
   function arguments, `${x:-…}`, redirections (`: > ~/.bashrc`), `mv`,
-  `rsync --delete`. Recommendation for the maintainer: treat the rails as
+  `rsync --delete`. Proposed as ADR 0020 (`docs/adr/0020-os-sandbox-is-the-safety-boundary.md`). Recommendation for the maintainer: treat the rails as
   an advisory question layer and rely on the OS sandbox (write-protected
   home and root outside the workspace) as the safety boundary, rather
   than growing the parser further. (Review of 417–439 agreed: each round finds narrower
