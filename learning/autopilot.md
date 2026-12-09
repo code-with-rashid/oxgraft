@@ -185,6 +185,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-context findings (670–677)
 - [x] Review of sandbox, network controls and web tools (report review-sandbox: 3 serious — bwrap as root keeps all capabilities (remount `/` rw, write anywhere), no `--new-session` (TIOCSTI types into the user's terminal), `core.hooksPath` dirs and nested `.git/config` writable —, 2 correctness — `web_fetch` follows cross-host redirects unapproved, workspace = `$HOME` leaves `~/.ssh` writable —, 2 minor; macOS Seatbelt Mach services unconfirmed)
 - [x] Fix review-sandbox 1, 2, 3, 5, 6 (sandbox; 680–686)
+- [ ] Regression review of 615–691 (report review-regress3)
 - [x] Fix review-sandbox 4, 7 (web_fetch; 690–691)
 - [x] Flaky once under load: `sandbox_expansion::unsafe_expansions_are_refused_without_asking` (the `touch /etc/x` case, line 364) failed in one full run while a sandbox reviewer ran bwrap experiments; passed 4 runs after. Reproduce under load and find the cause — cause: the sandbox reviewer's root-escape probe wrote `/etc/x` on the host during that run (review-sandbox 1); not a test bug
 - [x] Fix review-tools 2, 3, 4, 6, 7 (645–649)
