@@ -255,8 +255,38 @@ fn names(input: &serde_json::Value, spellings: &[String]) -> bool {
     }
 }
 
-/// Remove scratchpads under `root` not modified since `now - MAX_AGE`, except
-/// `keep`. Only directories (never links) with a scratchpad's name.
+/// How many entries the sweep's age check looks at per scratchpad at most;
+/// past it the scratchpad counts as in use and stays.
+const SWEEP_SCAN: usize = 10_000;
+
+/// When anything in `dir` was last modified: the newest mtime of the
+/// directory and everything below it, links not followed (review fix M4,
+/// iteration 505: a file changed in a subdirectory doesn't touch the
+/// top-level directory's mtime). `None` when it can't be told within
+/// [`SWEEP_SCAN`] entries.
+fn last_modified(dir: &Path) -> Option<SystemTime> {
+    let mut newest = std::fs::symlink_metadata(dir).ok()?.modified().ok()?;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut scanned = 0;
+    while let Some(at) = stack.pop() {
+        for entry in std::fs::read_dir(&at).ok()?.flatten() {
+            scanned += 1;
+            if scanned > SWEEP_SCAN {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+            newest = newest.max(meta.modified().ok()?);
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Some(newest)
+}
+
+/// Remove scratchpads under `root` with nothing in them modified since
+/// `now - MAX_AGE` ([`last_modified`]), except `keep`. Only directories
+/// (never links) with a scratchpad's name.
 fn sweep(root: &Path, keep: &Path, now: SystemTime) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     for entry in entries.flatten() {
@@ -266,8 +296,11 @@ fn sweep(root: &Path, keep: &Path, now: SystemTime) {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > MAX_AGE);
-        if meta.is_dir() && !meta.file_type().is_symlink() && old {
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let old = last_modified(&path).and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > MAX_AGE);
+        if old {
             let _ = std::fs::remove_dir_all(&path);
         }
     }
@@ -567,6 +600,21 @@ mod tests {
         std::fs::create_dir_all(root.join("20250101-000000-dddd-0123abcd")).unwrap();
         sweep(&root, &keep, SystemTime::now());
         assert!(root.join("20250101-000000-dddd-0123abcd").exists());
+        // SPEC-0006 AC248 (review fix M4, iteration 505): one whose top-level
+        // directory is old but which holds a file changed lately (deep down)
+        // is in use and stays; a link inside is not followed.
+        let used = root.join("20250101-000000-gggg-0123abcd");
+        std::fs::create_dir_all(used.join("a/b")).unwrap();
+        let later = SystemTime::now() + MAX_AGE;
+        std::fs::write(used.join("a/b/data.csv"), "1").unwrap();
+        std::fs::File::options().write(true).open(used.join("a/b/data.csv")).unwrap().set_modified(later).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&keep, used.join("link")).unwrap();
+        sweep(&root, &keep, later + Duration::from_secs(60));
+        assert!(used.join("a/b/data.csv").exists(), "changed a minute ago: kept");
+        assert!(!root.join("20250101-000000-dddd-0123abcd").exists(), "nothing recent inside: swept");
+        sweep(&root, &keep, later + MAX_AGE + Duration::from_secs(60));
+        assert!(!used.exists() && keep.exists(), "old at last, and the link's target stays");
         // Removed with its session.
         let s = Settings { root: root.clone() };
         let dir = plan(&s, "20261209-101010-eeee", &t.ws(), &closed()).unwrap();

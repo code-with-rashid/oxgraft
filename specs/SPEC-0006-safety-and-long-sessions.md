@@ -1311,3 +1311,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   the workspace (another session's scratchpad, `<scratchpad>/..`) are still
   rails. This is the one change to approval that AC240's "no approval rule
   changes" allows; approval rules themselves are unchanged.
+- **AC248** (GRAFT-0205, review fix M4, iteration 505) AC242's 30 days count
+  from the newest modification anywhere in a scratchpad (the directory and
+  everything below it, links not followed), so a file changed in a
+  subdirectory keeps it; one with more than 10 000 entries is never swept.

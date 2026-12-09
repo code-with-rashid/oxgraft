@@ -178,3 +178,9 @@ Pending.
   scratchpad too. Tests: `scratchpad::tests::sweeps_old_scratchpads_only`,
   `session::tests::prune_removes_scratchpads_best_effort` (the error path
   only where the tests don't run as root).
+- M4 (iteration 505, SPEC-0006 AC248): the sweep aged a scratchpad by its
+  top-level directory's mtime, which a change in a subdirectory doesn't
+  touch, so a resumed long-lived session elsewhere could lose a scratchpad
+  still in use. It now uses the newest mtime in the tree (bounded walk of
+  10 000 entries, links not followed; past the bound it stays). Test:
+  `scratchpad::tests::sweeps_old_scratchpads_only`.
