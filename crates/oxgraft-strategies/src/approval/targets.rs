@@ -73,6 +73,8 @@ const RUNS: &str = "it runs a command named in an option (a preprocessor or page
 const SUBSCRIPT: &str = "it hides a command in an array subscript, which arithmetic runs where it can't be inspected";
 const FROM_INPUT: &str = "it runs a program named only by its input or an earlier command, on a line that names \
      paths outside the workspace, signallers or destructive verbs, so what it runs can't be inspected";
+const GIT_CONFIG: &str = "it sets git configuration that runs programs (an alias, a pager, a hook or an included \
+     file) where it can't be inspected";
 const SPLIT: &str =
     "it changes how words are split (`IFS`) and expands variables unquoted, so its commands can't be inspected";
 
@@ -1042,6 +1044,43 @@ fn git_program_settings(part: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether `part` gives git configuration through the environment that may
+/// run a program (review fix S3, iteration 524), coarsely: any
+/// `GIT_CONFIG_PARAMETERS` (it holds `-c` settings), a `GIT_CONFIG_KEY_n`
+/// naming an alias or a program-running key ([`git_key_runs_programs`]) or
+/// only known when it runs, a `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`/
+/// `GIT_CONFIG` file other than `/dev/null`, or `--config-env` of such a
+/// key. As an assignment, an `export`, an `env` word or a git option.
+fn env_git_config(part: &str) -> bool {
+    if !part.contains("GIT_CONFIG") && !part.contains("--config-env") {
+        return false;
+    }
+    let dynamic = |v: &str| v.contains(['$', '`']);
+    let assigned = text_words(part).into_iter().any(|w| {
+        let Some((name, value)) = w.split_once('=') else { return false };
+        match name {
+            "GIT_CONFIG_PARAMETERS" => !value.is_empty(),
+            "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG" => !matches!(value, "" | "/dev/null"),
+            n if n.starts_with("GIT_CONFIG_KEY_") => dynamic(value) || git_key_runs_programs(value, None),
+            _ => false,
+        }
+    });
+    let words = raw_words(part);
+    let config_env = words.iter().enumerate().any(|(k, w)| {
+        let w = unquoted(w);
+        let setting = match w.strip_prefix("--config-env") {
+            Some("") => words.get(k + 1).map(|n| unquoted(n)),
+            Some(attached) => attached.strip_prefix('=').map(str::to_string),
+            None => None,
+        };
+        setting.is_some_and(|s| {
+            let key = s.split_once('=').map_or(s.as_str(), |(k, _)| k);
+            dynamic(key) || git_key_runs_programs(key, None)
+        })
+    });
+    assigned || config_env
 }
 
 /// The shell commands `part` defines as `gh` or `git` aliases, the leading
@@ -2142,6 +2181,12 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 // always, not only where the line reaches out).
                 None => return Some(ALIAS),
             }
+        }
+        // `GIT_CONFIG_KEY_0=alias.k GIT_CONFIG_VALUE_0='!rm -rf ~' git k`,
+        // `git --config-env=alias.k=K k`: git config from the environment
+        // (review fix S3, iteration 524).
+        if env_git_config(part) {
+            return Some(GIT_CONFIG);
         }
         // `git -c core.pager='rm -r ~' log` (review fix 482).
         for value in git_program_settings(part) {
@@ -6068,6 +6113,32 @@ mod tests {
             "gh alias set -- co 'pr checkout'",
             "gh alias list",
             "gh alias delete co",
+        ]);
+    }
+
+    // Review fix S3 (iteration 524), SPEC-0006 AC266: git config from the
+    // environment (`GIT_CONFIG_KEY_n`, `GIT_CONFIG_PARAMETERS`, a config file
+    // variable, `--config-env`) that may run a program is a rail.
+    #[test]
+    fn git_config_from_the_environment_is_judged() {
+        let why = in_ws("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.k GIT_CONFIG_VALUE_0='!rm -rf ~' git k");
+        assert_eq!(why, Some(GIT_CONFIG));
+        assert_rails(&[
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.k GIT_CONFIG_VALUE_0='!kill -9 -1'; git k",
+            "K='!kill -9 -1' git --config-env=alias.k=K k",
+            "git --config-env alias.k=K k",
+            "GIT_CONFIG_PARAMETERS=\"'alias.k=!kill -9 -1'\" git k",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0='rm -rf ~' git log",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=Core.FsMonitor GIT_CONFIG_VALUE_0=x git status",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=\"$K\" GIT_CONFIG_VALUE_0=x git status",
+            "GIT_CONFIG_GLOBAL=cfg git k",
+            "timeout 5 env GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0=../x GIT_CONFIG_COUNT=1 git log",
+        ]);
+        assert_not_rails(&[
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' git status",
+            "GIT_CONFIG_GLOBAL=/dev/null git commit -m x",
+            "git --config-env=user.name=N commit -m x",
+            "GIT_PAGER=cat git log",
         ]);
     }
 }

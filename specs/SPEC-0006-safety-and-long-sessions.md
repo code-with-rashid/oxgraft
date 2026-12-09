@@ -1432,3 +1432,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   -1'` and `gh alias set k -- '!kill -9 -1'` are judged like AC262's
   forms. `gh alias import` (from a file or stdin) and `gh alias set NAME -`
   are a rail on any line: the aliases they read can't be inspected.
+- **AC266** (GRAFT-0190, review fix S3, iteration 524) git configuration
+  given through the environment is judged coarsely, like a `-c` that may
+  run a program: a `GIT_CONFIG_KEY_n` that names an alias or a
+  program-running key (`core.pager`, `core.fsmonitor`, `include.path` …)
+  or is only known when it runs, any `GIT_CONFIG_PARAMETERS`, a
+  `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`/`GIT_CONFIG` file other than
+  `/dev/null`, and `--config-env` of such a key are a rail, as an
+  assignment, an `export` or an `env` word (`GIT_CONFIG_COUNT=1
+  GIT_CONFIG_KEY_0=alias.k GIT_CONFIG_VALUE_0='!rm -rf ~' git k`). Other
+  keys (`safe.directory`) stay allowed.

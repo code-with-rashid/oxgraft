@@ -744,3 +744,13 @@ and `gh alias import` (YAML of `!` aliases) wasn't read at all. Flags are
 now skipped in any position, `--` ends them, and `gh alias import` and an
 alias from stdin are a rail on any line (SPEC-0006 AC265). Test:
 `gh_alias_flags_anywhere_and_imports_are_read`.
+
+Review fix (iteration 524, review 522 S3): git config from the environment
+wasn't read by the rails, so `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.k
+GIT_CONFIG_VALUE_0='!rm -rf ~' git k`, `GIT_CONFIG_PARAMETERS`,
+`--config-env=alias.k=K` and an env-set `core.pager` (482 covered only
+`-c` and `GIT_PAGER`) ran on one line. Coarse rule: a `GIT_CONFIG_KEY_n`
+naming an alias, a program-running key or an expansion, any
+`GIT_CONFIG_PARAMETERS`, a config-file variable other than `/dev/null`,
+and `--config-env` of such a key are a rail (SPEC-0006 AC266). Test:
+`git_config_from_the_environment_is_judged`.
