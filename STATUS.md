@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707 and 710–716 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689 and 717–719 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716 and 720–721 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719 and 722–725 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -142,6 +142,17 @@ by default, CLI only; Windows has the time window only). Questions: should
 GRAFT-0213 have an opt-out? is dropping the early line (with a notice), rather
 than keeping it as the next chat message, acceptable? add a pty dev-dependency
 for an end-to-end test? accept the 402/429 overflow veto?
+Trials 720–721, both off by default: `sandbox_hide_credentials = true` hides
+`~/.ssh`, `~/.aws`, `~/.gnupg`, cloud/kube/gh CLI config, `~/.netrc`,
+`~/.git-credentials`, `~/.docker/config.json` and workspace `.env*` (not
+templates) from sandboxed commands (GRAFT-0212; bwrap verified, Seatbelt
+untested); `stop_leftovers = true` stops what a chat's foreground commands left
+running in their process group when the chat ends (GRAFT-0211; Unix; `setsid`
+escapes; Windows not covered). Questions: should the `sandboxed` profile turn
+credential hiding on (needs evidence and an ADR)? a user-configurable path
+list? should `read`/`grep` refuse linked `.env` files when hiding is on? stop
+leftovers for `run` on a TTY and on `/clear`? a subreaper/cgroup ADR for
+`setsid` escapes?
 Extensions (700–707), behaviour changes for the maintainer: writing subagents
 run no `verify_command`, and their hooks start in the parent workspace without
 secrets; hook scripts in the workspace, temp dir or sandbox-writable roots are
