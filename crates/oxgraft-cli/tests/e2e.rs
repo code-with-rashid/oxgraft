@@ -4067,7 +4067,10 @@ fn session_end_hooks_run_once_with_subagents() {
     std::fs::write(ws.0.join("README.md"), "hi\n").unwrap();
     let log = ws.data().join("ends.log");
     std::fs::create_dir_all(ws.data()).unwrap();
-    user_config(&ws, &format!("[[hooks]]\nevent = \"session_end\"\ncommand = \"echo end >> {}\"\n", log.display()));
+    // Forward slashes in a TOML literal string: a Windows path's backslashes
+    // are escapes in a basic string, and the hook's `sh` takes `C:/...`.
+    let log_arg = log.display().to_string().replace('\\', "/");
+    user_config(&ws, &format!("[[hooks]]\nevent = \"session_end\"\ncommand = 'echo end >> \"{log_arg}\"'\n"));
     let turns = json!([
         {"tool_calls": [{"name": "task", "input": {"description": "x", "prompt": "read README"}}]},
         {"text": "SUBAGENT REPORT"},
