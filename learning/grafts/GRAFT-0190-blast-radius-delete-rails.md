@@ -453,3 +453,12 @@ POSIX shell (and bash) leaves them unchanged, so
 with a count may leave the parameters as they were, move them down or
 make them anything (SPEC-0006 AC210). Test:
 `counted_shifts_may_leave_the_parameters_as_they_were`.
+
+## Review fix (iteration 441)
+
+Prefix assignments were read as reaching only their command, but before a
+POSIX special builtin they persist (`x=sub; x=~ :; rm -r $x`,
+`x=-1 :; kill $x` were allowed). Before `:`, `eval`, `export`, `set`,
+`shift`, `readonly`, `.`, `exec`, `source`, `trap`, `unset`, `return`,
+`break`, `continue`, `times` and `exit` they now count as uncertain sets
+(SPEC-0006 AC211). Test: `assignments_before_special_builtins_persist`.

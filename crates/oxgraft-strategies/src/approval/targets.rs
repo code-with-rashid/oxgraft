@@ -54,8 +54,8 @@ use std::rc::Rc;
 
 use super::signals;
 use super::wrappers::{
-    ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, here_strings, program, shell_script_args,
-    shell_sets, split_quoted, text_words, unwrap,
+    ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, here_strings, prefix_assignments, program,
+    shell_script_args, shell_sets, split_quoted, text_words, unwrap,
 };
 
 const DELETES: &str =
@@ -432,6 +432,13 @@ fn touched(part: &str, args: &[Word]) -> Vec<String> {
     out
 }
 
+/// POSIX special builtins (and `source`), before which prefix assignments
+/// persist (review fix 441).
+const SPECIAL_BUILTINS: &[&str] = &[
+    ":", "eval", "export", "set", "shift", "readonly", ".", "exec", "source", "trap", "unset", "return", "break",
+    "continue", "times", "exit",
+];
+
 /// Stands for the output of `mktemp`: a new path under a temp directory, so
 /// `rm -r "$(mktemp -d)"` and `d=$(mktemp -d); rm -r "$d"` are inside
 /// (review fix 387), while `$(mktemp -d)/..` still climbs out.
@@ -580,6 +587,16 @@ impl Vars {
             self.set(&name, Val::Unknown, certain);
         }
         let first = args.first().map(|(v, _)| program(v));
+        // `x=~ :`, `x=-1 eval true`: assignments before a POSIX special
+        // builtin persist (in POSIX mode, and in other shells), so the name
+        // may hold that value or what it held before (review fix 441).
+        if first.as_deref().is_some_and(|f| SPECIAL_BUILTINS.contains(&f)) {
+            for word in prefix_assignments(part) {
+                if let Some((name, value)) = word.split_once('=') {
+                    self.set(name, val(value.to_string()), false);
+                }
+            }
+        }
         if first.as_deref() == Some("shift") {
             // `shift`: the later parameters move down (none left: no change).
             // `shift N` with any count may also leave them as they were (a
@@ -3581,5 +3598,19 @@ mod tests {
             "set -- a b c; shift $n; rm -r \"$1\"",
         ]);
         assert_not_rails(&["set -- a b; shift; rm \"$1\"", "set -- a b c; shift 2; rm \"$1\""]);
+    }
+
+    // Review fix 441, SPEC-0006 AC211: assignments before a special builtin
+    // (`:`, `eval`, `export`, `set` …) persist, so the name may hold that
+    // value afterwards.
+    #[test]
+    fn assignments_before_special_builtins_persist() {
+        assert_rails(&[
+            "x=sub; x=~ :; rm -r $x",
+            "x=-1 :; kill $x",
+            "F=~/.bashrc eval true; rm \"$F\"",
+            "x=sub; x=/ export y=1; rm -r \"$x/etc\"",
+        ]);
+        assert_not_rails(&["x=sub; x=~ echo hi; rm -r \"$x\"", "x=sub; x=build :; rm -r \"$x\""]);
     }
 }

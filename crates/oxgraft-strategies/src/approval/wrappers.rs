@@ -2099,6 +2099,15 @@ pub(super) fn shell_sets(part: &str) -> Option<Sets> {
     }
 }
 
+/// The assignments before the command word of `part` (`x=1 y=2 cmd`), quotes
+/// removed: they persist when the command is a special builtin (review fix
+/// 441).
+pub(super) fn prefix_assignments(part: &str) -> Vec<String> {
+    let Some(toks) = tokens(part) else { return Vec::new() };
+    let c = command_word(part, &toks);
+    toks[..c].iter().filter(|t| is_assignment(&t.value)).map(|t| t.value.clone()).collect()
+}
+
 /// The words of `part`, quotes removed, when each is an assignment or an
 /// append (`x=1 y+=/..`), which persist like `x=1` alone; `None` otherwise
 /// (review fix 403).

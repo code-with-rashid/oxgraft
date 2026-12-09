@@ -995,3 +995,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   is judged: `set -- /../../etc; shift 3; rm -r "sub$1"` and
   `set -- -1 x; shift 3; kill "$1"` are rails; `set -- a b; shift; rm "$1"`
   is not.
+- **AC211** (review fix 441, amends AC208) Assignments before a POSIX
+  special builtin (`:`, `eval`, `export`, `set`, `shift`, `readonly`, `.`,
+  `exec`, `source`, `trap`, `unset`, `return`, `break`, `continue`,
+  `times`, `exit`) may persist, so the name may hold that value or what it
+  held before: `x=sub; x=~ :; rm -r $x` and `x=-1 :; kill $x` are rails;
+  `x=sub; x=~ echo hi; rm -r "$x"` is not.
