@@ -51,8 +51,8 @@
 
 use super::signals;
 use super::wrappers::{
-    ANY, PRINTERS, SHELLS, Sets, Unwrapped, command_args, here_strings, program, shell_script_args, shell_sets,
-    split_quoted, text_words, unwrap,
+    ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, here_strings, program, shell_script_args,
+    shell_sets, split_quoted, text_words, unwrap,
 };
 
 const DELETES: &str =
@@ -108,7 +108,10 @@ enum Reach {
 /// the command runs: an absolute path under one is judged like the relative
 /// path it names (review fix 376).
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
+    let (volatile, positional_volatile) = volatile(command);
     let mut vars = Vars {
+        volatile,
+        positional_volatile,
         mentions: line_mentions_verb(command),
         line_verb: mentions_verb(command),
         finds: signals::finds_pids(command),
@@ -147,6 +150,148 @@ struct Vars {
     /// The line runs a program that finds pids by name (`pgrep`, `pidof`):
     /// `kill` of a substitution or of `xargs` input is a rail (GRAFT-0195).
     finds: bool,
+    /// Names set in a loop, function body, group or branch (see
+    /// [`volatile`]): only known when they run, wherever they are read
+    /// (review fix 403).
+    volatile: Vec<String>,
+    /// The positional parameters are set or shifted in such a place.
+    positional_volatile: bool,
+}
+
+/// The names set anywhere on `command` that a loop, a function body or
+/// another group, or a branch (`then`, `else`, a `case` arm) holds, by an
+/// assignment, an append, `read`, `mapfile`, `unset`, `for NAME in`,
+/// `printf -v`, `${NAME:=…}` and the like (read from its text, quotes and
+/// all), and whether such a place sets or shifts the positional parameters.
+/// There the text's order doesn't tell which value holds where (`x=sub; for
+/// i in 1 2; do rm -r "$x"; x=~; done`, `f() { x=~; }; x=sub; f; rm -r
+/// "$x"`), so such a name is only known when it runs (review fix 403).
+fn volatile(command: &str) -> (Vec<String>, bool) {
+    let mut names: Vec<String> = Vec::new();
+    let mut positional = false;
+    let (flat, marks) = flatten_groups_marked(command);
+    let parts = split_quoted(&flat);
+    let (mut groups, mut blocks) = (0i64, 0i64);
+    let mut marks_before = marks.iter().peekable();
+    for part in parts {
+        let at = part.as_ptr() as usize - flat.as_ptr() as usize;
+        while let Some(&&(mark, c)) = marks_before.peek()
+            && mark < at
+        {
+            groups += if matches!(c, '(' | '{') { 1 } else { -1 };
+            marks_before.next();
+        }
+        let words: Vec<&str> = part.split_whitespace().map(|w| w.trim_matches(['"', '\''])).collect();
+        match words.first().copied() {
+            Some("do" | "then" | "case") => blocks += 1,
+            Some("done" | "fi" | "esac") => blocks -= 1,
+            _ => {}
+        }
+        let looped = matches!(words.first().copied(), Some("while" | "until"));
+        if groups == 0 && blocks == 0 && !looped {
+            continue;
+        }
+        let mut bump = |name: &str| {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        };
+        let mut binding: Option<&str> = None;
+        for (k, w) in words.iter().enumerate() {
+            if let Some((name, _)) = assignment_name(w) {
+                bump(name);
+            }
+            match *w {
+                "set" | "shift" => positional = true,
+                "read" | "mapfile" | "readarray" | "unset" | "getopts" | "for" | "select" => {
+                    binding = Some(w);
+                    continue;
+                }
+                _ => {}
+            }
+            if (binding.is_some() || (k > 0 && words[k - 1] == "-v")) && is_name(w) {
+                bump(w);
+                if matches!(binding, Some("for" | "select")) {
+                    binding = None;
+                }
+            }
+        }
+        for name in default_assignments(part) {
+            bump(name);
+        }
+    }
+    (names, positional)
+}
+
+/// Whether `word` is a shell variable name.
+fn is_name(word: &str) -> bool {
+    !word.is_empty()
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !word.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// The name `word` assigns (`x=1`) or appends to (`x+=1`), and whether it
+/// appends.
+fn assignment_name(word: &str) -> Option<(&str, bool)> {
+    let (name, _) = word.split_once('=')?;
+    match name.strip_suffix('+') {
+        Some(name) => is_name(name).then_some((name, true)),
+        None => is_name(name).then_some((name, false)),
+    }
+}
+
+/// The names `${NAME:=…}` and `${NAME=…}` in `text` set when unset.
+fn default_assignments(text: &str) -> Vec<&str> {
+    text.match_indices("${")
+        .filter_map(|(at, _)| {
+            let rest = &text[at + 2..];
+            let n = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            let after = &rest[n..];
+            (is_name(&rest[..n]) && (after.starts_with(":=") || after.starts_with('='))).then_some(&rest[..n])
+        })
+        .collect()
+}
+
+/// The names the simple command `args` (with text `part`) sets in ways not
+/// followed: `unset`, `read`, `mapfile`, `getopts`, `printf -v`, `for`,
+/// `select`, `let`, a nameref or append through `declare`/`local`/`export`
+/// …, and `${NAME:=…}` (review fix 403).
+fn touched(part: &str, args: &[Word]) -> Vec<String> {
+    let mut out: Vec<String> = default_assignments(part).into_iter().map(str::to_string).collect();
+    let Some((first, rest)) = args.split_first() else { return out };
+    let operands = || rest.iter().map(|(v, _)| v.as_str()).filter(|v| !v.starts_with('-'));
+    match program(&first.0).as_str() {
+        "unset" | "read" | "mapfile" | "readarray" | "getopts" => {
+            out.extend(operands().filter(|v| is_name(v)).map(str::to_string))
+        }
+        "for" | "select" => out.extend(rest.first().filter(|(v, _)| is_name(v)).map(|(v, _)| v.clone())),
+        "printf" => {
+            for (k, (v, _)) in rest.iter().enumerate() {
+                if v == "-v" {
+                    out.extend(rest.get(k + 1).map(|(v, _)| v.clone()));
+                } else if let Some(name) = v.strip_prefix("-v").filter(|n| is_name(n)) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        "let" => out.extend(operands().filter_map(|v| {
+            let n = v.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(v.len());
+            (is_name(&v[..n]) && v[n..].contains('=')).then(|| v[..n].to_string())
+        })),
+        "declare" | "typeset" | "local" | "export" | "readonly" => {
+            let nameref = rest.iter().any(|(v, _)| v.starts_with('-') && !v.starts_with("--") && v.contains('n'));
+            for v in operands() {
+                let name = v.split_once('=').map_or(v, |(n, _)| n);
+                match name.strip_suffix('+') {
+                    Some(name) if is_name(name) => out.push(name.to_string()),
+                    _ if nameref && is_name(name) => out.push(name.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Stands for the output of `mktemp`: a new path under a temp directory, so
@@ -159,15 +304,62 @@ impl Vars {
         self.names.iter().rev().find(|(n, _)| n == name).and_then(|(_, v)| v.as_deref())
     }
 
-    /// Learns what the simple command `part` sets. A value longer than
-    /// [`MAX_VALUE`] is only known when it runs (review fix 401).
-    fn learn(&mut self, part: &str) {
+    /// Learns what the simple command `part` (words `args`) sets. A value
+    /// longer than [`MAX_VALUE`] is only known when it runs (review fix 401).
+    /// Only a `certain` command, one that runs whenever the line gets there
+    /// and in this shell, sets known values; elsewhere (`true || x=sub`,
+    /// `(x=sub)`, `if …; then x=sub; fi`, `x=sub &`, `echo | x=sub`, a
+    /// function body) what it sets is only known when it runs, as is what
+    /// `unset`, `read`, `shift`, `x+=…` on an unknown `x`, a nameref,
+    /// `source` or `eval` of unknown text touch (review fix 403).
+    fn learn(&mut self, part: &str, args: &[Word], certain: bool) {
+        let known = |vars: &Vars, name: &str, value: String| {
+            (certain && value.len() <= MAX_VALUE && !vars.volatile.iter().any(|v| v == name)).then_some(value)
+        };
         match shell_sets(part) {
             Some(Sets::Vars(vars)) => {
-                self.names.extend(vars.into_iter().map(|(n, v)| (n, (v.len() <= MAX_VALUE).then_some(v))));
+                for (name, value) in vars {
+                    let value = known(self, &name, value);
+                    self.names.push((name, value));
+                }
             }
-            Some(Sets::Positional(args)) => self.args = capped(args),
-            None => {}
+            Some(Sets::Positional(args)) => {
+                self.args = if certain && !self.positional_volatile { capped(args) } else { None };
+            }
+            None => {
+                // `x+=/../..` (with plain assignments beside it).
+                for word in assignment_words(part).unwrap_or_default() {
+                    let Some((name, append)) = assignment_name(&word) else { continue };
+                    let value = word.split_once('=').map_or("", |(_, v)| v);
+                    let joined = if append {
+                        self.get(name).map(|old| format!("{old}{value}"))
+                    } else {
+                        Some(value.to_string())
+                    };
+                    let value = joined.and_then(|v| known(self, name, v));
+                    self.names.push((name.to_string(), value));
+                }
+            }
+        }
+        for name in touched(part, args) {
+            self.names.push((name, None));
+        }
+        let first = args.first().map(|(v, _)| program(v));
+        if first.as_deref() == Some("shift") {
+            self.args = None;
+        }
+        // `source`, `.` and `eval` of text only known when it runs may set
+        // anything.
+        let unknown_code = match first.as_deref() {
+            Some("source" | ".") => true,
+            Some("eval") => args[1..].iter().any(|(_, p)| p.contains(ANY)),
+            _ => false,
+        };
+        if unknown_code {
+            for (_, value) in &mut self.names {
+                *value = None;
+            }
+            self.args = None;
         }
     }
 
@@ -338,6 +530,10 @@ struct Cx<'a> {
     /// (`cd crates/x`: 2), so `..` climbs that far before it is outside
     /// (review fix 395).
     depth: usize,
+    /// The commands walked may not run, or not in the shell they are part of
+    /// (behind `then`, `do`, `||` …): what they set is only known when they
+    /// run (review fix 403).
+    uncertain: bool,
     /// What is left of the line's [`MAX_GENERATED`] (none: no limit).
     budget: Option<&'a std::cell::Cell<usize>>,
 }
@@ -419,7 +615,23 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         let to = parts.get(k).map_or(flat.len(), |p| offset(p));
         Sep::of(written.get(from..to).unwrap_or(";"))
     };
+    let mut groups = 0i64;
+    let mut marks_before = marks.iter().peekable();
     for (k, part) in parts.iter().enumerate() {
+        // Whether the command runs whenever the line gets there, in this
+        // shell: not in a group or function body, after `&&` or `||`, in a
+        // pipeline or the background (review fix 403).
+        while let Some(&&(at, c)) = marks_before.peek()
+            && at < offset(part)
+        {
+            groups += if matches!(c, '(' | '{') { 1 } else { -1 };
+            marks_before.next();
+        }
+        let (before, after) = (gap(k), gap(k + 1));
+        let certain = !cx.uncertain
+            && groups == 0
+            && !(before.and || before.or || before.pipe)
+            && !(after.pipe || after.background);
         // A `cd` holds for what it chains to with `&&` and no further: after
         // `;`, `||`, `|`, `&` or the end of its group it may not have run, or
         // not in this shell (`cd nosuchdir; rm -r ../x`, `(cd sub); rm -r
@@ -465,7 +677,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         if let Some(why) = signals::signal_risk(&args, cx.fed, vars.finds) {
             return Some(why);
         }
-        vars.learn(part);
+        vars.learn(part, &args, certain);
         change_directory(&args, cx);
         let unwrapped = unwrap(part);
         // A shell, `source`, `eval` or `at` that runs code from a pipe, a
@@ -506,7 +718,17 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 // has no command word (review fix 400).
                 let fed =
                     cx.fed || args.first().is_some_and(|a| matches!(program(&a.0).as_str(), "xargs" | "parallel"));
-                let mut nested = Cx { fed, ..*cx };
+                // What runs behind a reserved word other than `if` and `time`
+                // (`then`, `do`, `else`, a `case` arm) may not run, or run
+                // again; a new process keeps nothing (review fix 403).
+                let same = same_shell(&args);
+                let conditional = same
+                    && !matches!(
+                        args.first().map(|(v, _)| v.as_str()),
+                        Some("if" | "time" | "eval" | "command" | "builtin")
+                    );
+                let uncertain = same && (cx.uncertain || !certain || conditional);
+                let mut nested = Cx { fed, uncertain, ..*cx };
                 // `env -C DIR`, `env --chdir=DIR` run the command there like
                 // a `cd` (review fix 391).
                 if let Some(dir) = env_chdir(&args) {
@@ -526,7 +748,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 }
                 // `if cd ~`, `eval cd /`, `time cd /` move this shell; `sh -c`,
                 // `xargs`, `timeout` and the like start a new process.
-                if same_shell(&args) {
+                if same {
                     cx.away = cx.away || nested.away;
                     cx.cdpath = cx.cdpath || nested.cdpath;
                     cx.depth = nested.depth;
@@ -2559,5 +2781,50 @@ mod tests {
             "cd sub && rm -r ../x; ls",
             "cd sub && cd deeper && rm -r ../../x || true",
         ]);
+    }
+
+    // Review fix 403, SPEC-0006 AC196: only an assignment that runs whenever
+    // the line gets there, in this shell, sets a known value; what is set
+    // elsewhere, or touched by `unset`, `shift`, `read`, an append to an
+    // unknown value, a nameref and the like, or set twice on the line, is
+    // only known when it runs (each was allowed by 387).
+    #[test]
+    fn variables_set_where_they_may_not_hold_are_unknown() {
+        assert_rails(&[
+            "x=sub; unset x; rm -r \"$x\"/*",
+            "x=~; (x=sub); rm -r \"$x\"",
+            "x=~; true || x=sub; rm -r \"$x\"",
+            "x=~; if false; then x=sub; fi; rm -r \"$x\"",
+            "x=~; f() { x=sub; }; rm -r \"$x\"",
+            "x=~; echo | x=sub; rm -r \"$x\"",
+            "x=~; x=sub & rm -r \"$x\"",
+            "x=sub; x+=/../..; rm -r \"$x\"",
+            "set -- sub ~; shift; rm -r \"$1\"",
+            "set -- ~; (set -- sub); rm -r \"$1\"",
+            "declare -n x=HOME; rm -r \"$x\"",
+            "f() { local -n x=HOME; rm -r \"$x\"; }",
+            "typeset -n x=HOME; rm -r \"$x\"",
+            // Loops and functions called later.
+            "x=sub; for i in 1 2; do rm -r \"$x\"; x=~; done",
+            "f() { x=~; }; x=sub; f; rm -r \"$x\"",
+            "set -- sub; for i in 1 2; do rm -r \"$1\"; set -- ~; done",
+            // Other ways to set a name.
+            "x=sub; read -r x < f; rm -r \"$x\"",
+            "x=sub; printf -v x %s ~; rm -r \"$x\"",
+            "x=sub; mapfile x < f; rm -r \"$x\"",
+            "x=sub; for x in ~; do rm -r \"$x\"; done",
+            "x=sub; . ./env.sh; rm -r \"$x\"",
+            "x=sub; eval \"$y\"; rm -r \"$x\"",
+            "x=sub; true && x=~; rm -r \"$x\"",
+        ]);
+        assert_not_rails(&[
+            "x=sub; rm -r \"$x\"",
+            "x=build && rm -r \"$x\"",
+            "x=build; x+=/cache; rm -r \"$x\"",
+            "set -- build dist; rm -r \"$@\"",
+            "{ x=build; }; ls",
+        ]);
+        // The append to a known value is followed.
+        assert_rails(&["x=~; x+=/.ssh; rm \"$x\""]);
     }
 }

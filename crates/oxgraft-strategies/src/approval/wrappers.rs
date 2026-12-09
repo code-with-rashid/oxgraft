@@ -2099,6 +2099,17 @@ pub(super) fn shell_sets(part: &str) -> Option<Sets> {
     }
 }
 
+/// The words of `part`, quotes removed, when each is an assignment or an
+/// append (`x=1 y+=/..`), which persist like `x=1` alone; `None` otherwise
+/// (review fix 403).
+pub(super) fn assignment_words(part: &str) -> Option<Vec<String>> {
+    let toks = tokens(part)?;
+    let assigns = |t: &Token| {
+        t.value.split_once('=').is_some_and(|(name, _)| is_assignment(&format!("{}=", name.trim_end_matches('+'))))
+    };
+    (!toks.is_empty() && toks.iter().all(assigns)).then(|| toks.into_iter().map(|t| t.value).collect())
+}
+
 /// The values of the words of `part` that were quoted or are assignments
 /// (`x='rm -r ~'`, `<<< 'rm -r ~'`), or the whole part when a quote is left
 /// open: where a command held as text may hide (review fix 387).

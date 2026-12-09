@@ -361,3 +361,19 @@ leave. The bash tool drops an inherited `CDPATH`, which could send `cd sub`
 outside (SPEC-0006 AC195). Test: `cds_hold_only_for_what_they_chain_to`.
 One earlier test case moved: `{ cd sub; }; rm -r ../build` is now a rail
 (the `cd` may have failed); `{ cd sub; } && rm -r ../build` stays allowed.
+
+## Review fix (iteration 403)
+
+Variable tracking (387) let the last assignment in the text win whatever
+the control flow: `x=~; true || x=sub; rm -r "$x"`, `x=~; (x=sub); rm -r
+"$x"`, `x=~; if false; then x=sub; fi; …`, `x=sub & …`, `echo | x=sub`,
+`unset x`, `shift`, `x+=/../..`, `declare -n x=HOME` all read as the
+harmless value, though each was a rail before 387. Now only an assignment
+that runs whenever the line gets there, in this shell, sets a known value;
+other settings and `unset`, `shift`, `read`, `mapfile`, `printf -v`, `for
+NAME in`, `let`, `${x:=…}`, namerefs, `source` and `eval` of unknown text
+make the name unknown, and a name a loop, function body, group or branch
+sets anywhere on the line is unknown throughout (the text's order says
+nothing about which value holds where there). Appends to a known value are
+followed (SPEC-0006 AC196). Test:
+`variables_set_where_they_may_not_hold_are_unknown`.

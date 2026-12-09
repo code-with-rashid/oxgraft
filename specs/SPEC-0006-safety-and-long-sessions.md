@@ -874,3 +874,17 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   not. `pushd`/`popd` of a stack entry (`+N`, `-N`) leave the workspace as
   far as this knows. The `bash` tool runs commands without an inherited
   `CDPATH`.
+- **AC196** (review fix 403, amends AC169) A variable or the positional
+  parameters keep a value set on the line only where that setting runs
+  whenever the line gets there, in this shell: not after `&&`/`||`, in a
+  pipeline, in the background, in a subshell, group or function body, or
+  behind `then`, `else`, `do` or a `case` arm. Elsewhere, and after `unset`,
+  `shift`, `read`, `mapfile`, `getopts`, `printf -v`, `for NAME in`, `let`,
+  `${NAME:=…}`, a nameref (`declare`/`local`/`typeset -n`), an append to an
+  unknown value, `source`/`.` or `eval` of unknown text, the value is only
+  known when it runs; so is a name or `set --`/`shift` that a loop, function
+  body, group or branch sets anywhere on the line. `x=~; true || x=sub;
+  rm -r "$x"`, `x=~; (x=sub); rm -r "$x"`, `x=sub; x+=/../..; rm -r "$x"`,
+  `set -- sub ~; shift; rm -r "$1"`, `declare -n x=HOME; rm -r "$x"` and
+  `f() { x=~; }; x=sub; f; rm -r "$x"` are rails; `x=build; x+=/cache;
+  rm -r "$x"` is not.
