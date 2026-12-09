@@ -232,12 +232,13 @@ pub(crate) fn server_env(
 }
 
 /// `path` (a `PATH` value) without relative entries and entries inside
-/// `workspace`, which would let the repository choose a program (SPEC-0005 AC75).
+/// `workspace`, which would let the repository choose a program (SPEC-0005
+/// AC75): inside by the rule of [`crate::util::reaches`], so an entry that is
+/// a link in the workspace (a symlinked `node_modules/.bin`) or runs through
+/// one is removed too (AC135), as for a hook (AC126).
 pub fn path_outside(workspace: &std::path::Path, path: &std::ffi::OsStr) -> std::ffi::OsString {
-    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
-    let kept: Vec<std::path::PathBuf> = std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute() && !dir.canonicalize().unwrap_or_else(|_| dir.clone()).starts_with(&ws))
-        .collect();
+    let kept: Vec<std::path::PathBuf> =
+        std::env::split_paths(path).filter(|dir| dir.is_absolute() && !crate::util::reaches(workspace, dir)).collect();
     std::env::join_paths(kept).unwrap_or_default()
 }
 
@@ -739,6 +740,41 @@ pub fn fixture_reply(msg: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SPEC-0005 AC135 (iteration 758): a `PATH` entry a sandboxed command could
+    // replace is dropped by the AC126 rule. The same vector is in
+    // `oxgraft-core` hooks and `oxgraft-tools` mcp; keep them identical.
+    #[cfg(unix)]
+    #[test]
+    fn path_outside_drops_entries_a_sandboxed_command_can_replace() {
+        let base = std::env::temp_dir().join(format!("oxgraft-path-outside-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["ws/real", "outside/bin", "outside/other"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let base = base.canonicalize().unwrap();
+        let ws = base.join("ws");
+        // A workspace link out of it (a symlinked `node_modules/.bin`).
+        std::os::unix::fs::symlink("../outside/bin", ws.join("bin")).unwrap();
+        // A link outside into the workspace.
+        std::os::unix::fs::symlink(ws.join("real"), base.join("via")).unwrap();
+        // A link outside that runs through a workspace link to a place outside.
+        std::os::unix::fs::symlink(base.join("outside"), ws.join("hop")).unwrap();
+        std::os::unix::fs::symlink(ws.join("hop/other"), base.join("through")).unwrap();
+        let path = std::env::join_paths([
+            base.join("outside/bin"),
+            ws.join("bin"),
+            base.join("outside/../ws/real"),
+            base.join("via"),
+            base.join("through"),
+            std::path::PathBuf::from("bin"),
+            base.join("outside/other"),
+        ])
+        .unwrap();
+        let kept = std::env::join_paths([base.join("outside/bin"), base.join("outside/other")]).unwrap();
+        assert_eq!(path_outside(&ws, &path), kept);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn names_are_sanitized_and_bounded() {

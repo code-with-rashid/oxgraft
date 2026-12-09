@@ -615,3 +615,14 @@ scripts) without letting a cloned repository run code unasked.
   or lines after `tools: null` give the agent no tools, with a warning
   saying why (fail closed), never every tool. A block holding only
   comments is empty: every subagent tool, as AC119 says for `tools:`.
+- **AC135** (iteration 758; amends AC75 and SPEC-0002 AC42) In an
+  untrusted workspace a stdio MCP server's `PATH` loses an entry inside the
+  workspace by the rule of AC126, as a hook's does: the entry as written
+  (`.` and `..` taken as text), the entry with its links resolved, or a
+  link met on the way (`bin -> ../outside/bin` in the workspace, or a link
+  outside that runs through one) lies in the workspace. So a symlinked
+  `node_modules/.bin` is dropped, and a sandboxed command that replaces the
+  link with a directory of its own can't choose the server's program. The
+  same rule decides which `PATH` entries a language server's or MCP
+  server's bare program name is looked up in, and whether the program found
+  (or given as an absolute path) is inside the workspace and refused.

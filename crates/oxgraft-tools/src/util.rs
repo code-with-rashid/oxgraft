@@ -114,6 +114,116 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Whether a command that can write `root` can change what `path` (as the
+/// system opens it) names (SPEC-0005 AC126, AC135): the path as written, with
+/// `.` and `..` taken as text, lies in `root`; or it does once its links are
+/// resolved; or a link met on the way (the path itself, a directory above it,
+/// or a link a link points to) sits in a directory inside `root`, where the
+/// command could replace it. A copy of `Roots::reach` in `oxgraft-core`'s
+/// hooks for one root (core and tools may not depend on each other); the two
+/// share a test vector and must stay identical.
+pub fn reaches(root: &Path, path: &Path) -> bool {
+    let given = lexical(root);
+    let real = given.canonicalize().unwrap_or_else(|_| given.clone());
+    let holds = |dir: &Path| {
+        let r = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        [&given, &real].iter().any(|root| dir.starts_with(root) || r.starts_with(root))
+    };
+    let lex = lexical(path);
+    lex.starts_with(&given)
+        || lex.starts_with(&real)
+        || holds(&resolve_existing(path))
+        || links_on_the_way(path).iter().any(|dir| holds(dir))
+}
+
+/// `path` with `.` dropped and `..` taking off the name before it, as text.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(c);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `path` with the links of its longest existing start resolved.
+fn resolve_existing(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    for base in path.ancestors().skip(1) {
+        let Ok(real) = base.canonicalize() else { continue };
+        let Ok(rest) = path.strip_prefix(base) else { break };
+        let mut out = real;
+        for c in rest.components() {
+            match c {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        return out;
+    }
+    path.to_path_buf()
+}
+
+/// The directories holding each link met while `path` is opened, links a
+/// link points to included, in the order the system meets them.
+fn links_on_the_way(path: &Path) -> Vec<PathBuf> {
+    // Push the start of `p` onto `out` (when it is absolute) and its names onto `todo`, next one last.
+    fn add(p: &Path, out: &mut PathBuf, todo: &mut Vec<std::ffi::OsString>) {
+        if p.has_root() {
+            *out = PathBuf::new();
+        }
+        let mut names = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::Prefix(_) | Component::RootDir => out.push(c),
+                c => names.push(c.as_os_str().to_os_string()),
+            }
+        }
+        todo.extend(names.into_iter().rev());
+    }
+    let mut dirs = Vec::new();
+    let mut out = PathBuf::new();
+    let mut todo = Vec::new();
+    add(path, &mut out, &mut todo);
+    let mut hops = 0;
+    while let Some(name) = todo.pop() {
+        if name == "." {
+            continue;
+        }
+        if name == ".." {
+            out.pop();
+            continue;
+        }
+        let next = out.join(&name);
+        // Nothing there: the rest are names, not links.
+        let Ok(meta) = next.symlink_metadata() else { break };
+        if !meta.file_type().is_symlink() {
+            out = next;
+            continue;
+        }
+        dirs.push(out.clone());
+        hops += 1;
+        let Ok(target) = std::fs::read_link(&next) else { break };
+        if hops > 40 {
+            break;
+        }
+        add(&target, &mut out, &mut todo);
+    }
+    dirs
+}
+
 /// Path relative to the workspace, with forward slashes, for display.
 pub fn display(workspace: &Path, path: &Path) -> String {
     let root = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());

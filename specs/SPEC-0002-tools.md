@@ -135,8 +135,8 @@ tools beat many overlapping ones) that is safe by default.
 - **AC42** The server program must be an absolute path or a bare name found on
   `PATH`; relative paths, relative `PATH` entries, `PATH` entries inside the
   workspace, and programs (or links to programs) inside the workspace are
-  refused. Its environment follows the MCP server allowlist plus `env_vars` and
-  `env`.
+  refused (inside as SPEC-0005 AC135 says). Its environment follows the MCP
+  server allowlist plus `env_vars` and `env`.
 - **AC43** The tool is offered only when a configured server handles an
   extension present in the workspace; entries without a command or extensions,
   and extensions claimed twice, are skipped with a warning.

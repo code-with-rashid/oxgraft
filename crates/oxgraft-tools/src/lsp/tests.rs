@@ -118,6 +118,11 @@ fn programs_inside_the_workspace_are_refused() {
         let link = outside.join("bin").join("link");
         std::os::unix::fs::symlink(&planted, &link).unwrap();
         assert!(err(&link.to_string_lossy(), &path(&[])).contains("inside the workspace"));
+        // SPEC-0005 AC135: a workspace link out of it (`bin2 -> ../outside/bin`) is no
+        // `PATH` entry a program is found in, and no program path is taken through it.
+        std::os::unix::fs::symlink("../outside/bin", ws.join("bin2")).unwrap();
+        assert!(err("fakels.exe", &path(&[ws.join("bin2")])).contains("not found on PATH"));
+        assert!(err(&ws.join("bin2/fakels.exe").to_string_lossy(), &path(&[])).contains("inside the workspace"));
     }
 }
 

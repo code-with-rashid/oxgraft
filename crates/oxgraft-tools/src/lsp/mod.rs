@@ -125,8 +125,9 @@ pub fn resolve_program(command: &str, workspace: &Path, path_var: Option<&std::f
     if command.is_empty() {
         return Err("`command` is empty".into());
     }
-    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
-    let inside = |p: &Path| p.canonicalize().is_ok_and(|c| c.starts_with(&ws));
+    // Inside as for a hook's `PATH` (SPEC-0005 AC126, AC135): as written, resolved,
+    // or through a link in the workspace that a sandboxed command could replace.
+    let inside = |p: &Path| crate::util::reaches(workspace, p);
     let given = Path::new(command);
     let found = if given.is_absolute() {
         if !given.is_file() {
