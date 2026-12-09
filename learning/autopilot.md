@@ -155,7 +155,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-544 regressions and cheap classes (545–552): S1, S2, S3, S4, over-asking, quadratics; record the rest as advisory gaps for ADR 0020
 - [x] Independent correctness review outside the rails (report review-core: 2 serious — subagent worktree apply/copy from a repo subdirectory —, 3 correctness — secrets cut by truncation, mid-line stream cut not retried, data-less SSE event —, 1 minor)
 - [x] Fix review-core findings (553–558; finding 3 needs a seam: proposed ADR 0021)
-- [ ] Second correctness review outside the rails: tools crate (edit/read/write tools, MCP client, skills, OS sandbox wrapper), core hooks, checkpoint/undo, compaction, CLI config; fix confirmed bugs (559+)
+- [x] Second correctness review outside the rails (report review-core2: 1 serious — `write` through a dangling symlink leaves the workspace —, 6 correctness — MCP invalid UTF-8 and CRLF SSE, hook env size, checkpoint line endings and nested repos, overlapping edit match —, 3 minor)
+- [ ] Fix review-core2 findings (559–570)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
@@ -449,3 +450,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 13:20: review-544 fixes (545–552): both regressions and both new classes fixed coarse, 3 quadratics linear, located programs and `xargs -a` allowed; S5–S11 and C1–C3 recorded as advisory gaps in ADR 0020. Re-fuzz: 1 intended ask→allow, 0 dev lines newly ask, 0 panics. No further rails rounds queued: ADR 0020 decision pending.
 - 2026-12-09 13:50: review outside the rails: 6 confirmed bugs with failing tests (worktree subdirectory apply, secrets across truncation, SSE edge cases); fixing.
 - 2026-12-09 14:20: review-core fixes (553–558): subdirectory subagents confined and apply fails closed, mid-line stream cuts retried, keepalive events skipped, same-index tool calls split, prune holds locks. Secrets across truncation need a `SecretMask` seam: ADR 0021 proposed for the maintainer.
+- 2026-12-09 14:50: second review outside the rails: 10 findings (9 with failing tests), serious one is a write through a dangling symlink escaping the workspace; fixing.
