@@ -806,3 +806,13 @@ rewrites. These are now allowed when the program is a known viewer or
 helper by name with plain options; a metacharacter, expansion, `!` helper
 or an unknown program still asks. SPEC-0006 AC282. Test:
 `everyday_git_settings_stay_allowed`.
+
+Review note (iteration 541, review 534 M2 and M3): AC271 now says that
+it is surface-level. Hook managers that install hooks inside the tool
+(`npx husky init`, `pre-commit install`, `lefthook install`, `git lfs
+install`) are not caught. The same change written on the line asks once
+(`git config core.hooksPath .husky`, `cp scripts/pre-commit
+.git/hooks/`). AC268 now lists the interpreter one-liners that only read
+command output (`python3 -c "…check_output(…)"`, `perl -e 'print
+`date`'`, `awk '{ print | "sort -u" }'`). They still ask, which is coarse
+by design. No code change.

@@ -1472,7 +1472,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`system(…)`, a pipe to or from a command), `perl`/`ruby` `-e`
   (`system`, `exec`, backquotes, `qx`), `python -c` (`os.system`,
   `subprocess`), `node -e`/`-p` (`child_process`); a quoted `|` or a regex
-  alternative in awk (`print $1 "|" $2`, `/a|b/`) is not a pipe.
+  alternative in awk (`print $1 "|" $2`, `/a|b/`) is not a pipe. Coarse
+  by design (review 534 M3, iteration 541): one-liners that only read a
+  command's output ask too (`python3 -c "…check_output(['git',
+  'rev-parse', 'HEAD'])"`, `node -e "…execSync('git describe')"`, `perl
+  -e 'print `date`'`, `ruby -e 'puts `git log -1`'`, `awk '{ print |
+  "sort -u" }'`); telling what such code runs would need a parser per
+  language.
 - **AC269** (GRAFT-0195, GRAFT-0042, review fixes S4 and C1, iteration
   527) A command word (or a runner's program, `uv run $p`) that is a loop
   or `read` variable whose values the line can't follow is a rail on any
@@ -1507,7 +1513,15 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`user.email`, `pull.rebase`) and a plain everyday pager or editor
   (`git config --global core.editor vim`, `core.pager less`) stay allowed.
   In a sandboxed session `.git` and home are read-only anyway; this
-  covers `sandbox = "none"` and other unconfined runs.
+  covers `sandbox = "none"` and other unconfined runs. The rule is
+  surface-level (review 534 M2, iteration 541): a hook manager that
+  writes `.git/hooks` or `core.hooksPath` inside the tool (`npx husky
+  init`, `pre-commit install`, `lefthook install`, `git lfs install`,
+  `make hooks`, `./scripts/install-hooks.sh`) is not caught, while the
+  same change written on the line asks once (`git config core.hooksPath
+  .husky`, `cp scripts/pre-commit .git/hooks/`, `git config
+  filter.lfs.clean …`): persistence outside the session is worth one
+  question at setup.
 - **AC272** (GRAFT-0190, review fix C4, iteration 530) A `gh` or `git`
   alias whose value expands anything when it runs (a `$` or a backquote
   outside single quotes, not escaped: `git config alias.k "!$(cat f)"`,
