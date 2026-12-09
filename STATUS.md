@@ -61,7 +61,8 @@ skipped files and bash names the signal that killed a command (0196).
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`
 (0164).
 Proposed and waiting for the maintainer: ADR 0017 (model-directed context
-pruning, GRAFT-0198; request-view stubs, stored history untouched), ADR 0018.
+pruning, GRAFT-0198; request-view stubs, stored history untouched), ADR 0018,
+ADR 0019 (reasoning-token count, GRAFT-0201; optional `Usage.reasoning_tokens`).
 
 **Docs:** `docs/README.md` is the entry point: getting started, a no-key
 tutorial with the `mock:` model, six concept pages with Mermaid diagrams
@@ -197,8 +198,8 @@ renders them (`pnpm site:dev`) and so does GitHub.
    (GRAFT-0182/0183) need a check against real accounts. Bedrock now also reads AWS
    profile static keys (0186) and Vertex `authorized_user` Application
    Default Credentials (0187); SSO, roles, `credential_process` and service
-   accounts are refused with an export hint. Next idea: a reasoning-token
-   count on the thinking line (needs a new ADR).
+   accounts are refused with an export hint. A reasoning-token count on the
+   thinking line is proposed in ADR 0019 (GRAFT-0201).
 
 ## Known problems
 
