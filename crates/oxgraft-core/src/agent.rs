@@ -1247,10 +1247,14 @@ impl<'a> Agent<'a> {
         if let Some(pinned) = &session.pinned_prompt
             && !crate::prompt::pinned_under(pinned, self.config.base_prompt.as_deref())
         {
+            // Say which changed: a profile, or Oxgraft's own base after an
+            // upgrade (review fix 447).
+            let reason = crate::prompt::repin_reason(pinned, self.config.base_prompt.as_deref());
             emit(&Event::Warning {
-                message: "this session's system prompt was pinned with other base instructions (another profile's \
-                          `system_prompt`); pinned again with this profile's, so the prompt cache starts over once"
-                    .into(),
+                message: format!(
+                    "this session's system prompt was pinned with other base instructions: {reason}; pinned again \
+                     with the current ones, so the prompt cache starts over once"
+                ),
             });
             session.pinned_prompt = None;
         }

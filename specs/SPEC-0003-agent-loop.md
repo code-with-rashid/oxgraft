@@ -572,3 +572,8 @@ trips. Every step is an event on the protocol stream.
   usage error. A task may carry `mock.<profile>.json`, which that profile
   replays instead of `mock.json`, so a profile's own script never changes
   what the other profiles cover.
+- **AC155** (review fix 447, amends AC153) The warning for a pinned
+  prompt pinned again says which base instructions changed: Oxgraft's own
+  since the pin (an upgrade), or a profile's `system_prompt` (told apart by
+  the one-line `<untrusted>` rule that follows a profile's text), so an
+  upgrade of Oxgraft's base instructions isn't blamed on another profile.

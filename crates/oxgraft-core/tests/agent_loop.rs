@@ -5045,3 +5045,39 @@ fn a_pinned_prompt_follows_the_profiles_base_on_resume() {
     assert!(!turn(Some("You are a terse agent."), &mut session));
     assert!(turn(None, &mut session), "back to Oxgraft's own");
 }
+
+// Review fix 447, SPEC-0003 AC155: the warning says which base changed: a
+// session pinned under an older Oxgraft base (an upgrade) is not blamed on
+// another profile's `system_prompt`.
+#[test]
+fn a_repin_warning_names_what_changed() {
+    let ws = Ws::new("repin-reason");
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let turn = |base: Option<&str>, session: &mut Session| {
+        let provider = Mock::new(serde_json::from_value(json!({"turns": [{"text": "ok"}]})).unwrap());
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.pin_system_prompt = true;
+        config.base_prompt = base.map(str::to_string);
+        let agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+        let mut events = Vec::new();
+        agent.run(session, "hi", &mut |e| events.push(e.clone()));
+        events.iter().find_map(|e| match e {
+            Event::Warning { message } if message.contains("pinned again") => Some(message.clone()),
+            _ => None,
+        })
+    };
+    let mut session = Session::new("mock", "test", &ws.0);
+    assert_eq!(turn(None, &mut session), None);
+    // As if an older Oxgraft had pinned it with other base instructions.
+    let pinned = session.pinned_prompt.clone().unwrap();
+    session.pinned_prompt = Some(pinned.replacen("You are Oxgraft", "You were Oxgraft", 1));
+    let upgrade = turn(None, &mut session).unwrap();
+    assert!(upgrade.contains("an upgrade") && !upgrade.contains("profile"), "{upgrade}");
+    let profile = turn(Some("You are a terse agent."), &mut session).unwrap();
+    assert!(profile.contains("this profile has its own `system_prompt`"), "{profile}");
+    let other = turn(Some("You are a careful agent."), &mut session).unwrap();
+    assert!(other.contains("another `system_prompt`"), "{other}");
+    let back = turn(None, &mut session).unwrap();
+    assert!(back.contains("uses Oxgraft's base instructions"), "{back}");
+}

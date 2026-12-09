@@ -41,6 +41,24 @@ pub fn pinned_under(pinned: &str, base: Option<&str>) -> bool {
     pinned.starts_with(&format!("{}\n\nEnvironment:\n", head(base.unwrap_or(BASE))))
 }
 
+/// Why a pinned system prompt isn't [`pinned_under`] `base`, for the warning
+/// when it is pinned again (SPEC-0003 AC155, review fix 447): a profile's
+/// head ends with [`UNTRUSTED_RULE`] on one line, Oxgraft's own doesn't, so
+/// a change of Oxgraft's base instructions (an upgrade) isn't blamed on a
+/// profile.
+pub fn repin_reason(pinned: &str, base: Option<&str>) -> &'static str {
+    let pinned_head = pinned.split("\n\nEnvironment:\n").next().unwrap_or_default();
+    let by_profile = pinned_head.ends_with(UNTRUSTED_RULE);
+    match (by_profile, base.is_some()) {
+        (false, false) => "Oxgraft's base instructions changed since it was pinned (an upgrade)",
+        (false, true) => "it was pinned with Oxgraft's base instructions and this profile has its own `system_prompt`",
+        (true, false) => {
+            "it was pinned with a profile's `system_prompt` and this profile uses Oxgraft's base instructions"
+        }
+        (true, true) => "it was pinned with another `system_prompt` than this profile's",
+    }
+}
+
 /// Build the system prompt for a workspace.
 pub fn system_prompt(workspace: &Path, today: &str) -> String {
     system_prompt_with(workspace, today, &project_instructions(workspace))

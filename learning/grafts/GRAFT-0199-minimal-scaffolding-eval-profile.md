@@ -150,3 +150,12 @@ not on one line), and a task may carry `mock.<profile>.json`:
 `mock.json` is back to the original script and `minimal` replays
 `mock.minimal.json` (SPEC-0003 AC154). Tests: `scripts/eval.test.mjs`
 (run by `pnpm check:repo`) and the smoke run.
+
+## Review fix (iteration 447)
+
+438's warning always blamed "another profile's `system_prompt`", so any
+future change to Oxgraft's own base instructions would have told every
+pinned session a wrong story. The warning now names what changed:
+Oxgraft's base (an upgrade), or a profile's `system_prompt` in either
+direction, told apart by the one-line `<untrusted>` rule that follows a
+profile's text (SPEC-0003 AC155). Test: `a_repin_warning_names_what_changed`.
