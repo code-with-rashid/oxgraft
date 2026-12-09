@@ -15,6 +15,13 @@ use oxgraft_seams::{EditError, EditFormat, Origin, Provenance, Seam, Strategy, S
 /// The envelope lines are optional (the `edit` tool already names the file).
 /// Each hunk's old text (context + removed lines) must match exactly one place,
 /// searching after the `@@` anchor line when one is given; trailing whitespace is ignored.
+/// Consecutive `@@` lines narrow successively (`@@ class B:` then
+/// `@@ def __init__(self):` finds the first `def __init__` after `class B:`),
+/// as in Codex's format. An anchor matches a line equal to it once both are
+/// trimmed, and only when no line is, a line that contains it. A hunk with no
+/// old lines (a pure insertion) goes right after its last anchor; its first
+/// anchor must then match exactly one line, or the hunk fails as ambiguous
+/// rather than guess (SPEC-0002 AC115).
 /// A unified-diff header (`@@ -1,3 +1,3 @@`, with or without a section name
 /// after it) is taken as a plain `@@`: its line numbers and name are ignored.
 /// When a hunk ending in blank context lines (often a stray blank line before
@@ -46,7 +53,8 @@ impl Strategy for ApplyPatch {
 
 #[derive(Clone)]
 struct Hunk {
-    anchor: Option<String>,
+    /// The `@@` anchors, outermost first; each is sought after the previous one.
+    anchors: Vec<String>,
     old: Vec<String>,
     new: Vec<String>,
     /// For each line of `new`: the index in `old` of the same context line,
@@ -56,8 +64,9 @@ struct Hunk {
 }
 
 impl Hunk {
-    fn empty(anchor: Option<String>) -> Self {
-        Hunk { anchor, old: Vec::new(), new: Vec::new(), context: Vec::new() }
+    fn empty(anchor: &str) -> Self {
+        let anchors = if anchor.is_empty() { Vec::new() } else { vec![anchor.to_string()] };
+        Hunk { anchors, old: Vec::new(), new: Vec::new(), context: Vec::new() }
     }
 }
 
@@ -83,16 +92,23 @@ fn parse(edit: &str) -> Result<Vec<Hunk>, EditError> {
             continue; // Begin/End Patch, Update File, End of File
         }
         if let Some(rest) = line.strip_prefix("@@") {
-            if let Some(h) = current.take()
-                && (!h.old.is_empty() || !h.new.is_empty())
-            {
-                hunks.push(h);
-            }
             let anchor = if unified_header(rest) { "" } else { rest.trim() };
-            current = Some(Hunk::empty((!anchor.is_empty()).then(|| anchor.to_string())));
+            match current.as_mut() {
+                // An `@@` line right after another narrows it (SPEC-0002 AC115);
+                // it used to replace it.
+                Some(h) if h.old.is_empty() && h.new.is_empty() => {
+                    if !anchor.is_empty() {
+                        h.anchors.push(anchor.to_string());
+                    }
+                }
+                _ => {
+                    hunks.extend(current.take());
+                    current = Some(Hunk::empty(anchor));
+                }
+            }
             continue;
         }
-        let hunk = current.get_or_insert_with(|| Hunk::empty(None));
+        let hunk = current.get_or_insert_with(|| Hunk::empty(""));
         match line.chars().next() {
             Some('+') => {
                 hunk.new.push(line[1..].to_string());
@@ -176,18 +192,24 @@ fn apply_tier(lines: &mut Vec<String>, hunk: &Hunk, typographic: bool) -> Result
 }
 
 fn apply_exact(lines: &mut Vec<String>, hunk: &Hunk, typographic: bool) -> Result<(), EditError> {
-    use super::typographic::{contains, lines_eq};
-    let start = match &hunk.anchor {
-        Some(a) => lines
-            .iter()
-            .position(|l| l.trim() == a.trim() || l.contains(a.trim()) || (typographic && contains(l, a.trim())))
-            .map(|i| i + 1)
-            .ok_or_else(|| EditError::NotFound(format!("@@ {a}")))?,
-        None => 0,
-    };
+    use super::typographic::lines_eq;
+    // Each anchor is sought after the previous one's line (SPEC-0002 AC115).
+    let mut start = 0;
+    for (k, a) in hunk.anchors.iter().enumerate() {
+        let found = anchor_lines(lines, start, a, typographic);
+        let Some(&first) = found.first() else {
+            return Err(EditError::NotFound(format!("@@ {a}")));
+        };
+        // Where a pure insertion goes is decided by its anchors alone: the
+        // outermost one must name one line (the inner ones narrow from it).
+        if k == 0 && hunk.old.is_empty() && found.len() > 1 {
+            return Err(EditError::Ambiguous(found.len()));
+        }
+        start = first + 1;
+    }
     if hunk.old.is_empty() {
-        // Pure insertion: after the anchor, or at the end of the file.
-        let at = if hunk.anchor.is_some() { start } else { lines.len() };
+        // Pure insertion: after the last anchor, or at the end of the file.
+        let at = if hunk.anchors.is_empty() { lines.len() } else { start };
         lines.splice(at..at, hunk.new.iter().cloned());
         return Ok(());
     }
@@ -223,6 +245,21 @@ fn apply_exact(lines: &mut Vec<String>, hunk: &Hunk, typographic: bool) -> Resul
         [] => Err(EditError::NotFound(hunk.old.join("\n"))),
         many => Err(EditError::Ambiguous(many.len())),
     }
+}
+
+/// Lines at or after `from` that the `@@` anchor `a` names: those equal to it
+/// once both are trimmed or, only when there are none, those containing it
+/// (typographic punctuation read as ASCII in that tier).
+fn anchor_lines(lines: &[String], from: usize, a: &str, typographic: bool) -> Vec<usize> {
+    use super::typographic::{contains, lines_eq};
+    let a = a.trim();
+    let tail = || lines.iter().enumerate().skip(from);
+    let exact: Vec<usize> =
+        tail().filter(|(_, l)| l.trim() == a || (typographic && lines_eq(l.trim_start(), a))).map(|(i, _)| i).collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    tail().filter(|(_, l)| l.contains(a) || (typographic && contains(l, a))).map(|(i, _)| i).collect()
 }
 
 impl EditFormat for ApplyPatch {
@@ -329,6 +366,46 @@ mod tests {
         let once = ApplyPatch.apply("intro\nsay \"hi\" now\nend\n", patch).unwrap();
         assert_eq!(once, "intro\nsay “hi” now\nand then wave\nend\n");
         assert!(matches!(ApplyPatch.apply(&once, patch), Err(EditError::NotFound(_))));
+    }
+
+    const CLASSES: &str =
+        "class A:\n    def __init__(self):\n        pass\n\nclass B:\n    def __init__(self):\n        pass\n";
+
+    // SPEC-0002 AC115 (review fix): consecutive `@@` anchors narrow
+    // successively; a pure insertion goes after the last one.
+    #[test]
+    fn nested_anchors_narrow_successively() {
+        let patch = "*** Begin Patch\n*** Update File: a.py\n@@ class B:\n@@     def __init__(self):\n+        self.b = 1\n*** End Patch";
+        assert_eq!(
+            ApplyPatch.apply(CLASSES, patch).unwrap(),
+            "class A:\n    def __init__(self):\n        pass\n\nclass B:\n    def __init__(self):\n        self.b = 1\n        pass\n"
+        );
+        // With old lines too: the change lands in class B, not class A.
+        let patch = "@@ class B:\n@@ def __init__(self):\n-        pass\n+        return\n";
+        assert!(
+            ApplyPatch.apply(CLASSES, patch).unwrap().ends_with("class B:\n    def __init__(self):\n        return\n")
+        );
+        // An inner anchor that isn't after the outer one fails.
+        assert!(matches!(ApplyPatch.apply(CLASSES, "@@ class B:\n@@ class A:\n+x\n"), Err(EditError::NotFound(_))));
+    }
+
+    // SPEC-0002 AC115: a pure insertion's anchor that names several lines is
+    // refused, never applied at the first; a line equal to the anchor wins
+    // over lines that merely contain it.
+    #[test]
+    fn insertion_anchors_must_be_unique_and_prefer_whole_lines() {
+        assert_eq!(
+            ApplyPatch.apply(CLASSES, "@@ def __init__(self):\n+        self.x = 1\n"),
+            Err(EditError::Ambiguous(2))
+        );
+        let file = "# see main() below\nmain()\nend\n";
+        assert_eq!(
+            ApplyPatch.apply(file, "@@ main()\n+inserted\n").unwrap(),
+            "# see main() below\nmain()\ninserted\nend\n"
+        );
+        // Only substring matches: still one line, or refused.
+        assert_eq!(ApplyPatch.apply("fn a() {\nx\n", "@@ fn a\n+y\n").unwrap(), "fn a() {\ny\nx\n");
+        assert_eq!(ApplyPatch.apply("fn a1() {\nfn a2() {\n", "@@ fn a\n+y\n"), Err(EditError::Ambiguous(2)));
     }
 
     // A move is refused, not silently turned into an in-place edit (kilocode review).
