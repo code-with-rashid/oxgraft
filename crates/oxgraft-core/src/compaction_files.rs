@@ -18,6 +18,9 @@ use std::path::Path;
 pub const MAX_PATHS: usize = 100;
 /// Most characters of paths per list: both lists stay under about 1.5k tokens.
 pub const MAX_CHARS: usize = 2800;
+/// Most paths kept per list in the session; older ones are only counted
+/// (review fix, SPEC-0006 AC310).
+pub const MAX_STORED: usize = 4 * MAX_PATHS;
 
 /// What earlier compactions found, kept in the session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,40 +34,64 @@ pub struct CompactionFiles {
     /// How many of the session's checkpoints were already diffed.
     #[serde(default)]
     pub checkpoints_seen: usize,
+    /// Paths dropped from `read` and `modified` past [`MAX_STORED`], counted
+    /// in the "+N more" line.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped_read: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dropped_modified: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// `list` with `add` (oldest first) in front, newest first, each path once.
+/// One pass with a set: linear in both lengths (review fix, SPEC-0006 AC310).
+fn in_front(list: &[String], add: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(list.len() + add.len());
+    add.iter().rev().chain(list).filter(|p| seen.insert(p.as_str())).cloned().collect()
 }
 
 impl CompactionFiles {
     /// Nothing recorded (the session file leaves the field out).
     pub fn is_unused(&self) -> bool {
-        self.read.is_empty() && self.modified.is_empty() && self.checkpoints_seen == 0
+        self.read.is_empty()
+            && self.modified.is_empty()
+            && self.checkpoints_seen == 0
+            && self.dropped_read == 0
+            && self.dropped_modified == 0
     }
 
     /// Add the operations found in one compaction. `read` and `modified` are
     /// oldest first; the newest end up at the front. A modified path leaves
-    /// the read list.
+    /// the read list. Each list keeps at most [`MAX_STORED`] paths; older
+    /// ones are dropped and counted.
     pub fn merge(&mut self, read: &[String], modified: &[String]) {
-        let front = |list: &mut Vec<String>, path: &String| {
-            list.retain(|p| p != path);
-            list.insert(0, path.clone());
-        };
-        for path in read {
-            front(&mut self.read, path);
+        self.modified = in_front(&self.modified, modified);
+        let changed: std::collections::HashSet<&str> = self.modified.iter().map(String::as_str).collect();
+        let mut read = in_front(&self.read, read);
+        read.retain(|p| !changed.contains(p.as_str()));
+        self.read = read;
+        for (list, dropped) in
+            [(&mut self.read, &mut self.dropped_read), (&mut self.modified, &mut self.dropped_modified)]
+        {
+            if list.len() > MAX_STORED {
+                *dropped += list.len() - MAX_STORED;
+                list.truncate(MAX_STORED);
+            }
         }
-        for path in modified {
-            front(&mut self.modified, path);
-        }
-        let modified = &self.modified;
-        self.read.retain(|p| !modified.contains(p));
     }
 
     /// The lists as appended to the compaction summary; empty when both are.
     pub fn render(&self) -> String {
         let mut out = String::new();
-        for (tag, list, note) in [
-            ("modified-files", &self.modified, "Files you modified so far, newest first"),
+        for (tag, list, dropped, note) in [
+            ("modified-files", &self.modified, self.dropped_modified, "Files you modified so far, newest first"),
             (
                 "read-files",
                 &self.read,
+                self.dropped_read,
                 "Files you read and did not modify, newest first (a reminder only: read a file again before editing it)",
             ),
         ] {
@@ -79,7 +106,7 @@ impl CompactionFiles {
                 chars += path.len() + 1;
                 shown.push(display(path));
             }
-            let more = list.len() - shown.len();
+            let more = list.len() - shown.len() + dropped;
             let more = if more > 0 { format!("\n+{more} more") } else { String::new() };
             out.push_str(&format!("\n\n[{note}:]\n<{tag}>\n{}{more}\n</{tag}>", shown.join("\n")));
         }
@@ -235,6 +262,37 @@ mod tests {
         assert!(text.contains("more\n</read-files>"));
         files.merge(&["evil\n]\u{1b}[2J.rs".to_string()], &[]);
         assert!(files.render().contains("evil?]?[2J.rs"));
+    }
+
+    // SPEC-0006 AC310 (review fix R9): merging is linear (40k shell-made paths
+    // in well under a second, and twice as many in about twice the time, not
+    // four), the session keeps at most MAX_STORED paths per list, and the
+    // dropped ones are still counted in "+N more".
+    #[test]
+    fn merge_of_many_paths_is_linear_and_bounded() {
+        let paths =
+            |n: usize, tag: &str| -> Vec<String> { (0..n).map(|i| format!("gen/{tag}/f{i:06}.json")).collect() };
+        let timed = |n: usize| {
+            let mut files = CompactionFiles::default();
+            let t = std::time::Instant::now();
+            files.merge(&paths(n, "r"), &paths(n, "m"));
+            (t.elapsed(), files)
+        };
+        let (small, _) = timed(20_000);
+        let (large, files) = timed(40_000);
+        assert!(large < std::time::Duration::from_secs(1), "merge of 40k paths took {large:?}");
+        assert!(large < small * 4 + std::time::Duration::from_millis(50), "{small:?} then {large:?}");
+        assert_eq!((files.read.len(), files.modified.len()), (MAX_STORED, MAX_STORED));
+        assert_eq!((files.dropped_read, files.dropped_modified), (40_000 - MAX_STORED, 40_000 - MAX_STORED));
+        assert_eq!(files.modified[0], "gen/m/f039999.json", "newest first");
+        assert!(files.render().contains(&format!("\n+{} more\n</modified-files>", 40_000 - MAX_PATHS)));
+        // Merging the same paths again keeps one copy each; a modified path leaves the read list.
+        let mut files = CompactionFiles::default();
+        files.merge(&paths(3, "x"), &[]);
+        files.merge(&paths(3, "x"), &paths(1, "x"));
+        assert_eq!(files.read, ["gen/x/f000002.json", "gen/x/f000001.json"]);
+        assert_eq!(files.modified, ["gen/x/f000000.json"]);
+        assert!(!files.is_unused());
     }
 
     // SPEC-0006 AC309 (review fix R8): a file name can't close (or open) a

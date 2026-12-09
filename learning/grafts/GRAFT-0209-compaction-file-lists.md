@@ -131,3 +131,13 @@ the block early inside a summary the model is told to trust (a cloned
 repository picks its own file names). `<` and `>` now show as `&lt;`/`&gt;`,
 and U+2028/U+2029 and bidi controls as `?` (SPEC-0006 AC309). Test:
 `compaction_files::tests::file_names_cannot_close_the_block`.
+
+## Review fix (iteration 606)
+
+Only rendering was capped: the session stored every path forever, and `merge`
+did a `retain` plus `insert(0, …)` per path (quadratic: 40k shell-made paths
+from a generator or an unignored build directory took about 2 s, more with
+every compaction). Merging is now one pass with a set, and each stored list
+keeps the newest 400 paths (`4 * MAX_PATHS`) with a dropped-path counter that
+feeds the "+N more" line (SPEC-0006 AC310). Test:
+`compaction_files::tests::merge_of_many_paths_is_linear_and_bounded`.

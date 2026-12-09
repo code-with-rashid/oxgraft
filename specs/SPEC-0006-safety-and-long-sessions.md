@@ -1851,3 +1851,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `&gt;`, and line and paragraph separators (U+2028, U+2029) and bidi
   controls (U+061C, U+200E, U+200F, U+202A-202E, U+2066-2069) show as `?`,
   as control characters do.
+- **AC310** (review fix, iteration 606; amends AC299) The session keeps at
+  most 400 paths per compaction file list (the newest); older ones are
+  dropped and only counted, and the count is added to the list's `+N more`
+  line. Adding a compaction's paths takes time linear in the number of
+  paths (one pass with a set), so 40,000 shell-made paths merge in well
+  under a second.
