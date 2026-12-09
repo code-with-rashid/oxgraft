@@ -550,3 +550,22 @@ backquote inside a subscript (`name[…]`), or `[$(`, is now a rail; and,
 for the minor case `echo $((X=-1)); kill $X`, a line that assigns in
 arithmetic and names a signal sender is one too (SPEC-0006 AC223). Test:
 `substitutions_in_array_subscripts_are_rails`.
+
+## Review fix (iteration 469)
+
+The list of programs that "never run their words" held some that do:
+`rg --pre rm x ~` runs `rm` on each file, `man -P CMD`, `MANPAGER=CMD
+man`, `jj util exec -- rm -r ~`, `hg --config 'hooks.pre-status=…'`, `svn
+--config-option …editor-cmd=…` and `gh alias set --shell` all ran their
+command unjudged, and `tar --checkpoint-action=exec=CMD` hid it behind a
+second `=`. Removing those programs from the list outright made commit
+messages rails (`gh pr create --title 'rm -r ~ is gone'` must stay
+allowed), so each keeps its place except where a word that runs a command
+is present: `--pre`/`--pager` are a rail on any program; the subcommands
+and settings named above make the program judged like an unknown runner;
+every `=` of an argument starts a value judged as a script; and an
+assignment to a variable a program reads a command from (`*PAGER`,
+`*EDITOR`, `VISUAL`, `*COMMAND`, `LESSOPEN` …) has its value judged
+(SPEC-0006 AC224). Interpreters (`awk 'BEGIN{system(…)}'`, `perl -e`,
+`vim -c '!…'`) stay out of scope. Test:
+`commands_named_in_options_and_configuration_are_judged`.

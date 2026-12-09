@@ -67,6 +67,7 @@ const CLEAN_IGNORED: &str = "it deletes ignored files too (`git clean -x`), such
 const UNINSPECTABLE: &str = "it deletes or overwrites files and can't be inspected";
 const TOO_LARGE: &str = "it expands to more text than can be inspected (variables, brace lists or printed text)";
 const ALIAS: &str = "it defines an alias, which changes what later commands run in ways that can't be inspected";
+const RUNS: &str = "it runs a command named in an option (a preprocessor or pager), which can't be inspected";
 const SUBSCRIPT: &str = "it hides a command in an array subscript, which arithmetic runs where it can't be inspected";
 const SPLIT: &str =
     "it changes how words are split (`IFS`) and expands variables unquoted, so its commands can't be inspected";
@@ -674,6 +675,48 @@ fn inert(part: &str) -> bool {
     plain_word(word)
         && (PRINTERS.contains(&name.as_str()) || NOT_RUNNERS.contains(&name.as_str()))
         && !matches!(name.as_str(), "git" | "cd" | "read" | ":")
+        && !{
+            let words: Vec<&str> = raw_words(part).into_iter().map(|w| w.trim_matches(['"', '\''])).collect();
+            words.iter().any(|w| takes_command(w)) || runs_commands(&name, &words)
+        }
+}
+
+/// Whether the version control or manual program `name` with the words
+/// `words` runs a command they name, so it isn't one that never runs its
+/// words (review fix 469): `gh alias set --shell`, `gh extension exec`,
+/// `jj util exec`, a `--config` of `jj` or `hg` (hooks, pagers), `svn
+/// --config-option`, `man -P`/`--pager`/`-H`/`--html`.
+fn runs_commands(name: &str, words: &[&str]) -> bool {
+    let has = |w: &str| words.contains(&w);
+    let starts = |p: &str| words.iter().any(|w| w.starts_with(p));
+    match name {
+        "gh" => (has("alias") && (has("--shell") || has("-s"))) || (has("extension") && has("exec")),
+        "jj" => (has("util") && has("exec")) || starts("--config"),
+        "hg" => starts("--config"),
+        "svn" => starts("--config-option"),
+        "man" => words
+            .iter()
+            .any(|w| w.starts_with("-P") || w.starts_with("-H") || takes_command(w) || w.starts_with("--html")),
+        _ => false,
+    }
+}
+
+/// Options that name a command the program runs (`rg --pre CMD` on each
+/// file, `ack --pager=CMD`): review fix 469.
+const COMMAND_OPTIONS: &[&str] = &["--pre", "--pager"];
+
+/// Whether `word` is one of the [`COMMAND_OPTIONS`], alone or with `=`.
+fn takes_command(word: &str) -> bool {
+    COMMAND_OPTIONS.iter().any(|o| word.strip_prefix(o).is_some_and(|rest| rest.is_empty() || rest.starts_with('=')))
+}
+
+/// Whether the name of a variable a program reads a command from
+/// (`MANPAGER`, `GIT_EDITOR`, `GIT_SSH_COMMAND`, `LESSOPEN` …): its value
+/// is judged as a script (review fix 469).
+fn names_a_command(name: &str) -> bool {
+    ["PAGER", "EDITOR", "VISUAL", "BROWSER", "COMMAND", "_CMD", "LESSOPEN", "LESSCLOSE", "RUNNER", "SHELL", "HOOK"]
+        .iter()
+        .any(|n| name.contains(n))
 }
 
 /// Whether `word` is written plainly: letters, digits and `._-/+[`, so no
@@ -1597,6 +1640,17 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         if part.contains("BASH_ALIASES") {
             return Some(ALIAS);
         }
+        // `MANPAGER='rm -r ~' man ls`, `export GIT_EDITOR='pkill node'`: a
+        // variable a program reads a command from (review fix 469).
+        for word in text_words(part) {
+            if let Some((name, value)) = word.split_once('=')
+                && names_a_command(name)
+                && (mentions_verb(value) || signals::mentions_any_signaller(value))
+                && let Some(why) = walk(value, &mut { *cx }, &mut vars.clone(), depth + 1)
+            {
+                return Some(why);
+            }
+        }
         // In a line that defines a function, a command that destroys or
         // signals what the positional parameters name may be a function body
         // its callers pass anything (`f() { kill "$@"; }; f -1`): review fix
@@ -2017,9 +2071,14 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
     let name = program(&args.first()?.0);
     let known =
         NOT_RUNNERS.contains(&name.as_str()) || PRINTERS.contains(&name.as_str()) || RECALLED.contains(&name.as_str());
+    // `rg --pre rm x ~` runs `rm` on each file it reads (review fix 469).
+    if args[1..].iter().any(|(v, _)| takes_command(v)) {
+        return Some(RUNS);
+    }
     // A function the line defines runs its body, whatever its name (review
     // fix 464: `cat() { "$@"; }; cat rm -r ~`).
-    if known && !vars.functions.contains(&name) {
+    let words: Vec<&str> = args.iter().map(|(v, _)| v.as_str()).collect();
+    if known && !vars.functions.contains(&name) && !runs_commands(&name, &words) {
         return None;
     }
     // `docker exec app rm -r /app/node_modules`, `kubectl exec pod -- rm -r
@@ -2075,8 +2134,10 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         }
     }
     for (v, _) in &args[1..] {
-        // `--run=rm -r ~`, `x='rm -r ~'`: the value after `=` too.
-        for text in std::iter::once(v.as_str()).chain(v.split_once('=').map(|(_, t)| t)) {
+        // `--run=rm -r ~`, `x='rm -r ~'`: the value after `=` too, and after
+        // each later one (review fix 469: `--checkpoint-action=exec=rm -r ~`).
+        let values = v.match_indices('=').map(|(at, _)| &v[at + 1..]).take(8);
+        for text in std::iter::once(v.as_str()).chain(values) {
             // A signaller too: `nix-shell --run 'pkill node'` (review fix 405).
             if text.contains(char::is_whitespace)
                 && ((!in_container && mentions_verb(text)) || signals::mentions_any_signaller(text))
@@ -4631,6 +4692,38 @@ mod tests {
             "echo $((1 + 2)); kill %1",
             "for ((i = 0; i < 3; i++)); do echo $i; done",
             "if (( x == 1 )); then kill %1; fi",
+        ]);
+    }
+
+    // Review fix 469, SPEC-0006 AC224: programs that run commands named in
+    // options, configuration or variables are judged.
+    #[test]
+    fn commands_named_in_options_and_configuration_are_judged() {
+        assert_rails(&[
+            "rg --pre rm x ~",
+            "rg --pre=rm x ~",
+            "ack --pager='rm -r ~' x",
+            "man -P 'rm -r /home/me' ls",
+            "MANPAGER='rm -r /home/me' man ls",
+            "export GIT_EDITOR='pkill node'; git commit",
+            "jj util exec -- rm -r ~",
+            "jj util exec -- pkill node",
+            "hg --config 'hooks.pre-status=rm -r ~' status",
+            "svn --config-option 'config:helpers:editor-cmd=rm -r ~' commit",
+            "gh alias set --shell x 'rm -r ~'",
+            "tar --checkpoint=1 --checkpoint-action=exec='rm -r ~' -cf x.tar src",
+        ]);
+        assert_not_rails(&[
+            "rg 'rm -r ~' scripts",
+            "rg --pre-glob '*.pdf' foo",
+            "grep -rn 'pkill node' docs",
+            "man ls",
+            "man -k signal",
+            "gh pr create --title 'Fix' --body 'Run rm -r build to clean'",
+            "gh pr view 12",
+            "GIT_PAGER=cat git log -5",
+            "EDITOR=vim git commit",
+            "tar -czf x.tar.gz src",
         ]);
     }
 }

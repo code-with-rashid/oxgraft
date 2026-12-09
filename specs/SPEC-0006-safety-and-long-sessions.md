@@ -1109,3 +1109,18 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   sends signals is a rail too. `test -v 'a[$(touch p)]'`,
   `X='a[$(touch p)]'; echo $((X))` and `echo $((X=-1)); kill $X` are
   rails; `[ -n "$(git status --porcelain)" ]` and `arr[0]=$(date)` are not.
+- **AC224** (review fix 469, amends AC169 and AC213) A program that never
+  runs its words stops counting as one where an option, subcommand or
+  setting names a command it runs: `--pre` and `--pager` (on any program)
+  are a rail; `gh alias set --shell`, `gh extension exec`, `jj util exec`,
+  `jj`/`hg --config`, `svn --config-option` and `man -P`/`--pager`/`-H`
+  are judged like an unknown runner; a value after any `=` of an argument
+  is judged as a script (`--checkpoint-action=exec=…`); and an assignment
+  to a variable a program reads a command from (`MANPAGER`, `GIT_EDITOR`,
+  `GIT_SSH_COMMAND`, `LESSOPEN` …) has its value judged as a script.
+  `rg --pre rm x ~`, `man -P 'rm -r /home/me' ls`, `MANPAGER='rm -r
+  /home/me' man ls`, `jj util exec -- pkill node`, `hg --config
+  'hooks.pre-status=rm -r ~' status` and `tar
+  --checkpoint-action=exec='rm -r ~' -cf x.tar src` are rails; `rg 'rm -r
+  ~' scripts`, `man -k signal`, `gh pr create --title 'rm -r ~ is gone'`
+  and `GIT_PAGER=cat git log -5` are not.
