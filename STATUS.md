@@ -126,6 +126,13 @@ Command Line Tools the `/usr/bin/git` stub now refuses the sandbox (unconfirmed;
 should `trusted_git` skip the stub?). Also: is refusing a symlinked include
 target in the workspace acceptable, and is the placeholder file for a missing
 include preferred over a read-only parent or refusal?
+Open (review-regress4, fixes 726–739 in flight): the hook-script pins from
+701 miss `$OXGRAFT_WORKSPACE/...` and other common command forms, and a
+background command can swap a pinned script between the check and the run;
+until fixed, treat hook pinning as partial. Questions: pin `$OXGRAFT_WORKSPACE`
+hooks by expanding it, or refuse them? may hooks run from a pinned private copy
+of the script (closes the race, breaks scripts that use `$0`)? is a non-UTF-8
+workspace path supported by the sandbox, or refused up front?
 Extensions (700–707), behaviour changes for the maintainer: writing subagents
 run no `verify_command`, and their hooks start in the parent workspace without
 secrets; hook scripts in the workspace, temp dir or sandbox-writable roots are
