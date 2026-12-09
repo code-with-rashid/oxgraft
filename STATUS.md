@@ -3,13 +3,14 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–367._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–369._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
-all 17 watched harnesses re-reviewed at their latest tags, nine newly
-discovered harnesses reviewed and watched (26 in total), a quieter watcher
-with harness discovery, an offline eval runner, and ~80 grafts and fixes
+all 17 watched harnesses re-reviewed at their latest tags, eleven newly
+discovered harnesses reviewed and watched (28 in total, jcode and DeepCode
+added 2026-12-09), a quieter watcher
+with harness discovery, an offline eval runner, and ~170 grafts and fixes
 (iterations 157–279, four independent reviews with their fixes). Work
 queue and log: `learning/autopilot.md`. A scheduled task runs a weekly triage
 of the harness-watch issue (Tuesdays). Nothing in PR #4 changes

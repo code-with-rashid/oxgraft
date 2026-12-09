@@ -36,17 +36,19 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | kilocode | v7.8.44 | 0126, 0127, 0128, 0129, 0130, 0148 |
 | roo-code | not reviewed (archived) | — |
 | continue | v2.0.0-vscode (archived) | — |
-| qwen-code | v0.29.6 | 0040, 0054, 0137 |
-| openhands | v1.50.0 | 0021, 0042, 0120, 0144 |
+| qwen-code | v0.29.7 | 0040, 0054, 0137, 0184 |
+| openhands | v1.51.0 | 0021, 0042, 0120, 0144 |
 | swe-agent | v1.1.0 | 0004, 0044, 0048, 0063, 0179 |
 | mini-swe-agent | v2.4.6 | 0007 |
 | crush | v0.105.0 (clean-room) | 0047, 0125 |
 | hermes-agent | v2026.9.24 | 0169, 0170 |
 | deepagents | deepagents-code==0.2.18 | 0171 |
 | oh-my-pi | v19.4.9 | 0172 |
-| vtcode | 0.188.5 | — |
+| vtcode | 0.189.0 | 0185 |
 | forgecode | v2.14.0 | — |
-| letta-code | v0.34.97 | — |
+| letta-code | v0.34.98 | — |
 | kimi-code | @moonshot-ai/kimi-code@2.9.1 | — |
 | warp | master@fe7a4cc (manual review, clean-room) | — |
 | codewhale | v0.10.4 | — |
+| jcode | v1.5.0 | — (proposed 0188–0190) |
+| deepcode | v2.4.0 | — (proposed 0191–0193) |
