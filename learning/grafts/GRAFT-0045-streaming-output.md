@@ -55,3 +55,12 @@ keep-alive) was dispatched with empty data and failed to parse, losing the
 reply. Events without data are skipped, as WHATWG SSE says (SPEC-0001 AC129).
 Tests: http `events_without_data_are_skipped`; http_fake
 `anthropic_streams_over_http`.
+
+## Review fix (iteration 557)
+
+OpenAI-compatible tool-call chunks were slotted by `index` alone, so servers
+that send every parallel call at index 0 with a fresh id (older Ollama and
+Gemini-compat builds, some gateways) had the calls merged into one
+(`readread`, `{"path":"x"}{"path":"y"}`) and the first call lost. A new id
+at an index that holds another id now starts a new call (SPEC-0001 AC130).
+Test: openai `same_index_new_id_is_a_new_call`.

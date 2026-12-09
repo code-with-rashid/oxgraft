@@ -327,6 +327,9 @@ impl OpenAiCompatible {
 pub struct StreamState {
     text: String,
     calls: Vec<Value>,
+    /// The call each server `index` currently continues (a new `id` at a
+    /// known index starts a new call, SPEC-0001 AC130).
+    slots: std::collections::HashMap<u64, usize>,
     finish_reason: Value,
     usage: Value,
     done: bool,
@@ -356,10 +359,26 @@ impl StreamState {
             on_text(t);
         }
         for call in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
-            // Without `index`, a chunk carrying a new `id` starts a new call; one without
-            // continues the latest call (servers differ here).
+            // A chunk carrying a new `id` starts a new call, with or without
+            // `index`: some servers send every parallel call at index 0, each
+            // with its own id (SPEC-0001 AC130). One without an id continues
+            // the call at its index or, without `index`, the latest call
+            // (servers differ here).
+            let id = call.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
             let index = match call.get("index").and_then(Value::as_u64) {
-                Some(i) => i as usize,
+                Some(i) => {
+                    let current = self.slots.get(&i).copied();
+                    let other_id = current
+                        .and_then(|s| self.calls[s].get("id").and_then(Value::as_str))
+                        .is_some_and(|known| id.is_some_and(|id| id != known));
+                    match current {
+                        Some(s) if !other_id => s,
+                        _ => {
+                            self.slots.insert(i, self.calls.len());
+                            self.calls.len()
+                        }
+                    }
+                }
                 None => {
                     let id = call.get("id").and_then(Value::as_str);
                     let last_id = self.calls.last().and_then(|c| c.get("id")).and_then(Value::as_str);
@@ -666,6 +685,34 @@ mod tests {
         let c = state.finish("x").unwrap();
         assert_eq!(c.content.len(), 2, "{:?}", c.content);
         assert_eq!(c.content[1], Block::ToolUse { id: "b".into(), name: "read".into(), input: json!({"path": "x"}) });
+    }
+
+    // SPEC-0001 AC130 (review fix, iteration 557): parallel calls a server
+    // sends at the same `index`, each with its own id, stay separate calls;
+    // continuation chunks (no id, or the same id repeated) join the call at
+    // their index.
+    #[test]
+    fn same_index_new_id_is_a_new_call() {
+        let mut state = StreamState::default();
+        for d in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"path\""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":":\"x\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"read","arguments":"{\"path\""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":\"y\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c","function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            state.apply("gemini", d, &mut |_| {}).unwrap();
+        }
+        let c = state.finish("gemini").unwrap();
+        assert_eq!(
+            c.content,
+            vec![
+                Block::ToolUse { id: "a".into(), name: "read".into(), input: json!({"path": "x"}) },
+                Block::ToolUse { id: "b".into(), name: "read".into(), input: json!({"path": "y"}) },
+                Block::ToolUse { id: "c".into(), name: "ls".into(), input: json!({}) },
+            ]
+        );
     }
 
     // GRAFT-0132: finish_reason "error" with nothing produced is retried.

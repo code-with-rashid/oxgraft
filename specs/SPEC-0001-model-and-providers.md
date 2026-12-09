@@ -546,3 +546,9 @@ provider-neutral conversation model and a small `Provider` trait.
 - **AC129** (review fix, iteration 556, amends AC8) A server-sent event
   with no data (a keep-alive such as `event: ping`, or an empty `data:`) is
   skipped, so the reply goes on.
+- **AC130** (review fix, iteration 557, amends AC72) An OpenAI-compatible
+  stream's tool-call chunk that carries a new `id` at an `index` already
+  holding a call with another id starts a new call (some servers send every
+  parallel call at index 0), so two parallel calls are never merged into
+  one; a chunk with no id, or the same id again, continues the call at its
+  index.
