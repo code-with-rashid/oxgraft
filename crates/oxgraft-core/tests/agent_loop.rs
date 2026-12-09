@@ -5081,3 +5081,131 @@ fn a_repin_warning_names_what_changed() {
     let back = turn(None, &mut session).unwrap();
     assert!(back.contains("uses Oxgraft's base instructions"), "{back}");
 }
+
+/// A source session (two turns, a long first task) and a fork of it, run
+/// against one mock prompt cache (GRAFT-0202). `edit` runs between the
+/// source's turns ("between") and before the fork ("after"); `keep` is the
+/// fork point. The fork starts with the source's cache watcher: the provider's
+/// cache is server-side, so a fork's first request meets the source's last.
+/// Returns the source, the fork's pinned prompt as forked, the fork after its
+/// first turn, and that turn's events.
+fn fork_with_cache(
+    ws: &Ws,
+    pin: bool,
+    fork_base: Option<&str>,
+    keep: Option<usize>,
+    edit: &dyn Fn(&str),
+) -> (Session, Option<String>, Session, Vec<Event>) {
+    std::fs::write(ws.0.join("AGENTS.md"), "rule one\n").unwrap();
+    let script: Script = serde_json::from_value(json!({"prompt_cache": true, "turns": [
+        {"text": "one"}, {"text": "two"}, {"text": "three"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let agent_with = |base: Option<&str>| {
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.pin_system_prompt = pin;
+        config.base_prompt = base.map(str::to_string);
+        let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+        agent.sleep = |_| {};
+        agent
+    };
+    let agent = agent_with(None);
+    let mut source = Session::new("mock", "test", &ws.0);
+    agent.run(&mut source, &format!("first task: {}", "context ".repeat(1_000)), &mut |_| {});
+    edit("between");
+    agent.run(&mut source, "second", &mut |_| {});
+    edit("after");
+    let mut fork = source.fork(keep).unwrap();
+    let kept = fork.pinned_prompt.clone();
+    fork.cache_watch = source.cache_watch.clone();
+    let mut events = Vec::new();
+    agent_with(fork_base).run(&mut fork, "third", &mut |e| events.push(e.clone()));
+    (source, kept, fork, events)
+}
+
+fn harness_misses(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::CacheMiss { reason, harness_caused: true, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// SPEC-0003 AC157, AC159 (GRAFT-0202, after OpenCode v2.5.0): a fork keeps
+// the source's pinned prompt byte for byte, so its first request reads the
+// copied prefix from the prompt cache with no harness-caused `cache_miss`;
+// AGENTS.md changed on disk since the fork point arrives as one
+// `<context_update>`, as on a resume.
+#[test]
+fn a_fork_keeps_the_pinned_prompt_and_the_cache() {
+    let ws = Ws::new("fork-pinned");
+    let rules = |when: &str| {
+        if when == "after" {
+            std::fs::write(ws.0.join("AGENTS.md"), "rule two\n").unwrap();
+        }
+    };
+    let (source, kept, fork, events) = fork_with_cache(&ws, true, None, None, &rules);
+    let pinned = source.pinned_prompt.clone().unwrap();
+    assert!(pinned.contains("rule one"), "{pinned}");
+    assert_eq!(kept.as_deref(), Some(pinned.as_str()), "copied at the fork");
+    assert_eq!(fork.pinned_prompt.as_deref(), Some(pinned.as_str()), "not pinned again");
+    assert_eq!(harness_misses(&events), Vec::<String>::new(), "{events:?}");
+    assert!(fork.usage.cached_input_tokens > 1_000, "the copied history was read from the cache: {:?}", fork.usage);
+    let updates = events.iter().filter(|e| matches!(e, Event::InstructionsUpdated { .. })).count();
+    assert_eq!(updates, 1, "{events:?}");
+    let last_user = fork.messages.iter().rev().find(|m| m.role == oxgraft_seams::Role::User).unwrap();
+    assert!(last_user.text().contains("- rule one\n+ rule two"), "{}", last_user.text());
+    assert!(fork.shown_instructions.as_deref().is_some_and(|s| s.contains("rule two")));
+}
+
+// SPEC-0003 AC158 (GRAFT-0202): a fork from before a `<context_update>`
+// can't know what the model saw at that point, so it pins afresh at its first
+// turn (with what is on disk), as forks did before; no diff is sent.
+#[test]
+fn a_fork_before_an_instruction_update_pins_afresh() {
+    let ws = Ws::new("fork-before-update");
+    let rules = |when: &str| {
+        if when == "between" {
+            std::fs::write(ws.0.join("AGENTS.md"), "rule two\n").unwrap();
+        }
+    };
+    let (source, kept, fork, events) = fork_with_cache(&ws, true, None, Some(2), &rules);
+    assert!(source.messages[2].text().contains("<context_update>"), "the source got the update");
+    assert_eq!(kept, None, "not valid at the fork point");
+    let pinned = fork.pinned_prompt.clone().unwrap();
+    assert!(pinned.contains("rule two") && !pinned.contains("rule one"), "{pinned}");
+    assert!(!events.iter().any(|e| matches!(e, Event::InstructionsUpdated { .. })), "{events:?}");
+    // A fork at the end of the same source keeps the pin.
+    assert_eq!(source.fork(None).unwrap().pinned_prompt, source.pinned_prompt);
+}
+
+// SPEC-0003 AC160 (GRAFT-0202): a fork run under other base instructions is
+// pinned again with the profile's own, with the AC153 warning.
+#[test]
+fn a_fork_under_another_base_is_pinned_again() {
+    let ws = Ws::new("fork-other-base");
+    let (source, kept, fork, events) = fork_with_cache(&ws, true, Some("You are a terse agent."), None, &|_| {});
+    assert_eq!(kept, source.pinned_prompt);
+    assert!(fork.pinned_prompt.as_deref().unwrap().starts_with("You are a terse agent.\n\n"));
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("pinned again"))),
+        "{events:?}"
+    );
+}
+
+// SPEC-0003 AC161 (GRAFT-0202): without `pin_system_prompt` nothing is
+// pinned, in the source or the fork, and the fork's first turn is as before.
+#[test]
+fn a_fork_without_pinning_is_unchanged() {
+    let ws = Ws::new("fork-unpinned");
+    let (source, kept, fork, events) = fork_with_cache(&ws, false, None, None, &|_| {});
+    assert_eq!((source.pinned_prompt, kept, fork.pinned_prompt.clone()), (None, None, None));
+    assert_eq!((source.shown_instructions, fork.shown_instructions), (None, None));
+    assert!(!events.iter().any(|e| matches!(e, Event::InstructionsUpdated { .. })));
+    assert_eq!(harness_misses(&events), Vec::<String>::new(), "nothing changed, so the cache holds");
+}

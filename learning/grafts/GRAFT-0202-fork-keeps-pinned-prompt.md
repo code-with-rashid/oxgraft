@@ -2,7 +2,7 @@
 id: GRAFT-0202
 title: Forks keep the pinned prompt and the instruction snapshot at the fork point
 kind: adopt
-status: proposed
+status: trial
 seam: session
 donor: opencode
 donor_version: "v2.5.0"
@@ -67,28 +67,30 @@ that differ from what is on disk without a `<context_update>` saying so.
 
 ## Implementation
 
-No seam change; `oxgraft-core` only, behind the existing `pin_system_prompt`.
+Done in iteration 490 (SPEC-0003 AC157-AC161). No seam change, no new flag:
+`oxgraft-core` only, active wherever `pin_system_prompt` is on.
 
-- `Session::fork(keep)`: copy `pinned_prompt`. Copy `shown_instructions`
-  only when it is valid at `keep`: forking the whole session, or no
-  `<context_update>` in `messages[keep..]` (each one moved the snapshot after
-  the fork point). Otherwise leave `shown_instructions` as `None`, which
-  re-pins as today (fail safe: cache miss, never a wrong view).
-- Better, optional: record the instruction snapshot on the message that
-  carries each `<context_update>` (or a message index alongside
-  `shown_instructions`) so a mid-history fork can rebuild it exactly, as
-  OpenCode does. Only if the simple rule misses often.
-- The next turn of the fork then sends a `<context_update>` for anything that
-  changed on disk since the fork point, as it does for a resumed session.
-- The pinned-under-other-base check in `instruction_update` is unchanged, so a
-  fork run with another profile still re-pins with its warning.
-- Tests (SPEC-0003, new AC): whole fork keeps the pinned prompt byte for byte;
-  fork before a `<context_update>` re-pins; fork after an instruction change on
-  disk gets one `<context_update>`; fork under another base prompt re-pins with
-  the warning.
+- `Session::fork(keep)` (`crates/oxgraft-core/src/session.rs`) copies
+  `pinned_prompt` and `shown_instructions` unless a user message in
+  `messages[keep..]` carries a `<context_update>` (each one moved the
+  snapshot past the fork point). Otherwise both stay `None` and the fork pins
+  afresh at its first turn, as before (fail safe: a cache miss, never a wrong
+  view). The simple rule was enough; per-message snapshots (OpenCode's
+  `InstructionState.at(seq)`) were not needed.
+- The fork's next turn goes through `Agent::instruction_update` unchanged:
+  instructions changed on disk since the fork point arrive as one
+  `<context_update>`, and a fork run under other base instructions is pinned
+  again with the AC153 warning.
+- Tests: `session::fork_tests::forks_keep_the_pin_valid_at_the_fork_point`
+  (unit), and in `crates/oxgraft-core/tests/agent_loop.rs`
+  `a_fork_keeps_the_pinned_prompt_and_the_cache` (mock prompt cache: before
+  the fix the fork's first request was a harness-caused `system_changed`
+  `cache_miss`; now it reads the copied prefix),
+  `a_fork_before_an_instruction_update_pins_afresh`,
+  `a_fork_under_another_base_is_pinned_again`,
+  `a_fork_without_pinning_is_unchanged`.
 
-Default: on wherever `pin_system_prompt` is on (no new flag); the setting itself
-stays opt-in until GRAFT-0160 is evaluated.
+Default: follows `pin_system_prompt` (opt-in until GRAFT-0160 is evaluated).
 
 ## Evaluation
 

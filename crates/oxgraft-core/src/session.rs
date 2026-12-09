@@ -65,7 +65,8 @@ pub struct Session {
     pub restrictions: crate::Restrictions,
     /// With `pin_system_prompt` (GRAFT-0160): the system prompt built at the
     /// session's first turn, reused byte for byte so the prompt cache holds.
-    /// Cleared when the context is compacted, so the next turn pins afresh.
+    /// Cleared when the context is compacted, so the next turn pins afresh;
+    /// kept by a fork where it is still valid (GRAFT-0202, [`Session::fork`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_prompt: Option<String>,
     /// The project instructions as the model last saw them (pinned, plus
@@ -145,6 +146,16 @@ pub(crate) fn private(file: &Path, dir: Option<&Path>) -> std::io::Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn private(_file: &Path, _dir: Option<&Path>) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Whether `message` brings the model a `<context_update>` of the project
+/// instructions (GRAFT-0160), which moves the session's instruction snapshot.
+fn carries_instruction_update(message: &Message) -> bool {
+    message.role == oxgraft_seams::Role::User
+        && message
+            .content
+            .iter()
+            .any(|b| matches!(b, oxgraft_seams::Block::Text { text } if text.starts_with("<context_update>")))
 }
 
 /// One workspace checkpoint: the state after `label`.
@@ -383,6 +394,17 @@ impl Session {
         fork.compactions = self.compactions;
         fork.archived_messages = self.archived_messages;
         fork.forked_from = Some(self.id.clone());
+        // GRAFT-0202 (after OpenCode's instruction state at a fork boundary):
+        // keep the pinned system prompt, so the fork's first request reuses
+        // the cached prefix. The instruction snapshot is the one the model saw
+        // at the fork point only if no `<context_update>` came after it; else
+        // the fork pins afresh, as before (a cache miss, never a wrong view).
+        // The re-pin rules of `pin_system_prompt` (other base instructions)
+        // still apply at the fork's first turn.
+        if !self.messages[keep..].iter().any(carries_instruction_update) {
+            fork.pinned_prompt = self.pinned_prompt.clone();
+            fork.shown_instructions = self.shown_instructions.clone();
+        }
         Ok(fork)
     }
 
@@ -515,6 +537,37 @@ mod fork_tests {
         let err = s.fork(Some(2)).unwrap_err();
         assert!(err.contains("fork points") && err.contains("4, 6"), "{err}");
         assert_eq!(s.messages.len(), 6, "the original is unchanged");
+    }
+
+    // SPEC-0003 AC157, AC158 (GRAFT-0202): the pinned prompt and instruction
+    // snapshot are copied unless a `<context_update>` follows the fork point.
+    #[test]
+    fn forks_keep_the_pin_valid_at_the_fork_point() {
+        let mut s = Session::new("m", "default", &std::env::temp_dir());
+        s.pinned_prompt = Some("pinned".into());
+        s.shown_instructions = Some("rules v2".into());
+        s.messages = vec![
+            Message::user("task 1"),
+            Message::assistant(vec![Block::text("answer 1")]),
+            Message {
+                role: oxgraft_seams::Role::User,
+                content: vec![Block::text("<context_update>\n+ v2</context_update>"), Block::text("task 2")],
+            },
+            Message::assistant(vec![Block::text("answer 2")]),
+        ];
+        for keep in [None, Some(4)] {
+            let f = s.fork(keep).unwrap();
+            assert_eq!(
+                (f.pinned_prompt.as_deref(), f.shown_instructions.as_deref()),
+                (Some("pinned"), Some("rules v2"))
+            );
+        }
+        let f = s.fork(Some(2)).unwrap();
+        assert_eq!((f.pinned_prompt, f.shown_instructions), (None, None), "pinned afresh");
+        // An assistant quoting the tag moves nothing.
+        s.messages.push(Message::user("task 3"));
+        s.messages.push(Message::assistant(vec![Block::text("<context_update> is a tag")]));
+        assert_eq!(s.fork(Some(4)).unwrap().pinned_prompt.as_deref(), Some("pinned"));
     }
 }
 

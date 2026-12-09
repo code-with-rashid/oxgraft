@@ -584,3 +584,20 @@ trips. Every step is an event on the protocol stream.
   (`['bash']`), a trailing comma and a trailing comment
   (`tools = ["bash"] # comment`) are valid; anything else on the line is a
   usage error.
+- **AC157** (GRAFT-0202, iteration 490) A fork of a session with a pinned
+  system prompt (GRAFT-0160) keeps it byte for byte, with the instruction
+  snapshot, when the fork point is at or after the last `<context_update>`
+  in the source: the fork's first request sends the same system prompt as
+  the source's, reads the copied prefix from the prompt cache and causes no
+  harness-caused `cache_miss`.
+- **AC158** A fork from before a `<context_update>` (the model saw other
+  instructions at that point) starts without a pinned prompt and pins afresh
+  at its first turn, with what is on disk, as forks did before.
+- **AC159** Project instructions changed on disk since the fork point reach
+  a fork that kept its pin as one `<context_update>` at its first turn, as
+  on a resume.
+- **AC160** The re-pin rule of AC153 holds for forks: a fork run under
+  other base instructions is pinned again with the current ones, with its
+  warning.
+- **AC161** Without `pin_system_prompt` nothing is pinned in a source or a
+  fork, and a fork's first turn is unchanged.
