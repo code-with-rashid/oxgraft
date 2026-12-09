@@ -1995,9 +1995,15 @@ mod tests {
         ] {
             assert!(!unreadable(command).is_empty(), "{command}");
         }
-        // An absolute path after an unknown `cd` is still known.
+        // An absolute path after an unknown `cd` is still known. On Windows
+        // `/opt/x.sh` has no drive (Git Bash maps it under its own root), so
+        // it stays unknown there: reported, never guessed.
         let out = scan_in("cd \"$1\" && /opt/x.sh", None);
-        assert_eq!(out.files, [PathBuf::from("/opt/x.sh")]);
+        if cfg!(windows) {
+            assert!(out.files.is_empty() && !out.unreadable.is_empty(), "{out:?}");
+        } else {
+            assert_eq!(out.files, [PathBuf::from("/opt/x.sh")]);
+        }
     }
 
     // Malformed and truncated commands are read without panicking.
