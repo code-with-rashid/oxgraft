@@ -401,3 +401,17 @@ expansion, a beyond default, and `xargs` input other than a file; literal
 `echo`/`printf`/here-string input is read as its words. Pid files, `$!`,
 `%1`, `$(jobs -p)` and `$pid` stay allowed. SPEC-0006 AC279. Test:
 `kill_targets_only_known_when_they_run`.
+
+Review fix (iteration 542, review 534 M4): AC274's separate wrapper
+budget walked up to 32 wrapper levels, each one re-reading the rest of the
+line, so `sudo`×16000 took 1.4 s (173 ms before 532) and 5–20 KB corpus
+lines crossed 200 ms. A chain of transparent wrappers (`nice`, `timeout`,
+`nohup`, `setsid`, `stdbuf`, `taskset`, `chrt`, `ionice`, `sudo`/`doas`
+with a command, bare `env`) is now read in one pass by
+`unwrap_counted`. Each wrapper still counts against the limit of 32.
+`sudo`×16000 now takes about 50 ms, `timeout 5`×16000 about 115 ms and
+`env`×16000 about 45 ms (release). The rules still see one wrapper at a
+time. `env X=1 cmd` now passes its assignments on with the command, so
+`env GIT_WORK_TREE=$HOME git clean -fd` is judged like AC281's prefix
+form. SPEC-0006 AC283. Test:
+`wrapper_chains_are_read_in_one_pass_and_still_counted`.

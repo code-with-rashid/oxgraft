@@ -1675,7 +1675,7 @@ fn cd_git_level(args: &[Word], level: Option<usize>) -> Option<usize> {
     if !matches!(program(name).as_str(), "cd" | "pushd" | "chdir") {
         return level;
     }
-    let Some((dir, _)) = rest.iter().find(|(v, _)| !v.starts_with('-') || v == "-") else { return None };
+    let (dir, _) = rest.iter().find(|(v, _)| !v.starts_with('-') || v == "-")?;
     let dir = dir.to_ascii_lowercase();
     let mut at = if dir.starts_with(['/', '~']) || dir == "-" { None } else { level };
     for comp in dir.split('/') {
@@ -1820,7 +1820,12 @@ fn plain_word(word: &str) -> bool {
 /// core.pager id` (review fix S2, iteration 535). With a quote left open, the
 /// text split at whitespace outside quotes.
 fn raw_words(part: &str) -> Vec<&str> {
-    if let Some(words) = source_words(part) {
+    // Without `<` or `>` there is no redirection to leave out: split at
+    // whitespace outside quotes, which is cheaper (review fix M4, iteration
+    // 542).
+    if part.contains(['<', '>'])
+        && let Some(words) = source_words(part)
+    {
         return words;
     }
     let mut out = Vec::new();
@@ -3091,7 +3096,7 @@ fn step(
     if lookup {
         return None;
     }
-    let unwrapped = unwrap(part);
+    let (unwrapped, wrappers) = super::wrappers::unwrap_counted(part);
 
     // A shell, `source`, `eval` or `at` that runs code from a pipe, a
     // here-string or a substitution runs what feeds it (review fix 388).
@@ -3134,7 +3139,7 @@ fn step(
     // a group or function body) is the rest of this text: it costs a wrapper
     // step, not a nesting level, which a script (`sh -c`, `eval`) does
     // (review fix M2, iteration 532).
-    let level = if matches!(unwrapped, Unwrapped::Payload(_)) { WRAPPER } else { 1 };
+    let level = if matches!(unwrapped, Unwrapped::Payload(_)) { WRAPPER * wrappers } else { 1 };
     match unwrapped {
         Unwrapped::Plain => {
             if let Some(why) = recall(&args, *cx, vars, depth) {
@@ -7702,5 +7707,33 @@ mod tests {
             "git config pager.log 'sh -c id'",
             "git config url.ext::sh.insteadOf x",
         ]);
+    }
+
+    // Review fix M4 (iteration 542), SPEC-0006 AC283: a chain of
+    // transparent wrappers is read in one pass, each still counted against
+    // AC274's limit of 32, so long chains are judged quickly again.
+    #[test]
+    fn wrapper_chains_are_read_in_one_pass_and_still_counted() {
+        assert_eq!(in_ws(&format!("{}date", "sudo ".repeat(33))), Some(TOO_DEEP));
+        assert_eq!(in_ws(&format!("{}date", "timeout 5 nice env ".repeat(11))), Some(TOO_DEEP));
+        assert!(in_ws(&format!("{}date", "timeout 5 nice ".repeat(16))).is_none());
+        assert!(in_ws(&format!("{}kill -9 -1", "env nice ".repeat(15))).is_some());
+        assert_rails(&[
+            "timeout 5 env nice sudo -u x kill -9 -1",
+            "nice sudo -i",
+            "timeout 5 sudo -s",
+            "env GIT_WORK_TREE=$HOME git clean -fd",
+            "env -i PATH=/bin kill -9 -1",
+        ]);
+        assert_not_rails(&["timeout 60 nice -n 10 nohup stdbuf -oL cargo test", "env FOO=1 nice make"]);
+        let shapes: [fn(usize) -> String; 4] = [
+            |n| format!("set -- a b; {}true", "sudo ".repeat(n)),
+            |n| format!("{}true", "timeout 5 ".repeat(n)),
+            |n| format!("{}kill -9 -1", "env ".repeat(n)),
+            |n| format!("{}true", "nice timeout 5 env ".repeat(n)),
+        ];
+        for shape in shapes {
+            assert_linear(shape, 250);
+        }
     }
 }

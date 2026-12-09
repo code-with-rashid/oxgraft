@@ -1397,6 +1397,92 @@ pub(super) const SHELLS: &[&str] = &[
 
 /// What the simple command `part` runs (see [`Unwrapped`]).
 pub fn unwrap(part: &str) -> Unwrapped {
+    // One wrapper at a time: the rules count each as a nesting level.
+    let mut chain = MAX_CHAIN;
+    unwrap_one(part, &mut chain)
+}
+
+/// Wrappers that only start their command in a new process, with nothing
+/// of theirs that the rails judge: a chain of them (`timeout 5 nice nohup
+/// sudo X`) is read in one pass over the words (review fix M4, iteration
+/// 542).
+const TRANSPARENT: &[&str] =
+    &["nice", "timeout", "nohup", "setsid", "stdbuf", "taskset", "chrt", "ionice", "sudo", "doas"];
+
+/// The most wrappers [`unwrap_counted`] reads in one pass: one past the
+/// walk's wrapper limit, which then fails closed.
+const MAX_CHAIN: usize = 33;
+
+/// Where the options of the wrapper `name` (one of [`PREFIXES`], with its
+/// `spec` and number of `positionals`), whose first option is token `from`,
+/// end and its command starts, and the options it saw.
+fn prefix_command(
+    toks: &[Token],
+    name: &str,
+    spec: &Spec,
+    positionals: usize,
+    from: usize,
+) -> Option<(usize, Vec<Seen>)> {
+    let (mut start, seen) = parse_options(toks, from, spec)?;
+    for _ in 0..positionals {
+        // `chrt -m` has no priority: only skip a number there.
+        if name == "chrt" && !toks.get(start).is_some_and(|t| t.value.parse::<i64>().is_ok()) {
+            break;
+        }
+        start += 1;
+    }
+    if name == "sudo" {
+        start += toks.iter().skip(start).take_while(|t| is_assignment(&t.value)).count();
+    }
+    Some((start, seen))
+}
+
+/// Whether the wrapper `name`, with the options `seen`, starts a shell when
+/// it has no command (`sudo -s`, `doas -s`).
+fn starts_shell(name: &str, seen: &[Seen]) -> bool {
+    match name {
+        "sudo" => saw(seen, &["s", "i", "shell", "login"]),
+        "doas" => saw(seen, &["s"]),
+        _ => false,
+    }
+}
+
+/// Where the command of a chain of [`TRANSPARENT`] wrappers (or a bare
+/// `env`, without options or assignments) starting at token `start` begins,
+/// read in one pass and each counted in `chain` up to [`MAX_CHAIN`] (review
+/// fix M4, iteration 542). A wrapper with no command after it ends the
+/// chain before it.
+fn chain_end(toks: &[Token], mut start: usize, chain: &mut usize) -> usize {
+    while *chain < MAX_CHAIN
+        && let Some(next) = toks.get(start).map(|t| program(&t.value))
+    {
+        let after = if next == "env" {
+            toks.get(start + 1).filter(|t| !t.value.starts_with('-') && !is_assignment(&t.value)).map(|_| start + 1)
+        } else if TRANSPARENT.contains(&next.as_str())
+            && let Some((_, spec, positionals)) = PREFIXES.iter().find(|(n, _, _)| *n == next)
+        {
+            prefix_command(toks, &next, spec, *positionals, start + 1)
+                .filter(|(after, seen)| !starts_shell(&next, seen) && *after < toks.len())
+                .map(|(after, _)| after)
+        } else {
+            None
+        };
+        let Some(after) = after else { break };
+        start = after;
+        *chain += 1;
+    }
+    start
+}
+
+/// [`unwrap`], and how many wrappers it read through in a row to get there
+/// (1 for any other command): each counts against the walk's wrapper limit.
+pub(super) fn unwrap_counted(part: &str) -> (Unwrapped, usize) {
+    let mut chain = 1;
+    let run = unwrap_one(part, &mut chain);
+    (run, chain)
+}
+
+fn unwrap_one(part: &str, chain: &mut usize) -> Unwrapped {
     // Every operand below is read from the command's words without its
     // redirections, wherever they stand: `2>/dev/null git push` (review fix
     // 231), `xargs 2>/dev/null -I{} {} …` (review fix 528), `sh -c
@@ -1461,18 +1547,11 @@ pub fn unwrap(part: &str) -> Unwrapped {
     };
     if let Some((_, spec, positionals)) = PREFIXES.iter().find(|(n, _, _)| *n == name) {
         // Where the options end and the command starts.
-        let Some((mut start, seen)) = parse_options(&toks, 1, spec) else {
+        let Some((mut start, seen)) = prefix_command(&toks, &name, spec, *positionals, 1) else {
             return Unwrapped::Opaque;
         };
-        for _ in 0..*positionals {
-            // `chrt -m` has no priority: only skip a number there.
-            if name == "chrt" && !toks.get(start).is_some_and(|t| t.value.parse::<i64>().is_ok()) {
-                break;
-            }
-            start += 1;
-        }
-        if name == "sudo" {
-            start += toks.iter().skip(start).take_while(|t| is_assignment(&t.value)).count();
+        if TRANSPARENT.contains(&name.as_str()) && !starts_shell(&name, &seen) {
+            start = chain_end(&toks, start, chain);
         }
         let run = rest(part, &toks, start);
         // `sudo -s`, `sudo -i`, `doas -s` with no command start a shell that reads stdin.
@@ -1508,7 +1587,7 @@ pub fn unwrap(part: &str) -> Unwrapped {
         return if name == "watch" { script(run) } else { run };
     }
     match name.as_str() {
-        "env" => unwrap_env(part, &toks),
+        "env" => unwrap_env(part, &toks, chain),
         "trap" => unwrap_trap(&toks),
         "eval" => {
             let words: Vec<&str> = toks[1..].iter().map(|t| t.value.as_str()).collect();
@@ -2170,6 +2249,9 @@ pub(super) fn text_words(part: &str) -> Vec<String> {
 /// `2>f`, `>| f`; not `>&2` or a process substitution), each as a word:
 /// its value and [`Token::pattern`] (review fix C2, iteration 538).
 pub(super) fn output_targets(part: &str) -> Vec<(String, String)> {
+    if !part.contains('>') {
+        return Vec::new();
+    }
     let Some(toks) = tokens(part) else { return Vec::new() };
     let mut out = Vec::new();
     for (k, t) in toks.iter().enumerate() {
@@ -2474,7 +2556,7 @@ fn script(u: Unwrapped) -> Unwrapped {
     }
 }
 
-fn unwrap_env(part: &str, toks: &[Token]) -> Unwrapped {
+fn unwrap_env(part: &str, toks: &[Token], chain: &mut usize) -> Unwrapped {
     let Some((mut i, seen)) = parse_options(toks, 1, &ENV) else {
         return Unwrapped::Opaque;
     };
@@ -2488,7 +2570,18 @@ fn unwrap_env(part: &str, toks: &[Token]) -> Unwrapped {
     if toks.get(i).is_some_and(|t| t.value == "-") {
         i += 1;
     }
-    i += toks.iter().skip(i).take_while(|t| is_assignment(&t.value)).count();
+    // `env X=1 cmd` runs `X=1 cmd`: the assignments stay with the command
+    // (review fix C5, iteration 539: `env GIT_WORK_TREE=~ git clean -fd`).
+    let assignments = toks.iter().skip(i).take_while(|t| is_assignment(&t.value)).count();
+    if assignments > 0 {
+        return match toks.get(i + assignments) {
+            Some(_) => Unwrapped::Payload(part[toks[i].start..].to_string()),
+            None => Unwrapped::Plain,
+        };
+    }
+    if seen.is_empty() {
+        i = chain_end(toks, i, chain);
+    }
     rest(part, toks, i)
 }
 
@@ -2733,8 +2826,8 @@ mod tests {
         for (cmd, want) in [
             ("timeout 60 git push", payload("git push")),
             ("timeout -s KILL 60 git push", payload("git push")),
-            ("env X=1 git push", payload("git push")),
-            ("env -i -u HOME X=1 git push", payload("git push")),
+            ("env X=1 git push", payload("X=1 git push")),
+            ("env -i -u HOME X=1 git push", payload("X=1 git push")),
             ("env -S 'git push'", payload("git push")),
             ("X=1 Y=2 git push", payload("git push")),
             ("nice -n 5 git push", payload("git push")),

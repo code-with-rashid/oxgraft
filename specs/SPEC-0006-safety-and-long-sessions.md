@@ -1646,3 +1646,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   program, an option with an expansion or a shell metacharacter (`less
   $(id)`, `code -w; id`, `vim -c "!id"`), a `!` helper, or a value of
   `core.hooksPath` still asks.
+- **AC283** (GRAFT-0195, GRAFT-0042, review fix M4, iteration 542) A
+  chain of wrappers that only start their command (`nice`, `timeout`,
+  `nohup`, `setsid`, `stdbuf`, `taskset`, `chrt`, `ionice`, `sudo` or
+  `doas` with a command, a bare `env`) is read in one pass over its words,
+  each wrapper still counted against AC274's limit of 32 (33 are a rail,
+  32 aren't), so a long chain costs about what one wrapper does
+  (`sudo`×16000 in front of `true` is judged in tens of milliseconds, not
+  over a second). `env X=1 cmd` keeps its assignments with the command it
+  runs (`env GIT_WORK_TREE=$HOME git clean -fd` is AC281's rail). The
+  rules (AC113) still count each wrapper as a level.
