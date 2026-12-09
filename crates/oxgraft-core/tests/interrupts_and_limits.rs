@@ -228,3 +228,65 @@ fn ctrl_c_on_a_final_answer_never_asks_again() {
     assert_eq!(session.messages.last().unwrap().text(), "half an answ");
     assert_eq!(provider.calls(), 1);
 }
+
+fn many_ls(n: usize) -> Vec<serde_json::Value> {
+    (0..n).map(|i| json!({"name": "ls", "input": {"path": format!("./{}", ".".repeat(i % 2))}})).collect()
+}
+
+// SPEC-0006 AC302: 44 valid calls in one turn: the 12 past the per-turn cap
+// are refused by the harness, which is no mistake of the model's.
+#[test]
+fn per_turn_cap_refusals_are_not_mistakes() {
+    let (status, _, _) = go("cap-mistakes", &|_| {}, json!([{"tool_calls": many_ls(44)}, {"text": "x"}]));
+    assert_eq!(status, Status::Done);
+}
+
+// SPEC-0006 AC302: Ctrl-C in a turn with 14 calls is reported as the
+// interrupt, not as "12 consecutive tool errors", and no mistake nudge is
+// added; the same with the parallel batch.
+#[test]
+fn ctrl_c_in_a_long_turn_reports_the_interrupt() {
+    for parallel in [false, true] {
+        let ws = Ws::new(&format!("ctrlc-mistakes-{parallel}"));
+        let provider = Counting::new(json!([{"tool_calls": many_ls(14)}, {"text": "x"}]));
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.parallel_reads = parallel;
+        let (out, _, session) = run(&ws, &provider, config, &mut |e, cancel| {
+            if matches!(e, Event::ToolCall { .. }) {
+                cancel.store(true, SeqCst);
+            }
+        });
+        assert_eq!(out.status, interrupted(), "parallel {parallel}");
+        assert!(!session.messages.last().unwrap().text().contains("tool calls in a row have failed"));
+    }
+}
+
+// SPEC-0006 AC303 (SPEC-0003 AC99): reads run as a parallel batch after the
+// pre-finish checklist withdraw the earlier answer as sequential ones do.
+#[test]
+fn parallel_reads_after_the_checklist_withdraw_the_earlier_answer() {
+    let two_reads = json!({"tool_calls": [
+        {"name": "read", "input": {"path": "b.txt"}},
+        {"name": "read", "input": {"path": "a.txt"}}
+    ]});
+    let run = |name: &str, parallel: bool| {
+        go(
+            name,
+            &|c| {
+                c.finish_checklist = Some(oxgraft_core::finish_checklist::Checklist::BuiltIn);
+                c.max_turns = 4;
+                c.parallel_reads = parallel;
+            },
+            json!([
+                {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "two\n"}}]},
+                {"text": "Done."},
+                two_reads.clone(),
+                two_reads.clone()
+            ]),
+        )
+        .0
+    };
+    let seq = run("cl-seq", false);
+    assert_eq!(seq, Status::Stopped("reached max turns (4)".into()));
+    assert_eq!(run("cl-par", true), seq);
+}

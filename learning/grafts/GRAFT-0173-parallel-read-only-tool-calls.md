@@ -113,3 +113,12 @@ interrupted had already pushed their loop-guard keys, unlike an interrupted
 sequential call. The batch now notes each call's push number and takes back the
 keys of the calls that never ran (keys already evicted from the window are left
 alone). SPEC-0003 AC51; test `forgets_the_keys_of_calls_that_never_ran`.
+
+## Review fix (iteration 591): a batch after the checklist withdraws the answer
+
+Only the sequential path withdrew the answer the pre-finish checklist
+(GRAFT-0179) was sent after when the model then made a call (SPEC-0003
+AC99), so two or more reads run as a parallel batch left it standing and a
+run stopped by the turn limit ended done with it. The answer is now
+withdrawn once per turn with calls, before either path runs (SPEC-0006
+AC303; test `parallel_reads_after_the_checklist_withdraw_the_earlier_answer`).

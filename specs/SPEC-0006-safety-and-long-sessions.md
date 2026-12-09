@@ -1810,3 +1810,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   or a rubric would have to judge, ends it stopped "interrupted by the
   user"; an answer that doesn't match `--output-schema` ends it stopped with
   the schema problems (fail closed).
+- **AC302** (review fix, iteration 591; amends GRAFT-0041's breaker) A call
+  the harness refuses without running it (past the per-turn cap of 32 calls,
+  after Ctrl-C, in a reply cut off at `max_tokens`, or by the verify gate)
+  leaves the consecutive-mistake count as it is: it neither counts as a
+  failure nor resets the count. A turn of 44 valid calls ends done, and
+  Ctrl-C in a turn of 13 or more calls stops the run "interrupted by the
+  user", sequential or in a parallel batch.
+- **AC303** (review fix, iteration 591; with SPEC-0003 AC99) Calls run as a
+  parallel batch of reads (`parallel_reads`) after the pre-finish checklist
+  withdraw the earlier answer as sequential calls do: a run stopped after
+  them ends stopped.

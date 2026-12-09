@@ -2296,6 +2296,12 @@ impl<'a> Agent<'a> {
             let may_change = calls.iter().any(|(_, name, _)| !READ_ONLY_TOOLS.contains(&name.as_str()));
             let mut results = Vec::with_capacity(calls.len());
             let auto_check = self.config.verify_command.is_some() && verify_failures < MAX_VERIFY_ROUNDS;
+            // The model acted on the checklist: any call, even a check that
+            // only reads or fails, may have shown the earlier answer wrong, so
+            // it no longer stands if the run is stopped (review fix C1,
+            // iteration 336; SPEC-0003 AC92, AC99). Calls in a parallel batch
+            // count too (SPEC-0006 AC303).
+            checklist_answer = None;
             let mut index = 0;
             while index < calls.len() {
                 // GRAFT-0173: a run of 2+ consecutive pure reads that need no prompt
@@ -2310,7 +2316,7 @@ impl<'a> Agent<'a> {
                     // Reads change no files, so `changed_files` stays as it is.
                     let covered = auto_check && changed_files;
                     let batch = &calls[index..end];
-                    for ((id, name, _), (events, mut output)) in
+                    for ((id, name, _), (events, mut output, ran)) in
                         batch.iter().zip(self.run_batch(session, &mut state, batch, &mut gate, &checks, covered))
                     {
                         if let Some(notes) = repairs.get(id) {
@@ -2332,7 +2338,10 @@ impl<'a> Agent<'a> {
                             output: output.content.clone(),
                             error_kind: output.error_kind.map(|k| k.as_str().to_string()),
                         });
-                        consecutive_errors = if output.is_error { consecutive_errors + 1 } else { 0 };
+                        // Calls the harness refused are not the model's mistakes (SPEC-0006 AC302).
+                        if ran {
+                            consecutive_errors = if output.is_error { consecutive_errors + 1 } else { 0 };
+                        }
                         // GRAFT-0192: concurrent calls are pure reads, never changes.
                         stale.record(name, &output.content, &output.images, output.is_error, false);
                         results.push(Block::ToolResult {
@@ -2367,11 +2376,10 @@ impl<'a> Agent<'a> {
                         })
                         .collect();
                 }
-                // The model acted on the checklist: any call, even a check
-                // that only reads or fails, may have shown the earlier answer
-                // wrong, so it no longer stands if the run is stopped (review
-                // fix C1, iteration 336; SPEC-0003 AC92, AC99).
-                checklist_answer = None;
+                // Harness refusals (the per-turn cap, Ctrl-C, a cut-off reply,
+                // the verify gate) are not the model's failing calls: they leave
+                // the consecutive-mistake breaker as it is (SPEC-0006 AC302).
+                let mut ran = false;
                 let output = if index >= MAX_CALLS_PER_TURN {
                     ToolOutput::error(format!(
                         "Not executed: at most {MAX_CALLS_PER_TURN} tool calls run per turn. Repeat the remaining calls in your next turn."
@@ -2386,6 +2394,7 @@ impl<'a> Agent<'a> {
                 } else if let Some(why) = gate.refusal(kind, covered) {
                     ToolOutput::error(why)
                 } else {
+                    ran = true;
                     let output = self.execute(session, &mut state, &id, &name, &input, emit);
                     gate.record(kind, output.is_error, &output.content);
                     run_changed |= kind == crate::verify_gate::Kind::Mutation && !output.is_error;
@@ -2408,7 +2417,9 @@ impl<'a> Agent<'a> {
                 if matches!(name.as_str(), "edit" | "write") && !output.is_error {
                     changed_files = true;
                 }
-                consecutive_errors = if output.is_error { consecutive_errors + 1 } else { 0 };
+                if ran {
+                    consecutive_errors = if output.is_error { consecutive_errors + 1 } else { 0 };
+                }
                 // GRAFT-0192: judged by what the model sees; a change starts over.
                 let changed = matches!(kind, crate::verify_gate::Kind::Mutation | crate::verify_gate::Kind::External);
                 stale.record(&name, &output.content, &output.images, output.is_error, changed);
@@ -3426,7 +3437,7 @@ impl<'a> Agent<'a> {
         gate: &mut crate::verify_gate::VerifyGate,
         checks: &[&str],
         covered: bool,
-    ) -> Vec<(Vec<Event>, ToolOutput)> {
+    ) -> Vec<(Vec<Event>, ToolOutput, bool)> {
         let mut events: Vec<Vec<Event>> = Vec::with_capacity(calls.len());
         let mut prepared = Vec::with_capacity(calls.len());
         // Per prepared call, the loop-guard push number its key got.
@@ -3460,8 +3471,13 @@ impl<'a> Agent<'a> {
         let mut pushes = pushes.into_iter();
         for (((_, name, _), (kind, step)), mut buffer) in calls.iter().zip(prepared).zip(events) {
             let push = if step.is_ok() { pushes.next() } else { None };
+            // `false`: refused by the harness (Ctrl-C, the verify gate) and never run.
+            let mut executed = true;
             let output = match step {
-                Err(output) => output,
+                Err(output) => {
+                    executed = false;
+                    output
+                }
                 Ok(Prepared::Done(output)) => {
                     let output = self.annotate(name, output);
                     gate.record(kind, output.is_error, &output.content);
@@ -3473,6 +3489,7 @@ impl<'a> Agent<'a> {
                     // loop guard (review fix 279).
                     None => {
                         never_ran.extend(push);
+                        executed = false;
                         ToolOutput::error(INTERRUPTED)
                     }
                     Some(ran) => {
@@ -3484,7 +3501,7 @@ impl<'a> Agent<'a> {
                     }
                 },
             };
-            out.push((buffer, output));
+            out.push((buffer, output, executed));
         }
         forget_pushes(&mut state.recent, state.pushed, &never_ran);
         out
