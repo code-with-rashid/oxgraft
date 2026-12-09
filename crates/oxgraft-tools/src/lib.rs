@@ -27,6 +27,12 @@ pub use repomap::RepoMap;
 pub use search::{Glob, Grep};
 pub use web::WebFetch;
 
+/// Tell the OS sandbox the session's scratchpad (GRAFT-0205), or `None`: a
+/// writable path equal to it gets no protected names (SPEC-0006 AC251).
+pub fn set_sandbox_scratchpad(dir: Option<&std::path::Path>) {
+    sandbox::set_scratchpad(dir);
+}
+
 /// Whether the OS sandbox used by `workspace_write` works in this workspace; on
 /// success, the sandbox program it runs (for `doctor`).
 pub fn sandbox_check(workspace: &std::path::Path) -> Result<String, String> {

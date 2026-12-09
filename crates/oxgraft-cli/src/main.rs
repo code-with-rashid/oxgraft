@@ -1105,6 +1105,9 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
                 config.scratchpad = Some(settings);
                 config.scratchpad_notify = Some(oxgraft_core::scratchpad::Notify(std::sync::Arc::new(|dir| {
                     scratch_roots().set(&dir.into_iter().collect::<Vec<_>>());
+                    // Review fix C1 (iteration 509): the OS sandbox protects
+                    // no names in it.
+                    oxgraft_tools::set_sandbox_scratchpad(dir);
                 })));
             }
             // Fail closed: nowhere outside the workspace to put it.

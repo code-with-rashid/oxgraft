@@ -184,3 +184,18 @@ Pending.
   still in use. It now uses the newest mtime in the tree (bounded walk of
   10 000 entries, links not followed; past the bound it stays). Test:
   `scratchpad::tests::sweeps_old_scratchpads_only`.
+
+Review fix (iteration 509, review 508 C1 and C2): after 501, a protected
+name made in the scratchpad (`git init $PAD`, `mkdir $PAD/.oxgraft`, `touch
+$PAD/AGENTS.md`) was read-only from the next call on, so `git commit` there
+failed with EROFS and the model could not clean up its own pad; and a link
+named like agent config in the pad (`ln -s … $PAD/AGENTS.md`) made every
+later sandboxed command fail, since the pad joins every call's grants. The
+binary now tells the OS sandbox the planned scratchpad
+(`oxgraft_tools::set_sandbox_scratchpad`, from the same
+`scratchpad_notify` callback as the rails' extra roots; no seam change),
+and the sandbox protects no name inside it: no placeholders, no read-only
+binds, no link refusal for entries in it. The leaf-link refusal of 499 for
+the scratchpad path itself stays (SPEC-0006 AC251, AC252). Tests:
+`sandbox::tests::the_scratchpad_has_no_protected_names_across_calls` (two
+calls, bubblewrap live), `sandbox::tests::a_link_inside_the_scratchpad_is_no_refusal`.

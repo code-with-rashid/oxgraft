@@ -843,6 +843,34 @@ pub(crate) fn confined_net(
     network: bool,
     proxy: Option<(&std::sync::Arc<crate::sandbox_net::Proxy>, Option<&crate::sandbox_net::Forwarder>)>,
 ) -> Result<(Command, Placeholders, Option<crate::sandbox_net::Session>), String> {
+    confined_with(command, workspace, writable, network, proxy, scratchpad().as_deref())
+}
+
+/// The session's scratchpad (GRAFT-0205), as the binary learns it when core
+/// plans one (review fix C1, iteration 509): one per process, like the
+/// approval rails' extra roots.
+static SCRATCHPAD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Tell the sandbox the session's scratchpad (`None`: there is none). A
+/// writable path equal to it gets no protected names (see [`confined_with`]).
+pub fn set_scratchpad(dir: Option<&Path>) {
+    let dir = dir.map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()));
+    *SCRATCHPAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
+}
+
+fn scratchpad() -> Option<PathBuf> {
+    SCRATCHPAD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// [`confined_net`] with the session's scratchpad `scratch`, if any.
+fn confined_with(
+    command: &str,
+    workspace: &Path,
+    writable: &[String],
+    network: bool,
+    proxy: Option<(&std::sync::Arc<crate::sandbox_net::Proxy>, Option<&crate::sandbox_net::Forwarder>)>,
+    scratch: Option<&Path>,
+) -> Result<(Command, Placeholders, Option<crate::sandbox_net::Session>), String> {
     if network && proxy.is_some() {
         return Err("a proxied sandbox has no other network".into());
     }
@@ -858,16 +886,25 @@ pub(crate) fn confined_net(
         ));
     }
     let roots = writable_roots(&ws, writable);
-    // Review fix C3 (iteration 501, SPEC-0006 AC245): missing protected names
-    // are kept from being created (placeholders, Seatbelt's deny) only in the
-    // workspace. Under an extra writable path (a sandbox expansion, the
-    // session's scratchpad) only what exists stays read-only: a private
-    // directory outside the project has no agent config to protect, and
-    // placeholders there broke `ls`, `rm -r dir/*` and `git init dir`.
+    // Review fixes C1, C2 and M1 (iteration 509, SPEC-0006 AC251-AC253):
+    // nothing in the session's scratchpad is protected. The harness never
+    // loads or runs a file there, so a `.git`, `AGENTS.md` or `.oxgraft` a
+    // command makes there stays writable on later calls, and a link there
+    // (`AGENTS.md -> …`) doesn't stop every sandboxed command. Every other
+    // root (the workspace, a sandbox expansion) keeps its protected names
+    // read-only, missing ones included (placeholders, Seatbelt's deny), so
+    // the result never depends on whether a name exists yet. A link as the
+    // scratchpad itself is still refused above.
+    let pads: Vec<PathBuf> = scratch
+        .map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()))
+        .into_iter()
+        .filter(|d| roots[1..].contains(d))
+        .collect();
+    let guarded: Vec<PathBuf> = roots.iter().filter(|r| !pads.contains(r)).cloned().collect();
     let read_only: Vec<PathBuf> =
-        read_only_paths(&roots).into_iter().filter(|p| p.starts_with(&ws) || p.symlink_metadata().is_ok()).collect();
-    let ancestors = protected_ancestors(&read_only, &roots);
-    let links = replaceable_links(&roots, &read_only);
+        read_only_paths(&guarded).into_iter().filter(|p| !pads.iter().any(|d| p.starts_with(d))).collect();
+    let ancestors = protected_ancestors(&read_only, &guarded);
+    let links = replaceable_links(&guarded, &read_only);
     if cfg!(target_os = "linux") {
         // Never a bwrap the sandboxed command (or the user) could swap out (GRAFT-0134).
         let bwrap = pick_bwrap(bwrap_candidates(), &roots)?;
@@ -1269,41 +1306,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // Review fix C3 (iteration 501), SPEC-0006 AC245: no placeholders under an
-    // extra writable path (the scratchpad), so a command can list, empty and
-    // `git init` it; the workspace keeps its placeholders.
+    /// Run `cmd` confined to `ws` plus `extra`, with `scratch` as the
+    /// session's scratchpad; `None` when no OS sandbox works here.
+    fn run_with(cmd: &str, ws: &Path, extra: &Path, scratch: Option<&Path>) -> Option<String> {
+        let p = extra.to_string_lossy().to_string();
+        let (mut c, mut held, _) = match confined_with(cmd, ws, std::slice::from_ref(&p), false, None, scratch) {
+            Ok(c) => c,
+            Err(e) if !e.contains("symlink") => {
+                eprintln!("skipping: {e}");
+                return None;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let out = held.output(c.current_dir(ws)).unwrap();
+        drop(held);
+        Some(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+
+    // Review fixes C3 (iteration 501) and C1 (iteration 509), SPEC-0006
+    // AC245, AC251: nothing in the scratchpad is protected, on the first call
+    // or any later one: no placeholders, and what a command made there
+    // (`.git`, `.oxgraft`, `AGENTS.md`) stays writable. The workspace keeps
+    // its placeholders.
     #[test]
-    fn extra_writable_paths_get_no_placeholders_when_available() {
+    fn the_scratchpad_has_no_protected_names_across_calls() {
         let base = temp_ws("pad-clean");
         let (ws, pad) = (base.join("ws"), base.join("pad"));
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(pad.join("sub")).unwrap();
         std::fs::write(pad.join("a.py"), "1").unwrap();
         let p = pad.to_string_lossy().to_string();
-        let cmd = format!(
+        let first = format!(
             "ls -A '{p}' | tr '\\n' ' '; echo; touch '{p}/AGENTS.md' && echo TOUCHED; rm -rf '{p}'/* && echo EMPTIED; \
-             mkdir -p '{p}/.claude' && echo MADE; test -e .claude || echo WS-PROTECTED"
+             mkdir -p '{p}/.claude' '{p}/.git/hooks' '{p}/.oxgraft' '{p}/.github/workflows' && touch '{p}/AGENTS.md' \
+             && echo MADE; test -e .claude && echo WS-PROTECTED"
         );
-        let (mut c, mut held) = match confined(&cmd, &ws, std::slice::from_ref(&p), false) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("skipping: {e}");
-                return;
-            }
-        };
-        assert!(ws.join(".claude").exists() || cfg!(not(target_os = "linux")), "the workspace keeps placeholders");
-        let names: Vec<String> =
-            std::fs::read_dir(&pad).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
-        assert!(names.iter().all(|n| n == "a.py" || n == "sub"), "placeholders in the scratchpad: {names:?}");
-        let out = held.output(c.current_dir(&ws)).unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.lines().next().is_some_and(|l| l.trim() == "a.py sub"), "{out:?}");
+        let Some(text) = run_with(&first, &ws, &pad, Some(&pad)) else { return };
+        assert!(text.lines().next().is_some_and(|l| l.trim() == "a.py sub"), "{text}");
         for word in ["TOUCHED", "EMPTIED", "MADE"] {
-            assert!(text.contains(word), "{word} missing: {out:?}");
+            assert!(text.contains(word), "{word} missing: {text}");
         }
+        assert!(text.contains("WS-PROTECTED") || cfg!(not(target_os = "linux")), "{text}");
         assert!(pad.join(".claude").is_dir() && !pad.join("a.py").exists());
-        drop(held);
         assert!(!ws.join(".claude").exists(), "the workspace's placeholder is removed after");
+        // A later call: what the first made is still the command's own.
+        let second = format!(
+            "touch '{p}/.git/index.lock' && rm -rf '{p}/.oxgraft' && echo x >> '{p}/AGENTS.md' && \
+             touch '{p}/.github/workflows/ci.yml' && rm -rf '{p}/.claude' && echo SECOND"
+        );
+        let text = run_with(&second, &ws, &pad, Some(&pad)).unwrap();
+        assert!(text.contains("SECOND"), "{text}");
+        assert!(!pad.join(".oxgraft").exists() && pad.join(".git/index.lock").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Review fix C2 (iteration 509), SPEC-0006 AC252: a link inside the
+    // scratchpad, even one named like agent config, doesn't stop the next
+    // sandboxed command; the scratchpad itself being a link still does
+    // (AC244, `a_writable_path_that_is_a_link_is_refused`).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_the_scratchpad_is_no_refusal() {
+        let base = temp_ws("pad-link");
+        let (ws, pad) = (base.join("ws"), base.join("pad"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&pad).unwrap();
+        std::fs::write(base.join("notes.md"), "x").unwrap();
+        std::os::unix::fs::symlink(base.join("notes.md"), pad.join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink(&base, pad.join(".claude")).unwrap();
+        let Some(text) = run_with("echo RAN", &ws, &pad, Some(&pad)) else { return };
+        assert!(text.contains("RAN"), "{text}");
+        // As a sandbox expansion the same links are refused under bubblewrap
+        // (fail closed); Seatbelt denies them by path instead.
+        let p = pad.to_string_lossy().to_string();
+        let ran = confined_with("true", &ws, std::slice::from_ref(&p), false, None, None).map(drop);
+        assert!(ran.is_err_and(|e| e.contains("symlink")) || cfg!(not(target_os = "linux")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Review fix M1 (iteration 509), SPEC-0006 AC253: a sandbox expansion
+    // (any extra writable path but the scratchpad) keeps its top-level
+    // protected names read-only, missing ones included, as before 501.
+    #[test]
+    fn an_expansion_keeps_its_protected_names_missing_or_not() {
+        let base = temp_ws("exp-protect");
+        let (ws, grant) = (base.join("ws"), base.join("grant"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(grant.join("sub")).unwrap();
+        let roots = writable_roots(&ws, &[grant.to_string_lossy().to_string()]);
+        let ro = read_only_paths(&roots);
+        assert!(ro.contains(&grant.join(".git")) && ro.contains(&grant.join("AGENTS.md")), "{ro:?}");
+        let g = grant.to_string_lossy().to_string();
+        let cmd = format!(
+            "mkdir -p '{g}/.git/hooks' 2>/dev/null || echo NO-GIT; touch '{g}/AGENTS.md' 2>/dev/null || echo \
+             NO-AGENTS; mkdir -p '{g}/.oxgraft' 2>/dev/null; touch '{g}/.oxgraft/config.toml' 2>/dev/null || echo \
+             NO-CONFIG; touch '{g}/sub/a' && echo WROTE"
+        );
+        // The session's scratchpad is somewhere else: this path is protected.
+        let Some(text) = run_with(&cmd, &ws, &grant, Some(&base.join("elsewhere"))) else { return };
+        for word in ["NO-GIT", "NO-AGENTS", "NO-CONFIG", "WROTE"] {
+            assert!(text.contains(word), "{word} missing: {text}");
+        }
+        assert!(!grant.join(".git").exists() && !grant.join("AGENTS.md").exists(), "placeholders are removed after");
         let _ = std::fs::remove_dir_all(&base);
     }
 

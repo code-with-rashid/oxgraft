@@ -1290,7 +1290,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   scratchpad for a link; and an extra writable path that is a link when a
   sandboxed command starts is refused (the command is not run), never
   followed, so bubblewrap can't make the link's target writable.
-- **AC245** (GRAFT-0205, GRAFT-0133, review fix C3, iteration 501) Missing
+- **AC245** (GRAFT-0205, GRAFT-0133, review fix C3, iteration 501; narrowed
+  to the scratchpad by AC251 and AC253) Missing
   protected names (`.git`, `AGENTS.md`, …) are kept from being created only
   in the workspace (placeholders under bubblewrap, a deny under Seatbelt).
   Under an extra writable path (the scratchpad, a sandbox expansion) only
@@ -1330,3 +1331,19 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   own body (`echo $(for f in /bin/k*; do $f -9 -1; done)`, `` `…` ``,
   `x=$(…)`, `<(…)` and `${f:?$($f -9 -1)}` are rails), while inert ones
   keep it allowed (`for f in /tmp/*; do echo $(basename $f); done`).
+- **AC251** (GRAFT-0205, GRAFT-0133, review fix C1, iteration 509) Nothing
+  in the session's scratchpad is protected by the OS sandbox, on any call:
+  no placeholders, and a `.git`, `.oxgraft`, `.github` or `AGENTS.md` a
+  command made there stays writable for later commands (`git init` in one
+  call, `git commit` in the next). The binary tells the sandbox which
+  writable path is the scratchpad when core plans it; the harness never
+  loads or runs files from there.
+- **AC252** (GRAFT-0205, review fix C2, iteration 509) A symbolic link
+  inside the scratchpad (`<scratchpad>/AGENTS.md -> …`) does not stop later
+  sandboxed commands; the scratchpad path itself being a link is still
+  refused (AC244).
+- **AC253** (GRAFT-0178, GRAFT-0133, review fix M1, iteration 509) Every
+  other extra writable path (a sandbox expansion) keeps its top-level
+  protected names read-only whether or not they exist yet (placeholders
+  under bubblewrap, a deny under Seatbelt), as the workspace does, so a
+  command can't create `<grant>/.git/hooks` or `<grant>/AGENTS.md`.

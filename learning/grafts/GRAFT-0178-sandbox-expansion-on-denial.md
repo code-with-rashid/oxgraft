@@ -276,3 +276,13 @@ run code kept there unconfined (pre-commit's hook environments under
 `$XDG_CACHE_HOME/pre-commit`). It is now protected whole like the config,
 data and state directories, with anything holding it (SPEC-0006 AC158).
 Test: `an_outside_home_cache_directory_is_protected_whole`.
+
+Review fix (iteration 509, review 508 M1): 501 dropped placeholders for
+missing protected names under every extra writable path, so a command could
+create `<grant>/.git/hooks/*`, `<grant>/AGENTS.md` or
+`<grant>/.oxgraft/config.toml` at the top of an expansion grant, contrary to
+this module's docs. Only the session's scratchpad (which the binary now
+names to the sandbox) is exempt; expansion grants are protected as before
+501, missing names included, so the result no longer depends on whether a
+name exists yet (SPEC-0006 AC253). Test:
+`sandbox::tests::an_expansion_keeps_its_protected_names_missing_or_not`.
