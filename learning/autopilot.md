@@ -146,7 +146,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-508 findings (508–512; M2 left: `xargs -I{} {}` / `$_` after a glob, pre-existing)
 - [x] Review 508–512 (report review-513: 0 serious, 2 correctness, 4 minor; plus an older fail-open: the kill rail past 5 levels of `$(…)`)
 - [x] Fix review-513 findings (513–518; M4 left, parity with old behaviour; Seatbelt fix 518 untested on macOS)
-- [ ] (519–524) Close the pre-existing rails gaps the reviews noted: `xargs -I{} {}` running a found program, `$_`/`!$` after a glob that may name a signaller, `gh alias set x "!cmd"` shell aliases (coarse rules)
+- [x] (519–521) Close the pre-existing rails gaps the reviews noted: `xargs -I{} {}` running a found program, `$_`/`!$` after a glob that may name a signaller, `gh alias set x "!cmd"` shell aliases (coarse rules)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
@@ -428,5 +428,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 09:20: review-508 fixed (508–512): loops in substitutions are rails again; scratchpad has no protected names, expansions keep theirs; marked prune; growth checks catch quadratics.
 - 2026-12-09 09:25: review of 508–512: no serious findings; an older kill-rail fail-open at depth > 5 found; fixes started.
 - 2026-12-09 09:55: review-513 fixed (513–518): nesting past the depth limit is a rail; growth checks robust under load; scratchpad marker and gitdir hardening.
+- 2026-12-09 10:20: leftover rails gaps closed (519–521: xargs-named programs, `$_`/history as command, gh/git shell aliases); 0 ask→allow on 54k corpus.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
