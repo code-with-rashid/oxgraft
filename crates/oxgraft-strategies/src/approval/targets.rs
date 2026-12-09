@@ -111,12 +111,13 @@ enum Reach {
 /// the command runs: an absolute path under one is judged like the relative
 /// path it names (review fix 376).
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
-    let Settings { volatile, positional_volatile, set, values } = settings(command);
+    let Settings { volatile, positional_volatile, set, values, bound } = settings(command);
     let mut vars = Vars {
         volatile: Rc::new(volatile),
         positional_volatile,
         set: Rc::new(set),
         line_values: Rc::new(values),
+        bound: Rc::new(bound),
         mentions: line_mentions_verb(command),
         line_verb: mentions_verb(command),
         finds: captures_pids(command),
@@ -165,6 +166,11 @@ struct Vars {
     /// Every value the line assigns to a name anywhere (see [`settings`]):
     /// a volatile name may hold any of them (review fix 422).
     line_values: Rc<HashMap<String, Vec<String>>>,
+    /// The names `for`, `select`, `read`, `mapfile` or `readarray` set
+    /// anywhere on the line: on a line that keeps a finder's output, a
+    /// `kill` of one kills pids found by name (review fix 444:
+    /// `pgrep node | while read p; do kill $p; done`).
+    bound: Rc<HashSet<String>>,
     /// Every name set anywhere on the line (see [`settings`]): a command
     /// word that expands only a name not among them comes from the
     /// environment, not from text on the line (review fix 409).
@@ -259,8 +265,21 @@ fn captures_pids(command: &str) -> bool {
         // `$(pgrep x)` is `$;pgrep x;`, so a finder after a part that ends
         // in `$`, `<` or `>` is a substitution (review fix 418).
         let substituted = k.checked_sub(1).is_some_and(|j| parts[j].trim_end().ends_with(['$', '<', '>']));
-        signals::finds_pids(part) && (piped || substituted || part.contains('>'))
+        // `kill "$(pgrep x)"` in a quoted script: the substitution was
+        // flattened inside the quotes to `"$;pgrep x;"` (review fix 444).
+        let quoted = part.match_indices("$;").any(|(at, _)| {
+            let inner = &part[at + 2..];
+            signals::finds_pids(&inner[..inner.find(';').unwrap_or(inner.len())])
+        });
+        quoted || (signals::finds_pids(part) && (piped || substituted || part.contains('>')))
     })
+}
+
+/// Whether the word value `v` is only an expansion of one of the names
+/// `bound` (`$p`, `${p}`).
+fn bound_reference(v: &str, bound: &HashSet<String>) -> bool {
+    let name = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')).or_else(|| v.strip_prefix('$'));
+    name.is_some_and(|n| bound.contains(n))
 }
 
 /// Whether the word `w` only expands a variable the line never sets
@@ -285,6 +304,7 @@ fn from_environment(w: &Word, vars: &Vars) -> bool {
 /// 422).
 fn settings(command: &str) -> Settings {
     let (mut names, mut anywhere): (HashSet<String>, HashSet<String>) = (HashSet::new(), HashSet::new());
+    let mut bound = HashSet::new();
     let mut positional = false;
     let (flat, marks) = flatten_groups_marked(command);
     let parts = split_quoted(&flat);
@@ -328,6 +348,9 @@ fn settings(command: &str) -> Settings {
             }
             if (binding.is_some() || (k > 0 && words[k - 1] == "-v")) && is_name(w) {
                 bump(w);
+                if matches!(binding, Some("for" | "select" | "read" | "mapfile" | "readarray")) {
+                    bound.insert(w.to_string());
+                }
                 if matches!(binding, Some("for" | "select")) {
                     binding = None;
                 }
@@ -365,7 +388,7 @@ fn settings(command: &str) -> Settings {
             }
         }
     }
-    Settings { volatile: names, positional_volatile: positional, set: anywhere, values }
+    Settings { volatile: names, positional_volatile: positional, set: anywhere, values, bound }
 }
 
 /// What [`settings`] reads from a line.
@@ -374,6 +397,7 @@ struct Settings {
     positional_volatile: bool,
     set: HashSet<String>,
     values: HashMap<String, Vec<String>>,
+    bound: HashSet<String>,
 }
 
 /// Whether `word` is a shell variable name.
@@ -1494,8 +1518,26 @@ fn step(
     if let Some(why) = judge(&args, *cx) {
         return Some(why);
     }
-    // Processes signalled beyond the command's own (GRAFT-0195).
-    if let Some(why) = signals::signal_risk(&args, cx.fed, vars.finds) {
+    // Processes signalled beyond the command's own (GRAFT-0195); a loop or
+    // `read` variable on a line that keeps a finder's output holds pids
+    // found by name (review fix 444).
+    let found: Vec<Word>;
+    let signalled = if vars.finds && args.iter().any(|(v, _)| bound_reference(v, &vars.bound)) {
+        found =
+            args.iter()
+                .map(|(v, p)| {
+                    if bound_reference(v, &vars.bound) {
+                        (SUBST.to_string(), p.clone())
+                    } else {
+                        (v.clone(), p.clone())
+                    }
+                })
+                .collect();
+        &found
+    } else {
+        &args
+    };
+    if let Some(why) = signals::signal_risk(signalled, cx.fed, vars.finds) {
         return Some(why);
     }
     vars.learn(part, &args, certain);

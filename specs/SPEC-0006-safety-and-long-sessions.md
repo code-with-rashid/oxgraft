@@ -1026,3 +1026,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `case "$1" in a) X=1 Y=2 Z=3 W=4;; b) X=5 Y=6 Z=7 W=8;; esac; echo
   $X$Y$Z$W` are not rails; `rm -f $A$B$C$D` and `foo $A$B -r ~` where
   `$A$B` may be `rm` are.
+- **AC214** (review fix 444, amends AC204) A finder's substitution in
+  double quotes in a script read from a quoted argument
+  (`sh -c 'kill -9 "$(pgrep -f server)"'`, `eval 'kill "$(pgrep node)"'`)
+  feeds the `kill` it is part of, and on a line that keeps a finder's
+  output a `kill` of a variable set by `for`, `select`, `read`, `mapfile`
+  or `readarray` kills pids found by name:
+  `for p in $(pgrep node); do kill $p; done` and
+  `pgrep node | while read p; do kill $p; done` are rails;
+  `for p in 1 2; do kill $p; done` and
+  `while read p; do kill $p; done < server.pids` are not.

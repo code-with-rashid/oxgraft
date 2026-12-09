@@ -175,7 +175,8 @@ fn kill(rest: &[(String, String)], fed: bool, finds: bool) -> bool {
         let shell = matches!(bare, "$$" | "${$}" | "$PPID" | "${PPID}" | "$BASHPID" | "${BASHPID}");
         // A lone `$` is what a substitution in a quoted script left (review
         // fix 418: `sh -c 'kill $(pgrep x)'`).
-        let found = (t.contains("${OXGRAFT_SUBST") || t.ends_with('$')) && finds;
+        // In quotes it left `$;pgrep x;` (review fix 444).
+        let found = (t.contains("${OXGRAFT_SUBST") || t.ends_with('$') || t.contains("$;")) && finds;
         (group && numeric) || shell || found
     };
 
@@ -483,6 +484,33 @@ mod tests {
             "cargo test skill",
             "vim skill",
             "command -v pkill",
+        ] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+    }
+
+    // Review fix 444, SPEC-0006 AC214: a quoted substitution of a finder
+    // in a nested script, and a loop or `read` variable on a line that
+    // keeps a finder's output, are pids found by name.
+    #[test]
+    fn quoted_finders_and_loop_variables_fed_by_them_ask() {
+        for cmd in [
+            "sh -c 'kill -9 \"$(pgrep -f server)\"'",
+            "eval 'kill \"$(pgrep node)\"'",
+            "bash -c \"kill \\\"\\$(pidof node)\\\"\"",
+            "for p in $(pgrep node); do kill $p; done",
+            "for p in `pidof node`; do kill -9 \"$p\"; done",
+            "pgrep node | while read p; do kill $p; done",
+            "pgrep node | while read -r p; do kill -9 ${p}; done",
+            "mapfile -t ps < <(pgrep node); kill $ps",
+        ] {
+            assert!(signals(cmd), "{cmd} should be a rail");
+        }
+        for cmd in [
+            "for p in 1 2; do kill $p; done",
+            "sh -c 'kill \"$(cat server.pid)\"'",
+            "pgrep -f server; for f in *.pid; do kill $(cat $f); done",
+            "while read p; do kill $p; done < server.pids",
         ] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }

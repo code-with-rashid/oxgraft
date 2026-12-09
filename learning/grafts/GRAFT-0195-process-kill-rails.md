@@ -179,3 +179,15 @@ or the program a run verb starts takes names (SPEC-0006 AC205). Test:
 `true && P=$(pgrep node); kill $P` were allowed: a value set where it may
 not hold was only known when it ran. Each value it may hold is now judged
 (see GRAFT-0190, SPEC-0006 AC208). Test: `values_that_may_hold_are_each_judged`.
+
+## Review fix (iteration 444)
+
+418 read a finder's substitution in a quoted script only as `kill $`, the
+shape it leaves unquoted, so `sh -c 'kill -9 "$(pgrep -f server)"'` and
+`eval 'kill "$(pgrep node)"'` (`"$;pgrep …;"` once flattened) were
+allowed, as were `for p in $(pgrep node); do kill $p; done` and
+`pgrep node | while read p; do kill $p; done`. Now the quoted shape counts
+as a captured finder, and on a line that keeps a finder's output a `kill`
+of a loop or `read` variable is a kill of pids found by name (coarse: any
+such variable on the line), SPEC-0006 AC214. Test:
+`quoted_finders_and_loop_variables_fed_by_them_ask`.
