@@ -3022,3 +3022,36 @@ fn stale_results_stop_ends_a_varied_loop() {
     let config = String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
     assert!(config.lines().any(|l| l.starts_with("stale_results_stop") && l.ends_with('3')), "{config}");
 }
+
+// SPEC-0003 AC137, AC141 via the CLI (GRAFT-0197): `turn_meter = true` in the
+// config adds the `[meter]` line after each turn's tool results, with the
+// cost when `price` is set; `oxgraft config` shows both. Off by default.
+#[test]
+fn turn_meter_from_the_config_reaches_the_model() {
+    let ws = Ws::new("turn-meter");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join("a.txt"), "alpha\n").unwrap();
+    let turns = json!([{"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}]}, {"text": "alpha"}]);
+    let model = ws.script(turns.clone());
+    assert_eq!(ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "read it"]).status.code(), Some(0));
+    let md = String::from_utf8_lossy(&ws.oxgraft(&["export"]).stdout).to_string();
+    assert!(!md.contains("[meter]"), "off by default:\n{md}");
+
+    std::fs::write(
+        ws.0.join(".oxgraft/config.toml"),
+        "turn_meter = true\nprice = { input = 3.0, output = 15.0, cached_input = 0.3 }\n",
+    )
+    .unwrap();
+    let model = ws.script(turns);
+    assert_eq!(ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "read it"]).status.code(), Some(0));
+    let md = String::from_utf8_lossy(&ws.oxgraft(&["export"]).stdout).to_string();
+    let line = md.lines().find(|l| l.starts_with("[meter]")).unwrap_or_else(|| panic!("no meter:\n{md}"));
+    assert!(
+        line.starts_with("[meter] turn 1 of ") && line.contains("| $0.0") && line.ends_with("min elapsed"),
+        "{line}"
+    );
+
+    let config = String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
+    assert!(config.lines().any(|l| l.starts_with("turn_meter") && l.ends_with("true")), "{config}");
+    assert!(config.lines().any(|l| l.starts_with("price") && l.contains("in $3 out $15 cached $0.3")), "{config}");
+}

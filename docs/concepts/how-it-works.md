@@ -130,6 +130,22 @@ earliest, the run stops. A new result, a file change or a compaction starts
 the count over; failed calls, `bash_output` and `todo` don't count. The idea
 comes from DeepCode's evidence ledger (GRAFT-0192).
 
+### Turn meter (trial)
+
+With `turn_meter = true`, the model sees its own resource use: after the
+tool results of each turn the harness appends one line,
+
+```
+[meter] turn 12 of 50 | context 48,210 / 200,000 tokens (24%) | total in 512,004 (cached 431,877) out 9,310 | budget 521,314 / 2,000,000 tokens (26%) | $1.42 | 6.3 min elapsed
+```
+
+The window share appears when `context_window` is set, the budget with
+`max_session_tokens`, the cost with `price`. The line goes into the new
+message only, never into the system prompt or an earlier message, so the
+prompt cache is not disturbed; one fixed sentence in the system prompt says
+the line exists. Subagents don't get it. The idea comes from Freehand's
+status line (GRAFT-0197).
+
 ### Wrap-up when a limit stops the run (trial)
 
 With `wrap_up_on_limit = true`, a run stopped by `max_turns` or

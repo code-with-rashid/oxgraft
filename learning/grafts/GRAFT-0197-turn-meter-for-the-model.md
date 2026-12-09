@@ -2,7 +2,7 @@
 id: GRAFT-0197
 title: Show the model a one-line meter after every turn
 kind: adopt
-status: proposed
+status: trial
 seam: session
 donor: freehand
 donor_version: "v0.1.4"
@@ -50,17 +50,39 @@ drops (the model rushes) or the meter breaks prompt-cache prefixes
 
 ## Implementation
 
-Opt-in `turn_meter = true` in config (off by default). A core session feature,
-not a strategy: after the last tool result of a turn, the loop appends one
-short text block (append-only; it goes after the results, so cached prefixes
-are untouched) with turn n of `max_turns`, context tokens of the window,
-total tokens in/out with the cached share, budget used of each set budget,
-cost when the model's price is known, and elapsed minutes. One sentence in the
-system prompt says the line exists. Not shown to subagents unless their own
-budget is set. Tests with the mock provider: the line's presence and format,
-budgets reflected, absence when off, cache prefix unchanged between turns.
+Iteration 414. Opt-in, off by default: `turn_meter = true` in the config
+(`AgentConfig::turn_meter`; GRAFT-0199's `minimal` profile also turns it on
+with the profile field `turn_meter = true`). A core session feature, not a
+strategy, in `crates/oxgraft-core/src/turn_meter.rs` with two small hooks in
+`agent.rs`:
 
-Value: medium. Effort: low (data already in `Session`).
+- After the tool results of each top-level turn, and after the loop's own
+  notes for that turn (verify output, nudges, notices), the loop appends one
+  text block to the new tool-results message:
+  `[meter] turn N of MAX | context C / W tokens (P%) | total in I (cached K)
+  out O | budget U / B tokens (P%) | $X.XX | M.M min elapsed`. Context is the
+  last request's input + output; the window share only with a
+  `context_window`, the budget only with `max_session_tokens`, the cost only
+  with a `price`. Totals and budget count the run (compactions included);
+  elapsed is since the run started.
+- Append-only and cache-friendly: nothing earlier changes, the meter never
+  enters the system prompt. One fixed sentence (`TURN METER: ...`) is added to
+  the system prompt while it is on, the same every turn.
+- Cost: Oxgraft has no price table, so the price is configured:
+  `price = { input, output, cached_input }` in USD per million tokens
+  (`cached_input` defaults to `input`). Without it the cost is left out.
+- Subagents never get the line or the sentence (Freehand's note about
+  subagents with their own budgets is left for later).
+- Differences from Freehand: a `[meter]` prefix instead of `[harness]`, a
+  percentage for the window and budget, and the budget part (Freehand has no
+  token budget). Our own wording throughout (clean room).
+
+SPEC-0003 AC137-AC143; tests `turn_meter::tests::*`,
+`turn_meter_appends_a_line_after_each_turn`,
+`turn_meter_is_named_in_the_system_prompt_only_when_on`,
+`turn_meter_shows_the_cost_when_a_price_is_set` (core, mock provider with
+its prompt-cache simulation), `turn_meter_from_the_config_reaches_the_model`
+(CLI e2e). `profiles/default.toml` is unchanged.
 
 ## Evaluation
 

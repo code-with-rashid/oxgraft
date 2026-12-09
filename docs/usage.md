@@ -277,6 +277,8 @@ max_turns = 50
 max_tokens = 16000             # per response
 max_session_tokens = 2000000   # stop a run above this many tokens
 wrap_up_on_limit = false       # trial: when max_turns or max_session_tokens stops a run, ask once (no tools) for a short wrap-up answer; still exits 3
+turn_meter = false             # trial: after each turn's tool results the model sees one line: "[meter] turn 3 of 50 | context 48,210 / 200,000 tokens (24%) | total in … (cached …) out … | budget … | $0.42 | 2.1 min elapsed"
+price = { input = 3.0, output = 15.0, cached_input = 0.3 }   # USD per million tokens; only used for the meter's cost (left out when unset)
 context_window = 200000        # compaction at 80%; 0 disables
 verify_prompt = false          # trial: without a verify_command, ask the model to check its work by running it, from a clean state
 report_changed_files = false   # trial: after a bash command or post_tool hook, name the files you read that it changed on disk (read them again before editing)

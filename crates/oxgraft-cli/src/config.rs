@@ -110,6 +110,13 @@ pub struct FileConfig {
     /// with no tool run, for a short wrap-up answer; the run stays stopped
     /// (GRAFT-0191, trial; default false).
     pub wrap_up_on_limit: Option<bool>,
+    /// After each turn's tool results, show the model one `[meter]` line:
+    /// turn, context, tokens, budget, cost, elapsed (GRAFT-0197, trial;
+    /// default false). A profile can also turn it on.
+    pub turn_meter: Option<bool>,
+    /// The model's price in USD per million tokens, for the meter's cost:
+    /// `price = { input = 3.0, output = 15.0, cached_input = 0.3 }`.
+    pub price: Option<oxgraft_core::turn_meter::Price>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -193,6 +200,9 @@ pub struct Config {
     pub finish_checklist_file: Option<PathBuf>,
     /// GRAFT-0191: a wrap-up answer when a limit stops the run.
     pub wrap_up_on_limit: bool,
+    /// GRAFT-0197: the turn meter (a profile may also turn it on).
+    pub turn_meter: bool,
+    pub price: Option<oxgraft_core::turn_meter::Price>,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -282,6 +292,8 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         finish_checklist: None,
         finish_checklist_file: None,
         wrap_up_on_limit: false,
+        turn_meter: false,
+        price: None,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -690,6 +702,17 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.wrap_up_on_limit {
             cfg.wrap_up_on_limit = v;
+            used = true;
+        }
+        if let Some(v) = layer.turn_meter {
+            cfg.turn_meter = v;
+            used = true;
+        }
+        if let Some(v) = layer.price {
+            if !(v.input >= 0.0 && v.output >= 0.0 && v.cached_input.is_none_or(|c| c >= 0.0)) {
+                return Err(format!("{source}: `price` values must be zero or more (USD per million tokens)"));
+            }
+            cfg.price = Some(v);
             used = true;
         }
         if let Some(v) = layer.bell {

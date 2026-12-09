@@ -1006,6 +1006,8 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     config.plan_mode = common.plan;
     config.finish_checklist = cfg.finish_checklist.clone();
     config.wrap_up_on_limit = cfg.wrap_up_on_limit;
+    config.turn_meter = cfg.turn_meter;
+    config.price = cfg.price;
     config.checkpoints = cfg.checkpoints;
     config.pin_system_prompt = cfg.pin_system_prompt;
     config.defer_mcp_tools = cfg.defer_mcp_tools;
@@ -1558,6 +1560,17 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
             }
         ),
         format!("{:<20} {}", "wrap_up_on_limit", cfg.wrap_up_on_limit),
+        format!("{:<20} {}", "turn_meter", cfg.turn_meter),
+        format!(
+            "{:<20} {}",
+            "price",
+            cfg.price.map_or("(none)".into(), |p| format!(
+                "in ${} out ${} cached ${} per Mtok",
+                p.input,
+                p.output,
+                p.cached_input.unwrap_or(p.input)
+            ))
+        ),
         format!("{:<20} {}", "recall", cfg.recall),
         format!(
             "{:<20} {}",

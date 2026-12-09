@@ -4727,3 +4727,118 @@ fn wrap_up_estimate_follows_a_compaction() {
     assert_eq!(asked, 1, "{events:?}");
     assert_eq!(last.final_text, WRAP);
 }
+
+// SPEC-0003 AC137-AC140, AC142 (GRAFT-0197, after Freehand's status line):
+// with `turn_meter`, each top-level turn's tool results end with one
+// `[meter]` line; it is appended to the new message only (earlier messages
+// and the system prompt don't change, so the prompt cache stays warm), and
+// the system prompt says it exists. Off by default: no line, no sentence.
+#[test]
+fn turn_meter_appends_a_line_after_each_turn() {
+    let script = json!({"prompt_cache": true, "turns": [
+        {"tool_calls": [{"name": "write", "input": {"path": "a.txt", "content": "a\n"}}]},
+        {"tool_calls": [{"name": "read", "input": {"path": "a.txt"}}]},
+        {"text": "done"}
+    ]});
+    let meter_lines = |session: &Session| -> Vec<String> {
+        session
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                oxgraft_seams::Block::Text { text } if text.starts_with("[meter]") => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // AC137: off by default.
+    let ws = Ws::new("meter-off");
+    assert!(!AgentConfig::new("mock", PathBuf::from(".")).turn_meter);
+    let (status, _, session) = run_with(&ws, script.clone(), |_| {}, None);
+    assert_eq!(status, Status::Done);
+    assert!(meter_lines(&session).is_empty());
+
+    let ws = Ws::new("meter-on");
+    let (status, events, session) = run_with(
+        &ws,
+        script,
+        |c| {
+            c.turn_meter = true;
+            c.max_turns = 9;
+            c.max_session_tokens = Some(1_000_000);
+        },
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    let lines = meter_lines(&session);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    // AC138: turn of the limit, context of the window, totals, budget, time; no price, no cost.
+    let re = |turn: u32, line: &str| {
+        assert!(line.starts_with(&format!("[meter] turn {turn} of 9 | context ")), "{line}");
+        assert!(line.contains(" / 200,000 tokens ("), "{line}");
+        assert!(line.contains("| total in ") && line.contains("(cached "), "{line}");
+        assert!(line.contains("| budget ") && line.contains(" / 1,000,000 tokens ("), "{line}");
+        assert!(line.ends_with(" min elapsed") && !line.contains('$'), "{line}");
+    };
+    re(1, &lines[0]);
+    re(2, &lines[1]);
+    // AC140: the line is the last block of its tool-results message, after the results.
+    for m in &session.messages {
+        if let Some(i) = m
+            .content
+            .iter()
+            .position(|b| matches!(b, oxgraft_seams::Block::Text { text } if text.starts_with("[meter]")))
+        {
+            assert_eq!(i, m.content.len() - 1);
+            assert!(matches!(m.content[0], oxgraft_seams::Block::ToolResult { .. }));
+        }
+    }
+    // AC140: the prefix the prompt cache holds never changed between turns.
+    assert!(!events.iter().any(|e| matches!(e, Event::CacheMiss { .. })), "{events:?}");
+}
+
+// SPEC-0003 AC139 (GRAFT-0197): the system prompt names the meter only when
+// it is on, after the unchanged base prompt.
+#[test]
+fn turn_meter_is_named_in_the_system_prompt_only_when_on() {
+    let ws = Ws::new("meter-prompt");
+    let provider = Mock::new(serde_json::from_value(json!({"turns": []})).unwrap());
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    let off = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config.clone()).system_prompt();
+    assert!(!off.contains("TURN METER"));
+    config.turn_meter = true;
+    let on = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config).system_prompt();
+    assert!(on.contains("TURN METER") && on.contains("`[meter]`"), "{on}");
+    assert!(on.starts_with(&off[..off.find("Environment:").unwrap()]));
+}
+
+// SPEC-0003 AC141 (GRAFT-0197): with a price set, the line carries the cost.
+#[test]
+fn turn_meter_shows_the_cost_when_a_price_is_set() {
+    let ws = Ws::new("meter-price");
+    let script = json!({"turns": [
+        {"tool_calls": [{"name": "ls", "input": {}}]},
+        {"text": "done"}
+    ]});
+    let (_, _, session) = run_with(
+        &ws,
+        script,
+        |c| {
+            c.turn_meter = true;
+            c.context_window = None;
+            c.price = Some(oxgraft_core::turn_meter::Price { input: 3.0, output: 15.0, cached_input: None });
+        },
+        None,
+    );
+    let line = session.messages.iter().flat_map(|m| &m.content).find_map(|b| match b {
+        oxgraft_seams::Block::Text { text } if text.starts_with("[meter]") => Some(text.clone()),
+        _ => None,
+    });
+    let line = line.expect("a meter line");
+    assert!(line.contains("| $0.00 |"), "{line}");
+    assert!(line.contains("| context ") && !line.contains(" / "), "no window, no share of it: {line}");
+    assert!(!line.contains("budget"), "{line}");
+}

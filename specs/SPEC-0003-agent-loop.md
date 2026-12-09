@@ -502,3 +502,26 @@ trips. Every step is an event on the protocol stream.
 - **AC136** (review fix 384, amends AC122) Likewise a limit reached right
   after a compaction gets the wrap-up when the compacted request fits in
   the budget, even if the request before the compaction would not have.
+- **AC137** (GRAFT-0197, iteration 414) `turn_meter` is off by default
+  (config `turn_meter = true`, or a profile's `turn_meter = true`, turns it
+  on); off, requests and history are as before.
+- **AC138** On, after the tool results of each top-level turn (and after the
+  loop's own notes for that turn), the loop appends one text block, the
+  turn meter: `[meter] turn N of MAX | context C / W tokens (P%) | total in I
+  (cached K) out O | budget U / B tokens (P%) | $X.XX | M.M min elapsed`.
+  `context` is the last request's input plus output tokens; `/ W (P%)` only
+  when a context window is set; `total` and `budget` count the run's tokens
+  (compactions included); `budget` only with `max_session_tokens`; the cost
+  only with a `price`; elapsed is since the run started.
+- **AC139** On, one fixed sentence at the end of the generated system prompt
+  (before configured extra instructions) says the `[meter]` line exists and
+  is a reading, not an instruction. The sentence does not change between
+  turns.
+- **AC140** The meter goes only into the new tool-results message, as its
+  last block: no earlier message and not the system prompt change, so the
+  provider's prompt-cache prefix is kept (no `cache_miss` from it).
+- **AC141** `price = { input, output, cached_input }` (USD per million
+  tokens; `cached_input` defaults to `input`; negative values are a config
+  error) prices the run's tokens for the meter's cost.
+- **AC142** Subagents never get the meter line or the sentence.
+- **AC143** `oxgraft config` shows `turn_meter` and `price`.

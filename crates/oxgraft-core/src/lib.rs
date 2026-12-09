@@ -24,6 +24,7 @@ pub mod secrets;
 pub mod session;
 mod stale_results;
 mod tool_input;
+pub mod turn_meter;
 mod verify_gate;
 pub mod worktree;
 pub mod wrap_up;

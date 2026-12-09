@@ -208,6 +208,12 @@ pub struct AgentConfig {
     /// DeepCode's evidence ledger; see `stale_results`). Each run, subagents
     /// included, has its own count. `None`: off (the default; trial).
     pub stale_results_stop: Option<u32>,
+    /// After the tool results of each top-level turn, append one `[meter]`
+    /// line the model reads: turn, context, tokens, budget, cost, elapsed
+    /// (GRAFT-0197, after Freehand). Off by default (trial).
+    pub turn_meter: bool,
+    /// Price used for the meter's cost; `None`: the cost is left out.
+    pub price: Option<crate::turn_meter::Price>,
 }
 
 impl AgentConfig {
@@ -251,6 +257,8 @@ impl AgentConfig {
             plan_mode: false,
             wrap_up_on_limit: false,
             stale_results_stop: None,
+            turn_meter: false,
+            price: None,
         }
     }
 
@@ -1225,6 +1233,9 @@ impl<'a> Agent<'a> {
         if self.config.read_images && provider.accepts_images(model) {
             p.push_str(READ_IMAGES_PROMPT);
         }
+        if self.config.turn_meter && depth == 0 {
+            p.push_str(crate::turn_meter::PROMPT);
+        }
         if let Some(extra) = &self.config.append_system {
             p.push_str("\n\n");
             p.push_str(extra);
@@ -1509,6 +1520,7 @@ impl<'a> Agent<'a> {
         let mut sent = 0usize;
         let mut last_tools: Vec<ToolSpec> = Vec::new();
         let wrap_up = self.config.wrap_up_on_limit && depth == 0;
+        let run_started = std::time::Instant::now();
 
         for turn in 1..=self.config.max_turns {
             let next_context = crate::wrap_up::next_context(
@@ -2185,6 +2197,21 @@ impl<'a> Agent<'a> {
             // What happened between calls, e.g. a background command exited (GRAFT-0142).
             if depth == 0 {
                 results.extend(self.tools.iter().flat_map(|t| t.notices()).map(Block::text));
+            }
+            // Turn meter (GRAFT-0197): last, after the results and notes of
+            // this turn, in the new message only (append-only, AC140).
+            if self.config.turn_meter && depth == 0 {
+                let reading = crate::turn_meter::Reading {
+                    turn,
+                    max_turns: self.config.max_turns,
+                    context: completion.usage.input_tokens + completion.usage.output_tokens,
+                    window: self.config.context_window,
+                    usage,
+                    budget: self.config.max_session_tokens,
+                    price: self.config.price,
+                    elapsed: run_started.elapsed(),
+                };
+                results.push(Block::text(reading.line()));
             }
             let stop = consecutive_errors >= MISTAKE_STOP;
             session.messages.push(Message { role: Role::User, content: results });
