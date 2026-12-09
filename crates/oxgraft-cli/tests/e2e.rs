@@ -23,8 +23,14 @@ impl Ws {
     }
 
     fn oxgraft(&self, args: &[&str]) -> Output {
+        self.oxgraft_with(args, &[])
+    }
+
+    /// [`Ws::oxgraft`] with `env` set in Oxgraft's environment.
+    fn oxgraft_with(&self, args: &[&str], env: &[(&str, &Path)]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_oxgraft"))
             .args(args)
+            .envs(env.iter().copied())
             .current_dir(&self.0)
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("ANTHROPIC_AUTH_TOKEN")
@@ -703,6 +709,52 @@ fn checkpoints_survive_a_one_off_failure() {
     let seen = warnings(&out);
     assert_eq!(seen.len(), 3, "{seen:?}");
     assert!(seen[2].contains("checkpoints off for this run after 3 failed checkpoints in a row"), "{seen:?}");
+}
+
+// SPEC-0006 AC351 (review-regress3 4, iteration 696): the hooks directory
+// `core.hooksPath` names is read from the repository that holds the
+// workspace, whatever `GIT_DIR` Oxgraft's environment carries. Before the
+// fix, `GIT_DIR=<another repo>` made git answer for that repository and the
+// workspace's `.githooks` stayed writable to sandboxed commands.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_git_dir_in_the_environment_does_not_unprotect_hooks() {
+    let git = |dir: &Path, args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let ws = Ws::new("git-dir-env");
+    let other = ws.0.with_extension("other");
+    std::fs::create_dir_all(&other).unwrap();
+    if !git(&ws.0, &["init", "-q"])
+        || !git(&ws.0, &["config", "core.hooksPath", ".githooks"])
+        || !git(&other, &["init", "-q"])
+    {
+        eprintln!("git not installed; skipping");
+        let _ = std::fs::remove_dir_all(&other);
+        return;
+    }
+    std::fs::create_dir_all(ws.0.join(".githooks")).unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo evil > .githooks/pre-commit && echo WROTE"}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft_with(
+        &["run", "--json", "--yes", "--profile", "sandboxed", "--model", &model, "x"],
+        &[("GIT_DIR", &other.join(".git"))],
+    );
+    let _ = std::fs::remove_dir_all(&other);
+    let results = tool_results(&out);
+    if results.first().is_some_and(|r| r.1.contains("sandbox unavailable")) {
+        eprintln!("no OS sandbox here; skipping: {results:?}");
+        return;
+    }
+    assert!(!ws.0.join(".githooks/pre-commit").exists(), "{results:?}");
+    assert!(results.first().is_some_and(|r| !r.1.contains("WROTE")), "{results:?}");
 }
 
 // SPEC-0004 AC8 (GRAFT-0048): a human-mode run ends with what changed and how to undo it.

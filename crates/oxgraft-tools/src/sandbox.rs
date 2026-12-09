@@ -169,27 +169,143 @@ fn read_only_paths_but(roots: &[PathBuf], bare: &[PathBuf]) -> Vec<PathBuf> {
     kept
 }
 
-/// Most entries the walk for nested repositories looks at before it gives
-/// up, refusing the sandbox (SPEC-0006 AC337).
-const NESTED_GIT_LIMIT: usize = 200_000;
+/// How long the walk for nested repositories may take before it gives up,
+/// refusing the sandbox (review fix, iteration 693, SPEC-0006 AC347). What
+/// it read by then is remembered ([`WALK_CACHE`]), so the next command's
+/// walk goes further.
+const NESTED_GIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Most work trees in the workspace (itself and nested repositories) whose
-/// hooks directory is asked of git; more refuses the sandbox (AC336).
-const HOOKS_LOOKUP_LIMIT: usize = 64;
+/// How long the hooks-directory lookups of all the work trees in the
+/// workspace (itself and nested repositories) may take together; past it
+/// the sandbox is refused (SPEC-0006 AC348).
+const HOOKS_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Most git lookups of hooks directories run at once.
+const HOOKS_WORKERS: usize = 8;
 
 /// How long git may take to answer one question about a repository.
 const GIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How old (by its change time) a directory must be before the walk
+/// remembers what it holds: a change in the same clock tick as the walk's
+/// read would leave the change time as it was (racy timestamps, as git's
+/// index has them).
+const SETTLED_SECS: i64 = 3;
 
 /// What [`nested_git`] found below the workspace.
 #[derive(Debug, Default, PartialEq)]
 struct NestedGit {
     /// Every nested `.git` (directory or file), the git directory a `.git`
-    /// file names, and directories that are git directories by content (a
-    /// bare repository), to keep read-only.
+    /// file names, directories that are git directories by content (a
+    /// bare repository), and directories the user owns but can't read or
+    /// enter (kept read-only whole, SPEC-0006 AC350), to keep read-only.
     read_only: Vec<PathBuf>,
     /// The work trees holding a nested `.git`, whose hooks directory is
     /// looked up too.
     work_trees: Vec<PathBuf>,
+}
+
+/// A directory's identity and change times: any entry added, removed or
+/// renamed in it, and any `chmod`, `chown` or ACL change of it, moves its
+/// change time, which no command can set back (`utimensat` can't set it,
+/// and the sandbox has no `CAP_SYS_TIME`).
+type Stamp = (u64, u64, i64, i64, i64, i64, u64);
+
+#[cfg(unix)]
+fn stamp(meta: &std::fs::Metadata) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), meta.nlink()))
+}
+
+#[cfg(not(unix))]
+fn stamp(_meta: &std::fs::Metadata) -> Option<Stamp> {
+    None
+}
+
+/// What the walk needs of one directory, as it last read it.
+#[derive(Debug)]
+struct Listing {
+    stamp: Stamp,
+    /// The walk that last used it, to forget directories that are gone.
+    walk: u64,
+    /// How many entries it holds.
+    count: usize,
+    /// The entries the walk looks at: directories, `.git`, and the names
+    /// that make a git directory (`HEAD`, `objects`, `refs`, `commondir`,
+    /// `gitdir`), with their types.
+    entries: Vec<(std::ffi::OsString, std::fs::FileType)>,
+}
+
+/// What the walk read in earlier walks (review fix, iteration 693,
+/// SPEC-0006 AC347): a directory whose [`Stamp`] is unchanged holds the
+/// same entries, so it costs one `lstat`, not a read. Only directories
+/// [`SETTLED_SECS`] old are kept.
+#[derive(Debug, Default)]
+struct WalkCache {
+    walks: u64,
+    dirs: std::collections::HashMap<PathBuf, Listing>,
+}
+
+static WALK_CACHE: std::sync::LazyLock<std::sync::Mutex<WalkCache>> = std::sync::LazyLock::new(Default::default);
+
+/// How the walk can see one directory below the workspace.
+enum Seen {
+    Listed(Listing),
+    /// Removed since its parent was read.
+    Gone,
+    /// The user owns it but can't read or enter it: the command could
+    /// `chmod` it back, so it is kept read-only whole (SPEC-0006 AC350).
+    Hidden,
+    /// Someone else's, and this user can't enter it: nor can the command
+    /// (it has no capabilities then), so nothing in it can change.
+    Closed,
+}
+
+/// Whether this process's user owns `meta`'s file.
+#[cfg(unix)]
+fn own(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    meta.uid() == rustix::process::geteuid().as_raw()
+}
+
+#[cfg(not(unix))]
+fn own(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Read `dir` (not the workspace itself), whose metadata is `meta`.
+fn see(dir: &Path, meta: &std::fs::Metadata, stamp: Stamp) -> Result<Seen, std::io::Error> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Seen::Gone),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && own(meta) => return Ok(Seen::Hidden),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !searchable(dir) => return Ok(Seen::Closed),
+        Err(e) => return Err(e),
+    };
+    // Readable but not searchable: what is inside can't be looked at, and
+    // the owner can change that.
+    if !searchable(dir) {
+        return Ok(if own(meta) { Seen::Hidden } else { Seen::Closed });
+    }
+    list(entries, stamp).map(Seen::Listed)
+}
+
+/// The entries of an open directory the walk looks at.
+fn list(entries: std::fs::ReadDir, stamp: Stamp) -> Result<Listing, std::io::Error> {
+    #[cfg(test)]
+    tests::DIR_READS.with(|c| c.set(c.get() + 1));
+    let mut listing = Listing { stamp, walk: 0, count: 0, entries: Vec::new() };
+    for entry in entries {
+        let entry = entry?;
+        listing.count += 1;
+        let kind = entry.file_type()?;
+        let name = entry.file_name();
+        let marker = matches!(name.to_str(), Some(".git" | "HEAD" | "objects" | "refs" | "commondir" | "gitdir"));
+        if kind.is_dir() || marker {
+            listing.entries.push((name, kind));
+        }
+    }
+    Ok(listing)
 }
 
 /// Review fix 3b (iteration 682, SPEC-0006 AC337): every git repository
@@ -199,10 +315,14 @@ struct NestedGit {
 /// parent's `git status`), so they are kept read-only too. Symlinks are not
 /// followed; a `.git` that is a symlink can't be kept from being replaced
 /// under bubblewrap, so it refuses the sandbox. The walk doesn't enter the
-/// workspace's own protected directories (read-only anyway) and fails closed
-/// on a directory it can't read that the command could enter, or after
-/// `limit` entries ([`NESTED_GIT_LIMIT`]).
-fn nested_git(ws: &Path, limit: usize) -> Result<NestedGit, String> {
+/// workspace's own protected directories (read-only anyway). A directory
+/// the user owns but can't read or enter is kept read-only whole, one of
+/// someone else's that the user can't enter is skipped, and one it can't
+/// read that the command could enter fails closed (SPEC-0006 AC350). Every
+/// directory is walked, ignored ones too: a sandboxed command can write
+/// `.gitignore` (AC347). Past `budget` the walk fails closed; what it read
+/// is remembered for the next walk ([`WalkCache`]).
+fn nested_git(ws: &Path, budget: std::time::Duration) -> Result<NestedGit, String> {
     let fail = |d: &Path, e: &dyn std::fmt::Display| {
         format!(
             "{} can't be read ({e}), so nested git repositories there can't be kept read-only and sandboxed \
@@ -211,34 +331,68 @@ fn nested_git(ws: &Path, limit: usize) -> Result<NestedGit, String> {
         )
     };
     let skipped: Vec<&str> = READ_ONLY_DIRS.iter().copied().filter(|d| !d.contains('/')).collect();
+    let start = std::time::Instant::now();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    #[cfg(test)]
+    let settled = tests::SETTLED_FOR.with(std::cell::Cell::get).unwrap_or(SETTLED_SECS);
+    #[cfg(not(test))]
+    let settled = SETTLED_SECS;
+    let mut cache = WALK_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.walks += 1;
+    let walk = cache.walks;
     let mut out = NestedGit::default();
     let mut stack = vec![ws.to_path_buf()];
     let mut seen = 0usize;
     while let Some(dir) = stack.pop() {
+        if start.elapsed() >= budget {
+            return Err(format!(
+                "searching the workspace for nested git repositories (which the sandbox must keep read-only) took \
+                 over {} s ({seen} files and directories so far), so sandboxed commands are not run; what was read \
+                 is remembered, so trying again goes further; or start oxgraft in a smaller directory, or use \
+                 sandbox = \"none\"",
+                budget.as_secs()
+            ));
+        }
         let top = dir == ws;
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
+        let meta = match std::fs::symlink_metadata(&dir) {
+            Ok(m) => m,
             Err(e) if !top && e.kind() == std::io::ErrorKind::NotFound => continue,
-            // Nothing in a directory this user can't enter can be changed
-            // by the command either (it has no capabilities).
-            Err(e) if !top && e.kind() == std::io::ErrorKind::PermissionDenied && !searchable(&dir) => continue,
             Err(e) => return Err(fail(&dir, &e)),
         };
+        let stamp = stamp(&meta);
+        let hit = match (cache.dirs.get_mut(&dir), stamp) {
+            (Some(l), Some(s)) if l.stamp == s => {
+                l.walk = walk;
+                true
+            }
+            _ => false,
+        };
+        let fresh = if hit {
+            None
+        } else {
+            let s = stamp.unwrap_or_default();
+            let read = if top {
+                std::fs::read_dir(&dir).and_then(|e| list(e, s)).map(Seen::Listed)
+            } else {
+                see(&dir, &meta, s)
+            };
+            match read.map_err(|e| fail(&dir, &e))? {
+                Seen::Listed(l) => Some(l),
+                Seen::Gone | Seen::Closed => continue,
+                Seen::Hidden => {
+                    out.read_only.push(dir);
+                    continue;
+                }
+            }
+        };
+        let Some(listing) = fresh.as_ref().or_else(|| cache.dirs.get(&dir)) else { continue };
+        seen += listing.count;
         let (mut head, mut git_parts) = (false, false);
         let mut children = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| fail(&dir, &e))?;
-            seen += 1;
-            if seen > limit {
-                return Err(format!(
-                    "the workspace holds more than {limit} files and directories, too many to find every nested \
-                     git repository the sandbox must keep read-only, so sandboxed commands are not run; start \
-                     oxgraft in a smaller directory, or use sandbox = \"none\""
-                ));
-            }
-            let name = entry.file_name();
-            let kind = entry.file_type().map_err(|e| fail(&dir, &e))?;
-            let path = entry.path();
+        for (name, kind) in &listing.entries {
+            let path = dir.join(name);
             match name.to_str() {
                 Some("HEAD") if !kind.is_dir() => head = true,
                 Some("objects" | "refs") if kind.is_dir() => git_parts = true,
@@ -271,12 +425,21 @@ fn nested_git(ws: &Path, limit: usize) -> Result<NestedGit, String> {
         // A git directory by its content, whatever its name (a bare
         // repository, `--separate-git-dir`): its hooks and config run when
         // git is used in it (a push into it, too).
-        if !top && head && git_parts {
+        let bare = !top && head && git_parts;
+        if let (Some(mut l), Some(s)) = (fresh, stamp)
+            && s.4 + settled < now
+        {
+            l.walk = walk;
+            cache.dirs.insert(dir.clone(), l);
+        }
+        if bare {
             out.read_only.push(dir);
             continue;
         }
         stack.extend(children);
     }
+    // Forget directories below the workspace that this walk didn't meet.
+    cache.dirs.retain(|d, l| l.walk == walk || !d.starts_with(ws));
     Ok(out)
 }
 
@@ -308,6 +471,24 @@ fn trusted_git(roots: &[PathBuf]) -> Option<PathBuf> {
     })
 }
 
+/// Environment variables that point git at another repository, config file,
+/// index or work tree than the one found from the directory, or stop it
+/// looking upwards (as core's `git::LOCATION_VARS`, plus `GIT_CONFIG` and
+/// `GIT_CEILING_DIRECTORIES`): with `GIT_DIR` set in Oxgraft's environment,
+/// `core.hooksPath` was read from another repository and the workspace's
+/// hooks directory stayed writable (review-regress3 4).
+const GIT_LOCATION_VARS: [&str; 9] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG",
+    "GIT_CEILING_DIRECTORIES",
+];
+
 /// git's answer (stdout, without the final newline) in `dir`, `None` when
 /// it exits non-zero or says nothing; fails closed when it doesn't answer
 /// within [`GIT_WAIT`].
@@ -318,7 +499,13 @@ fn git_answer(git: &Path, dir: &Path, args: &[&str]) -> Result<Option<String>, S
     // running as root on the user's checkout) is still read, since its
     // owner's git runs its hooks; `config` and `rev-parse` run nothing
     // the repository names.
-    let mut child = Command::new(git)
+    let mut cmd = Command::new(git);
+    // The repository is the one that holds `dir`, never one Oxgraft's own
+    // environment names (review fix, iteration 696, SPEC-0006 AC351).
+    for var in GIT_LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    let mut child = cmd
         .args(["-c", "core.fsmonitor=false", "-c", "safe.directory=*"])
         .args(args)
         .current_dir(dir)
@@ -423,6 +610,51 @@ fn hooks_dirs(git: &Path, repo: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>
     Ok(out)
 }
 
+/// [`hooks_dirs`] of every repository in `repos`, in their order, asked of
+/// git [`HOOKS_WORKERS`] at a time (review fix, iteration 693, SPEC-0006
+/// AC348: no cap on how many repositories, so a folder of checkouts works).
+/// Fails closed once the lookups have taken `budget` together.
+fn all_hooks_dirs(
+    git: &Path,
+    repos: &[&Path],
+    roots: &[PathBuf],
+    budget: std::time::Duration,
+) -> Result<Vec<PathBuf>, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let deadline = std::time::Instant::now() + budget;
+    let next = AtomicUsize::new(0);
+    // Each repository's index in `repos`, with what was found for it.
+    type Found = Vec<(usize, Vec<PathBuf>)>;
+    let worker = || -> Result<Found, String> {
+        let mut found = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(repo) = repos.get(i) else { return Ok(found) };
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "asking git where the hooks of the workspace's {} git repositories are took over {} s, so they \
+                     can't all be kept read-only and sandboxed commands are not run; start oxgraft in a smaller \
+                     directory, or use sandbox = \"none\"",
+                    repos.len(),
+                    budget.as_secs()
+                ));
+            }
+            found.push((i, hooks_dirs(git, repo, roots)?));
+        }
+    };
+    let workers = HOOKS_WORKERS.min(repos.len()).max(1);
+    let results: Vec<Result<Found, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers).map(|_| s.spawn(worker)).collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a hooks lookup failed".into()))).collect()
+    });
+    let mut found: Found = Vec::new();
+    for r in results {
+        found.extend(r?);
+    }
+    found.sort_by_key(|(i, _)| *i);
+    Ok(found.into_iter().flat_map(|(_, h)| h).collect())
+}
+
 /// The git paths below the workspace to keep read-only besides its protected
 /// names (SPEC-0006 AC336, AC337): `(hooks, nested)`, the hooks directories
 /// `core.hooksPath` names for the workspace's repository and nested ones,
@@ -430,19 +662,11 @@ fn hooks_dirs(git: &Path, repo: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>
 /// writable root, not inside one of `read_only` already, and not listed
 /// explicitly as writable.
 fn workspace_git(ws: &Path, roots: &[PathBuf], read_only: &[PathBuf]) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    let nested = nested_git(ws, NESTED_GIT_LIMIT)?;
+    let nested = nested_git(ws, NESTED_GIT_BUDGET)?;
     let mut hooks: Vec<PathBuf> = Vec::new();
     if let Some(git) = trusted_git(roots) {
         let repos: Vec<&Path> = std::iter::once(ws).chain(nested.work_trees.iter().map(PathBuf::as_path)).collect();
-        if repos.len() > HOOKS_LOOKUP_LIMIT {
-            return Err(format!(
-                "the workspace holds more than {HOOKS_LOOKUP_LIMIT} git repositories, too many to find every hooks \
-                 directory the sandbox must keep read-only, so sandboxed commands are not run; use sandbox = \"none\""
-            ));
-        }
-        for repo in repos {
-            hooks.extend(hooks_dirs(&git, repo, roots)?);
-        }
+        hooks = all_hooks_dirs(&git, &repos, roots, HOOKS_BUDGET)?;
     }
     let explicit = roots.get(1..).unwrap_or_default();
     let keep = |list: Vec<PathBuf>, also: &[PathBuf]| {
@@ -1080,6 +1304,43 @@ impl Drop for Placeholders {
     }
 }
 
+/// The capabilities a sandboxed command started by root keeps (review fix,
+/// iteration 692, SPEC-0006 AC345): only the file-permission ones, so root
+/// can still write a checkout owned by another user (`docker run -v
+/// $PWD:/src`, dev containers) and `cp -a` or `tar x` can keep owners.
+/// Read-only binds stay read-only whatever the capabilities (mount flags),
+/// and `CAP_SYS_ADMIN`, which a remount needs, is never kept.
+const ROOT_CAPS: &[&str] = &["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER"];
+
+/// `CapEff` of a sandboxed command started by root: the bits of
+/// [`ROOT_CAPS`] (`CAP_CHOWN` 0, `CAP_DAC_OVERRIDE` 1, `CAP_FOWNER` 3).
+/// [`CHECK_COMMAND`] spells it `0xb`.
+#[cfg(all(test, target_os = "linux"))]
+const ROOT_CAP_MASK: u64 = 0b1011;
+
+/// Whether Oxgraft runs as (effective) root, where bubblewrap makes no user
+/// namespace and would keep every capability.
+fn running_as_root() -> bool {
+    #[cfg(unix)]
+    return rustix::process::geteuid().is_root();
+    #[cfg(not(unix))]
+    false
+}
+
+/// The capability options for bubblewrap (review fix 1, iteration 680,
+/// SPEC-0006 AC330; amended by AC345): every capability dropped, so a
+/// command started by real root can't `mount -o remount,rw /` and write
+/// anywhere; for root, [`ROOT_CAPS`] added back. Any other user keeps none.
+fn cap_args(root: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["--cap-drop", "ALL"].map(String::from).into();
+    if root {
+        for cap in ROOT_CAPS {
+            a.extend(["--cap-add".to_string(), (*cap).to_string()]);
+        }
+    }
+    a
+}
+
 /// bubblewrap arguments (everything after the program name). `ancestors` are the
 /// directories above a nested protected path ([`protected_ancestors`]); `hidden`
 /// are files replaced by `/dev/null` inside the sandbox (the placeholder lock).
@@ -1125,14 +1386,12 @@ fn bwrap_args(
     if !network {
         a.push("--unshare-net".into());
     }
-    // No capabilities (review fix 1, iteration 680, SPEC-0006 AC330):
-    // bubblewrap started by real root makes no user namespace and keeps
-    // every capability unless told otherwise, so a command could
-    // `mount -o remount,rw /` and write anywhere. Its own session
+    // Capabilities ([`cap_args`], SPEC-0006 AC330, AC345). Its own session
     // (review fix 2, iteration 681, SPEC-0006 AC332): no controlling
     // terminal, so it can't push keystrokes into the user's terminal
     // (TIOCSTI) or write escape sequences to `/dev/tty`.
-    a.extend(["--cap-drop", "ALL", "--new-session", "--die-with-parent", "--chdir"].map(String::from));
+    a.extend(cap_args(running_as_root()));
+    a.extend(["--new-session", "--die-with-parent", "--chdir"].map(String::from));
     a.push(s(ws));
     a.extend(["--", "sh", "-c"].map(String::from));
     a.push(command.into());
@@ -1306,12 +1565,15 @@ fn confined_with(
     let guarded: Vec<PathBuf> = roots.iter().filter(|r| !pads.contains(r)).cloned().collect();
     let mut read_only = read_only_paths_but(&roots, &pads);
     // Review fix 3 (iteration 682, SPEC-0006 AC336, AC337): the hooks
-    // directories `core.hooksPath` names, with the directories leading to
-    // them (they can't be renamed away either), and nested repositories.
+    // directories `core.hooksPath` names and nested repositories, with the
+    // directories leading to them, the nested work trees included: they
+    // can't be renamed away, so a command can't move a repository aside
+    // and put a writable copy of its `.git` in its place (review fix,
+    // iteration 694, SPEC-0006 AC349).
     let (hooks, nested) = workspace_git(&ws, &roots, &read_only)?;
     read_only.extend(hooks);
-    let ancestors = protected_ancestors(&read_only, &roots);
     read_only.extend(nested);
+    let ancestors = protected_ancestors(&read_only, &roots);
     let links = replaceable_links(&guarded, &read_only);
     if cfg!(target_os = "linux") {
         // Never a bwrap the sandboxed command (or the user) could swap out (GRAFT-0134).
@@ -1319,8 +1581,10 @@ fn confined_with(
         // Probe once: user namespaces can be disabled (e.g. some CI kernels / AppArmor).
         // With the options every sandbox needs (SPEC-0006 AC331): a
         // bubblewrap too old for `--cap-drop` or `--new-session` is refused.
-        let probe =
-            Command::new(&bwrap).args(PROBE_ARGS).output().map_err(|e| format!("bwrap failed to start: {e}"))?;
+        let probe = Command::new(&bwrap)
+            .args(probe_args(running_as_root()))
+            .output()
+            .map_err(|e| format!("bwrap failed to start: {e}"))?;
         if !probe.status.success() {
             return Err(probe_failure(&String::from_utf8_lossy(&probe.stderr)));
         }
@@ -1399,19 +1663,27 @@ fn confined_with(
     Err("no OS sandbox is supported on this platform (Linux: bubblewrap, macOS: Seatbelt)".into())
 }
 
-/// What [`check`] runs in the sandbox.
+/// What [`check`] runs in the sandbox: no terminal, and no capability but
+/// the file-permission ones root keeps (`CapEff` within `0xb`, [`ROOT_CAPS`]),
+/// so no `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_NET_ADMIN` or any other
+/// (SPEC-0006 AC346).
 const CHECK_COMMAND: &str = if cfg!(target_os = "linux") {
     "( : < /dev/tty ) 2>/dev/null && { echo 'sandboxed commands can reach the terminal' >&2; exit 1; }; \
-     while read -r k v; do [ \"$k\" = CapEff: ] && { [ \"$v\" = 0000000000000000 ] && exit 0; break; }; \
-     done < /proc/self/status; echo 'sandboxed commands keep capabilities' >&2; exit 1"
+     while read -r k v; do [ \"$k\" = CapEff: ] && { [ $((0x$v & ~0xb)) = 0 ] && exit 0; break; }; \
+     done < /proc/self/status; \
+     echo 'sandboxed commands keep capabilities beyond file permissions (such as CAP_SYS_ADMIN)' >&2; exit 1"
 } else {
     "true"
 };
 
 /// The probe run before every sandbox: the options a sandbox can't do
-/// without, around `true`.
-const PROBE_ARGS: &[&str] =
-    &["--ro-bind", "/", "/", "--dev", "/dev", "--cap-drop", "ALL", "--new-session", "--die-with-parent", "true"];
+/// without (the capability options as the command gets them), around `true`.
+fn probe_args(root: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["--ro-bind", "/", "/", "--dev", "/dev"].map(String::from).into();
+    a.extend(cap_args(root));
+    a.extend(["--new-session", "--die-with-parent", "true"].map(String::from));
+    a
+}
 
 /// Why the probe failed, from bubblewrap's message (SPEC-0006 AC331).
 fn probe_failure(stderr: &str) -> String {
@@ -1428,7 +1700,8 @@ fn probe_failure(stderr: &str) -> String {
 /// Check that the OS sandbox can actually run a command here; returns the sandbox
 /// program it uses (shown by `doctor`).
 /// On Linux it also checks, inside the sandbox, that the command has no
-/// capabilities and no controlling terminal (SPEC-0006 AC330, AC332).
+/// capabilities beyond root's file-permission ones and no controlling
+/// terminal (SPEC-0006 AC332, AC346).
 pub fn check(workspace: &Path) -> Result<String, String> {
     let (mut c, mut held) = confined(CHECK_COMMAND, workspace, &[], false)?;
     // On Linux bubblewrap is started by a shell (`Placeholders::launcher`).
@@ -1441,6 +1714,13 @@ pub fn check(workspace: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Directories the nested-repository walk read on this thread.
+        pub(super) static DIR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How old a directory must be to be remembered, for walks on this thread.
+        pub(super) static SETTLED_FOR: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    }
 
     fn temp_ws(tag: &str) -> PathBuf {
         let ws = std::env::temp_dir().join(format!("oxgraft-sbx-{tag}-{}", std::process::id()));
@@ -2476,8 +2756,9 @@ mod tests {
             .is_ok_and(|o| o.status.success())
     }
 
-    // SPEC-0006 AC330 (review fix 1, iteration 680): the sandbox drops every
-    // capability, even when Oxgraft runs as root, so `/` can't be remounted
+    // SPEC-0006 AC330 (review fix 1, iteration 680), AC345 (iteration 692):
+    // the sandbox drops every capability but root's file-permission ones
+    // (none at all for any other user), so `/` can't be remounted
     // read-write; the workspace stays writable. Real bwrap where it works.
     #[cfg(target_os = "linux")]
     #[test]
@@ -2490,21 +2771,77 @@ mod tests {
                    echo in > inside.txt && echo WROTE";
         let Some(out) = run_in(cmd, &ws) else { return };
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("CapEff:\t0000000000000000"), "{out:?}");
+        let eff = stdout.lines().find_map(|l| l.strip_prefix("CapEff:")).map(str::trim).unwrap_or_default();
+        let eff = u64::from_str_radix(eff, 16).unwrap();
+        let want = if running_as_root() { ROOT_CAP_MASK } else { 0 };
+        assert_eq!(eff, want, "{out:?}");
+        assert_eq!(eff & (1 << 21), 0, "no CAP_SYS_ADMIN");
         assert!(!stdout.contains("REMOUNTED"), "{out:?}");
         assert!(stdout.contains("WROTE") && ws.join("inside.txt").exists(), "{out:?}");
         let args = bwrap_args(&ws, &[], &[], &[], &[], false, "true");
         assert!(pos(&args, &["--cap-drop", "ALL"]) < pos(&args, &["--"]), "{args:?}");
+        assert_eq!(cap_args(false), ["--cap-drop", "ALL"]);
+        assert_eq!(
+            cap_args(true),
+            ["--cap-drop", "ALL", "--cap-add", "CAP_CHOWN", "--cap-add", "CAP_DAC_OVERRIDE", "--cap-add", "CAP_FOWNER"]
+        );
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    // SPEC-0006 AC331: the probe run before every sandbox asks for
-    // `--cap-drop` and `--new-session`, so a bubblewrap without them is
-    // refused, with a message that says why.
+    // SPEC-0006 AC345 (review-regress3 1, iteration 692): run as root on a
+    // checkout owned by another user (`docker run -v $PWD:/src`), sandboxed
+    // commands can still create, append, `mkdir`, `chmod`, `touch -d`,
+    // `cp -a`, `tar x` and remove there; before the fix every write failed
+    // with EACCES. The escape AC330 closed stays closed: no remount, and a
+    // read-only bind (`.git`) is still EROFS. Runs only as root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn root_can_write_a_workspace_owned_by_another_user_when_available() {
+        if !running_as_root() {
+            eprintln!("skipping: not root");
+            return;
+        }
+        let ws = temp_ws("caps-uid");
+        for d in [".git", "sub"] {
+            std::fs::create_dir_all(ws.join(d)).unwrap();
+        }
+        std::fs::write(ws.join("existing"), "hi\n").unwrap();
+        std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        let chown = Command::new("chown").args(["-R", "1000:1000"]).arg(&ws).status();
+        if !chown.is_ok_and(|s| s.success()) {
+            eprintln!("skipping: chown failed");
+            return;
+        }
+        let cmd = "echo y >> existing && echo new > new && mkdir d && chmod 600 existing && \
+                   touch -d 2020-01-01 existing && cp -a existing copy && tar cf t.tar existing && \
+                   mkdir x && tar xf t.tar -C x && rm t.tar && echo WROTE; \
+                   if mount -o remount,rw,bind / 2>/dev/null; then echo REMOUNTED; fi; \
+                   echo evil >> .git/config 2>/dev/null || echo GIT-RO; \
+                   chmod 777 .git 2>/dev/null || echo CHMOD-RO";
+        let Some(out) = run_in(cmd, &ws) else { return };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("WROTE"), "{out:?}");
+        assert_eq!(std::fs::read_to_string(ws.join("existing")).unwrap(), "hi\ny\n");
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(std::fs::metadata(ws.join("copy")).unwrap().uid(), 1000, "cp -a kept the owner");
+        assert_eq!(std::fs::metadata(ws.join("x/existing")).unwrap().uid(), 1000, "tar x kept the owner");
+        assert!(!stdout.contains("REMOUNTED"), "{out:?}");
+        assert!(stdout.contains("GIT-RO") && stdout.contains("CHMOD-RO"), "{out:?}");
+        assert_eq!(std::fs::read_to_string(ws.join(".git/config")).unwrap(), "[core]\n");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC331, AC345: the probe run before every sandbox asks for
+    // `--cap-drop` and `--new-session` (and, as root, the capabilities kept),
+    // so a bubblewrap without them is refused, with a message that says why.
     #[test]
     fn a_bubblewrap_without_the_needed_options_is_refused() {
-        for needed in ["--cap-drop", "--new-session"] {
-            assert!(PROBE_ARGS.contains(&needed), "{PROBE_ARGS:?}");
+        for root in [false, true] {
+            let probe = probe_args(root);
+            for needed in ["--cap-drop", "--new-session"] {
+                assert!(probe.iter().any(|a| a == needed), "{probe:?}");
+            }
+            assert_eq!(probe.iter().any(|a| a == "--cap-add"), root, "{probe:?}");
         }
         let e = probe_failure("bwrap: Unknown option --cap-drop\n");
         assert!(e.contains("too old") && e.contains("sandbox = \"none\""), "{e}");
@@ -2675,14 +3012,15 @@ mod tests {
         std::fs::write(ws.join("mods/sub/.git"), "gitdir: ../../store/sub\n").unwrap();
         std::fs::write(ws.join("store/sub/config"), "[core]\n").unwrap();
         std::fs::write(ws.join("fixtures/bare.git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        let found = nested_git(&ws, NESTED_GIT_LIMIT).unwrap();
+        let found = nested_git(&ws, NESTED_GIT_BUDGET).unwrap();
         let mut ro = found.read_only.clone();
         ro.sort();
         let mut want =
             [ws.join("fixtures/bare.git"), ws.join("mods/sub/.git"), ws.join("store/sub"), ws.join("vendor/lib/.git")];
         want.sort();
         assert_eq!(ro, want, "the workspace's own .git is not walked");
-        assert!(nested_git(&ws, 3).unwrap_err().contains("more than 3"));
+        let e = nested_git(&ws, std::time::Duration::ZERO).unwrap_err();
+        assert!(e.contains("took over 0 s") && e.contains("trying again goes further"), "{e}");
         #[cfg(target_os = "linux")]
         if let Some(out) = run_in(
             "echo '[core] fsmonitor = evil' >> vendor/lib/.git/config; echo x > vendor/lib/.git/hooks/pre-commit; \
@@ -2705,7 +3043,187 @@ mod tests {
             assert!(String::from_utf8_lossy(&out.stdout).contains("made"), "{out:?}");
         }
         std::os::unix::fs::symlink("../vendor/lib/.git", ws.join("src/.git")).unwrap();
-        assert!(nested_git(&ws, NESTED_GIT_LIMIT).unwrap_err().contains("symlink"));
+        assert!(nested_git(&ws, NESTED_GIT_BUDGET).unwrap_err().contains("symlink"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC347 (review-regress3 2, iteration 693): the walk has no
+    // entry cap (past 200,000 entries it refused the sandbox, so a
+    // gitignored `node_modules` stopped every sandboxed command) and still
+    // walks ignored directories (a command can write `.gitignore`). A
+    // settled directory whose change time is the same is not read again;
+    // one that changed is, so a repository put there is found.
+    #[cfg(unix)]
+    #[test]
+    fn the_walk_reads_again_only_directories_that_changed() {
+        let ws = temp_ws("walk-cache");
+        std::fs::write(ws.join(".gitignore"), "node_modules/\n").unwrap();
+        for d in ["node_modules/a/b", "node_modules/c", "node_modules/dep/.git", "src"] {
+            std::fs::create_dir_all(ws.join(d)).unwrap();
+        }
+        SETTLED_FOR.with(|s| s.set(Some(-1_000_000)));
+        let reads = || DIR_READS.with(std::cell::Cell::get);
+        let first = nested_git(&ws, NESTED_GIT_BUDGET).unwrap();
+        assert_eq!(first.read_only, [ws.join("node_modules/dep/.git")], "ignored directories are walked");
+        let before = reads();
+        let again = nested_git(&ws, NESTED_GIT_BUDGET).unwrap();
+        let unchanged = reads() - before;
+        std::fs::create_dir_all(ws.join("node_modules/a/b/x/.git")).unwrap();
+        let before = reads();
+        let third = nested_git(&ws, NESTED_GIT_BUDGET).unwrap();
+        let changed = reads() - before;
+        SETTLED_FOR.with(|s| s.set(None));
+        let _ = std::fs::remove_dir_all(&ws);
+        assert_eq!(again, first);
+        assert_eq!(unchanged, 0, "nothing changed, nothing read");
+        assert!(third.read_only.contains(&ws.join("node_modules/a/b/x/.git")), "{third:?}");
+        assert_eq!(changed, 2, "only node_modules/a/b, which changed, and the new x");
+    }
+
+    // SPEC-0006 AC348 (review-regress3 2, iteration 693): every work tree's
+    // hooks directory is looked up however many there are (70 here; more
+    // than 64 refused the sandbox), in the walk's order; only a lookup past
+    // its time budget refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn many_nested_repositories_are_all_asked_about() {
+        let ws = temp_ws("many-repos");
+        if !git_in(&ws, &["init", "-q"]) {
+            eprintln!("skipping: no git");
+            return;
+        }
+        for i in 0..70 {
+            let r = ws.join(format!("r{i:02}"));
+            std::fs::create_dir_all(&r).unwrap();
+            assert!(git_in(&r, &["init", "-q"]) && git_in(&r, &["config", "core.hooksPath", "hooks"]));
+        }
+        let roots = writable_roots(&ws, &[]);
+        let (mut hooks, nested) = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap();
+        hooks.sort();
+        let want: Vec<PathBuf> = (0..70).map(|i| ws.join(format!("r{i:02}/hooks"))).collect();
+        assert_eq!(hooks, want);
+        assert_eq!(nested.len(), 70);
+        let git = trusted_git(&roots).unwrap();
+        let repos: Vec<&Path> = vec![ws.as_path(); 3];
+        let e = all_hooks_dirs(&git, &repos, &roots, std::time::Duration::ZERO).unwrap_err();
+        assert!(e.contains("took over 0 s"), "{e}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC349 (review-regress3 3a, iteration 694): a nested
+    // repository's work tree, and the directories above it, can't be
+    // renamed, so a command can't move it aside and put a writable copy of
+    // its `.git` in its place (before the fix `#pwned` reached the host's
+    // `vendor/lib/.git/config`); files in the work tree stay writable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_nested_repository_cannot_be_moved_aside_when_available() {
+        let ws = temp_ws("nested-mv");
+        std::fs::create_dir_all(ws.join("vendor/lib/.git/hooks")).unwrap();
+        std::fs::write(ws.join("vendor/lib/.git/config"), "[core]\n").unwrap();
+        let cmd = "mv vendor/lib vendor/moved && mkdir vendor/lib && cp -r vendor/moved/.git vendor/lib/.git && \
+                   echo '#pwned' >> vendor/lib/.git/config && echo WROTE; \
+                   mv vendor elsewhere && echo MOVED-VENDOR; echo ok > vendor/lib/file && echo INSIDE";
+        let Some(out) = run_in(cmd, &ws) else { return };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("WROTE") && !stdout.contains("MOVED-VENDOR"), "{out:?}");
+        assert!(stdout.contains("INSIDE") && ws.join("vendor/lib/file").exists(), "{out:?}");
+        assert_eq!(std::fs::read_to_string(ws.join("vendor/lib/.git/config")).unwrap(), "[core]\n");
+        assert!(!ws.join("vendor/moved").exists() && !ws.join("elsewhere").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// SPEC-0006 AC350, as the owner of `ws` (not root): a directory hidden
+    /// with `chmod 000` in one command is kept read-only whole in the next,
+    /// so `chmod` can't reveal a nested repository the walk didn't see.
+    #[cfg(target_os = "linux")]
+    fn hidden_directory_stays_read_only(ws: &Path) {
+        let Some(out) = run_in("chmod 000 vendor && echo HIDDEN", ws) else { return };
+        assert!(String::from_utf8_lossy(&out.stdout).contains("HIDDEN"), "{out:?}");
+        let found = nested_git(ws, NESTED_GIT_BUDGET).unwrap();
+        assert_eq!(found.read_only, [ws.join("vendor")]);
+        let cmd = "chmod 755 vendor && echo '#pwned' >> vendor/lib/.git/config && echo WROTE-AFTER-HIDE";
+        let Some(out) = run_in(cmd, ws) else { return };
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("WROTE"), "{out:?}");
+        std::fs::set_permissions(ws.join("vendor"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("vendor/lib/.git/config")).unwrap(), "[core]\n");
+        println!("HIDDEN-CHECKED");
+    }
+
+    // SPEC-0006 AC350 (review-regress3 3b, iteration 695): a directory the
+    // user owns but can't read or enter is kept read-only whole, not
+    // skipped (the owner can `chmod` it back). Before the fix two commands
+    // wrote `#pwned` to a protected nested config. Needs a user other than
+    // root: run as uid 1000 through `setpriv` when the tests run as root.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_the_user_hides_stays_read_only_when_available() {
+        let ws = temp_ws("hidden");
+        std::fs::create_dir_all(ws.join("vendor/lib/.git")).unwrap();
+        std::fs::write(ws.join("vendor/lib/.git/config"), "[core]\n").unwrap();
+        if !running_as_root() {
+            hidden_directory_stays_read_only(&ws);
+            let _ = std::fs::remove_dir_all(&ws);
+            return;
+        }
+        let chown = Command::new("chown").args(["-R", "1000:1000"]).arg(&ws).status().is_ok_and(|s| s.success());
+        let exe = std::env::current_exe().unwrap();
+        let out = chown.then(|| {
+            Command::new("setpriv")
+                .args(["--reuid", "1000", "--regid", "1000", "--clear-groups", "--"])
+                .arg(&exe)
+                .args(["sandbox::tests::hidden_directory_as_another_user", "--exact", "--ignored", "--nocapture"])
+                .env("OXGRAFT_TEST_HIDDEN_WS", &ws)
+                .output()
+        });
+        std::fs::set_permissions(ws.join("vendor"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&ws);
+        match out {
+            Some(Ok(out))
+                if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("HIDDEN-CHECKED") => {}
+            Some(Ok(out)) if out.status.success() || !String::from_utf8_lossy(&out.stdout).contains("test result") => {
+                eprintln!("skipping: the test binary can't run as uid 1000: {out:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The half of the test above that runs as uid 1000.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by a_directory_the_user_hides_stays_read_only_when_available"]
+    fn hidden_directory_as_another_user() {
+        if let Some(ws) = std::env::var_os("OXGRAFT_TEST_HIDDEN_WS") {
+            hidden_directory_stays_read_only(Path::new(&ws));
+        }
+    }
+
+    // SPEC-0006 AC346 (iteration 692): `oxgraft doctor`'s check passes with
+    // no capabilities or root's file-permission ones only, and fails with
+    // any other (`CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, all).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_doctor_check_refuses_dangerous_capabilities() {
+        let ws = temp_ws("doctor-caps");
+        let status = ws.join("status");
+        let cmd = CHECK_COMMAND.replace("/proc/self/status", &status.to_string_lossy());
+        for (eff, ok) in [
+            ("0000000000000000", true),
+            ("000000000000000b", true),
+            ("0000000000000003", true),
+            ("0000000000200000", false),
+            ("0000000000080000", false),
+            ("000001ffffffffff", false),
+        ] {
+            std::fs::write(&status, format!("Name:\tsh\nCapEff:\t{eff}\nCapBnd:\t000001ffffffffff\n")).unwrap();
+            // `setsid`: no controlling terminal, as in the sandbox.
+            let Ok(out) = Command::new("setsid").args(["sh", "-c", &cmd]).stdin(std::process::Stdio::null()).output()
+            else {
+                eprintln!("skipping: no setsid");
+                break;
+            };
+            assert_eq!(out.status.success(), ok, "{eff}: {out:?}");
+        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 
