@@ -321,6 +321,28 @@ last_reviewed = "v2.4.0"
 tag_pattern = '^v\d+\.\d+\.\d+$'
 focus = ["goal_verification", "loop_guard", "budget_wrap_up"]
 
+[[harness]]
+id = "freehand"
+name = "Freehand"
+repo = "microsoft/FreeHand"
+license = "MIT"
+language = "Python"
+policy = "adapt"
+last_reviewed = "v0.1.4"
+tag_pattern = '^v\d+\.\d+\.\d+$'
+focus = ["model_managed_context", "turn_meter", "minimal_scaffolding"]
+
+[[harness]]
+id = "janus"
+name = "Janus"
+repo = "janus-sh/Janus"
+license = "MIT"
+language = "JavaScript"
+policy = "adapt"
+last_reviewed = "v0.3.2"
+tag_pattern = '^v\d+\.\d+\.\d+$'
+focus = ["model_fallback", "rate_limit_rests"]  # a distribution of pi (watched); review the router only
+
 [discover]
 active_days = 60
 queries = [
@@ -384,4 +406,18 @@ ignore = [
   "ccch1mneyyy/dsh-TUI",               # TUI front end for deepseek-harness (watched)
   "vastsa/PI-Desktop",                 # desktop workspace built on pi (watched)
   "microsoft/TokenEconomizer",         # cost-control plugin for other agents; ideas noted, not a harness
+  # Triaged 2026-12-09 (second discovery pass; Freehand and Janus added above):
+  "algorithmicsuperintelligence/openevolve", # evolutionary program-search framework (AlphaEvolve-style), not a coding harness
+  "gepa-ai/gepa",                      # prompt/text optimisation framework; could tune prompts, not a harness
+  "FlorianBruniaux/claude-code-ultimate-guide", # guide and templates for Claude Code
+  "google/agents-cli",                 # skills/CLI that teach other coding agents to build Google Cloud agents
+  "Q00/ouroboros",                     # spec-first interview/check workflow that drives other coding agents
+  "KunAgent/Kun",                      # desktop AI workspace (code, docs, chat) orchestrating external agents
+  "rllm-org/rllm",                     # RL training framework that wraps other harnesses
+  "WhiteTowerAI/ohmygame",             # game-building desktop app with an agent, not a general coding harness
+  "PurpleDoubleD/locally-uncensored",  # AGPL local AI studio (chat, images, video) with a coding mode
+  "cloudflare/vibesdk",                # hosted app-builder platform on Cloudflare, not a local harness
+  "nexu-io/html-video",                # HTML-to-video templates driven by other agents
+  "INK-Q/agy-fast",                    # MCP/latency plugin for Google Antigravity
+  "HarnessRouter/harnessrouter",       # API layer that runs other harnesses as backends
 ]
