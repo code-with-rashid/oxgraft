@@ -343,6 +343,30 @@ last_reviewed = "v0.3.2"
 tag_pattern = '^v\d+\.\d+\.\d+$'
 focus = ["model_fallback", "rate_limit_rests"]  # a distribution of pi (watched); review the router only
 
+[[harness]]
+id = "command-code"
+name = "Command Code"
+repo = "CommandCodeAI/command-code"
+license = "UNLICENSED"  # npm package license; the GitHub repo has no LICENSE and holds only a readme and a mods registry
+language = "TypeScript"
+policy = "reference"
+last_reviewed = "npm@1.96.1"
+status = "manual"  # no GitHub tags or releases; versions ship on npm (`npm view command-code version`)
+focus = ["tool_input_repair", "permission_ladder", "session_scratchpad", "taste"]
+notes = "Closed source. Docs: commandcode.ai/docs, also bundled as markdown in the npm package (dist/bundled/command-code-knowledge/reference/); read those and CHANGELOG.md only, never dist/*.mjs."
+
+[[harness]]
+id = "fuxi"
+name = "FuXi"
+repo = "fuxicodex/Fuxi"
+license = "proprietary"
+language = "Go"
+policy = "reference"
+last_reviewed = "v0.1.8"
+tag_pattern = '^v?\d+\.\d+\.\d+$'  # releases tagged 0.1.1 … v0.1.8; skips the floating `v1` action tag
+focus = ["model_routing", "multi_window", "command_classifier"]
+notes = "Closed source; the repo holds docs, installers, CHANGELOG and the issue tracker. Tool names, hook events and remote control closely mirror Claude Code (watched)."
+
 [discover]
 active_days = 60
 queries = [
@@ -420,4 +444,22 @@ ignore = [
   "nexu-io/html-video",                # HTML-to-video templates driven by other agents
   "INK-Q/agy-fast",                    # MCP/latency plugin for Google Antigravity
   "HarnessRouter/harnessrouter",       # API layer that runs other harnesses as backends
+  # Triaged 2026-12-09 (third discovery pass; Command Code and FuXi added above):
+  "JetBrains/go-modern-guidelines",    # Go guidelines for other agents
+  "tutti-os/tutti",                    # multi-user collaboration space that connects existing agents
+  "DSH-APP/DSHA",                      # Android runtime for deepseek-harness (watched)
+  "zeronsh/zeron",                     # control plane for Claude Code, Codex and other agents
+  "BytePioneer-AI/codex-host",         # GUI for delegating across other harnesses
+  "Windy3f3f3f3f/how-claude-code-works", # tutorial on Claude Code internals
+  "SeemSeam/claude_codex_bridge",      # multi-agent workspace that runs other CLIs
+  "Gentleman-Programming/gentle-shell", # pi package/workspace (pi watched)
+  "aoci-spec/aoci-code",               # codebase/schema map that other agents read; idea close to `map` (GRAFT-0053)
+  "openlit/openlit",                   # LLM/agent observability platform
+  "Pinvou/pinvou-agent",               # desktop work/design agent; coding is delegated to Codex/Claude Code over ACP
+  "cocoindex-io/cocoindex-code",       # code search engine CLI/MCP for other agents
+  "Windy3f3f3f3f/claude-code-from-scratch", # tutorial reimplementation of Claude Code
+  "teaql/teaql-agent-kit",             # app-modelling kit and context tools for other coding agents
+  "amElnagdy/delegate-skills",         # skills that delegate a task to another agent CLI
+  "CoderLuii/HolyClaude",              # container workstation bundling Claude Code and other CLIs
+  "NeuralNomadsAI/CodeNomad",          # desktop/web/mobile client for opencode (watched)
 ]
