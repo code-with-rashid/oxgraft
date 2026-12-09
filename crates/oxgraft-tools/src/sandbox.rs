@@ -2466,7 +2466,7 @@ mod tests {
     }
 
     /// `git` with `args` in `dir`, for setting up a test repository.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn git_in(dir: &Path, args: &[&str]) -> bool {
         Command::new("git")
             .args(args)
