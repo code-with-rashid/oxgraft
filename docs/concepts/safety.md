@@ -227,7 +227,10 @@ The same goes for the other places git takes hooks and config from inside the
 workspace: the directory `core.hooksPath` names (husky's `.husky/_`, with
 `.husky` itself, or a `.githooks`) and every nested repository (a vendored
 checkout's or a submodule's `.git`, the git directory a `.git` file names, a
-bare repository) are read-only too, and the directories leading to them
+bare repository) and every config file those repositories include from the
+workspace (`[include] path = ../shared.gitconfig`, `includeIf` whatever its
+condition; a missing one gets an empty placeholder file) are read-only too,
+and the directories leading to them
 (a nested work tree included) can't be renamed, so a repository can't be
 moved aside and replaced by a writable copy. To find nested repositories
 Oxgraft walks the whole workspace before each sandboxed command, gitignored
@@ -238,9 +241,8 @@ over 20 s, a directory it can't read that the command could enter, or a
 nested `.git` that is a symlink refuses the sandbox; a directory you own but
 can't read or enter (`chmod 000`) is kept read-only whole. What it can't
 cover: a repository the command creates (`git init`, or a `.git` it puts
-where none was), a `core.hooksPath` set from outside the workspace later,
-config files a repository's config includes (`[include] path = …`) that sit
-in the workspace, hook managers driven by ordinary workspace files
+where none was), a `core.hooksPath` or an include set from outside the
+workspace later, hook managers driven by ordinary workspace files
 (`.pre-commit-config.yaml` local hooks, `lefthook.yml`), and nested
 repositories below extra writable paths (only their top-level names are
 protected).

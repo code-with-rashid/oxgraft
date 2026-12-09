@@ -156,13 +156,27 @@ owned by another user (root now keeps `CAP_CHOWN`, `CAP_DAC_OVERRIDE` and
 refused large workspaces (now a cached walk with a time budget), and that a
 command could move a nested repository aside or hide it with `chmod 000`
 (work trees are now pinned, hidden directories kept read-only). Still open
-(AC354): config files a repository's config includes from the workspace
-(`[include] path = ../shared.gitconfig`) stay writable, so a command can set
-`core.hooksPath` or `core.fsmonitor` for the user's next git; on macOS
-`trusted_git` may pick the `/usr/bin/git` stub of a Mac without the Command
-Line Tools, whose failure reads as "no hooks directory" (unconfirmed, no
-Mac); and the walk's cache trusts directory change times, which some network
-or FUSE file systems don't keep.
+after AC354: on macOS `trusted_git` may pick the `/usr/bin/git` stub of a
+Mac without the Command Line Tools, whose failure reads as "no hooks
+directory" and, since iteration 710, refuses the sandbox because the config
+lookup below can't list the config (unconfirmed, no Mac); and the walk's
+cache trusts directory change times, which some network or FUSE file
+systems don't keep.
+
+Closed in iterations 710–711 (SPEC-0006 AC355–AC359): config files a
+repository's config includes from a writable root (`[include] path =
+../shared.gitconfig`, `includeIf`) used to stay writable, so a command could
+set `core.hooksPath` or `core.fsmonitor` for the user's next git (confirmed
+with bubblewrap). Now git lists the files it reads for the workspace's
+repository and each nested one, each file is also read for its includes
+whatever their condition (an `onbranch:` include can match later), and every
+one inside a writable root is read-only, a missing one as an empty
+placeholder file; a symlink on the way, a config git can't read, or a limit
+passed (10 levels, 64 files, the 20 s budget) refuses the sandbox. The same
+paths go into the Seatbelt profile's denials on macOS (unconfirmed, no Mac).
+Not covered (AC359): includes added later from outside the workspace,
+includes of a repository the command creates, a `~/` include read under
+another `HOME`, and nested repositories below extra writable paths.
 
 Neither layer protects the workspace's own files (`rm -r src`). Checkpoints
 cover that. The default profile today has `sandbox = "none"`. Windows has no
