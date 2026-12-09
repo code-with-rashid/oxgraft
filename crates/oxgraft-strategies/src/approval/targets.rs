@@ -6452,9 +6452,16 @@ mod tests {
         // Judged by growth, not only by a clock: doubling the line at most
         // about doubles the time (quadratic would quadruple it), so a slow CI
         // machine doesn't fail it (macOS took 2.06 s where Linux takes 0.9 s).
+        // Each time is the best of three, so one sample slowed by other tests
+        // running in parallel doesn't skew the ratio.
+        let best = |line: &str| {
+            let runs = [timed(line), timed(line), timed(line)];
+            let why = runs[0].0;
+            (why, runs.iter().map(|r| r.1).min().unwrap())
+        };
         for (half, full) in shapes(10_000).iter().zip(shapes(20_000).iter()) {
-            let (_, small) = timed(half);
-            let (why, took) = timed(full);
+            let (_, small) = best(half);
+            let (why, took) = best(full);
             assert_eq!(why, None, "{}…", &full[..30]);
             assert!(
                 took < small * 3 + std::time::Duration::from_millis(300),
