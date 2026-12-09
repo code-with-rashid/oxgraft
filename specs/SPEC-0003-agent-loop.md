@@ -358,3 +358,13 @@ trips. Every step is an event on the protocol stream.
   SIGHUP, which make Oxgraft exit at once (128 + signal), stop the running
   checks' and hooks' process groups first, as a second Ctrl-C does, besides
   the bash tool's commands.
+- **AC106** (review fix 361, amends AC102 and SPEC-0005 AC54) On Unix a
+  check's or hook's process group holds a sentinel: a member that Oxgraft
+  starts with the shell and that stays until the check or hook ends (or
+  Oxgraft exits), with its own output sent to `/dev/null` so it never holds
+  the check's pipes. So after the shell exited and was reaped the group's id
+  stays taken, even when nothing else is left in the group (`setsid tool &`
+  keeping stdout), and the group Oxgraft kills at the end is never an
+  unrelated one that reused the id. The group is signalled before the check is
+  forgotten and its sentinel let go; stopping all running checks (a second
+  Ctrl-C, SIGTERM, SIGHUP) holds the list meanwhile.

@@ -79,3 +79,18 @@ SIGTERM and SIGHUP stopped the bash tool's commands but not running checks
 or hooks, whose own process groups (iterations 355, 358) then outlived
 Oxgraft. The signal handler now stops them too, as a second Ctrl-C does
 (SPEC-0003 AC105). Test: e2e `sigterm_stops_running_hooks`.
+
+## Review fix (iteration 361)
+
+The shell was reaped before its group was killed at the end of a check, so
+when the group had emptied (`setsid tool &` keeping stdout) the id could be
+reused and an unrelated group get SIGKILL. The bash tool avoids this by never
+signalling a reaped leader's group, but a check must still be stopped after a
+normal exit (SPEC-0003 AC102), so the check now starts as `/bin/sh -c
+SENTINEL sh <shell> <line>`: a subshell stays in the group blocked reading a
+pipe Oxgraft holds (its output to `/dev/null`), and the shell is `exec`ed in
+the leader's place with stdin from `/dev/null`. The group's id stays taken
+until the group was signalled and the check forgotten; then the pipe is
+closed and the sentinel exits (also if Oxgraft dies). No `unsafe`, no new
+dependency (SPEC-0003 AC106). Test: hooks
+`a_checks_group_stays_reserved_until_it_ends`.

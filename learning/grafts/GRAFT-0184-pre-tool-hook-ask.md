@@ -155,3 +155,10 @@ interrupt stops it and the hook's group, and the hook fails as interrupted
 A hook running when Oxgraft got SIGTERM or SIGHUP kept running in its own
 process group; the signal handler now stops running hooks and checks before
 exiting (SPEC-0003 AC105). Test: e2e `sigterm_stops_running_hooks`.
+
+## Review fix (iteration 361)
+
+Hooks share the checks' sentinel (GRAFT-0039): a group member that keeps the
+group's id taken until the hook ends, so the group signalled after a reaped
+hook shell is never one that reused the id (SPEC-0003 AC106). A redirected
+background command a hook keeps is unaffected: the sentinel just exits.

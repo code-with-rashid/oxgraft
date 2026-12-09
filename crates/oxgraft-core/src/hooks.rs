@@ -124,7 +124,7 @@ impl Hook {
         output: Option<&str>,
         cancel: &AtomicBool,
     ) -> HookResult {
-        let mut cmd = shell.command(&self.command);
+        let mut cmd = tracked_command(shell, &self.command);
         let event_name = match event {
             HookEvent::PreTool => "pre_tool",
             HookEvent::PostTool => "post_tool",
@@ -136,7 +136,6 @@ impl Hook {
         let capture = matches!(event, HookEvent::UserPrompt | HookEvent::SessionStart);
         let decides = event == HookEvent::PreTool;
         cmd.current_dir(workspace)
-            .stdin(Stdio::null())
             .stdout(if capture || decides { Stdio::piped() } else { Stdio::null() })
             .stderr(Stdio::piped())
             .env("OXGRAFT_HOOK_EVENT", event_name)
@@ -153,18 +152,18 @@ impl Hook {
         // Its own process group, stopped at a timeout or interrupt, and after
         // exit only if something it left behind still held its output open
         // (review fix 358, SPEC-0005 AC54).
-        let (mut child, pid) = match spawn_tracked(&mut cmd) {
+        let mut tracked = match spawn_tracked(&mut cmd) {
             Ok(c) => c,
             Err(e) => return HookResult::Failed(format!("hook `{}` could not start: {e}", self.command)),
         };
         let started = Instant::now();
-        let mut err_pipe = PipeReader::spawn(child.stderr.take());
-        let mut out_pipe = PipeReader::spawn(child.stdout.take());
+        let mut err_pipe = PipeReader::spawn(tracked.child.stderr.take());
+        let mut out_pipe = PipeReader::spawn(tracked.child.stdout.take());
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
         // Only an interrupt that comes while the hook runs stops it: a
         // session_end hook that runs after Ctrl-C ended the turn still runs.
         let cancel = (!cancel.load(Ordering::SeqCst)).then_some(cancel);
-        let status = match wait_tracked(&mut child, pid, started, timeout, cancel) {
+        let status = match wait_tracked(&mut tracked, started, timeout, cancel) {
             Ok(s) => s,
             Err(Stopped::TimedOut) => {
                 return HookResult::Failed(format!("hook `{}` timed out after {}s", self.command, self.timeout_secs));
@@ -180,7 +179,7 @@ impl Hook {
         // fix 359, SPEC-0005 AC55).
         let deadline = (started + timeout).max(Instant::now() + PIPE_GRACE);
         let Ok(ended) = wait_pipes(&mut [&mut err_pipe, &mut out_pipe], deadline, cancel) else {
-            end_tracked(pid, true);
+            end_tracked(tracked, true);
             return HookResult::Failed(format!("hook `{}` was interrupted", self.command));
         };
         let (err_bytes, out_bytes) = (err_pipe.take(), out_pipe.take());
@@ -188,7 +187,7 @@ impl Hook {
         // is stopped with its group; a background command whose output was
         // redirected (`daemon >/dev/null 2>&1 &`, as the message below advises)
         // is the hook's to keep, and keeps running (review fix 358, SPEC-0005 AC54).
-        end_tracked(pid, !ended);
+        end_tracked(tracked, !ended);
         if decides && !ended {
             return HookResult::Failed(format!(
                 "hook `{}` exited, but a process it started still held its output open after {}s \
@@ -391,22 +390,22 @@ pub fn run_check(
     scrub: bool,
     cancel: &AtomicBool,
 ) -> (bool, String) {
-    let mut cmd = shell.command(command);
+    let mut cmd = tracked_command(shell, command);
     if scrub {
         for name in secret_env_names() {
             cmd.env_remove(name);
         }
     }
-    cmd.current_dir(workspace).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let (mut child, pid) = match spawn_tracked(&mut cmd) {
+    cmd.current_dir(workspace).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut tracked = match spawn_tracked(&mut cmd) {
         Ok(c) => c,
         Err(e) => return (false, format!("could not start `{command}`: {e}")),
     };
     let started = Instant::now();
-    let mut out_pipe = PipeReader::spawn(child.stdout.take());
-    let mut err_pipe = PipeReader::spawn(child.stderr.take());
+    let mut out_pipe = PipeReader::spawn(tracked.child.stdout.take());
+    let mut err_pipe = PipeReader::spawn(tracked.child.stderr.take());
     let timeout = Duration::from_secs(timeout_secs.max(1));
-    let ok = match wait_tracked(&mut child, pid, started, timeout, Some(cancel)) {
+    let ok = match wait_tracked(&mut tracked, started, timeout, Some(cancel)) {
         Ok(status) => status.success(),
         Err(Stopped::Interrupted) => return (false, format!("`{command}` was interrupted")),
         Err(Stopped::TimedOut) => return (false, format!("`{command}` timed out after {timeout_secs}s")),
@@ -420,7 +419,7 @@ pub fn run_check(
     let deadline = (started + timeout).max(Instant::now() + PIPE_GRACE);
     let ended = wait_pipes(&mut [&mut out_pipe, &mut err_pipe], deadline, Some(cancel));
     // Then whatever it left running is stopped (SPEC-0003 AC102).
-    end_tracked(pid, true);
+    end_tracked(tracked, true);
     let Ok(ended) = ended else { return (false, format!("`{command}` was interrupted")) };
     let mut text = String::from_utf8_lossy(&out_pipe.take()).into_owned();
     text.push_str(&String::from_utf8_lossy(&err_pipe.take()));
@@ -447,19 +446,56 @@ enum Stopped {
     Error(String),
 }
 
-/// Start `cmd` in its own process group (Unix) and list it in
-/// `RUNNING_CHECKS`, so it and whatever it starts can be stopped together
-/// (review fix 355; hooks too since review fix 358).
-fn spawn_tracked(cmd: &mut Command) -> std::io::Result<(std::process::Child, u32)> {
+/// A check or hook started with [`spawn_tracked`].
+struct Tracked {
+    child: std::process::Child,
+    /// The shell's pid; on Unix also its process group's id.
+    pid: u32,
+    /// Unix: the write end of the pipe the group's sentinel reads (see
+    /// [`SENTINEL`]). Dropped only after the group was signalled and forgotten.
+    sentinel: Option<std::process::ChildStdin>,
+}
+
+/// How a tracked command starts on Unix: `/bin/sh -c SENTINEL sh <shell>
+/// <args…> <line>`. It leaves a sentinel in its process group, a subshell
+/// blocked reading the pipe Oxgraft holds on its stdin (with its own output
+/// sent to /dev/null, so it never holds the check's pipes), then becomes the
+/// real shell with stdin from /dev/null. The sentinel keeps the group's id
+/// taken after the shell was reaped, even when the group would otherwise have
+/// emptied (`setsid tool &` keeping stdout), so the group Oxgraft signals is
+/// never an unrelated one that reused the id; it ends when Oxgraft closes the
+/// pipe, or exits (review fix 361, SPEC-0003 AC106).
+#[cfg(unix)]
+const SENTINEL: &str = r#"exec 3<&0; (exec >/dev/null 2>&1; read x <&3) & exec 3<&-; exec "$@" </dev/null"#;
+
+/// The command that runs `line` with `shell` as a tracked check or hook.
+fn tracked_command(shell: &Shell, line: &str) -> Command {
+    #[cfg(unix)]
+    {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", SENTINEL, "sh"]).arg(&shell.program).args(&shell.args).arg(line);
+        c
+    }
+    #[cfg(not(unix))]
+    shell.command(line)
+}
+
+/// Start `cmd` (from [`tracked_command`]) in its own process group (Unix)
+/// and list it in `RUNNING_CHECKS`, so it and whatever it starts can be
+/// stopped together (review fix 355; hooks too since review fix 358).
+fn spawn_tracked(cmd: &mut Command) -> std::io::Result<Tracked> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        cmd.process_group(0).stdin(Stdio::piped());
     }
-    let child = cmd.spawn()?;
+    #[cfg(not(unix))]
+    cmd.stdin(Stdio::null());
+    let mut child = cmd.spawn()?;
     let pid = child.id();
+    let sentinel = child.stdin.take();
     track_check(pid, true);
-    Ok((child, pid))
+    Ok(Tracked { child, pid, sentinel })
 }
 
 /// Wait for a command started with `spawn_tracked` to exit, in short slices
@@ -468,14 +504,13 @@ fn spawn_tracked(cmd: &mut Command) -> std::io::Result<(std::process::Child, u32
 /// the shell still runs (its pid can't be reused yet), then the shell is
 /// reaped and forgotten. After an exit, call `end_tracked`.
 fn wait_tracked(
-    child: &mut std::process::Child,
-    pid: u32,
+    t: &mut Tracked,
     started: Instant,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<std::process::ExitStatus, Stopped> {
     let waited = loop {
-        match child.wait_timeout(CANCEL_POLL) {
+        match t.child.wait_timeout(CANCEL_POLL) {
             Ok(Some(status)) => break Ok(status),
             Ok(None) if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) => break Err(Stopped::Interrupted),
             Ok(None) if started.elapsed() >= timeout => break Err(Stopped::TimedOut),
@@ -487,34 +522,32 @@ fn wait_tracked(
         Ok(status) => {
             // On Windows the shell's pid may be reused once it was reaped: forget it now.
             #[cfg(not(unix))]
-            track_check(pid, false);
+            track_check(t.pid, false);
             Ok(status)
         }
         Err(why) => {
-            stop_check_tree(pid);
-            let _ = child.kill();
-            let _ = child.wait();
-            track_check(pid, false);
+            stop_check_tree(t.pid);
+            let _ = t.child.kill();
+            let _ = t.child.wait();
+            track_check(t.pid, false);
+            t.sentinel = None;
             Err(why)
         }
     }
 }
 
 /// After a tracked command exited (and its output was read): on Unix stop
-/// what is left in its process group if `stop_group`, and forget it. The group
-/// can't have been reused: its id stays taken while any member lives (as the
-/// bash tool's foreground-only commands, SPEC-0003 AC71). On Windows the tree
+/// what is left in its process group if `stop_group`, then forget it and let
+/// its sentinel go. The group can't have been reused: its sentinel keeps the
+/// id taken until then (review fix 361, SPEC-0003 AC106). On Windows the tree
 /// can't be found once the shell is gone (SPEC-0003 AC102).
-fn end_tracked(pid: u32, stop_group: bool) {
+fn end_tracked(t: Tracked, stop_group: bool) {
     #[cfg(unix)]
-    {
-        if stop_group {
-            stop_check_tree(pid);
-        }
-        track_check(pid, false);
+    if stop_group {
+        stop_check_tree(t.pid);
     }
-    #[cfg(not(unix))]
-    let _ = (pid, stop_group);
+    track_check(t.pid, false);
+    drop(t.sentinel);
 }
 
 /// How often a running check or hook looks at its cancel flag.
@@ -534,12 +567,13 @@ fn track_check(pid: u32, running: bool) {
 
 /// Stop every check and hook running now and whatever it started. Call it
 /// before the process exits without unwinding (a second Ctrl-C, SIGTERM or
-/// SIGHUP: review fix 360), as they no
-/// longer share the terminal's process group.
+/// SIGHUP: review fix 360), as they no longer share the terminal's process
+/// group. The list stays locked meanwhile, so a check that ends now can't let
+/// its sentinel go (and its group id be reused) before its group is signalled.
 pub fn stop_running_checks() {
-    let checks = RUNNING_CHECKS.lock().map(|c| c.clone()).unwrap_or_default();
-    for pid in checks {
-        stop_check_tree(pid);
+    let checks = RUNNING_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for pid in checks.iter() {
+        stop_check_tree(*pid);
     }
 }
 
@@ -908,6 +942,39 @@ mod tests {
         assert!(matches!(&result, HookResult::Failed(m) if m.contains("was interrupted")), "{result:?}");
         assert!(!leaked, "the background process {pid} outlived the interrupted hook");
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Whether process group `pgid` has a member (a zombie leader counts).
+    #[cfg(unix)]
+    fn group_exists(pgid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", "--", &format!("-{pgid}")])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    // Review fix 361, SPEC-0003 AC106: once the shell exited and was reaped,
+    // its process group id stays taken (by a sentinel member) until the check
+    // ends, so signalling the group can't hit an unrelated group that reused
+    // the id; after it ends, nothing of it is left.
+    #[cfg(unix)]
+    #[test]
+    fn a_checks_group_stays_reserved_until_it_ends() {
+        let mut cmd = tracked_command(&Shell::default(), "exit 3");
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut tracked = spawn_tracked(&mut cmd).unwrap();
+        let pid = tracked.pid;
+        let status = wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(5), None).ok().unwrap();
+        assert_eq!(status.code(), Some(3), "the shell's own exit status is seen");
+        let reserved = group_exists(pid);
+        end_tracked(tracked, true);
+        assert!(reserved, "the group {pid} emptied before the check ended: its id could be reused");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while group_exists(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!group_exists(pid), "the group {pid} outlived the check");
     }
 
     #[test]
