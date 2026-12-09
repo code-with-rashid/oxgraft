@@ -1203,7 +1203,9 @@ mod tests {
     #[test]
     fn a_killed_command_names_the_signal() {
         let f = Fixture::new("bash-signal");
-        if let ShellKind::Posix(_) = shell_kind() {
+        // Only Unix has signals: Git Bash on Windows reports `kill -9 $$` as
+        // an ordinary exit status.
+        if let (true, ShellKind::Posix(_)) = (cfg!(unix), shell_kind()) {
             let out = f.run(&Bash, json!({"command": "echo partial; kill -9 $$"}));
             assert!(
                 out.content.starts_with("exit code: signal 9 (SIGKILL): killed, output may be incomplete\n"),
