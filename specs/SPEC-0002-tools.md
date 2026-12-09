@@ -287,3 +287,7 @@ tools beat many overlapping ones) that is safe by default.
   overlapping repeats as more than one match (`aa` in `aaa`) and fails as
   ambiguous, as the `edits` batch does; `replace_all` keeps replacing
   non-overlapping matches.
+- **AC93** (review fix, iteration 561, amends AC1) `read` accepts any
+  non-negative `offset` and `limit`: the line arithmetic saturates, so a huge
+  `limit` reads to the end and a huge `offset` is reported as past the end,
+  never a panic.

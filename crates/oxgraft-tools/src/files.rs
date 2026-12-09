@@ -190,11 +190,12 @@ impl Tool for Read {
             return ToolOutput::ok(format!("(`{path}` is empty)"));
         }
         let lines: Vec<&str> = text.lines().collect();
-        let start = (offset - 1) as usize;
+        // Saturating: any `u64` is accepted for `offset` and `limit` (SPEC-0002 AC93).
+        let start = usize::try_from(offset - 1).unwrap_or(usize::MAX);
         if start >= lines.len() {
             return ToolOutput::error(format!("`{path}` has {} lines; offset {offset} is past the end", lines.len()));
         }
-        let end = (start + limit as usize).min(lines.len());
+        let end = start.saturating_add(usize::try_from(limit).unwrap_or(usize::MAX)).min(lines.len());
         let mut out = String::new();
         for (i, line) in lines[start..end].iter().enumerate() {
             let line: String = if line.chars().count() > MAX_LINE_CHARS {
@@ -719,6 +720,18 @@ mod tests {
         f.file("c.txt", "abc\n");
         assert!(!f.run(&Edit, json!({"path": "c.txt", "old_string": "b", "new_string": "x"})).is_error);
         assert_eq!(f.read("c.txt"), "axc\n");
+    }
+
+    // SPEC-0002 AC93: huge `offset`/`limit` values never overflow.
+    #[test]
+    fn read_huge_limit_and_offset() {
+        let f = Fixture::new("hugelimit");
+        f.file("a.txt", "one\ntwo\n");
+        let out = f.run(&Read, json!({"path": "a.txt", "offset": 2, "limit": u64::MAX}));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("     2\ttwo"));
+        let past = f.run(&Read, json!({"path": "a.txt", "offset": u64::MAX, "limit": u64::MAX}));
+        assert!(past.is_error && past.content.contains("past the end"), "{}", past.content);
     }
 
     // SPEC-0002 AC1, AC5
