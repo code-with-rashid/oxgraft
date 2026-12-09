@@ -153,7 +153,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-534 findings structurally (535–544): one redirection-free view of each simple command, one rule for runtime command words, one normalized git-write check
 - [x] Review 535–544 (report review-544: 11 serious — 2 regressions from relaxations (viewer basenames, symlinked hooks), 2 new classes (dash `&>`, `.git/commondir`), 7 variant classes of listed forms —, 5 correctness, 5 minor, 3 performance; token-layer axes held)
 - [x] Fix review-544 regressions and cheap classes (545–552): S1, S2, S3, S4, over-asking, quadratics; record the rest as advisory gaps for ADR 0020
-- [ ] Independent correctness review outside the rails: providers (streaming, retry/fallback, SigV4/eventstream), session store and compaction, secrets masking; fix confirmed bugs (553+)
+- [x] Independent correctness review outside the rails (report review-core: 2 serious — subagent worktree apply/copy from a repo subdirectory —, 3 correctness — secrets cut by truncation, mid-line stream cut not retried, data-less SSE event —, 1 minor)
+- [ ] Fix review-core findings (553–560)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
@@ -445,3 +446,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
 - 2026-12-09 12:40: review of 535–544: token-layer normalizations held (~215 variants ask) but listed-form axes did not; 11 serious, more than any earlier round; reviewer backs ADR 0020. Fixing regressions and cheap classes only.
 - 2026-12-09 13:20: review-544 fixes (545–552): both regressions and both new classes fixed coarse, 3 quadratics linear, located programs and `xargs -a` allowed; S5–S11 and C1–C3 recorded as advisory gaps in ADR 0020. Re-fuzz: 1 intended ask→allow, 0 dev lines newly ask, 0 panics. No further rails rounds queued: ADR 0020 decision pending.
+- 2026-12-09 13:50: review outside the rails: 6 confirmed bugs with failing tests (worktree subdirectory apply, secrets across truncation, SSE edge cases); fixing.
