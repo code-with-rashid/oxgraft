@@ -230,7 +230,8 @@ fn user_mcp_server_never_imports_code_from_an_untrusted_repo() {
 // directory and gets the workspace in OXGRAFT_WORKSPACE instead.
 #[test]
 fn user_hook_never_imports_code_from_an_untrusted_repo() {
-    if !have("python3") {
+    // Hooks run through `cmd /C` on Windows; this script is POSIX shell.
+    if cfg!(windows) || !have("python3") {
         return;
     }
     let ws = Ws::new("hook-cwd");
