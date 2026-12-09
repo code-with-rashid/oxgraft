@@ -122,6 +122,28 @@ impl Buffer {
         self.open_pipes = self.open_pipes.saturating_sub(1);
     }
 
+    /// Add what one pipe read. A character cut off at its end waits in that
+    /// pipe's `carry` for its next read, so the stdout and stderr chunks
+    /// that share this buffer never split a character (SPEC-0002 AC119).
+    pub(crate) fn push_from(&mut self, carry: &mut Vec<u8>, bytes: &[u8]) {
+        carry.extend_from_slice(bytes);
+        let whole = crate::util::utf8_complete_prefix(carry);
+        self.push(&carry[..whole]);
+        carry.drain(..whole);
+    }
+
+    /// One pipe reached end of file: what it held back goes in as it is.
+    pub(crate) fn close_pipe(&mut self, carry: &mut Vec<u8>) {
+        self.push(carry);
+        carry.clear();
+        self.pipe_closed();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8_lossy(&self.data).into_owned()
+    }
+
     pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
         // Trim in chunks, so the copy happens once per quarter-buffer of output.
@@ -170,16 +192,17 @@ pub fn start(
         let out = output.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
+            let mut carry = Vec::new();
             while let Ok(n) = pipe.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 if let Ok(mut o) = out.lock() {
-                    o.push(&buf[..n]);
+                    o.push_from(&mut carry, &buf[..n]);
                 }
             }
             if let Ok(mut o) = out.lock() {
-                o.pipe_closed();
+                o.close_pipe(&mut carry);
             }
         });
     }
@@ -475,11 +498,7 @@ impl Tool for BashOutput {
         p.notified |= p.exit.is_some();
         let (skipped, new) = {
             let Ok(out) = p.output.lock() else { return ToolOutput::error("output buffer poisoned") };
-            let skipped = out.dropped.saturating_sub(p.shown);
-            let start = p.shown.saturating_sub(out.dropped).min(out.data.len());
-            let text = String::from_utf8_lossy(&out.data[start..]).into_owned();
-            p.shown = out.dropped + out.data.len();
-            (skipped, text)
+            unread(&out, &mut p.shown, p.exit.is_some())
         };
         let new = match &filter {
             Some(re) => {
@@ -500,6 +519,28 @@ impl Tool for BashOutput {
         }
         ToolOutput::ok(crate::util::cap_output(ctx, "bash_output", &format!("[{id}: {state}]\n{body}")))
     }
+}
+
+/// The output not shown yet, and how many bytes of it were dropped before it
+/// could be. Advances `shown` past what is returned.
+///
+/// A UTF-8 character cut off at the end (at most 3 bytes) is held back until
+/// the next look, when the rest has arrived, or until the command `ended`,
+/// when it is decoded as it is; the rest of a character whose start was
+/// dropped is skipped (counted as dropped). So a character split between two
+/// reads never comes back as U+FFFD (SPEC-0002 AC119).
+fn unread(out: &Buffer, shown: &mut usize, ended: bool) -> (usize, String) {
+    let mut skipped = out.dropped.saturating_sub(*shown);
+    let mut start = shown.saturating_sub(out.dropped).min(out.data.len());
+    if skipped > 0 {
+        let cut = crate::util::utf8_cut_lead(&out.data[start..]);
+        start += cut;
+        skipped += cut;
+    }
+    let rest = &out.data[start..];
+    let end = if ended { rest.len() } else { crate::util::utf8_complete_prefix(rest) };
+    *shown = out.dropped + start + end;
+    (skipped, String::from_utf8_lossy(&rest[..end]).into_owned())
 }
 
 fn status(p: &mut Process) -> String {
@@ -534,6 +575,72 @@ mod tests {
         assert!(stopped.content.contains("exited"), "{}", stopped.content);
         assert!(f.run(&BashOutput, json!({"id": 999_999})).is_error);
         assert!(f.run(&BashOutput, json!({})).content.contains("echo started"));
+    }
+
+    // SPEC-0002 AC119: a character split across two polls arrives whole in the
+    // second one; an incomplete one is flushed (lossily) once the command ended.
+    #[test]
+    fn a_character_split_across_polls_is_not_replaced() {
+        let mut out = Buffer::default();
+        let mut shown = 0;
+        let text = "naïve → 日本 🎉";
+        let bytes = text.as_bytes();
+        // Cut inside "→" (3 bytes) and inside "🎉" (4 bytes).
+        let arrow = text.find('→').unwrap() + 1;
+        let party = text.find('🎉').unwrap() + 2;
+        let mut got = String::new();
+        for part in [&bytes[..arrow], &bytes[arrow..party], &bytes[party..]] {
+            out.push(part);
+            let (skipped, new) = unread(&out, &mut shown, false);
+            assert_eq!(skipped, 0);
+            assert!(!new.contains('\u{FFFD}'), "{new:?}");
+            got.push_str(&new);
+        }
+        assert_eq!(got, text);
+        assert_eq!(unread(&out, &mut shown, false).1, "");
+        // An incomplete sequence is held while the command runs, then flushed.
+        out.push(&[b'x', 0xE2, 0x86]);
+        assert_eq!(unread(&out, &mut shown, false).1, "x");
+        assert_eq!(unread(&out, &mut shown, false).1, "");
+        assert_eq!(unread(&out, &mut shown, true).1, "\u{FFFD}");
+        assert_eq!(unread(&out, &mut shown, true).1, "");
+        // Invalid bytes that can't start a longer character are not held.
+        out.push(&[b'y', 0xFF]);
+        assert_eq!(unread(&out, &mut shown, false).1, "y\u{FFFD}");
+    }
+
+    // SPEC-0002 AC119: stdout and stderr share the buffer; a character one of
+    // them split between two reads is not broken up by the other's output.
+    #[test]
+    fn interleaved_pipes_do_not_split_characters() {
+        let mut out = Buffer { open_pipes: 2, ..Buffer::default() };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let euro = "€".as_bytes();
+        out.push_from(&mut stdout, &[b'a', euro[0]]);
+        out.push_from(&mut stderr, b"E\n");
+        out.push_from(&mut stdout, &euro[1..]);
+        assert_eq!(out.text(), "aE\n€");
+        // What a pipe still holds when it ends goes in as it is.
+        out.push_from(&mut stderr, &euro[..2]);
+        out.close_pipe(&mut stderr);
+        assert_eq!((out.text().as_str(), out.open_pipes), ("aE\n€\u{FFFD}", 1));
+        assert!(stderr.is_empty());
+    }
+
+    // SPEC-0002 AC119: output trimmed in the middle of a character does not
+    // start the next poll with U+FFFD.
+    #[test]
+    fn output_dropped_mid_character_starts_at_a_whole_one() {
+        let mut out = Buffer::default();
+        let mut shown = 0;
+        // '→' is 3 bytes and the kept size is not a multiple of 3, so the
+        // trim cuts a character.
+        out.push("→".repeat(MAX_BUFFER / 2).as_bytes());
+        out.push(b"!");
+        assert!(out.dropped > 0 && out.data[0] & 0xC0 == 0x80);
+        let (skipped, new) = unread(&out, &mut shown, false);
+        assert!(skipped > 0);
+        assert!(new.starts_with('→') && new.ends_with("→!") && !new.contains('\u{FFFD}'));
     }
 
     // GRAFT-0109

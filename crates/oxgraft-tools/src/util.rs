@@ -477,6 +477,31 @@ pub fn opt_u64(input: &Value, name: &str) -> Result<Option<u64>, String> {
     }
 }
 
+/// Length of `bytes` without a UTF-8 sequence cut off at its end.
+pub fn utf8_complete_prefix(bytes: &[u8]) -> usize {
+    // A lead byte within the last 3 bytes whose sequence runs past the end.
+    for back in 1..=bytes.len().min(4) {
+        let b = bytes[bytes.len() - back];
+        if b & 0xC0 == 0x80 {
+            continue; // continuation byte: keep looking for the lead
+        }
+        let need = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if need > back { bytes.len() - back } else { bytes.len() };
+    }
+    bytes.len()
+}
+
+/// Number of continuation bytes (at most 3) that `bytes` starts with: the
+/// rest of a character whose start was cut off.
+pub fn utf8_cut_lead(bytes: &[u8]) -> usize {
+    bytes.iter().take(3).take_while(|&&b| b & 0xC0 == 0x80).count()
+}
+
 /// Heuristic: a NUL byte in the first 8 KiB means binary.
 pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|b| *b == 0)

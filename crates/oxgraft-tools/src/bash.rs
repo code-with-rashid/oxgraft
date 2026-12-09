@@ -314,12 +314,13 @@ impl Bash {
                     }
                     // A command moved to the background counts this pipe as
                     // open until here (review fix 273).
-                    let mut c = capture.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = capture.lock().unwrap_or_else(|e| e.into_inner());
+                    let c = &mut *guard;
                     c.ended = true;
                     if let Some(buffer) = &c.forward {
-                        buffer.lock().unwrap_or_else(|e| e.into_inner()).pipe_closed();
+                        buffer.lock().unwrap_or_else(|e| e.into_inner()).close_pipe(&mut c.carry);
                     }
-                    drop(c);
+                    drop(guard);
                     let _ = done.send(());
                 });
             } else {
@@ -352,7 +353,7 @@ impl Bash {
                             match crate::background::adopt(child, command, &mut placeholders, open) {
                                 Ok((id, buffer)) => {
                                     for c in &mut streams {
-                                        c.forward = Some(buffer.clone());
+                                        c.forward_to(buffer.clone());
                                     }
                                     moved = Some(id);
                                     break None;
@@ -753,6 +754,10 @@ struct Capture {
     /// Once the command moved to the background (GRAFT-0141), its output goes
     /// there (and still to the complete copy, if one is being written).
     forward: Option<Arc<Mutex<crate::background::Buffer>>>,
+    /// The start of a character cut off at the end of the last read, held
+    /// until the rest arrives (or the pipe ends) once output is forwarded
+    /// (SPEC-0002 AC119).
+    carry: Vec<u8>,
     /// The stream's reader reached end of file (or there is no pipe).
     ended: bool,
     spill_cap: u64,
@@ -794,6 +799,7 @@ impl Capture {
             dropped: 0,
             spill: Spill::None,
             forward: None,
+            carry: Vec::new(),
             ended: false,
             spill_cap,
             spill_written: 0,
@@ -807,7 +813,7 @@ impl Capture {
             if matches!(self.spill, Spill::File(..)) {
                 self.spill_bytes(bytes, open);
             }
-            buffer.lock().unwrap_or_else(|e| e.into_inner()).push(bytes);
+            buffer.lock().unwrap_or_else(|e| e.into_inner()).push_from(&mut self.carry, bytes);
             return;
         }
         self.spill_bytes(bytes, open);
@@ -829,6 +835,29 @@ impl Capture {
             self.dropped += over as u64;
             self.tail.extend(rest);
         }
+    }
+
+    /// Send further output to the background command's `buffer`. A character
+    /// cut off at the end of what is kept here goes there with its rest, so
+    /// neither this result nor the first `bash_output` shows U+FFFD for it.
+    fn forward_to(&mut self, buffer: Arc<Mutex<crate::background::Buffer>>) {
+        // The last bytes kept, across head and tail when nothing between them
+        // was dropped (they are one stream then).
+        let head: &[u8] = if self.dropped == 0 { &self.head } else { &[] };
+        let mut last: Vec<u8> = head.iter().chain(self.tail.iter()).rev().take(4).copied().collect();
+        last.reverse();
+        let mut cut = last.len() - crate::util::utf8_complete_prefix(&last);
+        let mut carry = Vec::with_capacity(cut);
+        while cut > 0 {
+            match self.tail.pop_back().or_else(|| self.head.pop()) {
+                Some(b) => carry.push(b),
+                None => break,
+            }
+            cut -= 1;
+        }
+        carry.reverse();
+        self.carry = carry;
+        self.forward = Some(buffer);
     }
 
     fn spill_bytes(&mut self, bytes: &[u8], open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
@@ -885,33 +914,14 @@ impl Capture {
         if self.dropped == 0 {
             return String::from_utf8_lossy(&[&self.head[..], a, b].concat()).into_owned();
         }
-        let head = &self.head[..utf8_complete_prefix(&self.head)];
+        let head = &self.head[..crate::util::utf8_complete_prefix(&self.head)];
         let mut text = String::from_utf8_lossy(head).into_owned();
         text.push_str(&format!("\n[… {} bytes dropped]\n", self.dropped));
         let tail = [a, b].concat();
-        let start = tail.iter().take(3).take_while(|&&b| b & 0xC0 == 0x80).count();
+        let start = crate::util::utf8_cut_lead(&tail);
         text.push_str(&String::from_utf8_lossy(&tail[start..]));
         text
     }
-}
-
-/// Length of `bytes` without a UTF-8 sequence cut off at its end.
-fn utf8_complete_prefix(bytes: &[u8]) -> usize {
-    // A lead byte within the last 3 bytes whose sequence runs past the end.
-    for back in 1..=bytes.len().min(4) {
-        let b = bytes[bytes.len() - back];
-        if b & 0xC0 == 0x80 {
-            continue; // continuation byte: keep looking for the lead
-        }
-        let need = match b {
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF7 => 4,
-            _ => 1,
-        };
-        return if need > back { bytes.len() - back } else { bytes.len() };
-    }
-    bytes.len()
 }
 
 /// When a sandboxed command fails in a way the sandbox causes, say so, so the
@@ -1674,9 +1684,37 @@ mod tests {
         let text = c.text();
         assert!(!text.contains('\u{FFFD}'), "{text:?}");
         assert!(text.starts_with("aaa\n[…") && text.ends_with("]\ndd"), "{text:?}");
-        assert_eq!(utf8_complete_prefix("a€".as_bytes()), 4);
-        assert_eq!(utf8_complete_prefix(&"a€".as_bytes()[..3]), 1);
-        assert_eq!(utf8_complete_prefix(&"😀".as_bytes()[..3]), 0);
-        assert_eq!(utf8_complete_prefix(b""), 0);
+        assert_eq!(crate::util::utf8_complete_prefix("a€".as_bytes()), 4);
+        assert_eq!(crate::util::utf8_complete_prefix(&"a€".as_bytes()[..3]), 1);
+        assert_eq!(crate::util::utf8_complete_prefix(&"😀".as_bytes()[..3]), 0);
+        assert_eq!(crate::util::utf8_complete_prefix(b""), 0);
+    }
+
+    // SPEC-0002 AC119: a command moved to the background mid-character
+    // (GRAFT-0141): the foreground result ends before the character, and the
+    // background output starts with all of it.
+    #[test]
+    fn a_character_split_at_the_move_to_the_background_stays_whole() {
+        let no_file = || None;
+        let euro = "€".as_bytes();
+        for budget in [64, 4] {
+            // The cut character is kept in the head, then (budget 4) in the tail.
+            let mut c = Capture::new(budget);
+            c.push(&[b'a', b'b', b'c', euro[0]], &no_file);
+            let buffer: Arc<Mutex<crate::background::Buffer>> = Arc::default();
+            c.forward_to(buffer.clone());
+            c.push(&euro[1..], &no_file);
+            c.push(b"!", &no_file);
+            assert_eq!(c.text(), "abc", "budget {budget}");
+            assert_eq!(buffer.lock().unwrap().text(), "€!");
+        }
+        // A character split between the head and the tail.
+        let mut c = Capture::new(4);
+        c.push(&[b'a', euro[0]], &no_file);
+        c.push(&euro[1..2], &no_file);
+        let buffer: Arc<Mutex<crate::background::Buffer>> = Arc::default();
+        c.forward_to(buffer.clone());
+        c.push(&[euro[2], b'!'], &no_file);
+        assert_eq!((c.text().as_str(), buffer.lock().unwrap().text().as_str()), ("a", "€!"));
     }
 }

@@ -457,3 +457,12 @@ tools beat many overlapping ones) that is safe by default.
   wrapper reads the current file the same way: opened without blocking and
   only if the opened handle is a regular file, so a FIFO swapped in never
   hangs the session.
+- **AC119** (bug fix, iteration 714) `bash_output` never shows U+FFFD for
+  a character that was split between reads: a UTF-8 sequence cut off at
+  the end of the new output (at most 3 bytes) is held back until the next
+  call, and shown as it is (decoded lossily) once the command has ended;
+  the rest of a character whose start was dropped from the buffer counts
+  as dropped. Each pipe holds back the start of a character cut off at the
+  end of a read until its next read (or its end), so stdout and stderr
+  sharing the buffer, or a command moved to the background (GRAFT-0141)
+  mid-character, never split one either.
