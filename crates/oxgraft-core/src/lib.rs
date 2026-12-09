@@ -11,6 +11,7 @@ pub mod context;
 pub mod deferred;
 pub mod finish_checklist;
 pub mod git;
+pub mod hook_scan;
 pub mod hooks;
 pub mod image;
 pub mod lock;

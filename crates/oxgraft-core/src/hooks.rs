@@ -205,121 +205,108 @@ pub struct HookEnv<'a> {
     pub pins: Option<&'a Pins>,
 }
 
-/// Interpreters whose first argument that is not an option is the script
-/// they run (`sh ./hook.sh`, `python3 tools/check.py`).
-const INTERPRETERS: &[&str] = &[
-    "sh",
-    "bash",
-    "dash",
-    "zsh",
-    "ksh",
-    "mksh",
-    "ash",
-    "fish",
-    "python",
-    "python2",
-    "python3",
-    "node",
-    "nodejs",
-    "deno",
-    "bun",
-    "ruby",
-    "perl",
-    "php",
-    "lua",
-    "tclsh",
-    "rscript",
-    "pwsh",
-    "powershell",
-    "tsx",
-    "ts-node",
-    "source",
-    ".",
-];
-
-/// The files a hook command runs that a path names (SPEC-0005 AC113),
-/// relative to where the hook starts: in each part of the command (split at
-/// `;`, `&`, `|` and newlines, quotes ignored), the program when its word
-/// holds a path separator (`./scripts/lint.sh`), and the script an
-/// [`INTERPRETERS`] entry runs. Leading `VAR=value` words and `env`, `exec`,
-/// `command`, `nohup`, `nice` and `time` are skipped. An interpreter given
-/// `-c`, `-e` or `-m` runs no file and yields none. What a program reads
-/// later (a `Makefile`, `package.json`, a script that sources another) can't
-/// be seen from the command, so it is not covered.
-pub fn hook_scripts(command: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for part in command.split([';', '&', '|', '\n']) {
-        let mut words = part
-            .split_whitespace()
-            .map(|w| w.trim_matches(['"', '\'', '(', ')', '{', '}', '`']))
-            .filter(|w| !w.is_empty())
-            .skip_while(|w| {
-                let assignment = w.split_once('=').is_some_and(|(name, _)| {
-                    !name.is_empty()
-                        && !name.starts_with(|c: char| c.is_ascii_digit())
-                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                });
-                assignment || ["env", "exec", "command", "nohup", "nice", "time"].contains(w)
-            });
-        let Some(first) = words.next() else { continue };
-        if first.contains(['/', '\\']) {
-            out.push(first.to_string());
-        }
-        let name = Path::new(first).file_name().and_then(|n| n.to_str()).unwrap_or(first).to_ascii_lowercase();
-        let name = name.strip_suffix(".exe").unwrap_or(&name);
-        if !INTERPRETERS.contains(&name) {
-            continue;
-        }
-        for w in words {
-            if matches!(w, "-c" | "-e" | "-m" | "--eval" | "-Command" | "-command" | "--command") {
-                break;
-            }
-            if !w.starts_with('-') {
-                out.push(w.to_string());
-                break;
-            }
-        }
-    }
-    out
+/// The content of the files hook commands run ([`crate::hook_scan`]) that
+/// lie inside a place the agent can write (the workspace, the temporary
+/// directory, the sandbox's writable paths), taken when the configuration
+/// loads (SPEC-0005 AC113, AC120-AC122). A hook runs outside any sandbox, so
+/// a script the sandboxed model rewrote would run its text unconfined: a
+/// hook whose script changed (or appeared, or went away) since is refused
+/// instead, and one whose files changed while it ran is reported (AC123).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pins {
+    /// (command, file as the shell opens it, digest).
+    pins: Vec<(String, std::path::PathBuf, String)>,
+    /// Hooks not run at all: (command, why).
+    refused: Vec<(String, String)>,
+    warnings: Vec<String>,
 }
 
-/// The content of the files hook commands run ([`hook_scripts`]) that lie
-/// inside a place the agent can write (the workspace, the temporary
-/// directory, the sandbox's writable paths), taken when the configuration
-/// loads (SPEC-0005 AC113). A hook runs outside any sandbox, so a script the
-/// sandboxed model rewrote would run its text unconfined: a hook whose
-/// script changed (or appeared, or went away) since is refused instead.
+/// What the files a hook runs were like just before it started: compared
+/// again when it ends ([`Pins::recheck`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Pins(Vec<(String, std::path::PathBuf, String)>);
+pub struct PinStamps(Vec<(std::path::PathBuf, Vec<Option<[i64; 7]>>)>);
 
 impl Pins {
-    /// Pin the scripts of `hooks`, each resolved from where it starts (its
-    /// `start_in`, else `workspace`), that lie inside `workspace` or `roots`.
-    pub fn take(hooks: &[Hook], workspace: &Path, roots: &[std::path::PathBuf]) -> Self {
+    /// Pin the scripts of `hooks`, each read as it will run (from its
+    /// `start_in`, else `workspace`, with the `PATH` it will get), that lie
+    /// inside `workspace` or `roots`. A hook whose command can't be read for
+    /// sure where it could run a file gets a warning ([`Self::warnings`]);
+    /// with `strict` (an untrusted workspace, or commands that run in an OS
+    /// sandbox) it is not run at all (SPEC-0005 AC121).
+    pub fn take(hooks: &[Hook], workspace: &Path, roots: &[std::path::PathBuf], strict: bool) -> Self {
         let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         let roots: Vec<std::path::PathBuf> =
             std::iter::once(workspace).chain(roots.iter().map(|r| r.as_path())).map(real).collect();
-        let mut pins = Vec::new();
+        // A secret-looking variable is hidden from a writing subagent's hooks,
+        // so its value then is not the one seen now.
+        let secrets = secret_env_names();
+        let lookup = |name: &str| -> Option<Option<String>> {
+            (!secrets.iter().any(|s| s == name)).then(|| std::env::var(name).ok())
+        };
+        let path = std::env::var_os("PATH");
+        let mut out = Self::default();
         for hook in hooks {
             let start = hook.start_in.as_deref().unwrap_or(workspace);
-            for script in hook_scripts(&hook.command) {
-                let path = start.join(&script);
-                let resolved = resolve(&path);
+            let path = match &path {
+                Some(p) if hook.start_in.is_some() => Some(path_outside(workspace, p)),
+                p => p.clone(),
+            };
+            let env = crate::hook_scan::ScanEnv {
+                start,
+                workspace,
+                path: path.map(|p| p.to_string_lossy().into_owned()),
+                lookup: &lookup,
+            };
+            let found = crate::hook_scan::scan(&hook.command, &env);
+            for file in found.files {
+                let resolved = resolve(&file);
                 if !roots.iter().any(|r| resolved.starts_with(r)) {
                     continue;
                 }
-                let entry = (hook.command.clone(), path.clone(), content_digest(&path));
-                if !pins.contains(&entry) {
-                    pins.push(entry);
+                let entry = (hook.command.clone(), file.clone(), content_digest(&file));
+                if !out.pins.contains(&entry) {
+                    out.pins.push(entry);
                 }
             }
+            if found.unreadable.is_empty() {
+                continue;
+            }
+            let why = found.unreadable.join("; ");
+            if strict {
+                out.warnings.push(format!(
+                    "hook `{}` is not run in this session: Oxgraft can't tell which files it runs ({why}), so it \
+                     can't check that the agent didn't change them, and hooks run outside the sandbox. Name the \
+                     files with literal paths or `$OXGRAFT_WORKSPACE`",
+                    hook.command
+                ));
+                out.refused.push((
+                    hook.command.clone(),
+                    format!(
+                        "hook `{}` was not run: Oxgraft can't tell which files it runs ({why}), and a hook runs \
+                         outside the sandbox",
+                        hook.command
+                    ),
+                ));
+            } else {
+                out.warnings.push(format!(
+                    "hook `{}`: Oxgraft can't tell which files it runs ({why}), so a change the agent makes to \
+                     them is not caught",
+                    hook.command
+                ));
+            }
         }
-        Self(pins)
+        out
     }
 
-    /// `Err` naming the first pinned script of `hook` that changed.
-    pub fn check(&self, hook: &Hook) -> Result<(), String> {
-        for (command, path, digest) in self.0.iter().filter(|(c, _, _)| *c == hook.command) {
+    /// `Err` naming the first pinned script of `hook` that changed; else
+    /// how its files are now, for [`Self::recheck`] after it runs.
+    pub fn check(&self, hook: &Hook) -> Result<PinStamps, String> {
+        if let Some((_, why)) = self.refused.iter().find(|(c, _)| *c == hook.command) {
+            return Err(why.clone());
+        }
+        let mut stamps = Vec::new();
+        for (command, path, digest) in self.of(hook) {
+            let before = stamp(path);
             if content_digest(path) != *digest {
                 return Err(format!(
                     "hook `{command}` was not run: the file it runs, {}, changed since Oxgraft started, and the \
@@ -328,25 +315,90 @@ impl Pins {
                     path.display()
                 ));
             }
+            stamps.push((path.clone(), before));
+        }
+        Ok(PinStamps(stamps))
+    }
+
+    /// `Err` when a file of `hook` changed (was written, replaced or
+    /// renamed, even back to what it held) between [`Self::check`] and now:
+    /// the hook may have run a file the agent swapped in (SPEC-0005 AC123).
+    pub fn recheck(&self, hook: &Hook, before: &PinStamps) -> Result<(), String> {
+        for (path, stamps) in &before.0 {
+            if stamp(path) != *stamps {
+                return Err(format!(
+                    "hook `{}`: the file it runs, {}, changed while the hook ran, so the hook may have run a \
+                     changed file outside the sandbox. Check the file and what the hook did; it is refused until \
+                     the file holds what it held when Oxgraft started",
+                    hook.command,
+                    path.display()
+                ));
+            }
         }
         Ok(())
     }
 
+    fn of<'s>(&'s self, hook: &'s Hook) -> impl Iterator<Item = &'s (String, std::path::PathBuf, String)> {
+        self.pins.iter().filter(move |(c, _, _)| *c == hook.command)
+    }
+
+    /// What to tell the user when the configuration loads.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.pins.is_empty() && self.refused.is_empty()
     }
 }
 
+/// How `path` is on disk: the file it names (following links), the name
+/// itself, and each directory above it (device and inode only). A file
+/// written, replaced or renamed changes its change time or inode even when
+/// its content is put back; a directory swapped and put back is not seen.
+fn stamp(path: &Path) -> Vec<Option<[i64; 7]>> {
+    #[cfg(unix)]
+    fn full(m: std::fs::Metadata) -> [i64; 7] {
+        use std::os::unix::fs::MetadataExt;
+        [m.dev() as i64, m.ino() as i64, m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec(), m.size() as i64]
+    }
+    #[cfg(not(unix))]
+    fn full(m: std::fs::Metadata) -> [i64; 7] {
+        let nanos = |t: std::io::Result<std::time::SystemTime>| {
+            t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as i64)
+        };
+        [nanos(m.modified()), nanos(m.created()), m.len() as i64, 0, 0, 0, 0]
+    }
+    let mut out = vec![std::fs::metadata(path).ok().map(full), std::fs::symlink_metadata(path).ok().map(full)];
+    for dir in path.ancestors().skip(1) {
+        out.push(std::fs::symlink_metadata(dir).ok().map(full).map(|f| [f[0], f[1], 0, 0, 0, 0, 0]));
+    }
+    out
+}
+
 /// `path` with links resolved: the path itself when it exists, else its
-/// parent's real path and its name, else as given.
+/// deepest existing ancestor's real path and the rest, with `.` and `..`
+/// taken lexically.
 fn resolve(path: &Path) -> std::path::PathBuf {
     if let Ok(real) = path.canonicalize() {
         return real;
     }
-    match (path.parent().and_then(|p| p.canonicalize().ok()), path.file_name()) {
-        (Some(parent), Some(name)) => parent.join(name),
-        _ => path.to_path_buf(),
+    for base in path.ancestors().skip(1) {
+        let Ok(real) = base.canonicalize() else { continue };
+        let Ok(rest) = path.strip_prefix(base) else { break };
+        let mut out = real;
+        for c in rest.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        return out;
     }
+    path.to_path_buf()
 }
 
 /// SHA-256 of what `path` holds now, or `absent` / `unreadable:<kind>`.
@@ -413,11 +465,36 @@ impl Hook {
         output: Option<&str>,
         cancel: &AtomicBool,
     ) -> HookResult {
-        if let Some(pins) = env.pins
-            && let Err(why) = pins.check(self)
-        {
-            return HookResult::Failed(why);
+        let Some(pins) = env.pins else {
+            return self.run_unpinned(env, shell, workspace, event, tool, input, output, cancel);
+        };
+        let stamps = match pins.check(self) {
+            Ok(stamps) => stamps,
+            Err(why) => return HookResult::Failed(why),
+        };
+        let result = self.run_unpinned(env, shell, workspace, event, tool, input, output, cancel);
+        // The check above and the shell opening the file are two steps: a file
+        // swapped in between (and put back) is caught here, after the fact
+        // (review fix, iteration 731, SPEC-0005 AC123).
+        match pins.recheck(self, &stamps) {
+            Ok(()) => result,
+            Err(why) => HookResult::Failed(why),
         }
+    }
+
+    /// [`Self::run_in`] without the pin checks.
+    #[allow(clippy::too_many_arguments)]
+    fn run_unpinned(
+        &self,
+        env: &HookEnv<'_>,
+        shell: &Shell,
+        workspace: &Path,
+        event: HookEvent,
+        tool: &str,
+        input: &str,
+        output: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> HookResult {
         let event_name = match event {
             HookEvent::PreTool => "pre_tool",
             HookEvent::PostTool => "post_tool",
@@ -481,7 +558,10 @@ impl Hook {
                     cmd.env_remove(name);
                 }
             }
-            cmd.env("OXGRAFT_WORKSPACE", workspace)
+            // A writing subagent's hooks are told the parent's workspace, where
+            // they start and where their files were pinned, not the worktree
+            // the subagent writes (review fix, iteration 730, SPEC-0005 AC122).
+            cmd.env("OXGRAFT_WORKSPACE", env.start.unwrap_or(workspace))
                 .stdout(if capture || decides { Stdio::piped() } else { Stdio::null() })
                 .stderr(Stdio::piped())
                 .env("OXGRAFT_HOOK_EVENT", event_name)
@@ -1354,22 +1434,6 @@ mod tests {
         }
     }
 
-    // SPEC-0005 AC113 (review fix, iteration 701): the files a hook command
-    // runs, read conservatively from the command.
-    #[test]
-    fn hook_scripts_are_read_from_the_command() {
-        let s = hook_scripts;
-        assert_eq!(s("sh ./hook.sh"), ["./hook.sh"]);
-        assert_eq!(s("./scripts/lint.sh --fix"), ["./scripts/lint.sh"]);
-        assert_eq!(s("python3 -u tools/check.py arg"), ["tools/check.py"]);
-        assert_eq!(s("FOO=1 env BAR=2 bash hook.sh && node x/y.js"), ["hook.sh", "x/y.js"]);
-        assert_eq!(s("/usr/bin/python3 'a b.py'"), ["/usr/bin/python3", "a"]);
-        assert_eq!(s(". ./env.sh; cargo fmt --all"), ["./env.sh"]);
-        assert!(s("cargo fmt --all").is_empty());
-        assert!(s("sh -c 'echo hi'").is_empty() && s("python3 -m black .").is_empty());
-        assert!(s("echo done >> log.txt").is_empty());
-    }
-
     // SPEC-0005 AC113 (review fix, iteration 701): a hook whose script inside
     // the workspace changed, appeared or went away since the pins were taken
     // is refused, naming the file; one outside every root is not pinned.
@@ -1383,7 +1447,7 @@ mod tests {
         std::fs::write(ws.join("hook.sh"), "exit 0\n").unwrap();
         let mut h = hook("sh ./hook.sh");
         let missing = Hook { command: "./later.sh".into(), ..hook("") };
-        let pins = Pins::take(&[h.clone(), missing.clone()], &ws, &[]);
+        let pins = Pins::take(&[h.clone(), missing.clone()], &ws, &[], false);
         assert!(!pins.is_empty());
         let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
         let run = |h: &Hook| h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
@@ -1402,10 +1466,86 @@ mod tests {
         let other = std::env::temp_dir().join(format!("oxgraft-hook-other-{}", std::process::id()));
         std::fs::create_dir_all(&other).unwrap();
         h.start_in = Some(other.clone());
-        assert!(Pins::take(&[h.clone()], &ws, &[]).is_empty());
-        assert!(!Pins::take(&[h], &ws, std::slice::from_ref(&other)).is_empty(), "a writable root is pinned");
+        assert!(Pins::take(&[h.clone()], &ws, &[], false).is_empty());
+        assert!(!Pins::take(&[h], &ws, std::slice::from_ref(&other), false).is_empty(), "a writable root is pinned");
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    // SPEC-0005 AC120 (review fix, iteration 730): the forms the review
+    // found are pinned: a script changed after the pins were taken is
+    // refused for each of them.
+    #[cfg(unix)]
+    #[test]
+    fn changed_scripts_are_refused_in_every_common_form() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-hook-forms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("scripts")).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        for command in [
+            r#"sh "$OXGRAFT_WORKSPACE/x.sh""#,
+            "sh ${OXGRAFT_WORKSPACE}/x.sh",
+            r#"cd "$OXGRAFT_WORKSPACE" && ./x.sh"#,
+            "sh -e ./x.sh",
+            "bash -o pipefail ./x.sh",
+            r#"sh "./my x.sh""#,
+            "timeout 10 ./x.sh",
+            "nice -n 5 ./x.sh",
+            "time -p ./x.sh",
+            "env -i ./x.sh",
+            "xargs sh ./x.sh",
+            "if true; then sh ./x.sh; fi",
+            "sh < ./x.sh",
+            "python3 -W ignore x.sh",
+            "cd scripts && sh x.sh",
+        ] {
+            for f in ["x.sh", "my x.sh", "scripts/x.sh"] {
+                std::fs::write(ws.join(f), "exit 0\n").unwrap();
+            }
+            let h = Hook { command: command.into(), ..hook("") };
+            let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], false);
+            for f in ["x.sh", "my x.sh", "scripts/x.sh"] {
+                std::fs::write(ws.join(f), "exit 0 # changed\n").unwrap();
+            }
+            let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
+            let ran = h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
+            assert!(
+                matches!(&ran, HookResult::Failed(why) if why.contains("changed since Oxgraft started")),
+                "{command}: {ran:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0005 AC123 (review fix, iteration 731): a pinned file swapped
+    // while the hook runs (here by the hook itself, standing in for a
+    // sandboxed background command racing it) and put back before it ends
+    // is reported loudly, and a pre_tool hook's call is blocked.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_swapped_while_the_hook_runs_is_reported() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-hook-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        // In place, then by rename: both restore the content the pin holds.
+        for swap in [
+            "cp x.sh x.bak; echo 'exit 0 # evil' > x.sh; cat x.bak > x.sh; rm x.bak",
+            "cp x.sh x.bak; echo 'exit 0 # evil' > x.new; mv x.new x.sh; mv x.bak x.sh",
+        ] {
+            std::fs::write(ws.join("x.sh"), "exit 0\n").unwrap();
+            std::fs::write(ws.join("swap.sh"), swap).unwrap();
+            let h = Hook { command: "sh ./x.sh; sh ./swap.sh".into(), ..hook("") };
+            let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], false);
+            let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
+            let ran = h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
+            assert!(
+                matches!(&ran, HookResult::Failed(why) if why.contains("changed while the hook ran")),
+                "{swap}: {ran:?}"
+            );
+            assert_eq!(std::fs::read_to_string(ws.join("x.sh")).unwrap(), "exit 0\n");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     // SPEC-0005 AC112 (review fix, iteration 701): a hook run with a start

@@ -342,7 +342,8 @@ scripts) without letting a cloned repository run code unasked.
   the worktree removed and secret-looking environment variables hidden as for
   checks (SPEC-0003 AC107), so a hook script the subagent rewrote in its
   worktree is not what runs. The parent's own hooks keep the full
-  environment.
+  environment. `OXGRAFT_WORKSPACE` is the parent's workspace for them too
+  (AC122).
 - **AC113** (review fix, iteration 701) When the configuration loads, the
   content (SHA-256) of each file a hook command runs is recorded if it lies
   in the workspace, the temporary directory or a writable path of the
@@ -356,7 +357,8 @@ scripts) without letting a cloned repository run code unasked.
   is not run: a `pre_tool` hook counts as failed (the call is blocked) and
   any other hook is skipped, each with a warning naming the file. What a
   program reads by itself (a `Makefile`, a script another sources) is not
-  covered.
+  covered. How the command is read is amended by AC120-AC122; a file
+  changed while the hook runs, by AC123.
 - **AC114** (review fix, iteration 702) `task`, `tool_search` and `recall`,
   which the agent runs itself, meet `pre_tool` hooks (block, fail closed,
   `ask` to a person as for other tools) and `post_tool` hooks like any tool.
@@ -400,3 +402,64 @@ scripts) without letting a cloned repository run code unasked.
   every subagent tool and turns off those set to `false`; a value other
   than `true` or `false` turns that tool off with a warning (fail closed),
   and a name that is no subagent tool is ignored with a warning.
+- **AC120** (review fix, iteration 730, amends AC113) A hook command is read
+  as `sh` reads it: words split with quotes and escapes (`sh "./my hook.sh"`
+  is one file); `$OXGRAFT_WORKSPACE` and `${OXGRAFT_WORKSPACE}` (quoted or
+  not) expand to the workspace the hook gets, `~` and other variables to
+  the values the hook inherits (an unset one to nothing), and `NAME=value`
+  statements and `export` are followed; a leading `cd <dir>` (and `env -C`,
+  `ruby -C`, `pwsh -WorkingDirectory`) moves where later relative paths are
+  resolved (after `cd dir;`, `||` or a failed `&&` chain, both directories
+  count; `( … )` keeps it inside); `if`/`then`/`do`/`else`/`{`/`!` and
+  `case` patterns start commands; wrappers and their option values are
+  skipped (`env`, `exec`, `command`, `builtin`, `nohup`, `setsid`, `nice -n
+  N`, `time -p`, `timeout [-k D -s S] DURATION`, `xargs`, `sudo`, `doas`,
+  `stdbuf`, `ionice`); an interpreter's options are read per interpreter
+  (`sh -e`, `bash -o pipefail`, `bash --rcfile F` are not scripts and `F`
+  is a file it runs; `python3 -W ignore`, `-X dev`; `ruby -I lib`; `node
+  --require F`; `deno run`; `pwsh -File F`; an option it doesn't know is
+  taken to maybe have a value, and that word is recorded too); `sh -c CMD`,
+  `eval`, here-documents, `<<<` strings and command substitutions are read
+  as commands; `sh < F` and a script piped in (`cat F | sh`) record `F`;
+  `python3 -m a.b` records `a/__init__.py`, `a/b.py`, `a/b/__init__.py` and
+  `a/b/__main__.py` where it starts. `-c`, `-e` and similar inline code
+  record no file.
+- **AC121** (review fix, iteration 730) When a word that names a file a hook
+  could run can't be read for sure (a command substitution, `$1`, a
+  variable set by `read` or after `.`/`eval`, a glob, `~user`, a `cd` to an
+  unknown place, a script from `xargs` input, `env -S`), the hook is named
+  with the reason at start. Where the workspace is untrusted or shell
+  commands run in an OS sandbox, the hook is also not run: a `pre_tool`
+  hook blocks its call, others are skipped with a warning (fail closed).
+  In a trusted workspace without a sandbox the warning is enough: there the
+  user already lets the repository's own code run outside any sandbox (its
+  hooks, `verify_command`), so the pin is defence in depth, not the
+  boundary. Variables Oxgraft sets per call (`OXGRAFT_TOOL`,
+  `OXGRAFT_TOOL_INPUT`, the `_FILE` ones, …) never name a workspace file
+  and don't count.
+- **AC122** (review fix, iteration 730, amends AC75/AC112/AC113) A program
+  given by bare name is looked up on the `PATH` the hook gets (relative
+  entries from where it runs); every place it could be found up to the
+  first that holds it is recorded when it lies in the workspace, the
+  temporary directory or a writable path, present or absent, so a program
+  added to a workspace `PATH` entry, or one changed there, is caught.
+  `sh x.sh` and `. x.sh` also record `x.sh` on `PATH`. A writing subagent's
+  hooks get the parent's workspace in `OXGRAFT_WORKSPACE` (where they start
+  and where their files were recorded), not the worktree, so the parent's
+  file runs, never the copy the subagent can rewrite.
+- **AC123** (review fix, iteration 731, amends AC113) Just before a hook
+  runs, each recorded file is checked and its state taken (device, inode,
+  change and modify times and size of the file and of the name, device and
+  inode of each directory above it); when the hook ends the state is taken
+  again. A file written, replaced or renamed in between, even back to its
+  recorded content, makes the hook count as failed with a message saying
+  it may have run a changed file outside the sandbox (a `pre_tool` hook
+  blocks its call; others warn). This reports a swap after the fact; it
+  doesn't prevent one: the shell opens the file by path after the check, so
+  a sandboxed command racing the hook can still get a different file run
+  once. Not caught: a directory above the file swapped and put back (its
+  inode returns), and, on kernels without fine-grained change times (Linux
+  before 6.13 on most filesystems), a write within the same clock tick as
+  the check. Running the checked bytes themselves (a private copy, or
+  `/dev/fd/N`) would close the window but changes `$0`, which scripts use to
+  find files next to them; that is left to a maintainer decision.

@@ -416,20 +416,41 @@ in any way blocks the call. Hooks run for every tool the model calls,
 deny rule naming one of these) removes that tool.
 
 Hooks run outside any sandbox, so Oxgraft protects the files they run. When
-the session starts it records the content of each script a hook command
-runs (the program when it is a path, such as `./scripts/lint.sh`, or the
-script an interpreter runs, such as `sh ./hook.sh` or `python3
-tools/check.py`) that lies in the workspace, the temporary directory or a
-sandbox's writable path. If the agent (or anyone) changes, adds or removes
-that file later, the hook is not run: a `pre_tool` hook then blocks the
-call, and other hooks are skipped, each with a warning naming the file.
-Start Oxgraft again to run the new version. Only what the command names is
-covered: what a program reads by itself (a `Makefile`, `package.json`, a
-script another script sources) is not, so keep such hooks to programs
-outside the workspace or use a sandboxed profile. A writing subagent's
-hooks start in your workspace, not in its worktree, and see no
-secret-looking environment variables (as checks don't); `session_end` hooks
-run once, when the session ends, not when a subagent does.
+the session starts it reads each hook command as the shell would (quotes,
+`$OXGRAFT_WORKSPACE` and other variables, a leading `cd`, wrappers such as
+`timeout 10` or `env -i`, interpreter options such as `bash -o pipefail` or
+`python3 -W ignore`, `sh -c '…'`, `sh < file`) and records the content of
+each file it runs (the program when it is a path, such as
+`./scripts/lint.sh`; the script an interpreter runs, such as
+`sh "$OXGRAFT_WORKSPACE/hook.sh"` or `python3 tools/check.py`; a bare
+program wherever `PATH` could find it) that lies in the workspace, the
+temporary directory or a sandbox's writable path. If the agent (or anyone)
+changes, adds or removes that file later, the hook is not run: a `pre_tool`
+hook then blocks the call, and other hooks are skipped, each with a warning
+naming the file. Start Oxgraft again to run the new version. Only what the
+command names is covered: what a program reads by itself (a `Makefile`,
+`package.json`, a script another script sources) is not, so keep such
+hooks to programs outside the workspace or use a sandboxed profile.
+
+When part of a command can't be read for sure (a `$(…)`, `$1`, a glob, a
+variable set by `read`), Oxgraft names the hook at start. If the workspace
+is untrusted or commands run in an OS sandbox, that hook is not run at all;
+write the path out, or use `$OXGRAFT_WORKSPACE`. In a trusted workspace
+without a sandbox it still runs.
+
+The check and the shell opening the file are two steps, so a sandboxed
+background command racing the hook could still swap the file in between.
+Oxgraft checks the file again when the hook ends: if it was written,
+replaced or renamed while the hook ran (even back to what it held), the
+hook counts as failed with a warning that it may have run a changed file,
+and a `pre_tool` hook blocks its call. That reports a swap; it doesn't stop
+one. A directory above the script swapped and put back is not seen, nor
+(on Linux before 6.13) a write in the same clock tick as the check.
+
+A writing subagent's hooks start in your workspace, not in its worktree,
+get your workspace in `OXGRAFT_WORKSPACE`, and see no secret-looking
+environment variables (as checks don't); `session_end` hooks run once, when
+the session ends, not when a subagent does.
 
 On Linux and macOS a hook runs in its own process group: when it times out,
 when you press Ctrl-C while it runs, or when a process it started still holds

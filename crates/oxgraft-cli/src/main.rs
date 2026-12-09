@@ -1345,7 +1345,14 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     if let oxgraft_seams::Confinement::Restricted { writable, .. } = toolkit.sandbox.confinement(&probe) {
         writable_roots.extend(writable.into_iter().map(PathBuf::from));
     }
-    config.hook_pins = std::sync::Arc::new(oxgraft_core::hooks::Pins::take(&config.hooks, &ws, &writable_roots));
+    // A hook whose files can't be read for sure is not run where the agent's
+    // commands are confined or the workspace is untrusted (SPEC-0005 AC121).
+    let strict = !cfg.trusted || confines_writes(toolkit.sandbox.as_ref());
+    let pins = oxgraft_core::hooks::Pins::take(&config.hooks, &ws, &writable_roots, strict);
+    for w in pins.warnings() {
+        render::warn(w);
+    }
+    config.hook_pins = std::sync::Arc::new(pins);
     let (types, notes) = agents::discover_noting(&ws, cfg.trusted);
     config.subagent_types = types;
     for note in notes {

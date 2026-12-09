@@ -96,7 +96,10 @@ mcp_server_x` would import, a `node_modules/.bin` that `npx` would use):
   a message, instead of being pointed somewhere else;
 - hooks get the workspace in `OXGRAFT_WORKSPACE`. A hook that works on the
   repository (a formatter) can `cd "$OXGRAFT_WORKSPACE"` itself, which runs
-  whatever that tool picks up from the repository, so do it knowingly.
+  whatever that tool picks up from the repository, so do it knowingly. A
+  script named that way (`sh "$OXGRAFT_WORKSPACE/hook.sh"`) is recorded at
+  start and not run if it changes ([usage](../usage.md#hooks)); one whose
+  path Oxgraft can't read (`sh "$(pwd)/hook.sh"`) is not run here at all.
 
 To run one hook or MCP server in the workspace anyway, add `cwd =
 "workspace"` to it in your **user** config. You accept the risk for that

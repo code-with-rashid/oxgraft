@@ -3927,7 +3927,10 @@ fn a_writing_subagent_runs_no_verify_command() {
 // SPEC-0005 AC112 (review fix, iteration 701): a writing subagent's hooks
 // start in the parent's workspace, not its worktree, so a hook script the
 // subagent rewrote there is not what runs; and they see no secrets. The
-// parent's own hooks keep the environment.
+// parent's own hooks keep the environment. SPEC-0005 AC122 (review fix,
+// iteration 730): `$OXGRAFT_WORKSPACE` is the parent's workspace for them
+// too, so the documented `sh "$OXGRAFT_WORKSPACE/hook.sh"` runs the
+// parent's script, not the worktree's.
 #[cfg(unix)]
 #[test]
 fn a_writing_subagents_hooks_start_in_the_parent_without_secrets() {
@@ -3935,13 +3938,14 @@ fn a_writing_subagents_hooks_start_in_the_parent_without_secrets() {
         return;
     }
     let ws = Ws::new("writer-hook");
-    let hook = "echo \"$OXGRAFT_TOOL $(pwd) ${OXGRAFT_E2E_API_KEY:-none}\" >> \"$OXGRAFT_E2E_LOG\"\n";
+    let hook =
+        "echo \"$OXGRAFT_TOOL $(pwd) $OXGRAFT_WORKSPACE ${OXGRAFT_E2E_API_KEY:-none}\" >> \"$OXGRAFT_E2E_LOG\"\n";
     committed_repo(&ws, &[("README.md", "hi\n"), ("hook.sh", hook)]);
     let real = ws.0.canonicalize().unwrap();
     user_config(
         &ws,
         &format!(
-            "writing_subagents = true\ntrusted_workspaces = [{:?}]\n[[hooks]]\nevent = \"post_tool\"\ncommand = \"sh ./hook.sh\"\n",
+            "writing_subagents = true\ntrusted_workspaces = [{:?}]\n[[hooks]]\nevent = \"post_tool\"\ncommand = 'sh \"$OXGRAFT_WORKSPACE/hook.sh\"'\n",
             real.display().to_string()
         ),
     );
@@ -3974,14 +3978,17 @@ fn a_writing_subagents_hooks_start_in_the_parent_without_secrets() {
     let here = real.display().to_string();
     assert_eq!(
         lines,
-        [format!("bash {here} none"), format!("read {here} none"), format!("task {here} sekrit")],
+        [format!("bash {here} {here} none"), format!("read {here} {here} none"), format!("task {here} {here} sekrit")],
         "{seen}"
     );
 }
 
 // SPEC-0005 AC113 (review fix, iteration 701): a hook whose script the
 // sandboxed model rewrote is not run: a post_tool hook is skipped with a
-// warning, a pre_tool hook blocks the call, both naming the file.
+// warning, a pre_tool hook blocks the call, both naming the file. SPEC-0005
+// AC120-AC121 (review fix, iteration 730): in the forms the docs recommend
+// (`$OXGRAFT_WORKSPACE`, a leading `cd`); and a hook whose files can't be
+// read is named at start and, with the sandbox on, not run.
 #[cfg(unix)]
 #[test]
 fn hooks_whose_scripts_changed_during_the_session_do_not_run() {
@@ -3993,8 +4000,9 @@ fn hooks_whose_scripts_changed_during_the_session_do_not_run() {
     user_config(
         &ws,
         &format!(
-            "trusted_workspaces = [{:?}]\n[[hooks]]\nevent = \"post_tool\"\ncommand = \"sh ./hook.sh\"\n\
-             [[hooks]]\nevent = \"pre_tool\"\ntools = [\"read\"]\ncommand = \"sh pre.sh\"\n",
+            "trusted_workspaces = [{:?}]\n[[hooks]]\nevent = \"post_tool\"\ncommand = 'sh \"$OXGRAFT_WORKSPACE/hook.sh\"'\n\
+             [[hooks]]\nevent = \"pre_tool\"\ntools = [\"read\"]\ncommand = 'cd \"$OXGRAFT_WORKSPACE\" && sh pre.sh'\n\
+             [[hooks]]\nevent = \"pre_tool\"\ntools = [\"ls\"]\ncommand = 'sh \"$(pwd)/pre.sh\"'\n",
             ws.0.canonicalize().unwrap().display().to_string()
         ),
     );
@@ -4002,6 +4010,7 @@ fn hooks_whose_scripts_changed_during_the_session_do_not_run() {
     let turns = json!([
         {"tool_calls": [{"name": "bash", "input": {"command": rewrite}}]},
         {"tool_calls": [{"name": "read", "input": {"path": "hook.sh"}}]},
+        {"tool_calls": [{"name": "ls", "input": {}}]},
         {"text": "done"}
     ]);
     let out = ws.oxgraft(&[
@@ -4023,6 +4032,9 @@ fn hooks_whose_scripts_changed_during_the_session_do_not_run() {
     let all = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(all.contains("hook.sh, changed since Oxgraft started"), "{all}");
     assert!(!results[1].0 && results[1].1.contains("pre.sh, changed since Oxgraft started"), "{results:?}");
+    // Named once at start.
+    assert!(stderr.contains("is not run in this session") && stderr.contains("a command substitution"), "{stderr}");
+    assert!(!results[2].0 && results[2].1.contains("can't tell which files it runs"), "{results:?}");
 }
 
 // SPEC-0005 AC114 (review fix, iteration 702): `task` meets pre_tool and
