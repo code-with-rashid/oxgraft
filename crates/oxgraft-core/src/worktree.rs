@@ -116,8 +116,11 @@ fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
 /// `diff.mnemonicPrefix`, `diff.relative`, `color.ui=always`, external diff
 /// drivers and textconv) can't change the patch's paths or format: a patch
 /// read with the wrong prefix lands in the wrong file (SPEC-0003 AC175).
-const PATCH_DIFF: [&str; 8] = [
+/// `-U3` overrides `diff.context`: a patch with no context lines is refused by
+/// `git apply`, and one with less would apply in more places (SPEC-0003 AC176).
+const PATCH_DIFF: [&str; 9] = [
     "--binary",
+    "-U3",
     "--no-ext-diff",
     "--no-textconv",
     "--no-color",
@@ -666,12 +669,15 @@ mod tests {
     // file, nor a subdirectory workspace's uncommitted edit, nor alter it.
     #[test]
     fn patches_ignore_the_users_diff_config() {
-        let configs: [&[(&str, &str)]; 5] = [
+        let configs: [&[(&str, &str)]; 6] = [
             &[("diff.noprefix", "true")],
             &[("diff.mnemonicPrefix", "true")],
             &[("diff.srcPrefix", "x/y/"), ("diff.dstPrefix", "z/w/")],
             &[("color.ui", "always"), ("color.diff", "always")],
             &[("diff.relative", "true"), ("apply.whitespace", "fix")],
+            // SPEC-0003 AC176 (review fix): no context lines would let a hunk
+            // apply anywhere, and `git apply` refuses one without context.
+            &[("diff.context", "0")],
         ];
         for (n, config) in configs.iter().enumerate() {
             let (root, ws) = repo_with_subdir(&format!("cfg{n}"));

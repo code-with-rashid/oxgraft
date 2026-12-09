@@ -697,3 +697,7 @@ trips. Every step is an event on the protocol stream.
   `diff.srcPrefix`/`dstPrefix`, `diff.mnemonicPrefix`, `diff.relative`,
   `color.ui=always`, `apply.whitespace=fix`) can't move a change to another
   file, change its content or make the patch unreadable.
+- **AC176** (review fix, iteration 726, amends AC175) Those patches are also
+  made with `-U3`, so a `diff.context` in the user's git config (`0` makes
+  hunks `git apply` refuses without `--unidiff-zero`, and fewer lines let a
+  hunk land in more places) doesn't change them.
