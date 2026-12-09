@@ -611,3 +611,16 @@ make a later `cd` go anywhere. Only `.venv`, `venv`, `env` or `.env` at
 the top of the workspace, followed by `bin/activate` or
 `Scripts/activate`, is exempt now (SPEC-0006 AC227). Test:
 `only_top_level_virtualenvs_are_activation_scripts`.
+
+## Review fix (iteration 474)
+
+462 read `IFS` from the walk only where the text named `IFS`, so a name
+split by quotes or built when the line runs (`eval I''FS=,`, `export
+I""FS=,`, `x=I; eval ${x}FS=,`) set `IFS` for the walk but the split used
+the default, and `X=rm,-r,/home/me; $X` was allowed (a rail before 462;
+`dash` splits on `,` there). The value the walk learned now counts first;
+the text scan (also on the text with quotes and backslashes removed) only
+makes it stricter, and a line that may build an assigned name leaves
+`IFS` unknown (SPEC-0006 AC229). Tests:
+`ifs_set_through_quotes_or_built_names_is_followed`,
+`unquoted_expansions_split_on_an_unknown_ifs_are_rails`.

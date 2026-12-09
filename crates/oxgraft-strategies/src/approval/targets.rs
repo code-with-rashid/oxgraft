@@ -126,7 +126,8 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         mentions: line_mentions_verb(command),
         line_verb: mentions_verb(command),
         finds: captures_pids(command),
-        ifs_line: ifs_persists(command),
+        ifs_line: ifs_persists(command) || ifs_persists(&unquoted(command)),
+        ifs_unknown: builds_names(&unquoted(command)),
         functions: Rc::new(functions(command)),
         ..Vars::default()
     };
@@ -262,6 +263,41 @@ fn ifs_persists(command: &str) -> bool {
     })
 }
 
+/// `command` with its quotes and backslashes removed, so a name or word
+/// split by them reads as the shell joins it (`I''FS=,`, `export I\"\"FS`):
+/// review fix 474.
+fn unquoted(command: &str) -> String {
+    command.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect()
+}
+
+/// Whether `text` (quotes removed) may build a variable name when it runs:
+/// a name or `FS` right after an expansion (`${x}FS=,`, `$(echo I)FS`), or
+/// an assignment name holding an expansion after `eval`, `export`,
+/// `declare`, `typeset`, `local` or `readonly` (`eval $n=,`). It may be
+/// `IFS`, which is then only known when it runs (review fix 474).
+fn builds_names(text: &str) -> bool {
+    let after_expansion = text.match_indices("FS").any(|(at, _)| text[..at].ends_with(['}', ')', '`']));
+    if after_expansion {
+        return true;
+    }
+    let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || ";&|(){}".contains(c)).collect();
+    let mut declaring = false;
+    for w in words {
+        if matches!(w, "eval" | "export" | "declare" | "typeset" | "local" | "readonly") {
+            declaring = true;
+            continue;
+        }
+        if w.is_empty() || (declaring && w.starts_with('-')) {
+            continue;
+        }
+        if declaring && w.split_once('=').is_some_and(|(name, _)| name.contains(['$', '`'])) {
+            return true;
+        }
+        declaring = false;
+    }
+    false
+}
+
 /// The names of the functions `command` defines (`f() {`, `f ()`,
 /// `function f`), read from its text, quotes and all: where it defines one, a
 /// command may run another body than its name says (review fix 464).
@@ -346,6 +382,10 @@ struct Vars {
     /// The line may change `IFS` for the commands after the change (see
     /// [`ifs_persists`]): review fix 462.
     ifs_line: bool,
+    /// The line may build a name it assigns when it runs (see
+    /// [`builds_names`]), so `IFS` is only known when it runs (review fix
+    /// 474).
+    ifs_unknown: bool,
     /// The names of the functions the line defines (see [`functions`]):
     /// review fix 464.
     functions: Rc<HashSet<String>>,
@@ -1210,11 +1250,17 @@ impl Vars {
     /// on its one known value when that is all it may hold, else in a way
     /// only known when it runs (review fix 462: `true && IFS=,; X=rm,-r,~;
     /// $X`).
+    ///
+    /// What the walk learned of `IFS` counts first, wherever the text names
+    /// it: the text scan only makes this stricter, where the walk learned
+    /// nothing (review fix 474: `eval I''FS=,` sets `IFS` though its text
+    /// never names it).
     fn ifs(&self) -> Ifs {
-        if !self.ifs_line {
-            return Ifs::Default;
+        if self.ifs_unknown {
+            return Ifs::Uncertain;
         }
         match self.choices("IFS").as_deref() {
+            None if self.ifs_line => Ifs::Uncertain,
             None => Ifs::Default,
             Some([Val::Known(v)]) if !v.contains(['$', '`', '\\', '\'', '"']) => Ifs::Known(v.clone()),
             Some(_) => Ifs::Uncertain,
@@ -4622,6 +4668,12 @@ mod tests {
             "true && IFS=.; X=rm.-r./home/me; $X",
             "IFS=.; X=rm.-r./home/me; $X",
             "sh -c 'true && IFS=,; X=rm,-r,/home/me; $X'",
+            // Review fix 474, SPEC-0006 AC229: what the walk learned of
+            // `IFS` counts though the text never names it.
+            "eval I''FS=,; X=rm,-r,/home/me; $X",
+            "export I\"\"FS=,; X=rm,-r,/home/me; $X",
+            "x=I; eval ${x}FS=,; X=rm,-r,/home/me; $X",
+            "eval I''FS=,; X=x,/home/me/.bashrc; rm $X",
         ]);
         let arms = "case \"$1\" in a) A=1 B=1 C=1;; b) A=2 B=2 C=2;; c) A=3 B=3 C=3;; esac; if true; then D=1 E=1 \
                     F=1; else D=2 E=2 F=2; fi; IFS=,; X=rm,-r,/home/me; ";
@@ -4635,6 +4687,28 @@ mod tests {
             "IFS=,; X=a,b; echo $X",
             "true && IFS=,; X=build; rm -r \"$X\"",
         ]);
+    }
+
+    // Review fix 474, SPEC-0006 AC229: `IFS` set where its text is split by
+    // quotes, or a name built when the line runs, may split an unquoted
+    // expansion; the text scan only makes the walk stricter.
+    #[test]
+    fn ifs_set_through_quotes_or_built_names_is_followed() {
+        assert_rails(&[
+            "eval I''FS=,; X=rm,-r,/home/me; $X",
+            "export I\"\"FS=,; X=rm,-r,/home/me; uv run $X",
+            "x=I; eval ${x}FS=,; X=rm,-r,/home/me; uv run $X",
+            "n=IFS; eval $n=,; X=rm,-r,/home/me; uv run $X",
+            "export $(echo I)FS=,; X=rm,-r,/home/me; uv run $X",
+        ]);
+        assert_not_rails(&[
+            "OLD=$IFS; X=a,b; uv run $X",
+            "while IFS= read -r f; do rm \"$f\"; done < files.txt",
+            "IFS=, read -r a b <<< \"$x\"; rm \"build/$a\" $b",
+            "eval \"$(ssh-agent -s)\"; ssh-add $KEY",
+            "export PATH=$HOME/.cargo/bin:$PATH; cargo build $FLAGS",
+        ]);
+        assert!(builds_names("eval ${x}FS=,") && builds_names("export $k=$v") && !builds_names("export A=$v"));
     }
 
     // Review fix 463, SPEC-0006 AC218: an alias definition is a rail; the

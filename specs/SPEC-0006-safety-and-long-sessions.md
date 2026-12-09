@@ -1163,3 +1163,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   run pytest -k pkill`, `docker exec app rm -r /app/node_modules`,
   `$EDITOR notes.md`, `source .venv/bin/activate && cd sub && rm -r
   build`, branch-configured build scripts).
+- **AC229** (review fix 474, amends AC217) How unquoted expansions split
+  follows what the walk learned of `IFS` first, wherever the text names
+  it; the text scan for changes to `IFS` (also run with quotes and
+  backslashes removed) only makes that stricter: where it finds one the
+  walk didn't follow, `IFS` is only known when it runs. So is it on a line
+  that may build a name it assigns when it runs (`${x}FS=`, `$(…)FS`, or
+  an assignment name holding an expansion after `eval`, `export`,
+  `declare`, `typeset`, `local` or `readonly`). `eval I''FS=,; X=rm,-r,
+  /home/me; $X`, `export I""FS=,; …`, `x=I; eval ${x}FS=,; …` and `n=IFS;
+  eval $n=,; …` are rails; `while IFS= read -r f; do rm "$f"; done <
+  files.txt` and `eval "$(ssh-agent -s)"; ssh-add $KEY` are not.
