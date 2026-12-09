@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707 and 710–713 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679 and 687–689 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707 and 710–716 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689 and 717–719 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -133,6 +133,15 @@ until fixed, treat hook pinning as partial. Questions: pin `$OXGRAFT_WORKSPACE`
 hooks by expanding it, or refuse them? may hooks run from a pinned private copy
 of the script (closes the race, breaks scripts that use `$0`)? is a non-UTF-8
 workspace path supported by the sandbox, or refused up front?
+Triage follow-ups (714–716), behaviour changes: `bash_output` holds back a
+split UTF-8 character until the next poll; a gateway `400 … read body failed`
+compacts and retries once, and a 402/429 never counts as a context overflow;
+at a terminal, input typed before an approval prompt is flushed and any line
+within 750 ms of the prompt is ignored and asked again (GRAFT-0213 trial, on
+by default, CLI only; Windows has the time window only). Questions: should
+GRAFT-0213 have an opt-out? is dropping the early line (with a notice), rather
+than keeping it as the next chat message, acceptable? add a pty dev-dependency
+for an end-to-end test? accept the 402/429 overflow veto?
 Extensions (700–707), behaviour changes for the maintainer: writing subagents
 run no `verify_command`, and their hooks start in the parent workspace without
 secrets; hook scripts in the workspace, temp dir or sandbox-writable roots are
