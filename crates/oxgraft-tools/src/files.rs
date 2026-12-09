@@ -51,6 +51,15 @@ fn special_file(path: &std::path::Path, shown: &str) -> Option<String> {
         .then(|| format!("`{shown}` is not a regular file (a pipe, socket or device); it can't be read or edited"))
 }
 
+/// `resolve` returns the link's own target, never a symlink; one found at the
+/// resolved path now was put there since. Refuse rather than write through it
+/// (defence in depth for SPEC-0002 AC91; fail closed).
+fn symlink_swapped_in(path: &std::path::Path, shown: &str) -> Option<String> {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_symlink())
+        .then(|| format!("`{shown}` became a symbolic link while it was being changed; not written"))
+}
+
 fn too_large(path: &std::path::Path, limit: u64, shown: &str) -> Option<String> {
     let len = std::fs::metadata(path).ok()?.len();
     (len > limit).then(|| {
@@ -258,6 +267,9 @@ impl Tool for Write {
         if old_bytes.as_deref().is_some_and(|b| before.is_none() && !looks_binary(b)) && content.contains('\u{FFFD}') {
             return ToolOutput::failed(ToolErrorKind::NonUtf8, non_utf8(path));
         }
+        if let Some(msg) = symlink_swapped_in(&full, path) {
+            return ToolOutput::error(msg);
+        }
         ctx.snapshot(&full);
         if let Some(parent) = full.parent()
             && let Err(e) = std::fs::create_dir_all(parent)
@@ -376,6 +388,9 @@ impl Tool for Edit {
             return ToolOutput::failed(ToolErrorKind::NoChange, format!("edit made no change to `{path}`"));
         }
         let updated = if crlf { restore_line_endings(&original, &updated) } else { updated };
+        if let Some(msg) = symlink_swapped_in(&full, path) {
+            return ToolOutput::error(msg);
+        }
         ctx.snapshot(&full);
         match std::fs::write(&full, &updated) {
             Ok(()) => {
@@ -637,6 +652,42 @@ impl Tool for Ls {
 mod tests {
     use super::*;
     use crate::testing::Fixture;
+
+    // SPEC-0002 AC91: a dangling symlink is followed by hand; one that points
+    // outside the workspace is refused by write, edit and read, and nothing is
+    // created there. One pointing inside the workspace still works.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinks_out_of_the_workspace_are_refused() {
+        let f = Fixture::new("dangling");
+        let outside = std::env::temp_dir().join(format!("oxgraft-dangling-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("planted.txt");
+        std::os::unix::fs::symlink(&target, f.dir.join("link.txt")).unwrap();
+        // A dangling link to a directory, used as a parent.
+        std::os::unix::fs::symlink(outside.join("sub"), f.dir.join("dirlink")).unwrap();
+        let out = f.run(&Write, json!({"path": "link.txt", "content": "pwned\n"}));
+        let out2 = f.run(&Write, json!({"path": "dirlink/x.txt", "content": "pwned\n"}));
+        let edit = f.run(&Edit, json!({"path": "link.txt", "old_string": "a", "new_string": "b"}));
+        let read = f.run(&Read, json!({"path": "link.txt"}));
+        let escaped = target.exists() || outside.join("sub").exists();
+        let _ = std::fs::remove_dir_all(&outside);
+        assert!(!escaped, "write followed a dangling symlink out of the workspace: {}", out.content);
+        assert!(out.is_error && out.content.contains("outside the workspace"), "{}", out.content);
+        assert!(out2.is_error && out2.content.contains("outside the workspace"), "{}", out2.content);
+        assert!(edit.is_error && edit.content.contains("outside the workspace"), "{}", edit.content);
+        assert!(read.is_error && read.content.contains("outside the workspace"), "{}", read.content);
+        // A dangling link to a path inside the workspace is written through to its target.
+        std::os::unix::fs::symlink("sub/real.txt", f.dir.join("inner.txt")).unwrap();
+        let ok = f.run(&Write, json!({"path": "inner.txt", "content": "fine\n"}));
+        assert!(!ok.is_error, "{}", ok.content);
+        assert_eq!(f.read("sub/real.txt"), "fine\n");
+        // A link loop is refused, not followed forever.
+        std::os::unix::fs::symlink("loop2", f.dir.join("loop1")).unwrap();
+        std::os::unix::fs::symlink("loop1", f.dir.join("loop2")).unwrap();
+        assert!(f.run(&Write, json!({"path": "loop1", "content": "x"})).is_error);
+    }
 
     // SPEC-0002 AC1, AC5
     #[test]

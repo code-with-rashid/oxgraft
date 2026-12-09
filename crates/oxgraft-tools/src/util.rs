@@ -11,24 +11,47 @@ pub fn resolve(workspace: &Path, path: &str) -> Result<PathBuf, String> {
     let root =
         workspace.canonicalize().map_err(|e| format!("workspace {} is not accessible: {e}", workspace.display()))?;
     let joined = if Path::new(path).is_absolute() { PathBuf::from(path) } else { root.join(path) };
-    let normalized = normalize(&joined);
+    let mut current = normalize(&joined);
 
     // Canonicalize the longest existing prefix (resolves symlinks), then re-append the rest.
-    let mut existing = normalized.clone();
-    let mut rest = Vec::new();
-    while !existing.exists() {
-        match (existing.file_name().map(|n| n.to_os_string()), existing.parent()) {
-            (Some(name), Some(parent)) => {
-                rest.push(name);
-                existing = parent.to_path_buf();
+    // `Path::exists` follows links, so a dangling symlink would pass as a plain missing
+    // name and a write would create its target wherever it points: follow such a link
+    // by hand and check where it lands instead (review fix, SPEC-0002 AC91).
+    let mut hops = 0;
+    let real = 'resolve: loop {
+        let mut existing = current.clone();
+        let mut rest = Vec::new();
+        while !existing.exists() {
+            if std::fs::symlink_metadata(&existing).is_ok_and(|m| m.file_type().is_symlink()) {
+                hops += 1;
+                if hops > 40 {
+                    return Err(format!("`{path}`: too many levels of symbolic links"));
+                }
+                let target = std::fs::read_link(&existing)
+                    .map_err(|e| format!("`{path}`: cannot read symbolic link {}: {e}", existing.display()))?;
+                let parent = existing.parent().unwrap_or(Path::new(""));
+                let parent = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+                let mut next = normalize(&parent.join(target));
+                for name in rest.iter().rev() {
+                    next.push(name);
+                }
+                current = next;
+                continue 'resolve;
             }
-            _ => break,
+            match (existing.file_name().map(|n| n.to_os_string()), existing.parent()) {
+                (Some(name), Some(parent)) => {
+                    rest.push(name);
+                    existing = parent.to_path_buf();
+                }
+                _ => break,
+            }
         }
-    }
-    let mut real = existing.canonicalize().unwrap_or(existing);
-    for name in rest.into_iter().rev() {
-        real.push(name);
-    }
+        let mut real = existing.canonicalize().unwrap_or(existing);
+        for name in rest.into_iter().rev() {
+            real.push(name);
+        }
+        break real;
+    };
     if real.starts_with(&root) {
         Ok(real)
     } else {

@@ -275,3 +275,11 @@ tools beat many overlapping ones) that is safe by default.
   command and agent files that must be regular files with `O_NOCTTY` as
   well as non-blocking on Unix, so a terminal swapped in between the type
   check and the open never becomes Oxgraft's controlling terminal.
+- **AC91** (review fix, iteration 559, amends AC2) A symbolic link on the
+  path whose target does not exist (a dangling link) is followed by hand:
+  its target is resolved like any other path and checked against the
+  workspace, so `write`, `edit` and `read` through a dangling link that
+  points outside the workspace are refused ("outside the workspace") and
+  nothing is created there; a dangling link to a path inside the workspace
+  writes its target. A link loop is refused. `write` and `edit` also refuse
+  to write when the resolved path has become a symbolic link (fail closed).
