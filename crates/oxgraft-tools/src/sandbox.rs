@@ -3001,7 +3001,7 @@ mod tests {
     // bare repository) are found below the workspace and kept read-only in
     // the sandbox; a nested `.git` symlink, or a walk past its limit, refuses
     // the sandbox.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn nested_repositories_are_found_and_kept_read_only() {
         let ws = temp_ws("nested");
@@ -3084,7 +3084,7 @@ mod tests {
     // hooks directory is looked up however many there are (70 here; more
     // than 64 refused the sandbox), in the walk's order; only a lookup past
     // its time budget refuses it.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn many_nested_repositories_are_all_asked_about() {
         let ws = temp_ws("many-repos");

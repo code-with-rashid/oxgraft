@@ -933,6 +933,10 @@ mod tests {
         plain(&ws, &["commit", "-q", "-m", "add sub"]);
         plain(&ws, &["config", "submodule.sub.ignore", "none"]);
         let _ = std::fs::remove_file(&marker);
+        // The commit above may have refreshed the submodule's index (running
+        // the filter); a new size forces a re-hash, so a clean result is not
+        // just a stat match (or a racy-timestamp accident).
+        std::fs::write(sub.join("f.txt"), "hi\nchanged again\n").unwrap();
         for args in [
             &["status", "--porcelain", NO_SUBMODULES][..],
             &["diff", "--no-ext-diff", "--no-textconv", NO_SUBMODULES, "HEAD"][..],
@@ -942,6 +946,7 @@ mod tests {
             assert!(!marker.exists(), "the submodule's filter ran from {args:?}");
         }
         // The planted filter is live: plain git runs it.
+        std::fs::write(sub.join("f.txt"), "hi\nchanged a third time\n").unwrap();
         let _ = Command::new("git").args(["status", "--porcelain"]).current_dir(&ws).output().unwrap();
         assert!(marker.exists(), "the test's planted submodule filter is not active");
         let _ = std::fs::remove_dir_all(&dir);
