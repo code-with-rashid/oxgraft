@@ -54,12 +54,14 @@ enum Listed {
     /// A comma list (`tools: Read, Grep`), a flow list (`[Read, Grep]`) or a
     /// block list (`- Read` lines).
     List(Vec<String>),
-    /// OpenCode's map (`write: false` lines): every subagent tool, with the
-    /// ones set to `false` turned off, in order (a `*` in a name matches any
-    /// text). The value is as written.
+    /// OpenCode's map (`write: false` lines, or a flow map `{write:
+    /// false}`): every subagent tool, with the ones set to `false` turned
+    /// off, in order (a `*` in a name matches any text). The value is as
+    /// written.
     Map(Vec<(String, String)>),
-    /// A block that holds something but no valid entry, or mixes forms: no
-    /// tools, with a warning saying why (fail closed; SPEC-0005 AC134).
+    /// A block that holds something but no valid entry, or mixes forms, or
+    /// a value that can't be read as a list or map: no tools, with a
+    /// warning saying why (fail closed; SPEC-0005 AC134, AC147).
     Invalid(String),
 }
 
@@ -67,47 +69,62 @@ fn listed_tools(text: &str) -> Listed {
     let Some(fm) = text.strip_prefix("---").and_then(|rest| rest.find("\n---").map(|end| &rest[..end])) else {
         return Listed::All;
     };
-    let mut lines = fm.lines();
-    let found = lines.by_ref().find_map(|l| {
-        // Only a top-level key: no indentation (review fix, iteration 728).
+    // A top-level key: no indentation (review fix, iteration 728); quoted
+    // or not (`"tools":`, `'tools':`; review fix, SPEC-0005 AC146).
+    let key = |l: &str| -> Option<String> {
         if l.starts_with([' ', '\t']) {
             return None;
         }
         let (k, v) = l.split_once(':')?;
-        (k.trim() == "tools").then(|| v.trim().to_string())
-    });
-    let Some(value) = found else { return Listed::All };
-    let clean = |t: &str| t.trim().trim_matches(['[', ']', '"', '\'']).trim().to_string();
-    // A YAML comment is not a name: a trailing one, or the whole value.
-    let uncomment = |t: &str| -> String {
-        let t = t.trim();
-        if t.starts_with('#') { String::new() } else { t.split(" #").next().unwrap_or("").trim().to_string() }
+        let k = k.trim();
+        let unquoted = ['"', '\''].iter().find_map(|q| k.strip_prefix(*q).and_then(|k| k.strip_suffix(*q)));
+        (unquoted.unwrap_or(k) == "tools").then(|| v.trim().to_string())
     };
+    if fm.lines().filter(|l| key(l).is_some()).count() > 1 {
+        return Listed::Invalid("`tools` is set more than once".into());
+    }
+    let mut lines = fm.lines();
+    let Some(value) = lines.by_ref().find_map(key) else { return Listed::All };
     let value = uncomment(&value);
     let null = matches!(value.as_str(), "null" | "Null" | "NULL" | "~");
-    if !value.is_empty() && !null {
-        return Listed::List(value.split(',').map(clean).filter(|t| !t.is_empty()).collect());
-    }
-    // The value is on the lines that follow: indented ones, or `- ` lines
-    // at the key's own indent (a YAML compact list). Comment and blank
-    // lines are dropped before the form is chosen (review-regress5,
-    // SPEC-0005 AC134).
+    // The lines that follow: indented ones, or `- ` lines at the key's own
+    // indent (a YAML compact list). Comment and blank lines are dropped
+    // before the form is chosen (review-regress5, SPEC-0005 AC134).
     let nested: Vec<String> = lines
         .take_while(|l| l.starts_with([' ', '\t', '-', '#']) || l.trim().is_empty())
         .map(uncomment)
         .filter(|l| !l.is_empty())
         .collect();
+    if !value.is_empty() && !null {
+        // A YAML form not read here (a block scalar, an anchor or alias, a
+        // tag) fails closed rather than being read as tool names (AC147).
+        if value.starts_with(['|', '>', '&', '*', '!', '%', '@', '`']) {
+            return Listed::Invalid(format!("its `tools` value `{value}` is not a list or map Oxgraft reads"));
+        }
+        if !nested.is_empty() {
+            return Listed::Invalid("`tools` has a value and lines below it".into());
+        }
+        return inline(&value);
+    }
     if nested.is_empty() {
         return Listed::All;
     }
     if null {
         return Listed::Invalid("`tools` is null but lines follow it".into());
     }
+    // A flow list or map on the lines below the key (`tools:` then
+    // `  {write: false}`), read as on the key's own line (AC146).
+    if nested[0].starts_with(['[', '{']) {
+        return inline(&nested.join(" "));
+    }
     let dashed = nested.iter().filter(|l| l.starts_with('-')).count();
     if dashed == nested.len() {
         let names: Vec<String> = nested.iter().map(|l| clean(&l[1..])).filter(|t| !t.is_empty()).collect();
         if names.is_empty() {
             return Listed::Invalid("its `tools` list names no tool".into());
+        }
+        if names.iter().any(|n| n.contains([':', '[', ']', '{', '}'])) {
+            return Listed::Invalid("its `tools` list holds something other than tool names".into());
         }
         return Listed::List(names);
     }
@@ -128,6 +145,57 @@ fn listed_tools(text: &str) -> Listed {
             })
             .collect(),
     )
+}
+
+/// A name or value without the spaces, brackets and quotes around it.
+fn clean(t: &str) -> String {
+    t.trim().trim_matches(['[', ']', '"', '\'']).trim().to_string()
+}
+
+/// A YAML comment is not a name: a trailing one, or the whole value.
+fn uncomment(t: &str) -> String {
+    let t = t.trim();
+    if t.starts_with('#') { String::new() } else { t.split(" #").next().unwrap_or("").trim().to_string() }
+}
+
+/// A `tools` value written on one line (or a flow collection joined from
+/// several): a comma list (`Read, Grep`), a flow list (`[Read, Grep]`) or
+/// OpenCode's flow map (`{write: false, bash: false}`, read as the block
+/// map is; SPEC-0005 AC146). Anything else, such as an unclosed bracket or
+/// a nested collection, gives no tools with a warning (AC147).
+fn inline(value: &str) -> Listed {
+    let unparsable = || Listed::Invalid(format!("its `tools` value `{value}` can't be read as a list or map"));
+    let nests = |t: &str| t.contains(['[', ']', '{', '}']);
+    if let Some(rest) = value.strip_prefix('{') {
+        let Some(inner) = rest.strip_suffix('}') else { return unparsable() };
+        if nests(inner) {
+            return unparsable();
+        }
+        let entries: Vec<(String, String)> = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|e| match e.split_once(':') {
+                Some((k, v)) => (clean(k), clean(v)),
+                None => (clean(e), String::new()),
+            })
+            .collect();
+        if entries.iter().any(|(k, _)| k.is_empty()) {
+            return unparsable();
+        }
+        return Listed::Map(entries);
+    }
+    let inner = match value.strip_prefix('[') {
+        Some(rest) => match rest.strip_suffix(']') {
+            Some(inner) => inner,
+            None => return unparsable(),
+        },
+        None => value,
+    };
+    if nests(inner) || inner.contains(':') {
+        return unparsable();
+    }
+    Listed::List(inner.split(',').map(clean).filter(|t| !t.is_empty()).collect())
 }
 
 /// Whether `name` matches `pattern`, where `*` matches any text.
@@ -416,6 +484,81 @@ mod tests {
             assert!(notes.iter().any(|m| m.contains(&format!("`{n}`")) && m.contains("no tools")), "{n}: {notes:?}");
         }
         assert_eq!(tools("only-comment"), None, "a comment is no value: every tool, as for `tools:`");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0005 AC146 (review fix 12): a quoted `tools` key is the agent's
+    // list (before, it was not seen and the agent got every tool), and
+    // OpenCode's flow map is read as the block map is, on the key's line or
+    // below it.
+    #[test]
+    fn agent_tool_lists_read_quoted_keys_and_flow_maps() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-agents-flow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".agents/agents")).unwrap();
+        let write = |name: &str, fm: &str| {
+            std::fs::write(ws.join(format!(".agents/agents/{name}.md")), format!("---\n{fm}---\nDo it.\n")).unwrap()
+        };
+        write("double", "description: double\n\"tools\": [Read]\n");
+        write("single", "description: single\n'tools': Read, Grep\n");
+        write("quoted-block", "description: quoted block\n\"tools\":\n  - Grep\n");
+        write("flow-map", "description: flow map\ntools: {write: false, bash: false, \"edit\": false}\n");
+        write("flow-below", "description: flow below\ntools:\n  {write: false,\n   bash: false}\n");
+        write("flow-list-below", "description: flow list below\ntools:\n  [Read, Grep]\n");
+        write("flow-empty", "description: empty flow map\ntools: {}\n");
+        let ws = ws.canonicalize().unwrap();
+        let (found, notes) = discover_noting(&ws, true);
+        let tools = |n: &str| found.iter().find(|a| a.name == n).unwrap().tools.clone();
+        let v = |t: &[&str]| Some(t.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(tools("double"), v(&["read"]));
+        assert_eq!(tools("single"), v(&["read", "grep"]));
+        assert_eq!(tools("quoted-block"), v(&["grep"]));
+        assert_eq!(tools("flow-map"), v(&["read", "ls", "glob", "grep", "map", "skill"]));
+        assert_eq!(tools("flow-below"), v(&["read", "ls", "glob", "grep", "map", "skill", "edit"]));
+        assert_eq!(tools("flow-list-below"), v(&["read", "grep"]));
+        assert_eq!(tools("flow-empty"), v(&["read", "ls", "glob", "grep", "map", "skill", "edit", "write", "bash"]));
+        assert!(notes.is_empty(), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0005 AC147 (review fix 12): a `tools` value that can't be read
+    // as a list or map (an unclosed bracket, a nested collection, a block
+    // scalar, an alias, a value with lines below it, a key given twice)
+    // gives no tools with a warning, never every tool.
+    #[test]
+    fn unreadable_tool_values_fail_closed() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-agents-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".agents/agents")).unwrap();
+        let write = |name: &str, fm: &str| {
+            std::fs::write(ws.join(format!(".agents/agents/{name}.md")), format!("---\n{fm}---\nDo it.\n")).unwrap()
+        };
+        let bad = [
+            ("unclosed", "tools: [Read, Grep\n"),
+            ("unclosed-map", "tools: {write: false\n"),
+            ("nested", "tools: [Read, [Grep]]\n"),
+            ("nested-map", "tools: {write: {x: 1}}\n"),
+            ("map-in-list", "tools: write: false\n"),
+            ("scalar", "tools: |\n  Read\n"),
+            ("alias", "tools: *all\n"),
+            ("value-and-block", "tools: Read\n  - Grep\n"),
+            ("twice", "tools: Read\n\"tools\":\n"),
+            ("map-item", "tools:\n  - {write: false}\n"),
+            ("empty-key", "tools: {: false}\n"),
+        ];
+        for (name, fm) in bad {
+            write(name, &format!("description: {name}\n{fm}"));
+        }
+        let ws = ws.canonicalize().unwrap();
+        let (found, notes) = discover_noting(&ws, true);
+        for (name, _) in bad {
+            let tools = found.iter().find(|a| a.name == name).unwrap().tools.clone();
+            assert_eq!(tools, Some(Vec::new()), "{name}: no tools, never all");
+            assert!(
+                notes.iter().any(|m| m.contains(&format!("`{name}`")) && m.contains("no tools")),
+                "{name}: {notes:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

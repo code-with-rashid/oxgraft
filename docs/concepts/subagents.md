@@ -56,13 +56,16 @@ and the smallest fix. Say "no problems found" if there are none.
   dropped (a writing subagent may use the ones listed). Claude Code's names
   (`Read`, `Grep`, `Edit`, `Bash`, …) work. An empty `tools:` (or `null`)
   means every tool, as in Claude Code; a list in which nothing is a subagent
-  tool gives none. OpenCode's map form (`write: false` lines under `tools:`)
-  turns the tools set to `false` off and keeps the rest; a value other than
-  `true` or `false` turns that tool off, with a warning. Only a top-level
-  `tools:` key counts. A block list may sit at the key's own indent
-  (`tools:` then `- Read` lines), and comment lines inside a block are
-  ignored; a block that mixes `- name` and `name: value` lines, or holds no
-  valid entry, gives the agent no tools, with a warning.
+  tool gives none. OpenCode's map form (`write: false` lines under `tools:`,
+  or a flow map such as `tools: {write: false, bash: false}`) turns the
+  tools set to `false` off and keeps the rest; a value other than `true` or
+  `false` turns that tool off, with a warning. Only a top-level `tools:` key
+  counts, quoted (`"tools":`) or not. A block list may sit at the key's own
+  indent (`tools:` then `- Read` lines), and comment lines inside a block
+  are ignored; a block that mixes `- name` and `name: value` lines, or holds
+  no valid entry, and a value that can't be read as a list or map (an
+  unclosed bracket, a nested list, a `|` block, a key given twice) give the
+  agent no tools, with a warning.
 - A repository's agents load only in [trusted](safety.md#trusted-workspaces)
   workspaces; your home directory's always load.
 - In chat, `/agents` lists what loaded; `oxgraft doctor` says when a repo's

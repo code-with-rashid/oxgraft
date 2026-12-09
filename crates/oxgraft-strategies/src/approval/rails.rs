@@ -153,8 +153,8 @@ pub fn shell_risk_in(command: &str, roots: &[String]) -> Option<&'static str> {
 /// separators, and every [`INVISIBLE`] character (Default_Ignorable_Code_Point
 /// and format characters: bidi controls, zero-width characters, Hangul
 /// fillers, Unicode tags, variation selectors, …). One emoji presentation
-/// selector (U+FE0E/U+FE0F) right after a visible non-ASCII character, and a
-/// zero-width joiner between two [`PICTOGRAPHIC`] characters (emoji
+/// selector (U+FE0E/U+FE0F) right after a visible non-ASCII character, the
+/// U+FE0F of a keycap (`[0-9#*]` U+FE0F U+20E3), and a zero-width joiner between two [`PICTOGRAPHIC`] characters (emoji
 /// sequences), are allowed. The same rule, checked against the same test
 /// vector, refuses memory notes in `oxgraft_core::memory` (SPEC-0005 AC118,
 /// review fixes, iterations 727 and 752).
@@ -171,6 +171,14 @@ fn has_hidden_chars(text: &str) -> bool {
             '\t' | '\n' | '\r' => false,
             c if c.is_control() => true,
             '\u{2028}' | '\u{2029}' => true,
+            // A keycap (`1\u{fe0f}\u{20e3}`): the emoji selector between an
+            // ASCII digit, `#` or `*` and U+20E3 (SPEC-0005 AC118).
+            '\u{fe0f}'
+                if prev.is_some_and(|p| matches!(p, '0'..='9' | '#' | '*'))
+                    && chars.get(i + 1) == Some(&'\u{20e3}') =>
+            {
+                false
+            }
             // One emoji presentation selector, right after a visible character.
             '\u{fe0e}' | '\u{fe0f}' => !prev.is_some_and(visible),
             // A joiner between two pictographs; one presentation selector or
@@ -359,6 +367,14 @@ mod tests {
         ("caf\u{e9} \u{65e5}\u{672c}", false),
         ("a\tb\r\n", false),
         ("plain ascii", false),
+        // SPEC-0005 AC118 (review fix 12): a keycap, and what only looks like one.
+        ("press 1\u{fe0f}\u{20e3} or #\u{fe0f}\u{20e3} or *\u{fe0f}\u{20e3}", false),
+        ("0\u{20e3}", false),
+        ("1\u{fe0f}", true),
+        ("a\u{fe0f}\u{20e3}", true),
+        ("1\u{fe0f}\u{fe0f}\u{20e3}", true),
+        ("1\u{fe0e}\u{20e3}", true),
+        ("\u{fe0f}\u{20e3}", true),
     ];
 
     #[test]

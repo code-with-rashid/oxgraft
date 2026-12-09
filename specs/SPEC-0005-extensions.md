@@ -403,7 +403,11 @@ scripts) without letting a cloned repository run code unasked.
   characters (an approximate table of the emoji blocks), one presentation
   selector or skin tone may come before it. A joiner between letters
   (Cyrillic, Latin) or after a lone skin tone is hidden. No new
-  dependency.
+  dependency. Amended (review fix, iteration 772): a keycap (`1` U+FE0F U+20E3: an
+  ASCII digit, `#` or `*`, then U+FE0F, then U+20E3) is not hidden; U+FE0F
+  is allowed there only when U+20E3 follows. A second selector, U+FE0E in
+  its place, or a keycap after any other character is still hidden. The
+  shared test vector has these cases, and the two copies stay identical.
 - **AC119** (review fix, iteration 728, amends AC117) Only a top-level
   `tools` key of the front matter counts (one under another key, indented,
   is not the agent's list). An empty or null value (`tools:` with nothing
@@ -415,7 +419,8 @@ scripts) without letting a cloned repository run code unasked.
   than `true` or `false` turns that tool off with a warning (fail closed),
   and a name that is no subagent tool is ignored with a warning. How the
   block is read (comments, an unindented list, a block with no valid
-  entry) is amended by AC134.
+  entry) is amended by AC134; quoted keys and flow maps by AC146; values
+  that can't be read by AC147.
 - **AC120** (review fix, iteration 730, amends AC113) A hook command is read
   as `sh` reads it: words split with quotes and escapes (`sh "./my hook.sh"`
   is one file); `$OXGRAFT_WORKSPACE` and `${OXGRAFT_WORKSPACE}` (quoted or
@@ -615,6 +620,7 @@ scripts) without letting a cloned repository run code unasked.
   or lines after `tools: null` give the agent no tools, with a warning
   saying why (fail closed), never every tool. A block holding only
   comments is empty: every subagent tool, as AC119 says for `tools:`.
+  Amended by AC146 and AC147.
 - **AC135** (iteration 758; amends AC75 and SPEC-0002 AC42) In an
   untrusted workspace a stdio MCP server's `PATH` loses an entry inside the
   workspace by the rule of AC126, as a hook's does: the entry as written
@@ -626,3 +632,19 @@ scripts) without letting a cloned repository run code unasked.
   same rule decides which `PATH` entries a language server's or MCP
   server's bare program name is looked up in, and whether the program found
   (or given as an absolute path) is inside the workspace and refused.
+- **AC146** (review fix 12, iteration 771; amends AC119 and AC134) A
+  quoted top-level key (`"tools":` or `'tools':`) is the agent's `tools`
+  key as the bare one is; before, it was not seen and the agent got every
+  subagent tool. OpenCode's flow map (`tools: {write: false, bash: false}`)
+  is read as the block map of AC119 (every tool, those set to `false` off;
+  `{}` turns nothing off). A flow list or map that starts on the lines
+  below `tools:` is read as if it stood on the key's line.
+- **AC147** (review fix 12, iteration 771; amends AC117 and AC134) A
+  `tools` value that can't be read as a comma list, flow list, flow map or
+  block gives the agent no tools, with a warning saying why (fail closed),
+  never every tool: an unclosed `[` or `{`, a nested collection, a
+  `name: value` pair outside a map, a block scalar (`|`, `>`), an anchor,
+  alias or tag, an inline value with lines below it, a block list item
+  that is not a name, and a `tools` key given more than once. Only no
+  `tools` key, an empty or null value, or a value of only comments still
+  means every subagent tool (AC119, AC134).
