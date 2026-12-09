@@ -1505,3 +1505,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`git config --global core.editor vim`, `core.pager less`) stay allowed.
   In a sandboxed session `.git` and home are read-only anyway; this
   covers `sandbox = "none"` and other unconfined runs.
+- **AC272** (GRAFT-0190, review fix C4, iteration 530) A `gh` or `git`
+  alias whose value expands anything when it runs (a `$` or a backquote
+  outside single quotes, not escaped: `git config alias.k "!$(cat f)"`,
+  `gh alias set k "!$(printf 'kil')l -9 -1"`, `git -c alias.k="!$K" k`)
+  is only known when it runs and a rail on any line, like an alias read
+  from stdin (AC265). Single-quoted or escaped parameters
+  (`'!f() { git log $1; }; f'`, `"!f() { git log \$1; }; f"`) are the
+  alias's own and stay judged as AC264 says.

@@ -764,3 +764,10 @@ to git's config files or hooks are a rail; reads, other keys and a plain
 pager or editor stay allowed (SPEC-0006 AC271). It matters outside the OS
 sandbox, which keeps `.git` and home read-only. Test:
 `persistent_git_program_settings_are_rails`.
+
+Review fix (iteration 530, review 522 C4): an alias body built by a
+substitution was walked as its unexpanded text, so `git config alias.k
+"!$(cat f)"` and `gh alias set k "!$(printf 'kil')l -9 -1"` were allowed.
+An alias value with an expansion or substitution outside single quotes is
+now a rail on any line (SPEC-0006 AC272). Test:
+`alias_bodies_from_expansions_are_rails`.

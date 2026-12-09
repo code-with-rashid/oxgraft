@@ -1255,7 +1255,8 @@ fn writes_git_config(part: &str) -> bool {
 /// alias.NAME='!cmd'` (git's with `"$@"` appended, as git runs them:
 /// review fix S1, iteration 522); `None` for a `gh` alias read from stdin
 /// (`gh alias set NAME -`) or a file (`gh alias import`, review fix S2,
-/// iteration 523). An alias of other `gh`/`git` words (`gh alias
+/// iteration 523), or a value that expands anything (review fix C4,
+/// iteration 530). An alias of other `gh`/`git` words (`gh alias
 /// set co "pr checkout"`) runs no shell (review fix 521).
 fn alias_scripts(part: &str) -> Vec<Option<String>> {
     // A word's text: its outer quotes removed, or all quotes when it mixes
@@ -1281,18 +1282,24 @@ fn alias_scripts(part: &str) -> Vec<Option<String>> {
             // iteration 523).
             let (mut forced, mut ended) = (false, false);
             let mut operands = Vec::new();
-            for w in &words[k + 3..] {
-                let w = text(w);
+            for raw in &words[k + 3..] {
+                let w = text(raw);
                 match w.as_str() {
-                    _ if ended => operands.push(w),
+                    _ if ended => operands.push((w, *raw)),
                     "--" => ended = true,
-                    "-" => operands.push(w),
+                    "-" => operands.push((w, *raw)),
                     _ if w == "-s" || w.starts_with("--shell") => forced = true,
                     _ if w.starts_with('-') => {}
-                    _ => operands.push(w),
+                    _ => operands.push((w, *raw)),
                 }
             }
-            match operands.get(1).map(String::as_str) {
+            // A body from an expansion or substitution (`"!$(cat f)"`) is
+            // only known when it runs (review fix C4, iteration 530).
+            if operands.get(1).is_some_and(|(_, raw)| expands(raw)) {
+                out.push(None);
+                return out;
+            }
+            match operands.get(1).map(|(w, _)| w.as_str()) {
                 Some("-") => out.push(None),
                 Some(body) if forced => out.push(Some(body.to_string())),
                 Some(body) => out.extend(shell(body).map(Some)),
@@ -1306,14 +1313,19 @@ fn alias_scripts(part: &str) -> Vec<Option<String>> {
             let mut config = false;
             for (j, w) in words.iter().enumerate().skip(k + 1) {
                 // `git -c alias.k='!…'`, `-calias.k=…`.
-                let setting = match w.strip_prefix("-c") {
-                    Some("") => words.get(j + 1).map(|w| text(w)),
-                    Some(attached) => Some(text(attached)),
-                    None => None,
+                let (setting, raw) = match w.strip_prefix("-c") {
+                    Some("") => (words.get(j + 1).map(|w| text(w)), words.get(j + 1).copied().unwrap_or_default()),
+                    Some(attached) => (Some(text(attached)), attached),
+                    None => (None, ""),
                 };
                 if let Some((key, value)) = setting.as_deref().and_then(|s| s.split_once('='))
                     && key.to_ascii_lowercase().starts_with("alias.")
                 {
+                    // An expanded or substituted value (review fix C4,
+                    // iteration 530).
+                    if expands(raw) {
+                        out.push(None);
+                    }
                     out.extend(shell(&text(value)).map(appended));
                 }
                 // `git config [--global] alias.k '!…'`.
@@ -1321,6 +1333,9 @@ fn alias_scripts(part: &str) -> Vec<Option<String>> {
                     && text(w).to_ascii_lowercase().starts_with("alias.")
                     && let Some(value) = words.get(j + 1)
                 {
+                    if expands(value) {
+                        out.push(None);
+                    }
                     out.extend(shell(&text(value)).map(appended));
                 }
                 config = config || unquoted(w) == "config";
@@ -1329,6 +1344,27 @@ fn alias_scripts(part: &str) -> Vec<Option<String>> {
         _ => {}
     }
     out
+}
+
+/// Whether the word `raw` (as written) expands anything when it runs: a `$`
+/// or a backquote outside single quotes, not escaped (review fix C4,
+/// iteration 530).
+fn expands(raw: &str) -> bool {
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    for c in raw.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && !single {
+            escaped = true;
+        } else if c == '\'' && !double {
+            single = !single;
+        } else if c == '"' && !single {
+            double = !double;
+        } else if matches!(c, '$' | '`') && !single {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `word` is written plainly: letters, digits and `._-/+[`, so no
@@ -6711,6 +6747,30 @@ mod tests {
             "cat .git/config",
             "echo x >> .git/info/exclude",
             "git config --list --show-origin",
+        ]);
+    }
+
+    // Review fix C4 (iteration 530), SPEC-0006 AC272: an alias value made by
+    // an expansion or a substitution is only known when it runs: a rail on
+    // any line.
+    #[test]
+    fn alias_bodies_from_expansions_are_rails() {
+        assert_eq!(in_ws("git config alias.k \"!$(cat f)\""), Some(ALIAS));
+        assert_rails(&[
+            "gh alias set k \"!$(printf 'kil')l -9 -1\"",
+            "gh alias set k \"$BODY\"",
+            "gh alias set --shell k \"`cat f`\"",
+            "git -c alias.k=\"!$K\" k",
+            "B='!kill -9 -1'; git config alias.k \"$B\"",
+            "git config alias.co \"checkout $BRANCH\"",
+        ]);
+        assert!(expands("\"!$(x)\"") && expands("$B") && expands("a`b`"));
+        assert!(!expands("'!kill \"$@\"'") && !expands("\"\\$1\"") && !expands("plain"));
+        assert_not_rails(&[
+            "git config alias.k '!f() { git log $1; }; f'",
+            "git config alias.k \"!f() { git log \\$1; }; f\"",
+            "gh alias set igrep --shell 'gh issue list --label=\"$1\" | grep \"$2\"'",
+            "git config alias.st status",
         ]);
     }
 }
