@@ -464,7 +464,7 @@ mod tests {
         let f = crate::testing::Fixture::new("spill-grep");
         let body: String = (0..500).map(|i| format!("needle {i}\n")).collect();
         f.file("big.txt", &body);
-        let out = f.run(&crate::search::Grep, serde_json::json!({"pattern": "needle"}));
+        let out = f.run(&crate::search::Grep::default(), serde_json::json!({"pattern": "needle"}));
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("characters truncated"), "{}", out.content);
         assert!(out.content.contains("read it with `read` (offset/limit) or search it with `grep`"));
@@ -475,7 +475,7 @@ mod tests {
         assert!(full.contains("needle 250") && full.contains("needle 499"), "the middle survives on disk");
         assert!(!out.content.contains("needle 250\n"), "the preview drops the middle");
         // Small results are returned as before.
-        let small = f.run(&crate::search::Grep, serde_json::json!({"pattern": "needle 49$"}));
+        let small = f.run(&crate::search::Grep::default(), serde_json::json!({"pattern": "needle 49$"}));
         assert!(!small.content.contains("saved to"), "{}", small.content);
     }
 

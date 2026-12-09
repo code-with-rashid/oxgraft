@@ -11,6 +11,7 @@ mod repomap;
 mod sandbox;
 pub mod sandbox_net;
 mod search;
+mod symbols;
 pub mod util;
 mod web;
 
@@ -40,13 +41,23 @@ pub fn builtin() -> Vec<Box<dyn Tool>> {
         Box::new(Edit),
         Box::new(Ls),
         Box::new(Glob),
-        Box::new(Grep),
+        Box::new(Grep::default()),
         Box::new(RepoMap),
         Box::new(Bash),
         Box::new(background::BashOutput),
         Box::new(Todo),
         Box::new(WebFetch),
     ]
+}
+
+/// Turn on `grep_symbols` (GRAFT-0189, trial): the `grep` tool in `tools`
+/// names the definition enclosing its hits. Other tools are left alone.
+pub fn use_grep_symbols(tools: &mut [Box<dyn Tool>], edit_format: &dyn oxgraft_seams::EditFormat) {
+    for slot in tools.iter_mut() {
+        if slot.spec(edit_format).name == "grep" {
+            *slot = Box::new(Grep { symbols: true });
+        }
+    }
 }
 
 /// Built-in tools plus the `skill` tool when skills are installed, and the

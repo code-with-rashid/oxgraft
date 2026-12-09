@@ -2,7 +2,7 @@
 id: GRAFT-0189
 title: Grep hits name their enclosing symbol and fold lines the model already has
 kind: adopt
-status: proposed
+status: trial
 seam: tools
 donor: jcode
 donor_version: "v1.5.0"
@@ -61,12 +61,42 @@ or if any task fails because a folded line was out of view.
 
 ## Implementation
 
-Not implemented. Part 1 is tool-local (`oxgraft-tools/src/search.rs` plus the
-repo map's outline). Part 2 needs the tool to know which ranges the session
-showed: `ToolContext` carries no such data today, so it needs a seam change
-(an optional read-range ledger in the context) and an ADR, or core rewrites
-`grep` results after the tool returns. Both parts behind a strategy flag, off
-in `baseline`.
+Iteration 380. **Part 1 (enclosing symbol) is done** as the opt-in config
+`grep_symbols` (trial, default false; no built-in profile turns it on, and
+`baseline` behaves as before). It is a config key rather than a profile
+strategy because it changes only one tool's output, like `read_images` and
+`report_changed_files`; it is opt-in because it changes the tool text every
+model sees, and defaults change only with evidence.
+
+- `crates/oxgraft-tools/src/symbols.rs`: `enclosing(ext, lines, hit)` scans
+  upward at most 1,000 lines for the nearest line indented less than every
+  non-blank, non-comment line between it and the hit that matches a
+  definition pattern for Rust, Python, JS/TS, Go, C-family (C/C++, Java,
+  Kotlin, C#, Swift, Scala, Dart, Objective-C), Ruby or PHP. A line opening
+  with a bracket (`) -> u32 {`, `} else {`, a lone `{`) keeps its depth open,
+  so rustfmt-style signatures and Allman braces work. Statement keywords
+  (`else if (`, `return foo(`) are never definitions. Labels are at most 80
+  characters. A regex heuristic, not a parser: no tree-sitter dependency
+  exists in the workspace and none was added. The repo map's patterns
+  (GRAFT-0053) were not reused: they skip nested Python defs and JS methods,
+  and changing them would change `map` output.
+- `crates/oxgraft-tools/src/search.rs`: `Grep { symbols }`; with it on, a line
+  `@@ in fn parse_header` goes before a run of hits whose enclosing definition
+  differs from the previous hit's in the same file (`@@ (top level)` when a
+  later hit has none). Existing lines are byte-identical, so the format stays
+  parseable (strip `@@ ` lines to get the plain output); headers count toward
+  the 500-line cap. The tool description mentions them only when on.
+- `oxgraft_tools::use_grep_symbols` swaps the tool in; the CLI calls it when
+  `grep_symbols` is set, and `oxgraft config` shows it.
+- SPEC-0002 AC83; tests `symbols::tests::*`,
+  `grep_names_the_enclosing_definition_when_on`, e2e
+  `grep_symbols_config_names_the_enclosing_definition`.
+
+**Part 2 (folding already-seen lines) is not implemented; it awaits
+[ADR 0018](../../docs/adr/0018-tools-see-what-the-model-was-shown.md)**
+(proposed): a read-only `SeenLines` ledger in `ToolContext`, kept by core
+(which alone knows about compaction, pruning and file stamps), behind its own
+opt-in `grep_fold_seen`.
 
 ## Evaluation
 

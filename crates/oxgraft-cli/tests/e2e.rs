@@ -2380,6 +2380,38 @@ fn report_changed_files_config_names_changed_reads() {
     );
 }
 
+// SPEC-0002 AC83 (GRAFT-0189): `grep_symbols = true` is read from config,
+// shown by `oxgraft config` (off by default), and reaches the `grep` tool.
+#[test]
+fn grep_symbols_config_names_the_enclosing_definition() {
+    let ws = Ws::new("grep-symbols");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join("lib.rs"), "fn parse_header() {\n    let needle = 1;\n}\n").unwrap();
+    let shown = |out: &Output, value: &str| {
+        String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with("grep_symbols ") && l.ends_with(value))
+    };
+    let run = || {
+        let model = ws.script(json!([
+            {"tool_calls": [{"name": "grep", "input": {"pattern": "needle", "path": "lib.rs"}}]},
+            {"text": "done"}
+        ]));
+        let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "find it"]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        events(&out)
+            .into_iter()
+            .find_map(|e| match e {
+                Event::ToolResult { output, .. } => Some(output),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(shown(&ws.oxgraft(&["config"]), "false"), "off by default");
+    assert_eq!(run(), "lib.rs:2:     let needle = 1;");
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "grep_symbols = true\n").unwrap();
+    assert!(shown(&ws.oxgraft(&["config"]), "true"));
+    assert_eq!(run(), "@@ in fn parse_header\nlib.rs:2:     let needle = 1;");
+}
+
 // SPEC-0003 AC28 (GRAFT-0173): `parallel_reads = true` is read from config,
 // shown by `oxgraft config`, and a reply with several reads gets every result
 // in call order.

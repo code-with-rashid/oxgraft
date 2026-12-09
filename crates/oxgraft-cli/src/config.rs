@@ -65,6 +65,9 @@ pub struct FileConfig {
     /// Name the read files a `bash` command or `post_tool` hook changed on
     /// disk in its tool result (GRAFT-0185, trial; default false).
     pub report_changed_files: Option<bool>,
+    /// Have `grep` name the definition enclosing its hits in source files
+    /// (`@@ in fn parse_header`; GRAFT-0189, trial; default false).
+    pub grep_symbols: Option<bool>,
     /// Archive compacted history and offer the `recall` tool (GRAFT-0169,
     /// trial; default false).
     pub recall: Option<bool>,
@@ -163,6 +166,8 @@ pub struct Config {
     pub verify_prompt: bool,
     pub parallel_reads: bool,
     pub report_changed_files: bool,
+    /// GRAFT-0189: `grep` names the definition enclosing its hits.
+    pub grep_symbols: bool,
     pub recall: bool,
     /// GRAFT-0170: the `remember` tool and saved notes.
     pub memory: bool,
@@ -259,6 +264,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         verify_prompt: false,
         parallel_reads: false,
         report_changed_files: false,
+        grep_symbols: false,
         recall: false,
         memory: false,
         memory_global: false,
@@ -605,6 +611,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.report_changed_files {
             cfg.report_changed_files = v;
+            used = true;
+        }
+        if let Some(v) = layer.grep_symbols {
+            cfg.grep_symbols = v;
             used = true;
         }
         if let Some(v) = layer.recall {

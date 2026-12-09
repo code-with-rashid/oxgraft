@@ -234,3 +234,15 @@ tools beat many overlapping ones) that is safe by default.
 - **AC82** A server that fails to start or to answer `initialize` (AC73) is not
   started again by later edits in the session; a successful `diagnostics` call
   for it clears that.
+- **AC83** With `grep_symbols = true` (GRAFT-0189, trial; default false),
+  `grep` puts a line `@@ in <definition>` before a hit in a Rust, Python, JS/TS, Go, C-family (C/C++, Java, Kotlin,
+  C#, Swift, Scala, Dart, Objective-C), Ruby or PHP file whose enclosing
+  definition differs from the previous hit's in that file, and `@@ (top
+  level)` when a later hit has none. The definition is the nearest line above
+  the hit, within 1,000 lines, that is indented less than every non-blank,
+  non-comment line between them and looks like a definition (`fn`, `impl`,
+  `class`, `def`, `func`, a typed method, …); labels are at most 80
+  characters. Every other line of the result is unchanged, so deleting the
+  `@@ ` lines gives the plain output; the header lines count toward the
+  500-line cap. Other file types get none. The tool description mentions the
+  headers only when the setting is on. `oxgraft config` shows `grep_symbols`.

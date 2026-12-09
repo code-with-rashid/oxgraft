@@ -1030,6 +1030,10 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     if toolkit.edit_format.info().id == oxgraft_strategies::edit::hashline::ID {
         oxgraft_strategies::edit::hashline::wrap_tools(&mut tools);
     }
+    // GRAFT-0189 (trial): `grep` names the definition enclosing its hits.
+    if cfg.grep_symbols {
+        oxgraft_tools::use_grep_symbols(&mut tools, toolkit.edit_format.as_ref());
+    }
     // Custom shell tools (GRAFT-0166) go before MCP tools so their names win. A
     // tool the rules deny by name (`--deny-tool deploy`) is not offered at all:
     // its calls are judged as `bash`, so a name rule could not stop them later.
@@ -1519,6 +1523,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "verify_prompt", cfg.verify_prompt),
         format!("{:<20} {}", "parallel_reads", cfg.parallel_reads),
         format!("{:<20} {}", "report_changed_files", cfg.report_changed_files),
+        format!("{:<20} {}", "grep_symbols", cfg.grep_symbols),
         format!("{:<20} {}", "writing_subagents", cfg.writing_subagents),
         format!("{:<20} {}", "sandbox_expansion", cfg.sandbox_expansion),
         format!(

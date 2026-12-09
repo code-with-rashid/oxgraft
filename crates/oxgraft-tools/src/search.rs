@@ -141,16 +141,29 @@ impl Tool for Glob {
 
 // ------------------------------------------------------------------- grep
 
+/// `grep`. With `symbols` (config `grep_symbols`, GRAFT-0189, trial; off by
+/// default) a line `@@ in <definition>` goes before each run of hits in a
+/// source file whose enclosing definition differs from the previous hit's.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Grep;
+pub struct Grep {
+    pub symbols: bool,
+}
 
 impl Tool for Grep {
     fn spec(&self, _: &dyn EditFormat) -> ToolSpec {
+        let mut description = "Search file contents with a regular expression (Rust regex syntax). Respects \
+            .gitignore. Returns `path:line: text`. Use `glob` to limit files (e.g. `*.py`)."
+            .to_string();
+        if self.symbols {
+            description.push_str(
+                " In source files a line `@@ in <definition>` (e.g. `@@ in fn parse_header`) before hits names \
+                 the function, class or impl enclosing them; `@@ (top level)` when a later hit has none. \
+                 Best effort: read the file when it matters.",
+            );
+        }
         ToolSpec {
             name: "grep".into(),
-            description: "Search file contents with a regular expression (Rust regex syntax). Respects \
-                .gitignore. Returns `path:line: text`. Use `glob` to limit files (e.g. `*.py`)."
-                .into(),
+            description,
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -202,6 +215,10 @@ impl Tool for Grep {
             let text = String::from_utf8_lossy(&bytes);
             let shown = display(ctx.workspace, entry.path());
             let lines: Vec<&str> = text.lines().collect();
+            // GRAFT-0189: the enclosing definition last announced in this file.
+            let ext = entry.path().extension().and_then(|e| e.to_str()).unwrap_or("");
+            let symbols = self.symbols && crate::symbols::supported(ext);
+            let mut announced: Option<String> = None;
             // With context (GRAFT-0061, like `grep -C`): `path:N:` marks a match,
             // `path-N-` a context line; `--` separates groups.
             let mut last_shown: Option<usize> = None;
@@ -217,6 +234,17 @@ impl Tool for Grep {
                 let to = (i + context).min(lines.len().saturating_sub(1));
                 if context > 0 && last_shown.is_some_and(|l| from > l + 1) {
                     matches.push("--".to_string());
+                }
+                if symbols {
+                    let symbol = crate::symbols::enclosing(ext, &lines, i);
+                    if symbol != announced {
+                        if let Some(label) = &symbol {
+                            matches.push(format!("@@ in {label}"));
+                        } else {
+                            matches.push("@@ (top level)".to_string());
+                        }
+                        announced = symbol;
+                    }
                 }
                 for (j, l) in lines.iter().enumerate().take(to + 1).skip(from) {
                     if last_shown.is_some_and(|shown_to| j <= shown_to) {
@@ -286,9 +314,9 @@ mod tests {
         assert_eq!(sorted(f.run(&Glob, json!({"pattern": "./src/**/*.rs"}))), vec!["src/a.rs", "src/deep/b.rs"]);
         assert_eq!(sorted(f.run(&Glob, json!({"pattern": "src/**/*.rs"}))), vec!["src/a.rs", "src/deep/b.rs"]);
         assert_eq!(sorted(f.run(&Glob, json!({"pattern": "./src/*.rs", "path": "."}))), vec!["src/a.rs"]);
-        let out = f.run(&Grep, json!({"pattern": "needle", "glob": "./*.rs"}));
+        let out = f.run(&Grep::default(), json!({"pattern": "needle", "glob": "./*.rs"}));
         assert_eq!(out.content, "top.rs:1: fn needle() {}");
-        let out = f.run(&Grep, json!({"pattern": "needle", "glob": "./src/deep/*.rs"}));
+        let out = f.run(&Grep::default(), json!({"pattern": "needle", "glob": "./src/deep/*.rs"}));
         assert_eq!(out.content, "src/deep/b.rs:1: fn needle() {}");
         // The walk starts at the literal prefix: an unreadable sibling is never visited.
         assert_eq!(
@@ -301,7 +329,7 @@ mod tests {
         for p in ["../*.rs", "./../x/*.rs", "src/../../*.rs"] {
             let out = f.run(&Glob, json!({"pattern": p}));
             assert!(out.is_error && out.content.contains("can't contain `..`"), "{p}: {}", out.content);
-            assert!(f.run(&Grep, json!({"pattern": "x", "glob": p})).is_error, "{p}");
+            assert!(f.run(&Grep::default(), json!({"pattern": "x", "glob": p})).is_error, "{p}");
         }
         assert!(f.run(&Glob, json!({"pattern": "./"})).is_error);
     }
@@ -323,12 +351,12 @@ mod tests {
         let f = Fixture::new("grep");
         f.file("a.py", "def main():\n    return 1\n");
         f.file("b.rs", "fn main() {}\n");
-        let out = f.run(&Grep, json!({"pattern": "main"}));
+        let out = f.run(&Grep::default(), json!({"pattern": "main"}));
         assert!(out.content.contains("a.py:1: def main():"));
         assert!(out.content.contains("b.rs:1: fn main() {}"));
-        let out = f.run(&Grep, json!({"pattern": "main", "glob": "*.rs"}));
+        let out = f.run(&Grep::default(), json!({"pattern": "main", "glob": "*.rs"}));
         assert!(!out.content.contains("a.py"));
-        assert!(f.run(&Grep, json!({"pattern": "("})).is_error);
+        assert!(f.run(&Grep::default(), json!({"pattern": "("})).is_error);
     }
 
     // SPEC-0002 AC14 (GRAFT-0061)
@@ -336,16 +364,49 @@ mod tests {
     fn grep_shows_context_lines() {
         let f = Fixture::new("grepctx");
         f.file("a.txt", "one\ntwo\nTARGET three\nfour\nfive\nsix\nseven\nTARGET eight\nTARGET nine\nten\n");
-        let out = f.run(&Grep, json!({"pattern": "TARGET", "context": 1}));
+        let out = f.run(&Grep::default(), json!({"pattern": "TARGET", "context": 1}));
         let expect = "a.txt-2- two\na.txt:3: TARGET three\na.txt-4- four\n--\na.txt-7- seven\na.txt:8: TARGET eight\na.txt:9: TARGET nine\na.txt-10- ten";
         assert_eq!(out.content, expect);
         // Matches inside each other's windows all show (review finding).
         f.file("b.txt", "a\nb\nHIT 3\nHIT 4\nc\nd\ne\n");
-        let out = f.run(&Grep, json!({"pattern": "HIT", "context": 2, "path": "b.txt"}));
+        let out = f.run(&Grep::default(), json!({"pattern": "HIT", "context": 2, "path": "b.txt"}));
         assert!(out.content.contains(":3: HIT 3") && out.content.contains(":4: HIT 4"), "{}", out.content);
         assert!(out.content.contains("-6- d") && !out.content.contains("-7-"), "{}", out.content);
-        let plain = f.run(&Grep, json!({"pattern": "TARGET"}));
+        let plain = f.run(&Grep::default(), json!({"pattern": "TARGET"}));
         assert_eq!(plain.content.lines().count(), 3);
+    }
+
+    // SPEC-0002 AC83 (GRAFT-0189): with `symbols`, a `@@ in <definition>` line goes
+    // before each run of hits whose enclosing definition changes; every hit and
+    // context line is byte-identical to the plain output; off by default.
+    #[test]
+    fn grep_names_the_enclosing_definition_when_on() {
+        let f = Fixture::new("grepsym");
+        f.file(
+            "src/lib.rs",
+            "use x::HIT;\nimpl Parser {\n    fn parse_header(&self) {\n        HIT one;\n        HIT two;\n    }\n    fn body(&self) {\n        HIT three;\n    }\n}\nconst HIT_TOP: u8 = 0;\n",
+        );
+        f.file("notes.txt", "fn not_code() {\n    HIT\n}\n");
+        let on = Grep { symbols: true };
+        let out = f.run(&on, json!({"pattern": "HIT", "path": "src"}));
+        assert_eq!(
+            out.content,
+            "src/lib.rs:1: use x::HIT;\n@@ in fn parse_header\nsrc/lib.rs:4:         HIT one;\nsrc/lib.rs:5:         HIT two;\n\
+             @@ in fn body\nsrc/lib.rs:8:         HIT three;\n@@ (top level)\nsrc/lib.rs:11: const HIT_TOP: u8 = 0;"
+        );
+        // Removing the `@@` lines gives exactly the plain output, with context too.
+        for input in [json!({"pattern": "HIT"}), json!({"pattern": "HIT", "context": 1})] {
+            let plain = f.run(&Grep::default(), input.clone()).content;
+            let with = f.run(&on, input).content;
+            assert!(!plain.contains("@@"), "off by default: {plain}");
+            let stripped: Vec<&str> = with.lines().filter(|l| !l.starts_with("@@ ")).collect();
+            assert_eq!(stripped.join("\n"), plain);
+        }
+        // Unsupported file types get no header.
+        let out = f.run(&on, json!({"pattern": "HIT", "path": "notes.txt"}));
+        assert_eq!(out.content, "notes.txt:2:     HIT");
+        assert!(on.spec(&oxgraft_strategies::edit::SearchReplace).description.contains("@@ in"));
+        assert!(!Grep::default().spec(&oxgraft_strategies::edit::SearchReplace).description.contains("@@"));
     }
 
     // SPEC-0002 AC2: search never follows symlinks out of the workspace.
@@ -359,7 +420,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret.txt"), f.dir.join("link.txt")).unwrap();
         std::os::unix::fs::symlink(&outside, f.dir.join("linkdir")).unwrap();
         f.file("inside.txt", "needle inside");
-        let out = f.run(&Grep, json!({"pattern": "needle"}));
+        let out = f.run(&Grep::default(), json!({"pattern": "needle"}));
         assert!(out.content.contains("inside.txt"), "{}", out.content);
         assert!(!out.content.contains("outside"), "{}", out.content);
         let out = f.run(&Glob, json!({"pattern": "*.txt"}));
