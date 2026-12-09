@@ -146,6 +146,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-508 findings (508–512; M2 left: `xargs -I{} {}` / `$_` after a glob, pre-existing)
 - [x] Review 508–512 (report review-513: 0 serious, 2 correctness, 4 minor; plus an older fail-open: the kill rail past 5 levels of `$(…)`)
 - [x] Fix review-513 findings (513–518; M4 left, parity with old behaviour; Seatbelt fix 518 untested on macOS)
+- [ ] (519–524) Close the pre-existing rails gaps the reviews noted: `xargs -I{} {}` running a found program, `$_`/`!$` after a glob that may name a signaller, `gh alias set x "!cmd"` shell aliases (coarse rules)
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
   - [x] (491) GRAFT-0203 bind small MCP catalogs eagerly when schemas are deferred
