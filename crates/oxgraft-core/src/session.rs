@@ -76,6 +76,8 @@ pub struct Session {
     /// With `defer_mcp_tools`: whether this session sends its (small) MCP
     /// catalog whole instead of behind `tool_search` (GRAFT-0203), decided at
     /// its first request with MCP tools and kept, so the tool list is stable.
+    /// `true` turns `false` once if the catalog outgrows the limits; `false`
+    /// is final (review fix C6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_tools_eager: Option<bool>,
     /// Ids of tool calls the user approved at a prompt (yes or always), so

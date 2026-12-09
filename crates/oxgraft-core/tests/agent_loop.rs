@@ -2318,6 +2318,17 @@ fn deferred_mcp_tools_are_found_with_tool_search() {
 /// Top-level requests' tool names for one run on `session`, with
 /// `defer_mcp_tools` on and `mcp` small MCP tools named `mcp__s__t<i>`.
 fn tools_sent(ws: &Ws, session: &mut Session, mcp: usize, eager_bytes: Option<u64>) -> Vec<Vec<String>> {
+    tools_sent_scripted(ws, session, mcp, eager_bytes, json!([{"text": "done"}])).0
+}
+
+/// [`tools_sent`] with the model's `turns`, also returning the events.
+fn tools_sent_scripted(
+    ws: &Ws,
+    session: &mut Session,
+    mcp: usize,
+    eager_bytes: Option<u64>,
+    turns: serde_json::Value,
+) -> (Vec<Vec<String>>, Vec<Event>) {
     struct Small(usize);
     impl oxgraft_seams::Tool for Small {
         fn spec(&self, _: &dyn oxgraft_seams::EditFormat) -> oxgraft_seams::ToolSpec {
@@ -2334,7 +2345,7 @@ fn tools_sent(ws: &Ws, session: &mut Session, mcp: usize, eager_bytes: Option<u6
             oxgraft_seams::ToolOutput::ok(format!("ran t{}", self.0))
         }
     }
-    let script: Script = serde_json::from_value(json!({"turns": [{"text": "done"}]})).unwrap();
+    let script: Script = serde_json::from_value(json!({ "turns": turns })).unwrap();
     let provider = Recording { inner: Mock::new(script), seen: Default::default() };
     let toolkit = toolkit("allow_all");
     let approver = Fixed(Answer::Yes);
@@ -2349,8 +2360,10 @@ fn tools_sent(ws: &Ws, session: &mut Session, mcp: usize, eager_bytes: Option<u6
     }
     let mut agent = Agent::new(&toolkit, &provider, tools, &approver, config);
     agent.sleep = |_| {};
-    agent.run(session, "use the tool", &mut |_| {});
-    provider.seen.lock().unwrap().iter().map(|(_, names, _)| names.clone()).collect()
+    let mut events = Vec::new();
+    agent.run(session, "use the tool", &mut |e| events.push(e.clone()));
+    let seen = provider.seen.lock().unwrap().iter().map(|(_, names, _)| names.clone()).collect();
+    (seen, events)
 }
 
 // SPEC-0005 AC62, AC63 (GRAFT-0203, after Deep Agents' Talon): with
@@ -2377,17 +2390,20 @@ fn small_mcp_catalogs_are_sent_eagerly() {
     assert!(seen[0].iter().any(|n| n == "tool_search") && !seen[0].iter().any(|n| n.starts_with("mcp__")));
 }
 
-// SPEC-0005 AC64, AC65 (GRAFT-0203): the choice is made once per session, so
-// the tool list doesn't flip when the catalog changes (servers reconnecting,
-// a resume, a fork); `defer_mcp_tools_eager_bytes = 0` always defers.
+// SPEC-0005 AC64, AC65 (GRAFT-0203): the choice is saved with the session, so
+// the tool list doesn't flip while the catalog still fits (servers
+// reconnecting or dropping, a resume, a fork); `defer_mcp_tools_eager_bytes =
+// 0` always defers.
 #[test]
 fn the_eager_choice_is_kept_for_the_session() {
     let ws = Ws::new("eager-mcp-kept");
     let mut session = Session::new("mock", "test", &ws.0);
     tools_sent(&ws, &mut session, 2, None);
-    let seen = tools_sent(&ws, &mut session, oxgraft_core::deferred::EAGER_MAX_TOOLS + 5, None);
+    let seen = tools_sent(&ws, &mut session, oxgraft_core::deferred::EAGER_MAX_TOOLS, None);
     assert_eq!(session.mcp_tools_eager, Some(true));
     assert!(seen.iter().all(|names| !names.iter().any(|n| n == "tool_search")), "{seen:?}");
+    tools_sent(&ws, &mut session, 0, None);
+    assert_eq!(session.mcp_tools_eager, Some(true), "servers dropping don't undo it");
     assert_eq!(session.fork(None).unwrap().mcp_tools_eager, Some(true), "a fork sends the same list");
 
     let mut session = Session::new("mock", "test", &ws.0);
@@ -2400,6 +2416,70 @@ fn the_eager_choice_is_kept_for_the_session() {
     let mut session = Session::new("mock", "test", &ws.0);
     tools_sent(&ws, &mut session, 0, None);
     assert_eq!(session.mcp_tools_eager, None);
+}
+
+// SPEC-0005 AC67, AC68 (GRAFT-0203 review fix C6): an eager session whose
+// catalog outgrows the limits (an 80-tool server added before a resume or a
+// fork) switches to deferring once, records it, and never turns eager again.
+#[test]
+fn an_eager_session_defers_once_its_catalog_grows() {
+    let ws = Ws::new("eager-mcp-grows");
+    let mut session = Session::new("mock", "test", &ws.0);
+    tools_sent(&ws, &mut session, 3, None);
+    assert_eq!(session.mcp_tools_eager, Some(true));
+    let fork = session.fork(None).unwrap();
+    let saved = serde_json::to_string(&session).unwrap();
+    let mut resumed: Session = serde_json::from_str(&saved).unwrap();
+    let seen = tools_sent(&ws, &mut resumed, 80, None);
+    assert_eq!(resumed.mcp_tools_eager, Some(false), "recorded in the session");
+    assert!(seen[0].iter().any(|n| n == "tool_search") && !seen[0].iter().any(|n| n == "mcp__s__t50"), "{seen:?}");
+    let seen = tools_sent(&ws, &mut resumed, 3, None);
+    assert_eq!(resumed.mcp_tools_eager, Some(false), "never eager again");
+    assert!(seen[0].iter().any(|n| n == "tool_search"), "{seen:?}");
+    let mut fork = fork;
+    tools_sent(&ws, &mut fork, 80, None);
+    assert_eq!(fork.mcp_tools_eager, Some(false), "a fork is re-checked too");
+    // Too many bytes counts as outgrowing too.
+    let mut session = Session::new("mock", "test", &ws.0);
+    tools_sent(&ws, &mut session, 3, None);
+    tools_sent(&ws, &mut session, 3, Some(64));
+    assert_eq!(session.mcp_tools_eager, Some(false));
+}
+
+// SPEC-0005 AC69, AC70 (GRAFT-0203 review fix C7): a session saved before
+// `mcp_tools_eager` existed whose history called `tool_search` decides to
+// defer on resume, so `tool_search` stays listed and runs; in an eager
+// session a stray `tool_search` call gets a clear error, not "unknown tool".
+#[test]
+fn sessions_that_searched_keep_tool_search() {
+    let ws = Ws::new("eager-mcp-old");
+    let search = json!([{"tool_calls": [{"name": "tool_search", "input": {"query": "t1"}}]}, {"text": "done"}]);
+    let mut session = Session::new("mock", "test", &ws.0);
+    tools_sent_scripted(&ws, &mut session, 2, Some(0), search.clone());
+    assert_eq!(session.mcp_tools_eager, Some(false));
+    let mut old = serde_json::to_value(&session).unwrap();
+    old.as_object_mut().unwrap().remove("mcp_tools_eager");
+    let mut old: Session = serde_json::from_value(old).unwrap();
+    assert_eq!(old.mcp_tools_eager, None, "saved before the field");
+    let (seen, events) = tools_sent_scripted(&ws, &mut old, 2, None, search.clone());
+    assert_eq!(old.mcp_tools_eager, Some(false));
+    assert!(seen[0].iter().any(|n| n == "tool_search"), "{seen:?}");
+    let results = tool_results(&events);
+    assert!(results[0].0 && results[0].1.contains("mcp__s__t1"), "{results:?}");
+
+    let mut eager = Session::new("mock", "test", &ws.0);
+    let (seen, events) = tools_sent_scripted(&ws, &mut eager, 2, None, search);
+    assert_eq!(eager.mcp_tools_eager, Some(true));
+    assert!(!seen[0].iter().any(|n| n == "tool_search"), "{seen:?}");
+    // The call is re-asked (GRAFT-0044) with a message that says why.
+    let warning = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Warning { message } if message.contains("malformed tool call") => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(warning.contains("already listed") && !warning.contains("unknown tool"), "{warning}");
 }
 
 // SPEC-0005 AC66 (GRAFT-0203): with `defer_mcp_tools` off (the default),

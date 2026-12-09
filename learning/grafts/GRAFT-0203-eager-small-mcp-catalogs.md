@@ -107,3 +107,22 @@ Commands used, so anyone can rerun it.
 ## Decision
 
 Pending.
+
+## Review fix (iterations 486-487)
+
+- C6 (iteration 486, SPEC-0005 AC67, AC68): the eager choice was sticky even
+  when the catalog grew (a 3-tool session resumed with an 80-tool server sent
+  all 80 schemas on every request). `Agent::deferring` now re-checks an eager
+  session's current catalog at each top-level request and switches to
+  deferring once, saved in `Session::mcp_tools_eager`; deferring stays final,
+  and a shrinking catalog keeps it eager, so the cache prefix changes at most
+  once. `deferred::eager` answers a catalog over the count cap without
+  serializing it. Test: `an_eager_session_defers_once_its_catalog_grows`.
+- C7 (iteration 487, SPEC-0005 AC69, AC70): a session saved before the field,
+  that had deferred and called `tool_search`, decided eager on resume and
+  lost `tool_search`. An undecided session whose history has a `tool_search`
+  call (`deferred::searched_in`) now defers. In an eager session a
+  `tool_search` call gets "`tool_search` is not needed in this session: every
+  MCP tool is already listed" (in the malformed-call re-ask and in
+  `prepare_call`) instead of "unknown tool". Test:
+  `sessions_that_searched_keep_tool_search`.

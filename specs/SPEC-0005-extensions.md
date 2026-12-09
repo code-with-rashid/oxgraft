@@ -249,3 +249,17 @@ scripts) without letting a cloned repository run code unasked.
   shown by `oxgraft config`.
 - **AC66** With `defer_mcp_tools` off (the default) nothing is decided and
   every tool is sent, as before.
+- **AC67** (GRAFT-0203 review fix C6, iteration 486, amends AC64) An eager
+  session is re-checked against its current catalog at every top-level
+  request; when the catalog no longer fits (more than 10 MCP tools, or more
+  than `defer_mcp_tools_eager_bytes`), for example after a resume or fork
+  with a larger server, it switches to deferring and records that in the
+  session.
+- **AC68** The switch happens at most once: a deferring session never turns
+  eager again, and an eager session stays eager while its catalog fits or
+  shrinks (servers dropping), so the tool list changes at most once.
+- **AC69** (review fix C7, iteration 487) A session with no recorded choice
+  (saved before AC64) whose history already has a `tool_search` call
+  decides to defer, so `tool_search` stays listed and runs.
+- **AC70** In an eager session a `tool_search` call fails with a message
+  saying every MCP tool is already listed, not as an unknown tool.

@@ -31,6 +31,17 @@ pub fn used_in(messages: &[Message]) -> HashSet<String> {
         .collect()
 }
 
+/// Why a `tool_search` call fails in a session that sends its MCP catalog
+/// whole (GRAFT-0203 review fix C7): clearer than "unknown tool".
+pub const NOT_NEEDED: &str =
+    "`tool_search` is not needed in this session: every MCP tool is already listed; call the tool directly";
+
+/// Whether the history has a `tool_search` call: such a session was deferring
+/// (GRAFT-0203 review fix C7, for sessions saved before `mcp_tools_eager`).
+pub fn searched_in(messages: &[Message]) -> bool {
+    messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, Block::ToolUse { name, .. } if name == TOOL_SEARCH))
+}
+
 /// At most this many deferred tools are sent eagerly (GRAFT-0203, after Deep
 /// Agents' Talon, whose traces showed deferring catalogs of up to 10 tools was
 /// a net loss).
@@ -51,7 +62,15 @@ pub fn eager(all: &[ToolSpec], max_bytes: u64) -> Option<bool> {
     if deferred.is_empty() {
         return None;
     }
-    let bytes: u64 = deferred.iter().map(|s| serde_json::to_string(s).map_or(u64::MAX, |j| j.len() as u64)).sum();
+    // Checked on every request of an eager session (review fix C6): a large
+    // catalog is answered without serializing it.
+    if deferred.len() > EAGER_MAX_TOOLS {
+        return Some(false);
+    }
+    let bytes: u64 = deferred
+        .iter()
+        .map(|s| serde_json::to_string(s).map_or(u64::MAX, |j| j.len() as u64))
+        .fold(0, u64::saturating_add);
     Some(max_bytes > 0 && deferred.len() <= EAGER_MAX_TOOLS && bytes <= max_bytes)
 }
 
@@ -173,6 +192,14 @@ mod tests {
             Block::ToolUse { id: "2".into(), name: "read".into(), input: json!({}) },
         ])];
         assert_eq!(used_in(&messages), HashSet::from(["mcp__db__query".to_string()]));
+        // SPEC-0005 AC69: a `tool_search` call in the history is found.
+        assert!(!searched_in(&messages));
+        let searched = vec![Message::assistant(vec![Block::ToolUse {
+            id: "3".into(),
+            name: TOOL_SEARCH.into(),
+            input: json!({"query": "db"}),
+        }])];
+        assert!(searched_in(&searched));
         assert!(visible(&[spec("read", "")], &HashSet::new()).iter().all(|s| s.name != TOOL_SEARCH));
     }
 }

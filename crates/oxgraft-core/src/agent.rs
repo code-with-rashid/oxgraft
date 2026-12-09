@@ -489,9 +489,15 @@ const MAX_REQUERIES: u32 = 2;
 
 /// Tool calls in `reply` that cannot run at all: unknown tool, input that is not a
 /// JSON object (e.g. unparseable arguments), or a missing required field.
-fn malformed_calls(reply: &Message, specs: &[ToolSpec]) -> Vec<(String, String)> {
+/// `eager_mcp`: the session sends its MCP catalog whole, so `tool_search` is
+/// explained rather than called unknown (GRAFT-0203 review fix C7).
+fn malformed_calls(reply: &Message, specs: &[ToolSpec], eager_mcp: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (id, name, input) in reply.tool_uses() {
+        if eager_mcp && name == crate::deferred::TOOL_SEARCH && !specs.iter().any(|s| s.name == name) {
+            out.push((id.to_string(), crate::deferred::NOT_NEEDED.to_string()));
+            continue;
+        }
         let Some(spec) = specs.iter().find(|s| s.name == name) else {
             let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
             out.push((id.to_string(), format!("unknown tool `{name}`; available tools: {}", names.join(", "))));
@@ -931,16 +937,27 @@ impl<'a> Agent<'a> {
 
     /// Whether this top-level request defers MCP schemas behind `tool_search`
     /// (GRAFT-0167). With `defer_mcp_tools`, the first request that has MCP
-    /// tools decides, once per session, whether the catalog is small enough to
-    /// send whole (GRAFT-0203); the decision is saved, so the tool list (and
-    /// the prompt cache prefix) doesn't flip as servers reconnect or on resume.
+    /// tools decides whether the catalog is small enough to send whole
+    /// (GRAFT-0203), and the decision is saved with the session. Deferring is
+    /// final. An eager session is re-checked on every top-level request and
+    /// switches to deferring, once, when its current catalog no longer fits
+    /// (review fix C6), so the tool list (and the prompt cache prefix) changes
+    /// at most once per session; servers that drop don't make it eager again.
+    /// An undecided session whose history already called `tool_search` (saved
+    /// before the field existed) defers, so the tool stays (review fix C7).
     fn deferring(&self, session: &mut Session, specs: &[ToolSpec], depth: u32) -> bool {
         if depth > 0 || !self.config.defer_mcp_tools {
             return false;
         }
-        if session.mcp_tools_eager.is_none() {
+        if session.mcp_tools_eager != Some(false) {
             let offered: Vec<ToolSpec> = specs.iter().filter(|s| self.offered(&s.name, depth)).cloned().collect();
-            session.mcp_tools_eager = crate::deferred::eager(&offered, self.config.defer_mcp_tools_eager_bytes);
+            let fits = crate::deferred::eager(&offered, self.config.defer_mcp_tools_eager_bytes);
+            session.mcp_tools_eager = match (session.mcp_tools_eager, fits) {
+                (None, Some(true)) if crate::deferred::searched_in(&session.messages) => Some(false),
+                (None, fits) => fits,
+                (_, Some(false)) => Some(false),
+                (eager, _) => eager,
+            };
         }
         session.mcp_tools_eager != Some(true)
     }
@@ -1828,7 +1845,8 @@ impl<'a> Agent<'a> {
                     checked.push(crate::archive::spec());
                 }
                 checked.retain(|t| self.offered(&t.name, depth));
-                let errors = malformed_calls(&bad, &checked);
+                let eager_mcp = depth == 0 && self.config.defer_mcp_tools && !deferring;
+                let errors = malformed_calls(&bad, &checked, eager_mcp);
                 if errors.is_empty() {
                     break;
                 }
@@ -3268,6 +3286,11 @@ impl<'a> Agent<'a> {
         {
             let all = self.specs(0, None, false);
             return Prepared::Done(ToolOutput::ok(crate::deferred::search(&all, input, &mut state.found_tools)));
+        }
+        // GRAFT-0203 review fix C7: an eager session lists every MCP tool, so
+        // a stray `tool_search` call is told so rather than "unknown tool".
+        if name == crate::deferred::TOOL_SEARCH && state.depth == 0 && self.config.defer_mcp_tools {
+            return Prepared::Done(ToolOutput::error(crate::deferred::NOT_NEEDED));
         }
         if name == crate::archive::RECALL && self.recall_listed(session, state.depth) {
             return Prepared::Done(match crate::archive::run(&crate::archive::path(session), input) {
