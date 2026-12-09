@@ -1298,3 +1298,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   so `ls -A <scratchpad>` lists only what commands put there, and `rm -rf
   <scratchpad>/*`, `touch <scratchpad>/AGENTS.md` and `git init
   <scratchpad>` work.
+- **AC246** (GRAFT-0205, review fix M1, iteration 502) On Unix the
+  scratchpad must be this user's alone: a root owned by another user or
+  writable by group or others means no scratchpad (AC241's warning), and a
+  scratchpad directory owned by another user is not used (AC241's `Not
+  executed` for a call naming it), like one open to others.

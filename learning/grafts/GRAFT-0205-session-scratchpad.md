@@ -153,3 +153,10 @@ Pending.
   `.git` or `AGENTS.md` a command creates in the scratchpad is read-only for
   later commands (as in any extra writable path). Test:
   `sandbox::tests::extra_writable_paths_get_no_placeholders_when_available`.
+- M1 (iteration 502, SPEC-0006 AC246): neither the root nor the scratchpad
+  was checked for its owner, so with a shared data dir another user could
+  create `<id>-<hash>` first as their own `0700` directory. Both must now be
+  owned by this process's user (found from a file it creates, no `unsafe`),
+  the root not group- or world-writable. Test:
+  `scratchpad::tests::refuses_unsafe_places` (owner change checked when the
+  tests run as root).

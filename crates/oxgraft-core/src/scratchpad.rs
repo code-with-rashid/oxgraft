@@ -91,6 +91,39 @@ fn make_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(path)
 }
 
+/// The user id of this process, from the owner of a file it creates (no
+/// `unsafe` `geteuid`); `None` if that fails (then nothing passes).
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        let probe = std::env::temp_dir().join(format!(
+            "oxgraft-uid-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        ));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).ok()?;
+        let uid = file.metadata().ok().map(|m| m.uid());
+        let _ = std::fs::remove_file(&probe);
+        uid
+    })
+}
+
+/// Why `path` (with `meta`) is not this user's alone: owned by someone else,
+/// or open to others through `open` permission bits. `None`: it is.
+#[cfg(unix)]
+fn foreign(path: &Path, meta: &std::fs::Metadata, open: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    match current_uid() {
+        Some(uid) if meta.uid() == uid => {
+            (meta.mode() & open != 0).then(|| format!("{} is open to other users", path.display()))
+        }
+        Some(_) => Some(format!("{} belongs to another user", path.display())),
+        None => Some(format!("{} can't be checked: this process's user is unknown", path.display())),
+    }
+}
+
 /// The scratchpad path for a session, checked but not created (see
 /// [`ensure`]); `Err` says why the session runs without one. Also sweeps
 /// scratchpads older than [`MAX_AGE`] (best effort).
@@ -110,6 +143,16 @@ pub fn plan(settings: &Settings, session_id: &str, workspace: &Path, sandbox: &d
         }
     }
     let root = root.canonicalize().map_err(|e| format!("{} is not accessible: {e}", root.display()))?;
+    // Review fix M1 (iteration 502, SPEC-0006 AC246): a root another user
+    // owns, or one others may write, lets them make this session's
+    // scratchpad first (its name is guessable) or swap it.
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(&root).map_err(|e| format!("{} is not accessible: {e}", root.display()))?;
+        if let Some(why) = foreign(&root, &meta, 0o022) {
+            return Err(why);
+        }
+    }
     let ws =
         workspace.canonicalize().map_err(|e| format!("workspace {} is not accessible: {e}", workspace.display()))?;
     if root.starts_with(&ws) || ws.starts_with(&root) {
@@ -154,12 +197,11 @@ pub fn ensure(dir: &Path) -> Result<(), String> {
             Err(format!("{} is not a plain directory", dir.display()))
         }
         Ok(m) => {
+            // Review fix M1 (iteration 502, SPEC-0006 AC246): another user may
+            // have made it first, private to them.
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if m.permissions().mode() & 0o077 != 0 {
-                    return Err(format!("{} is open to other users", dir.display()));
-                }
+            if let Some(why) = foreign(dir, &m, 0o077) {
+                return Err(why);
             }
             #[cfg(not(unix))]
             let _ = m;
@@ -402,6 +444,25 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(ensure(&dir).unwrap_err().contains("open to other users"));
+            // SPEC-0006 AC246 (review fix M1, iteration 502): another user's
+            // directory, or a root others may write, is not used.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            ensure(&dir).unwrap();
+            let root = t.0.join("data/scratchpad");
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(plan(&t.settings(), id, &t.ws(), &closed()).unwrap_err().contains("open to other users"));
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(plan(&t.settings(), id, &t.ws(), &closed()).is_ok(), "readable by others is fine for the root");
+            // Changing owners needs root: checked where the tests run as root.
+            if current_uid() == Some(0) {
+                use std::os::unix::fs::chown;
+                chown(&dir, Some(65534), None).unwrap();
+                assert!(ensure(&dir).unwrap_err().contains("belongs to another user"));
+                chown(&dir, Some(0), None).unwrap();
+                chown(&root, Some(65534), None).unwrap();
+                assert!(plan(&t.settings(), id, &t.ws(), &closed()).unwrap_err().contains("belongs to another user"));
+                chown(&root, Some(0), None).unwrap();
+            }
         }
     }
 
