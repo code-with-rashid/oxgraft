@@ -4644,14 +4644,23 @@ mod tests {
     /// or minutes breaks, however slow the CI machine (review fix M5).
     const SLOW_CI_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-    /// Judging `shape(2n)` takes at most about twice `shape(n)` (with slack
-    /// for noise), and under [`SLOW_CI_BOUND`]: linear, not quadratic.
+    /// The fastest of three judgements of `cmd`: noise (another test, a
+    /// busy CI machine) only ever adds time.
+    fn best_of_three(cmd: &str) -> std::time::Duration {
+        (0..3).map(|_| timed(cmd).1).min().unwrap_or_default()
+    }
+
+    /// Judging `shape(4n)` takes at most about 6 times `shape(n)` (linear is
+    /// about 4, quadratic about 16; review fix C4, iteration 511, SPEC-0006
+    /// AC254), each the best of three, and under [`SLOW_CI_BOUND`]. The
+    /// ratio holds on a machine of any speed; the 20 ms only covers timer
+    /// noise when `shape(n)` takes a few milliseconds (a release build).
     fn assert_linear(shape: fn(usize) -> String, n: usize) {
-        let (half, full) = (shape(n), shape(2 * n));
-        let (_, small) = timed(&half);
-        let (_, took) = timed(&full);
-        let head = &full[..full.len().min(24)];
-        assert!(took < small * 3 + std::time::Duration::from_millis(300), "{head}… took {took:?} vs {small:?}");
+        let (small_cmd, large_cmd) = (shape(n), shape(4 * n));
+        let small = best_of_three(&small_cmd);
+        let took = best_of_three(&large_cmd);
+        let head = &large_cmd[..large_cmd.len().min(24)];
+        assert!(took < small * 6 + std::time::Duration::from_millis(20), "{head}… took {took:?} vs {small:?} at n/4");
         assert!(took < SLOW_CI_BOUND, "{head}… took {took:?}");
     }
 
@@ -4679,9 +4688,10 @@ mod tests {
             assert!(took < SLOW_CI_BOUND, "{}… took {took:?}", &cmd[..40]);
         }
         // Many unclosed brackets cost no scan each (harmless: no rail needed).
-        // Judged by growth (review fix M5, iteration 506, as in fa35668):
-        // doubling the line at most about doubles the time, where quadratic
-        // would quadruple it; the clock alone flaked on slow CI machines.
+        // Judged by growth (review fix M5, iteration 506, as in fa35668; C4,
+        // iteration 511): four times the line takes at most about six times
+        // as long, where quadratic would take sixteen; the clock alone
+        // flaked on slow CI machines.
         let shapes: [fn(usize) -> String; 7] = [
             |n| format!("rm -r {}a{}", "{".repeat(n), "}".repeat(n)),
             |n| format!("rm -r {}", "[a".repeat(n)),
@@ -4696,7 +4706,7 @@ mod tests {
             |n| format!("echo {}", "function ".repeat(n / 2)),
         ];
         for shape in shapes {
-            assert_linear(shape, 10_000);
+            assert_linear(shape, 5_000);
         }
         // A variable too long to follow is only known when it runs.
         let long = "a".repeat(MAX_VALUE + 1);

@@ -47,3 +47,13 @@ Pending maintainer review.
   growth (`assert_linear`: doubling the line at most about doubles the time,
   as in fa35668) and every clock is a generous 5 s (`SLOW_CI_BOUND`), which
   only a regression to the old seconds or minutes breaks.
+
+Review fix (iteration 511, review 508 C4): the growth check of 506 passed
+when judging 2n took under 3 times n plus 300 ms, one run each, so at the
+test's sizes only one shape of seven would have caught a pure quadratic
+regression, barely. It now compares n with 4n (5 000 and 20 000), the
+fastest of three runs each, with a ratio of at most 6 and 20 ms of slack:
+linear measured 4.0 to 4.4 in a debug build. With the quadratic
+`subscript_runs_code` of before 473 put back, the `[a` shape measured 10.9
+and the test failed; restored after (SPEC-0006 AC254). Test:
+`pathological_expansions_finish_quickly_and_fail_closed`.

@@ -1347,3 +1347,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   protected names read-only whether or not they exist yet (placeholders
   under bubblewrap, a deny under Seatbelt), as the workspace does, so a
   command can't create `<grant>/.git/hooks` or `<grant>/AGENTS.md`.
+- **AC254** (GRAFT-0042, review fix C4, iteration 511) The rails' timing
+  tests judge growth so that a quadratic regression fails on any machine:
+  each shape is judged at n and 4n, the fastest of three runs each, and 4n
+  may take at most 6 times as long plus 20 ms (linear is about 4 times,
+  quadratic about 16), besides the 5 s bound per judgement. Reintroducing
+  the quadratic subscript scan of review fix 473 fails it.
