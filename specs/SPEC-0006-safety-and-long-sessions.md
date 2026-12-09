@@ -924,3 +924,15 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `kubectl exec pod -- rm -r /data/tmp` are not rails. What it signals is
   still judged (`docker exec app sh -c 'pkill node'` is a rail), and
   `docker run` is judged as before.
+- **AC202** (review fix 409, amends AC169) A command word only known when it
+  runs is no rail for quoted text on the line that names a destructive verb
+  when it only expands a variable the line never sets (by an assignment,
+  `read`, `for`, `printf -v`, `mapfile` …): its value comes from the
+  environment. `git commit -m "rm dead code" && $EDITOR notes.md` is not a
+  rail; `read -r EDITOR <<< 'rm -r ~'; $EDITOR` and
+  `x=(rm -r ~); "${x[@]}"` still are.
+- **AC203** (review fix 409, amends AC189) Pids count as found by name only
+  when the finder's output goes somewhere: a substitution, a pipe or a file
+  (`p=$(pgrep x); kill $p`, `pgrep x > pids; kill $(cat pids)`). A finder
+  that only prints (`lsof -i :3000; kill $(cat server.pid)`) feeds no
+  `kill`.

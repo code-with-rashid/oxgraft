@@ -394,3 +394,12 @@ The recall of unknown runners judged the paths after `docker exec`,
 container deletes are now not host targets (signals still count; a
 container may share the host's pids; `docker run -v ~:/x` stays out of
 scope) (SPEC-0006 AC201). Test: `container_exec_paths_are_not_host_targets`.
+
+## Review fix (iteration 409)
+
+Any quoted text naming a destructive verb made every command word only
+known when it runs a rail, so `git commit -m "rm dead code" && $EDITOR
+notes.md` asked. A command word that only expands a variable the line never
+sets (by assignment, `read`, `for`, `printf -v`, `mapfile` …) comes from the
+environment and can't be that text, so it no longer counts (SPEC-0006
+AC202). Test: `environment_commands_are_not_text_on_the_line`.

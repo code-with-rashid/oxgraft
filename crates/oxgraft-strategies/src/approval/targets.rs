@@ -108,13 +108,14 @@ enum Reach {
 /// the command runs: an absolute path under one is judged like the relative
 /// path it names (review fix 376).
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
-    let (volatile, positional_volatile) = volatile(command);
+    let (volatile, positional_volatile, set) = settings(command);
     let mut vars = Vars {
         volatile,
         positional_volatile,
+        set,
         mentions: line_mentions_verb(command),
         line_verb: mentions_verb(command),
-        finds: signals::finds_pids(command),
+        finds: captures_pids(command),
         ..Vars::default()
     };
     let budget = std::cell::Cell::new(MAX_GENERATED);
@@ -147,15 +148,48 @@ struct Vars {
     mentions: bool,
     /// A destructive verb appears anywhere on the line (review fix 388).
     line_verb: bool,
-    /// The line runs a program that finds pids by name (`pgrep`, `pidof`):
+    /// The line keeps the output of a program that finds pids by name (`pgrep`,
+    /// `pidof`; see [`captures_pids`]):
     /// `kill` of a substitution or of `xargs` input is a rail (GRAFT-0195).
     finds: bool,
     /// Names set in a loop, function body, group or branch (see
-    /// [`volatile`]): only known when they run, wherever they are read
+    /// [`settings`]): only known when they run, wherever they are read
     /// (review fix 403).
     volatile: Vec<String>,
     /// The positional parameters are set or shifted in such a place.
     positional_volatile: bool,
+    /// Every name set anywhere on the line (see [`settings`]): a command
+    /// word that expands only a name not among them comes from the
+    /// environment, not from text on the line (review fix 409).
+    set: Vec<String>,
+}
+
+/// Whether `command` runs a program that finds pids by name (`pgrep`,
+/// `lsof` …) whose output goes somewhere: a substitution, a pipe or a file.
+/// One that only prints them (`lsof -i :3000; kill $(cat server.pid)`)
+/// feeds no `kill` (review fix 409).
+fn captures_pids(command: &str) -> bool {
+    let (outer, inner) = lift_substitutions(command, Cx::default());
+    if inner.iter().any(|text| signals::finds_pids(text)) {
+        return true;
+    }
+    let flat = flatten_groups(&outer);
+    let parts = split_quoted(&flat);
+    parts.iter().enumerate().any(|(k, part)| {
+        let end = part.as_ptr() as usize - flat.as_ptr() as usize + part.len();
+        let next = parts.get(k + 1).map_or(flat.len(), |p| p.as_ptr() as usize - flat.as_ptr() as usize);
+        let piped = Sep::of(&flat[end..next]).pipe;
+        signals::finds_pids(part) && (piped || part.contains('>'))
+    })
+}
+
+/// Whether the word `w` only expands a variable the line never sets
+/// (`$EDITOR`, `"${PAGER}"`): its value comes from the environment, so it
+/// can't be text on the line that names a destructive verb (review fix 409).
+fn from_environment(w: &Word, vars: &Vars) -> bool {
+    let v = w.0.as_str();
+    let name = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')).or_else(|| v.strip_prefix('$'));
+    !v.contains(SUBST_MARK) && name.is_some_and(|n| is_name(n) && !vars.set.iter().any(|s| s == n))
 }
 
 /// The names set anywhere on `command` that a loop, a function body or
@@ -166,8 +200,10 @@ struct Vars {
 /// There the text's order doesn't tell which value holds where (`x=sub; for
 /// i in 1 2; do rm -r "$x"; x=~; done`, `f() { x=~; }; x=sub; f; rm -r
 /// "$x"`), so such a name is only known when it runs (review fix 403).
-fn volatile(command: &str) -> (Vec<String>, bool) {
-    let mut names: Vec<String> = Vec::new();
+/// Third: every name set anywhere on the line, read the same way (review
+/// fix 409).
+fn settings(command: &str) -> (Vec<String>, bool, Vec<String>) {
+    let (mut names, mut anywhere): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut positional = false;
     let (flat, marks) = flatten_groups_marked(command);
     let parts = split_quoted(&flat);
@@ -188,12 +224,12 @@ fn volatile(command: &str) -> (Vec<String>, bool) {
             _ => {}
         }
         let looped = matches!(words.first().copied(), Some("while" | "until"));
-        if groups == 0 && blocks == 0 && !looped {
-            continue;
-        }
+        let held = groups != 0 || blocks != 0 || looped;
         let mut bump = |name: &str| {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
+            for (list, add) in [(&mut anywhere, true), (&mut names, held)] {
+                if add && !list.iter().any(|n| n == name) {
+                    list.push(name.to_string());
+                }
             }
         };
         let mut binding: Option<&str> = None;
@@ -202,7 +238,7 @@ fn volatile(command: &str) -> (Vec<String>, bool) {
                 bump(name);
             }
             match *w {
-                "set" | "shift" => positional = true,
+                "set" | "shift" => positional |= held,
                 "read" | "mapfile" | "readarray" | "unset" | "getopts" | "for" | "select" => {
                     binding = Some(w);
                     continue;
@@ -220,7 +256,7 @@ fn volatile(command: &str) -> (Vec<String>, bool) {
             bump(name);
         }
     }
-    (names, positional)
+    (names, positional, anywhere)
 }
 
 /// Whether `word` is a shell variable name.
@@ -664,7 +700,8 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         // A command only known when it runs (`$x`, `eval "$x"` of a variable
         // not set on the line) may be any text on the line that names a
         // destructive verb (review fix 387).
-        let dynamic = |w: &Word| w.1.contains(ANY);
+        let dynamic = |w: &Word| w.1.contains(ANY) && !from_environment(w, vars);
+
         let unknown_command = args.first().is_some_and(dynamic)
             || (args.first().is_some_and(|w| program(&w.0) == "eval") && args[1..].iter().any(dynamic));
         if vars.mentions && unknown_command {
@@ -2906,6 +2943,26 @@ mod tests {
             "docker exec app rm -r /tmp/x && rm -r ~",
             "docker exec app sh -c 'pkill node'",
             "docker cp app:/x . && rm -r ../x",
+        ]);
+    }
+
+    // Review fix 409, SPEC-0006 AC202: a command word that only expands a
+    // variable the line never sets comes from the environment, so quoted
+    // text on the line that names a destructive verb can't be it.
+    #[test]
+    fn environment_commands_are_not_text_on_the_line() {
+        assert_not_rails(&[
+            "git commit -m \"rm dead code\" && $EDITOR notes.md",
+            "git commit -m 'drop the rm wrapper'; \"${PAGER}\" log.txt",
+            "echo 'shred is gone' && eval \"$EDITOR\" x",
+        ]);
+        assert_rails(&[
+            "x='rm -r ~'; $x",
+            "read -r EDITOR <<< 'rm -r ~'; $EDITOR",
+            "for c in 'rm -r ~'; do $c; done",
+            "printf -v c 'rm -r ~'; $c",
+            "echo 'rm -r ~' > f; $(cat f)",
+            "x=(rm -r ~); \"${x[@]}\"",
         ]);
     }
 }

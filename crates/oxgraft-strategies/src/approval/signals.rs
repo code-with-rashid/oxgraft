@@ -29,7 +29,8 @@ pub(super) const SIGNALS: &str = "it signals processes beyond its own (by name, 
 const BY_NAME: &[&str] = &["pkill", "killall", "killall5", "skill"];
 
 /// Programs whose output is pids found by name or resource: `kill` of a
-/// substitution or of `xargs` input on a line that runs one is a rail.
+/// substitution or of `xargs` input on a line whose output of one goes somewhere
+/// (a substitution, a pipe, a file) is a rail (review fix 409).
 const FINDERS: &[&str] = &["pgrep", "pidof", "lsof", "ps", "fuser", "get-process", "gps"];
 
 /// Programs this module judges, for the recall of unknown runners.
@@ -87,8 +88,8 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 
 /// Why the simple command `args` (command word first; value and pattern per
 /// word) signals processes beyond its own, or `None`. `fed` is whether its
-/// arguments also come from stdin (`xargs kill`), `finds` whether the line runs
-/// a [`FINDERS`] program.
+/// arguments also come from stdin (`xargs kill`), `finds` whether the line keeps
+/// the output of a [`FINDERS`] program (review fix 409).
 pub(super) fn signal_risk(args: &[(String, String)], fed: bool, finds: bool) -> Option<&'static str> {
     let (name, rest) = args.split_first()?;
     let lower = |w: &(String, String)| w.0.to_ascii_lowercase();
@@ -399,6 +400,28 @@ mod tests {
         }
         for cmd in ["kill 0100", "kill -9 10", "kill -- 4321"] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+    }
+
+    // Review fix 409, SPEC-0006 AC203: pids count as found by name only when
+    // the finder's output goes somewhere (a substitution, a pipe, a file),
+    // not when it only prints them.
+    #[test]
+    fn finders_that_only_print_feed_no_kill() {
+        for cmd in [
+            "lsof -i :3000; kill $(cat server.pid)",
+            "pgrep -f server; kill $(cat server.pid)",
+            "ps aux; cat pids | xargs kill",
+        ] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+        for cmd in [
+            "p=$(pgrep -f server); kill $p",
+            "pgrep -f server > pids; kill $(cat pids)",
+            "pgrep node | tee pids | xargs kill",
+            "kill $(pgrep -f server)",
+        ] {
+            assert!(signals(cmd), "{cmd} should be a rail");
         }
     }
 }

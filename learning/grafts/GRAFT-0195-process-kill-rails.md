@@ -144,3 +144,11 @@ signaller, `kill` included (SPEC-0006 AC198). Test:
 group) were allowed: the shell pids were matched only exactly. A leading
 `-` is now stripped first, and `00`/`01` read as `0`/`1` (SPEC-0006 AC199).
 Test: `kill_of_the_parents_process_group_asks`.
+
+## Review fix (iteration 409)
+
+A finder anywhere on the line made `kill` of any substitution a rail, so
+`lsof -i :3000; kill $(cat server.pid)` asked. Pids count as found by name
+now only when the finder's output goes somewhere: a substitution, a pipe or
+a file (`p=$(pgrep x); kill $p`, `pgrep x > pids; kill $(cat pids)` still
+ask) (SPEC-0006 AC203). Test: `finders_that_only_print_feed_no_kill`.
