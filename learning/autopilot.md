@@ -183,8 +183,10 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] CI: planted-session e2e failed on Linux: a skipped file's coarse mtime fell before the valid session's `updated`, so `last` resumed it; skipped files within the 2 s slack now count as newer (665)
 - [x] Review of context strategies (report review-context: 4 correctness — `trace_compaction` duplicates a large task so compaction grows the history and the run fails; an overflow from the newest tool results can't be recovered; Ctrl-C during overflow compaction ends Failed; `/compact` in chat restates the first run's task —, 4 minor)
 - [ ] Fix review-context findings (670–677)
-- [ ] Review of sandbox, network controls and web tools (report review-sandbox; running)
-- [ ] Flaky once under load: `sandbox_expansion::unsafe_expansions_are_refused_without_asking` (the `touch /etc/x` case, line 364) failed in one full run while a sandbox reviewer ran bwrap experiments; passed 4 runs after. Reproduce under load and find the cause
+- [x] Review of sandbox, network controls and web tools (report review-sandbox: 3 serious — bwrap as root keeps all capabilities (remount `/` rw, write anywhere), no `--new-session` (TIOCSTI types into the user's terminal), `core.hooksPath` dirs and nested `.git/config` writable —, 2 correctness — `web_fetch` follows cross-host redirects unapproved, workspace = `$HOME` leaves `~/.ssh` writable —, 2 minor; macOS Seatbelt Mach services unconfirmed)
+- [ ] Fix review-sandbox 1, 2, 3, 5, 6 (sandbox; 680–686, SPEC-0006 AC330–339)
+- [ ] Fix review-sandbox 4, 7 (web_fetch; 690–691, SPEC-0006 AC340–344)
+- [x] Flaky once under load: `sandbox_expansion::unsafe_expansions_are_refused_without_asking` (the `touch /etc/x` case, line 364) failed in one full run while a sandbox reviewer ran bwrap experiments; passed 4 runs after. Reproduce under load and find the cause — cause: the sandbox reviewer's root-escape probe wrote `/etc/x` on the host during that run (review-sandbox 1); not a test bug
 - [x] Fix review-tools 2, 3, 4, 6, 7 (645–649)
 - [x] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers: 3 correctness — Anthropic `model_context_window_exceeded` and OpenAI `length`/`content_filter` with tool calls lose the cut-off stop reason (cut-off calls execute), Anthropic in-stream `timeout_error`/`billing_error` not retried or classified —, 6 minor)
 - [x] Fix review-providers findings (615–623; finding 6 is proposed ADR 0022)
