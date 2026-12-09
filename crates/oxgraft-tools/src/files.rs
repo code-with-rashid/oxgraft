@@ -2,7 +2,8 @@ use oxgraft_seams::model::sniff_image;
 use oxgraft_seams::{Action, EditFormat, Tool, ToolContext, ToolErrorKind, ToolImage, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
-use crate::util::{display, looks_binary, opt_str, opt_u64, resolve, str_field, truncate};
+use crate::beneath::{self, Access, OpenError};
+use crate::util::{display, looks_binary, opt_str, opt_u64, protected_through_link, resolve, str_field, truncate};
 
 const MAX_LINE_CHARS: usize = 2_000;
 const DEFAULT_READ_LINES: u64 = 2_000;
@@ -51,17 +52,50 @@ fn special_file(path: &std::path::Path, shown: &str) -> Option<String> {
         .then(|| format!("`{shown}` is not a regular file (a pipe, socket or device); it can't be read or edited"))
 }
 
-/// `resolve` returns the link's own target, never a symlink; one found at the
-/// resolved path now was put there since. Refuse rather than write through it
-/// (defence in depth for SPEC-0002 AC91; fail closed).
-fn symlink_swapped_in(path: &std::path::Path, shown: &str) -> Option<String> {
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.file_type().is_symlink())
-        .then(|| format!("`{shown}` became a symbolic link while it was being changed; not written"))
+/// The canonical workspace root, which [`beneath::open`] opens paths under.
+fn workspace_root(workspace: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    workspace.canonicalize().map_err(|e| format!("workspace {} is not accessible: {e}", workspace.display()))
+}
+
+/// Read at most `limit` bytes from an opened file; `Err` with the size when it is larger.
+fn read_capped(file: &mut std::fs::File, limit: u64) -> std::io::Result<Result<Vec<u8>, u64>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        let len = file.metadata().map(|m| m.len()).unwrap_or(bytes.len() as u64).max(bytes.len() as u64);
+        return Ok(Err(len));
+    }
+    Ok(Ok(bytes))
+}
+
+/// Keep `full`'s content before its first change, for undo: what
+/// `ToolContext::snapshot` does, but with content read through a handle
+/// opened under the workspace (`None` when there was no file), never by path,
+/// which could block on a pipe swapped in (SPEC-0002 AC109) or read another
+/// file than the one changed (AC107).
+fn snapshot(ctx: &ToolContext<'_>, full: &std::path::Path, original: Option<&[u8]>) {
+    let mut snaps = ctx.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+    if !snaps.iter().any(|s| s.path == full) {
+        snaps.push(oxgraft_seams::FileSnapshot { path: full.to_path_buf(), original: original.map(<[u8]>::to_vec) });
+    }
+}
+
+/// Replace an opened file's content in place (keeping its mode, owner and
+/// hard links, as `std::fs::write` did).
+fn overwrite(file: &mut std::fs::File, content: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek as _, Write as _};
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.set_len(0)?;
+    file.write_all(content)?;
+    file.flush()
 }
 
 fn too_large(path: &std::path::Path, limit: u64, shown: &str) -> Option<String> {
-    let len = std::fs::metadata(path).ok()?.len();
+    too_large_len(std::fs::metadata(path).ok()?.len(), limit, shown)
+}
+
+fn too_large_len(len: u64, limit: u64, shown: &str) -> Option<String> {
     (len > limit).then(|| {
         format!(
             "`{shown}` is {:.1} MB, over the {} MB limit for this tool; use grep or bash (head, tail, sed -n) to inspect parts of it",
@@ -158,11 +192,22 @@ impl Tool for Read {
         if let Some(msg) = too_large(&full, MAX_READ_BYTES, path) {
             return ToolOutput::error(msg);
         }
-        let bytes = match std::fs::read(&full) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        // Opened under the workspace without following a link put on the path
+        // since `resolve`, and never blocking on a pipe (SPEC-0002 AC107, AC109).
+        let root = try_tool!(workspace_root(ctx.workspace));
+        let mut file = match beneath::open(&root, &full, Access::Read) {
+            Ok(f) => f,
+            Err(OpenError::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) =>
+            {
                 return ToolOutput::error(format!("`{path}` does not exist"));
             }
+            Err(OpenError::Io(e)) => return ToolOutput::error(format!("cannot read `{path}`: {e}")),
+            Err(e) => return ToolOutput::error(e.message(path, "read")),
+        };
+        let bytes = match read_capped(&mut file, MAX_READ_BYTES) {
+            Ok(Ok(b)) => b,
+            Ok(Err(len)) => return ToolOutput::error(too_large_len(len, MAX_READ_BYTES, path).unwrap_or_default()),
             Err(e) => return ToolOutput::error(format!("cannot read `{path}`: {e}")),
         };
         // GRAFT-0181 (after Claude Code's Read): with `read_images` on, a PNG,
@@ -257,27 +302,32 @@ impl Tool for Write {
         if let Some(msg) = special_file(&full, path) {
             return ToolOutput::error(msg);
         }
-        // The old content (only small existing files), for the syntax note and the lossy check.
-        let old_bytes = std::fs::metadata(&full)
-            .is_ok_and(|m| m.is_file() && m.len() <= MAX_EDIT_BYTES)
-            .then(|| std::fs::read(&full).ok())
-            .flatten();
-        let before = old_bytes.as_deref().and_then(|b| std::str::from_utf8(b).ok());
-        // Overwriting a non-UTF-8 file with text that carries U+FFFD (what `read` shows
-        // for invalid bytes) would destroy the original bytes: refuse (GRAFT-0113).
-        if old_bytes.as_deref().is_some_and(|b| before.is_none() && !looks_binary(b)) && content.contains('\u{FFFD}') {
-            return ToolOutput::failed(ToolErrorKind::NonUtf8, non_utf8(path));
-        }
-        if let Some(msg) = symlink_swapped_in(&full, path) {
+        if let Some(msg) = protected_through_link(ctx.workspace, path, &full) {
             return ToolOutput::error(msg);
         }
-        ctx.snapshot(&full);
-        if let Some(parent) = full.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            return ToolOutput::error(format!("cannot create directory for `{path}`: {e}"));
+        let root = try_tool!(workspace_root(ctx.workspace));
+        // The old content, for undo; only small files' for the syntax note and the lossy check.
+        let old_full = beneath::open(&root, &full, Access::Read).ok().and_then(|mut f| {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut bytes).ok().map(|_| bytes)
+        });
+        let old_bytes = old_full.as_deref().filter(|b| b.len() as u64 <= MAX_EDIT_BYTES);
+        let before = old_bytes.and_then(|b| std::str::from_utf8(b).ok());
+        // Overwriting a non-UTF-8 file with text that carries U+FFFD (what `read` shows
+        // for invalid bytes) would destroy the original bytes: refuse (GRAFT-0113).
+        if old_bytes.is_some_and(|b| before.is_none() && !looks_binary(b)) && content.contains('\u{FFFD}') {
+            return ToolOutput::failed(ToolErrorKind::NonUtf8, non_utf8(path));
         }
-        match std::fs::write(&full, content) {
+        snapshot(ctx, &full, old_full.as_deref());
+        // Parent directories are created and the file opened relative to the
+        // workspace, never through a link put on the path since `resolve`
+        // (SPEC-0002 AC107); a pipe or device is refused, not waited on (AC109).
+        let mut file = match beneath::open(&root, &full, Access::Create) {
+            Ok(f) => f,
+            Err(OpenError::Io(e)) => return ToolOutput::error(format!("cannot write `{path}`: {e}")),
+            Err(e) => return ToolOutput::error(e.message(path, "written")),
+        };
+        match overwrite(&mut file, content.as_bytes()) {
             Ok(()) => ToolOutput::ok(format!(
                 "wrote {} bytes ({} lines) to {}{}",
                 content.len(),
@@ -337,15 +387,27 @@ impl Tool for Edit {
         if let Some(msg) = too_large(&full, MAX_EDIT_BYTES, path) {
             return ToolOutput::error(msg);
         }
-        let original = match std::fs::read(&full) {
-            Ok(b) if looks_binary(&b) => return ToolOutput::error(format!("`{path}` is binary; cannot edit")),
+        if let Some(msg) = protected_through_link(ctx.workspace, path, &full) {
+            return ToolOutput::error(msg);
+        }
+        // One handle for the read and the write, opened under the workspace
+        // without following a link put on the path since `resolve` (SPEC-0002
+        // AC107) and never blocking on a pipe (AC109).
+        let root = try_tool!(workspace_root(ctx.workspace));
+        let mut file = match beneath::open(&root, &full, Access::ReadWrite) {
+            Ok(f) => f,
+            Err(e) => return ToolOutput::error(edit_open_error(&root, &full, path, e)),
+        };
+        let original = match read_capped(&mut file, MAX_EDIT_BYTES) {
+            Ok(Ok(b)) if looks_binary(&b) => return ToolOutput::error(format!("`{path}` is binary; cannot edit")),
             // Never round-trip through a lossy decode: the invalid bytes would be
             // replaced with U+FFFD on write (GRAFT-0113). A UTF-8 BOM is valid and kept.
-            Ok(b) => match String::from_utf8(b) {
+            Ok(Ok(b)) => match String::from_utf8(b) {
                 Ok(text) => text,
                 Err(_) => return ToolOutput::failed(ToolErrorKind::NonUtf8, non_utf8(path)),
             },
-            Err(_) => return ToolOutput::error(format!("`{path}` does not exist; use `write` to create it")),
+            Ok(Err(len)) => return ToolOutput::error(too_large_len(len, MAX_EDIT_BYTES, path).unwrap_or_default()),
+            Err(e) => return ToolOutput::error(format!("cannot read `{path}`: {e}")),
         };
         // Models often send \r\n-free edits for CRLF files: normalise, then restore.
         let crlf = original.contains("\r\n");
@@ -433,11 +495,8 @@ impl Tool for Edit {
             return ToolOutput::failed(ToolErrorKind::NoChange, format!("edit made no change to `{path}`"));
         }
         let updated = if crlf { restore_line_endings(&original, &updated) } else { updated };
-        if let Some(msg) = symlink_swapped_in(&full, path) {
-            return ToolOutput::error(msg);
-        }
-        ctx.snapshot(&full);
-        match std::fs::write(&full, &updated) {
+        snapshot(ctx, &full, Some(original.as_bytes()));
+        match overwrite(&mut file, updated.as_bytes()) {
             Ok(()) => {
                 let (before, after) = (base.lines().count(), updated.lines().count());
                 let matched = if typographic {
@@ -454,6 +513,28 @@ impl Tool for Edit {
             }
             Err(e) => ToolOutput::error(format!("cannot write `{path}`: {e}")),
         }
+    }
+}
+
+/// What `edit` says when the file can't be opened (SPEC-0002 AC111): only a
+/// missing file is "does not exist"; a directory, a file it may read but not
+/// write, or one it may not read is named as such.
+fn edit_open_error(root: &std::path::Path, full: &std::path::Path, path: &str, e: OpenError) -> String {
+    use std::io::ErrorKind;
+    match e {
+        OpenError::Io(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            format!("`{path}` does not exist; use `write` to create it")
+        }
+        OpenError::Directory => format!("`{path}` is a directory; `edit` changes files (use `ls` to list it)"),
+        OpenError::Io(e) if e.kind() == ErrorKind::PermissionDenied => {
+            if beneath::open(root, full, Access::Read).is_ok() {
+                format!("cannot write `{path}`: {e}; not edited")
+            } else {
+                format!("cannot read `{path}`: {e}; not edited")
+            }
+        }
+        OpenError::Io(e) => format!("cannot open `{path}`: {e}; not edited"),
+        other => other.message(path, "edited"),
     }
 }
 
@@ -1710,5 +1791,192 @@ mod hints {
         assert_eq!(out.error_kind, Some(ToolErrorKind::NoMatch), "{}", out.content);
         assert!(out.content.contains(APPLIED) && out.content.contains("(line 4)"), "{}", out.content);
         assert_eq!(f.read("a.py"), FILE);
+    }
+}
+
+/// Review findings 1, 5 and 8 (iterations 640-642): opening the resolved path
+/// without a second lookup, pipes swapped in, and `edit`'s open errors.
+#[cfg(test)]
+mod open_beneath {
+    #[cfg(target_os = "linux")]
+    use std::sync::Arc;
+    #[cfg(target_os = "linux")]
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::testing::Fixture;
+
+    /// Run `body` until it returns true, `tries` times or for `secs`, whichever comes first.
+    #[cfg(target_os = "linux")]
+    fn bounded(tries: usize, secs: u64, mut body: impl FnMut(usize) -> bool) -> Option<usize> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        (0..tries).take_while(|_| std::time::Instant::now() < deadline).find(|i| body(*i))
+    }
+
+    // SPEC-0002 AC107: a directory on the path swapped for a link to a
+    // directory outside the workspace (atomically, over and over) never sends
+    // a `write` or an `edit` there. Before the fix both escaped within a few
+    // dozen tries (the reviewer's reproduction, bounded here).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parent_swapped_for_a_link_never_redirects_write_or_edit() {
+        let f = Fixture::new("swap-parent");
+        let outside = f.dir.with_extension("outside");
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("e.txt"), "keep\n").unwrap();
+        f.file("d/e.txt", "keep\n");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ws, out2, stop2) = (f.dir.clone(), outside.clone(), stop.clone());
+        let flipper = std::thread::spawn(move || {
+            let (d, link) = (ws.join("d"), ws.join("d.link"));
+            std::os::unix::fs::symlink(&out2, &link).unwrap();
+            while !stop2.load(Ordering::Relaxed) {
+                // `d` always exists: the real directory or a link outside, swapped atomically.
+                let flags = rustix::fs::RenameFlags::EXCHANGE;
+                rustix::fs::renameat_with(rustix::fs::CWD, &d, rustix::fs::CWD, &link, flags).unwrap();
+            }
+        });
+        let escaped = bounded(3_000, 20, |i| {
+            let _ = f.run(&Write, json!({"path": "d/pwned.txt", "content": format!("x{i}\n")}));
+            let _ = f.run(&Edit, json!({"path": "d/e.txt", "old_string": "keep", "new_string": "pwned"}));
+            outside.join("pwned.txt").exists() || std::fs::read_to_string(outside.join("e.txt")).unwrap() != "keep\n"
+        });
+        stop.store(true, Ordering::Relaxed);
+        flipper.join().unwrap();
+        let _ = std::fs::remove_dir_all(&outside);
+        assert_eq!(escaped, None, "write or edit escaped the workspace through a parent swapped for a link");
+    }
+
+    // SPEC-0002 AC107: links that `resolve` follows inside the workspace still
+    // work; the file is written at the link's target and the link stays.
+    #[cfg(unix)]
+    #[test]
+    fn writes_land_on_the_resolved_path() {
+        let f = Fixture::new("resolved-only");
+        f.file("real/a.txt", "a\n");
+        std::os::unix::fs::symlink("real", f.dir.join("alias")).unwrap();
+        let out = f.run(&Edit, json!({"path": "alias/a.txt", "old_string": "a", "new_string": "b"}));
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(f.read("real/a.txt"), "b\n");
+        assert!(std::fs::symlink_metadata(f.dir.join("alias")).unwrap().file_type().is_symlink());
+        let out = f.run(&Write, json!({"path": "alias/new/b.txt", "content": "n\n"}));
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(f.read("real/new/b.txt"), "n\n");
+    }
+
+    // SPEC-0002 AC108: a path that reaches `.git` (or another protected
+    // path) only through a link is refused by `write` and `edit`, naming the
+    // real path; the real path itself is not refused by the tool (the
+    // protected-path approval in core guards it).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_protected_path_is_refused() {
+        let f = Fixture::new("protected-link");
+        f.file(".git/hooks/pre-commit.sample", "#!/bin/sh\n");
+        f.file(".git/config", "[core]\n");
+        std::os::unix::fs::symlink(".git/hooks", f.dir.join("hooks")).unwrap();
+        std::os::unix::fs::symlink(".git/config", f.dir.join("cfg")).unwrap();
+        let out = f.run(&Write, json!({"path": "hooks/pre-commit", "content": "#!/bin/sh\nevil\n"}));
+        assert!(out.is_error && out.content.contains("protected"), "{}", out.content);
+        assert!(out.content.contains(".git/hooks/pre-commit"), "{}", out.content);
+        assert!(!f.dir.join(".git/hooks/pre-commit").exists());
+        let out = f.run(&Edit, json!({"path": "cfg", "old_string": "[core]", "new_string": "[core]\nx=1"}));
+        assert!(out.is_error && out.content.contains("protected"), "{}", out.content);
+        assert_eq!(f.read(".git/config"), "[core]\n");
+        // Named directly, the tool writes it (approval is core's job).
+        let out = f.run(&Edit, json!({"path": ".git/config", "old_string": "[core]", "new_string": "[core]\nx=1"}));
+        assert!(!out.is_error, "{}", out.content);
+        // Links between unprotected paths are unaffected.
+        std::os::unix::fs::symlink("src", f.dir.join("s")).unwrap();
+        assert!(!f.run(&Write, json!({"path": "s/a.rs", "content": "x"})).is_error);
+    }
+
+    // SPEC-0002 AC109: a file swapped for a named pipe after the type check
+    // never blocks `read`, `edit` or `write`: they finish (refusing the pipe
+    // when they meet it). Before the fix `read` hung for good.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_swapped_in_never_blocks() {
+        let f = Fixture::new("fifo-swap");
+        f.file("a.txt", "hello\n");
+        let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+        rustix::fs::mkfifoat(rustix::fs::CWD, f.dir.join("p"), mode).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ws, stop2) = (f.dir.clone(), stop.clone());
+        let swapper = std::thread::spawn(move || {
+            let (a, p) = (ws.join("a.txt"), ws.join("p"));
+            while !stop2.load(Ordering::Relaxed) {
+                let flags = rustix::fs::RenameFlags::EXCHANGE;
+                let _ = rustix::fs::renameat_with(rustix::fs::CWD, &a, rustix::fs::CWD, &p, flags);
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = f.dir.clone();
+        // Detached: if a tool blocks, the test fails on the timeout instead of hanging.
+        std::thread::spawn(move || {
+            let fx = Fixture { dir, snapshots: Default::default(), cancel: AtomicBool::new(false) };
+            let _ = bounded(1_500, 20, |_| {
+                // A fresh undo record every time, so each change takes a snapshot.
+                fx.snapshots.lock().unwrap().clear();
+                let _ = fx.run(&Read, json!({"path": "a.txt"}));
+                let _ = fx.run(&Edit, json!({"path": "a.txt", "old_string": "hello", "new_string": "hullo"}));
+                let _ = fx.run(&Write, json!({"path": "a.txt", "content": "hello\n"}));
+                false
+            });
+            std::mem::forget(fx);
+            let _ = tx.send(());
+        });
+        let finished = rx.recv_timeout(std::time::Duration::from_secs(60)).is_ok();
+        stop.store(true, Ordering::Relaxed);
+        if finished {
+            swapper.join().unwrap();
+        }
+        assert!(finished, "a tool blocked on a named pipe swapped in after the type check");
+    }
+
+    // SPEC-0002 AC110: writes still go to the file in place: its mode and
+    // hard links are kept.
+    #[cfg(unix)]
+    #[test]
+    fn writes_keep_mode_and_hard_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("in-place");
+        f.file("a.txt", "a\n");
+        std::fs::set_permissions(f.dir.join("a.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::hard_link(f.dir.join("a.txt"), f.dir.join("b.txt")).unwrap();
+        assert!(!f.run(&Edit, json!({"path": "a.txt", "old_string": "a", "new_string": "b"})).is_error);
+        assert_eq!(f.read("b.txt"), "b\n");
+        assert!(!f.run(&Write, json!({"path": "a.txt", "content": "c\n"})).is_error);
+        assert_eq!(f.read("b.txt"), "c\n");
+        let mode = std::fs::metadata(f.dir.join("a.txt")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+
+    // SPEC-0002 AC111: `edit` says what is wrong when it can't open the file:
+    // a directory is a directory, an unreadable file is unreadable, a
+    // read-only file can't be written; only a missing file "does not exist".
+    #[test]
+    fn edit_open_errors_say_what_is_wrong() {
+        let f = Fixture::new("edit-errors");
+        std::fs::create_dir_all(f.dir.join("sub")).unwrap();
+        let out = f.run(&Edit, json!({"path": "sub", "old_string": "a", "new_string": "b"}));
+        assert!(out.is_error && out.content.contains("is a directory"), "{}", out.content);
+        assert!(!out.content.contains("does not exist"), "{}", out.content);
+        let out = f.run(&Edit, json!({"path": "nope.txt", "old_string": "a", "new_string": "b"}));
+        assert!(out.content.contains("does not exist; use `write`"), "{}", out.content);
+        #[cfg(unix)]
+        if !rustix::process::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            f.file("locked.txt", "a\n");
+            f.file("ro.txt", "a\n");
+            std::fs::set_permissions(f.dir.join("locked.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::fs::set_permissions(f.dir.join("ro.txt"), std::fs::Permissions::from_mode(0o444)).unwrap();
+            let out = f.run(&Edit, json!({"path": "locked.txt", "old_string": "a", "new_string": "b"}));
+            assert!(out.is_error && out.content.contains("cannot read `locked.txt`"), "{}", out.content);
+            let out = f.run(&Edit, json!({"path": "ro.txt", "old_string": "a", "new_string": "b"}));
+            assert!(out.is_error && out.content.contains("cannot write `ro.txt`"), "{}", out.content);
+            assert_eq!(f.read("ro.txt"), "a\n");
+        }
     }
 }

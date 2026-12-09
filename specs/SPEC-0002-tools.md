@@ -370,6 +370,50 @@ tools beat many overlapping ones) that is safe by default.
   when no line resembles it that much. Otherwise the new text is there for
   another reason, and the failure shows the closest-match lines around that
   line (numbered, as GRAFT-0035's hint does) in place of the note.
+- **AC107** (review fix, iteration 640; amends AC2 and AC91) `read`, `write`
+  and `edit` open the path `resolve` chose without looking it up by name a
+  second time: relative to a handle on the workspace root, one directory
+  handle at a time, following no symbolic link (`resolve` already followed
+  every link, so a link met now was put there since). On Linux the
+  directories are opened with `openat2(RESOLVE_BENEATH |
+  RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`, falling back to the walk
+  below when that fails (kernels before 5.6, seccomp filters); elsewhere
+  on Unix each directory is opened with `openat(O_DIRECTORY | O_NOFOLLOW)`
+  in the previous one, and `write` creates missing parents the same way
+  (`mkdirat`). The file is opened with `O_NOFOLLOW` in its parent's
+  handle, and that handle's real path (`/proc/self/fd`, `F_GETPATH` on
+  macOS), checked before and after, must be the resolved path's parent
+  (where it can be read). Otherwise the tool fails ("changed while it was
+  being opened ...; not written") and nothing is written, so a directory
+  swapped for a link by a concurrently running (even sandboxed) command
+  never sends a write outside the workspace or to another place in it.
+  `edit` reads and writes through one handle; `write` reads the old text
+  and writes through handles opened this way. On Windows (no `openat`)
+  every directory on the way is checked not to be a link or junction
+  before and after the open, the file is opened without following a
+  reparse point, and its canonical path must be the resolved path; a swap
+  and a swap back between those checks is not caught (residual risk).
+- **AC108** (review fix, iteration 640) `write` and `edit` refuse a path
+  that reaches a protected path (`.git` at any depth, `.oxgraft/`,
+  `.github/workflows/`, `.agents/`, `.claude/`, `.gemini/`, `.mcp.json`,
+  `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`; the core's protected-path list)
+  only through a symbolic link: the approval was asked for another path,
+  and the link may have been swapped in after it. The error names the real
+  path; naming it directly goes through the protected-path approval as
+  usual. Links between unprotected paths are unaffected.
+- **AC109** (review fix, iteration 641; extends GRAFT-0092) `read`, `edit`
+  and `write` never block on a named pipe, socket or device swapped in
+  after their type check: the file is opened non-blocking (`O_NONBLOCK |
+  O_NOCTTY`; a pipe with no reader fails to open for writing), its type
+  is checked on the opened handle, and anything but a regular file is
+  refused ("not a regular file").
+- **AC110** (review fix, iteration 640) Writes still replace the content
+  in place (truncate and write through the opened handle), so a file's
+  mode, owner and hard links are kept, as before.
+- **AC111** (review fix, iteration 642) When `edit` cannot open the file it
+  says why: a directory "is a directory", a file it may not read "cannot
+  read", a file it may read but not write "cannot write"; only a missing
+  file (or a missing parent) "does not exist; use `write` to create it".
 - **AC113** (review fix, iteration 645; amends SPEC-0006 AC9) git's
   `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` are
   one unit for the secret filter of `bash`, custom tools and Oxgraft's

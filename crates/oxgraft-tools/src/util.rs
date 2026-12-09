@@ -59,6 +59,47 @@ pub fn resolve(workspace: &Path, path: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Whether `rel` (workspace-relative) is a path writes to which need the
+/// user's approval in every mode: `.git` at any depth, `.oxgraft/`,
+/// `.github/workflows/`, `.agents/`, `.claude/`, `.gemini/`, and `.mcp.json`,
+/// `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` anywhere. Mirrors the core's
+/// protected-path check (`oxgraft-core` `Agent::protected_path`; keep the two
+/// in step), case-folded where file systems ignore case.
+pub fn protected_rel(rel: &Path) -> bool {
+    let fold = cfg!(any(target_os = "macos", windows));
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let rel = if fold { rel.to_lowercase() } else { rel };
+    const DIRS: &[&str] = &[".oxgraft/", ".github/workflows/", ".agents/", ".claude/", ".gemini/"];
+    const FILES: &[&str] = &[".mcp.json", "AGENTS.md", "CLAUDE.md", "GEMINI.md"];
+    let files = FILES.iter().map(|f| if fold { f.to_lowercase() } else { f.to_string() });
+    rel.split('/').any(|c| c == ".git")
+        || DIRS.iter().any(|d| rel.starts_with(d))
+        || files.into_iter().any(|f| rel == f || rel.ends_with(&format!("/{f}")))
+}
+
+/// Refuse a write whose resolved path `full` is protected ([`protected_rel`])
+/// when `path` as given is not: a symbolic link (perhaps swapped in after the
+/// write was approved, review finding 1) leads there, and the approval asked
+/// about another path (SPEC-0002 AC108). Naming the real path goes through
+/// the protected-path approval as usual.
+pub fn protected_through_link(workspace: &Path, path: &str, full: &Path) -> Option<String> {
+    let root = workspace.canonicalize().ok()?;
+    let real = full.strip_prefix(&root).ok()?;
+    if !protected_rel(real) {
+        return None;
+    }
+    let joined = if Path::new(path).is_absolute() { PathBuf::from(path) } else { root.join(path) };
+    let lexical = normalize(&joined);
+    if lexical.strip_prefix(&root).is_ok_and(protected_rel) {
+        return None;
+    }
+    Some(format!(
+        "`{path}` leads through a symbolic link to `{}`, a protected path; not written. Name that path directly \
+         if you mean to change it (it needs the user's approval)",
+        real.to_string_lossy().replace('\\', "/")
+    ))
+}
+
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {

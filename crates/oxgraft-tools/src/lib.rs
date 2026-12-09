@@ -2,6 +2,7 @@
 
 pub mod background;
 mod bash;
+mod beneath;
 pub mod custom;
 mod extra;
 mod files;
