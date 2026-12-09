@@ -432,3 +432,14 @@ Each name now keeps the set of values it may hold, and a command is judged
 with each (worst wins, at most 64 mixes, more is a rail); a value too long
 to follow that isn't a plain relative name is a rail (SPEC-0006 AC208).
 Test: `values_that_may_hold_are_each_judged`.
+
+## Review fix (iteration 423)
+
+Every lookup of a variable scanned all names set so far, and every copy of
+them (for a substitution, a script or another reading of a command) copied
+them all, so ~300 KB of assignments in `{ }` took more than a second, and
+much longer once every value a name may hold was followed (422). Names now
+live in a hash map shared between copies, with only the names set since a
+copy kept apart; line-wide sets are shared too, and the values kept per
+name are capped (SPEC-0006 AC209). Test:
+`many_assignments_are_judged_in_linear_time`.

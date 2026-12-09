@@ -984,3 +984,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `true && P=-1; kill $P`, `true && P=$(pgrep node); kill $P`,
   `F=~////…(5000 slashes).bashrc; rm $F` and `P='-1' + 5000 spaces; kill $P`
   are rails; `true && F=build/out.txt; rm $F` is not.
+- **AC209** (review fix 423, amends AC194) Judging a line takes time
+  linear in the number of names it sets: a line of 20,000 assignments
+  (200 KB) in a group, a loop or alone is judged in well under 2 s in a
+  debug build (it was quadratic: 3.5 s, and 33 s once every value a name may
+  hold was followed).

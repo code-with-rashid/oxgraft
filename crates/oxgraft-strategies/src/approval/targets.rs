@@ -49,6 +49,9 @@
 //! pipe, here-string or substitution runs the `echo`/`printf` text feeding it,
 //! or fails closed when that can't be read (review fix 388).
 
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
 use super::signals;
 use super::wrappers::{
     ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, here_strings, program, shell_script_args,
@@ -110,10 +113,10 @@ enum Reach {
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
     let Settings { volatile, positional_volatile, set, values } = settings(command);
     let mut vars = Vars {
-        volatile,
+        volatile: Rc::new(volatile),
         positional_volatile,
-        set,
-        line_values: values,
+        set: Rc::new(set),
+        line_values: Rc::new(values),
         mentions: line_mentions_verb(command),
         line_verb: mentions_verb(command),
         finds: captures_pids(command),
@@ -137,9 +140,9 @@ fn line_mentions_verb(command: &str) -> bool {
 /// `f=~/.bashrc; rm "$f"`, `set -- rm -r ~; "$@"`): review fix 387.
 #[derive(Debug, Clone, Default)]
 struct Vars {
-    /// Name and the values it may hold (quotes removed, expansions kept as
-    /// text), latest last (review fix 422).
-    names: Vec<(String, Vec<Val<String>>)>,
+    /// Each name set on the line and the values it may hold (quotes
+    /// removed, expansions kept as text): review fix 422.
+    names: Names,
     /// The values `$0` may hold; none when the line didn't set it.
     zero: Vec<Val<String>>,
     /// The values `$1`… may hold; none when the line didn't set them.
@@ -156,16 +159,70 @@ struct Vars {
     /// Names set in a loop, function body, group or branch (see
     /// [`settings`]): only known when they run, wherever they are read
     /// (review fix 403).
-    volatile: Vec<String>,
+    volatile: Rc<HashSet<String>>,
     /// The positional parameters are set or shifted in such a place.
     positional_volatile: bool,
     /// Every value the line assigns to a name anywhere (see [`settings`]):
     /// a volatile name may hold any of them (review fix 422).
-    line_values: Vec<(String, String)>,
+    line_values: Rc<HashMap<String, Vec<String>>>,
     /// Every name set anywhere on the line (see [`settings`]): a command
     /// word that expands only a name not among them comes from the
     /// environment, not from text on the line (review fix 409).
-    set: Vec<String>,
+    set: Rc<HashSet<String>>,
+}
+
+/// How many names a copy of [`Names`] keeps apart from the shared ones
+/// before it folds them in (review fix 423).
+const LOCAL_NAMES: usize = 16;
+
+/// The values of the names set on a line: the shared ones and those set
+/// since, so a copy for a substitution, a script or another reading of a
+/// command costs little however many names the line sets (review fix 423:
+/// 300 KB of assignments took more than a second, and copies per reading
+/// made it worse).
+#[derive(Debug, Clone, Default)]
+struct Names {
+    shared: Rc<HashMap<String, Vec<Val<String>>>>,
+    local: HashMap<String, Vec<Val<String>>>,
+}
+
+impl Names {
+    fn get(&self, name: &str) -> Option<&Vec<Val<String>>> {
+        self.local.get(name).or_else(|| self.shared.get(name))
+    }
+
+    fn insert(&mut self, name: String, vals: Vec<Val<String>>) {
+        self.local.insert(name, vals);
+        if self.local.len() > LOCAL_NAMES {
+            Rc::make_mut(&mut self.shared).extend(self.local.drain());
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.shared.is_empty()
+    }
+
+    /// Every name, each once.
+    fn all(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.shared.keys().cloned().collect();
+        out.extend(self.local.keys().filter(|k| !self.shared.contains_key(*k)).cloned());
+        out
+    }
+
+    /// The names whose values may differ between `self` and `other`, two
+    /// copies of one [`Names`]: only those set since, unless one folded.
+    fn differing(&self, other: &Names) -> Vec<String> {
+        if !Rc::ptr_eq(&self.shared, &other.shared) {
+            let mut out = self.all();
+            out.extend(other.all());
+            out.sort();
+            out.dedup();
+            return out;
+        }
+        let mut out: Vec<String> = self.local.keys().cloned().collect();
+        out.extend(other.local.keys().filter(|k| !self.local.contains_key(*k)).cloned());
+        out
+    }
 }
 
 /// Whether `command` runs a program that finds pids by name (`pgrep`,
@@ -197,7 +254,7 @@ fn captures_pids(command: &str) -> bool {
 fn from_environment(w: &Word, vars: &Vars) -> bool {
     let v = w.0.as_str();
     let name = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')).or_else(|| v.strip_prefix('$'));
-    !v.contains(SUBST_MARK) && name.is_some_and(|n| is_name(n) && !vars.set.iter().any(|s| s == n))
+    !v.contains(SUBST_MARK) && name.is_some_and(|n| is_name(n) && !vars.set.contains(n))
 }
 
 /// The names set anywhere on `command` that a loop, a function body or
@@ -212,7 +269,7 @@ fn from_environment(w: &Word, vars: &Vars) -> bool {
 /// fix 409), and every value an assignment there gives a name (review fix
 /// 422).
 fn settings(command: &str) -> Settings {
-    let (mut names, mut anywhere): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let (mut names, mut anywhere): (HashSet<String>, HashSet<String>) = (HashSet::new(), HashSet::new());
     let mut positional = false;
     let (flat, marks) = flatten_groups_marked(command);
     let parts = split_quoted(&flat);
@@ -236,8 +293,8 @@ fn settings(command: &str) -> Settings {
         let held = groups != 0 || blocks != 0 || looped;
         let mut bump = |name: &str| {
             for (list, add) in [(&mut anywhere, true), (&mut names, held)] {
-                if add && !list.iter().any(|n| n == name) {
-                    list.push(name.to_string());
+                if add && !list.contains(name) {
+                    list.insert(name.to_string());
                 }
             }
         };
@@ -265,19 +322,29 @@ fn settings(command: &str) -> Settings {
             bump(name);
         }
     }
-    // The values, read with substitutions lifted (`P=$(pgrep x)`).
-    let mut values = Vec::new();
+    // The values, read with substitutions lifted (`P=$(pgrep x)`); past
+    // [`MAX_VARIANTS`] for one name a read of it is a rail anyway.
+    let mut values: HashMap<String, Vec<String>> = HashMap::new();
+    let mut add = |name: &str, value: &str| {
+        let list = values.entry(name.to_string()).or_default();
+        if list.len() <= MAX_VARIANTS && !list.iter().any(|v| v == value) {
+            list.push(value.to_string());
+        }
+    };
     let (outer, _) = lift_substitutions(command, Cx::default());
     for part in split_quoted(&flatten_groups(&outer)) {
         let part = part.trim();
         match shell_sets(part) {
-            Some(Sets::Vars(vars)) => values.extend(vars),
+            Some(Sets::Vars(vars)) => {
+                for (name, value) in vars {
+                    add(&name, &value);
+                }
+            }
             Some(Sets::Positional(_)) => {}
             None => {
                 for word in assignment_words(part).unwrap_or_default() {
                     if let Some((name, false)) = assignment_name(&word) {
-                        let value = word.split_once('=').map_or("", |(_, v)| v);
-                        values.push((name.to_string(), value.to_string()));
+                        add(name, word.split_once('=').map_or("", |(_, v)| v));
                     }
                 }
             }
@@ -288,10 +355,10 @@ fn settings(command: &str) -> Settings {
 
 /// What [`settings`] reads from a line.
 struct Settings {
-    volatile: Vec<String>,
+    volatile: HashSet<String>,
     positional_volatile: bool,
-    set: Vec<String>,
-    values: Vec<(String, String)>,
+    set: HashSet<String>,
+    values: HashMap<String, Vec<String>>,
 }
 
 /// Whether `word` is a shell variable name.
@@ -386,9 +453,13 @@ enum Val<T> {
     TooLong,
 }
 
-/// `vals` with `more` added, each once.
+/// `vals` with `more` added, each once; past [`MAX_VARIANTS`] the rest is
+/// left out, as a read of so many is a rail anyway (review fix 423).
 fn union<T: PartialEq + Clone>(mut vals: Vec<Val<T>>, more: &[Val<T>]) -> Vec<Val<T>> {
     for v in more {
+        if vals.len() > MAX_VARIANTS {
+            break;
+        }
         if !vals.contains(v) {
             vals.push(v.clone());
         }
@@ -416,16 +487,14 @@ impl Vars {
     /// hold (see [`settings`]) may also hold whatever the line gives it
     /// anywhere, or what it held before (review fix 422).
     fn choices(&self, name: &str) -> Option<Vec<Val<String>>> {
-        let learned = self.names.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.clone());
-        if !self.volatile.iter().any(|v| v == name) {
+        let learned = self.names.get(name).cloned();
+        if !self.volatile.contains(name) {
             return learned;
         }
         let mut vals = union(learned.unwrap_or_default(), &[Val::Unknown]);
-        for (n, value) in &self.line_values {
-            if n == name {
-                let v = if value.len() <= MAX_VALUE { Val::Known(value.clone()) } else { too_long(value) };
-                vals = union(vals, &[v]);
-            }
+        for value in self.line_values.get(name).into_iter().flatten() {
+            let v = if value.len() <= MAX_VALUE { Val::Known(value.clone()) } else { too_long(value) };
+            vals = union(vals, &[v]);
         }
         Some(vals)
     }
@@ -444,7 +513,7 @@ impl Vars {
     fn set(&mut self, name: &str, val: Val<String>, certain: bool) {
         let vals =
             if certain { vec![val] } else { union(self.choices(name).unwrap_or_else(|| vec![Val::Unknown]), &[val]) };
-        self.names.push((name.to_string(), vals));
+        self.names.insert(name.to_string(), vals);
     }
 
     /// Records the positional parameters `vals`, like [`Vars::set`]; where
@@ -503,7 +572,7 @@ impl Vars {
                     } else {
                         union(self.choices(name).unwrap_or_else(|| vec![Val::Unknown]), &joined)
                     };
-                    self.names.push((name.to_string(), vals));
+                    self.names.insert(name.to_string(), vals);
                 }
             }
         }
@@ -533,8 +602,7 @@ impl Vars {
             _ => false,
         };
         if unknown_code {
-            let names: Vec<String> = self.names.iter().map(|(n, _)| n.clone()).collect();
-            for name in names {
+            for name in self.names.all() {
                 self.set(&name, Val::Unknown, false);
             }
             self.set_args(vec![Val::Unknown], false);
@@ -544,21 +612,13 @@ impl Vars {
     /// Joins what another reading of the same command learned (see
     /// [`walk`]): each name may hold what either gave it.
     fn merge(&mut self, other: &Vars) {
-        let mut names: Vec<&str> = Vec::new();
-        for (n, _) in self.names.iter().chain(&other.names) {
-            if !names.contains(&n.as_str()) {
-                names.push(n);
-            }
-        }
-        let mut joined = Vec::new();
-        for name in names {
-            let (a, b) = (self.choices(name), other.choices(name));
+        for name in self.names.differing(&other.names) {
+            let (a, b) = (self.choices(&name), other.choices(&name));
             if a != b {
                 let vals = union(a.unwrap_or_else(|| vec![Val::Unknown]), &b.unwrap_or_else(|| vec![Val::Unknown]));
-                joined.push((name.to_string(), vals));
+                self.names.insert(name, vals);
             }
         }
-        self.names.extend(joined);
         if self.args != other.args {
             self.args = union(self.arg_choices(), &other.arg_choices());
         }
@@ -637,9 +697,10 @@ impl Vars {
 
     /// The parameters `part` expands outside single quotes, each once.
     fn references(part: &str) -> Vec<&str> {
+        let mut seen = HashSet::new();
         let mut out: Vec<&str> = Vec::new();
         Self::scan(part, |name, _, _| {
-            if !out.contains(&name) {
+            if seen.insert(name) {
                 out.push(name);
             }
         });
@@ -3425,6 +3486,22 @@ mod tests {
         let (why, took) = timed(&format!("{sets}echo {reads}"));
         assert_eq!(why, Some(TOO_LARGE));
         assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+    }
+
+    // Review fix 423, SPEC-0006 AC209: a line of many assignments (200 KB)
+    // is judged in time linear in its length (it was quadratic).
+    #[test]
+    fn many_assignments_are_judged_in_linear_time() {
+        let names = |n: usize| (0..n).map(|i| format!("a{i}=1; ")).collect::<String>();
+        for cmd in [
+            format!("{{ {}}}; rm $a1", names(20_000)),
+            format!("{}rm $a1", names(20_000)),
+            format!("for i in 1; do {}rm -f $a1; done", names(20_000)),
+        ] {
+            let (why, took) = timed(&cmd);
+            assert_eq!(why, None, "{}…", &cmd[..30]);
+            assert!(took < std::time::Duration::from_secs(2), "{}… took {took:?}", &cmd[..30]);
+        }
     }
 
     // Review fix 421, SPEC-0006 AC207: after `source`, `eval` of unknown
