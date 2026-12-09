@@ -137,3 +137,26 @@ Windows has no writers. Tests: worktree
 `writers_need_a_sandbox_rooted_in_their_worktree`; agent_loop
 `writing_subagents_need_an_os_sandbox`; e2e
 `writing_subagents_work_in_worktrees_until_applied`.
+
+## Review fix (iteration 553)
+
+When the workspace was a subdirectory of its repository, the worktree (the
+whole repository) was the subagent's workspace, wider than its parent's, and
+`apply` ran `git apply` in the subdirectory: git silently skipped every path
+outside it, yet `apply` reported those files as applied and deleted the
+worktree and branch, losing the work. Now the subagent's workspace is the
+same subdirectory of its worktree (`git rev-parse --show-prefix`), changes are
+listed relative to the workspace, paths changed outside it are listed apart,
+and `apply` refuses such a worktree, naming the paths, applying nothing and
+keeping the worktree and branch (fail closed, SPEC-0003 AC172). Tests:
+worktree `apply_refuses_changes_outside_a_subdirectory_workspace_and_keeps_them`;
+agent_loop `writing_subagent_of_a_subdirectory_workspace_works_in_its_place`.
+
+## Review fix (iteration 554)
+
+From a subdirectory workspace, `git ls-files --others` paths are relative to
+it but were copied to the worktree's root, so the subagent never saw the
+user's untracked files where they belong and they polluted its base. They are
+now copied to `<worktree>/<subdir>/…`, and the subagent's own `.oxgraft/` there
+is ignored (SPEC-0003 AC173). Test: worktree
+`untracked_files_of_a_subdirectory_workspace_land_in_its_place`.

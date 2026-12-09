@@ -3618,6 +3618,49 @@ fn writing_subagent_edits_land_in_its_worktree() {
     assert!(oxgraft_core::worktree::list(&ws.0).is_empty());
 }
 
+// SPEC-0003 AC172 (review fix, iteration 553): when the workspace is a
+// subdirectory of its repository, a writing subagent works in that
+// subdirectory of its worktree, confined to it like its parent.
+#[test]
+fn writing_subagent_of_a_subdirectory_workspace_works_in_its_place() {
+    let Some(repo) = git_ws("writer-sub") else { return };
+    std::fs::create_dir_all(repo.0.join("pkg")).unwrap();
+    std::fs::write(repo.0.join("pkg/p.txt"), "pee\n").unwrap();
+    for args in [&["add", "."][..], &["commit", "-q", "-m", "pkg"]] {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&repo.0)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+    let ws = Ws(repo.0.join("pkg"));
+    let person = Person(Default::default());
+    run_writer(
+        &ws,
+        true,
+        &person,
+        json!({"turns": [
+            {"tool_calls": [{"name": "task", "input": {"description": "add b", "prompt": "add b.txt", "isolation": "worktree"}}]},
+            {"tool_calls": [
+                {"name": "write", "input": {"path": "b.txt", "content": "bee\n"}},
+                {"name": "write", "input": {"path": "../outside.txt", "content": "x"}}
+            ]},
+            {"text": "REPORT"},
+            {"text": "done"}
+        ]}),
+    );
+    let kept = oxgraft_core::worktree::list(&ws.0);
+    let changes = kept[0].as_ref().unwrap();
+    assert_eq!(changes.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["b.txt"]);
+    assert!(changes.outside.is_empty(), "the subagent could not write outside its workspace");
+    assert_eq!(std::fs::read_to_string(changes.path.join("pkg/b.txt")).unwrap(), "bee\n");
+    assert!(!changes.path.join("b.txt").exists() && !changes.path.join("outside.txt").exists());
+    oxgraft_core::worktree::apply(&ws.0, &changes.record.id).unwrap();
+    assert_eq!(std::fs::read_to_string(ws.0.join("b.txt")).unwrap(), "bee\n");
+}
+
 // SPEC-0003 AC60 (GRAFT-0176): off by default; `task` stays read-only and
 // `isolation` is refused without creating anything.
 #[test]

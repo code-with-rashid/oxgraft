@@ -670,3 +670,17 @@ trips. Every step is an event on the protocol stream.
   the same file), and at most 4 KiB of it. A link, pipe or device there is
   kept as unmarked, so a sandboxed command can't make prune hang or run
   out of memory.
+- **AC172** (review fix, iteration 553, amends AC61/AC63) When the
+  workspace is a subdirectory of its git repository, a writing subagent's
+  workspace is that subdirectory of its worktree (which holds the whole
+  repository), so it is confined like its parent. Its changes are listed
+  relative to the workspace; any path changed outside the workspace is
+  listed apart (relative to the repository root), and `oxgraft worktree
+  apply` then refuses with an error naming those paths, the worktree and its
+  branch, applies nothing and keeps the worktree and branch (fail closed),
+  instead of reporting files as applied that `git apply` silently skipped.
+  What `apply` reports is exactly what it applied.
+- **AC173** (review fix, iteration 554, amends AC61) From a workspace that
+  is a subdirectory of its repository, the workspace's untracked files are
+  copied to the same place under the worktree (`<worktree>/<subdir>/…`), not
+  its root; the subagent's own `.oxgraft/` there is never part of its work.

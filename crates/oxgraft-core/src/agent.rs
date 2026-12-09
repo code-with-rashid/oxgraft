@@ -1202,7 +1202,14 @@ impl<'a> Agent<'a> {
         });
         let mut config = self.config.clone();
         config.scratchpad_workspace = Some(self.config.scratchpad_workspace().to_path_buf());
-        config.workspace = path.clone();
+        // The worktree holds the whole repository; a workspace that is a
+        // subdirectory of it confines the subagent to that subdirectory there
+        // (SPEC-0003 AC172).
+        let prefix = crate::worktree::prefix(ws).map_err(|e| {
+            let _ = crate::worktree::discard(ws, &record.id);
+            ToolOutput::error(format!("could not start a writing subagent: {e}. Nothing was changed."))
+        })?;
+        config.workspace = crate::worktree::workspace_in(&path, &prefix);
         config.model = self.backend(1).1.to_string();
         config.subagents = false;
         config.writing_subagents = false;

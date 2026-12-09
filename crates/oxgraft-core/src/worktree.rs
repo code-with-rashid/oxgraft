@@ -51,8 +51,14 @@ pub struct FileChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changes {
     pub record: Record,
+    /// The worktree's root (the whole repository is checked out there).
     pub path: PathBuf,
+    /// Files changed inside the workspace, relative to it.
     pub files: Vec<FileChange>,
+    /// Paths changed outside the workspace (when it is a subdirectory of its
+    /// repository), relative to the repository root. [`apply`] refuses a
+    /// worktree with any (SPEC-0003 AC172).
+    pub outside: Vec<String>,
 }
 
 impl Changes {
@@ -68,7 +74,16 @@ impl Changes {
                 _ => format!("  {} (binary)", f.path),
             });
         }
-        format!("{} file(s) changed, +{added} -{removed}\n{}", self.files.len(), lines.join("\n"))
+        let mut text = format!("{} file(s) changed, +{added} -{removed}\n{}", self.files.len(), lines.join("\n"));
+        if !self.outside.is_empty() {
+            text.push_str(&format!(
+                "\n{} path(s) changed outside the workspace (relative to the repository root), so `apply` \
+                 refuses this worktree:\n  {}",
+                self.outside.len(),
+                self.outside.join("\n  ")
+            ));
+        }
+        text
     }
 }
 
@@ -116,6 +131,21 @@ fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
 fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = crate::git::command(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() { Ok(out.stdout) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+}
+
+/// Where the workspace `ws` sits in its repository (`git rev-parse
+/// --show-prefix`): `""` at the top level, else `"sub/dir/"` (SPEC-0003 AC172).
+pub fn prefix(ws: &Path) -> Result<String, String> {
+    git(&crate::checkpoint::plain_path(ws), &["rev-parse", "--show-prefix"])
+}
+
+/// The workspace's own directory inside the worktree `wt`: the worktree holds
+/// the whole repository, so a workspace that is a subdirectory of it is the
+/// same subdirectory there (SPEC-0003 AC172).
+pub fn workspace_in(wt: &Path, prefix: &str) -> PathBuf {
+    let mut dir = wt.to_path_buf();
+    dir.extend(prefix.split('/').filter(|p| !p.is_empty()));
+    dir
 }
 
 /// Make sure `.oxgraft/` is ignored by the user's own git (status, diff, add).
@@ -190,8 +220,13 @@ fn remove(ws: &Path, path: &Path, branch: &str) {
 
 /// Copy the workspace's uncommitted changes into the new worktree `wt`: tracked
 /// changes (staged or not) as a binary patch against HEAD, untracked files that
-/// aren't ignored as copies. Symlinks and oversized sets are refused.
-fn copy_uncommitted(ws: &Path, wt: &Path) -> Result<(), String> {
+/// aren't ignored as copies. Symlinks and oversized sets are refused. The
+/// patch's paths are relative to the repository root, so it applies at the
+/// worktree's root; untracked files are listed relative to `ws` and copied to
+/// the workspace's place in the worktree (`prefix`), so a workspace that is a
+/// subdirectory of its repository finds them where they belong (SPEC-0003
+/// AC173).
+fn copy_uncommitted(ws: &Path, wt: &Path, prefix: &str) -> Result<(), String> {
     let patch = git_bytes(ws, &["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"])?;
     if !patch.is_empty() {
         git_stdin(wt, &["apply", "--binary", "--whitespace=nowarn", "-"], &patch)
@@ -219,7 +254,7 @@ fn copy_uncommitted(ws: &Path, wt: &Path) -> Result<(), String> {
         if total > MAX_UNTRACKED_BYTES {
             return Err("the workspace's untracked files are over 64 MiB; commit, ignore or remove some first".into());
         }
-        let to = wt.join(&rel);
+        let to = workspace_in(wt, prefix).join(&rel);
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{rel}: {e}"))?;
         }
@@ -267,7 +302,13 @@ pub fn create_for_subagent(ws: &Path, label: &str) -> Result<(PathBuf, Record), 
     let ws = &crate::checkpoint::plain_path(ws);
     let (path, branch, id) = add(ws, "a writing subagent (`isolation: \"worktree\"`)")?;
     let made = (|| {
-        copy_uncommitted(ws, &path)?;
+        let prefix = prefix(ws)?;
+        copy_uncommitted(ws, &path, &prefix)?;
+        // The subagent works in the workspace's place in the worktree; its
+        // sessions and outputs (`.oxgraft/` there) stay out of its commits.
+        let inner = workspace_in(&path, &prefix);
+        std::fs::create_dir_all(&inner).map_err(|e| e.to_string())?;
+        ignore_state_dir(&inner)?;
         commit_all(&path, "uncommitted changes from the workspace")?;
         let base = git(&path, &["rev-parse", "HEAD"])?;
         let created = crate::prompt::civil_date(
@@ -301,8 +342,10 @@ fn intact(path: &Path, record: &Record) -> Result<(), String> {
 }
 
 /// The subagent's work in a worktree: `base..HEAD` after committing what is
-/// left uncommitted, as `--numstat`.
-fn changes_of(path: &Path, record: &Record) -> Result<Vec<FileChange>, String> {
+/// left uncommitted, as `--numstat`: the files inside the workspace (at
+/// `prefix` in the repository) relative to it, and every path changed outside
+/// it relative to the repository root (both paths of a rename count).
+fn changes_of(path: &Path, record: &Record, prefix: &str) -> Result<(Vec<FileChange>, Vec<String>), String> {
     let stat = git(path, &["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", &record.base, "HEAD"])?;
     let mut files = Vec::new();
     let mut parts = stat.split('\0').filter(|p| !p.is_empty());
@@ -316,13 +359,16 @@ fn changes_of(path: &Path, record: &Record) -> Result<Vec<FileChange>, String> {
         } else {
             name.to_string()
         };
+        let Some(inside) = name.strip_prefix(prefix) else { continue };
         files.push(FileChange {
-            path: name,
+            path: inside.to_string(),
             added: added.and_then(|a| a.parse().ok()),
             removed: removed.and_then(|r| r.parse().ok()),
         });
     }
-    Ok(files)
+    let names = git(path, &["diff", "--name-only", "--no-renames", "-z", &record.base, "HEAD"])?;
+    let outside = names.split('\0').filter(|p| !p.is_empty() && !p.starts_with(prefix)).map(str::to_string).collect();
+    Ok((files, outside))
 }
 
 /// After a writing subagent: commit its work in the worktree and summarise it.
@@ -333,13 +379,13 @@ pub fn finish(ws: &Path, path: &Path, record: &Record) -> Result<Option<Changes>
     let title = if record.label.is_empty() { "subagent changes".to_string() } else { record.label.clone() };
     intact(path, record)?;
     commit_all(path, &title)?;
-    let files = changes_of(path, record)?;
-    if files.is_empty() {
+    let (files, outside) = changes_of(path, record, &prefix(ws)?)?;
+    if files.is_empty() && outside.is_empty() {
         remove(ws, path, &record.branch);
         let _ = std::fs::remove_file(record_path(ws, &record.id));
         return Ok(None);
     }
-    Ok(Some(Changes { record: record.clone(), path: path.to_path_buf(), files }))
+    Ok(Some(Changes { record: record.clone(), path: path.to_path_buf(), files, outside }))
 }
 
 /// Ids are what [`crate::Session::new`] makes: digits, dashes and hex.
@@ -379,8 +425,9 @@ pub fn list(ws: &Path) -> Vec<Result<Changes, (String, String)>> {
                 return Err((id, "its worktree directory is missing; `discard` it".into()));
             }
             intact(&path, &record).and_then(|_| commit_all(&path, "changes")).map_err(|e| (id.clone(), e))?;
-            let files = changes_of(&path, &record).map_err(|e| (id.clone(), e))?;
-            Ok(Changes { record, path, files })
+            let (files, outside) =
+                prefix(ws).and_then(|p| changes_of(&path, &record, &p)).map_err(|e| (id.clone(), e))?;
+            Ok(Changes { record, path, files, outside })
         })
         .collect()
 }
@@ -388,7 +435,10 @@ pub fn list(ws: &Path) -> Vec<Result<Changes, (String, String)>> {
 /// Apply the subagent's work in worktree `id` to the workspace (`git apply` of
 /// `base..HEAD`, checked first, so nothing is half-applied), then remove the
 /// worktree. If it doesn't apply cleanly the workspace and the worktree are
-/// left as they were. Returns the changes applied.
+/// left as they were. Returns the changes applied (paths relative to the
+/// workspace). A worktree that changed anything outside the workspace (one
+/// that is a subdirectory of its repository) is refused and kept: `git apply`
+/// would silently skip those paths (SPEC-0003 AC172).
 pub fn apply(ws: &Path, id: &str) -> Result<Changes, String> {
     let ws = &crate::checkpoint::plain_path(ws);
     let record = load(ws, id)?;
@@ -398,7 +448,18 @@ pub fn apply(ws: &Path, id: &str) -> Result<Changes, String> {
     }
     intact(&path, &record)?;
     commit_all(&path, "changes")?;
-    let files = changes_of(&path, &record)?;
+    let (files, outside) = changes_of(&path, &record, &prefix(ws)?)?;
+    if !outside.is_empty() {
+        return Err(format!(
+            "worktree `{id}` changed {} path(s) outside the workspace (relative to the repository root: {}), \
+             so nothing was applied. It is kept at {} on branch {}: merge it from the repository root with git, \
+             or `oxgraft worktree discard {id}`",
+            outside.len(),
+            outside.join(", "),
+            path.display(),
+            record.branch
+        ));
+    }
     let patch = git_bytes(&path, &["diff", "--binary", "--no-ext-diff", "--no-textconv", &record.base, "HEAD"])?;
     if !patch.is_empty() {
         git_stdin(ws, &["apply", "--check", "--binary", "-"], &patch).map_err(|e| {
@@ -406,7 +467,7 @@ pub fn apply(ws: &Path, id: &str) -> Result<Changes, String> {
         })?;
         git_stdin(ws, &["apply", "--binary", "-"], &patch).map_err(|e| format!("git apply failed: {e}"))?;
     }
-    let changes = Changes { record: record.clone(), path: path.clone(), files };
+    let changes = Changes { record: record.clone(), path: path.clone(), files, outside };
     remove(ws, &path, &record.branch);
     let _ = std::fs::remove_file(record_path(ws, id));
     Ok(changes)
@@ -518,6 +579,75 @@ mod tests {
             assert!(list(&ws).is_empty() && !root(&ws).read_dir().unwrap().any(|_| true), "nothing left behind");
             let _ = std::fs::remove_dir_all(&ws);
         }
+    }
+
+    /// A repository whose workspace is its subdirectory `pkg` (holding `a.txt`).
+    fn repo_with_subdir(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("oxgraft-wt-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        sh(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("pkg/a.txt"), "one\n").unwrap();
+        sh(&dir, &["add", "."]);
+        sh(&dir, &["commit", "-q", "-m", "init"]);
+        (dir.clone(), dir.join("pkg"))
+    }
+
+    // SPEC-0003 AC172 (review fix, iteration 553): from a repository
+    // subdirectory, a worktree that changed paths outside the workspace is
+    // refused, not reported as applied; the worktree and branch are kept.
+    #[test]
+    fn apply_refuses_changes_outside_a_subdirectory_workspace_and_keeps_them() {
+        let (root, ws) = repo_with_subdir("escape");
+        assert_eq!(prefix(&ws).unwrap(), "pkg/");
+        let (path, record) = create_for_subagent(&ws, "x").unwrap();
+        assert!(workspace_in(&path, "pkg/").join("a.txt").is_file(), "the workspace's place in the worktree");
+        std::fs::write(path.join("outside.txt"), "planted\n").unwrap();
+        std::fs::write(path.join("pkg/a.txt"), "one\ntwo\n").unwrap();
+        let changes = finish(&ws, &path, &record).unwrap().expect("kept");
+        assert_eq!(changes.files, vec![FileChange { path: "a.txt".into(), added: Some(1), removed: Some(0) }]);
+        assert_eq!(changes.outside, ["outside.txt"]);
+        assert!(changes.summary().contains("outside the workspace"), "{}", changes.summary());
+        let err = apply(&ws, &record.id).unwrap_err();
+        assert!(err.contains("outside.txt") && err.contains("nothing was applied") && err.contains(&record.branch));
+        assert!(!root.join("outside.txt").exists());
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "one\n", "all or nothing");
+        assert!(path.join("outside.txt").exists() && load(&ws, &record.id).is_ok(), "the worktree is kept");
+        assert!(git(&ws, &["rev-parse", "--verify", &record.branch]).is_ok(), "the branch is kept");
+        assert_eq!(list(&ws)[0].as_ref().unwrap().outside, ["outside.txt"]);
+        discard(&ws, &record.id).unwrap();
+
+        // Changes inside the workspace apply, reported relative to it.
+        let (path, record) = create_for_subagent(&ws, "y").unwrap();
+        std::fs::write(path.join("pkg/b.txt"), "bee\n").unwrap();
+        finish(&ws, &path, &record).unwrap().expect("kept");
+        let applied = apply(&ws, &record.id).unwrap();
+        assert_eq!(applied.files, vec![FileChange { path: "b.txt".into(), added: Some(1), removed: Some(0) }]);
+        assert!(applied.outside.is_empty());
+        assert_eq!(std::fs::read_to_string(ws.join("b.txt")).unwrap(), "bee\n");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // SPEC-0003 AC173 (review fix, iteration 554): from a repository
+    // subdirectory, untracked files are copied to the workspace's place in the
+    // worktree, not its root.
+    #[test]
+    fn untracked_files_of_a_subdirectory_workspace_land_in_its_place() {
+        let (root, ws) = repo_with_subdir("subdir");
+        std::fs::create_dir_all(ws.join("d")).unwrap();
+        std::fs::write(ws.join("new.txt"), "fresh\n").unwrap();
+        std::fs::write(ws.join("d/deep.txt"), "deep\n").unwrap();
+        let (path, record) = create_for_subagent(&ws, "x").unwrap();
+        assert!(!path.join("new.txt").exists(), "not at the worktree's root");
+        assert_eq!(std::fs::read_to_string(path.join("pkg/new.txt")).unwrap(), "fresh\n");
+        assert_eq!(std::fs::read_to_string(path.join("pkg/d/deep.txt")).unwrap(), "deep\n");
+        // They are part of the base, and the subagent's own `.oxgraft/` is not its work.
+        std::fs::create_dir_all(path.join("pkg/.oxgraft/sessions")).unwrap();
+        std::fs::write(path.join("pkg/.oxgraft/sessions/s.json"), "{}").unwrap();
+        assert_eq!(finish(&ws, &path, &record).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A sandbox with a fixed confinement, for [`sandbox_refusal`].
