@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–598 (412–413, 424–429, 450–459 and 484–485 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–598 and 607–612 (412–413, 424–429, 450–459 and 484–485 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -76,9 +76,11 @@ ADR 0021 (tools mask known secrets before they cut or save output: a
 tool's truncation point can reach the model partly unmasked, and saved full
 outputs under `.oxgraft/outputs/` are unmasked).
 Also for the maintainer (planted-workspace fixes 577–584): in an untrusted
-workspace the user's own hooks and MCP servers now start in the home
-directory with a filtered PATH (hooks get `OXGRAFT_WORKSPACE`; a formatter
-hook needs `cd "$OXGRAFT_WORKSPACE"`). `verify_command` still runs in the
+workspace the user's own hooks and MCP servers start in a private empty
+per-run directory with a filtered PATH (hooks get `OXGRAFT_WORKSPACE`; a
+formatter hook needs `cd "$OXGRAFT_WORKSPACE"`); MCP servers given relative
+paths are refused; `cwd = "workspace"` in the user config opts an entry back
+in (607–609). `verify_command` still runs in the
 workspace by design; turning it off in untrusted workspaces is the
 fail-closed option if wanted. The same holds for `finish_check`, and a
 user-configured language server runs the repository's build scripts once a
