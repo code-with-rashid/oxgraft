@@ -255,7 +255,7 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_STOPPED: u8 = 3;
 
 fn available() -> Available {
-    available_with(Vec::new(), &[])
+    available_with(Vec::new(), &[], None)
 }
 
 /// A new git worktree for a run (GRAFT-0102, after Claude Code's `--worktree`):
@@ -449,7 +449,7 @@ fn approvals_suggest(common: &Common, min: usize) -> CliResult {
     let profile = Profile::from_toml(&profile_text).map_err(usage)?;
     let mut rules = mode_rules(&cfg.approval_mode).map_err(usage)?;
     rules.extend(cfg.rules.clone());
-    let toolkit = Toolkit::assemble(profile, available_with(rules, &[])).map_err(usage)?;
+    let toolkit = Toolkit::assemble(profile, available_with(rules, &[], Some(&ws))).map_err(usage)?;
     // Session files in an untrusted workspace may have come with the repository,
     // so their "approvals" prove nothing (C6 review fix, as for other workspace files).
     if !cfg.trusted {
@@ -469,7 +469,10 @@ fn approvals_suggest(common: &Common, min: usize) -> CliResult {
         |c| {
             toolkit.approval.decide(&Action { tool: "bash".into(), resource: c.into() }) == oxgraft_seams::Decision::Ask
         },
-        |c| oxgraft_strategies::approval::shell_risk(c).is_some(),
+        |c| {
+            oxgraft_strategies::approval::shell_risk_in(c, &oxgraft_strategies::approval::workspace_roots(&ws))
+                .is_some()
+        },
         |c| secrets.mask(c),
     );
     if found.is_empty() {
@@ -488,16 +491,27 @@ fn approvals_suggest(common: &Common, min: usize) -> CliResult {
 }
 
 /// `sandbox_network`: hosts sandboxed commands may reach through the egress
-/// proxy (GRAFT-0174); empty leaves every sandbox as it is.
-fn available_with(rules: Vec<oxgraft_strategies::approval::Rule>, sandbox_network: &[String]) -> Available {
+/// proxy (GRAFT-0174); empty leaves every sandbox as it is. `ws`: the
+/// workspace shell commands run in, so the target rails read an absolute path
+/// into it as inside (review fix 376).
+fn available_with(
+    rules: Vec<oxgraft_strategies::approval::Rule>,
+    sandbox_network: &[String],
+    ws: Option<&Path>,
+) -> Available {
+    let ordered = |rules| {
+        let policy = oxgraft_strategies::approval::OrderedRules::with_extra(rules);
+        match ws {
+            Some(ws) => policy.in_workspace(ws),
+            None => policy,
+        }
+    };
     Available {
         edit_formats: oxgraft_strategies::edit_formats(),
         contexts: oxgraft_strategies::contexts(),
         approvals: vec![
-            Box::new(oxgraft_strategies::approval::OrderedRules::with_extra(rules.clone())),
-            Box::new(oxgraft_strategies::approval::InertReads::new(
-                oxgraft_strategies::approval::OrderedRules::with_extra(rules),
-            )),
+            Box::new(ordered(rules.clone())),
+            Box::new(oxgraft_strategies::approval::InertReads::new(ordered(rules))),
             Box::new(oxgraft_strategies::approval::AllowAll),
         ],
         sandboxes: oxgraft_strategies::sandboxes()
@@ -972,7 +986,8 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     let mut rules = mode_rules(&cfg.approval_mode).map_err(usage)?;
     rules.extend(cfg.rules.clone());
     rules.extend(flag_rules(&common.allow_tool, &common.deny_tool));
-    let toolkit = Toolkit::assemble(profile, available_with(rules.clone(), &cfg.sandbox_network)).map_err(usage)?;
+    let toolkit =
+        Toolkit::assemble(profile, available_with(rules.clone(), &cfg.sandbox_network, Some(&ws))).map_err(usage)?;
     let mut config = AgentConfig::new(&model_ref.model, ws.clone());
     config.max_turns = cfg.max_turns;
     config.max_tokens = cfg.max_tokens;
@@ -1069,7 +1084,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             Some(lsp) => {
                 let profile = Profile::from_toml(&profile_text).map_err(usage)?;
                 let gate = DiagnosticsGate::new(Box::leak(Box::new(
-                    Toolkit::assemble(profile, available_with(gate_rules(rules), &cfg.sandbox_network))
+                    Toolkit::assemble(profile, available_with(gate_rules(rules), &cfg.sandbox_network, Some(&ws)))
                         .map_err(usage)?,
                 )));
                 if !gate.allows("") {
@@ -1308,9 +1323,9 @@ fn run(
     // One process per session (GRAFT-0126); released when `run` returns.
     let _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
     let approver: Box<dyn Approver> = if common.yes || json || !std::io::stdin().is_terminal() {
-        if common.yes { Box::new(Unattended { risky: common.yes_risky }) } else { Box::new(Fixed(Answer::No)) }
+        if common.yes { Box::new(Unattended::new(common.yes_risky, &s.ws)) } else { Box::new(Fixed(Answer::No)) }
     } else {
-        Box::new(TerminalApprover)
+        Box::new(TerminalApprover::new(&s.ws))
     };
     if !json
         && !output.quiet
@@ -1871,8 +1886,11 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
     // What this chat enforces, kept in the session (GRAFT-0139).
     session.restrictions = flag_restrictions(common);
     let mut restrictions = session.restrictions.clone();
-    let approver: Box<dyn Approver> =
-        if common.yes { Box::new(Unattended { risky: common.yes_risky }) } else { Box::new(TerminalApprover) };
+    let approver: Box<dyn Approver> = if common.yes {
+        Box::new(Unattended::new(common.yes_risky, &s.ws))
+    } else {
+        Box::new(TerminalApprover::new(&s.ws))
+    };
     // One toolkit per approval mode, so `/mode` can switch without restarting;
     // rebuilt with extra deny rules when `/resume` picks up a session's
     // (GRAFT-0139). They live until exit, like switched-to providers.
@@ -1886,7 +1904,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                 rules.extend(flag_rules(&[], deny));
                 let rules = if gate { gate_rules(rules) } else { rules };
                 let profile = Profile::from_toml(&s.profile_text).map_err(usage)?;
-                Toolkit::assemble(profile, available_with(rules, &s.sandbox_network)).map_err(usage)
+                Toolkit::assemble(profile, available_with(rules, &s.sandbox_network, Some(&s.ws))).map_err(usage)
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Box::leak(toolkits.into_boxed_slice()))
@@ -2318,6 +2336,14 @@ fn mode_note(mode: &str) -> String {
 /// Kimi Code's `/yolo`): those are what the rails exist for, and nobody is watching.
 struct Unattended {
     risky: bool,
+    /// The workspace root for the target rails (review fix 376).
+    workspace: Vec<String>,
+}
+
+impl Unattended {
+    fn new(risky: bool, ws: &Path) -> Self {
+        Self { risky, workspace: oxgraft_strategies::approval::workspace_roots(ws) }
+    }
 }
 
 impl Approver for Unattended {
@@ -2331,8 +2357,11 @@ impl Approver for Unattended {
             );
         }
         // `action.tool`, not the tool name: custom tools (GRAFT-0166) are judged as `bash`.
-        let risk =
-            if action.tool == "bash" { oxgraft_strategies::approval::shell_risk(&action.resource) } else { None };
+        let risk = if action.tool == "bash" {
+            oxgraft_strategies::approval::shell_risk_in(&action.resource, &self.workspace)
+        } else {
+            None
+        };
         match risk {
             Some(why) if !self.risky => Answer::NoWith(format!(
                 "not approved automatically: {why}. --yes does not cover risky commands (the user can rerun \
@@ -2343,7 +2372,17 @@ impl Approver for Unattended {
     }
 }
 
-struct TerminalApprover;
+#[derive(Default)]
+struct TerminalApprover {
+    /// The workspace root for the target rails (review fix 376).
+    workspace: Vec<String>,
+}
+
+impl TerminalApprover {
+    fn new(ws: &Path) -> Self {
+        Self { workspace: oxgraft_strategies::approval::workspace_roots(ws) }
+    }
+}
 
 /// Read one answer to an approval prompt from stdin; 0 at end of input.
 #[cfg(not(test))]
@@ -2459,7 +2498,7 @@ impl TerminalApprover {
         let risk = if tool == oxgraft_core::memory::TOOL {
             Some(oxgraft_core::memory::RISK)
         } else if action.tool == "bash" {
-            oxgraft_strategies::approval::shell_risk(&action.resource)
+            oxgraft_strategies::approval::shell_risk_in(&action.resource, &self.workspace)
         } else {
             None
         };
@@ -2887,7 +2926,7 @@ mod diagnostics_gate_tests {
 
     fn toolkit(rules: Vec<Rule>) -> &'static Toolkit {
         let profile = Profile::from_toml(include_str!("../profiles/default.toml")).unwrap();
-        Box::leak(Box::new(Toolkit::assemble(profile, available_with(gate_rules(rules), &[])).unwrap()))
+        Box::leak(Box::new(Toolkit::assemble(profile, available_with(gate_rules(rules), &[], None)).unwrap()))
     }
 
     // SPEC-0002 AC80: the opt-in allows `diagnostics` where no rule names it;
@@ -3004,6 +3043,20 @@ mod approval_indicator_tests {
         ANSWERS.with_borrow(|a| a.iter().filter_map(|(_, open)| *open).collect())
     }
 
+    // Review fix 376, SPEC-0006 AC166: `--yes` judges the target rails in the
+    // workspace the commands run in, as the policy does.
+    #[test]
+    fn unattended_approvals_know_the_workspace_root() {
+        let action = |c: &str| Action { tool: "bash".into(), resource: c.into() };
+        let input = serde_json::json!({});
+        let here = Unattended::new(false, Path::new("/abs/workspace"));
+        let elsewhere = Unattended::new(false, Path::new("/abs/other"));
+        let cmd = "cd /abs/workspace && rm notes.txt";
+        assert_eq!(here.approve("bash", &action(cmd), &input), Answer::Yes);
+        assert!(matches!(elsewhere.approve("bash", &action(cmd), &input), Answer::NoWith(_)));
+        assert!(matches!(here.approve("bash", &action("rm -r /abs/workspace"), &input), Answer::NoWith(_)));
+    }
+
     // SPEC-0004 AC43 (review fix M4, iteration 334): through the terminal
     // approver itself: a line on screen is erased before the prompt is
     // printed, stays off while each answer (an edited command included) is
@@ -3017,7 +3070,7 @@ mod approval_indicator_tests {
 
         let action = Action { tool: "bash".into(), resource: "ls".into() };
         answers(&["e", "ls -la"]);
-        let answer = TerminalApprover.approve("bash", &action, &serde_json::json!({"command": "ls"}));
+        let answer = TerminalApprover::default().approve("bash", &action, &serde_json::json!({"command": "ls"}));
         assert_eq!(answer, Answer::Edit("ls -la".into()));
         assert_eq!(held(), [true, true]);
         let out = indicator::testing::take();
@@ -3029,7 +3082,7 @@ mod approval_indicator_tests {
         let request =
             Request { command: "touch /opt/x".into(), denied: "/opt/x".into(), grant: Grant::Write("/opt".into()) };
         answers(&["maybe", "y"]);
-        assert_eq!(TerminalApprover.approve_expansion(&request), Expand::Once);
+        assert_eq!(TerminalApprover::default().approve_expansion(&request), Expand::Once);
         assert_eq!(held(), [true, true]);
         let out = indicator::testing::take();
         assert!(out.starts_with(indicator::ERASE) && !out.contains("thinking…"), "{out:?}");
@@ -3049,10 +3102,14 @@ mod approval_indicator_tests {
         let action = Action { tool: "bash".into(), resource: "make deploy".into() };
         let input = serde_json::json!({"command": "make deploy"});
         answers(&["a", "y"]);
-        assert_eq!(TerminalApprover.approve_hook("bash", &action, &input, "why"), Answer::Yes);
+        assert_eq!(TerminalApprover::default().approve_hook("bash", &action, &input, "why"), Answer::Yes);
         assert_eq!(held().len(), 2, "`a` is not an answer here");
         answers(&["a"]);
-        assert_eq!(TerminalApprover.approve("bash", &action, &input), Answer::Always, "plain prompts still offer it");
+        assert_eq!(
+            TerminalApprover::default().approve("bash", &action, &input),
+            Answer::Always,
+            "plain prompts still offer it"
+        );
         indicator::clear();
     }
 }

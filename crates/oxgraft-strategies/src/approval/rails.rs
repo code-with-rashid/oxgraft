@@ -22,6 +22,13 @@ fn words(command: &str) -> Vec<String> {
 
 /// Why `command` is risky enough to need a fresh yes, or `None`.
 pub fn shell_risk(command: &str) -> Option<&'static str> {
+    shell_risk_in(command, &[])
+}
+
+/// [`shell_risk`] for a command that runs in the workspace whose root is
+/// `roots` (from [`super::workspace_roots`]): an absolute path under it is no
+/// longer read as outside the workspace (review fix 376).
+pub fn shell_risk_in(command: &str, roots: &[String]) -> Option<&'static str> {
     // Hidden characters (GRAFT-0157, after Codewhale's sanitize floor; extends the
     // display escaping of GRAFT-0130): what runs differs from what a rule or a
     // reader sees, so the command always needs a fresh, escaped yes.
@@ -78,7 +85,7 @@ pub fn shell_risk(command: &str) -> Option<&'static str> {
 
     // Destructive commands judged by what they target (GRAFT-0190): `find -delete`,
     // `shred`, `truncate`, `git clean -x`, `chmod -R`, `rm -r ~` without `-f` …
-    if let Some(why) = super::targets::target_risk(command) {
+    if let Some(why) = super::targets::target_risk(command, roots) {
         return Some(why);
     }
 

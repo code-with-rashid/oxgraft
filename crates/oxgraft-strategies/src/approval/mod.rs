@@ -3,7 +3,8 @@ mod rails;
 mod targets;
 mod wrappers;
 pub use inert::{InertReads, is_inert};
-pub use rails::shell_risk;
+pub use rails::{shell_risk, shell_risk_in};
+pub use targets::workspace_roots;
 pub use wrappers::{Unwrapped, split_quoted, unwrap};
 
 /// Wrappers nested this deep (`nice nice nice nice nice …`) are denied outright.
@@ -84,6 +85,9 @@ fn wildcard_case(pattern: &str, text: &str, fold: bool) -> bool {
 pub struct OrderedRules {
     rules: Vec<Rule>,
     fallback: Decision,
+    /// The workspace root for the target rails ([`workspace_roots`]); empty
+    /// when unknown, so an absolute path into it counts as outside.
+    workspace: Vec<String>,
 }
 
 static ORDERED_RULES: StrategyInfo = StrategyInfo {
@@ -101,7 +105,7 @@ static ORDERED_RULES: StrategyInfo = StrategyInfo {
 
 impl OrderedRules {
     pub fn new(rules: Vec<Rule>, fallback: Decision) -> Self {
-        Self { rules, fallback }
+        Self { rules, fallback, workspace: Vec::new() }
     }
 
     /// The default rules followed by `extra` (e.g. from user config).
@@ -109,6 +113,18 @@ impl OrderedRules {
         let mut rules = Self::default().rules;
         rules.extend(extra);
         Self::new(rules, Decision::Ask)
+    }
+
+    /// Judge shell commands as running in the workspace `root` (review fix
+    /// 376): `cd /abs/ws && rm notes.txt` is no rail there.
+    pub fn in_workspace(mut self, root: &std::path::Path) -> Self {
+        self.workspace = workspace_roots(root);
+        self
+    }
+
+    /// [`shell_risk_in`] with this policy's workspace root.
+    pub fn shell_risk(&self, command: &str) -> Option<&'static str> {
+        shell_risk_in(command, &self.workspace)
     }
 
     fn decide_one(&self, tool: &str, resource: &str) -> (Decision, Option<&Rule>) {
@@ -377,7 +393,7 @@ impl OrderedRules {
         }
         // Risk rails (GRAFT-0042): fetch-to-exec, forced recursive deletes, raw disk
         // writes and sudo are never auto-allowed, whatever the rules say.
-        if worst.0 == Decision::Allow && shell_risk(&action.resource).is_some() {
+        if worst.0 == Decision::Allow && self.shell_risk(&action.resource).is_some() {
             return (Decision::Ask, None);
         }
         worst
@@ -519,7 +535,7 @@ impl ApprovalPolicy for OrderedRules {
     }
 
     fn needs_fresh_yes(&self, action: &Action) -> Option<String> {
-        if action.tool == "bash" { shell_risk(&action.resource).map(str::to_string) } else { None }
+        if action.tool == "bash" { self.shell_risk(&action.resource).map(str::to_string) } else { None }
     }
 }
 

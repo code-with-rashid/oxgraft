@@ -175,3 +175,20 @@ word rails): `rsync --delete` (and `--delete-after` …) to a path outside,
 replaces data outside the workspace; they need their own verbs in the
 target table (and, for redirections, the redirection targets the parser now
 drops) before they can be rails without false alarms.
+
+## Review fix (iteration 376)
+
+Models habitually write `cd /abs/workspace && rm notes.txt`; the rails didn't
+know the workspace root, so every such command asked "outside the workspace"
+every time. `OrderedRules::in_workspace(root)` (also used by `InertReads`)
+and `shell_risk_in(command, roots)` now take the root the CLI already has
+(the canonical workspace, the worktree with `--worktree`); `--yes`, the
+approval prompt and `approvals suggest` pass it too. An absolute path under
+the root (component boundary, `..` resolved lexically, no glob in the root
+part) is judged like the relative path it names, and `cd` there stays inside;
+everything else is unchanged, and without a root nothing changes (SPEC-0006
+AC166). The approval seam was not touched: the root reaches the rail check
+when the strategy is built, so no ADR was needed. Tests:
+`absolute_paths_under_the_workspace_root_are_inside`,
+`policies_built_for_a_workspace_judge_paths_under_it_as_inside`,
+`unattended_approvals_know_the_workspace_root`.

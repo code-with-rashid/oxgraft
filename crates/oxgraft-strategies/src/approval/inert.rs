@@ -111,7 +111,7 @@ impl ApprovalPolicy for InertReads {
         if action.tool == "bash"
             && decision == Decision::Ask
             && is_inert(&action.resource)
-            && super::shell_risk(&action.resource).is_none()
+            && self.rules.shell_risk(&action.resource).is_none()
         {
             // Arguments the rules would deny reading (e.g. `cat .env`) still ask.
             let words: Vec<&str> = action.resource.split_whitespace().skip(1).collect();

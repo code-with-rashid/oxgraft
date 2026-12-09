@@ -36,8 +36,11 @@
 //!
 //! A named path inside the workspace (`rm -r target/`, `truncate -s 0 app.log`,
 //! `git clean -fd`, `find build -name '*.o' -delete`) is left to the normal
-//! rules. The rails don't know the workspace root, so an absolute path into the
-//! workspace counts as outside: a false alarm costs one question.
+//! rules. An absolute path counts as outside unless the policy was built for
+//! the workspace (`OrderedRules::in_workspace`, [`super::shell_risk_in`]) and
+//! the path lies under its root, where it is judged like the relative path it
+//! names (`cd /abs/ws && rm notes.txt`; review fix 376). Without the root, a
+//! false alarm costs one question.
 
 use super::wrappers::{ANY, Unwrapped, command_args, program, split_quoted, unwrap};
 
@@ -74,22 +77,57 @@ enum Reach {
     Fed,
 }
 
-/// Why `command` destroys data by what it targets, or `None` (see the module docs).
-pub(super) fn target_risk(command: &str) -> Option<&'static str> {
-    walk(command, Cx::default(), 0)
+/// Why `command` destroys data by what it targets, or `None` (see the module
+/// docs). `roots` are the workspace root, as [`workspace_roots`] gives it, where
+/// the command runs: an absolute path under one is judged like the relative
+/// path it names (review fix 376).
+pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
+    walk(command, Cx { roots, ..Cx::default() }, 0)
+}
+
+/// The workspace root `root` as the rails compare it with absolute paths
+/// (forward slashes, no trailing one, no `\\?\` prefix); empty for a root
+/// that is a file system root (`/`, `C:\`), which would make every path inside.
+pub fn workspace_roots(root: &std::path::Path) -> Vec<String> {
+    let text = root.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text).replace('\\', "/");
+    let text = text.trim_end_matches('/');
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let named = text.split('/').skip(1).any(|c| !c.is_empty() && c != "." && c != "..");
+    let absolute = text.starts_with('/') || drive;
+    if absolute && named && !text.split('/').any(|c| c == "..") { vec![text.to_string()] } else { Vec::new() }
 }
 
 /// What is known where a simple command runs.
 #[derive(Debug, Clone, Copy, Default)]
-struct Cx {
+struct Cx<'a> {
     /// An earlier `cd` left the workspace, so relative paths are outside too.
     away: bool,
     /// Behind `xargs` or `parallel`: words read from stdin are targets, and
     /// nothing says where they lie (review fix 374).
     fed: bool,
+    /// The workspace root (see [`target_risk`]).
+    roots: &'a [String],
 }
 
-fn walk(command: &str, mut cx: Cx, depth: usize) -> Option<&'static str> {
+/// `value` and `pattern` below one of `roots` (a literal prefix ending at a
+/// component), relative to it.
+fn under_root<'v>(value: &'v str, pattern: &'v str, roots: &[String]) -> Option<(&'v str, &'v str)> {
+    roots.iter().find_map(|root| {
+        let n = root.len();
+        let same = |a: &str| {
+            if super::CASE_INSENSITIVE_PATHS { a.eq_ignore_ascii_case(root) } else { a == root }
+        };
+        if !same(value.get(..n)?) || !same(pattern.get(..n)?) {
+            return None;
+        }
+        let (v, p) = (&value[n..], &pattern[n..]);
+        (v.is_empty() || v.starts_with('/')).then(|| (v.trim_start_matches('/'), p.trim_start_matches('/')))
+    })
+}
+
+fn walk(command: &str, mut cx: Cx<'_>, depth: usize) -> Option<&'static str> {
     if depth > 5 {
         return mentions_verb(command).then_some(UNINSPECTABLE);
     }
@@ -144,7 +182,7 @@ const SUBST_OUT: &str = "${OXGRAFT_SUBST_OUT}";
 /// quotes; process substitutions not in double quotes either) replaced by
 /// [`SUBST`] or [`SUBST_OUT`], and the substitutions' texts. An unclosed one
 /// runs to the end.
-fn lift_substitutions(command: &str, cx: Cx) -> (String, Vec<String>) {
+fn lift_substitutions(command: &str, cx: Cx<'_>) -> (String, Vec<String>) {
     let bytes = command.as_bytes();
     let (mut outer, mut inner) = (String::new(), Vec::new());
     let (mut single, mut double, mut escaped) = (false, false, false);
@@ -229,7 +267,7 @@ fn closing_backtick(bytes: &[u8], from: usize) -> Option<usize> {
 
 /// Whether a substitution's text names a path outside the workspace in an
 /// argument (`echo ~`, `ls -d ~/*`, `cd .. && pwd`): its output likely does too.
-fn names_outside(text: &str, cx: Cx) -> bool {
+fn names_outside(text: &str, cx: Cx<'_>) -> bool {
     split_quoted(text).iter().filter_map(|part| command_args(part)).any(|args| {
         args.iter().skip(1).any(|(v, p)| !v.starts_with('-') && reach(v, p, Cx { away: false, ..cx }) == Reach::Outside)
     })
@@ -242,7 +280,7 @@ fn mentions_verb(part: &str) -> bool {
 }
 
 /// Whether `args` is a `cd` (or `pushd`, `Set-Location`) that leaves the workspace.
-fn leaves_workspace(args: &[Word], cx: Cx) -> bool {
+fn leaves_workspace(args: &[Word], cx: Cx<'_>) -> bool {
     // `builtin cd`, `command cd` (not `command -v cd`): review fix 377.
     let skip = args.iter().take_while(|(v, _)| matches!(v.as_str(), "builtin" | "command" | "-p" | "--")).count();
     let args = &args[skip..];
@@ -260,7 +298,7 @@ fn leaves_workspace(args: &[Word], cx: Cx) -> bool {
 }
 
 /// Where the target word `value` (with pattern `pattern`) lies.
-fn reach(value: &str, pattern: &str, cx: Cx) -> Reach {
+fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
     // `{}` of `find -exec`: a file the `find` found, judged by its starting
     // points; behind `xargs`/`parallel`, a word read from stdin.
     if value.len() == ANY.len_utf8() && value.starts_with(ANY) {
@@ -277,6 +315,11 @@ fn reach(value: &str, pattern: &str, cx: Cx) -> Reach {
             .iter()
             .any(|h| value.strip_prefix(h).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
         return if home { Reach::Outside } else { unknown };
+    }
+    // A path under the workspace root is judged by what it names there
+    // (`/abs/ws/notes.txt` is inside, `/abs/ws` the whole of it): review fix 376.
+    if let Some((v, p)) = under_root(value, pattern, cx.roots) {
+        return reach(v, p, Cx { away: false, fed: false, ..cx });
     }
     let bytes = value.as_bytes();
     let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
@@ -393,7 +436,7 @@ fn has(flags: &[String], names: &[&str]) -> bool {
 }
 
 /// Why the simple command `args` (command word first) is a rail by its targets.
-fn judge(args: &[Word], cx: Cx) -> Option<&'static str> {
+fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
     let (name, rest) = args.split_first()?;
     let at = |w: &Word| reach(&w.0, &w.1, cx);
     let any = |words: &[&Word], hit: &dyn Fn(Reach) -> bool| words.iter().any(|w| hit(at(w)));
@@ -466,7 +509,7 @@ fn judge(args: &[Word], cx: Cx) -> Option<&'static str> {
 
 /// `find START… EXPR` that deletes (`-delete`, `-exec rm …`): a rail when a
 /// starting point is outside, or is the whole workspace with no name test.
-fn find(rest: &[Word], cx: Cx) -> Option<&'static str> {
+fn find(rest: &[Word], cx: Cx<'_>) -> Option<&'static str> {
     let mut i = 0;
     // Leading options: `-H`, `-L`, `-P`, `-O3`, `-D tree`.
     while let Some((v, _)) = rest.get(i) {
@@ -531,7 +574,7 @@ fn runs_a_verb(words: &[Word]) -> bool {
 }
 
 /// `git [global options] clean …`.
-fn git_clean(rest: &[Word], cx: Cx) -> Option<&'static str> {
+fn git_clean(rest: &[Word], cx: Cx<'_>) -> Option<&'static str> {
     let mut i = 0;
     let mut outside = false;
     while let Some((v, p)) = rest.get(i) {
@@ -862,8 +905,85 @@ mod tests {
         }
     }
 
+    // Review fix 376, SPEC-0006 AC166: with the workspace root known, an
+    // absolute path under it (and a `cd` to it) is judged like the relative
+    // path it names; without it, nothing changes.
+    #[test]
+    fn absolute_paths_under_the_workspace_root_are_inside() {
+        use super::super::shell_risk_in;
+        let roots = workspace_roots(std::path::Path::new("/abs/workspace"));
+        assert_eq!(roots, ["/abs/workspace"]);
+        for cmd in [
+            "cd /abs/workspace && rm notes.txt",
+            "cd /abs/workspace && find . -name \"*.o\" -delete",
+            "cd /abs/workspace/ && rm -r target",
+            "cd /abs/workspace/sub && rm -r build",
+            "rm -r /abs/workspace/target",
+            "rm /abs/workspace/notes.txt",
+            "find /abs/workspace/build -delete",
+            "git clean -fd /abs/workspace/build",
+            "chmod -R u+w /abs/workspace/scripts",
+        ] {
+            assert_eq!(shell_risk_in(cmd, &roots), None, "{cmd} should not be a rail in the workspace");
+            assert!(shell_risk(cmd).is_some(), "{cmd} is still a rail when the root is unknown");
+        }
+        for cmd in [
+            "rm -r /abs/workspace",
+            "rm -r /abs/workspace/",
+            "rm -r /abs/workspace/*",
+            "rm -r /abs/workspace/..",
+            "rm -r /abs/workspace/../other",
+            "rm -r /abs/workspace/a/../..",
+            "rm -r /abs/workspace-old",
+            "rm -r /abs/workspaces/x",
+            "rm -r /abs",
+            "cd /abs/workspace && rm -r .",
+            "cd /abs/workspace && rm -r ..",
+            "cd /abs/workspace && find . -delete",
+            "cd /abs/workspace/.. && rm -r x",
+            "find /abs/workspace -delete",
+            "rm -r /abs/work*/x",
+            "rm -r ~/workspace",
+        ] {
+            assert!(shell_risk_in(cmd, &roots).is_some(), "{cmd} should still be a rail");
+        }
+        // A file system root, or a relative one, is never a workspace root.
+        assert!(workspace_roots(std::path::Path::new("/")).is_empty());
+        assert!(workspace_roots(std::path::Path::new("C:\\")).is_empty());
+        assert!(workspace_roots(std::path::Path::new("rel/ws")).is_empty());
+        assert_eq!(workspace_roots(std::path::Path::new("\\\\?\\C:\\src\\ws")), ["C:/src/ws"]);
+        assert!(
+            shell_risk_in("rm -r C:/src/ws/target", &workspace_roots(std::path::Path::new("C:\\src\\ws"))).is_none()
+        );
+    }
+
+    // Review fix 376, SPEC-0006 AC166: the policy built for a workspace uses
+    // its root for `decide` and `needs_fresh_yes` alike.
+    #[test]
+    fn policies_built_for_a_workspace_judge_paths_under_it_as_inside() {
+        use super::super::{InertReads, OrderedRules, Rule};
+        use oxgraft_seams::{Action, ApprovalPolicy, Decision};
+        let act = |c: &str| Action { tool: "bash".into(), resource: c.into() };
+        let root = std::path::Path::new("/abs/workspace");
+        let allow = vec![Rule::new("bash", "*", Decision::Allow)];
+        let p = OrderedRules::with_extra(allow.clone()).in_workspace(root);
+        let unknown = OrderedRules::with_extra(allow.clone());
+        let inert = InertReads::new(OrderedRules::with_extra(allow).in_workspace(root));
+        for cmd in ["cd /abs/workspace && rm notes.txt", "cd /abs/workspace && find . -name \"*.o\" -delete"] {
+            assert_eq!(p.decide(&act(cmd)), Decision::Allow, "{cmd}");
+            assert!(p.needs_fresh_yes(&act(cmd)).is_none(), "{cmd}");
+            assert!(inert.needs_fresh_yes(&act(cmd)).is_none(), "{cmd}");
+            assert_eq!(unknown.decide(&act(cmd)), Decision::Ask, "{cmd}");
+        }
+        for cmd in ["cd /abs/workspace && rm -r .", "rm -r /abs/workspace/.."] {
+            assert_eq!(p.decide(&act(cmd)), Decision::Ask, "{cmd}");
+            assert!(p.needs_fresh_yes(&act(cmd)).is_some(), "{cmd}");
+        }
+    }
+
     #[test]
     fn reasons_name_the_kind_of_damage() {
+        let target_risk = |c: &str| target_risk(c, &[]);
         assert_eq!(target_risk("rm -r ~"), Some(DELETES));
         assert_eq!(target_risk("truncate -s 0 ~/.bash_history"), Some(OVERWRITES));
         assert_eq!(target_risk("chmod -R 000 ~"), Some(PERMISSIONS));

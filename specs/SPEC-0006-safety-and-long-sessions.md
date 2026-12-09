@@ -698,3 +698,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   … -exec` of a wrapper or shell whose command or script runs a destructive
   verb (`find ~ -exec sh -c 'rm "$1"' _ {} \;`) is a delete judged by
   `find`'s starting points and name tests.
+- **AC166** (review fix 376, amends AC159) The approval policies `oxgraft`
+  builds for a workspace (and `--yes`, the approval prompt and `approvals
+  suggest`) know its root, the directory shell commands run in: an absolute
+  path under it (on a component boundary, after any `..` in it) is judged
+  like the relative path it names, and a `cd` to it or below doesn't leave
+  the workspace. `cd /abs/ws && rm notes.txt`, `cd /abs/ws && find . -name
+  "*.o" -delete` and `rm -r /abs/ws/target` add no rail; `rm -r /abs/ws`,
+  `rm -r /abs/ws/*`, `rm -r /abs/ws/..`, `rm -r /abs/ws-old` and `cd /abs/ws
+  && rm -r .` still do. A file system root (`/`, `C:\`) is never taken as
+  the workspace root, and a policy built without one judges as before. The
+  approval seam is unchanged: the root is given when the policy is built.
