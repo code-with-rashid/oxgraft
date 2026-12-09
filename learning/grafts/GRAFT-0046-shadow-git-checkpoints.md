@@ -48,3 +48,17 @@ user data dir (never inside the workspace; `open_at` refuses one that is), git
 runs with system and global config disabled, `core.hooksPath` pointing at an
 empty directory and fsmonitor off, and diffs never run external tools.
 Test: `checkpoint_repo_is_never_inside_the_workspace`.
+
+Review fix (iterations 566-567, review-core2 #5 and #6): the workspace's
+`.gitattributes` applied to the checkpoint repo, so `* text=auto` turned CRLF
+into LF on restore; `info/attributes` now disables every conversion
+(SPEC-0004 AC46). `git add -A` treated nested repositories as gitlinks: a
+fresh `git init sub` made every snapshot fail (and turned checkpoints off),
+and edits inside a committed one were never captured while restore reported
+success. Nested repos are now excluded from `add` and their files added by
+content (`hash-object --no-filters` + `update-index --index-info`, ignore
+rules applied with `check-ignore --no-index`); an old checkpoint holding a
+gitlink refuses to restore (SPEC-0004 AC47). Tests:
+`restore_keeps_exact_bytes_under_gitattributes`,
+`files_in_nested_repos_are_captured_and_restored`,
+`checkpoints_with_gitlinks_refuse_to_restore`.

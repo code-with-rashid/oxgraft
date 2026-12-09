@@ -177,3 +177,18 @@ otherwise an error explaining how to choose one.
   no process can open a session between prune's check and its delete, and
   a lock left by a dead process on this host is reclaimed and removed with
   its session (no `<id>.lock` is left behind). A dry run takes no lock.
+- **AC46** (review fix, iteration 566, amends AC7) Checkpoints store and
+  restore exact bytes: the checkpoint repository's `info/attributes`
+  (written on every open, so older repositories get it too) turns off
+  `text`, `eol`, `ident`, `filter` and `working-tree-encoding`, so the
+  workspace's `.gitattributes` (`* text=auto`, `eol=crlf`, …) never changes
+  line endings, keywords or encodings on snapshot or restore.
+- **AC47** (review fix, iteration 567, amends AC7) A directory below the
+  workspace root with its own `.git` (a nested repository, with or without
+  commits) never makes a snapshot fail: it is left out of `git add` and its
+  files are added by content as ordinary files (`.git` entries, links,
+  special files and files its or the workspace's ignore rules exclude left
+  out), so edits inside it are captured and `restore` puts them back. A
+  checkpoint that holds a nested repository only as a commit id (taken
+  before this) is not restored; `restore` fails naming those directories and
+  changes nothing.
