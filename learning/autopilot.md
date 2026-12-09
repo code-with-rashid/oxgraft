@@ -130,7 +130,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review 387–399 findings: exponential blowups and a panic in the rails, cd/variable tracking that ignores control flow, kill-rail false positives (400+)
 - [x] Review of iterations 400–416 (rails budget and control-flow fixes, turn meter, minimal profile, fallback chain)
 - [ ] Fix review 400–416 rails findings: nested pid finders, conditional values in non-recursive rails, signallers behind runner wrappers (418+)
-- [ ] Fix review 400–416 fallback/profile findings: broken fallback member turns retryable into fatal, rests vs retries, merged cut-off text, chat fallback silent, allowlist and subagents, safety line in prompt overrides (430+)
+- [x] Fix review 400–416 fallback/profile findings: broken fallback member turns retryable into fatal, rests vs retries, merged cut-off text, chat fallback silent, allowlist and subagents, safety line in prompt overrides (430+)
 - [x] Discovery: first reviews of freehand (microsoft/FreeHand) and janus; 13 non-harnesses ignored; grafts started:
   - [x] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
   - [x] (415) GRAFT-0199 minimal-scaffolding eval profile (tool allowlist + system-prompt override)
