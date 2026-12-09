@@ -206,7 +206,7 @@ impl Allowlist {
 /// The IPv4 address an IPv6 address stands for where the host or a router
 /// translates it: IPv4-mapped and -compatible (`::a.b.c.d`), NAT64
 /// (`64:ff9b::/96`) and 6to4 (`2002::/16`) (review fix 293).
-fn embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+pub(crate) fn embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     let o = v6.octets();
     let s = v6.segments();
     if let Some(v4) = v6.to_ipv4_mapped() {

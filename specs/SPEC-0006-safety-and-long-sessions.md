@@ -1864,3 +1864,26 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   and the prompt is shown again. Core records no "always" key from such an
   approval whatever the approver answers, so a later ordinary command with
   the same prefix (`rm y` after a risky `rm -rf d`) is still asked about.
+- **AC340** (review fix, iteration 690) `web_fetch` follows a redirect
+  only when it stays on the same scheme, host and port as the URL being
+  fetched (the origin the call was approved for), at most 5 hops, and checks
+  the destination again on every hop. A redirect to another scheme, host or
+  port is not followed.
+- **AC341** (review fix, iteration 690) For a cross-origin redirect
+  `web_fetch` returns (not as an error) a result naming the redirect target
+  and telling the model to fetch it with its own `web_fetch` call, which then
+  goes through approval and the address checks; none of the target's
+  response is returned. A target that is itself blocked (AC342) is refused
+  as an error. A redirect from `127.0.0.1` to `localhost/admin` returns
+  nothing from `/admin`.
+- **AC342** (review fix, iteration 691) `web_fetch` judges an IPv4 address
+  embedded in an IPv6 address as that IPv4 address: IPv4-mapped
+  (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`), NAT64
+  (`64:ff9b::/96`), 6to4 (`2002::/16`) and Teredo (`2001:0::/32`, server
+  address or inverted client address). So `169.254.169.254` is refused in
+  every one of these forms, both in the URL and at connect time.
+- **AC343** (review fix, iteration 691) The local-use NAT64 prefix
+  `64:ff9b:1::/48` is refused as a whole by `web_fetch` (where the IPv4
+  address sits depends on the prefix length). Embedded loopback
+  (`::ffff:127.0.0.1`, `64:ff9b::127.0.0.1`, …) stays allowed, as
+  `127.0.0.1` itself is for local dev servers.
