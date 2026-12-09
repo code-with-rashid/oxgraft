@@ -2148,7 +2148,17 @@ mod tests {
         let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
         cp.snapshot("t0").unwrap();
         // The other process: holds the repository lock, its git holds index.lock.
-        let other = try_lock_file(&git_dir.join(REPO_LOCK)).unwrap().expect("free");
+        // A child forked by a parallel test can hold a copy of the lock's
+        // descriptor until it execs, so the lock may be busy for a moment.
+        let other = (0..200)
+            .find_map(|_| {
+                let got = try_lock_file(&git_dir.join(REPO_LOCK)).unwrap();
+                if got.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                got
+            })
+            .expect("the repository lock is free");
         std::fs::write(git_dir.join("index.lock"), "").unwrap();
         std::fs::write(ws.join("a.txt"), "two\n").unwrap();
         LOCK_WAIT_FOR.with(|w| w.set(Some(std::time::Duration::from_millis(300))));
