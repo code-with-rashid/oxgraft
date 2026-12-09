@@ -164,6 +164,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Re-audit the planted-workspace fixes (report review-planted2: 1 high — filter driver names with `=` or non-UTF-8 escape the override —, 2 low — repo text printed raw in warnings and /help, FIFO session files and .gitignore hang; no regressions; patch tools only touch `path`)
 - [x] Fix review-planted2 findings (585–587)
 - [x] `/commit` git calls bounded like checkpoints (FIFO .gitattributes) (588)
+- [ ] Fourth correctness review: agent loop (cancellation, parallel tool calls, budgets, turn meter), memory, restrictions, lock, archive, image, verify gate, wrap-up, finish checklist; fix confirmed bugs (589+)
+- [ ] Capability-gap research: compare the capability matrix with current docs of the top donors; propose up to 4 new grafts that need no seam change (propose-graft skill)
 - [x] Docs accuracy pass: docs/ and README claims checked against current behaviour after iterations 535–587; fix the docs
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
