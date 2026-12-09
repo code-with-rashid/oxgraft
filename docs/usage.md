@@ -666,7 +666,7 @@ strategy and the harness it was learned from.
 
 A profile can also pin session settings, for evaluations (GRAFT-0199):
 `tools = ["bash"]` offers the model only the tools named (others are neither
-listed nor run; approvals and the sandbox still apply), `system_prompt =
+listed nor run, by subagents either; approvals and the sandbox still apply), `system_prompt =
 """..."""` replaces Oxgraft's base instructions at the top of the system
 prompt (the environment, project instructions and your `instructions` still
 follow), and `turn_meter = true` turns the turn meter on. Unknown tool names

@@ -111,3 +111,11 @@ Next: the evaluation the hypothesis describes (`default`, `baseline`,
 ## Decision
 
 Pending.
+
+## Review fix (iteration 436)
+
+With `task` allowed, subagents still used their own sets: a writing subagent
+could `edit`, `write` and `bash` under a profile whose `tools` cut them. The
+allowlist now bounds every depth; a subagent gets the intersection of its
+set and the profile's list (SPEC-0003 AC151). Test:
+`a_tool_allowlist_bounds_subagents_too`.

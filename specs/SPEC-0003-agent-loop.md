@@ -551,3 +551,7 @@ trips. Every step is an event on the protocol stream.
   system prompt and `turn_meter = true`, with the default profile's
   strategies; `profiles/default.toml` is unchanged. The eval smoke test runs
   it, skipping tasks whose mock calls tools it doesn't offer.
+- **AC151** (review fix 436, amends AC146) `tools` bounds subagents too: a
+  subagent (read-only or writing) is offered, and runs, only the tools in
+  both its own set and the profile's list. A profile that cuts a tool cuts
+  it for every model of the run (fail closed).

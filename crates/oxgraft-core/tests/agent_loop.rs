@@ -4975,3 +4975,34 @@ fn a_restarted_answer_streams_afresh() {
     let events = run(&Restarting(flag.clone()), Some(flag));
     assert_eq!(deltas(&events), "whole answer", "{events:?}");
 }
+
+// GRAFT-0199 review fix, SPEC-0003 AC151: a profile's tool allowlist bounds
+// subagents too: a subagent is offered, and runs, only tools that are both
+// in its own set and in the allowlist (fail closed).
+#[test]
+fn a_tool_allowlist_bounds_subagents_too() {
+    let ws = Ws::new("allowlist-subagent");
+    std::fs::write(ws.0.join("needle.txt"), "the answer is 42\n").unwrap();
+    let script: Script = serde_json::from_value(json!({"turns": [
+        {"tool_calls": [{"name": "task", "input": {"description": "look", "prompt": "find the answer"}}]},
+        {"tool_calls": [{"name": "grep", "input": {"pattern": "answer"}}]},
+        {"text": "REPORT"},
+        {"text": "done"}
+    ]}))
+    .unwrap();
+    let provider = Recording { inner: Mock::new(script), seen: Default::default() };
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.tool_allowlist = Some(vec!["task".into(), "read".into(), "bash".into()]);
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let outcome = agent.run(&mut session, "task", &mut |_| {});
+    assert_eq!(outcome.status, Status::Done);
+    let seen = provider.seen.lock().unwrap();
+    let mut top = seen[0].1.clone();
+    top.sort();
+    assert_eq!(top, ["bash", "read", "task"]);
+    assert_eq!(seen[1].1, ["read"], "the subagent gets read only: grep isn't allowed, bash isn't read-only");
+}

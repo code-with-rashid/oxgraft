@@ -923,10 +923,12 @@ impl<'a> Agent<'a> {
         self.lent.unwrap_or(&self.tools)
     }
 
-    /// Whether the top-level model may use the tool `name` (GRAFT-0199): the
-    /// profile's allowlist, if any, names it. Subagents keep their own lists.
-    fn offered(&self, name: &str, depth: u32) -> bool {
-        depth > 0 || self.config.tool_allowlist.as_ref().is_none_or(|list| list.iter().any(|t| t == name))
+    /// Whether a model may use the tool `name` (GRAFT-0199): the profile's
+    /// allowlist, if any, names it. It bounds subagents too, on top of their
+    /// own lists (SPEC-0003 AC151): a profile that cuts a tool cuts it for
+    /// every model of the run (fail closed).
+    fn offered(&self, name: &str, _depth: u32) -> bool {
+        self.config.tool_allowlist.as_ref().is_none_or(|list| list.iter().any(|t| t == name))
     }
 
     /// Tools visible at a nesting depth: everything at the top level (plus `task`
