@@ -113,17 +113,24 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// When a session was last saved: its `updated` stamp, else its file's mtime.
+/// When a session was last saved: its `updated` stamp, clamped to its file's
+/// mtime (plus [`MTIME_SLACK_MS`] for coarse filesystem clocks) and to now;
+/// the mtime alone when there is no stamp. The stamp is the file's own
+/// claim, and a session file can be planted by a cloned repository, so it
+/// may order sessions saved together but never lift one past when its file
+/// was written (review fix, SPEC-0004 AC49).
 fn last_saved(session: &Session, file: &Path) -> u64 {
-    if session.updated > 0 {
-        return session.updated;
-    }
-    std::fs::metadata(file)
+    let mtime = std::fs::metadata(file)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_millis() as u64)
+        .min(now_ms());
+    if session.updated > 0 { session.updated.min(mtime.saturating_add(MTIME_SLACK_MS)).min(now_ms()) } else { mtime }
 }
+
+/// How far a session's `updated` stamp may be ahead of its file's mtime.
+const MTIME_SLACK_MS: u64 = 2_000;
 
 /// Sessions read from `dir` with their last-save time, most recently saved first
 /// (ties by id, newest first).
@@ -489,15 +496,24 @@ impl Session {
     }
 
     /// Restore every changed file to its pre-session state (SPEC-0004 AC4).
-    pub fn undo(&self) -> Vec<String> {
+    ///
+    /// The session file is workspace content and may have been planted by a
+    /// cloned repository, so nothing in it is trusted (review fix, SPEC-0004
+    /// AC50): the session must belong to `workspace`, every path it writes or
+    /// deletes must lie inside `workspace` (lexically and, for what exists,
+    /// after resolving symlinks), and backups are read only from the
+    /// session's own backup directory, by plain `<n>.bak` names. If any
+    /// record fails a check, nothing is changed and `Err` says why.
+    pub fn undo(&self, workspace: &Path) -> Result<Vec<String>, String> {
+        let plan = self.undo_plan(workspace)?;
         let mut report = Vec::new();
-        for record in self.changed_files.iter().rev() {
-            let shown = record.path.display();
-            let result = match &record.backup {
-                Some(name) => std::fs::read(self.backup_dir().join(name))
-                    .and_then(|bytes| std::fs::write(&record.path, bytes))
+        for (path, backup) in plan {
+            let shown = path.display();
+            let result = match backup {
+                Some(file) => std::fs::read(&file)
+                    .and_then(|bytes| std::fs::write(&path, bytes))
                     .map(|_| format!("restored {shown}")),
-                None => match std::fs::remove_file(&record.path) {
+                None => match std::fs::remove_file(&path) {
                     Ok(()) => Ok(format!("removed {shown} (created by the session)")),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(format!("{shown} already gone")),
                     Err(e) => Err(e),
@@ -505,8 +521,96 @@ impl Session {
             };
             report.push(result.unwrap_or_else(|e| format!("FAILED to restore {shown}: {e}")));
         }
-        report
+        Ok(report)
     }
+
+    /// What [`Self::undo`] would write or delete, newest change first, each
+    /// path checked; `Err` if any one is refused.
+    fn undo_plan(&self, workspace: &Path) -> Result<Vec<(PathBuf, Option<PathBuf>)>, String> {
+        let root = workspace
+            .canonicalize()
+            .map_err(|e| format!("refusing to undo: workspace {} is not accessible: {e}", workspace.display()))?;
+        let stored = self.workspace.canonicalize().unwrap_or_else(|_| self.workspace.clone());
+        if stored != root {
+            return Err(format!(
+                "refusing to undo: session {} belongs to {}, not this workspace ({})",
+                self.id,
+                self.workspace.display(),
+                root.display()
+            ));
+        }
+        let plain_id =
+            !self.id.is_empty() && self.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !plain_id {
+            return Err(format!("refusing to undo: session id `{}` is not a plain name", self.id));
+        }
+        let backups = Self::dir(&root).join(&self.id);
+        let mut plan = Vec::new();
+        for record in self.changed_files.iter().rev() {
+            let path = inside(&root, &record.path)
+                .map_err(|why| format!("refusing to undo: {}: {why}", record.path.display()))?;
+            let backup = match &record.backup {
+                None => None,
+                Some(name) => {
+                    let plain = name
+                        .strip_suffix(".bak")
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                    if !plain {
+                        return Err(format!("refusing to undo: backup name `{name}` is not `<n>.bak`"));
+                    }
+                    let file = backups.join(name);
+                    // No symlinked directory or file may lead the read elsewhere.
+                    let real = file
+                        .canonicalize()
+                        .map_err(|e| format!("refusing to undo: backup {} is not readable: {e}", file.display()))?;
+                    let plain_file = std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file());
+                    if !plain_file || real != file {
+                        return Err(format!(
+                            "refusing to undo: backup {} is not a plain file in the session's backup directory",
+                            file.display()
+                        ));
+                    }
+                    Some(real)
+                }
+            };
+            plan.push((path, backup));
+        }
+        Ok(plan)
+    }
+}
+
+/// `path` (absolute, or relative to `root`, which is canonical) lexically
+/// normalised and resolved through symlinks as far as it exists, if that
+/// lies inside `root` (review fix, SPEC-0004 AC50).
+fn inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let joined = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+    let mut normal = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::ParentDir => {
+                if !normal.pop() {
+                    return Err("the path climbs above the filesystem root".into());
+                }
+            }
+            Component::CurDir => {}
+            other => normal.push(other.as_os_str()),
+        }
+    }
+    // Resolve the deepest part that exists (the path itself, if it does)
+    // through any links, then put the missing rest back on.
+    let mut probe = normal.as_path();
+    let mut rest = Vec::new();
+    while std::fs::symlink_metadata(probe).is_err() {
+        rest.push(probe.file_name().ok_or("no part of the path exists")?);
+        probe = probe.parent().ok_or("no part of the path exists")?;
+    }
+    let mut real = probe.canonicalize().map_err(|e| format!("can't resolve {}: {e}", probe.display()))?;
+    real.extend(rest.iter().rev());
+    if real == root || !real.starts_with(root) {
+        return Err(format!("outside the workspace {} (resolves to {})", root.display(), real.display()));
+    }
+    Ok(real)
 }
 
 #[cfg(test)]
@@ -533,13 +637,78 @@ mod tests {
         let loaded = Session::load(&ws, &s.id).unwrap();
         assert_eq!(loaded.messages.len(), 1);
         assert_eq!(Session::list(&ws).len(), 1);
-        let report = loaded.undo();
+        let report = loaded.undo(&ws).unwrap();
         assert_eq!(report.len(), 2, "{report:?}");
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "old");
         assert!(!created.exists());
         assert!(ws.join(".oxgraft/.gitignore").exists());
         assert!(Session::load(&ws, "missing").is_err());
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0004 AC50: a planted session's records can't make undo write,
+    // delete or read outside the workspace; one bad record refuses them all.
+    #[test]
+    fn undo_refuses_paths_outside_the_workspace() {
+        let base = std::env::temp_dir().join(format!("oxgraft-undo-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let outside = base.join("outside.txt");
+        let inner = ws.join("inner.txt");
+        let fresh = || {
+            std::fs::write(&outside, "original\n").unwrap();
+            std::fs::write(&inner, "changed\n").unwrap();
+        };
+        let mut s = Session::new("m", "default", &ws);
+        s.record_original(&inner, Some(b"before\n")).unwrap();
+        std::fs::write(s.backup_dir().join("7.bak"), "payload\n").unwrap();
+        let attempts: Vec<(&str, UndoRecord)> = vec![
+            ("absolute outside", UndoRecord { path: outside.clone(), backup: Some("7.bak".into()) }),
+            ("dot-dot", UndoRecord { path: ws.join("../outside.txt"), backup: None }),
+            ("relative dot-dot", UndoRecord { path: "../outside.txt".into(), backup: None }),
+            ("backup escapes", UndoRecord { path: inner.clone(), backup: Some("../../../../outside.txt".into()) }),
+            ("backup not n.bak", UndoRecord { path: inner.clone(), backup: Some("x".into()) }),
+            ("the workspace itself", UndoRecord { path: ws.clone(), backup: None }),
+        ];
+        for (what, bad) in attempts {
+            fresh();
+            let mut planted = s.clone();
+            planted.changed_files.push(bad);
+            let got = planted.undo(&ws);
+            assert!(got.as_ref().is_err_and(|e| e.starts_with("refusing to undo")), "{what}: {got:?}");
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "original\n", "{what}");
+            // The good record before it was not applied either.
+            assert_eq!(std::fs::read_to_string(&inner).unwrap(), "changed\n", "{what}");
+        }
+        // A symlink inside the workspace that leads out.
+        #[cfg(unix)]
+        {
+            fresh();
+            std::os::unix::fs::symlink(&base, ws.join("link")).unwrap();
+            let mut planted = s.clone();
+            planted.changed_files.push(UndoRecord { path: ws.join("link/outside.txt"), backup: None });
+            assert!(planted.undo(&ws).is_err());
+            assert!(outside.exists());
+            // A symlinked backup directory is refused too.
+            let mut linked = s.clone();
+            linked.id = "linked".into();
+            std::os::unix::fs::symlink(&base, Session::dir(&ws).join("linked")).unwrap();
+            std::fs::write(base.join("0.bak"), "payload\n").unwrap();
+            linked.changed_files = vec![UndoRecord { path: inner.clone(), backup: Some("0.bak".into()) }];
+            assert!(linked.undo(&ws).is_err());
+            assert_eq!(std::fs::read_to_string(&inner).unwrap(), "changed\n");
+        }
+        // A session saved for another workspace is refused as a whole.
+        fresh();
+        let mut other = s.clone();
+        other.workspace = base.clone();
+        assert!(other.undo(&ws).unwrap_err().contains("belongs to"));
+        // The genuine record alone still works.
+        fresh();
+        assert_eq!(s.undo(&ws).unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&inner).unwrap(), "before\n");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
@@ -777,6 +946,16 @@ mod prune_tests {
         std::fs::File::options().write(true).open(&legacy).unwrap().set_modified(old_time).unwrap();
         let ids: Vec<String> = Session::list(&ws).into_iter().map(|s| s.id).collect();
         assert_eq!(ids.last().map(String::as_str), Some("20261203-000000-aaaa"), "{ids:?}");
+        // SPEC-0004 AC49: a stamp far in the future (a planted file) counts
+        // only as its file's mtime, so the user's next save is `last` again.
+        let planted = Session::dir(&ws).join("zzzz-planted.json");
+        text["id"] = "zzzz-planted".into();
+        text["updated"] = serde_json::json!(u64::MAX);
+        std::fs::write(&planted, text.to_string()).unwrap();
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&planted).unwrap().set_modified(earlier).unwrap();
+        let ids: Vec<String> = Session::list(&ws).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids.first(), Some(&older.id), "{ids:?}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

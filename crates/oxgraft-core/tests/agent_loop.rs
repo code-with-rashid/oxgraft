@@ -103,7 +103,7 @@ fn completes_a_read_edit_run_task() {
     assert_eq!(session.changed_files.len(), 1);
     let saved = Session::load(&ws.0, &session.id).unwrap();
     assert_eq!(saved.messages.len(), 8);
-    saved.undo();
+    saved.undo(&ws.0).unwrap();
     assert_eq!(std::fs::read_to_string(ws.0.join("greet.txt")).unwrap(), "hello world\n");
 }
 

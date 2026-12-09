@@ -754,7 +754,8 @@ fn dispatch(cli: Cli) -> CliResult {
             if session.changed_files.is_empty() {
                 println!("session {} changed no files", session.id);
             }
-            for line in session.undo() {
+            // SPEC-0004 AC50: refused as a whole if any record leaves the workspace.
+            for line in session.undo(&ws).map_err(|e| (EXIT_ERROR, e))? {
                 println!("{line}");
             }
             Ok(0)
@@ -1348,8 +1349,35 @@ fn resumed_common(common: &Common, resume: Option<&str>, fork: Option<&str>) -> 
         (None, Some(id)) => id,
         (None, None) => return Ok(common.clone()),
     };
-    let source = load_session(&workspace(common)?, id)?;
-    let (r, widened) = restrict::merge(&source.restrictions, &flag_restrictions(common));
+    let ws = workspace(common)?;
+    let source = load_session(&ws, id)?;
+    // SPEC-0004 AC49: a session file is workspace content, so in an untrusted
+    // workspace (where it may have been planted) only what narrows is kept.
+    // What this invocation would use without the session (no restriction flags:
+    // those are merged in below and may widen, with a warning).
+    let none = config::Flags {
+        model: None,
+        profile: None,
+        effort: None,
+        max_turns: None,
+        approval_mode: None,
+        instructions: None,
+    };
+    let current = config::resolve(&ws, &none).map_err(usage)?;
+    let stored = if current.trusted {
+        source.restrictions.clone()
+    } else {
+        let (kept, dropped) = restrict::untrusted(&source.restrictions, &current.approval_mode, &current.profile);
+        if !dropped.is_empty() {
+            eprintln!(
+                "oxgraft: notice: ignoring the saved {} of session {}: workspace not trusted (pass flags to choose them)",
+                dropped.join(", "),
+                source.id
+            );
+        }
+        kept
+    };
+    let (r, widened) = restrict::merge(&stored, &flag_restrictions(common));
     if !widened.is_empty() {
         eprintln!(
             "oxgraft: warning: session {} was started with stricter settings; widened by this command: {}",
@@ -1375,14 +1403,35 @@ fn open_session(s: &Setup, resume: Option<String>, fork: Option<String>) -> Resu
             }
             None => (spec, None),
         };
-        let source = load_session(&s.ws, &id)?;
+        let mut source = load_session(&s.ws, &id)?;
+        adopt_workspace(&mut source, &s.ws);
         let fork = source.fork(keep).map_err(usage)?;
         eprintln!("forked session {} from {} ({} messages)", fork.id, source.id, fork.messages.len());
         return Ok(fork);
     }
     match resume {
-        Some(id) => load_session(&s.ws, &id),
+        Some(id) => {
+            let mut session = load_session(&s.ws, &id)?;
+            adopt_workspace(&mut session, &s.ws);
+            Ok(session)
+        }
         None => Ok(Session::new(&s.model, &s.toolkit.profile.name, &s.ws)),
+    }
+}
+
+/// A resumed session lives in the workspace it was loaded from: the
+/// `workspace` its file names decides where it is saved and where undo
+/// backups go, and a planted file could point it anywhere (review fix,
+/// SPEC-0004 AC49).
+fn adopt_workspace(session: &mut Session, ws: &Path) {
+    if session.workspace != ws {
+        eprintln!(
+            "oxgraft: notice: session {} was saved for {}; it is kept in {}",
+            session.id,
+            session.workspace.display(),
+            ws.display()
+        );
+        session.workspace = ws.to_path_buf();
     }
 }
 
@@ -2147,11 +2196,16 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
             }
             "/exit" | "/quit" => break,
             "/undo" => {
-                for l in session.undo() {
-                    eprintln!("{l}");
+                match session.undo(&s.ws) {
+                    Ok(lines) => {
+                        for l in lines {
+                            eprintln!("{l}");
+                        }
+                        session.changed_files.clear();
+                        let _ = session.save();
+                    }
+                    Err(e) => eprintln!("{e}"),
                 }
-                session.changed_files.clear();
-                let _ = session.save();
                 continue;
             }
             "/sessions" => {
@@ -2189,7 +2243,8 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                             other.id
                         );
                     }
-                    Ok(other) => {
+                    Ok(mut other) => {
+                        adopt_workspace(&mut other, &s.ws);
                         // Keep the stricter of this chat's restrictions and the session's (GRAFT-0139).
                         let mut current = restrictions.clone();
                         if current.mode.is_none() && !current.plan {

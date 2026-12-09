@@ -70,3 +70,13 @@ Safety behaviour, verified by the tests above; no benchmark effect expected.
 ## Decision
 
 Pending.
+
+Review fix (iteration 569, review-core3 #1): a session file planted in a
+cloned repository was resumed as if the user had typed its restrictions, so
+`"mode": "full-auto"`, `"profile": "ci"` or allow rules widened `--resume`
+past the trust gate. In an untrusted workspace the saved approval mode is now
+kept only if it is no wider than the invocation's, the profile only if it is
+the configured one, and allow rules never (with a notice); deny rules and
+plan mode still apply. Trusted workspaces are unchanged. A resumed session is
+kept in the workspace it was loaded from (SPEC-0004 AC49). Tests:
+`planted_sessions_cannot_widen_a_resume`, `untrusted_sessions_keep_only_what_narrows`.

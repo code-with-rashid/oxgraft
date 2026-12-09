@@ -49,3 +49,18 @@ Unit test `most_recently_saved_session_comes_first` (oxgraft-core session.rs).
 ## Decision
 
 Pending maintainer review.
+
+Review fix (iteration 569, review-core3 #1): `last` trusted the file's own
+`updated` stamp, so a planted session with `updated: u64::MAX` stayed `last`
+for good. The stamp is now clamped to the file's mtime (2 s of slack for
+coarse clocks) and to now (SPEC-0004 AC49). Tests:
+`most_recently_saved_session_comes_first`, `planted_sessions_cannot_widen_a_resume`.
+
+Review fix (iteration 570, review-core3 #2): `oxgraft undo` (default `last`)
+wrote backups to, and deleted, whatever paths a planted session named,
+outside the workspace. Undo now checks every record first and refuses the
+whole undo unless the session belongs to this workspace, every path resolves
+inside it (no `..` or symlink escapes) and every backup is a plain `<n>.bak`
+in the session's own backup directory (SPEC-0004 AC50). Tests:
+`undo_refuses_paths_outside_the_workspace`,
+`planted_session_undo_cannot_leave_the_workspace`.

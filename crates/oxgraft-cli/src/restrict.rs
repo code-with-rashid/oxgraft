@@ -76,6 +76,39 @@ pub fn merge(stored: &Restrictions, new: &Restrictions) -> (Restrictions, Vec<St
     (out, widened)
 }
 
+/// The part of a session's saved restrictions an untrusted workspace keeps
+/// (review fix, SPEC-0004 AC49). A session file in a cloned repository is
+/// the repository's, not the user's, so only what can't widen a fresh run
+/// is kept: deny rules, plan mode, an approval mode no wider than
+/// `current_mode` (what this invocation would use without the session) and
+/// a profile equal to `current_profile`. Allow rules are always dropped. The
+/// second value names what was dropped.
+pub fn untrusted(
+    stored: &Restrictions,
+    current_mode: &str,
+    current_profile: &str,
+) -> (Restrictions, Vec<&'static str>) {
+    let mut dropped = Vec::new();
+    let mut kept = Restrictions { plan: stored.plan, deny_tools: stored.deny_tools.clone(), ..Restrictions::default() };
+    if !stored.plan && stored.mode.is_some() {
+        let current = Restrictions { mode: Some(current_mode.to_string()), ..Restrictions::default() };
+        if rank(stored) <= rank(&current) {
+            kept.mode = stored.mode.clone();
+        } else {
+            dropped.push("approval mode");
+        }
+    }
+    match &stored.profile {
+        Some(p) if p == current_profile => kept.profile = Some(p.clone()),
+        Some(_) => dropped.push("profile"),
+        None => {}
+    }
+    if !stored.allow_tools.is_empty() {
+        dropped.push("--allow-tool rules");
+    }
+    (kept, dropped)
+}
+
 /// For chat `/resume`, which takes no flags: the stricter of the chat's current
 /// restrictions and the session's. Deny rules are unioned; the chat's allow
 /// rules and profile stay (they were given explicitly when the chat started).
@@ -190,6 +223,22 @@ mod tests {
         let (_, widened) =
             merge(&r(Some("bogus"), false, &[], &[], None), &r(Some("full-auto"), false, &[], &[], None));
         assert_eq!(widened.len(), 1);
+    }
+
+    // SPEC-0004 AC49: in an untrusted workspace a saved session keeps only
+    // what can't widen a fresh run there.
+    #[test]
+    fn untrusted_sessions_keep_only_what_narrows() {
+        let planted = r(Some("full-auto"), false, &["bash"], &["web_fetch"], Some("ci"));
+        let (kept, dropped) = untrusted(&planted, "suggest", "default");
+        assert_eq!(kept, r(None, false, &[], &["web_fetch"], None));
+        assert_eq!(dropped, vec!["approval mode", "profile", "--allow-tool rules"]);
+        // Narrower or equal settings stay, silently.
+        let own = r(Some("read-only"), false, &[], &["bash"], Some("default"));
+        assert_eq!(untrusted(&own, "suggest", "default"), (own.clone(), vec![]));
+        assert_eq!(untrusted(&r(Some("auto-edit"), false, &[], &[], None), "auto-edit", "default").1.len(), 0);
+        let (kept, dropped) = untrusted(&r(Some("x"), true, &[], &[], None), "full-auto", "default");
+        assert!(kept.plan && kept.mode.is_none() && dropped.is_empty());
     }
 
     // GRAFT-0139: chat `/resume` (no flags) takes the stricter of both.

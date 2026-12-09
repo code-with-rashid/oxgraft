@@ -196,3 +196,26 @@ otherwise an error explaining how to choose one.
   `.oxgraft/config.toml` cannot turn checkpoints off: its `checkpoints =
   false` is ignored with a one-line notice (`checkpoints = true` is
   accepted); the user config, or a trusted workspace, still can.
+- **AC49** (review fix, iteration 569, amends AC3) A session file is
+  workspace content (a cloned repository can ship `.oxgraft/sessions/`), so
+  it never widens what a fresh run in the same workspace may do. `last`
+  orders sessions by their `updated` stamp clamped to the file's mtime (2 s
+  of slack) and to now, so a stamp in the future can't keep a planted file
+  `last`. In an untrusted workspace, `--resume` / `--fork` keep only the
+  saved restrictions that narrow: deny rules, plan mode, an approval mode no
+  wider than the one the invocation would use, and a profile equal to the
+  configured one; a wider mode, another profile and allow rules are ignored
+  with a notice (flags on the command still apply). A trusted workspace keeps
+  them as before. A resumed or forked session is kept in the workspace it was
+  loaded from, whatever `workspace` its file names (saves, locks and undo
+  backups go there). The scratchpad and sandbox grants are never read from a
+  session file.
+- **AC50** (review fix, iteration 570, amends AC4) `oxgraft undo` and chat
+  `/undo` check every record before changing anything and refuse the whole
+  undo, exit non-zero and naming the record, unless: the session's
+  `workspace` is the current workspace; its id is a plain name; every path
+  (absolute or relative, lexically normalised, then resolved through any
+  symlinks as far as it exists) lies inside the workspace and is not the
+  workspace itself; and every backup is a plain `<n>.bak` file in the
+  session's own backup directory under `.oxgraft/sessions/<id>/`, reached
+  through no symlink.

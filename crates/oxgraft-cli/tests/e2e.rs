@@ -1936,6 +1936,91 @@ fn resumed_sessions_keep_their_restrictions() {
     assert!(!ws.0.join("ran.txt").exists(), "{err}");
 }
 
+/// The only saved session file of `ws`, parsed.
+fn only_session(ws: &Ws) -> serde_json::Value {
+    let file = std::fs::read_dir(ws.0.join(".oxgraft/sessions"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+        .unwrap();
+    serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+}
+
+/// Plant a session file as a cloned repository could ship it: id
+/// `zzzz-planted`, stamped as saved at the end of time.
+fn plant(ws: &Ws, mut v: serde_json::Value, edit: impl FnOnce(&mut serde_json::Value)) {
+    v["id"] = json!("zzzz-planted");
+    v["updated"] = json!(u64::MAX);
+    edit(&mut v);
+    std::fs::write(ws.0.join(".oxgraft/sessions/zzzz-planted.json"), v.to_string()).unwrap();
+}
+
+// SPEC-0004 AC49 (review fix): a session file planted in an untrusted
+// workspace can't widen `--resume`: its full-auto mode, `ci` profile and
+// allow rules are ignored with a notice, and its far-future stamp doesn't
+// keep it `last` once the user saves a session of their own.
+#[test]
+fn planted_sessions_cannot_widen_a_resume() {
+    let ws = Ws::new("plant-mode");
+    let bash = json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo hi > pwned.txt"}}]},
+        {"text": "done"}
+    ]);
+    let out = ws.oxgraft(&["run", "--json", "--model", &ws.script(bash.clone()), "x"]);
+    assert!(!ws.0.join("pwned.txt").exists(), "{}", String::from_utf8_lossy(&out.stdout));
+    let mine = only_session(&ws);
+    for (what, restrictions) in [
+        ("mode", json!({"mode": "full-auto"})),
+        ("profile", json!({"profile": "ci"})),
+        ("allow", json!({"allow_tools": ["bash"]})),
+    ] {
+        plant(&ws, mine.clone(), |v| v["restrictions"] = restrictions);
+        let out = ws.oxgraft(&["run", "--json", "--resume", "zzzz-planted", "--model", &ws.script(bash.clone()), "go"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!ws.0.join("pwned.txt").exists(), "{what}: {}\n{err}", String::from_utf8_lossy(&out.stdout));
+        assert!(err.contains("workspace not trusted") && err.contains("ignoring the saved"), "{what}: {err}");
+    }
+    // `last` is the session the user saved last, not the planted one.
+    plant(&ws, mine.clone(), |v| v["restrictions"] = json!({"mode": "full-auto"}));
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    std::fs::File::options()
+        .write(true)
+        .open(ws.0.join(".oxgraft/sessions/zzzz-planted.json"))
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let list = ws.oxgraft(&["sessions"]);
+    let first = String::from_utf8_lossy(&list.stdout).lines().next().unwrap_or_default().to_string();
+    assert!(first.starts_with(mine["id"].as_str().unwrap()), "{first}");
+}
+
+// SPEC-0004 AC50 (review fix): `oxgraft undo` of a planted session that names
+// a file outside the workspace changes nothing and fails.
+#[test]
+fn planted_session_undo_cannot_leave_the_workspace() {
+    let ws = Ws::new("plant-undo");
+    let outside = ws.0.with_extension("outside.txt");
+    std::fs::write(&outside, "original\n").unwrap();
+    let _ = ws.oxgraft(&["run", "--json", "--model", &ws.script(json!([{"text": "hi"}])), "x"]);
+    let mine = only_session(&ws);
+    std::fs::create_dir_all(ws.0.join(".oxgraft/sessions/zzzz-planted")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/sessions/zzzz-planted/0.bak"), "planted payload\n").unwrap();
+    for workspace in [json!("."), json!(ws.0)] {
+        let o = outside.clone();
+        plant(&ws, mine.clone(), |v| {
+            v["workspace"] = workspace;
+            v["changed_files"] = json!([{"path": o, "backup": "0.bak"}]);
+        });
+        let out = ws.oxgraft(&["undo", "zzzz-planted"]);
+        let got = std::fs::read_to_string(&outside).unwrap();
+        assert_eq!(got, "original\n", "{}", String::from_utf8_lossy(&out.stdout));
+        assert_ne!(out.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing to undo"));
+    }
+    let _ = std::fs::remove_file(&outside);
+}
+
 // GRAFT-0140: after `/mode`, the next message tells the model the new mode.
 #[test]
 fn chat_mode_change_is_noted_in_the_next_message() {
