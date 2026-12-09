@@ -268,3 +268,6 @@ tools beat many overlapping ones) that is safe by default.
   `exit code: <status> (128+N: probably killed by SIGNAME; output may be
   incomplete)`, since that is how a shell reports a child killed by signal N;
   other statuses are unchanged.
+- **AC89** (review fix 410, amends AC88) Only on Unix is an exit status of
+  129-159 read as 128+N; on Windows, which has no signals, it is reported
+  as the bare number (`exit code: 137`).

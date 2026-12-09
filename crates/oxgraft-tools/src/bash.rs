@@ -549,11 +549,12 @@ fn unresolved_host(line: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
-/// Where a stream's copy was saved, and whether the copy stopped at the cap.
 /// What follows `exit code: ` (GRAFT-0196, after Claude Code 2.1.340 reporting a
 /// killed `grep` as "No matches found"): a command ended by a signal names it and
-/// says its output may be incomplete, and a shell status of 129-159 (128+N, how a
-/// shell reports a child killed by signal N) says which signal it probably was.
+/// says its output may be incomplete, and on Unix a shell status of 129-159
+/// (128+N, how a shell reports a child killed by signal N) says which signal it
+/// probably was. Windows has no signals, so there such a status is only a
+/// number (review fix 410).
 fn exit_description(status: std::process::ExitStatus) -> String {
     #[cfg(unix)]
     if let Some(sig) = std::os::unix::process::ExitStatusExt::signal(&status) {
@@ -563,6 +564,7 @@ fn exit_description(status: std::process::ExitStatus) -> String {
         );
     }
     match status.code() {
+        #[cfg(unix)]
         Some(code @ 129..=159) => {
             let n = code - 128;
             let by = signal_name(n).map_or_else(|| format!("signal {n}"), str::to_string);
@@ -574,6 +576,7 @@ fn exit_description(status: std::process::ExitStatus) -> String {
 }
 
 /// Signal numbers that are the same on Linux and macOS.
+#[cfg(unix)]
 fn signal_name(sig: i32) -> Option<&'static str> {
     Some(match sig {
         1 => "SIGHUP",
@@ -592,6 +595,7 @@ fn signal_name(sig: i32) -> Option<&'static str> {
     })
 }
 
+/// Where a stream's copy was saved, and whether the copy stopped at the cap.
 fn saved_note(name: &str, rel: &str, kept: u64, dropped: u64) -> String {
     if dropped == 0 {
         format!("[full {name} saved to {rel}; use `read` or `grep` on it]\n")
@@ -1219,13 +1223,19 @@ mod tests {
             assert!(out.content.contains("partial"));
         }
         let out = f.run(&Bash, json!({"command": "exit 137"}));
-        assert!(
-            out.content.starts_with("exit code: 137 (128+9: probably killed by SIGKILL; output may be incomplete)\n"),
-            "{}",
-            out.content
-        );
-        let out = f.run(&Bash, json!({"command": "exit 150"}));
-        assert!(out.content.contains("(128+22: probably killed by signal 22;"), "{}", out.content);
+        // SPEC-0002 AC89: only on Unix is 128+N a signal (review fix 410).
+        if cfg!(unix) {
+            assert!(
+                out.content
+                    .starts_with("exit code: 137 (128+9: probably killed by SIGKILL; output may be incomplete)\n"),
+                "{}",
+                out.content
+            );
+            let out = f.run(&Bash, json!({"command": "exit 150"}));
+            assert!(out.content.contains("(128+22: probably killed by signal 22;"), "{}", out.content);
+        } else {
+            assert!(out.content.starts_with("exit code: 137\n"), "{}", out.content);
+        }
         let out = f.run(&Bash, json!({"command": "exit 128"}));
         assert!(out.content.starts_with("exit code: 128\n"), "{}", out.content);
     }

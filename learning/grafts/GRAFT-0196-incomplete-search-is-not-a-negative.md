@@ -101,3 +101,12 @@ did before.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 410)
+
+A 129-159 status was read as "probably killed by" a signal on Windows too,
+where there are no signals and such a status is just a number; the reading
+is now Unix-only (the earlier test already ran its signal half on Unix
+only) (SPEC-0002 AC89). The doc comment of `saved_note` had drifted onto
+`exit_description` and is back in place. Test:
+`a_killed_command_names_the_signal`.
