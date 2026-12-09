@@ -1043,3 +1043,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `npx -p test pkill node`, `schroot -c test -- pkill node` and
   `foo --name update killall node` are rails; `cargo test killall`,
   `npm test -- pkill` and `cargo build --bin pkill` are not.
+- **AC216** (review fix 446, amends AC207) `source`/`.` of a single
+  virtualenv activate script named by a relative path in the workspace
+  (ending in `bin/activate` or `Scripts/activate`, no `..`, no expansion)
+  doesn't make a later `cd` go anywhere: `source .venv/bin/activate && cd
+  sub && rm -r build` and `. venv/bin/activate; cd sub; rm -r build` are
+  not rails; `source ../venv/bin/activate && cd etc && rm hosts` and
+  `source "$VENV/bin/activate" && cd etc && rm hosts` still are.

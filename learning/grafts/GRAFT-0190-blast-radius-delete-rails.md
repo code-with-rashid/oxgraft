@@ -481,3 +481,13 @@ it is a rail (SPEC-0006 AC212, AC213). Tests:
 `many_reads_of_a_name_of_many_values_are_judged_quickly`,
 `many_mixes_rail_only_commands_that_may_destroy`; the 422 test that an
 `echo` of 128 mixes is a rail now checks `rm -r` (and that `echo` is not).
+
+## Review fix (iteration 446)
+
+421 made a `cd` go anywhere after any `source`/`.`, so the everyday
+`source .venv/bin/activate && cd sub && rm -r build` asked. A single
+virtualenv activate script named by a relative path in the workspace
+(`…/bin/activate`, `…/Scripts/activate`, no `..`, no expansion) is now
+exempt: it sets `PATH`, `VIRTUAL_ENV` and the prompt, not `CDPATH`. Every
+other sourced file still counts as unknown code (SPEC-0006 AC216). Test:
+`virtualenv_activation_keeps_cds_followed`.

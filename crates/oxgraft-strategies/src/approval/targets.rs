@@ -1498,9 +1498,10 @@ fn step(
     // from here on (review fix 382).
     // So may one after `shopt -s cdable_vars` (`cd etc` goes to `$etc`),
     // a shell reading `BASH_ENV`, or `source`/`.` or `eval` of text only
-    // known when it runs, which may set `CDPATH` (review fix 421).
+    // known when it runs, which may set `CDPATH` (review fix 421); not a
+    // virtualenv's activate script in the workspace (review fix 446).
     let unknown_code = match args.first().map(|(v, _)| program(v)).as_deref() {
-        Some("source" | ".") => true,
+        Some("source" | ".") => !activates_virtualenv(&args[1..]),
         Some("eval") => args[1..].iter().any(|(_, p)| p.contains(ANY)),
         _ => false,
     };
@@ -1640,6 +1641,20 @@ fn step(
         }
     }
     None
+}
+
+/// Whether `operands` of `source`/`.` are only a virtualenv's activate script
+/// named by a relative path in the workspace (`.venv/bin/activate`,
+/// `venv/Scripts/activate`): it sets `PATH`, `VIRTUAL_ENV` and the prompt,
+/// not `CDPATH`, so a `cd` after it is still followed (review fix 446).
+fn activates_virtualenv(operands: &[Word]) -> bool {
+    let [(value, pattern)] = operands else { return false };
+    let path = value.strip_prefix("./").unwrap_or(value);
+    value == pattern
+        && !path.starts_with(['/', '~', '-', '\\'])
+        && !path.contains(':')
+        && (path.ends_with("/bin/activate") || path.ends_with("/Scripts/activate"))
+        && path.split('/').all(|c| !c.is_empty() && c != "..")
 }
 
 /// Commands [`recall`] judges when an unknown command names them as a word.
@@ -4088,5 +4103,25 @@ mod tests {
         ] {
             assert_eq!(in_ws(&format!("{arms}{cmd}")), Some(TOO_LARGE), "{cmd}");
         }
+    }
+
+    // Review fix 446, SPEC-0006 AC216: a virtualenv's activate script in
+    // the workspace doesn't make a later `cd` go anywhere; other sourced
+    // files still do.
+    #[test]
+    fn virtualenv_activation_keeps_cds_followed() {
+        assert_not_rails(&[
+            "source .venv/bin/activate && cd sub && rm -r build",
+            ". venv/bin/activate; cd sub; rm -r build",
+            "source ./env/Scripts/activate && cd sub && rm -r build",
+        ]);
+        assert_rails(&[
+            "source ../venv/bin/activate && cd etc && rm hosts",
+            "source /opt/venv/bin/activate && cd etc && rm hosts",
+            "source \"$VENV/bin/activate\" && cd etc && rm hosts",
+            "source .venv/bin/activate.sh && cd etc && rm hosts",
+            "source .venv/bin/activate x && cd etc && rm hosts",
+            "source .venv/bin/activate && rm -r ~/x",
+        ]);
     }
 }
