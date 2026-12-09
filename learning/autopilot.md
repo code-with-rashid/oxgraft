@@ -126,6 +126,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (397) GRAFT-0194 skill discovery reads only small regular files (a FIFO SKILL.md hangs `oxgraft doctor`)
   - [x] (398) GRAFT-0196 a search or command cut short is never reported as a clean negative
   - [x] (399) GRAFT-0195 risk rails ask before signalling processes beyond the command's own
+- [ ] Review of iterations 387–399 (rails indirection fixes, kill rails, bounded skill discovery, incomplete grep)
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
