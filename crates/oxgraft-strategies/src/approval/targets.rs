@@ -4535,6 +4535,21 @@ mod tests {
         (why, start.elapsed())
     }
 
+    /// A bound on one judgement that only a regression to the old seconds
+    /// or minutes breaks, however slow the CI machine (review fix M5).
+    const SLOW_CI_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Judging `shape(2n)` takes at most about twice `shape(n)` (with slack
+    /// for noise), and under [`SLOW_CI_BOUND`]: linear, not quadratic.
+    fn assert_linear(shape: fn(usize) -> String, n: usize) {
+        let (half, full) = (shape(n), shape(2 * n));
+        let (_, small) = timed(&half);
+        let (_, took) = timed(&full);
+        let head = &full[..full.len().min(24)];
+        assert!(took < small * 3 + std::time::Duration::from_millis(300), "{head}… took {took:?} vs {small:?}");
+        assert!(took < SLOW_CI_BOUND, "{head}… took {took:?}");
+    }
+
     // Review fix 401, SPEC-0006 AC194: brace lists, extglobs, variables and
     // printed text that expand past their limits are judged in bounded time
     // and fail closed (each took seconds to minutes, or gigabytes, before).
@@ -4550,27 +4565,33 @@ mod tests {
             format!("printf '{}%s' {}| sh", "x".repeat(20_000), "a ".repeat(10_000)),
             format!("set -- {}; {}", "a ".repeat(1000), "echo \"$@\" ".repeat(3000)),
         ];
+        // A generous bound (review fix M5, iteration 506): these took seconds
+        // to minutes before, well under a second now even in a debug build,
+        // and CI machines run 2-3 times slower than a laptop.
         for cmd in &cmds {
             let (why, took) = timed(cmd);
             assert!(why.is_some(), "{}… should be a rail", &cmd[..40]);
-            assert!(took < std::time::Duration::from_secs(1), "{}… took {took:?}", &cmd[..40]);
+            assert!(took < SLOW_CI_BOUND, "{}… took {took:?}", &cmd[..40]);
         }
         // Many unclosed brackets cost no scan each (harmless: no rail needed).
-        for cmd in [
-            format!("rm -r {}a{}", "{".repeat(20_000), "}".repeat(20_000)),
-            format!("rm -r {}", "[a".repeat(20_000)),
+        // Judged by growth (review fix M5, iteration 506, as in fa35668):
+        // doubling the line at most about doubles the time, where quadratic
+        // would quadruple it; the clock alone flaked on slow CI machines.
+        let shapes: [fn(usize) -> String; 7] = [
+            |n| format!("rm -r {}a{}", "{".repeat(n), "}".repeat(n)),
+            |n| format!("rm -r {}", "[a".repeat(n)),
             // Review fix 473: an array-subscript check scanned to the next `]`
             // from each `[` (quadratic: 1.2 s on CI at 20 000).
-            format!("echo {}", "[a".repeat(40_000)),
-            format!("echo {}", "!(a) ".repeat(20_000)),
+            |n| format!("echo {}", "[a".repeat(2 * n)),
+            |n| format!("echo {}", "!(a) ".repeat(n)),
             // Review fix 479, SPEC-0006 AC234: each `((` searched to the end
             // of the line for its `))` (3.1 s for 60 000 in a release build).
-            format!("echo {}", "((".repeat(60_000)),
-            format!("echo {}", "((a))".repeat(10_000)),
-            format!("echo {}", "function ".repeat(10_000)),
-        ] {
-            let (_, took) = timed(&cmd);
-            assert!(took < std::time::Duration::from_secs(1), "{}… took {took:?}", &cmd[..20]);
+            |n| format!("echo {}", "((".repeat(3 * n)),
+            |n| format!("echo {}", "((a))".repeat(n / 2)),
+            |n| format!("echo {}", "function ".repeat(n / 2)),
+        ];
+        for shape in shapes {
+            assert_linear(shape, 10_000);
         }
         // A variable too long to follow is only known when it runs.
         let long = "a".repeat(MAX_VALUE + 1);
@@ -4732,10 +4753,10 @@ mod tests {
         let reads: String = names.iter().map(|n| format!("${n} ")).collect();
         let (why, took) = timed(&format!("{sets}rm -r {reads}"));
         assert_eq!(why, Some(TOO_LARGE));
-        assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+        assert!(took < SLOW_CI_BOUND, "took {took:?}");
         let (why, took) = timed(&format!("{sets}echo {reads}"));
         assert_eq!(why, None);
-        assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+        assert!(took < SLOW_CI_BOUND, "took {took:?}");
     }
 
     // Review fix 423, SPEC-0006 AC209: a line of many assignments (200 KB)
@@ -4881,9 +4902,10 @@ mod tests {
                 // A line past the budget fails closed.
                 assert!(why.is_none() || why == Some(TOO_LARGE), "{why:?}");
             }
-            // Well under a second even in a debug build on a slow CI runner;
-            // before the fix these lines took 9-14 s.
-            assert!(took < std::time::Duration::from_millis(1500), "{}… took {took:?}", &cmd[cmd.len() - 40..]);
+            // Well under a second in a debug build; before the fix these
+            // lines took 9-14 s. Bounded generously for slow CI (review fix
+            // M5, iteration 506).
+            assert!(took < SLOW_CI_BOUND, "{}… took {took:?}", &cmd[cmd.len() - 40..]);
         }
         // Assignments copy what they read, whatever their number.
         assert_rails(&["true && a=~; b=$a; c=\"$b\"; d=${c}; rm \"$d/.bashrc\""]);
@@ -5334,8 +5356,9 @@ mod tests {
             let (why, took) = timed(&cmd);
             assert!(why.is_none() || why == Some(TOO_LARGE), "{why:?}");
             // Before the fix 600 words took about a second in a release
-            // build and ten in a debug one.
-            assert!(took < std::time::Duration::from_millis(1500), "{n} words took {took:?}");
+            // build and ten in a debug one (bounded generously for slow CI:
+            // review fix M5, iteration 506).
+            assert!(took < SLOW_CI_BOUND, "{n} words took {took:?}");
         }
         assert_not_rails(&[
             "case \"$1\" in a) X=1 Y=2 Z=3 W=4;; b) X=5 Y=6 Z=7 W=8;; esac; cargo build --features $X$Y$Z$W",

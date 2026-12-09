@@ -37,3 +37,13 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fixes (review 498, iterations 503-507)
+
+- M5 (iteration 506, tests only): `pathological_expansions_finish_quickly_and_fail_closed`
+  and four similar tests held each judgement to 1-1.5 s, which a debug
+  build on a CI machine 2-3 times slower than a laptop could exceed
+  (`echo !(a) `×20 000 took 0.5 s here). The linear shapes are now judged by
+  growth (`assert_linear`: doubling the line at most about doubles the time,
+  as in fa35668) and every clock is a generous 5 s (`SLOW_CI_BOUND`), which
+  only a regression to the old seconds or minutes breaks.
