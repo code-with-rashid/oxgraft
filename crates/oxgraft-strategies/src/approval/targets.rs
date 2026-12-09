@@ -1648,6 +1648,13 @@ fn step(
         }
         return None;
     };
+    // `/bin/r[m] -r ~`, `/usr/bin/pkil? node`: a glob that may name a judged
+    // program is also judged as each such program (review fix 467).
+    for resolved in glob_readings(&args) {
+        if let Some(why) = judge(&resolved, *cx).or_else(|| signals::signal_risk(&resolved, cx.fed, vars.finds)) {
+            return Some(why);
+        }
+    }
     // `alias x='rm -r'`: the shell expands it in later lines of the same
     // script, where it reads as another command (review fix 463).
     if args.first().is_some_and(|(v, _)| program(v) == "alias") && args[1..].iter().any(|(v, _)| v.contains('=')) {
@@ -1968,27 +1975,52 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
     // /data/tmp`: paths in a container are not the host's (review fix 408).
     // What it signals is still judged: a container may share the host's pids.
     let in_container = container_exec(&name, &args[1..]);
+    // Where the runner expects its program: the first word that isn't an
+    // option after its last run verb (`uv run X`, `pnpm exec X`). An
+    // expansion or glob there is a command word only known when it runs
+    // (review fix 467: `uv run $X -r ~`); a glob anywhere is judged below.
+    let verb = args.iter().skip(1).rposition(|(v, _)| matches!(v.as_str(), "run" | "exec" | "x" | "dlx"));
+    let at = verb.and_then(|verb| {
+        let start = verb + 2;
+        args.get(start..)?.iter().position(|(v, _)| !v.starts_with('-')).map(|n| start + n)
+    });
+    if let Some(at) = at.filter(|at| args[*at].1.contains(ANY)) {
+        let word = &args[at];
+        if vars.mentions && !from_environment(word, vars) && glob_programs(word).is_empty() {
+            return Some(UNINSPECTABLE);
+        }
+        if !in_container && let Some(why) = judge(&args[at..], cx) {
+            return Some(why);
+        }
+    }
     // `pgrep x | uv run xargs kill`: words from stdin (review fix 419).
     let mut fed = false;
     for k in 1..args.len() {
         fed = fed || matches!(program(&args[k - 1].0).as_str(), "xargs" | "parallel");
-        if !in_container
-            && RECALLED.contains(&program(&args[k].0).as_str())
-            && let Some(why) = judge(&args[k..], cx)
-        {
-            return Some(why);
-        }
-        // `uv run pkill x`, `npm exec -- killall node` (GRAFT-0195): right
-        // where the runner runs a program, and not `skill`, a common word
-        // (`cargo test skill`) for a rarely installed program (review fix 404).
-        let signaller = program(&args[k].0).to_ascii_lowercase();
-        if signals::SIGNALLERS.contains(&signaller.as_str())
-            && signaller != "skill"
-            && !NOT_SIGNAL_RUNNERS.contains(&name.as_str())
-            && runs_next(&args[1..k])
-            && let Some(why) = signals::signal_risk(&args[k..], fed || cx.fed, vars.finds)
-        {
-            return Some(why);
+        // A glob that may name a judged program counts as each (review fix
+        // 467) where the runner expects its program or when it names a path
+        // (`fakeroot /bin/r*`); not a lone `*` (`du -sh *`).
+        let readings =
+            if at == Some(k) || args[k].0.contains(['/', '\\']) { glob_readings(&args[k..]) } else { Vec::new() };
+        for here in std::iter::once(&args[k..]).chain(readings.iter().map(Vec::as_slice)) {
+            if !in_container
+                && RECALLED.contains(&program(&here[0].0).as_str())
+                && let Some(why) = judge(here, cx)
+            {
+                return Some(why);
+            }
+            // `uv run pkill x`, `npm exec -- killall node` (GRAFT-0195): right
+            // where the runner runs a program, and not `skill`, a common word
+            // (`cargo test skill`) for a rarely installed program (review fix 404).
+            let signaller = program(&here[0].0).to_ascii_lowercase();
+            if signals::SIGNALLERS.contains(&signaller.as_str())
+                && signaller != "skill"
+                && !NOT_SIGNAL_RUNNERS.contains(&name.as_str())
+                && runs_next(&args[1..k])
+                && let Some(why) = signals::signal_risk(here, fed || cx.fed, vars.finds)
+            {
+                return Some(why);
+            }
         }
     }
     for (v, _) in &args[1..] {
@@ -2004,6 +2036,96 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         }
     }
     None
+}
+
+/// The judged programs (destructive verbs, `find`, `chmod` …, signallers)
+/// the glob in the program name of `word` may match (`/bin/r[m]`, `pkil?`,
+/// `k*`): review fix 467. A glob too long to match cheaply may match any.
+fn glob_programs(word: &Word) -> Vec<&'static str> {
+    if !word.1.contains(ANY) {
+        return Vec::new();
+    }
+    let base = word.0.rsplit(['/', '\\']).next().unwrap_or(&word.0).to_ascii_lowercase();
+    if !base.contains(['*', '?', '[']) {
+        return Vec::new();
+    }
+    let long = base.len() > 64;
+    RECALLED
+        .iter()
+        .chain(signals::SIGNALLERS.iter().filter(|n| **n != "skill"))
+        .copied()
+        .filter(|n| {
+            long || glob_matches(base.as_bytes(), n.as_bytes())
+                || glob_matches(base.as_bytes(), format!("{n}.exe").as_bytes())
+        })
+        .collect()
+}
+
+/// `args` with its command word replaced by each judged program its glob
+/// may name (see [`glob_programs`]).
+fn glob_readings(args: &[Word]) -> Vec<Vec<Word>> {
+    let Some((first, rest)) = args.split_first() else { return Vec::new() };
+    glob_programs(first)
+        .into_iter()
+        .map(|name| std::iter::once((name.to_string(), first.1.clone())).chain(rest.iter().cloned()).collect())
+        .collect()
+}
+
+/// Whether the shell glob `pattern` (`*`, `?`, `[…]` with ranges and `!`
+/// or `^`) matches all of `text`; a `[` with no `]` is a literal.
+fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
+    // One character class at `p`: whether it matches `c`, and where it ends.
+    let class = |p: usize, c: u8| -> Option<(bool, usize)> {
+        let mut i = p + 1;
+        let negate = matches!(pattern.get(i), Some(b'!' | b'^'));
+        if negate {
+            i += 1;
+        }
+        let first = i;
+        let mut hit = false;
+        while i < pattern.len() && (pattern[i] != b']' || i == first) {
+            if pattern.get(i + 1) == Some(&b'-') && pattern.get(i + 2).is_some_and(|b| *b != b']') {
+                hit |= (pattern[i]..=pattern[i + 2]).contains(&c);
+                i += 3;
+            } else {
+                hit |= pattern[i] == c;
+                i += 1;
+            }
+        }
+        (i < pattern.len()).then_some((hit != negate, i + 1))
+    };
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        let step = match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p, t));
+                p += 1;
+                continue;
+            }
+            Some(b'?') => Some(p + 1),
+            Some(b'[') => match class(p, text[t]) {
+                Some((true, end)) => Some(end),
+                Some((false, _)) => None,
+                None => (text[t] == b'[').then_some(p + 1),
+            },
+            Some(&b) => (b == text[t]).then_some(p + 1),
+            None => None,
+        };
+        match (step, star) {
+            (Some(next), _) => {
+                p = next;
+                t += 1;
+            }
+            (None, Some((sp, st))) => {
+                star = Some((sp, st + 1));
+                p = sp + 1;
+                t = st + 1;
+            }
+            (None, None) => return false,
+        }
+    }
+    pattern[p..].iter().all(|b| *b == b'*')
 }
 
 /// Shell reserved words: what follows one runs in the same shell.
@@ -4400,5 +4522,39 @@ mod tests {
             "ps aux | grep node",
             "kill $(cat server.pid)",
         ]);
+    }
+
+    // Review fix 467, SPEC-0006 AC222: a glob that may name a judged program
+    // is judged as it, and an expansion or glob where a runner expects its
+    // program is a command word only known when it runs.
+    #[test]
+    fn globs_and_expansions_where_a_runner_expects_its_program_are_judged() {
+        assert_rails(&[
+            "uv run /bin/r[m] -r /home/me",
+            "uv run /usr/bin/pkil? node",
+            "X='/bin/r[m]'; uv run $X -r /home/me",
+            "/bin/r[m] -r /home/me",
+            "/usr/bin/pkil? node",
+            "sudo /bin/k?ll -9 -1",
+            "fakeroot /bin/r* -r ~/x",
+            "pnpm exec /bin/[r]m -r ~/x",
+            "uv run \"$TOOL\" -r ~/x",
+        ]);
+        assert_not_rails(&[
+            "uv run python \"$SCRIPT\" ~/data",
+            "scp \"$FILE\" ~/backup/",
+            "du -sh *",
+            "tar -czf all.tgz *",
+            "md5sum * > sums.txt",
+            "rsync -a \"$SRC\" ~/backup",
+            "npx eslint src/*.ts",
+            "uv run pytest tests/*.py -k slow",
+            "ls /bin/r[m]",
+        ]);
+        assert!(glob_matches(b"r[m]", b"rm") && glob_matches(b"pkil?", b"pkill") && glob_matches(b"k*", b"kill"));
+        assert!(glob_matches(b"[!a]m", b"rm") && !glob_matches(b"[!r]m", b"rm") && glob_matches(b"*", b"rm"));
+        assert!(!glob_matches(b"r[m", b"rm") && glob_matches(b"r[m", b"r[m") && !glob_matches(b"py*", b"rm"));
+        let long = "*".repeat(3000) + "x";
+        assert!(!glob_matches(long.as_bytes(), b"rm"));
     }
 }

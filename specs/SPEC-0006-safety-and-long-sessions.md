@@ -1090,3 +1090,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   sh` and `readarray -t a < <(pgrep node); kill "${a[@]}"` are rails;
   `lsof -i :3000; kill $(cat server.pid)`, where the finder only prints,
   is not.
+- **AC222** (review fix 467, amends AC165 and AC205) A command word, or
+  the word where an unknown runner expects its program (the first that
+  isn't an option after its last `run`/`exec`/`x`/`dlx`), that is a glob
+  which may match a judged program (`/bin/r[m]`, `pkil?`) is also judged
+  as each such program, as is such a glob anywhere after an unknown
+  runner's name; an expansion or another glob where a runner expects its
+  program is a command word only known when it runs. `uv run /bin/r[m] -r
+  /home/me`, `uv run /usr/bin/pkil? node` and `X='/bin/r[m]'; uv run $X -r
+  /home/me` are rails; `uv run python "$SCRIPT" ~/data`, `scp "$FILE"
+  ~/backup/` and `npx eslint src/*.ts` are not.

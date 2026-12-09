@@ -525,3 +525,17 @@ word was written as one; a command word only known when it runs may be
 command word with an expansion, substitution or glob now persist as
 uncertain values (SPEC-0006 AC220). Test:
 `assignments_before_a_dynamic_command_word_may_persist`.
+
+## Review fix (iteration 467)
+
+A glob in a runner's program position named nothing the recall knew:
+`uv run /bin/r[m] -r /home/me`, `uv run /usr/bin/pkil? node` and
+`X='/bin/r[m]'; uv run $X …` were allowed. A glob that may match a judged
+program (a destructive verb, `find`, `chmod` …, or a signaller) is now
+judged as each such program too, as a command word and behind a runner;
+an expansion or other glob where a runner expects its program (the first
+non-option word after its last run verb) is a command word only known
+when it runs, judged like `${RM:-rm}` (SPEC-0006 AC222). Taking the first
+word after any runner's name instead made `scp "$FILE" ~/backup/` a rail,
+so only run verbs count there. Test:
+`globs_and_expansions_where_a_runner_expects_its_program_are_judged`.
