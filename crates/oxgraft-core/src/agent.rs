@@ -88,14 +88,16 @@ impl Approver for Fixed {
 }
 
 /// A named subagent (GRAFT-0106, after OpenCode's agents and Claude Code's
-/// `.claude/agents`): its own instructions and, optionally, a subset of the
-/// read-only subagent tools. Empty `tools` means all of them.
+/// `.claude/agents`): its own instructions and, optionally, the tools it is
+/// limited to (within the subagent tools: read-only ones, or a writing
+/// subagent's). `None`: no limit; `Some` of an empty list: no tools at all
+/// (review fix, iteration 706, SPEC-0005 AC117).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentType {
     pub name: String,
     pub description: String,
     pub instructions: String,
-    pub tools: Vec<String>,
+    pub tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +120,16 @@ pub struct AgentConfig {
     /// Stop when input + output tokens for one run exceed this.
     pub max_session_tokens: Option<u64>,
     pub hooks: Vec<Hook>,
+    /// The content of the files hooks run that the agent could write, taken
+    /// when the configuration loaded: a hook whose file changed since is
+    /// refused (SPEC-0005 AC113). Empty: nothing is checked.
+    pub hook_pins: Arc<crate::hooks::Pins>,
+    /// Where hooks without their own start directory start instead of the
+    /// workspace: a writing subagent's parent workspace (SPEC-0005 AC112).
+    pub hook_start: Option<PathBuf>,
+    /// Hide secret-looking environment variables from hooks, as checks do (a
+    /// writing subagent's hooks, SPEC-0005 AC112).
+    pub hook_hide_secrets: bool,
     /// Model context window in tokens; compaction runs above 80% of it. `None` disables it.
     pub context_window: Option<u64>,
     /// Offer the read-only `task` subagent tool.
@@ -277,6 +289,9 @@ impl AgentConfig {
             stream_restart: Arc::new(AtomicBool::new(false)),
             max_session_tokens: None,
             hooks: Vec::new(),
+            hook_pins: Arc::default(),
+            hook_start: None,
+            hook_hide_secrets: false,
             context_window: Some(200_000),
             subagents: true,
             verify_command: None,
@@ -1150,6 +1165,7 @@ impl<'a> Agent<'a> {
     /// every model of the run (fail closed).
     fn offered(&self, name: &str, _depth: u32) -> bool {
         self.config.tool_allowlist.as_ref().is_none_or(|list| list.iter().any(|t| t == name))
+            && !self.internal_denied(name)
     }
 
     /// Tools visible at a nesting depth: everything at the top level (plus `task`
@@ -1303,7 +1319,7 @@ impl<'a> Agent<'a> {
         let label = input.get("description").and_then(Value::as_str).unwrap_or("subagent");
         sub.title = format!("[subagent] {label}");
         let role = kind.map(|t| format!("{}\n\nTask:\n", t.instructions.trim())).unwrap_or_default();
-        let allowed = kind.map(|t| t.tools.clone()).filter(|t| !t.is_empty());
+        let allowed = kind.and_then(|t| t.tools.clone());
         let (outcome, changes) = if writer {
             // GRAFT-0205: a writing subagent shares its parent's scratchpad (a
             // read-only one has no shell to use it with).
@@ -1388,6 +1404,15 @@ impl<'a> Agent<'a> {
         config.subagent_types = Vec::new();
         config.checkpoints = false;
         config.finish_check = None;
+        // Commands from config run outside the sandbox, so none may run code
+        // the subagent wrote in its worktree (review fix, iteration 700,
+        // SPEC-0003 AC174): no `verify_command`, and hooks start in the
+        // parent's workspace, without secrets, their scripts pinned there.
+        config.verify_command = None;
+        if config.hook_start.is_none() {
+            config.hook_start = Some(ws.clone());
+        }
+        config.hook_hide_secrets = true;
         config.rubric = None;
         config.output_schema = None;
         config.memory = None;
@@ -1770,7 +1795,7 @@ impl<'a> Agent<'a> {
                 self.images_refused(depth)
             };
             if let Some(reason) = refusal {
-                return self.finish(session, emit, Status::Failed(reason), 0, Usage::default(), String::new());
+                return self.finish(session, depth, emit, Status::Failed(reason), 0, Usage::default(), String::new());
             }
         }
         // session_start hooks (GRAFT-0098) for a new session, then user_prompt hooks
@@ -1782,14 +1807,23 @@ impl<'a> Agent<'a> {
             for hook in self.config.hooks.iter().filter(|h| events.contains(&h.event)) {
                 let event = hook.event;
                 let name = if event == HookEvent::SessionStart { "session_start" } else { "user_prompt" };
-                match hook.run(&self.config.shell, &self.config.workspace, event, "", task, None, &self.config.cancel) {
+                match hook.run_in(
+                    &self.hook_env(),
+                    &self.config.shell,
+                    &self.config.workspace,
+                    event,
+                    "",
+                    task,
+                    None,
+                    &self.config.cancel,
+                ) {
                     HookResult::Ok | HookResult::Ask(_) => {}
                     HookResult::Context(extra) => {
                         task_text.push_str(&format!("\n\n[Context added by a {name} hook:]\n{extra}"));
                     }
                     HookResult::Feedback(reason) => {
                         let status = Status::Stopped(format!("blocked by a {name} hook: {reason}"));
-                        return self.finish(session, emit, status, 0, Usage::default(), String::new());
+                        return self.finish(session, depth, emit, status, 0, Usage::default(), String::new());
                     }
                     HookResult::Failed(msg) => emit(&Event::Warning { message: msg }),
                 }
@@ -1929,7 +1963,7 @@ impl<'a> Agent<'a> {
             };
             if self.config.cancelled() {
                 let status = Status::Stopped("interrupted by the user".into());
-                return self.stop(session, emit, &mut stopped, status, turn - 1, usage, final_text);
+                return self.stop(session, depth, emit, &mut stopped, status, turn - 1, usage, final_text);
             }
             // With the wrap-up on, the run stops while the next turn and the
             // wrap-up would still both fit, so the wrap-up isn't priced out
@@ -1946,7 +1980,7 @@ impl<'a> Agent<'a> {
             {
                 let status = Status::Stopped(format!("token budget exhausted ({budget} tokens)"));
                 stopped.limit = Some(crate::wrap_up::Limit::TokenBudget);
-                return self.stop(session, emit, &mut stopped, status, turn - 1, usage, final_text);
+                return self.stop(session, depth, emit, &mut stopped, status, turn - 1, usage, final_text);
             }
             if depth == 0 {
                 emit(&Event::TurnStarted { turn });
@@ -1981,7 +2015,7 @@ impl<'a> Agent<'a> {
                     crate::image::check_total(total).err().map(|e| e.to_string())
                 })
             {
-                return self.finish(session, emit, Status::Failed(reason), turn - 1, usage, final_text);
+                return self.finish(session, depth, emit, Status::Failed(reason), turn - 1, usage, final_text);
             }
             if tool_images && !self.backend(depth).0.accepts_images(self.backend(depth).1) {
                 messages = crate::context::tool_images_as_text(messages);
@@ -2070,7 +2104,7 @@ impl<'a> Agent<'a> {
                 // Ctrl-C while the request was failing: the retries stopped, and
                 // the run stops as interrupted, not failed (SPEC-0006 AC300).
                 Err(_) if self.config.cancelled() => {
-                    return self.interrupted(session, emit, &mut checklist_answer, turn - 1, usage, final_text);
+                    return self.interrupted(session, depth, emit, &mut checklist_answer, turn - 1, usage, final_text);
                 }
                 // GRAFT-0138 review fix: the raised limit may be more than the model
                 // allows ("max_tokens too large"). Go back to the configured limit,
@@ -2111,12 +2145,22 @@ impl<'a> Agent<'a> {
                     // Ctrl-C during the compaction: interrupted, not failed
                     // (review fix, SPEC-0006 AC322, with AC300).
                     if self.config.cancelled() {
-                        return self.interrupted(session, emit, &mut checklist_answer, turn - 1, usage, final_text);
+                        return self.interrupted(
+                            session,
+                            depth,
+                            emit,
+                            &mut checklist_answer,
+                            turn - 1,
+                            usage,
+                            final_text,
+                        );
                     }
                     let reason = format!("{e} (and compacting the context failed)");
-                    return self.finish(session, emit, Status::Failed(reason), turn, usage, final_text);
+                    return self.finish(session, depth, emit, Status::Failed(reason), turn, usage, final_text);
                 }
-                Err(e) => return self.finish(session, emit, Status::Failed(e.to_string()), turn, usage, final_text),
+                Err(e) => {
+                    return self.finish(session, depth, emit, Status::Failed(e.to_string()), turn, usage, final_text);
+                }
             };
             usage.add(completion.usage);
             session.add_usage(self.backend(depth).1, completion.usage);
@@ -2239,6 +2283,7 @@ impl<'a> Agent<'a> {
             if completion.stop == StopReason::Refusal {
                 return self.finish(
                     session,
+                    depth,
                     emit,
                     Status::Stopped("the model refused".into()),
                     turn,
@@ -2259,7 +2304,7 @@ impl<'a> Agent<'a> {
                     && (completion.stop == StopReason::MaxTokens
                         || session.messages.last().is_some_and(|m| m.text().trim().is_empty()))
                 {
-                    return self.interrupted(session, emit, &mut checklist_answer, turn, usage, final_text);
+                    return self.interrupted(session, depth, emit, &mut checklist_answer, turn, usage, final_text);
                 }
                 // Reasoning used the whole output budget and nothing visible came out
                 // (GRAFT-0138, after goose): continuing at the same limit hits the same
@@ -2364,7 +2409,7 @@ impl<'a> Agent<'a> {
                     if !problems.is_empty() && (last_turn || interrupted || schema_failures >= MAX_FINISH_ROUNDS) {
                         // Never report success with output a script can't use (review fix).
                         let reason = format!("final answer doesn't match the output schema: {}", problems.join("; "));
-                        return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+                        return self.finish(session, depth, emit, Status::Stopped(reason), turn, usage, final_text);
                     }
                     if !problems.is_empty() {
                         schema_failures += 1;
@@ -2385,7 +2430,7 @@ impl<'a> Agent<'a> {
                     && depth == 0
                 {
                     if interrupted {
-                        return self.interrupted(session, emit, &mut checklist_answer, turn, usage, final_text);
+                        return self.interrupted(session, depth, emit, &mut checklist_answer, turn, usage, final_text);
                     }
                     // GRAFT-0193, SPEC-0003 AC113.
                     if let Some(message) = crate::hooks::pipeline_warning(&self.config.shell, check) {
@@ -2406,7 +2451,7 @@ impl<'a> Agent<'a> {
                             } else {
                                 format!("finish check `{check}` still failing after {MAX_FINISH_ROUNDS} rounds")
                             };
-                            return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+                            return self.finish(session, depth, emit, Status::Stopped(reason), turn, usage, final_text);
                         }
                         finish_failures += 1;
                         let out = self.config.secrets.mask(&out);
@@ -2422,7 +2467,7 @@ impl<'a> Agent<'a> {
                 // Rubric grader (GRAFT-0163, after deepagents): see `crate::rubric`.
                 if self.config.rubric.is_some() && depth == 0 {
                     if interrupted {
-                        return self.interrupted(session, emit, &mut checklist_answer, turn, usage, final_text);
+                        return self.interrupted(session, depth, emit, &mut checklist_answer, turn, usage, final_text);
                     }
                     self.checkpoint(session, &mut state, "rubric", None, emit);
                     rubric_rounds += 1;
@@ -2430,7 +2475,7 @@ impl<'a> Agent<'a> {
                     match self.rubric_round(session, cp, task, &final_text, rubric_rounds, &mut usage, emit) {
                         crate::rubric::Round::Pass => {}
                         crate::rubric::Round::Error(reason) => {
-                            return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+                            return self.finish(session, depth, emit, Status::Stopped(reason), turn, usage, final_text);
                         }
                         crate::rubric::Round::Fail(feedback) => {
                             if rubric_rounds > MAX_FINISH_ROUNDS || last_turn {
@@ -2439,7 +2484,15 @@ impl<'a> Agent<'a> {
                                 } else {
                                     format!("rubric criteria still failing after {MAX_FINISH_ROUNDS} rounds")
                                 };
-                                return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+                                return self.finish(
+                                    session,
+                                    depth,
+                                    emit,
+                                    Status::Stopped(reason),
+                                    turn,
+                                    usage,
+                                    final_text,
+                                );
                             }
                             session.messages.push(Message::user(feedback));
                             self.save(session, emit);
@@ -2451,7 +2504,8 @@ impl<'a> Agent<'a> {
                 if depth == 0 && stop_rounds < MAX_STOP_ROUNDS && !last_turn && !interrupted {
                     let mut feedback = Vec::new();
                     for hook in self.config.hooks.iter().filter(|h| h.event == HookEvent::Stop) {
-                        match hook.run(
+                        match hook.run_in(
+                            &self.hook_env(),
                             &self.config.shell,
                             &self.config.workspace,
                             HookEvent::Stop,
@@ -2476,7 +2530,7 @@ impl<'a> Agent<'a> {
                         continue;
                     }
                 }
-                return self.finish(session, emit, Status::Done, turn, usage, final_text);
+                return self.finish(session, depth, emit, Status::Done, turn, usage, final_text);
             }
 
             let truncated = completion.stop == StopReason::MaxTokens;
@@ -2729,14 +2783,14 @@ impl<'a> Agent<'a> {
             }
             self.save(session, emit);
             if interrupted {
-                return self.interrupted(session, emit, &mut checklist_answer, turn, usage, final_text);
+                return self.interrupted(session, depth, emit, &mut checklist_answer, turn, usage, final_text);
             }
             if stop {
                 let reason = format!("{MISTAKE_STOP} consecutive tool errors");
-                return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+                return self.finish(session, depth, emit, Status::Stopped(reason), turn, usage, final_text);
             }
             if let Some(reason) = stale_stop {
-                return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+                return self.finish(session, depth, emit, Status::Stopped(reason), turn, usage, final_text);
             }
 
             let context_used = completion.usage.input_tokens + completion.usage.output_tokens;
@@ -2768,7 +2822,7 @@ impl<'a> Agent<'a> {
                 }
                 if failed_compactions >= 2 || back_to_back >= 2 {
                     let reason = self.context_diagnosis(session, &system, window, failed_compactions >= 2);
-                    return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
+                    return self.finish(session, depth, emit, Status::Stopped(reason), turn, usage, final_text);
                 }
             }
         }
@@ -2787,14 +2841,16 @@ impl<'a> Agent<'a> {
             system: &system,
             wrap_up,
         };
-        self.stop(session, emit, &mut stopped, status, turns, usage, final_text)
+        self.stop(session, depth, emit, &mut stopped, status, turns, usage, final_text)
     }
 
     /// End a run stopped by Ctrl-C mid-turn: the pre-finish checklist rule
     /// (AC92) applies as at the start of a turn; no wrap-up is asked for.
+    #[allow(clippy::too_many_arguments)]
     fn interrupted(
         &self,
         session: &mut Session,
+        depth: u32,
         emit: &mut dyn FnMut(&Event),
         checklist_answer: &mut Option<String>,
         turns: u32,
@@ -2811,7 +2867,7 @@ impl<'a> Agent<'a> {
             wrap_up: false,
         };
         let status = Status::Stopped("interrupted by the user".into());
-        self.stop(session, emit, &mut stopped, status, turns, usage, final_text)
+        self.stop(session, depth, emit, &mut stopped, status, turns, usage, final_text)
     }
 
     /// End a run stopped by Ctrl-C, the token budget or the turn limit. If the
@@ -2827,6 +2883,7 @@ impl<'a> Agent<'a> {
     fn stop(
         &self,
         session: &mut Session,
+        depth: u32,
         emit: &mut dyn FnMut(&Event),
         stopped: &mut Stopped<'_>,
         status: Status,
@@ -2841,7 +2898,7 @@ impl<'a> Agent<'a> {
                      earlier answer, which stands"
                 ),
             });
-            return self.finish(session, emit, Status::Done, turns, usage, answer);
+            return self.finish(session, depth, emit, Status::Done, turns, usage, answer);
         }
         if let (Status::Stopped(reason), Some(limit)) = (&status, stopped.limit)
             && stopped.wrap_up
@@ -2849,7 +2906,7 @@ impl<'a> Agent<'a> {
         {
             final_text = text;
         }
-        self.finish(session, emit, status, turns, usage, final_text)
+        self.finish(session, depth, emit, status, turns, usage, final_text)
     }
 
     /// Ask for the wrap-up answer (GRAFT-0191). Only at the top level, never
@@ -3865,7 +3922,7 @@ impl<'a> Agent<'a> {
         emit: &mut dyn FnMut(&Event),
     ) -> Prepared<'t> {
         // GRAFT-0199: a tool the profile does not offer never runs (fail closed).
-        if !self.offered(name, state.depth) {
+        if !self.offered(name, state.depth) && !self.internal_denied(name) {
             let names: Vec<String> =
                 self.specs(state.depth, state.tools.as_deref(), state.writer).into_iter().map(|s| s.name).collect();
             return Prepared::Done(ToolOutput::failed(
@@ -3873,27 +3930,34 @@ impl<'a> Agent<'a> {
                 format!("unknown tool `{name}`; available tools: {}", names.join(", ")),
             ));
         }
-        if name == "task" && state.depth == 0 && self.config.subagents {
-            return Prepared::Done(self.subagent(session, state, input, emit));
-        }
-        if name == crate::deferred::TOOL_SEARCH
-            && state.depth == 0
-            && self.config.defer_mcp_tools
-            && session.mcp_tools_eager != Some(true)
-        {
-            let all = self.specs(0, None, false);
-            return Prepared::Done(ToolOutput::ok(crate::deferred::search(&all, input, &mut state.found_tools)));
-        }
-        // GRAFT-0203 review fix C7: an eager session lists every MCP tool, so
-        // a stray `tool_search` call is told so rather than "unknown tool".
-        if name == crate::deferred::TOOL_SEARCH && state.depth == 0 && self.config.defer_mcp_tools {
-            return Prepared::Done(ToolOutput::error(crate::deferred::NOT_NEEDED));
-        }
-        if name == crate::archive::RECALL && self.recall_listed(session, state.depth) {
-            return Prepared::Done(match crate::archive::run(&crate::archive::path(session), input) {
-                Ok(text) => ToolOutput::ok(text),
-                Err(e) => ToolOutput::error(e),
-            });
+        // Tools the agent runs itself (`task`, `tool_search`, `recall`) meet
+        // deny rules by name and pre_tool/post_tool hooks like any other
+        // (review fix, iteration 702, SPEC-0005 AC114).
+        let internal = (name == "task" && state.depth == 0 && self.config.subagents)
+            || (name == crate::deferred::TOOL_SEARCH && state.depth == 0 && self.config.defer_mcp_tools)
+            || (name == crate::archive::RECALL && self.recall_listed(session, state.depth));
+        if internal {
+            let input_json = match self.guard_internal(state, id, name, input, emit) {
+                Ok(json) => json,
+                Err(output) => return Prepared::Done(output),
+            };
+            let mut output = if name == "task" {
+                self.subagent(session, state, input, emit)
+            } else if name == crate::deferred::TOOL_SEARCH && session.mcp_tools_eager != Some(true) {
+                let all = self.specs(0, None, false);
+                ToolOutput::ok(crate::deferred::search(&all, input, &mut state.found_tools))
+            } else if name == crate::deferred::TOOL_SEARCH {
+                // GRAFT-0203 review fix C7: an eager session lists every MCP tool, so
+                // a stray `tool_search` call is told so rather than "unknown tool".
+                ToolOutput::error(crate::deferred::NOT_NEEDED)
+            } else {
+                match crate::archive::run(&crate::archive::path(session), input) {
+                    Ok(text) => ToolOutput::ok(text),
+                    Err(e) => ToolOutput::error(e),
+                }
+            };
+            self.post_tool_hooks(name, &input_json, &mut output, emit);
+            return Prepared::Done(output);
         }
         let Some(tool) = self.find_tool(state, name) else {
             let names: Vec<String> =
@@ -3916,6 +3980,96 @@ impl<'a> Agent<'a> {
                 Prepared::Run(Ready { tool, file, input_json, watch })
             }
             Err(output) => Prepared::Done(output),
+        }
+    }
+
+    /// The checks of [`Self::prepare_call`] for a tool the agent runs itself
+    /// (`task`, `tool_search`, `recall`; review fix, iteration 702, SPEC-0005
+    /// AC115): a deny rule naming it (judged by name: these calls have no
+    /// path or command for a pattern to match), then its pre_tool hooks,
+    /// whose question goes to a person as for any tool. Rules that `ask` or
+    /// `allow` change nothing: what a subagent does is approved call by call.
+    /// `Ok` holds the input as JSON for the post_tool hooks.
+    fn guard_internal(
+        &self,
+        state: &RunState,
+        id: &str,
+        name: &str,
+        input: &Value,
+        emit: &mut dyn FnMut(&Event),
+    ) -> Result<String, ToolOutput> {
+        if self.internal_denied(name) {
+            emit(&resolved(id, "deny", "policy"));
+            let named = Action { tool: name.into(), resource: String::new() };
+            let why = self.toolkit.approval.explain(&named).map(|w| format!(" Reason: {w}.")).unwrap_or_default();
+            return Err(ToolOutput::failed(
+                ToolErrorKind::Denied,
+                format!("Denied by the approval policy: `{name}` is not allowed.{why} Choose another approach."),
+            ));
+        }
+        let input_json = input.to_string();
+        let asks = self.pre_tool_hooks(id, name, &input_json, emit)?;
+        if asks.is_empty() {
+            return Ok(input_json);
+        }
+        let reason = asks.join("\n");
+        let shown = ["prompt", "query", "description"]
+            .iter()
+            .find_map(|k| input.get(*k).and_then(Value::as_str))
+            .unwrap_or_default();
+        let action = Action { tool: name.into(), resource: shown.into() };
+        emit(&Event::ApprovalRequested {
+            id: id.into(),
+            tool: name.into(),
+            resource: action.resource.clone(),
+            risk: None,
+            expansion: None,
+            asked_by: Some("hook".into()),
+        });
+        let answer = if !self.approver.is_person() || (state.depth > 0 && !state.writer) {
+            None
+        } else {
+            Some(self.approver.approve_hook(name, &action, input, &reason))
+        };
+        match answer {
+            Some(Answer::Yes | Answer::Always) => {
+                emit(&resolved(id, "allow", "user"));
+                Ok(input_json)
+            }
+            None => {
+                emit(&resolved(id, "deny", "policy"));
+                Err(ToolOutput::failed(
+                    ToolErrorKind::Denied,
+                    format!(
+                        "Not run: a pre_tool hook asked for the user's approval ({reason}), and the user can't be \
+                         asked here. Don't retry; choose another approach."
+                    ),
+                ))
+            }
+            Some(_) => {
+                emit(&resolved(id, "ask_declined", "user"));
+                Err(ToolOutput::failed(
+                    ToolErrorKind::Denied,
+                    "The user declined this action. Do not retry it; choose another approach or explain what you need.",
+                ))
+            }
+        }
+    }
+
+    /// Whether the approval policy denies the agent's own tool `name` by
+    /// name (`--deny-tool task`, a `[[rules]]` deny): such a tool is neither
+    /// listed nor run (review fix, iteration 702, SPEC-0005 AC114).
+    fn internal_denied(&self, name: &str) -> bool {
+        ["task", crate::deferred::TOOL_SEARCH, crate::archive::RECALL].contains(&name)
+            && self.toolkit.approval.decide(&Action { tool: name.into(), resource: String::new() }) == Decision::Deny
+    }
+
+    /// How hooks run in this agent (SPEC-0005 AC112-AC113).
+    fn hook_env(&self) -> crate::hooks::HookEnv<'_> {
+        crate::hooks::HookEnv {
+            start: self.config.hook_start.as_deref(),
+            hide_secrets: self.config.hook_hide_secrets,
+            pins: Some(&self.config.hook_pins),
         }
     }
 
@@ -3980,37 +4134,7 @@ impl<'a> Agent<'a> {
 
         let input_json = input.to_string();
         // GRAFT-0184: hooks that ask a person; a later hook's block still wins.
-        let mut hook_asks: Vec<String> = Vec::new();
-        for hook in self.config.hooks.iter().filter(|h| h.matches(HookEvent::PreTool, name)) {
-            match hook.run(
-                &self.config.shell,
-                &self.config.workspace,
-                HookEvent::PreTool,
-                name,
-                &input_json,
-                None,
-                &self.config.cancel,
-            ) {
-                HookResult::Ok | HookResult::Context(_) => {}
-                HookResult::Ask(reason) => hook_asks.push(reason),
-                HookResult::Feedback(reason) => {
-                    emit(&resolved(id, "deny", "hook"));
-                    return Err(ToolOutput::failed(
-                        ToolErrorKind::Denied,
-                        format!("Blocked by a pre_tool hook: {reason}"),
-                    ));
-                }
-                // Fail closed (GRAFT-0033): a guard that cannot run must not wave the call through.
-                HookResult::Failed(msg) => {
-                    emit(&Event::Warning { message: msg.clone() });
-                    emit(&resolved(id, "deny", "hook"));
-                    return Err(ToolOutput::failed(
-                        ToolErrorKind::Denied,
-                        format!("Blocked: a pre_tool hook failed ({msg}), so the call was not run."),
-                    ));
-                }
-            }
-        }
+        let hook_asks = self.pre_tool_hooks(id, name, &input_json, emit)?;
 
         // Read-before-edit and stale-file guards (GRAFT-0028).
         let file = matches!(name, "read" | "edit" | "write")
@@ -4237,6 +4361,74 @@ impl<'a> Agent<'a> {
         Ok((file, input_json))
     }
 
+    /// `pre_tool` hooks for a call (GRAFT-0018): `Err` when one blocks it or
+    /// fails (fail closed, GRAFT-0033), else the reasons of hooks that ask a
+    /// person (GRAFT-0184); a later hook's block still wins.
+    fn pre_tool_hooks(
+        &self,
+        id: &str,
+        name: &str,
+        input_json: &str,
+        emit: &mut dyn FnMut(&Event),
+    ) -> Result<Vec<String>, ToolOutput> {
+        let mut hook_asks: Vec<String> = Vec::new();
+        for hook in self.config.hooks.iter().filter(|h| h.matches(HookEvent::PreTool, name)) {
+            match hook.run_in(
+                &self.hook_env(),
+                &self.config.shell,
+                &self.config.workspace,
+                HookEvent::PreTool,
+                name,
+                input_json,
+                None,
+                &self.config.cancel,
+            ) {
+                HookResult::Ok | HookResult::Context(_) => {}
+                HookResult::Ask(reason) => hook_asks.push(reason),
+                HookResult::Feedback(reason) => {
+                    emit(&resolved(id, "deny", "hook"));
+                    return Err(ToolOutput::failed(
+                        ToolErrorKind::Denied,
+                        format!("Blocked by a pre_tool hook: {reason}"),
+                    ));
+                }
+                // Fail closed (GRAFT-0033): a guard that cannot run must not wave the call through.
+                HookResult::Failed(msg) => {
+                    emit(&Event::Warning { message: msg.clone() });
+                    emit(&resolved(id, "deny", "hook"));
+                    return Err(ToolOutput::failed(
+                        ToolErrorKind::Denied,
+                        format!("Blocked: a pre_tool hook failed ({msg}), so the call was not run."),
+                    ));
+                }
+            }
+        }
+        Ok(hook_asks)
+    }
+
+    /// `post_tool` hooks for a call (GRAFT-0018): exit 2 appends feedback to
+    /// `output`; other failures are warnings.
+    fn post_tool_hooks(&self, name: &str, input_json: &str, output: &mut ToolOutput, emit: &mut dyn FnMut(&Event)) {
+        for hook in self.config.hooks.iter().filter(|h| h.matches(HookEvent::PostTool, name)) {
+            match hook.run_in(
+                &self.hook_env(),
+                &self.config.shell,
+                &self.config.workspace,
+                HookEvent::PostTool,
+                name,
+                input_json,
+                Some(&output.content),
+                &self.config.cancel,
+            ) {
+                HookResult::Ok | HookResult::Context(_) | HookResult::Ask(_) => {}
+                HookResult::Feedback(feedback) => {
+                    output.content.push_str(&format!("\n\nFeedback from a post_tool hook:\n{feedback}"));
+                }
+                HookResult::Failed(msg) => emit(&Event::Warning { message: msg }),
+            }
+        }
+    }
+
     /// Everything that runs after a tool did, in call order: post_tool hooks,
     /// read-before-edit tracking, nested instructions and undo snapshots.
     #[allow(clippy::too_many_arguments)]
@@ -4252,23 +4444,7 @@ impl<'a> Agent<'a> {
         let Ready { file, input_json, watch, .. } = ready;
         let Ran { mut output, snapshots, mtime } = ran;
         let own = file.as_ref().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
-        for hook in self.config.hooks.iter().filter(|h| h.matches(HookEvent::PostTool, name)) {
-            match hook.run(
-                &self.config.shell,
-                &self.config.workspace,
-                HookEvent::PostTool,
-                name,
-                &input_json,
-                Some(&output.content),
-                &self.config.cancel,
-            ) {
-                HookResult::Ok | HookResult::Context(_) | HookResult::Ask(_) => {}
-                HookResult::Feedback(feedback) => {
-                    output.content.push_str(&format!("\n\nFeedback from a post_tool hook:\n{feedback}"));
-                }
-                HookResult::Failed(msg) => emit(&Event::Warning { message: msg }),
-            }
-        }
+        self.post_tool_hooks(name, &input_json, &mut output, emit);
         if let Some(path) = file
             && !output.is_error
         {
@@ -4404,9 +4580,11 @@ impl<'a> Agent<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
         session: &mut Session,
+        depth: u32,
         emit: &mut dyn FnMut(&Event),
         status: Status,
         turns: u32,
@@ -4414,8 +4592,11 @@ impl<'a> Agent<'a> {
         final_text: String,
     ) -> Outcome {
         self.save(session, emit);
-        for hook in self.config.hooks.iter().filter(|h| h.event == HookEvent::SessionEnd) {
-            if let HookResult::Failed(msg) = hook.run(
+        // A subagent's end is not the session's: session_end hooks run once,
+        // when the top-level run ends (review fix, iteration 704, SPEC-0005 AC115).
+        for hook in self.config.hooks.iter().filter(|h| depth == 0 && h.event == HookEvent::SessionEnd) {
+            if let HookResult::Failed(msg) = hook.run_in(
+                &self.hook_env(),
                 &self.config.shell,
                 &self.config.workspace,
                 HookEvent::SessionEnd,

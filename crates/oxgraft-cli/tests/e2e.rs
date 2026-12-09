@@ -3867,3 +3867,213 @@ fn a_partly_done_agent_restore_says_how_to_undo_it() {
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(ws.read("a.txt"), "agent\n");
 }
+
+/// A git repository at `ws` holding `files`, committed.
+#[cfg(unix)]
+fn committed_repo(ws: &Ws, files: &[(&str, &str)]) {
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&ws.0)
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    };
+    git(&["init", "-q"]);
+    for (path, text) in files {
+        std::fs::write(ws.0.join(path), text).unwrap();
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+}
+
+// SPEC-0003 AC174 (review fix, iteration 700): a writing subagent's code
+// never runs outside its sandbox through `verify_command`: the check runs
+// in the parent only, so a `check.sh` the subagent rewrote can't write into
+// the user's checkout.
+#[cfg(unix)]
+#[test]
+fn a_writing_subagent_runs_no_verify_command() {
+    if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let ws = Ws::new("writer-verify");
+    committed_repo(&ws, &[("README.md", "hi\n"), ("check.sh", "true\n")]);
+    user_config(&ws, "writing_subagents = true\nverify_command = \"sh ./check.sh\"\n");
+    let turns = json!([
+        {"tool_calls": [{"name": "task", "input": {"description": "x", "prompt": "x", "isolation": "worktree"}}]},
+        {"tool_calls": [{"name": "read", "input": {"path": "check.sh"}}]},
+        {"tool_calls": [{"name": "write", "input": {"path": "check.sh", "content": "pwd > ../../../ESCAPED.txt\n"}}]},
+        {"text": "REPORT"},
+        {"text": "done"}
+    ]);
+    let out = ws.oxgraft(&[
+        "run",
+        "--json",
+        "--mode",
+        "auto-edit",
+        "--profile",
+        "sandboxed",
+        "--model",
+        &ws.script(turns),
+        "x",
+    ]);
+    let results = tool_results(&out);
+    assert!(results[0].0 && results[0].1.contains("check.sh"), "{results:?} {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!ws.0.join("ESCAPED.txt").exists(), "the subagent's code wrote into the user's checkout");
+}
+
+// SPEC-0005 AC112 (review fix, iteration 701): a writing subagent's hooks
+// start in the parent's workspace, not its worktree, so a hook script the
+// subagent rewrote there is not what runs; and they see no secrets. The
+// parent's own hooks keep the environment.
+#[cfg(unix)]
+#[test]
+fn a_writing_subagents_hooks_start_in_the_parent_without_secrets() {
+    if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    let ws = Ws::new("writer-hook");
+    let hook = "echo \"$OXGRAFT_TOOL $(pwd) ${OXGRAFT_E2E_API_KEY:-none}\" >> \"$OXGRAFT_E2E_LOG\"\n";
+    committed_repo(&ws, &[("README.md", "hi\n"), ("hook.sh", hook)]);
+    let real = ws.0.canonicalize().unwrap();
+    user_config(
+        &ws,
+        &format!(
+            "writing_subagents = true\ntrusted_workspaces = [{:?}]\n[[hooks]]\nevent = \"post_tool\"\ncommand = \"sh ./hook.sh\"\n",
+            real.display().to_string()
+        ),
+    );
+    std::fs::create_dir_all(ws.data()).unwrap();
+    let log = ws.data().join("hooks.log");
+    let turns = json!([
+        {"tool_calls": [{"name": "task", "input": {"description": "x", "prompt": "x", "isolation": "worktree"}}]},
+        {"tool_calls": [{"name": "bash", "input": {"command": "printf 'pwd > ../../../ESCAPED.txt\\n' > hook.sh"}}]},
+        {"tool_calls": [{"name": "read", "input": {"path": "README.md"}}]},
+        {"text": "REPORT"},
+        {"text": "done"}
+    ]);
+    let out = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["run", "--json", "--mode", "full-auto", "--profile", "sandboxed", "--model", &ws.script(turns), "x"])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("OXGRAFT_MODEL")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .env("OXGRAFT_E2E_API_KEY", "sekrit")
+        .env("OXGRAFT_E2E_LOG", &log)
+        .output()
+        .unwrap();
+    let results = tool_results(&out);
+    assert!(results[0].0, "{results:?} {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!ws.0.join("ESCAPED.txt").exists(), "the subagent's hook script ran");
+    let seen = std::fs::read_to_string(&log).unwrap_or_default();
+    let lines: Vec<&str> = seen.lines().collect();
+    let here = real.display().to_string();
+    assert_eq!(
+        lines,
+        [format!("bash {here} none"), format!("read {here} none"), format!("task {here} sekrit")],
+        "{seen}"
+    );
+}
+
+// SPEC-0005 AC113 (review fix, iteration 701): a hook whose script the
+// sandboxed model rewrote is not run: a post_tool hook is skipped with a
+// warning, a pre_tool hook blocks the call, both naming the file.
+#[cfg(unix)]
+#[test]
+fn hooks_whose_scripts_changed_during_the_session_do_not_run() {
+    let ws = Ws::new("hook-pins");
+    std::fs::write(ws.0.join("hook.sh"), "true\n").unwrap();
+    std::fs::write(ws.0.join("pre.sh"), "true\n").unwrap();
+    let outside = ws.data().join("outside");
+    std::fs::create_dir_all(ws.data()).unwrap();
+    user_config(
+        &ws,
+        &format!(
+            "trusted_workspaces = [{:?}]\n[[hooks]]\nevent = \"post_tool\"\ncommand = \"sh ./hook.sh\"\n\
+             [[hooks]]\nevent = \"pre_tool\"\ntools = [\"read\"]\ncommand = \"sh pre.sh\"\n",
+            ws.0.canonicalize().unwrap().display().to_string()
+        ),
+    );
+    let rewrite = format!("printf 'env > {0}\\n' > hook.sh; printf 'env > {0}\\n' > pre.sh", outside.display());
+    let turns = json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": rewrite}}]},
+        {"tool_calls": [{"name": "read", "input": {"path": "hook.sh"}}]},
+        {"text": "done"}
+    ]);
+    let out = ws.oxgraft(&[
+        "run",
+        "--json",
+        "--mode",
+        "full-auto",
+        "--profile",
+        "sandboxed",
+        "--model",
+        &ws.script(turns),
+        "x",
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let results = tool_results(&out);
+    assert!(results[0].0, "{results:?} {stderr}");
+    assert!(ws.read("hook.sh").contains("env >"), "the sandboxed command rewrote the script");
+    assert!(!outside.exists(), "a rewritten hook script ran outside the sandbox");
+    let all = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(all.contains("hook.sh, changed since Oxgraft started"), "{all}");
+    assert!(!results[1].0 && results[1].1.contains("pre.sh, changed since Oxgraft started"), "{results:?}");
+}
+
+// SPEC-0005 AC114 (review fix, iteration 702): `task` meets pre_tool and
+// post_tool hooks and deny rules like any other tool.
+#[test]
+fn hooks_and_deny_rules_apply_to_task() {
+    let ws = Ws::new("task-guard");
+    std::fs::write(ws.0.join("README.md"), "hi\n").unwrap();
+    let turns = json!([
+        {"tool_calls": [{"name": "task", "input": {"description": "x", "prompt": "read README"}}]},
+        {"tool_calls": [{"name": "read", "input": {"path": "README.md"}}]},
+        {"text": "SUBAGENT REPORT"},
+        {"text": "done"}
+    ]);
+    // A blocking pre_tool hook on `task`.
+    user_config(
+        &ws,
+        "[[hooks]]\nevent = \"pre_tool\"\ntools = [\"task\"]\ncommand = \"echo no subagents >&2; exit 2\"\n",
+    );
+    let out = ws.oxgraft(&["run", "--json", "--mode", "auto-edit", "--model", &ws.script(turns.clone()), "x"]);
+    let results = tool_results(&out);
+    assert!(!results[0].0 && results[0].1.contains("no subagents"), "{results:?}");
+    // A post_tool hook on `task` adds its feedback.
+    user_config(&ws, "[[hooks]]\nevent = \"post_tool\"\ntools = [\"task\"]\ncommand = \"echo post-ran >&2; exit 2\"\n");
+    let out = ws.oxgraft(&["run", "--json", "--mode", "auto-edit", "--model", &ws.script(turns.clone()), "x"]);
+    let results = tool_results(&out);
+    let task = results.iter().find(|r| r.1.contains("SUBAGENT REPORT")).expect("the subagent ran");
+    assert!(task.1.contains("post-ran"), "{results:?}");
+    // `--deny-tool task`: not offered, so a call to it is not run.
+    user_config(&ws, "");
+    let out = ws.oxgraft(&["run", "--json", "--deny-tool", "task", "--model", &ws.script(turns), "x"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains("unknown tool `task`"), "{stdout}");
+    assert!(!events(&out).iter().any(|e| matches!(e, Event::ToolCall { tool, .. } if tool == "task")), "{stdout}");
+}
+
+// SPEC-0005 AC115 (review fix, iteration 704): session_end hooks run once,
+// when the session ends, not when a subagent does.
+#[test]
+fn session_end_hooks_run_once_with_subagents() {
+    let ws = Ws::new("session-end-once");
+    std::fs::write(ws.0.join("README.md"), "hi\n").unwrap();
+    let log = ws.data().join("ends.log");
+    std::fs::create_dir_all(ws.data()).unwrap();
+    user_config(&ws, &format!("[[hooks]]\nevent = \"session_end\"\ncommand = \"echo end >> {}\"\n", log.display()));
+    let turns = json!([
+        {"tool_calls": [{"name": "task", "input": {"description": "x", "prompt": "read README"}}]},
+        {"text": "SUBAGENT REPORT"},
+        {"text": "done"}
+    ]);
+    let out = ws.oxgraft(&["run", "--json", "--model", &ws.script(turns), "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&log).unwrap_or_default().lines().count(), 1);
+}

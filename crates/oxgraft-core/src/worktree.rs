@@ -115,7 +115,7 @@ fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
 /// diff config (`diff.noprefix`, `diff.srcPrefix`/`dstPrefix`,
 /// `diff.mnemonicPrefix`, `diff.relative`, `color.ui=always`, external diff
 /// drivers and textconv) can't change the patch's paths or format: a patch
-/// read with the wrong prefix lands in the wrong file (SPEC-0005 AC114).
+/// read with the wrong prefix lands in the wrong file (SPEC-0003 AC175).
 const PATCH_DIFF: [&str; 8] = [
     "--binary",
     "--no-ext-diff",
@@ -129,7 +129,7 @@ const PATCH_DIFF: [&str; 8] = [
 
 /// The options every `git apply` here carries: the `a/`/`b/` prefix that
 /// [`PATCH_DIFF`] writes, and no whitespace "fixing" from `apply.whitespace`,
-/// which would change the content applied (SPEC-0005 AC114).
+/// which would change the content applied (SPEC-0003 AC175).
 const PATCH_APPLY: [&str; 3] = ["--binary", "-p1", "--whitespace=nowarn"];
 
 /// Raw stdout of a git command (patches are bytes, not text).
@@ -229,8 +229,7 @@ fn remove(ws: &Path, path: &Path, branch: &str) {
 /// subdirectory of its repository finds them where they belong (SPEC-0003
 /// AC173).
 fn copy_uncommitted(ws: &Path, wt: &Path, prefix: &str) -> Result<(), String> {
-    let patch =
-        git_bytes(ws, &[&["diff"][..], &PATCH_DIFF[..], &[crate::git::NO_SUBMODULES, "HEAD"][..]].concat())?;
+    let patch = git_bytes(ws, &[&["diff"][..], &PATCH_DIFF[..], &[crate::git::NO_SUBMODULES, "HEAD"][..]].concat())?;
     if !patch.is_empty() {
         git_stdin(wt, &[&["apply"][..], &PATCH_APPLY[..], &["-"][..]].concat(), &patch)
             .map_err(|e| format!("could not copy the workspace's uncommitted changes: {e}"))?;
@@ -661,7 +660,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // SPEC-0005 AC114 (review fix, iteration 703): the user's diff config
+    // SPEC-0003 AC175 (review fix, iteration 703): the user's diff config
     // (`diff.noprefix`, other prefixes, `diff.relative`, `color.ui=always`,
     // `apply.whitespace=fix`) can't move a subagent's change into another
     // file, nor a subdirectory workspace's uncommitted edit, nor alter it.

@@ -388,7 +388,7 @@ decides whether a call goes ahead:
 
 | The hook… | The call |
 |---|---|
-| exits 0 (prints nothing, or no decision) | goes on to the approval rules as usual |
+| exits 0 (prints nothing, or no decision; `"decision": null` is no decision) | goes on to the approval rules as usual |
 | exits 2 | is blocked; stderr is the reason the model sees |
 | fails (other exit code, timeout, can't start) | is blocked (fail closed) |
 | exits 0 printing `{"decision": "ask", "reason": "…"}` | goes to you at the approval prompt |
@@ -407,6 +407,27 @@ earlier "always" answers; the prompt shows the hook's reason and offers no
 runs deny it with the reason (`approval_requested` carries `asked_by:
 "hook"`), as do read-only subagents; a writing subagent's question comes to
 you. A deny rule, or another hook that blocks, still wins.
+
+Unlike Claude Code, where only exit 2 blocks, a `pre_tool` hook that fails
+in any way blocks the call. Hooks run for every tool the model calls,
+`task`, `tool_search` and `recall` included, and `--deny-tool task` (or a
+deny rule naming one of these) removes that tool.
+
+Hooks run outside any sandbox, so Oxgraft protects the files they run. When
+the session starts it records the content of each script a hook command
+runs (the program when it is a path, such as `./scripts/lint.sh`, or the
+script an interpreter runs, such as `sh ./hook.sh` or `python3
+tools/check.py`) that lies in the workspace, the temporary directory or a
+sandbox's writable path. If the agent (or anyone) changes, adds or removes
+that file later, the hook is not run: a `pre_tool` hook then blocks the
+call, and other hooks are skipped, each with a warning naming the file.
+Start Oxgraft again to run the new version. Only what the command names is
+covered: what a program reads by itself (a `Makefile`, `package.json`, a
+script another script sources) is not, so keep such hooks to programs
+outside the workspace or use a sandboxed profile. A writing subagent's
+hooks start in your workspace, not in its worktree, and see no
+secret-looking environment variables (as checks don't); `session_end` hooks
+run once, when the session ends, not when a subagent does.
 
 On Linux and macOS a hook runs in its own process group: when it times out,
 when you press Ctrl-C while it runs, or when a process it started still holds

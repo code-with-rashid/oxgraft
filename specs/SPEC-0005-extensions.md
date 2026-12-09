@@ -19,7 +19,8 @@ scripts) without letting a cloned repository run code unasked.
   returns a skill's body; the first definition of a name wins.
 - **AC2** Hooks run for `pre_tool`, `post_tool` and `session_end`, filtered by
   tool name, with a timeout. Exit 2 blocks (pre) or returns feedback (post);
-  other failures are warnings only.
+  other failures of a `pre_tool` hook block the call (fail closed, AC111);
+  those of other hooks are warnings only.
 - **AC3** MCP servers from the user config start over stdio, with a clean
   environment (a fixed allowlist such as `PATH` and `HOME`, the variables named
   in `env_vars`, then `env`); their tools appear
@@ -327,3 +328,54 @@ scripts) without letting a cloned repository run code unasked.
   `PATH` is still filtered and the program still resolved as in AC75. The
   key is ignored, with a notice, in a workspace's `.oxgraft/config.toml` or
   `.mcp.json`. Trusted workspaces are unchanged.
+- **AC111** (review fix, iteration 707, amends AC2) A `pre_tool` hook that
+  fails in any way (exit code other than 0 and 2, timeout, interrupt, can't
+  start, output held open, a decision that is not one JSON object or that
+  names an unknown value) blocks the call; for every other event a failure
+  is a warning. A JSON `null` for `decision` or `permissionDecision` (as
+  Python's `json.dumps({"decision": None})` prints) names no decision, like
+  a missing key: the other field, if any, decides, else the call goes on to
+  the approval rules.
+- **AC112** (review fix, iteration 701) A writing subagent's hooks (SPEC-0003
+  AC62) start in the parent's workspace, never in the worktree (a hook with
+  its own start directory, AC75-AC78, keeps it), with `PATH` entries inside
+  the worktree removed and secret-looking environment variables hidden as for
+  checks (SPEC-0003 AC107), so a hook script the subagent rewrote in its
+  worktree is not what runs. The parent's own hooks keep the full
+  environment.
+- **AC113** (review fix, iteration 701) When the configuration loads, the
+  content (SHA-256) of each file a hook command runs is recorded if it lies
+  in the workspace, the temporary directory or a writable path of the
+  sandbox: the program when its word holds a path separator, and the script
+  an interpreter (`sh`, `bash`, `python3`, `node`, `.`, `source`, …) runs as
+  its first argument that is not an option, in each part of the command
+  split at `;`, `&`, `|` and newlines, after `VAR=value` words and `env`,
+  `exec`, `command`, `nohup`, `nice`, `time`; an interpreter given `-c`,
+  `-e` or `-m` runs no file. A file absent then is recorded as absent.
+  Before each run, a hook whose recorded file changed, appeared or went away
+  is not run: a `pre_tool` hook counts as failed (the call is blocked) and
+  any other hook is skipped, each with a warning naming the file. What a
+  program reads by itself (a `Makefile`, a script another sources) is not
+  covered.
+- **AC114** (review fix, iteration 702) `task`, `tool_search` and `recall`,
+  which the agent runs itself, meet `pre_tool` hooks (block, fail closed,
+  `ask` to a person as for other tools) and `post_tool` hooks like any tool.
+  A deny rule naming one of them (`--deny-tool task`, a `[[rules]]` deny),
+  judged by name, removes it from the tools offered and refuses a call to
+  it; `ask` and `allow` rules change nothing for them.
+- **AC115** (review fix, iteration 704) `session_end` hooks run once, when
+  the top-level run ends, never when a subagent's run does.
+- **AC116** (review fix, iteration 705, amends AC31) A memory note holding a
+  character the approval rails treat as hidden is refused: bidi controls,
+  zero-width and other invisible format characters, Hangul fillers, U+180E,
+  Unicode tags, U+2028/U+2029 and every variation selector (U+FE00..U+FE0F,
+  U+E0100..U+E01EF), except one U+FE0E or U+FE0F right after a visible
+  non-ASCII character (an emoji's presentation).
+- **AC117** (review fix, iteration 706) A named agent's `tools` list (comma,
+  flow `[…]` or block `- …` form) maps names without case, Claude Code's
+  included (`Read`, `Grep`, `Glob`, `LS`, `Edit`, `MultiEdit`, `Write`,
+  `Bash`, `Skill`), to Oxgraft's tools, writer tools included; a read-only
+  subagent still gets only its read-only tools. An unknown name is left out
+  with a warning at start. A list that maps to no tool gives the agent no
+  tools, never all of them; only an agent with no `tools` key gets every
+  subagent tool.

@@ -1334,7 +1334,21 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             Err(e) => render::warn(e),
         }
     }
-    config.subagent_types = agents::discover(&ws, cfg.trusted);
+    // SPEC-0005 AC113 (review fix, iteration 701): hooks run outside the
+    // sandbox, so the files they run that the agent can write (in the
+    // workspace, the temporary directory or the sandbox's writable paths)
+    // are pinned now; a hook whose file changed later is refused.
+    let mut writable_roots = vec![std::env::temp_dir()];
+    let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![String::new()] };
+    if let oxgraft_seams::Confinement::Restricted { writable, .. } = toolkit.sandbox.confinement(&probe) {
+        writable_roots.extend(writable.into_iter().map(PathBuf::from));
+    }
+    config.hook_pins = std::sync::Arc::new(oxgraft_core::hooks::Pins::take(&config.hooks, &ws, &writable_roots));
+    let (types, notes) = agents::discover_noting(&ws, cfg.trusted);
+    config.subagent_types = types;
+    for note in notes {
+        render::warn(note);
+    }
     config.secrets = secrets::source(&cfg.mcp_servers);
     let (mut tools, skills, skipped_skills) = oxgraft_tools::for_workspace(&ws);
     // GRAFT-0194: name the skill files that were not loaded (pipes, oversized frontmatter, …).
@@ -2905,7 +2919,11 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                     );
                 }
                 for t in types {
-                    let tools = if t.tools.is_empty() { "all read-only tools".to_string() } else { t.tools.join(", ") };
+                    let tools = match &t.tools {
+                        None => "all subagent tools".to_string(),
+                        Some(list) if list.is_empty() => "no tools".to_string(),
+                        Some(list) => list.join(", "),
+                    };
                     eprintln!("{}", render::escape_lines(&format!("{:<16} {} [{tools}]", t.name, t.description)));
                 }
                 continue;

@@ -19,6 +19,7 @@ thiserror.workspace = true
 toml.workspace = true
 wait-timeout = "0.2"
 url = "2"
+sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Open the scratchpad marker without following links or blocking on a pipe

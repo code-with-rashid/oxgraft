@@ -1,7 +1,9 @@
 //! Named subagents (GRAFT-0106, after OpenCode's agents and Claude Code's
 //! `.claude/agents`): `<name>.md` in `.agents/agents/` or `.claude/agents/`
 //! with `description` and optional `tools` in YAML front matter; the body is
-//! the agent's instructions. Subagents stay read-only whatever `tools` says.
+//! the agent's instructions. Subagents stay read-only whatever `tools` says,
+//! unless the model starts one as a writing subagent (`isolation:
+//! "worktree"`), which may then use the writer tools its list names.
 //! The user's own (home) agents always load and come first; a repository's
 //! agents load only when the workspace is trusted, since the model may start
 //! them on its own.
@@ -13,11 +15,51 @@ use oxgraft_core::SubagentType;
 use crate::commands::{body, front_matter_field, home, read_file};
 
 const DIRS: &[&str] = &[".agents/agents", ".claude/agents"];
-const READ_ONLY: &[&str] = &["read", "ls", "glob", "grep", "map", "skill"];
+/// Tool names an agent file may list, Claude Code's (`Read`, `Edit`,
+/// `MultiEdit`, `Bash`, …) and Oxgraft's, matched without case, with the
+/// Oxgraft tool each stands for. Others are left out with a warning (review
+/// fix, iteration 706, SPEC-0005 AC117).
+const TOOL_NAMES: &[(&str, &str)] = &[
+    ("read", "read"),
+    ("ls", "ls"),
+    ("glob", "glob"),
+    ("grep", "grep"),
+    ("map", "map"),
+    ("skill", "skill"),
+    ("edit", "edit"),
+    ("multiedit", "edit"),
+    ("write", "write"),
+    ("bash", "bash"),
+];
 const MAX_INSTRUCTIONS: usize = 8_000;
 
 pub fn discover(workspace: &Path, trusted: bool) -> Vec<SubagentType> {
     scan(workspace, trusted).0
+}
+
+/// [`discover`], with warnings about tool names an agent file lists that no
+/// subagent tool answers to.
+pub fn discover_noting(workspace: &Path, trusted: bool) -> (Vec<SubagentType>, Vec<String>) {
+    let (found, _, notes) = scan(workspace, trusted);
+    (found, notes)
+}
+
+/// The `tools` an agent file lists: a comma list (`tools: Read, Grep`), a
+/// flow list (`[Read, Grep]`) or a block list (`- Read` lines). `None` when
+/// the key is absent.
+fn listed_tools(text: &str) -> Option<Vec<String>> {
+    let fm = text.strip_prefix("---").and_then(|rest| rest.find("\n---").map(|end| &rest[..end]))?;
+    let mut lines = fm.lines();
+    let value = lines.by_ref().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        (k.trim() == "tools").then(|| v.trim().to_string())
+    })?;
+    let clean = |t: &str| t.trim().trim_matches(['[', ']', '"', '\'']).trim().to_string();
+    let mut names: Vec<String> = value.split(',').map(clean).filter(|t| !t.is_empty()).collect();
+    if value.is_empty() {
+        names = lines.map_while(|l| l.trim_start().strip_prefix('-').map(clean)).filter(|t| !t.is_empty()).collect();
+    }
+    Some(names)
 }
 
 /// Agent files not loaded because they are not regular files, are too large or
@@ -26,8 +68,10 @@ pub fn skipped(workspace: &Path, trusted: bool) -> Vec<(PathBuf, String)> {
     scan(workspace, trusted).1
 }
 
-fn scan(workspace: &Path, trusted: bool) -> (Vec<SubagentType>, Vec<(PathBuf, String)>) {
+#[allow(clippy::type_complexity)]
+fn scan(workspace: &Path, trusted: bool) -> (Vec<SubagentType>, Vec<(PathBuf, String)>, Vec<String>) {
     let mut skipped = Vec::new();
+    let mut notes = Vec::new();
     let mut roots: Vec<PathBuf> = home().filter(|h| h != workspace).into_iter().collect();
     if trusted {
         roots.push(workspace.to_path_buf());
@@ -63,18 +107,33 @@ fn scan(workspace: &Path, trusted: bool) -> (Vec<SubagentType>, Vec<(PathBuf, St
                     .chars()
                     .take(200)
                     .collect();
-                let mut tools: Vec<String> = Vec::new();
-                for t in front_matter_field(&text, "tools").unwrap_or_default().split(',') {
-                    let t = t.trim().trim_matches(['[', ']', '"', '\'']).to_ascii_lowercase();
-                    if READ_ONLY.contains(&t.as_str()) && !tools.contains(&t) {
-                        tools.push(t);
+                // A list the agent gives bounds it, even when nothing in it is a
+                // subagent tool: never "every tool" (fail closed).
+                let tools = listed_tools(&text).map(|listed| {
+                    let mut tools: Vec<String> = Vec::new();
+                    for t in listed {
+                        match TOOL_NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(&t)) {
+                            Some((_, tool)) if !tools.iter().any(|x| x == tool) => tools.push((*tool).to_string()),
+                            Some(_) => {}
+                            None => notes.push(format!(
+                                "agent `{name}` ({}): tool `{t}` is not a subagent tool; it is left out",
+                                path.display()
+                            )),
+                        }
                     }
-                }
+                    if tools.is_empty() {
+                        notes.push(format!(
+                            "agent `{name}` ({}): none of its tools is a subagent tool, so it gets no tools",
+                            path.display()
+                        ));
+                    }
+                    tools
+                });
                 found.push(SubagentType { name, description, instructions, tools });
             }
         }
     }
-    (found, skipped)
+    (found, skipped, notes)
 }
 
 /// Agent files in the workspace itself (loaded or not), for `doctor`.
@@ -108,9 +167,42 @@ mod tests {
         let r = found.iter().find(|a| a.name == "reviewer").expect("reviewer loaded");
         assert_eq!(r.description, "Reviews diffs");
         assert_eq!(r.instructions, "You review code.");
-        assert_eq!(r.tools, vec!["read".to_string(), "grep".to_string()], "write tools are dropped");
+        // SPEC-0005 AC117 (review fix, iteration 706): Claude Code names map to
+        // Oxgraft's tools, writer tools included (a read-only subagent still
+        // gets only the read-only ones, in core).
+        assert_eq!(r.tools.as_deref(), Some(&["read", "grep", "bash", "edit"].map(String::from)[..]));
         assert!(!found.iter().any(|a| a.name == "bad name" || a.name == "empty"));
         assert!(!discover(&ws, false).iter().any(|a| a.name == "reviewer"), "untrusted repo agents are ignored");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0005 AC117 (review fix, iteration 706): a named agent's `tools`
+    // list maps Claude Code's names (`Edit`, `MultiEdit`, `Write`, `Bash`) to
+    // Oxgraft's tools, in comma, flow and block form; unknown names are left
+    // out with a warning, and a list that maps to nothing gives no tools,
+    // never all of them. No `tools` key: all (None).
+    #[test]
+    fn agent_tool_lists_map_claude_code_names_and_fail_closed() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-agents-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".agents/agents")).unwrap();
+        let write = |name: &str, fm: &str| {
+            std::fs::write(ws.join(format!(".agents/agents/{name}.md")), format!("---\n{fm}---\nDo it.\n")).unwrap()
+        };
+        write("editor", "description: edits\ntools: [Read, Edit, MultiEdit, Write, Bash]\n");
+        write("block", "description: block\ntools:\n  - Read\n  - Write\n");
+        write("web", "description: web\ntools: WebFetch, NotebookEdit\n");
+        write("open", "description: open\n");
+        let ws = ws.canonicalize().unwrap();
+        let (found, notes) = discover_noting(&ws, true);
+        let tools = |n: &str| found.iter().find(|a| a.name == n).unwrap().tools.clone();
+        let v = |t: &[&str]| Some(t.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(tools("editor"), v(&["read", "edit", "write", "bash"]));
+        assert_eq!(tools("block"), v(&["read", "write"]));
+        assert_eq!(tools("web"), Some(Vec::new()), "nothing maps: no tools, not all");
+        assert_eq!(tools("open"), None);
+        assert!(notes.iter().any(|n| n.contains("`WebFetch`") && n.contains("left out")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("`web`") && n.contains("gets no tools")), "{notes:?}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

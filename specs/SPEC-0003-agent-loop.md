@@ -684,3 +684,16 @@ trips. Every step is an event on the protocol stream.
   is a subdirectory of its repository, the workspace's untracked files are
   copied to the same place under the worktree (`<worktree>/<subdir>/…`), not
   its root; the subagent's own `.oxgraft/` there is never part of its work.
+- **AC174** (review fix, iteration 700, amends AC62/AC72) A writing
+  subagent runs no `verify_command` (nor finish check): those run outside the
+  sandbox and would run code it wrote in its worktree with the user's
+  authority. The parent's checks still run after the task returns. Its hooks
+  follow SPEC-0005 AC112-AC113.
+- **AC175** (review fix, iteration 703, amends AC61/AC63) The patches that
+  copy uncommitted changes into a worktree and apply a worktree's changes
+  are made and applied with fixed options (`--no-ext-diff --no-textconv
+  --no-color --no-relative --src-prefix=a/ --dst-prefix=b/`, applied with
+  `-p1 --whitespace=nowarn`), so the user's git config (`diff.noprefix`,
+  `diff.srcPrefix`/`dstPrefix`, `diff.mnemonicPrefix`, `diff.relative`,
+  `color.ui=always`, `apply.whitespace=fix`) can't move a change to another
+  file, change its content or make the patch unreadable.

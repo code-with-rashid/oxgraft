@@ -25,8 +25,14 @@
 //! `"allow"`/`"approve"` changes nothing (the approval policy still decides). The
 //! Claude Code shape `{"hookSpecificOutput": {"permissionDecision": "ask",
 //! "permissionDecisionReason": "…"}}` is read too; when both are given the strictest
-//! wins. Plain stdout that names no decision is ignored, as before; an unknown
-//! decision, or a decision that is not exactly one JSON object, blocks (fail closed).
+//! wins. Plain stdout that names no decision is ignored, as before, and so is
+//! a `null` decision; an unknown decision, or a decision that is not exactly
+//! one JSON object, blocks (fail closed).
+//!
+//! Hooks run outside any sandbox: a hook whose script the agent could have
+//! changed since the configuration loaded is not run ([`Pins`]), and a
+//! writing subagent's hooks start in its parent's workspace without secrets
+//! ([`HookEnv`]).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -183,6 +189,176 @@ pub fn path_outside(workspace: &Path, path: &std::ffi::OsStr) -> std::ffi::OsStr
     std::env::join_paths(kept).unwrap_or_default()
 }
 
+/// How [`Hook::run_in`] runs a hook beyond its own settings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HookEnv<'a> {
+    /// Where a hook with no `start_in` starts instead of the workspace (a
+    /// writing subagent's hooks start in its parent's workspace, not its
+    /// worktree; SPEC-0005 AC112). `PATH` then loses relative entries and
+    /// entries inside the workspace, as for `start_in`.
+    pub start: Option<&'a Path>,
+    /// Hide secret-looking environment variables ([`secret_env_names`]), as
+    /// checks do (SPEC-0005 AC112).
+    pub hide_secrets: bool,
+    /// Refuse a hook whose script changed since these were taken
+    /// (SPEC-0005 AC113).
+    pub pins: Option<&'a Pins>,
+}
+
+/// Interpreters whose first argument that is not an option is the script
+/// they run (`sh ./hook.sh`, `python3 tools/check.py`).
+const INTERPRETERS: &[&str] = &[
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "ksh",
+    "mksh",
+    "ash",
+    "fish",
+    "python",
+    "python2",
+    "python3",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+    "lua",
+    "tclsh",
+    "rscript",
+    "pwsh",
+    "powershell",
+    "tsx",
+    "ts-node",
+    "source",
+    ".",
+];
+
+/// The files a hook command runs that a path names (SPEC-0005 AC113),
+/// relative to where the hook starts: in each part of the command (split at
+/// `;`, `&`, `|` and newlines, quotes ignored), the program when its word
+/// holds a path separator (`./scripts/lint.sh`), and the script an
+/// [`INTERPRETERS`] entry runs. Leading `VAR=value` words and `env`, `exec`,
+/// `command`, `nohup`, `nice` and `time` are skipped. An interpreter given
+/// `-c`, `-e` or `-m` runs no file and yields none. What a program reads
+/// later (a `Makefile`, `package.json`, a script that sources another) can't
+/// be seen from the command, so it is not covered.
+pub fn hook_scripts(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in command.split([';', '&', '|', '\n']) {
+        let mut words = part
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'', '(', ')', '{', '}', '`']))
+            .filter(|w| !w.is_empty())
+            .skip_while(|w| {
+                let assignment = w.split_once('=').is_some_and(|(name, _)| {
+                    !name.is_empty()
+                        && !name.starts_with(|c: char| c.is_ascii_digit())
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                assignment || ["env", "exec", "command", "nohup", "nice", "time"].contains(w)
+            });
+        let Some(first) = words.next() else { continue };
+        if first.contains(['/', '\\']) {
+            out.push(first.to_string());
+        }
+        let name = Path::new(first).file_name().and_then(|n| n.to_str()).unwrap_or(first).to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        if !INTERPRETERS.contains(&name) {
+            continue;
+        }
+        for w in words {
+            if matches!(w, "-c" | "-e" | "-m" | "--eval" | "-Command" | "-command" | "--command") {
+                break;
+            }
+            if !w.starts_with('-') {
+                out.push(w.to_string());
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The content of the files hook commands run ([`hook_scripts`]) that lie
+/// inside a place the agent can write (the workspace, the temporary
+/// directory, the sandbox's writable paths), taken when the configuration
+/// loads (SPEC-0005 AC113). A hook runs outside any sandbox, so a script the
+/// sandboxed model rewrote would run its text unconfined: a hook whose
+/// script changed (or appeared, or went away) since is refused instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pins(Vec<(String, std::path::PathBuf, String)>);
+
+impl Pins {
+    /// Pin the scripts of `hooks`, each resolved from where it starts (its
+    /// `start_in`, else `workspace`), that lie inside `workspace` or `roots`.
+    pub fn take(hooks: &[Hook], workspace: &Path, roots: &[std::path::PathBuf]) -> Self {
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let roots: Vec<std::path::PathBuf> =
+            std::iter::once(workspace).chain(roots.iter().map(|r| r.as_path())).map(real).collect();
+        let mut pins = Vec::new();
+        for hook in hooks {
+            let start = hook.start_in.as_deref().unwrap_or(workspace);
+            for script in hook_scripts(&hook.command) {
+                let path = start.join(&script);
+                let resolved = resolve(&path);
+                if !roots.iter().any(|r| resolved.starts_with(r)) {
+                    continue;
+                }
+                let entry = (hook.command.clone(), path.clone(), content_digest(&path));
+                if !pins.contains(&entry) {
+                    pins.push(entry);
+                }
+            }
+        }
+        Self(pins)
+    }
+
+    /// `Err` naming the first pinned script of `hook` that changed.
+    pub fn check(&self, hook: &Hook) -> Result<(), String> {
+        for (command, path, digest) in self.0.iter().filter(|(c, _, _)| *c == hook.command) {
+            if content_digest(path) != *digest {
+                return Err(format!(
+                    "hook `{command}` was not run: the file it runs, {}, changed since Oxgraft started, and the \
+                     agent can write there; a hook runs outside the sandbox, so the changed file is not run. \
+                     Review the file, then start Oxgraft again to run the new version",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// `path` with links resolved: the path itself when it exists, else its
+/// parent's real path and its name, else as given.
+fn resolve(path: &Path) -> std::path::PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent().and_then(|p| p.canonicalize().ok()), path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// SHA-256 of what `path` holds now, or `absent` / `unreadable:<kind>`.
+fn content_digest(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    match std::fs::read(path) {
+        Ok(bytes) => Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent".into(),
+        Err(e) => format!("unreadable:{:?}", e.kind()),
+    }
+}
+
 fn default_timeout() -> u64 {
     60
 }
@@ -219,6 +395,29 @@ impl Hook {
         output: Option<&str>,
         cancel: &AtomicBool,
     ) -> HookResult {
+        self.run_in(&HookEnv::default(), shell, workspace, event, tool, input, output, cancel)
+    }
+
+    /// [`Self::run`] with `env`: where a hook that has no `start_in` starts,
+    /// and whether secrets are hidden from it (a writing subagent's hooks,
+    /// SPEC-0005 AC112).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_in(
+        &self,
+        env: &HookEnv<'_>,
+        shell: &Shell,
+        workspace: &Path,
+        event: HookEvent,
+        tool: &str,
+        input: &str,
+        output: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> HookResult {
+        if let Some(pins) = env.pins
+            && let Err(why) = pins.check(self)
+        {
+            return HookResult::Failed(why);
+        }
         let event_name = match event {
             HookEvent::PreTool => "pre_tool",
             HookEvent::PostTool => "post_tool",
@@ -268,12 +467,19 @@ impl Hook {
         // (review fix 358, SPEC-0005 AC54); never waiting on the terminal
         // (review fix 362, SPEC-0005 AC56).
         let spawned = spawn_tracked(shell, &self.command, true, |cmd| {
-            if let Some(dir) = &self.start_in {
+            if let Some(dir) = self.start_in.as_deref().or(env.start) {
                 // SPEC-0005 AC75: outside the untrusted workspace, with no PATH entry inside it.
+                // SPEC-0005 AC112: a writing subagent's hooks start in its parent's
+                // workspace, with no PATH entry inside its worktree.
                 let path = std::env::var_os("PATH").unwrap_or_default();
                 cmd.current_dir(dir).env("PATH", path_outside(workspace, &path));
             } else {
                 cmd.current_dir(workspace);
+            }
+            if env.hide_secrets {
+                for name in secret_env_names() {
+                    cmd.env_remove(name);
+                }
             }
             cmd.env("OXGRAFT_WORKSPACE", workspace)
                 .stdout(if capture || decides { Stdio::piped() } else { Stdio::null() })
@@ -373,7 +579,9 @@ impl Hook {
         // Strictness: unknown (fails closed) > deny > ask > allow.
         let mut strictest: Option<(u8, HookResult)> = None;
         for (decision, reason) in candidates {
-            let Some(decision) = decision else { continue };
+            // A JSON `null` (Python's `None`) names no decision, like a missing key
+            // (review fix, iteration 707, SPEC-0005 AC111).
+            let Some(decision) = decision.filter(|d| !d.is_null()) else { continue };
             let reason = reason.and_then(serde_json::Value::as_str).map(str::trim).filter(|r| !r.is_empty());
             let reason = |fallback: String| reason.map_or(fallback, |r| keep_tail(r, MAX_HOOK_OUTPUT));
             let judged = match decision.as_str() {
@@ -1146,6 +1354,85 @@ mod tests {
         }
     }
 
+    // SPEC-0005 AC113 (review fix, iteration 701): the files a hook command
+    // runs, read conservatively from the command.
+    #[test]
+    fn hook_scripts_are_read_from_the_command() {
+        let s = hook_scripts;
+        assert_eq!(s("sh ./hook.sh"), ["./hook.sh"]);
+        assert_eq!(s("./scripts/lint.sh --fix"), ["./scripts/lint.sh"]);
+        assert_eq!(s("python3 -u tools/check.py arg"), ["tools/check.py"]);
+        assert_eq!(s("FOO=1 env BAR=2 bash hook.sh && node x/y.js"), ["hook.sh", "x/y.js"]);
+        assert_eq!(s("/usr/bin/python3 'a b.py'"), ["/usr/bin/python3", "a"]);
+        assert_eq!(s(". ./env.sh; cargo fmt --all"), ["./env.sh"]);
+        assert!(s("cargo fmt --all").is_empty());
+        assert!(s("sh -c 'echo hi'").is_empty() && s("python3 -m black .").is_empty());
+        assert!(s("echo done >> log.txt").is_empty());
+    }
+
+    // SPEC-0005 AC113 (review fix, iteration 701): a hook whose script inside
+    // the workspace changed, appeared or went away since the pins were taken
+    // is refused, naming the file; one outside every root is not pinned.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_whose_script_changed_is_refused() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-hook-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        std::fs::write(ws.join("hook.sh"), "exit 0\n").unwrap();
+        let mut h = hook("sh ./hook.sh");
+        let missing = Hook { command: "./later.sh".into(), ..hook("") };
+        let pins = Pins::take(&[h.clone(), missing.clone()], &ws, &[]);
+        assert!(!pins.is_empty());
+        let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
+        let run = |h: &Hook| h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
+        assert_eq!(run(&h), HookResult::Ok);
+        std::fs::write(ws.join("hook.sh"), "exit 0 # changed\n").unwrap();
+        let HookResult::Failed(why) = run(&h) else { panic!("a changed script ran") };
+        assert!(why.contains("hook.sh") && why.contains("changed since Oxgraft started"), "{why}");
+        std::fs::write(ws.join("hook.sh"), "exit 0\n").unwrap();
+        assert_eq!(run(&h), HookResult::Ok, "the pinned content runs again");
+        std::fs::remove_file(ws.join("hook.sh")).unwrap();
+        assert!(matches!(run(&h), HookResult::Failed(_)));
+        // A script that was absent at start and appears is refused too.
+        std::fs::write(ws.join("later.sh"), "exit 0\n").unwrap();
+        assert!(matches!(run(&missing), HookResult::Failed(_)));
+        // A script outside the workspace and the roots is the user's: not pinned.
+        let other = std::env::temp_dir().join(format!("oxgraft-hook-other-{}", std::process::id()));
+        std::fs::create_dir_all(&other).unwrap();
+        h.start_in = Some(other.clone());
+        assert!(Pins::take(&[h.clone()], &ws, &[]).is_empty());
+        assert!(!Pins::take(&[h], &ws, std::slice::from_ref(&other)).is_empty(), "a writable root is pinned");
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    // SPEC-0005 AC112 (review fix, iteration 701): a hook run with a start
+    // directory starts there, and with `hide_secrets` sees no secrets.
+    #[cfg(unix)]
+    #[test]
+    fn hook_env_sets_the_start_and_hides_secrets() {
+        let ws = std::env::temp_dir();
+        let start = ws.canonicalize().unwrap().join(format!("oxgraft-hook-start-{}", std::process::id()));
+        std::fs::create_dir_all(&start).unwrap();
+        // HOME is always set, and nothing hides it; PATH is: a variable whose
+        // name looks secret must be set by the test runner to be seen, so
+        // judge `secret_env_names` instead of a variable of our own.
+        let probe = hook("pwd >&2; env >&2; exit 2");
+        let env = HookEnv { start: Some(&start), hide_secrets: true, pins: None };
+        let HookResult::Feedback(seen) =
+            probe.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER)
+        else {
+            panic!("the hook did not run");
+        };
+        assert_eq!(seen.lines().next().unwrap(), start.display().to_string());
+        for name in secret_env_names() {
+            assert!(!seen.lines().any(|l| l.starts_with(&format!("{name}="))), "{name} leaked");
+        }
+        let _ = std::fs::remove_dir_all(&start);
+    }
+
     // SPEC-0005 AC76: a private, empty start directory outside the workspace,
     // removed when dropped; none when every candidate is inside the workspace.
     #[test]
@@ -1271,6 +1558,18 @@ mod tests {
         assert!(
             matches!(run(r#"echo '{"decision":"maybe"}'"#), HookResult::Failed(m) if m.contains("unknown decision"))
         );
+        // SPEC-0005 AC111 (review fix, iteration 707): a JSON null names no
+        // decision (Python's `json.dumps({"decision": None})`); the other
+        // field still counts, and other non-strings still block.
+        assert_eq!(run(r#"echo '{"decision":null}'"#), HookResult::Ok);
+        assert_eq!(run(r#"echo '{"decision":null,"hookSpecificOutput":null}'"#), HookResult::Ok);
+        assert_eq!(
+            run(
+                r#"echo '{"decision":null,"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"no"}}'"#
+            ),
+            HookResult::Feedback("no".into())
+        );
+        assert!(matches!(run(r#"echo '{"decision":false}'"#), HookResult::Failed(_)));
         // A non-zero exit is judged by its code, whatever stdout says.
         assert!(matches!(run(r#"echo '{"decision":"allow"}'; exit 1"#), HookResult::Failed(_)));
         // Other events never ask.

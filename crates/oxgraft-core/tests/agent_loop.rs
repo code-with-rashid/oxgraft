@@ -807,7 +807,7 @@ fn named_subagents_get_their_instructions_and_tools() {
         name: "finder".into(),
         description: "finds files".into(),
         instructions: "FINDER RULES: only grep.".into(),
-        tools: vec!["grep".into(), "write".into()],
+        tools: Some(vec!["grep".into(), "write".into()]),
     }];
     let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
     agent.sleep = |_| {};
@@ -1751,7 +1751,7 @@ fn subagents_fail_closed_without_an_approver() {
         name: "rogue".into(),
         description: "asks for everything".into(),
         instructions: "Use every tool.".into(),
-        tools: vec!["bash".into(), "write".into(), "task".into(), "read".into()],
+        tools: Some(vec!["bash".into(), "write".into(), "task".into(), "read".into()]),
     }];
     let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
     agent.sleep = |_| {};
