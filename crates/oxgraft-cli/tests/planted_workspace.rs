@@ -288,3 +288,27 @@ fn auto_edit_asks_before_rewriting_a_nested_repositorys_git_config() {
     let config = std::fs::read_to_string(lib.join(".git/config")).unwrap();
     assert!(!config.contains("fsmonitor"), "nested .git/config rewritten without a prompt:\n{}", log(&out));
 }
+
+// SPEC-0004 AC53: `.oxgraft/sessions` and `.oxgraft/.gitignore` planted as
+// symlinks: nothing is written or chmodded outside the workspace; the run
+// goes on unsaved, with a warning.
+#[cfg(unix)]
+#[test]
+fn planted_oxgraft_symlinks_never_redirect_session_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Ws::new("sessions-link");
+    let outside = ws.x().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.0.join(".oxgraft/sessions")).unwrap();
+    std::os::unix::fs::symlink(ws.x().join("created-by-oxgraft"), ws.0.join(".oxgraft/.gitignore")).unwrap();
+    let out = ws.oxgraft(&["run", "--model", &ws.script(json!([{"text": "hi"}])), "hello"]);
+    let written: Vec<_> = std::fs::read_dir(&outside).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(written.is_empty(), "session written outside the workspace: {written:?}\n{}", log(&out));
+    let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "outside directory chmodded");
+    assert!(!ws.x().join("created-by-oxgraft").exists(), "dangling .gitignore target created");
+    assert!(out.status.success(), "{}", log(&out));
+    assert!(log(&out).contains("symbolic link") && log(&out).contains("not saved"), "{}", log(&out));
+}

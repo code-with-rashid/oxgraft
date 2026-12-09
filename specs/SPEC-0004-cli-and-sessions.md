@@ -231,3 +231,13 @@ otherwise an error explaining how to choose one.
   and are ignored with a notice when they would raise it (environment and
   flags still override). Its `context_window`, `compact_at` and `price` are
   ignored with a notice; the user config, or a trusted workspace, sets them.
+- **AC53** (review fix, iteration 582) Oxgraft never writes, creates or
+  chmods its own files (sessions, temp files, locks, undo backups, `recall`
+  archives, worktrees, sandbox placeholder records, `.oxgraft/.gitignore`)
+  through a symlink: `.oxgraft` and every directory under it on the way must
+  be real directories, a planted link at a temp file or backup is replaced,
+  not followed, and `.oxgraft/.gitignore` is created only where nothing (not
+  even a dangling link) has that name. When `.oxgraft` or
+  `.oxgraft/sessions` is a link, `run` and `chat` go on with an ephemeral
+  session and a warning naming the link; `sessions prune` refuses; the OS
+  sandbox refuses (fail closed).

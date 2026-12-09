@@ -1537,6 +1537,10 @@ fn run(
     }
     let mut session = open_session(&s, resume, fork)?;
     session.ephemeral = output.ephemeral;
+    // A planted `.oxgraft` or `.oxgraft/sessions` symlink: run, but save nothing (SPEC-0004 AC53).
+    if let Some(warning) = session.check_storage() {
+        eprintln!("oxgraft: warning: {warning}");
+    }
     inherit_archive(&session);
     session.restrictions = flag_restrictions(common);
     // One process per session (GRAFT-0126); released when `run` returns.
@@ -2169,6 +2173,10 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
     let common = &resumed_common(common, resume.as_deref(), fork.as_deref())?;
     let s = setup(common)?;
     let mut session = open_session(&s, resume, fork)?;
+    // A planted `.oxgraft` or `.oxgraft/sessions` symlink: chat, but save nothing (SPEC-0004 AC53).
+    if let Some(warning) = session.check_storage() {
+        eprintln!("oxgraft: warning: {warning}");
+    }
     inherit_archive(&session);
     // One process per session (GRAFT-0126); swapped on /resume and /clear.
     let mut _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
@@ -2540,6 +2548,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
             "/clear" | "/new" => {
                 session = Session::new(&current_spec, &s.toolkit.profile.name, &s.ws);
                 session.restrictions = restrictions.clone();
+                if let Some(warning) = session.check_storage() {
+                    eprintln!("oxgraft: warning: {warning}");
+                }
                 _lock = session.lock().unwrap_or_else(|e| {
                     eprintln!("oxgraft: warning: {e}");
                     None

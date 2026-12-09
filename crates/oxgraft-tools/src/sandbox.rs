@@ -490,13 +490,25 @@ fn placeholder_lock(ws: &Path, wait: std::time::Duration) -> Result<Option<std::
     use rustix::fs::{FlockOperation, flock};
     use std::os::unix::fs::OpenOptionsExt;
     let dir = ws.join(".oxgraft");
+    // A planted `.oxgraft`, lock or record symlink would point these writes
+    // outside the workspace: refuse, so the sandbox fails closed (SPEC-0004 AC53).
+    let link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let path = dir.join("placeholders.lock");
+    for p in [&dir, &path, &dir.join(PLACEHOLDER_RECORD)] {
+        if link(p) {
+            return Err(format!("{} is a symbolic link; protected paths can't be kept read-only", p.display()));
+        }
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    // Keep Oxgraft's own files out of git, as sessions do.
+    // Keep Oxgraft's own files out of git, as sessions do (never through a dangling link).
     let ignore = dir.join(".gitignore");
     if std::fs::symlink_metadata(&ignore).is_err() {
-        let _ = std::fs::write(&ignore, "*\n");
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&ignore)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, b"*\n"));
     }
-    let path = dir.join("placeholders.lock");
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)

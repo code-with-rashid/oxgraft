@@ -150,6 +150,87 @@ fn by_recency(dir: &Path) -> Vec<(u64, Session)> {
     sessions
 }
 
+fn refused(path: &Path, what: &str) -> std::io::Error {
+    std::io::Error::other(format!(
+        "refusing to write Oxgraft's files through {} ({what}): it may point outside the workspace",
+        path.display()
+    ))
+}
+
+/// Check, and with `create` make, the directory `dir` under a workspace's
+/// `.oxgraft/` (the nearest `.oxgraft` above it) for Oxgraft's own files
+/// (review fix, SPEC-0004 AC53): `.oxgraft` and every directory below it on
+/// the way to `dir` must be a real directory, never a symlink, so a planted
+/// `.oxgraft -> ~` or `.oxgraft/sessions -> /etc/cron.d` can't make Oxgraft
+/// write, or chmod, outside the workspace. `.oxgraft/.gitignore` (`*`) is
+/// created only where nothing, not even a dangling link, has that name.
+fn state_dir(dir: &Path, create: bool) -> std::io::Result<()> {
+    let anchor = dir
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == ".oxgraft"))
+        .ok_or_else(|| std::io::Error::other(format!("{} is not under .oxgraft", dir.display())))?;
+    let mut chain: Vec<&Path> = dir.ancestors().take_while(|a| *a != anchor).collect();
+    chain.push(anchor);
+    for step in chain.into_iter().rev() {
+        match std::fs::symlink_metadata(step) {
+            Ok(m) if m.file_type().is_symlink() => return Err(refused(step, "a symbolic link")),
+            Ok(m) if !m.is_dir() => return Err(refused(step, "not a directory")),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => match std::fs::create_dir(step) {
+                Ok(()) => {}
+                // Made by another process meanwhile: check it again.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !std::fs::symlink_metadata(step).is_ok_and(|m| m.is_dir()) {
+                        return Err(refused(step, "not a directory"));
+                    }
+                }
+                Err(e) => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    if create {
+        // Keep Oxgraft's files out of git without asking the user to edit .gitignore.
+        let ignore = anchor.join(".gitignore");
+        if std::fs::symlink_metadata(&ignore).is_err() {
+            use std::io::Write as _;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&ignore)
+                .and_then(|mut f| f.write_all(b"*\n"));
+        }
+    }
+    Ok(())
+}
+
+/// Make the directory `dir` under `.oxgraft/` for Oxgraft's own files,
+/// refusing symlinks on the way (SPEC-0004 AC53).
+pub fn prepare_state_dir(dir: &Path) -> std::io::Result<()> {
+    state_dir(dir, true)
+}
+
+/// Make the directory of `file` under `.oxgraft/`, refusing symlinks on the
+/// way and a symlink at `file` itself (SPEC-0004 AC53).
+pub fn prepare_state_file(file: &Path) -> std::io::Result<()> {
+    state_dir(file.parent().ok_or_else(|| refused(file, "no parent directory"))?, true)?;
+    if std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(refused(file, "a symbolic link"));
+    }
+    Ok(())
+}
+
+/// Write `bytes` to a new file at `path`, replacing what is there without
+/// following it (a planted symlink is removed, not written through).
+fn write_fresh(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(bytes)
+}
+
 /// Sessions hold prompts, file contents and command output: on Unix, make the
 /// file readable by its owner only and the folder private (GRAFT-0095).
 #[cfg(unix)]
@@ -248,23 +329,16 @@ impl Session {
             return Ok(());
         }
         let path = self.path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            // Keep sessions out of git without asking the user to edit .gitignore.
-            let ignore = parent.parent().map(|p| p.join(".gitignore"));
-            if let Some(ignore) = ignore
-                && !ignore.exists()
-            {
-                let _ = std::fs::write(ignore, "*\n");
-            }
-        }
+        // No planted symlink on the way (SPEC-0004 AC53); this also writes `.oxgraft/.gitignore`.
+        prepare_state_file(&path)?;
         let tmp = path.with_extension("json.tmp");
         // Stamp the save time without needing `&mut self` (GRAFT-0116).
         let mut value = serde_json::to_value(self).map_err(std::io::Error::other)?;
         value["updated"] = serde_json::json!(now_ms().max(self.updated));
         let json = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, json)?;
-        let _ = private(&tmp, path.parent()); // best effort: some filesystems refuse chmod
+        write_fresh(&tmp, &json)?;
+        // Best effort: some filesystems refuse chmod. The folder is a real one (checked above).
+        let _ = private(&tmp, path.parent());
         std::fs::rename(&tmp, &path)
     }
 
@@ -293,6 +367,11 @@ impl Session {
         scratch: Option<&crate::scratchpad::Settings>,
     ) -> std::io::Result<(Vec<String>, Vec<String>)> {
         let dir = Self::dir(workspace);
+        // Never delete through a planted symlink (SPEC-0004 AC53).
+        match state_dir(&dir, false) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+            other => other?,
+        }
         let mut problems = Vec::new();
         let candidates = by_recency(&dir).into_iter().skip(keep).map(|(_, s)| s.id);
         if dry_run {
@@ -327,13 +406,27 @@ impl Session {
         Ok((old, problems))
     }
 
+    /// Whether this session can be saved in its workspace: when `.oxgraft` or
+    /// `.oxgraft/sessions` is a symlink (planted by a repository), the session
+    /// becomes ephemeral and the reason is returned as a warning (SPEC-0004 AC53).
+    pub fn check_storage(&mut self) -> Option<String> {
+        if self.ephemeral {
+            return None;
+        }
+        let err = prepare_state_dir(&Self::dir(&self.workspace)).err()?;
+        self.ephemeral = true;
+        Some(format!("{err}; this session is not saved"))
+    }
+
     /// Take this session's lock so no other process drives it at the same time
     /// (GRAFT-0126). `None` for ephemeral sessions, which write nothing.
     pub fn lock(&self) -> Result<Option<crate::lock::SessionLock>, String> {
         if self.ephemeral {
             return Ok(None);
         }
-        crate::lock::acquire(&Self::dir(&self.workspace), &self.id).map(Some)
+        let dir = Self::dir(&self.workspace);
+        prepare_state_dir(&dir).map_err(|e| e.to_string())?;
+        crate::lock::acquire(&dir, &self.id).map(Some)
     }
 
     /// All sessions in a workspace, most recently saved first (GRAFT-0116), so
@@ -485,8 +578,8 @@ impl Session {
         let backup = match original {
             Some(bytes) => {
                 let name = format!("{}.bak", self.changed_files.len());
-                std::fs::create_dir_all(self.backup_dir())?;
-                std::fs::write(self.backup_dir().join(&name), bytes)?;
+                prepare_state_dir(&self.backup_dir())?;
+                write_fresh(&self.backup_dir().join(&name), bytes)?;
                 Some(name)
             }
             None => None,
@@ -977,5 +1070,50 @@ mod permission_tests {
         assert_eq!(mode(&s.path()), 0o600);
         assert_eq!(mode(&Session::dir(&ws)), 0o700);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0004 AC53: planted `.oxgraft`, `.oxgraft/sessions`, backup-dir,
+    // temp-file and `.gitignore` links never make a save, lock, backup,
+    // archive or prune touch anything outside the workspace.
+    #[cfg(unix)]
+    #[test]
+    fn planted_state_links_are_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!("oxgraft-statelinks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (ws, outside) = (base.join("ws"), base.join("outside"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let empty = |d: &Path| std::fs::read_dir(d).unwrap().next().is_none();
+        let mut s = Session::new("m", "default", &ws);
+        // `.oxgraft` itself, then `.oxgraft/sessions`, as links.
+        for link in [ws.join(".oxgraft"), Session::dir(&ws)] {
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&outside, &link).unwrap();
+            assert!(s.save().is_err(), "{}", link.display());
+            assert!(s.lock().is_err());
+            assert!(s.record_original(Path::new("a.txt"), Some(b"x")).is_err());
+            assert!(crate::archive::writable(&crate::archive::path(&s)).is_err());
+            assert!(Session::prune_in(&ws, 0, false, None).is_err());
+            assert!(empty(&outside), "wrote through {}", link.display());
+            assert_eq!(std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o755);
+            let mut probe = s.clone();
+            assert!(probe.check_storage().is_some() && probe.ephemeral);
+            std::fs::remove_file(&link).unwrap();
+        }
+        // A dangling `.gitignore` link is left alone; a planted temp file or
+        // backup link is replaced, not written through.
+        std::fs::create_dir_all(Session::dir(&ws)).unwrap();
+        symlink(outside.join("created"), ws.join(".oxgraft/.gitignore")).unwrap();
+        symlink(outside.join("tmp"), s.path().with_extension("json.tmp")).unwrap();
+        std::fs::create_dir_all(s.backup_dir()).unwrap();
+        symlink(outside.join("bak"), s.backup_dir().join("0.bak")).unwrap();
+        s.record_original(Path::new("a.txt"), Some(b"x")).unwrap();
+        s.save().unwrap();
+        assert!(empty(&outside), "wrote outside: {:?}", std::fs::read_dir(&outside).unwrap().collect::<Vec<_>>());
+        assert_eq!(std::fs::read(s.backup_dir().join("0.bak")).unwrap(), b"x");
+        assert!(s.check_storage().is_none() && !s.ephemeral);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

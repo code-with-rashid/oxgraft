@@ -149,13 +149,9 @@ pub fn workspace_in(wt: &Path, prefix: &str) -> PathBuf {
 }
 
 /// Make sure `.oxgraft/` is ignored by the user's own git (status, diff, add).
+/// Also makes `.oxgraft/worktrees`, refusing a planted symlink on the way (SPEC-0004 AC53).
 fn ignore_state_dir(ws: &Path) -> Result<(), String> {
-    let ignore = ws.join(".oxgraft").join(".gitignore");
-    if !ignore.exists() {
-        std::fs::create_dir_all(ws.join(".oxgraft")).map_err(|e| e.to_string())?;
-        std::fs::write(&ignore, "*\n").map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    crate::session::prepare_state_dir(&root(ws)).map_err(|e| e.to_string())
 }
 
 /// A new worktree on branch `oxgraft/<id>` from HEAD, at `.oxgraft/worktrees/<id>`

@@ -57,9 +57,8 @@ pub fn path(session: &Session) -> PathBuf {
 /// Check that the archive can be appended to, creating it if needed, so a
 /// compaction that could not be archived fails before the summary is paid for.
 pub fn writable(path: &Path) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    // No planted symlink on the way, or as the file (SPEC-0004 AC53).
+    crate::session::prepare_state_file(path)?;
     std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     crate::session::private(path, None).ok();
     Ok(())
@@ -69,9 +68,7 @@ pub fn writable(path: &Path) -> std::io::Result<()> {
 /// Returns the index of the first. All or nothing: on a failed write the file
 /// is cut back to its old length.
 pub fn append(path: &Path, messages: &[Message]) -> std::io::Result<usize> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    crate::session::prepare_state_file(path)?;
     let existing = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -375,6 +372,8 @@ mod tests {
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("oxgraft-archive-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        // Archives live under a workspace's `.oxgraft/sessions` (SPEC-0004 AC53).
+        let dir = dir.join(".oxgraft").join("sessions");
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("s.archive.jsonl")
     }

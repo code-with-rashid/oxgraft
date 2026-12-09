@@ -4,6 +4,12 @@ Every run is a **session**: its history is saved as it goes, so it can be
 resumed, forked, exported or undone, and a crash loses at most the turn in
 flight.
 
+Sessions live in `.oxgraft/sessions/` in the workspace. Oxgraft never writes
+its files through a symlink there: if a repository ships `.oxgraft` or
+`.oxgraft/sessions` as a link, the run still works but is not saved, and
+Oxgraft says so (`refusing to write Oxgraft's files through … (a symbolic
+link)`).
+
 ## Checkpoints
 
 After every turn that could have changed files (any tool other than read,
