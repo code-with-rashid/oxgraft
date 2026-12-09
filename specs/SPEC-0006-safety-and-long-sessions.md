@@ -1842,3 +1842,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   was refused) is retried within the same turn: it doesn't use up one of
   `max_turns`, so on the last turn the retry is still sent once, rather than
   the run ending "reached max turns" after a paid summary request.
+- **AC307** (review fix, iteration 594; GRAFT-0101) `--output-schema`
+  checks a `type` given as a list of names (`["integer", "null"]`): the value
+  must be one of them. A number with no fractional part (`1.0`, `-2e3`) is an
+  `integer`, as JSON Schema counts it.
