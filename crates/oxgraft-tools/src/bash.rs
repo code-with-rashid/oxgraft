@@ -869,7 +869,13 @@ impl Capture {
     /// Send further output to the background command's `buffer`. A character
     /// cut off at the end of what is kept here goes there with its rest, so
     /// neither this result nor the first `bash_output` shows U+FFFD for it.
+    /// A stream that has already ended keeps everything here (review fix,
+    /// SPEC-0002 AC131): its pipe was closed, so nothing would flush a cut
+    /// character from the background buffer's carry.
     fn forward_to(&mut self, buffer: Arc<Mutex<crate::background::Buffer>>) {
+        if self.ended {
+            return;
+        }
         // The last bytes kept, across head and tail when nothing between them
         // was dropped (they are one stream then).
         let head: &[u8] = if self.dropped == 0 { &self.head } else { &[] };
@@ -1841,5 +1847,24 @@ mod tests {
         c.forward_to(buffer.clone());
         c.push(&[euro[2], b'!'], &no_file);
         assert_eq!((c.text().as_str(), buffer.lock().unwrap().text().as_str()), ("a", "€!"));
+    }
+
+    // SPEC-0002 AC131 (review fix 8): a stream that had already ended when
+    // the command moved to the background keeps its last bytes, a cut
+    // character included, in this result: nothing would ever flush them
+    // from the background buffer's carry.
+    #[test]
+    fn an_ended_stream_keeps_its_last_bytes_at_the_move_to_the_background() {
+        let no_file = || None;
+        let euro = "€".as_bytes();
+        for budget in [64, 4] {
+            let mut c = Capture::new(budget);
+            c.push(&[b'a', b'b', euro[0], euro[1]], &no_file);
+            c.ended = true;
+            let buffer: Arc<Mutex<crate::background::Buffer>> = Arc::default();
+            c.forward_to(buffer.clone());
+            assert_eq!(c.text(), "ab\u{FFFD}", "budget {budget}");
+            assert_eq!(buffer.lock().unwrap().text(), "");
+        }
     }
 }

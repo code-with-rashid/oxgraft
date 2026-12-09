@@ -508,3 +508,10 @@ tools beat many overlapping ones) that is safe by default.
   cgroup is future work). On Windows nothing changes: a Job Object needs
   `unsafe` Win32 calls, so leftovers there keep running after the session
   as before.
+- **AC131** (review fix, iteration 753; amends AC119) A command moved to
+  the background (GRAFT-0141) after one of its pipes had already ended
+  keeps that stream's last bytes, a character cut off at its end included
+  (shown lossily), in its foreground result: before, up to 3 bytes were
+  moved to the background buffer's hold-back for that pipe, which nothing
+  flushed once the pipe had closed, so they were lost. Only streams still
+  open hand their cut character to the background output.
