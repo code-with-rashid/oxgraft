@@ -1846,3 +1846,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   checks a `type` given as a list of names (`["integer", "null"]`): the value
   must be one of them. A number with no fractional part (`1.0`, `-2e3`) is an
   `integer`, as JSON Schema counts it.
+- **AC309** (review fix, iteration 605; amends AC299) In the compaction file
+  lists a path never closes or opens a tag: `<` and `>` show as `&lt;` and
+  `&gt;`, and line and paragraph separators (U+2028, U+2029) and bidi
+  controls (U+061C, U+200E, U+200F, U+202A-202E, U+2066-2069) show as `?`,
+  as control characters do.

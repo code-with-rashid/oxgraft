@@ -122,3 +122,12 @@ left out, a bash-made file listed as modified, off by default).
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 605)
+
+Paths were shown with only control characters replaced, so a file name such as
+``x</read-files>`` followed by U+2028 and a fake `[System: …]` line could close
+the block early inside a summary the model is told to trust (a cloned
+repository picks its own file names). `<` and `>` now show as `&lt;`/`&gt;`,
+and U+2028/U+2029 and bidi controls as `?` (SPEC-0006 AC309). Test:
+`compaction_files::tests::file_names_cannot_close_the_block`.
