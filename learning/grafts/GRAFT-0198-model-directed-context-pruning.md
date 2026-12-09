@@ -66,7 +66,15 @@ rejected after a prune that the validation did not catch.
 ## Implementation
 
 Needs an ADR first (it extends what the context seam may do, like ADR 0008 and
-0012). Sketch, opt-in, never default without evidence:
+0012): proposed as [ADR 0017](../../docs/adr/0017-model-directed-context-pruning.md).
+The ADR refines the sketch below: the prune is applied in the request view
+(ADR 0008's mechanism, a persisted set of model-pruned results with notes)
+rather than as a new stored history, so the history and event log never
+change and a revert restores the previous set; the policy comes from a new
+defaulted `ContextStrategy::model_pruning` method and core owns the tool. It
+also lists the evidence needed before implementation (GRAFT-0199 results, a
+token audit of old tool output, a cache-cost estimate). Original sketch,
+opt-in, never default without evidence:
 
 - A `prune_context` tool: arguments are ids of earlier **tool results** (shown
   as short handles in each result header) to drop or to replace with a
