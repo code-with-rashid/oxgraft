@@ -54,6 +54,11 @@ pub use sandbox::{
     set_hide_credentials as set_sandbox_hide_credentials,
 };
 
+/// The writable paths the OS sandbox allows of its own (Seatbelt's
+/// temporary directories on macOS, none elsewhere), which hooks pin files
+/// in too (SPEC-0006 AC384).
+pub use sandbox::os_writable_paths as sandbox_os_writable_paths;
+
 /// Default cap on characters returned to the model per tool call.
 pub const DEFAULT_MAX_OUTPUT: usize = 30_000;
 

@@ -201,6 +201,24 @@ from another `HOME`, `GIT_CONFIG_GLOBAL` or `-c`; an empty global or system
 config inside a writable root; file systems that don't keep change times;
 and macOS, unconfirmed.
 
+A review of credential hiding (GRAFT-0212, trial; iterations 750–757,
+SPEC-0006 AC378–AC386) found that Seatbelt denied only reads of `.env`
+names, so `mv .env x; cat x` would likely read the secret on macOS (under
+bubblewrap a hidden file is a mount point and can't be moved). Seatbelt now
+denies writes by the same regex too, under every writable root and its own
+temporary directories, and the stores' paths and the directories leading to
+one inside a workspace; both sandboxes take the secret names from one
+definition, checked against each other (AC378, AC379). Stores that
+`XDG_CONFIG_HOME`, `KUBECONFIG`, the AWS variables, `GH_CONFIG_DIR`,
+`CLOUDSDK_CONFIG`, `DOCKER_CONFIG` and `GNUPGHOME` move away from `HOME` are
+hidden by the same fail-closed rules (AC380, AC381); a `.env` link loop no
+longer refuses every command (AC382); `.env` files inside a bare-looking
+directory are found (AC383); hooks pin files under Seatbelt's `/tmp` too
+(AC384). Still open (AC386): under Seatbelt a hard link made during the
+session (`ln .env x`) isn't denied, since its rules match paths and
+`file-link` is not a documented operation to name; and every Seatbelt rule
+is generated and checked as text only: **untested on macOS**.
+
 Neither layer protects the workspace's own files (`rm -r src`). Checkpoints
 cover that. The default profile today has `sandbox = "none"`. Windows has no
 OS sandbox.

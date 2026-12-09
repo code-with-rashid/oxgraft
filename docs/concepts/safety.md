@@ -314,11 +314,18 @@ default, SPEC-0006 AC360-AC369) sandboxed commands can't read:
 
 - `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.azure`, `~/.kube`
   and `~/.config/gh` (each looks like an empty, read-only directory), and
-  `~/.docker/config.json`, `~/.netrc` and `~/.git-credentials` (empty files);
-- the workspace's `.env` and `.env.<name>` files, in any directory (they
-  read as empty); the committed templates `.env.example`, `.env.sample`,
-  `.env.template`, `.env.defaults`, `.env.dist` and `.env.schema` stay
-  readable, and a `.env` directory (a Python virtualenv) is left alone.
+  `~/.docker/config.json`, `~/.netrc` and `~/.git-credentials` (they can't
+  be opened);
+- the same stores where environment variables move them: `$XDG_CONFIG_HOME/gh`
+  and `/gcloud`, `$GH_CONFIG_DIR`, `$CLOUDSDK_CONFIG`, every `$KUBECONFIG`
+  entry, `$AWS_SHARED_CREDENTIALS_FILE`, `$AWS_CONFIG_FILE`,
+  `$DOCKER_CONFIG/config.json` and `$GNUPGHOME`;
+- the workspace's `.env` and `.env.<name>` files (any case), in any
+  directory (they can't be opened, moved or removed); the committed
+  templates `.env.example`, `.env.sample`, `.env.template`,
+  `.env.defaults`, `.env.dist` and `.env.schema` stay readable, and a
+  `.env` directory (a Python virtualenv) is left alone. On macOS a
+  sandboxed command can't create a `.env` either.
 
 Links are followed first, so `~/.aws -> ~/dotfiles/aws` or `settings -> .env`
 hide the real files. The `.env` files are found by the walk Oxgraft already
@@ -336,8 +343,9 @@ before the session, `.env` files inside `.git`, `.oxgraft`, `.claude` and the
 other protected directories or under extra writable paths, credential files
 not listed (`~/.npmrc`, `~/.cargo/credentials.toml`, `.envrc`), the `read` and
 `grep` tools (they don't run in the sandbox; the approval rules already refuse
-`.env` there), and Windows, which has no sandbox. On macOS this is
-unconfirmed for want of a Mac.
+`.env` there), and Windows, which has no sandbox. On macOS a hard link made
+during the session (`ln .env x`) is not denied, and the whole Seatbelt side
+is untested for want of a Mac (SPEC-0006 AC386).
 
 ### Network allowlist
 

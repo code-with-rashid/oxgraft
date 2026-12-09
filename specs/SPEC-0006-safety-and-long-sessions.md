@@ -2150,6 +2150,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   written there lands anywhere, and a hidden path can't be removed, renamed
   or hard-linked (a mount point). A store that doesn't exist is left alone
   (the home directory is read-only, so the command can't create it).
+  Amended by AC380 (stores environment variables move elsewhere) and
+  corrected by AC385 (a hidden file fails to open rather than reading as
+  empty).
 - **AC361** (GRAFT-0212) A workspace secrets file is one named `.env` or
   `.env.<name>`, in any case, except the committed templates
   `.env.example`, `.env.sample`, `.env.template`, `.env.defaults`,
@@ -2174,6 +2177,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   followed by `(allow file-read-data (regex …))` for the templates of AC361
   (later rules win). Only `file-read-data` for `.env` names, so `lstat`
   (and `git status`) still works; listing a `.env` directory is denied too.
+  Amended by AC378 (writes denied by the same regex and for the stores,
+  Seatbelt's temporary directories covered, the rules placed before the
+  read-only paths) and AC379 (both regexes from one definition,
+  case-insensitive templates, `.env.` not denied). Still untested on
+  macOS (AC386).
 - **AC364** (GRAFT-0212) Stores are resolved through links before they are
   hidden: a `~/.aws` that links to `~/dotfiles/aws` hides the target, the
   real files, whatever path reaches them; Seatbelt also denies the link's
@@ -2189,7 +2197,7 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   check and bubblewrap's start makes bubblewrap fail (no `-try` mount).
 - **AC366** (GRAFT-0212) When hiding is on and the profile's sandbox
   confines commands, the system prompt names the hidden stores and says
-  `.env` files read as empty, templates excepted, and that the model
+  `.env` files can't be read (AC385), templates excepted, and that the model
   should not look for another way to read them but say which step needs a
   secret. Nothing is added when commands run unconfined.
 - **AC367** (GRAFT-0212) `sandbox_hide_credentials` is off by default and
@@ -2217,7 +2225,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   stores of another `HOME` than Oxgraft's (`sudo` keeps the caller's
   `HOME` or not, depending on the system); and secrets in the environment,
   which GRAFT-0094 covers instead. Windows has no OS sandbox, so nothing is
-  hidden there.
+  hidden there. Amended by AC380 (stores moved by environment variables are
+  now hidden), AC383 (secrets files inside a bare-looking directory are now
+  found; `.git` directories are still not entered) and AC386 (under
+  Seatbelt a hard link made during the session is a gap too; untested on
+  macOS).
 - **AC370** (review fix, iteration 734; amends AC356, AC358) A config file
   is handed to git under its own name (`git config --file <f>`, the path
   passed as bytes, never re-encoded). Before, a name that isn't UTF-8 was
@@ -2299,3 +2311,82 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   never less); a pinned directory (AC373) can't be renamed or removed by a
   sandboxed command; and a path that isn't UTF-8 among the protected ones
   stops the sandbox until it is renamed. macOS remains unconfirmed.
+- **AC378** (review fix, iteration 750; amends AC363; untested on macOS,
+  for want of a Mac) Under Seatbelt a secrets file can't be moved to a name
+  the read rule doesn't match (`mv .env x; cat x`): after the read deny,
+  each writable root and each of Seatbelt's own temporary directories
+  (`/private/tmp`, `/private/var/folders`, where a command could move a
+  directory holding one) gets `(deny file-write* (regex …))` with the same
+  regex, so a `.env` name can't be renamed, removed or created there, and
+  the templates are allowed again for reads and writes. The stores are
+  denied `file-write*` as well as `file-read*`, and the directories between
+  a writable root and a store inside it (one an AC380 variable points into
+  the workspace) get a `literal` write deny, so the store can't be moved
+  out from under its path; a secrets file needs no such pin, the regex
+  follows it by name. These rules sit after the writes allowed and before
+  the read-only paths' denies (later rules win), so a template's write
+  allowance can't reopen a protected path, and the stores' denies come
+  after the templates' allowances, so a store named like a template stays
+  hidden. Only operations the profile already used are named
+  (`file-read*`, `file-read-data`, `file-write*`); no `file-link`. Under
+  bubblewrap nothing changes: each hidden file is a mount point (AC360).
+  Behaviour change: with hiding on, a command under Seatbelt can't create
+  a `.env` (`cp .env.example .env` fails); under bubblewrap it can.
+- **AC379** (review fix, iteration 751; amends AC363) bubblewrap and
+  Seatbelt agree on which names are secrets: both are built from one
+  definition (the `.env` stem and the template list of AC361), and the
+  Seatbelt regexes are checked against `is_env_secret` over the same
+  names in a test. The template regex is case-insensitive too, so
+  `.ENV.EXAMPLE` stays readable under Seatbelt, and `.env.` (an empty
+  suffix) is no longer denied there.
+- **AC380** (review fix, iteration 755; amends AC360) With hiding on, the
+  stores environment variables move away from `HOME` are hidden too, by
+  the rules of AC360, AC364 and AC365: `$XDG_CONFIG_HOME/gcloud` and
+  `$XDG_CONFIG_HOME/gh`, `$GH_CONFIG_DIR`, `$CLOUDSDK_CONFIG`, every entry of
+  `$KUBECONFIG` (a `:`-separated list), `$AWS_SHARED_CREDENTIALS_FILE`,
+  `$AWS_CONFIG_FILE`, `$DOCKER_CONFIG/config.json` and `$GNUPGHOME`, as
+  Oxgraft's own environment sets them. One that doesn't exist is left
+  alone; an empty value, or an empty `KUBECONFIG` entry, counts as unset.
+  The model's note names the variables.
+- **AC381** (review fix, iteration 755) Fail closed as AC365 does: a value
+  of an AC380 variable that is not an absolute path, a store it names that
+  exists but can't be resolved or looked at, or one that holds a writable
+  root refuses the sandbox, naming the variable or the path.
+- **AC382** (review fix, iteration 756; amends AC365) A secrets file that
+  is a link in a loop (`.env -> .env`, `ELOOP`) is skipped like a link that
+  leads nowhere (AC362) instead of refusing every sandboxed command: no
+  path reaches any content through it, and once a command points it at a
+  file that file is hidden from the next command on (Seatbelt's regex
+  covers the name at once). A store under `HOME` or named by an AC380
+  variable that loops still refuses (AC365), naming the path.
+- **AC383** (review fix, iteration 756; amends AC362) The walk still looks
+  for secrets files inside a directory it keeps read-only whole because it
+  looks like a git directory (a `HEAD` file and an `objects` or `refs`
+  directory, AC337), which a project directory can do by accident; nested
+  repositories are not looked for there (the whole directory is read-only
+  already). `.git` directories themselves are still not entered (AC369).
+- **AC384** (review fix, iteration 755; amends SPEC-0005 AC113) Hooks pin
+  the files they run from every path the OS sandbox lets commands write:
+  on macOS Seatbelt's `/private/tmp` and `/private/var/folders` as well as
+  `$TMPDIR`, so a hook script in `/tmp` is pinned whatever `$TMPDIR` says.
+  The profile's temporary directories and the pinned ones come from one
+  list, checked by a test. bubblewrap gives each command a private `/tmp`,
+  so nothing is added on Linux.
+- **AC385** (documentation, iteration 757; corrects AC360) Under bubblewrap
+  a hidden file is `/dev/null` bound read-only on a mount bubblewrap makes
+  `nodev`, so opening it fails with "Permission denied" rather than reading
+  as empty (confirmed with bubblewrap); under Seatbelt the read is denied.
+  Either way nothing is read. The model's note says the files can't be
+  read.
+- **AC386** (documentation, iteration 757) Known gaps after AC378–AC385:
+  under Seatbelt a hard link made during the session (`ln .env x; cat x`,
+  `ln ~/.netrc x`) is not denied: Seatbelt's rules match paths, whether it
+  checks a link's source against `file-write*` is unknown, and a
+  `file-link` operation is not documented, so naming one could make every
+  profile fail to load; a link to a secret made before the session (AC369)
+  stays a gap on both. Everything Seatbelt-specific in AC363, AC378 and
+  AC379 is generated and checked as text only and is untested on macOS.
+  Stores moved by something other than these variables (a tool's own
+  settings, a `--kubeconfig` flag in a script) and variables set only in a
+  shell startup file Oxgraft didn't inherit are not seen; the variables are
+  read from Oxgraft's environment when each command starts.

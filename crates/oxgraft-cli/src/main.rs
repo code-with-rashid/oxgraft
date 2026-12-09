@@ -1340,7 +1340,10 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     // sandbox, so the files they run that the agent can write (in the
     // workspace, the temporary directory or the sandbox's writable paths)
     // are pinned now; a hook whose file changed later is refused.
+    // With the OS sandbox's own writable paths (SPEC-0006 AC384): under
+    // Seatbelt `/tmp` is writable whatever `$TMPDIR` says.
     let mut writable_roots = vec![std::env::temp_dir()];
+    writable_roots.extend(oxgraft_tools::sandbox_os_writable_paths());
     let probe = oxgraft_seams::Command { program: "shell".into(), args: vec![String::new()] };
     if let oxgraft_seams::Confinement::Restricted { writable, .. } = toolkit.sandbox.confinement(&probe) {
         writable_roots.extend(writable.into_iter().map(PathBuf::from));

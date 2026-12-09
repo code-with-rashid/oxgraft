@@ -103,13 +103,46 @@ pub const CREDENTIAL_FILES: &[&str] = &[".docker/config.json", ".netrc", ".git-c
 /// stay readable (after Codewhale v0.10.5, which exempted them because hiding
 /// them broke `git status`; SPEC-0006 AC361).
 pub const ENV_TEMPLATES: &[&str] = &["example", "sample", "template", "defaults", "dist", "schema"];
+/// The name every workspace secrets file starts with. With [`ENV_TEMPLATES`]
+/// it is the one definition both [`is_env_secret`] (bubblewrap) and
+/// [`env_regexes`] (Seatbelt) are built from (review fix, SPEC-0006 AC379).
+const ENV_STEM: &str = ".env";
+
+/// Credential stores that environment variables move away from `HOME`
+/// (review fix, SPEC-0006 AC380): the variable, and the stores under the
+/// path it names (`""`: what it names is the store itself). `KUBECONFIG` is
+/// a `:`-separated list of files.
+pub const MOVED_CREDENTIAL_STORES: &[(&str, &[&str])] = &[
+    ("XDG_CONFIG_HOME", &["gcloud", "gh"]),
+    ("GH_CONFIG_DIR", &[""]),
+    ("CLOUDSDK_CONFIG", &[""]),
+    ("KUBECONFIG", &[""]),
+    ("AWS_SHARED_CREDENTIALS_FILE", &[""]),
+    ("AWS_CONFIG_FILE", &[""]),
+    ("DOCKER_CONFIG", &["config.json"]),
+    ("GNUPGHOME", &[""]),
+];
+
+/// The writable paths the OS sandbox adds of its own beyond the workspace
+/// and the configured ones: Seatbelt's temporary directories (`/tmp` is
+/// `/private/tmp`, `$TMPDIR` is under `/private/var/folders`). bubblewrap
+/// gives each command a private `/tmp`, so there are none there. Hooks pin
+/// the files they run from these too (review fix, SPEC-0006 AC384), and
+/// Seatbelt hides `.env` names in them, where a command could move one to
+/// (AC378).
+pub const SEATBELT_TEMP_DIRS: &[&str] = &["/private/tmp", "/private/var/folders"];
+
+/// [`SEATBELT_TEMP_DIRS`] on macOS, nothing elsewhere.
+pub fn os_writable_paths() -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") { SEATBELT_TEMP_DIRS.iter().map(PathBuf::from).collect() } else { Vec::new() }
+}
 
 /// Whether `name` is a workspace secrets file the sandbox hides when
 /// `sandbox_hide_credentials` is on: `.env` or `.env.<name>`, in any case,
 /// but not one of the [`ENV_TEMPLATES`] (SPEC-0006 AC361).
 pub fn is_env_secret(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else { return false };
-    match name.to_ascii_lowercase().strip_prefix(".env") {
+    match name.to_ascii_lowercase().strip_prefix(ENV_STEM) {
         Some("") => true,
         Some(rest) => {
             rest.strip_prefix('.').is_some_and(|suffix| !suffix.is_empty() && !ENV_TEMPLATES.contains(&suffix))
@@ -133,10 +166,11 @@ pub fn set_hide_credentials(on: bool) {
 pub fn hidden_credentials_note() -> String {
     let home: Vec<String> = CREDENTIAL_DIRS.iter().chain(CREDENTIAL_FILES).map(|n| format!("`~/{n}`")).collect();
     format!(
-        "Sandbox: credential stores are hidden from bash commands ({}), and workspace `.env` / `.env.*` files \
-         read as empty (`.env.example` and other templates stay readable). Don't try to read them another way; \
-         if a step needs a secret, say so and let the user run it outside the sandbox.",
-        home.join(", ")
+        "Sandbox: credential stores are hidden from bash commands ({}, and where {} point), and workspace `.env` \
+         / `.env.*` files can't be read (`.env.example` and other templates stay readable). Don't try to read \
+         them another way; if a step needs a secret, say so and let the user run it outside the sandbox.",
+        home.join(", "),
+        MOVED_CREDENTIAL_STORES.iter().map(|(v, _)| format!("`${v}`")).collect::<Vec<_>>().join(", ")
     )
 }
 
@@ -161,7 +195,20 @@ struct Masks {
 /// virtualenv). Fails closed: no home directory, a store that exists but
 /// can't be resolved (a dangling link), or a writable root inside a store
 /// (hiding the store would hide the workspace).
-fn credential_masks(roots: &[PathBuf], home: Option<&Path>, env_files: &[PathBuf]) -> Result<Masks, String> {
+///
+/// Review fix (SPEC-0006 AC380): the stores the [`MOVED_CREDENTIAL_STORES`]
+/// variables in `moved` (the ones set, with their values) point to are
+/// hidden the same way, under the same rules; a value that is not an
+/// absolute path fails closed, an empty one (or an empty `KUBECONFIG`
+/// entry) means the variable is unset, as the tools read it. Review fix
+/// (AC382): a secrets file that is a link in a loop is skipped like one
+/// that leads nowhere: no path reaches any content through it.
+fn credential_masks(
+    roots: &[PathBuf],
+    home: Option<&Path>,
+    env_files: &[PathBuf],
+    moved: &[(&str, std::ffi::OsString)],
+) -> Result<Masks, String> {
     let fail = |what: String| {
         format!(
             "{what}, so `sandbox_hide_credentials` can't hide the credential stores and sandboxed commands are not \
@@ -174,9 +221,20 @@ fn credential_masks(roots: &[PathBuf], home: Option<&Path>, env_files: &[PathBuf
     let home = home
         .canonicalize()
         .map_err(|e| fail(format!("the home directory {} can't be resolved ({e})", home.display())))?;
+    let mut stores: Vec<PathBuf> = CREDENTIAL_DIRS.iter().chain(CREDENTIAL_FILES).map(|n| home.join(n)).collect();
+    for (var, value) in moved {
+        let Some((_, under)) = MOVED_CREDENTIAL_STORES.iter().find(|(v, _)| v == var) else { continue };
+        let values: Vec<PathBuf> =
+            if *var == "KUBECONFIG" { std::env::split_paths(value).collect() } else { vec![PathBuf::from(value)] };
+        for base in values.into_iter().filter(|v| !v.as_os_str().is_empty()) {
+            if !base.is_absolute() {
+                return Err(fail(format!("{var} is set to {}, which is not an absolute path", base.display())));
+            }
+            stores.extend(under.iter().map(|u| if u.is_empty() { base.clone() } else { base.join(u) }));
+        }
+    }
     let mut m = Masks::default();
-    for name in CREDENTIAL_DIRS.iter().chain(CREDENTIAL_FILES) {
-        let p = home.join(name);
+    for p in stores {
         match std::fs::symlink_metadata(&p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(fail(format!("{} can't be looked at ({e})", p.display()))),
@@ -199,8 +257,9 @@ fn credential_masks(roots: &[PathBuf], home: Option<&Path>, env_files: &[PathBuf
     for f in env_files {
         let real = match f.canonicalize() {
             Ok(r) => r,
-            // Gone since the walk, or a link that leads nowhere: nothing to read.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // Gone since the walk, a link that leads nowhere or a link in a
+            // loop (AC382): nothing to read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || is_loop(&e) => continue,
             Err(e) => return Err(fail(format!("{} can't be resolved ({e})", f.display()))),
         };
         if real.is_dir() {
@@ -234,39 +293,113 @@ fn text(p: &Path) -> Result<&str, String> {
     })
 }
 
-/// The Seatbelt rules for [`Masks`] (SPEC-0006 AC363): reads of the stores
-/// denied, and reads of the contents of every `.env` / `.env.*` under the
-/// writable `roots` by name, made later or not, with the templates allowed
-/// again (later rules win). Only `file-read-data` for `.env` names, so
-/// `git status` can still `lstat` a tracked one. Unconfirmed for want of a Mac.
+/// Whether `e` is a link loop (`ELOOP`).
+fn is_loop(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    return e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error());
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// `s` with the characters a Seatbelt (POSIX extended) regex gives a meaning escaped.
+fn regex_escape(s: &str) -> String {
+    s.chars().fold(String::new(), |mut out, c| {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+        out
+    })
+}
+
+/// `s` as a regex that matches it in any ASCII case (`[eE]` for `e`), as
+/// [`is_env_secret`] compares names.
+fn any_case(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+            } else {
+                regex_escape(&c.to_string())
+            }
+        })
+        .collect()
+}
+
+/// The two Seatbelt regexes that pick the secrets files below `base`,
+/// built from [`ENV_STEM`] and [`ENV_TEMPLATES`] as [`is_env_secret`] is
+/// (review fix, SPEC-0006 AC379): a path is a secret when it matches the
+/// first and not the second (Seatbelt's regexes have no negation, so the
+/// templates are allowed again by a later rule). Both are case-insensitive,
+/// and `.env.` (an empty suffix) is not a secret.
+fn env_regexes(base: &Path) -> Result<(String, String), String> {
+    let base = regex_escape(text(base)?);
+    let stem = any_case(ENV_STEM);
+    let templates: Vec<String> = ENV_TEMPLATES.iter().map(|t| any_case(t)).collect();
+    Ok((format!("^{base}/(.*/)?{stem}(\\.[^/]+)?$"), format!("^{base}/(.*/)?{stem}\\.({})$", templates.join("|"))))
+}
+
+/// The Seatbelt rules for [`Masks`] (SPEC-0006 AC363, AC378): reads of the
+/// stores denied, and reads of the contents of every `.env` / `.env.*` under
+/// the writable `roots` and Seatbelt's own temporary directories by name,
+/// made later or not, with the templates allowed again (later rules win).
+/// Only `file-read-data` for `.env` names, so `git status` can still
+/// `lstat` a tracked one. Writes are denied too (review fix, AC378): a
+/// hidden path can't be renamed (`mv .env x; cat x`), removed or made, and
+/// a directory above a hidden store inside a writable root can't be renamed
+/// (moving the store out from under its literal path). These rules must
+/// come before the read-only paths' write denies ([`seatbelt_profile`]), so
+/// a template's write allowance can't reopen a protected path. Hard links
+/// are not denied: whether Seatbelt checks a link's source against
+/// `file-write*` is unknown, and `file-link` is not a documented operation
+/// (AC386). Unconfirmed for want of a Mac.
 fn seatbelt_masks(roots: &[PathBuf], m: &Masks) -> Result<String, String> {
     let quote = |p: &str| p.replace('\\', "\\\\").replace('"', "\\\"");
-    let escape = |p: &str| {
-        p.chars().fold(String::new(), |mut s, c| {
-            if "\\.^$|?*+()[]{}".contains(c) {
-                s.push('\\');
-            }
-            s.push(c);
-            s
-        })
-    };
     let mut out = String::new();
+    let temp: Vec<PathBuf> = SEATBELT_TEMP_DIRS.iter().map(PathBuf::from).collect();
+    for r in roots.iter().chain(temp.iter().filter(|t| !roots.contains(t))) {
+        let (secret, template) = env_regexes(r)?;
+        let (secret, template) = (quote(&secret), quote(&template));
+        out.push_str(&format!("(deny file-read-data (regex \"{secret}\"))(deny file-write* (regex \"{secret}\"))"));
+        out.push_str(&format!(
+            "(allow file-read-data (regex \"{template}\"))(allow file-write* (regex \"{template}\"))"
+        ));
+    }
+    // After the templates' allowances, so a store whose name looks like a
+    // template (`KUBECONFIG=<ws>/.env.example`) stays hidden.
     if !(m.dirs.is_empty() && m.files.is_empty()) {
-        out.push_str("(deny file-read*");
+        let mut paths = String::new();
         for d in &m.dirs {
-            out.push_str(&format!(" (subpath \"{}\")", quote(text(d)?)));
+            paths.push_str(&format!(" (subpath \"{}\")", quote(text(d)?)));
         }
         for f in m.files.iter().chain(&m.aliases) {
-            out.push_str(&format!(" (literal \"{}\")", quote(text(f)?)));
+            paths.push_str(&format!(" (literal \"{}\")", quote(text(f)?)));
         }
-        out.push(')');
-    }
-    for r in roots {
-        let base = escape(text(r)?);
-        let secret = format!("^{base}/(.*/)?\\.[eE][nN][vV](\\.[^/]*)?$");
-        let template = format!("^{base}/(.*/)?\\.env\\.({})$", ENV_TEMPLATES.join("|"));
-        out.push_str(&format!("(deny file-read-data (regex \"{}\"))", quote(&secret)));
-        out.push_str(&format!("(allow file-read-data (regex \"{}\"))", quote(&template)));
+        out.push_str(&format!("(deny file-read*{paths})(deny file-write*{paths})"));
+        // The directories between a writable root and a hidden path inside
+        // it that the `.env` regexes don't follow by name.
+        let mut above: Vec<&Path> = Vec::new();
+        for p in m.dirs.iter().chain(&m.files).chain(&m.aliases) {
+            if p.file_name().is_some_and(is_env_secret) {
+                continue;
+            }
+            let Some(root) = roots.iter().find(|r| p.starts_with(r) && p != *r) else { continue };
+            for a in p.ancestors().skip(1).take_while(|a| a != root) {
+                if !above.contains(&a) {
+                    above.push(a);
+                }
+            }
+        }
+        if !above.is_empty() {
+            out.push_str("(deny file-write*");
+            for a in above {
+                out.push_str(&format!(" (literal \"{}\")", quote(text(a)?)));
+            }
+            out.push(')');
+        }
     }
     Ok(out)
 }
@@ -540,9 +673,12 @@ fn nested_git(ws: &Path, budget: std::time::Duration) -> Result<NestedGit, Strin
     cache.walks += 1;
     let walk = cache.walks;
     let mut out = NestedGit::default();
-    let mut stack = vec![ws.to_path_buf()];
+    // Each directory to read, and whether it is inside a directory already
+    // kept read-only whole as a git directory by content (only `.env` files
+    // are looked for there, SPEC-0006 AC383).
+    let mut stack = vec![(ws.to_path_buf(), false)];
     let mut seen = 0usize;
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, inside)) = stack.pop() {
         if start.elapsed() >= budget {
             return Err(format!(
                 "searching the workspace for nested git repositories (which the sandbox must keep read-only) took \
@@ -579,7 +715,9 @@ fn nested_git(ws: &Path, budget: std::time::Duration) -> Result<NestedGit, Strin
                 Seen::Listed(l) => Some(l),
                 Seen::Gone | Seen::Closed => continue,
                 Seen::Hidden => {
-                    out.read_only.push(dir);
+                    if !inside {
+                        out.read_only.push(dir);
+                    }
                     continue;
                 }
             }
@@ -601,7 +739,7 @@ fn nested_git(ws: &Path, budget: std::time::Duration) -> Result<NestedGit, Strin
                 continue;
             }
             if name == ".git" {
-                if top {
+                if top || inside {
                     continue;
                 }
                 if kind.is_symlink() {
@@ -633,11 +771,15 @@ fn nested_git(ws: &Path, budget: std::time::Duration) -> Result<NestedGit, Strin
             l.walk = walk;
             cache.dirs.insert(dir.clone(), l);
         }
-        if bare {
+        // Review fix (SPEC-0006 AC383): a directory kept read-only as a git
+        // directory by content is still searched for `.env` files, which
+        // need hiding whatever holds them (a project directory can look
+        // bare by accident: a `HEAD` file and a `refs` directory).
+        if bare && !inside {
             out.read_only.push(dir);
-            continue;
         }
-        stack.extend(children);
+        let inside = inside || bare;
+        stack.extend(children.into_iter().map(|c| (c, inside)));
     }
     // Forget directories below the workspace that this walk didn't meet.
     cache.dirs.retain(|d, l| l.walk == walk || !d.starts_with(ws));
@@ -2238,23 +2380,32 @@ fn bwrap_args(
 /// command keeps the terminal (`/dev/tty` is writable and there is no
 /// `--new-session` counterpart), and `(allow default)` leaves Mach services
 /// such as launchd and Apple Events reachable.
+///
+/// `hidden` ([`seatbelt_masks`], GRAFT-0212) goes after the writes allowed
+/// and before the read-only paths' denies, so the `.env` templates' write
+/// allowance there can't reopen a protected path (SPEC-0006 AC378).
 fn seatbelt_profile(
     ws: &Path,
     writable: &[String],
     read_only: &[PathBuf],
     literals: &[PathBuf],
     network: bool,
+    hidden: &str,
 ) -> Result<String, String> {
     let quote = |p: &str| p.replace('\\', "\\\\").replace('"', "\\\"");
     let mut allow = format!("(subpath \"{}\")", quote(text(ws)?));
     for w in writable {
         allow.push_str(&format!(" (subpath \"{}\")", quote(w)));
     }
+    for t in SEATBELT_TEMP_DIRS {
+        allow.push_str(&format!(" (subpath \"{t}\")"));
+    }
     let mut profile = format!(
         "(version 1)(allow default)(deny file-write*)\
-         (allow file-write* {allow} (subpath \"/private/tmp\") (subpath \"/private/var/folders\") \
+         (allow file-write* {allow} \
          (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/stdout\") (literal \"/dev/stderr\"))"
     );
+    profile.push_str(hidden);
     if !read_only.is_empty() {
         profile.push_str("(deny file-write*");
         for p in read_only {
@@ -2283,6 +2434,7 @@ fn seatbelt_profile(
 /// (review fix M3, iteration 518, SPEC-0006 AC259: fail closed, the
 /// scratchpad or grant then takes no writes; bubblewrap refuses such a link
 /// outright).
+#[allow(clippy::too_many_arguments)]
 fn seatbelt_confined_profile(
     ws: &Path,
     writable: &[String],
@@ -2291,6 +2443,7 @@ fn seatbelt_confined_profile(
     ancestors: Vec<PathBuf>,
     links: Vec<PathBuf>,
     network: bool,
+    hidden: &str,
 ) -> Result<String, String> {
     let extra = roots.get(1..).unwrap_or_default();
     let mut denied = read_only.to_vec();
@@ -2300,7 +2453,7 @@ fn seatbelt_confined_profile(
         }
     }
     let literals: Vec<PathBuf> = ancestors.into_iter().chain(links).collect();
-    seatbelt_profile(ws, writable, &denied, &literals, network)
+    seatbelt_profile(ws, writable, &denied, &literals, network, hidden)
 }
 
 /// Build a command that runs `command` with writes limited to the workspace (plus
@@ -2328,10 +2481,13 @@ pub(crate) fn confined_net(
 ) -> Result<(Command, Placeholders, Option<crate::sandbox_net::Session>), String> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let pad = scratchpad();
+    let moved: Vec<(&str, std::ffi::OsString)> =
+        MOVED_CREDENTIAL_STORES.iter().filter_map(|(v, _)| std::env::var_os(v).map(|value| (*v, value))).collect();
     let extras = Extras {
         scratch: pad.as_deref(),
         home: home.as_deref(),
         hide_credentials: HIDE_CREDENTIALS.load(std::sync::atomic::Ordering::SeqCst),
+        moved_stores: &moved,
     };
     confined_with(command, workspace, writable, network, proxy, extras)
 }
@@ -2345,6 +2501,9 @@ struct Extras<'a> {
     home: Option<&'a Path>,
     /// Hide credential stores and workspace `.env` files (GRAFT-0212).
     hide_credentials: bool,
+    /// The [`MOVED_CREDENTIAL_STORES`] variables that are set, with their
+    /// values (SPEC-0006 AC380).
+    moved_stores: &'a [(&'a str, std::ffi::OsString)],
 }
 
 /// The session's scratchpad (GRAFT-0205), as the binary learns it when core
@@ -2423,8 +2582,11 @@ fn confined_with(
     // placeholders) and the existing ones (pinned, writable).
     let WorkspaceGit { hooks, nested, configs, steps, env_files } = workspace_git(&ws, &roots, &read_only)?;
     // GRAFT-0212 (trial, SPEC-0006 AC360-AC364): what the command can't read.
-    let masks =
-        if extras.hide_credentials { credential_masks(&roots, extras.home, &env_files)? } else { Masks::default() };
+    let masks = if extras.hide_credentials {
+        credential_masks(&roots, extras.home, &env_files, extras.moved_stores)?
+    } else {
+        Masks::default()
+    };
     read_only.extend(hooks);
     read_only.extend(nested);
     read_only.extend(configs.iter().cloned());
@@ -2522,10 +2684,9 @@ fn confined_with(
         if !exec.exists() {
             return Err("sandbox-exec is not available".into());
         }
-        let mut profile = seatbelt_confined_profile(&ws, writable, &roots, &read_only, ancestors, links, network)?;
-        if extras.hide_credentials {
-            profile.push_str(&seatbelt_masks(&roots, &masks)?);
-        }
+        let hidden = if extras.hide_credentials { seatbelt_masks(&roots, &masks)? } else { String::new() };
+        let mut profile =
+            seatbelt_confined_profile(&ws, writable, &roots, &read_only, ancestors, links, network, &hidden)?;
         let mut c = Command::new(exec);
         let mut session = None;
         if let Some(p) = proxy {
@@ -2913,7 +3074,7 @@ mod tests {
     fn test_extras(scratch: Option<&Path>) -> Extras<'_> {
         static HOME: std::sync::LazyLock<Option<PathBuf>> =
             std::sync::LazyLock::new(|| std::env::var_os("HOME").map(PathBuf::from));
-        Extras { scratch, home: HOME.as_deref(), hide_credentials: false }
+        Extras { scratch, home: HOME.as_deref(), hide_credentials: false, moved_stores: &[] }
     }
 
     /// Run `cmd` confined to `ws` plus `extra`, with `scratch` as the
@@ -3084,7 +3245,7 @@ mod tests {
         let links = replaceable_links(&guarded, &ro);
         assert_eq!(links, vec![ws.join(".claude")]);
         let anc = protected_ancestors(&ro, &[], &roots);
-        let profile = seatbelt_confined_profile(&ws, &writable, &roots, &ro, anc, links, false).unwrap();
+        let profile = seatbelt_confined_profile(&ws, &writable, &roots, &ro, anc, links, false, "").unwrap();
         let subpath = format!("(subpath \"{}\")", pad.display());
         let deny = profile.find("(deny file-write* (subpath").unwrap();
         assert!(profile[deny..].contains(&subpath), "{profile}");
@@ -3094,7 +3255,7 @@ mod tests {
         let ro = read_only_paths_but(&roots, &pads);
         let links = replaceable_links(&guarded, &ro);
         let anc = protected_ancestors(&ro, &[], &roots);
-        let profile = seatbelt_confined_profile(&ws, &writable, &roots, &ro, anc, links, false).unwrap();
+        let profile = seatbelt_confined_profile(&ws, &writable, &roots, &ro, anc, links, false, "").unwrap();
         let deny = profile.find("(deny file-write* (subpath").unwrap();
         assert!(!profile[deny..].contains(&subpath), "{profile}");
         let _ = std::fs::remove_dir_all(&base);
@@ -3145,7 +3306,7 @@ mod tests {
     fn seatbelt_denies_protected_paths_after_allowing_the_workspace() {
         let ws = temp_ws("ro-seatbelt");
         let ro = read_only_paths(&writable_roots(&ws, &[]));
-        let profile = seatbelt_profile(&ws, &[], &ro, &[], false).unwrap();
+        let profile = seatbelt_profile(&ws, &[], &ro, &[], false, "").unwrap();
         // Paths appear quoted as in the profile (backslashes doubled on Windows).
         let subpath = |p: PathBuf| format!("(subpath \"{}\")", p.display().to_string().replace('\\', "\\\\"));
         let allow = profile.find("(allow file-write*").unwrap();
@@ -3161,9 +3322,9 @@ mod tests {
     #[test]
     fn seatbelt_without_network_allows_no_unix_sockets() {
         let ws = temp_ws("net-seatbelt");
-        let profile = seatbelt_profile(&ws, &[], &[], &[], false).unwrap();
+        let profile = seatbelt_profile(&ws, &[], &[], &[], false, "").unwrap();
         assert!(profile.ends_with("(deny network*)") && !profile.contains("unix"), "{profile}");
-        assert!(!seatbelt_profile(&ws, &[], &[], &[], true).unwrap().contains("network"));
+        assert!(!seatbelt_profile(&ws, &[], &[], &[], true, "").unwrap().contains("network"));
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -3235,7 +3396,7 @@ mod tests {
         let bind_gh = pos(&args, &["--bind", &gh, &gh]);
         let ro_wf = pos(&args, &["--ro-bind", &wf, &wf]);
         assert!(bind_ws < bind_gh && bind_gh < ro_wf, "{args:?}");
-        let profile = seatbelt_profile(&ws, &[], &ro, &anc, false).unwrap();
+        let profile = seatbelt_profile(&ws, &[], &ro, &anc, false, "").unwrap();
         let literal = format!("(literal \"{}\")", gh.replace('\\', "\\\\"));
         let deny = profile.rfind("(deny file-write*").unwrap();
         assert!(profile[deny..].contains(&literal), "{profile}");
@@ -3262,7 +3423,7 @@ mod tests {
         let ro = read_only_paths(&roots);
         let links = replaceable_links(&roots, &ro);
         assert_eq!(links, [ws.join(".claude"), ws.join(".github"), ws.join("CLAUDE.md")]);
-        let profile = seatbelt_profile(&ws, &[], &ro, &links, false).unwrap();
+        let profile = seatbelt_profile(&ws, &[], &ro, &links, false, "").unwrap();
         let deny = profile.rfind("(deny file-write*").unwrap();
         for l in &links {
             let literal = format!("(literal \"{}\")", l.display());
@@ -4193,9 +4354,9 @@ mod tests {
         assert!(e.contains("not valid UTF-8") && e.contains("n\u{fffd}m.inc"), "{e}");
         assert!(bwrap_args(&ws, &[], &[], list, &Masks::default(), false, "true").is_err());
         assert!(bwrap_args(&odd, &[], &[], &[], &Masks::default(), false, "true").is_err());
-        assert!(seatbelt_profile(&ws, &[], list, &[], false).is_err());
-        assert!(seatbelt_profile(&ws, &[], &[ws.join("fine")], list, false).is_err());
-        assert!(seatbelt_profile(&odd, &[], &[], &[], false).is_err());
+        assert!(seatbelt_profile(&ws, &[], list, &[], false, "").is_err());
+        assert!(seatbelt_profile(&ws, &[], &[ws.join("fine")], list, false, "").is_err());
+        assert!(seatbelt_profile(&odd, &[], &[], &[], false, "").is_err());
         let m = Masks { files: list.to_vec(), ..Masks::default() };
         assert!(bwrap_args(&ws, &[], &[], &[], &m, false, "true").is_err());
         assert!(seatbelt_masks(std::slice::from_ref(&ws), &m).is_err());
@@ -4658,7 +4819,7 @@ mod tests {
         std::os::unix::fs::symlink(ws.join("venv"), ws.join(".env.venv")).unwrap();
         let roots = vec![ws.clone()];
         let env: Vec<PathBuf> = [".env", ".env.local", ".env.gone", ".env.venv"].iter().map(|n| ws.join(n)).collect();
-        let m = credential_masks(&roots, Some(&home), &env).unwrap();
+        let m = credential_masks(&roots, Some(&home), &env, &[]).unwrap();
         assert_eq!(m.dirs, vec![home.join(".ssh"), home.join("dotfiles/aws")]);
         assert_eq!(
             m.files,
@@ -4676,19 +4837,19 @@ mod tests {
         let home = fake_home("masks-fail");
         let ws = temp_ws("masks-fail");
         let roots = vec![ws.clone()];
-        assert!(credential_masks(&roots, None, &[]).unwrap_err().contains("HOME is not set"));
-        assert!(credential_masks(&roots, Some(Path::new("relative")), &[]).is_err());
+        assert!(credential_masks(&roots, None, &[], &[]).unwrap_err().contains("HOME is not set"));
+        assert!(credential_masks(&roots, Some(Path::new("relative")), &[], &[]).is_err());
         // Nothing there: nothing to hide.
-        assert_eq!(credential_masks(&roots, Some(&home), &[]).unwrap(), Masks::default());
+        assert_eq!(credential_masks(&roots, Some(&home), &[], &[]).unwrap(), Masks::default());
         // A store that is a dangling link can't be resolved.
         std::os::unix::fs::symlink(home.join("nowhere"), home.join(".kube")).unwrap();
-        let e = credential_masks(&roots, Some(&home), &[]).unwrap_err();
+        let e = credential_masks(&roots, Some(&home), &[], &[]).unwrap_err();
         assert!(e.contains(".kube") && e.contains("sandbox_hide_credentials"), "{e}");
         std::fs::remove_file(home.join(".kube")).unwrap();
         // A writable root inside a store would be hidden with it.
         std::fs::create_dir_all(home.join(".ssh/work")).unwrap();
         let inside = vec![home.join(".ssh/work")];
-        let e = credential_masks(&inside, Some(&home), &[]).unwrap_err();
+        let e = credential_masks(&inside, Some(&home), &[], &[]).unwrap_err();
         assert!(e.contains("inside the credential store"), "{e}");
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&ws);
@@ -4734,7 +4895,8 @@ mod tests {
     }
 
     // SPEC-0006 AC363: Seatbelt denies the stores and `.env` names under each
-    // root, then allows the templates again.
+    // root, then allows the templates again; the stores' denies come last,
+    // so a template's allowance can't reopen one (AC378).
     #[test]
     fn seatbelt_denies_reading_masked_paths() {
         let m = Masks {
@@ -4743,17 +4905,332 @@ mod tests {
             aliases: vec![PathBuf::from("/Users/me/.aws")],
         };
         let rules = seatbelt_masks(&[PathBuf::from("/Users/me/my.app")], &m).unwrap();
+        let stores = rules
+            .find(
+                "(deny file-read* (subpath \"/Users/me/.ssh\") (literal \"/Users/me/.netrc\") (literal \"/Users/me/.aws\"))",
+            )
+            .unwrap();
+        let deny = rules.find("(deny file-read-data (regex \"^/Users/me/my\\\\.app/(.*/)?\\\\.[eE][nN][vV]").unwrap();
+        let allow = rules
+            .find("(allow file-read-data (regex \"^/Users/me/my\\\\.app/(.*/)?\\\\.[eE][nN][vV]\\\\.([eE][xX]")
+            .unwrap();
+        assert!(deny < allow && allow < stores, "{rules}");
+    }
+
+    // SPEC-0006 AC378 (review fix 5; unconfirmed for want of a Mac): under
+    // Seatbelt a `.env` name can't be written either, so `mv .env x; cat x`
+    // can't take the secret to a name the read rule doesn't match: writes
+    // (rename, unlink, create) are denied by the same regex, under every
+    // writable root and Seatbelt's temporary directories (where a command
+    // could move a directory holding one). A hidden store is denied writes
+    // too, and the directories between a writable root and a store inside
+    // it can't be renamed. In the whole profile these rules come after the
+    // writes allowed and before the read-only paths, so the templates'
+    // write allowance can't reopen a protected path.
+    #[test]
+    fn seatbelt_denies_moving_hidden_paths() {
+        let ws = PathBuf::from("/Users/me/ws");
+        let m = Masks {
+            dirs: vec![PathBuf::from("/Users/me/.ssh")],
+            files: vec![ws.join("deploy/kube/config"), ws.join(".env")],
+            aliases: vec![ws.join("app/.env.local")],
+        };
+        let rules = seatbelt_masks(std::slice::from_ref(&ws), &m).unwrap();
+        for base in ["/Users/me/ws", "/private/tmp", "/private/var/folders"] {
+            let (secret, template) = env_regexes(Path::new(base)).unwrap();
+            let q = |r: &str| r.replace('\\', "\\\\");
+            let deny_read = format!("(deny file-read-data (regex \"{}\"))", q(&secret));
+            let deny_write = format!("(deny file-write* (regex \"{}\"))", q(&secret));
+            let allow_write = format!("(allow file-write* (regex \"{}\"))", q(&template));
+            let at = |r: &str| rules.find(r).unwrap_or_else(|| panic!("{r} missing from {rules}"));
+            assert!(at(&deny_read) < at(&allow_write) && at(&deny_write) < at(&allow_write), "{rules}");
+        }
+        let stores = "(subpath \"/Users/me/.ssh\") (literal \"/Users/me/ws/deploy/kube/config\") \
+                      (literal \"/Users/me/ws/.env\") (literal \"/Users/me/ws/app/.env.local\")";
+        assert!(rules.contains(&format!("(deny file-read* {stores})(deny file-write* {stores})")), "{rules}");
+        // Only the store whose name the regexes don't follow pins its directories.
         assert!(
-            rules.starts_with(
-                "(deny file-read* (subpath \"/Users/me/.ssh\") (literal \"/Users/me/.netrc\") (literal \"/Users/me/.aws\"))"
+            rules.ends_with(
+                "(deny file-write* (literal \"/Users/me/ws/deploy/kube\") (literal \"/Users/me/ws/deploy\"))"
             ),
             "{rules}"
         );
-        let deny = rules.find("(deny file-read-data (regex \"^/Users/me/my\\\\.app/(.*/)?\\\\.[eE][nN][vV]").unwrap();
-        let allow =
-            rules.find("(allow file-read-data (regex \"^/Users/me/my\\\\.app/(.*/)?\\\\.env\\\\.(example|").unwrap();
-        assert!(deny < allow, "{rules}");
-        assert!(seatbelt_masks(&[], &Masks::default()).unwrap().is_empty());
+        let profile = seatbelt_profile(&ws, &[], &[ws.join(".git")], &[], false, &rules).unwrap();
+        let (allowed, hidden, read_only) = (
+            profile.find("(allow file-write* (subpath").unwrap(),
+            profile.find(&rules).unwrap(),
+            profile.find("(deny file-write* (subpath \"/Users/me/ws/.git\")").unwrap(),
+        );
+        assert!(allowed < hidden && hidden < read_only, "{profile}");
+        assert!(!profile.contains("file-link"), "an operation older systems may not know: {profile}");
+    }
+
+    // SPEC-0006 AC379 (review fix 6): bubblewrap ([`is_env_secret`]) and
+    // Seatbelt ([`env_regexes`]) agree on every name: a path is hidden under
+    // Seatbelt when it matches the secret regex and not the template one.
+    // Before the fix `.ENV.EXAMPLE` (a template) and `.env.` (no secret)
+    // were denied by Seatbelt only.
+    #[test]
+    fn seatbelt_env_regexes_agree_with_is_env_secret() {
+        let names = [
+            ".env",
+            ".ENV",
+            ".Env",
+            ".env.local",
+            ".Env.Local",
+            ".env.production",
+            ".env.example.local",
+            ".env.local.example",
+            ".env.example",
+            ".ENV.EXAMPLE",
+            ".env.Sample",
+            ".env.TEMPLATE",
+            ".env.defaults",
+            ".env.dist",
+            ".env.schema",
+            ".env.",
+            ".env..",
+            ".env.x",
+            ".envrc",
+            ".environment",
+            "env",
+            "x.env",
+            "x.env.local",
+            ".env.é",
+            "dotenv",
+        ];
+        for root in ["/Users/me/ws", "/Users/me/my.app (1)", "/private/tmp"] {
+            let (secret, template) = env_regexes(Path::new(root)).unwrap();
+            let (secret, template) = (regex::Regex::new(&secret).unwrap(), regex::Regex::new(&template).unwrap());
+            for name in names {
+                for dir in ["", "a/", "a/b.c/"] {
+                    let path = format!("{root}/{dir}{name}");
+                    let hidden = secret.is_match(&path) && !template.is_match(&path);
+                    assert_eq!(hidden, is_env_secret(std::ffi::OsStr::new(name)), "{path}");
+                }
+            }
+            assert!(!secret.is_match(&format!("{root}x/.env")), "another root that starts the same");
+            assert!(!secret.is_match(&format!("{root}/.env/inside")), "inside a `.env` directory");
+        }
+    }
+
+    // SPEC-0006 AC384 (review fix 11): Seatbelt allows writes under its
+    // temporary directories, and those are the paths `os_writable_paths`
+    // gives hooks to pin (on macOS), so a hook script in `/tmp` is pinned
+    // whatever `$TMPDIR` says.
+    #[test]
+    fn seatbelt_temp_dirs_are_the_ones_hooks_pin() {
+        let profile = seatbelt_profile(Path::new("/w"), &[], &[], &[], false, "").unwrap();
+        let allow = &profile[profile.find("(allow file-write*").unwrap()..];
+        let subpaths: Vec<&str> =
+            allow.split("(subpath \"").skip(1).map(|s| &s[..s.find('"').unwrap()]).take_while(|_| true).collect();
+        let mut want = vec!["/w"];
+        want.extend(SEATBELT_TEMP_DIRS);
+        assert_eq!(subpaths, want, "{profile}");
+        let pinned = os_writable_paths();
+        if cfg!(target_os = "macos") {
+            assert_eq!(pinned, SEATBELT_TEMP_DIRS.iter().map(PathBuf::from).collect::<Vec<_>>());
+        } else {
+            assert!(pinned.is_empty());
+        }
+    }
+
+    // SPEC-0006 AC380 (review fix 11): stores moved by environment
+    // variables are hidden as the home ones are: `XDG_CONFIG_HOME`'s `gh`
+    // and `gcloud`, every `KUBECONFIG` entry, the AWS files, `DOCKER_CONFIG`'s
+    // `config.json`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG` and `GNUPGHOME`;
+    // missing ones and empty values are skipped; a relative value, a store
+    // that can't be resolved, or one holding a writable root fails closed.
+    #[cfg(unix)]
+    #[test]
+    fn credential_masks_hide_moved_stores() {
+        let home = fake_home("moved");
+        let ws = temp_ws("moved");
+        let d = fake_home("moved-stores");
+        for dir in ["xdg/gh", "xdg/gcloud", "gh-dir", "cloudsdk", "docker", "gnupg"] {
+            std::fs::create_dir_all(d.join(dir)).unwrap();
+        }
+        for file in ["kube-a", "kube-b", "aws-creds", "aws-config", "docker/config.json"] {
+            std::fs::write(d.join(file), "secret").unwrap();
+        }
+        let roots = vec![ws.clone()];
+        let s = |p: &str| std::ffi::OsString::from(d.join(p));
+        let kube = format!(
+            "{}::{}:{}",
+            d.join("kube-a").display(),
+            d.join("kube-missing").display(),
+            d.join("kube-b").display()
+        );
+        let moved: Vec<(&str, std::ffi::OsString)> = vec![
+            ("XDG_CONFIG_HOME", s("xdg")),
+            ("GH_CONFIG_DIR", s("gh-dir")),
+            ("CLOUDSDK_CONFIG", s("cloudsdk")),
+            ("KUBECONFIG", kube.into()),
+            ("AWS_SHARED_CREDENTIALS_FILE", s("aws-creds")),
+            ("AWS_CONFIG_FILE", s("aws-config")),
+            ("DOCKER_CONFIG", s("docker")),
+            ("GNUPGHOME", s("gnupg")),
+            ("AWS_CONFIG_FILE", std::ffi::OsString::new()),
+        ];
+        let m = credential_masks(&roots, Some(&home), &[], &moved).unwrap();
+        let dirs: Vec<PathBuf> =
+            ["xdg/gcloud", "xdg/gh", "gh-dir", "cloudsdk", "gnupg"].iter().map(|p| d.join(p)).collect();
+        let files: Vec<PathBuf> =
+            ["kube-a", "kube-b", "aws-creds", "aws-config", "docker/config.json"].iter().map(|p| d.join(p)).collect();
+        assert_eq!((m.dirs, m.files), (dirs, files));
+        for (var, value, why) in
+            [("KUBECONFIG", "relative/config", "not an absolute path"), ("GNUPGHOME", "gnupg", "not an absolute path")]
+        {
+            let e = credential_masks(&roots, Some(&home), &[], &[(var, value.into())]).unwrap_err();
+            assert!(e.contains(var) && e.contains(why) && e.contains("sandbox_hide_credentials"), "{e}");
+        }
+        std::os::unix::fs::symlink(d.join("nowhere"), d.join("dangling")).unwrap();
+        let e = credential_masks(&roots, Some(&home), &[], &[("AWS_CONFIG_FILE", s("dangling"))]).unwrap_err();
+        assert!(e.contains("dangling") && e.contains("can't be resolved"), "{e}");
+        let e = credential_masks(&[d.join("gnupg")], Some(&home), &[], &[("GNUPGHOME", s("gnupg"))]).unwrap_err();
+        assert!(e.contains("inside the credential store"), "{e}");
+        // Not one of the variables: ignored.
+        assert_eq!(credential_masks(&roots, Some(&home), &[], &[("PATH", s("xdg"))]).unwrap(), Masks::default());
+        for p in [&home, &ws, &d] {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+
+    // SPEC-0006 AC382 (review fix 11): a `.env` link in a loop no longer
+    // refuses every sandboxed command; nothing can be read through it, so it
+    // is skipped like a link that leads nowhere.
+    #[cfg(unix)]
+    #[test]
+    fn a_looping_env_link_is_skipped() {
+        let home = fake_home("loop");
+        let ws = temp_ws("loop");
+        std::os::unix::fs::symlink(".env.b", ws.join(".env.a")).unwrap();
+        std::os::unix::fs::symlink(".env.a", ws.join(".env.b")).unwrap();
+        std::os::unix::fs::symlink(".env", ws.join(".env")).unwrap();
+        let env: Vec<PathBuf> = [".env", ".env.a", ".env.b"].iter().map(|n| ws.join(n)).collect();
+        assert_eq!(credential_masks(std::slice::from_ref(&ws), Some(&home), &env, &[]).unwrap(), Masks::default());
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC383 (review fix 11): `.env` files inside a directory
+    // that looks like a git directory (a `HEAD` file and a `refs`
+    // directory), which the walk keeps read-only whole without looking for
+    // nested repositories in, are still found; a nested `.git` there is not
+    // listed again.
+    #[cfg(unix)]
+    #[test]
+    fn the_walk_finds_env_files_in_bare_looking_directories() {
+        let ws = temp_ws("walk-bare-env");
+        std::fs::create_dir_all(ws.join("proj/refs/heads")).unwrap();
+        std::fs::create_dir_all(ws.join("proj/sub/.git")).unwrap();
+        std::fs::write(ws.join("proj/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(ws.join("proj/.env"), "x").unwrap();
+        std::fs::write(ws.join("proj/sub/.env.local"), "x").unwrap();
+        let found = nested_git(&ws, NESTED_GIT_BUDGET).unwrap();
+        assert_eq!(found.read_only, [ws.join("proj")]);
+        assert!(found.work_trees.is_empty(), "{found:?}");
+        let mut env = found.env_files;
+        env.sort();
+        assert_eq!(env, [ws.join("proj/.env"), ws.join("proj/sub/.env.local")]);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// `script` run under bubblewrap with hiding on (`hide`), the fake
+    /// `home` and `moved` stores; `None` (skipped) without bubblewrap.
+    #[cfg(target_os = "linux")]
+    fn run_hiding(
+        script: &str,
+        ws: &Path,
+        home: &Path,
+        moved: &[(&str, std::ffi::OsString)],
+        hide: bool,
+    ) -> Option<String> {
+        let extras = Extras { scratch: None, home: Some(home), hide_credentials: hide, moved_stores: moved };
+        let (mut c, mut held, _) = match confined_with(script, ws, &[], false, None, extras) {
+            Ok(c) => c,
+            Err(e) if e.contains("bwrap") || e.contains("bubblewrap") || e.contains("namespace") => {
+                eprintln!("skipping: {e}");
+                return None;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let out = held.output(c.current_dir(ws).stdin(std::process::Stdio::null())).unwrap();
+        Some(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+
+    // SPEC-0006 AC380, AC385 with a real bubblewrap: stores that
+    // `XDG_CONFIG_HOME`, `KUBECONFIG`, the AWS variables, `DOCKER_CONFIG`
+    // and `GNUPGHOME` point to are hidden (their files can't be opened,
+    // their directories are empty); with hiding off they read as before.
+    // The stores are in a fake directory outside `/tmp` (bubblewrap's
+    // private `/tmp` would hide them anyway, proving nothing); the real home
+    // directory is never touched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moved_credential_stores_are_hidden_in_bubblewrap_when_available() {
+        let home = fake_home("bwrap-moved");
+        let ws = temp_ws("hide-moved");
+        let d = fake_home("bwrap-moved-stores");
+        std::fs::create_dir_all(d.join("xdg/gh")).unwrap();
+        std::fs::create_dir_all(d.join("gnupg")).unwrap();
+        std::fs::create_dir_all(d.join("docker")).unwrap();
+        std::fs::write(d.join("xdg/gh/hosts.yml"), "gh-secret\n").unwrap();
+        std::fs::write(d.join("gnupg/key"), "gpg-secret\n").unwrap();
+        std::fs::write(d.join("docker/config.json"), "docker-secret\n").unwrap();
+        std::fs::write(d.join("kube"), "kube-secret\n").unwrap();
+        std::fs::write(d.join("aws"), "aws-secret\n").unwrap();
+        let s = |p: &str| std::ffi::OsString::from(d.join(p));
+        let moved: Vec<(&str, std::ffi::OsString)> = vec![
+            ("XDG_CONFIG_HOME", s("xdg")),
+            ("GNUPGHOME", s("gnupg")),
+            ("DOCKER_CONFIG", s("docker")),
+            ("KUBECONFIG", format!("{}:{}", d.join("missing").display(), d.join("kube").display()).into()),
+            ("AWS_SHARED_CREDENTIALS_FILE", s("aws")),
+        ];
+        let dd = d.display();
+        let script = format!(
+            "for f in xdg/gh/hosts.yml gnupg/key; do echo \"$f=[$(cat {dd}/$f 2>&1)]\"; done; \
+             for f in docker/config.json kube aws; do echo \"$f=[$(cat {dd}/$f 2>/dev/null)]\"; done; \
+             ls -A {dd}/gnupg; true"
+        );
+        let Some(open) = run_hiding(&script, &ws, &home, &moved, false) else { return };
+        assert!(open.contains("kube=[kube-secret]") && open.contains("gnupg/key=[gpg-secret]"), "{open}");
+        let hidden = run_hiding(&script, &ws, &home, &moved, true).unwrap();
+        for f in ["docker/config.json", "kube", "aws"] {
+            assert!(hidden.contains(&format!("{f}=[]")), "{f}: {hidden}");
+        }
+        for f in ["xdg/gh/hosts.yml", "gnupg/key"] {
+            assert!(hidden.contains(&format!("{f}=[cat: ")) && hidden.contains("No such file"), "{f}: {hidden}");
+        }
+        assert!(!hidden.contains("secret"), "{hidden}");
+        assert!(!hidden.contains("\nkey\n"), "the GnuPG directory lists as empty: {hidden}");
+        assert_eq!(std::fs::read_to_string(d.join("kube")).unwrap(), "kube-secret\n");
+        for p in [&home, &ws, &d] {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+
+    // SPEC-0006 AC382, AC383 with a real bubblewrap: a `.env` link in a
+    // loop doesn't stop the command, and a `.env` inside a bare-looking
+    // directory reads as empty.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn loops_and_bare_looking_directories_under_bubblewrap_when_available() {
+        let home = fake_home("bwrap-loop");
+        let ws = temp_ws("hide-loop");
+        std::os::unix::fs::symlink(".env", ws.join(".env")).unwrap();
+        std::fs::create_dir_all(ws.join("proj/refs")).unwrap();
+        std::fs::write(ws.join("proj/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(ws.join("proj/.env"), "TOKEN=bare-secret\n").unwrap();
+        let script = "echo \"bare=[$(cat proj/.env)]\"; mv proj/.env proj/x 2>/dev/null && echo MOVED; echo RAN";
+        let Some(open) = run_hiding(script, &ws, &home, &[], false) else { return };
+        assert!(open.contains("bare=[TOKEN=bare-secret]") && open.contains("RAN"), "{open}");
+        let hidden = run_hiding(script, &ws, &home, &[], true).unwrap();
+        assert!(hidden.contains("bare=[]") && hidden.contains("RAN"), "{hidden}");
+        assert!(!hidden.contains("secret") && !hidden.contains("MOVED"), "{hidden}");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     // SPEC-0006 AC360-AC362, AC365 with a real bubblewrap: with hiding on,
@@ -4782,7 +5259,7 @@ mod tests {
             // Only where it is hidden: elsewhere it would remove the real file.
             let script =
                 if hide { format!("{script}; rm .env 2>/dev/null && echo REMOVED; true") } else { script.clone() };
-            let extras = Extras { scratch: None, home: Some(&home), hide_credentials: hide };
+            let extras = Extras { scratch: None, home: Some(&home), hide_credentials: hide, moved_stores: &[] };
             let (mut c, mut held, _) = match confined_with(&script, &ws, &[], false, None, extras) {
                 Ok(c) => c,
                 Err(e) => {
@@ -4821,10 +5298,10 @@ mod tests {
         let home = fake_home("closed");
         let ws = temp_ws("hide-closed");
         std::os::unix::fs::symlink(home.join("nowhere"), home.join(".ssh")).unwrap();
-        let extras = Extras { scratch: None, home: Some(&home), hide_credentials: true };
+        let extras = Extras { scratch: None, home: Some(&home), hide_credentials: true, moved_stores: &[] };
         let e = confined_with("touch ran", &ws, &[], false, None, extras).map(drop).unwrap_err();
         assert!(e.contains(".ssh") && e.contains("sandbox_hide_credentials"), "{e}");
-        let extras = Extras { scratch: None, home: None, hide_credentials: true };
+        let extras = Extras { scratch: None, home: None, hide_credentials: true, moved_stores: &[] };
         assert!(confined_with("touch ran", &ws, &[], false, None, extras).is_err());
         assert!(!ws.join("ran").exists());
         let _ = std::fs::remove_dir_all(&home);
