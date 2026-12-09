@@ -417,7 +417,10 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 }
             }
             Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
-                let fed = cx.fed || matches!(program(&args[0].0).as_str(), "xargs" | "parallel");
+                // A part of only assignments and redirections (`FOO=1 > out.txt`)
+                // has no command word (review fix 400).
+                let fed = cx.fed
+                    || args.first().is_some_and(|a| matches!(program(&a.0).as_str(), "xargs" | "parallel"));
                 let mut nested = Cx { fed, ..*cx };
                 // `env -C DIR`, `env --chdir=DIR` run the command there like
                 // a `cd` (review fix 391).
@@ -2253,5 +2256,23 @@ mod tests {
         assert_eq!(reach("$HOME/x", &format!("{any}/x"), Cx::default()), Reach::Outside);
         assert_eq!(reach("$HOMEDIR", &any, Cx::default()), Reach::Unknown);
         assert_eq!(reach("$TMP", &any, Cx::default()), Reach::Unknown);
+    }
+
+    // Review fix 400, SPEC-0006 AC193: a part of only assignments and
+    // redirections has no command word; judging it (even when an allow rule
+    // matches) doesn't panic, and the rest of the line is still judged.
+    #[test]
+    fn assignments_with_only_redirections_are_judged_without_panicking() {
+        use super::super::{OrderedRules, Rule};
+        use oxgraft_seams::{Action, ApprovalPolicy, Decision};
+        let cmds = ["FOO=1 > out.txt", "x=1 2>&1", "x= <<<", "FOO=bar <<< hi", "x=1 >/dev/null; ls"];
+        assert_not_rails(&cmds);
+        assert_rails(&["FOO=1 > out.txt; rm -r ~", "x=1 2>&1 && shred -u ~/.bashrc"]);
+        let act = |c: &str| Action { tool: "bash".into(), resource: c.into() };
+        let p = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in cmds {
+            assert_eq!(p.decide(&act(cmd)), Decision::Allow, "{cmd}");
+            assert!(p.needs_fresh_yes(&act(cmd)).is_none(), "{cmd}");
+        }
     }
 }

@@ -847,3 +847,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
 - **AC192** (GRAFT-0195) The signal rail behaves as every risk rail: an allow
   rule or an earlier "always" becomes a fresh ask, a deny still wins,
   `--yes` declines it and `--yes-risky` approves it.
+- **AC193** (review fix 400) A simple command of only assignments and
+  redirections (`FOO=1 > out.txt`, `x=1 2>&1`, `FOO=bar <<< hi`) has no
+  command word; judging it never fails, with or without an allow rule, and
+  the rest of the line is still judged (`FOO=1 > out.txt; rm -r ~` is a
+  rail).

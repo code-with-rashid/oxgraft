@@ -323,3 +323,12 @@ a tracked `cd` went back to an untracked place, so `pushd sub && popd && rm
 it runs, which is no rail for a single file. The words after a `sh -c`
 script now stand for its `$0`, `$1`… (and `"$@"`) when the script is walked
 (SPEC-0006 AC178). Test: `shell_script_arguments_are_its_positional_parameters`.
+
+## Review fix (iteration 400)
+
+A part of only assignments and redirections (`FOO=1 > out.txt`,
+`x=1 2>&1`, `FOO=bar <<< hi`) has no command word, and the walk indexed
+`args[0]` to see whether it was `xargs`: a panic on every such command,
+which ended the session when an allow rule matched. It now looks at the
+first word only when there is one (SPEC-0006 AC193). Test:
+`assignments_with_only_redirections_are_judged_without_panicking`.
