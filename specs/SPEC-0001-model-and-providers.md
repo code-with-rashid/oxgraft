@@ -486,3 +486,14 @@ provider-neutral conversation model and a small `Provider` trait.
   the block's provider id, and each request is given only its own (the
   history is not changed). A model that can't take images is skipped for a
   request that has them.
+- **AC119** (review fix 430, amends AC113) AC113 holds for the configured
+  model (the head of the chain): its own client error, context overflow or
+  other error AC110 doesn't name is returned as it is. A fallback model that
+  fails that way can't take the request: it rests 5 minutes with reason
+  `rejected` and the request moves on, so a fallback model never turns the
+  configured model's error into another one.
+- **AC120** (review fix 430, amends AC114) When no model can take the
+  request and one of them rests on a retryable error, the error is that of
+  the retryable one that wakes first, so the run is retried as it would be
+  without a chain. Otherwise it is the configured model's failure in this
+  call, else the latest one.

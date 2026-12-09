@@ -3206,6 +3206,22 @@ fn without_a_fallback_or_after_a_refusal_nothing_changes() {
     assert!(fallbacks(&events(&out)).is_empty());
 }
 
+// GRAFT-0200 review fix, SPEC-0001 AC119, AC120: a fallback model that
+// rejects the request doesn't end a run the configured model's retry saves.
+#[test]
+fn a_rejecting_fallback_still_lets_the_run_retry() {
+    let ws = Ws::new("fallback-rejected");
+    let a =
+        named_script(&ws, "a.json", json!([{"error": "rate_limit", "retry_after_ms": 50}, {"text": "a after a wait"}]));
+    let b = named_script(&ws, "b.json", json!([{"error": "bad_request"}]));
+    user_config(&ws, &format!("[provider]\nfallback = [{b:?}]\n"));
+    let out = ws.oxgraft(&["run", "--json", "--model", &a, "hi"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let ev = events(&out);
+    assert!(ev.iter().any(|e| matches!(e, Event::Retrying { .. })), "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, Event::Message { text, .. } if text == "a after a wait")));
+}
+
 // GRAFT-0200, SPEC-0001 AC110, AC111: over real HTTP, a refused key (401)
 // rests every model behind it: the second OpenAI model is never asked.
 #[test]

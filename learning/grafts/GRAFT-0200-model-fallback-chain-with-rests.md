@@ -150,3 +150,17 @@ OpenAI models on one refused key, one request served).
 ## Decision
 
 Pending.
+
+## Review fix (iteration 430)
+
+A broken fallback model turned a retryable error into a fatal one: with the
+configured model rate limited (Retry-After 2 s) and the fallback answering
+400 (smaller window, stripped thinking) or 401, the run failed, where without
+a chain it would have succeeded after one retry. Only the configured model's
+own non-fallback errors now end a request as they are (AC113); a fallback
+model failing that way rests 5 minutes (`rejected`) and the request moves on.
+When no model can take the request, a retryable rest (the one waking first)
+supplies the error and its retry hint (SPEC-0001 AC119, AC120). Tests:
+`a_fallback_that_rejects_the_request_keeps_the_retryable_error`,
+`a_rejected_tool_loop_goes_back_to_the_configured_model`,
+`a_rejecting_fallback_still_lets_the_run_retry`.

@@ -34,6 +34,11 @@ pub enum Cause {
     Quota,
     /// The key was refused (HTTP 401 or 403): every model behind it rests.
     Auth,
+    /// A fallback model (not the configured one) failed with an error that is
+    /// no reason to move, e.g. a client error: its window or limits are
+    /// smaller, or it can't take this history. It can't take the request, so
+    /// the request moves on (SPEC-0001 AC119). Never from [`Cause::of`].
+    Rejected,
 }
 
 impl Cause {
@@ -46,6 +51,7 @@ impl Cause {
             Cause::Unavailable => "unavailable",
             Cause::Quota => "quota",
             Cause::Auth => "auth",
+            Cause::Rejected => "rejected",
         }
     }
 
@@ -73,6 +79,8 @@ impl Cause {
             // Daily quotas reset at 00:00 UTC unless the server says otherwise.
             Cause::Quota => hint.unwrap_or(DAY_MS - now_ms % DAY_MS),
             Cause::Auth => 6 * 3_600_000,
+            // Such errors tend to repeat for the same conversation.
+            Cause::Rejected => 300_000,
         }
     }
 }
@@ -178,6 +186,8 @@ impl Chain {
     ) -> Result<Completion, ProviderError> {
         let images = has_images(request);
         let order = self.order(request);
+        // The configured model's failure in this call, and the latest one.
+        let mut head: Option<ProviderError> = None;
         let mut last: Option<ProviderError> = None;
         let mut at = 0;
         while at < order.len() {
@@ -203,7 +213,15 @@ impl Chain {
                 }
                 Err(e) => e,
             };
-            let Some(cause) = Cause::of(&err) else { return Err(err) };
+            let cause = match Cause::of(&err) {
+                Some(cause) => cause,
+                // The configured model's own answer: what the user gets without
+                // a chain (SPEC-0001 AC113).
+                None if i == 0 => return Err(err),
+                // A fallback model that can't take this request must not turn
+                // an error worth waiting for into a fatal one (SPEC-0001 AC119).
+                None => Cause::Rejected,
+            };
             let now = (self.clock)();
             let rest_ms = cause.rest_ms(&err, now);
             {
@@ -229,9 +247,12 @@ impl Chain {
                 }
                 None => at = order.len(),
             }
+            if i == 0 {
+                head = Some(err.clone());
+            }
             last = Some(err);
         }
-        Err(self.all_resting(last))
+        Err(self.all_resting(head, last))
     }
 
     /// The request as model `i` (not the first) gets it: its own model name,
@@ -267,17 +288,23 @@ impl Chain {
         }
     }
 
-    /// No model could take the request: the error of the one that wakes first
-    /// (or the latest one), with a retry hint for when it wakes, so the caller's
-    /// retry policy (SPEC-0001 AC5) decides whether to wait.
-    fn all_resting(&self, last: Option<ProviderError>) -> ProviderError {
+    /// No model could take the request (SPEC-0001 AC114, AC120). The error is
+    /// one worth waiting for if any model rests on one: that of the model
+    /// that wakes first, with a retry hint for when it wakes, so the caller's
+    /// retry policy (SPEC-0001 AC5) decides whether to wait. Otherwise the
+    /// configured model's failure in this call, or the latest one, or that of
+    /// the model that wakes first.
+    fn all_resting(&self, head: Option<ProviderError>, last: Option<ProviderError>) -> ProviderError {
         let now = (self.clock)();
         let rests = self.rests.lock().unwrap_or_else(|e| e.into_inner());
-        let soonest = rests.iter().flatten().filter(|r| r.until_ms > now).min_by_key(|r| r.until_ms);
-        let mut err = match (last, soonest) {
-            (Some(e), _) => e,
-            (None, Some(r)) => r.error.clone(),
-            (None, None) => {
+        let resting = || rests.iter().flatten().filter(|r| r.until_ms > now);
+        let retryable = resting().filter(|r| r.error.retryable()).min_by_key(|r| r.until_ms);
+        let soonest = retryable.or_else(|| resting().min_by_key(|r| r.until_ms));
+        let mut err = match (retryable, head.or(last), soonest) {
+            (Some(r), _, _) => r.error.clone(),
+            (None, Some(e), _) => e,
+            (None, None, Some(r)) => r.error.clone(),
+            (None, None, None) => {
                 ProviderError::new("oxgraft", ErrorKind::Config, "no model in the fallback chain can take this request")
             }
         };
@@ -288,7 +315,7 @@ impl Chain {
                 err.message,
                 wait.div_ceil(1000)
             );
-            if err.kind == ErrorKind::Transient {
+            if err.retryable() {
                 err.retry_after_ms = Some(wait);
             }
         }
@@ -655,6 +682,60 @@ mod tests {
         r.messages[0].content.push(Block::Image { media_type: "image/png".into(), data: "AAAA".into() });
         assert_eq!(text(&chain.complete(&r).unwrap()), "image/png:3");
         assert_eq!(log.lock().unwrap()[0].to, "c");
+    }
+
+    // GRAFT-0200 review fix, SPEC-0001 AC119, AC120: a fallback model that
+    // rejects the request (a client error, a refused key) never turns the
+    // configured model's error worth waiting for into a fatal one.
+    #[test]
+    fn a_fallback_that_rejects_the_request_keeps_the_retryable_error() {
+        for second in [serde_json::json!({"error": "bad_request"}), serde_json::json!({"error": "auth"})] {
+            let (chain, log, _) = chain(vec![
+                member("a", "ka", serde_json::json!([{"error": "rate_limit", "retry_after_ms": 2_000}])),
+                member("b", "kb", serde_json::json!([second.clone()])),
+            ]);
+            let e = chain.complete(&req()).unwrap_err();
+            assert_eq!(
+                (e.kind, e.status, e.retry_after_ms),
+                (ErrorKind::Transient, Some(429), Some(2_000)),
+                "{second}"
+            );
+            assert_eq!(log.lock().unwrap().len(), 1, "{second}");
+        }
+        // With a third model, the request moves on past the one that rejected it.
+        let (moved, log, _) = chain(vec![
+            member("a", "ka", serde_json::json!([{"error": "rate_limit"}])),
+            member("b", "kb", serde_json::json!([{"error": "context_overflow"}])),
+            member("c", "kc", serde_json::json!([{"text": "from c"}])),
+        ]);
+        assert_eq!(text(&moved.complete(&req()).unwrap()), "from c");
+        let log = log.lock().unwrap();
+        assert_eq!((log[1].from.as_str(), log[1].to.as_str(), log[1].reason), ("b", "c", "rejected"));
+        assert_eq!(log[1].rest_secs, 300);
+        // The configured model's own client error still ends the request (AC113).
+        let (own, _, _) = chain(vec![
+            member("a", "ka", serde_json::json!([{"error": "bad_request"}])),
+            member("b", "kb", serde_json::json!([{"text": "should not be asked"}])),
+        ]);
+        assert_eq!(own.complete(&req()).unwrap_err().kind, ErrorKind::BadRequest);
+    }
+
+    // GRAFT-0200 review fix, SPEC-0001 AC119: in a tool loop on a fallback
+    // model, that model's client error goes back to the configured model,
+    // whose answer is the one the user would get without a chain.
+    #[test]
+    fn a_rejected_tool_loop_goes_back_to_the_configured_model() {
+        let (chain, _, clock) = chain(vec![
+            member("a", "ka", serde_json::json!([{"error": "rate_limit"}, {"text": "a again"}])),
+            member("b", "kb", serde_json::json!([{"text": "b1"}, {"error": "bad_request"}])),
+        ]);
+        assert_eq!(text(&chain.complete(&req()).unwrap()), "b1");
+        clock.fetch_add(120_000, Ordering::Relaxed);
+        let mut tool_loop = req();
+        tool_loop
+            .messages
+            .push(Message { role: oxgraft_seams::Role::User, content: vec![Block::tool_result("t", "x", false)] });
+        assert_eq!(text(&chain.complete(&tool_loop).unwrap()), "a again");
     }
 
     // GRAFT-0200, SPEC-0001 AC113: after the user interrupted, no other model is asked.

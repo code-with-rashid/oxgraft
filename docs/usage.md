@@ -316,8 +316,8 @@ fallback = []                  # trial: models to try in order when the configur
                                # overloaded, failing (5xx), out of quota or its key is refused, e.g.
                                # ["bedrock/us.anthropic.claude-opus-4-6-v1", "openai/gpt-5"]; the failed model
                                # rests (rate limit 60 s or Retry-After, quota until 00:00 UTC, refused key 6 h
-                               # for every model on that key). Never after a refusal, a 400 or a context
-                               # overflow. Empty = fail as before. User config or trusted workspaces only
+                               # for every model on that key). Never after the configured model's refusal, 400 or
+                               # context overflow. Empty = fail as before. User config or trusted workspaces only
 
 [[hooks]]
 event = "post_tool"            # pre_tool | post_tool | session_start | session_end | user_prompt | stop

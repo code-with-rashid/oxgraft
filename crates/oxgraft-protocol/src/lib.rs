@@ -187,8 +187,9 @@ pub enum Event {
     /// A request failed on `from` with an error another model may not have,
     /// and goes to `to`, the next model of the `[provider] fallback` chain
     /// (GRAFT-0200). `reason` is `rate_limit`, `overloaded`, `server_error`,
-    /// `unavailable` (no HTTP status: network or a broken stream), `quota` or
-    /// `auth`; `from` is not asked again for `rest_secs` (with `auth`, nor is
+    /// `unavailable` (no HTTP status: network or a broken stream), `quota`,
+    /// `auth` or `rejected` (a fallback model refused this request, e.g. with a
+    /// client error); `from` is not asked again for `rest_secs` (with `auth`, nor is
     /// any model using the same key). `text_delta`s since the last
     /// `turn_started` belonged to the failed attempt and are superseded.
     ProviderFallback {
