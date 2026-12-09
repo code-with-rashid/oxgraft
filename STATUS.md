@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–691 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679 and 687–689 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–699 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679 and 687–689 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -114,7 +114,11 @@ dirs and nested repos' `.git` are read-only inside the sandbox (`npx husky init`
 in the sandbox fails); only AF_INET/AF_INET6/AF_NETLINK sockets; each sandboxed
 command walks the workspace first (refused above 200,000 entries or 64 nested
 repos). macOS Seatbelt `/dev/tty` and Mach-service exposure is unconfirmed and
-unfixed (ADR 0020 known gaps).
+unfixed (ADR 0020 known gaps). Follow-ups (692–699): as root the sandbox keeps
+CAP_CHOWN/DAC_OVERRIDE/FOWNER so docker-mounted checkouts stay writable; the
+nested-repo walk is cached with a 20 s budget (no entry caps); nested work trees
+can't be renamed inside the sandbox. Open gap: a repo config `[include]` of a
+workspace file lets a sandboxed command set `core.fsmonitor` (queued).
 Compaction (670–677): with `trace_compaction` the task appears once; a model-free
 trace that wouldn't shrink the history is not used; an overflow from the newest
 tool results is recovered by cutting results in the summary request only;
