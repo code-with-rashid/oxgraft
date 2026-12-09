@@ -218,13 +218,33 @@ impl Roots {
     /// its links are resolved; or a link met on the way (the file itself, a
     /// directory above it, or a link a link points to) sits in a directory
     /// inside a root, where the command could replace it with a directory or
-    /// file of its own. This is the rule `repo_paths` in `oxgraft-tools`'
-    /// sandbox applies to git config files.
+    /// file of its own; or the path goes up (`..`) from a directory inside a
+    /// root other than the root itself, which the command could replace
+    /// with a link to choose where `..` leads (AC141). This is the rule
+    /// `repo_paths` in `oxgraft-tools`' sandbox applies to git config files.
     fn reach(&self, path: &Path) -> bool {
         let lex = lexical(path);
         self.given.iter().chain(&self.real).any(|r| lex.starts_with(r))
             || self.holds(&resolve(path))
             || links_on_the_way(path).iter().any(|dir| self.holds(dir))
+            || self.up_from_inside(path)
+    }
+
+    /// Whether `path` takes a `..` right after a directory inside a root
+    /// that is not the root itself (SPEC-0005 AC141).
+    fn up_from_inside(&self, path: &Path) -> bool {
+        let mut at = std::path::PathBuf::new();
+        for c in path.components() {
+            if c == std::path::Component::ParentDir {
+                let dir = lexical(&at);
+                let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                if !self.given.contains(&dir) && !self.real.contains(&real) && self.holds(&dir) {
+                    return true;
+                }
+            }
+            at.push(c);
+        }
+        false
     }
 }
 
@@ -410,8 +430,9 @@ impl Pins {
             if strict {
                 out.warnings.push(format!(
                     "hook `{}` is not run in this session: Oxgraft can't tell which files it runs ({why}), so it \
-                     can't check that the agent didn't change them, and hooks run outside the sandbox. Name the \
-                     files with literal paths or `$OXGRAFT_WORKSPACE`",
+                     can't check that the agent didn't change them, and hooks run outside the sandbox. Strict \
+                     hooks run only what Oxgraft models completely: put the logic in a script file and call it as \
+                     `sh ./script.sh`, naming files with literal paths or `$OXGRAFT_WORKSPACE`",
                     hook.command
                 ));
                 out.refused.push((
@@ -1562,7 +1583,7 @@ mod tests {
     fn path_outside_drops_entries_a_sandboxed_command_can_replace() {
         let base = std::env::temp_dir().join(format!("oxgraft-path-outside-hooks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        for d in ["ws/real", "outside/bin", "outside/other"] {
+        for d in ["ws/real", "outside/bin", "outside/other", "outside/third"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
         let base = base.canonicalize().unwrap();
@@ -1582,9 +1603,16 @@ mod tests {
             base.join("through"),
             std::path::PathBuf::from("bin"),
             base.join("outside/other"),
+            // `..` after a workspace directory (SPEC-0005 AC141): `real`
+            // can be replaced by a link, which moves where `..` goes.
+            ws.join("real/../../outside/third"),
+            // `..` after the workspace itself: it can't be replaced.
+            ws.join("../outside/third"),
         ])
         .unwrap();
-        let kept = std::env::join_paths([base.join("outside/bin"), base.join("outside/other")]).unwrap();
+        let kept =
+            std::env::join_paths([base.join("outside/bin"), base.join("outside/other"), ws.join("../outside/third")])
+                .unwrap();
         assert_eq!(path_outside(&ws, &path), kept);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1803,6 +1831,104 @@ mod tests {
         let pins = Pins::take(&[Hook { command: outside.clone(), ..hook("") }], &ws, &[], true);
         assert!(pins.refused.is_empty());
         assert!(pins.unpinned_in(&base.join("out")).is_some_and(|(c, _)| c == outside));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // SPEC-0005 AC136-AC143 (review-regress6, iterations 760-763): strict
+    // mode runs only hooks whose every construct is modelled. The hooks
+    // people write (the set the last review verified) still run; the
+    // review's findings are refused, or pinned where the scan now models
+    // them, so a changed file is caught.
+    #[cfg(unix)]
+    #[test]
+    fn strict_mode_runs_common_hooks_and_refuses_what_it_does_not_model() {
+        let base = std::env::temp_dir().join(format!("oxgraft-hook-allowlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["ws/src", "ws/tests", "ws/sub", "outside/tools"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let base = base.canonicalize().unwrap();
+        let ws = base.join("ws");
+        for f in ["ws/hook.sh", "ws/x.sh", "ws/tsconfig.json", "ws/src/a.ts", "outside/tools/h.sh"] {
+            std::fs::write(base.join(f), "exit 0\n").unwrap();
+        }
+        let take = |commands: &[&str], strict: bool| {
+            let hooks: Vec<Hook> = commands.iter().map(|c| Hook { command: c.to_string(), ..hook("") }).collect();
+            Pins::take(&hooks, &ws, &[], strict)
+        };
+        let common = [
+            "npx lint-staged",
+            "npx --no -- commitlint --edit \"$1\"",
+            "pre-commit run --all-files",
+            "just lint",
+            "make lint",
+            "go vet ./...",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo fmt --all -- --check",
+            "npx eslint src/",
+            "python -m pytest tests/",
+            "uv run pytest tests/",
+            "uv run ruff check src/",
+            "bun test",
+            "deno fmt",
+            "deno task lint",
+            "npm run lint",
+            "npm test",
+            "pnpm lint",
+            "pnpm run test",
+            "yarn lint",
+            "yarn test",
+            "prettier --write .",
+            "jq -r '.tool_input.file_path // empty' \"$OXGRAFT_TOOL_INPUT_FILE\" | xargs npx prettier --write",
+            "tsc -p tsconfig.json",
+            "npx tsc --noEmit -p tsconfig.json",
+            "sh ./hook.sh",
+            "sh \"$OXGRAFT_WORKSPACE/hook.sh\"",
+            "cd \"$OXGRAFT_WORKSPACE\" && ./x.sh",
+            "set -euo pipefail; sh ./hook.sh",
+            "npx @biomejs/biome format --write src/a.ts",
+            "[ -f tsconfig.json ] && npx tsc -p tsconfig.json || true",
+        ];
+        let pins = take(&common, true);
+        assert!(pins.refused.is_empty(), "{:?}", pins.refused);
+        let not_modelled = [
+            "x='./x*'; $x",
+            ": ${x:=./x.sh}; sh $x",
+            "printf -v x ./x.sh; sh $x",
+            "alias x=./x.sh\nx",
+            "x='a[$(./x.sh)]'; echo $((x))",
+            "[[ -v 'a[$(./x.sh)]' ]]",
+            "echo ${x@P}",
+            "git -c alias.x='!./x.sh' x",
+            "npx prettier --plugin prettier-plugin-x --write .",
+            "uv run --with ruff ./x.sh",
+            "mytool cat ./x.sh",
+            "node .",
+            "f() { ./x.sh; }; cd sub; f",
+            "awk 'BEGIN { system(\"./x.sh\") }'",
+        ];
+        for command in not_modelled {
+            assert!(take(&[command], true).refused.iter().any(|(c, _)| c == command), "{command}");
+        }
+        // What the scan now models is pinned: a changed file is refused.
+        let pinned = [
+            "CMD=\"./x.sh --fix\"; $CMD",
+            "true <<EOF\n$(./x.sh)\nEOF\n",
+            ": ${y:-$(./x.sh)}",
+            "rg --pre ./x.sh foo",
+            "sh sub/../../outside/tools/h.sh",
+        ];
+        let pins = take(&pinned, true);
+        assert!(pins.refused.is_empty(), "{:?}", pins.refused);
+        let hook_of = |c: &str| Hook { command: c.to_string(), ..hook("") };
+        for command in pinned {
+            assert!(pins.check(&hook_of(command)).is_ok(), "{command}");
+        }
+        std::fs::write(ws.join("x.sh"), "echo changed\n").unwrap();
+        std::fs::write(base.join("outside/tools/h.sh"), "echo changed\n").unwrap();
+        for command in pinned {
+            assert!(pins.check(&hook_of(command)).is_err(), "{command}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

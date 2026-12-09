@@ -443,7 +443,9 @@ scripts) without letting a cloned repository run code unasked.
   (amended by AC127 and AC129);
   `python3 -m a.b` records `a/__init__.py`, `a/b.py`, `a/b/__init__.py` and
   `a/b/__main__.py` where it starts. `-c`, `-e` and similar inline code
-  record no file.
+  record no file. Strict mode (AC136): a hook is run only if every
+  construct in it is modelled. The list of modelled constructs is the one
+  in this criterion and in AC127-AC131, narrowed by AC136-AC145.
 - **AC121** (review fix, iteration 730) When a word that names a file a hook
   could run can't be read for sure (a command substitution, `$1`, a
   variable set by `read` or after `.`/`eval`, a glob, `~user`, a `cd` to an
@@ -456,7 +458,11 @@ scripts) without letting a cloned repository run code unasked.
   hooks, `verify_command`), so the pin is defence in depth, not the
   boundary. Variables Oxgraft sets per call (`OXGRAFT_TOOL`,
   `OXGRAFT_TOOL_INPUT`, the `_FILE` ones, …) never name a workspace file
-  and don't count.
+  and don't count. AC144 limits that.
+  Strict mode (AC136): a hook is run only if every construct in it is
+  modelled, so the reasons above are examples, not the whole list.
+  Every construct the scan does not model is reported through one choke
+  point. The list of modelled constructs is in AC136.
 - **AC122** (review fix, iteration 730, amends AC75/AC112/AC113) A program
   given by bare name is looked up on the `PATH` the hook gets (relative
   entries from where it runs); every place it could be found up to the
@@ -521,7 +527,15 @@ scripts) without letting a cloned repository run code unasked.
   gets the hook refused. The same rule decides which `PATH` entries a hook
   started outside the workspace keeps (a symlinked `node_modules/.bin` is
   removed) and which places a bare program is pinned in. It is the rule
-  the sandbox applies to git config files (SPEC-0006).
+  the sandbox applies to git config files (SPEC-0006). A `..` that steps
+  up out of a directory inside a root also counts (AC141).
+  Known gaps:
+  - a hard link to a file inside, made before the session, is not seen as
+    inside;
+  - a bind mount, or another mount over a path, is not seen.
+
+  Strict mode (AC136): a hook is run only if every construct in it is
+  modelled. The list of modelled constructs is in AC136.
 - **AC127** (iteration 742; amends AC120) A script piped into an
   interpreter from `cat` (`cat ./x.sh | sh`) is recorded whether or not it
   exists, so one absent at start is pinned as absent and refused once it
@@ -600,6 +614,11 @@ scripts) without letting a cloned repository run code unasked.
   the repository's own code runs unconfined there anyway). Not covered, as
   AC113 says: what a known program loads by itself (`prettier.config.js`,
   a `Makefile`, `build.rs`), and inline code (`python3 -c 'import x'`).
+  Strict mode (AC136): a hook is run only if every construct in it is
+  modelled. The list of modelled constructs is in AC136. After a runner,
+  only the first plain word after it and its options may be the data
+  program. A data program's options that run code it is given are read
+  (AC139).
 - **AC133** (iteration 745; amends GRAFT-0178's offer, SPEC-0006 AC130) The
   files hooks run that are not pinned (no writable place reached them when
   the configuration loaded), and paths given to programs the scan doesn't
@@ -648,3 +667,192 @@ scripts) without letting a cloned repository run code unasked.
   that is not a name, and a `tools` key given more than once. Only no
   `tools` key, an empty or null value, or a value of only comments still
   means every subagent tool (AC119, AC134).
+- **AC136** (review, iteration 760; amends AC120, AC121, AC126 and AC132)
+  Strict mode is an allowlist: a hook is run only if every construct in it
+  is modelled.
+  Every construct the scan does not model goes through one choke point.
+  Where hooks are strict, that choke point reports the hook as unreadable.
+  In a trusted workspace without a sandbox it adds nothing. AC121's
+  warnings still apply there.
+  The list of modelled constructs:
+  - simple commands, pipelines, lists (`;`, `&&`, `||`, `&`), `!`,
+    subshells and `{ … }` groups;
+  - `if`, `while`, `until`, `for` and `case`;
+  - single, double and `$'…'` quotes, and backslash escapes;
+  - redirections, here-documents and `<<<` strings;
+  - expansion of variables the scan follows, including the default,
+    alternative, length, substring, pattern and case forms of `${…}`;
+  - unquoted expansions split on the default `IFS` and globbed (not after
+    `set -f`);
+  - `$(…)`, backticks, `<(…)` and `>(…)`, whose commands are read;
+  - `~` and `~/…`;
+  - assignments, `export`, `readonly`, `local` and `unset`;
+  - `cd`, `pushd` and `popd` with a path;
+  - the wrappers of AC120 and AC131, and interpreters with the options
+    AC120 lists;
+  - `set` with the options that change no expansion (`-e`, `-u`, `-x`,
+    `-f`, `-o pipefail`, …);
+  - `shopt` with the options that change no expansion (`nullglob`,
+    `globstar`, `inherit_errexit`, …);
+  - arithmetic as AC140 allows;
+  - the programs AC132 calls known.
+
+  These are not modelled:
+  - `alias`, `shopt -s expand_aliases` and other `shopt`/`set -o` options;
+  - function definitions and `trap`, whose code is still read (AC128);
+  - brace expansion;
+  - arrays (`a=(…)`, `a[i]=…`);
+  - assigning `PS0`-`PS4`, `SHELLOPTS` or `BASHOPTS`;
+  - `NAME+=v`;
+  - `fc`, `compgen`, `complete`, `hash -p`, `enable -f` and `mapfile -C`;
+  - `(` directly after words;
+  - a word that expands to nothing where the program goes.
+
+  A variable expanded after `IFS` is set becomes unknown.
+
+  These still run in strict mode (regression test in `hooks.rs`):
+  - husky and lint-staged, `pre-commit run`, `just`, `make` and `go vet
+    ./...`;
+  - `cargo clippy`, `cargo fmt`, `npx eslint src/`, `npx @biomejs/biome
+    check .` and `prettier --write .`;
+  - `python -m pytest tests/`, `uv run`, `bun test`, `deno fmt` and `deno
+    task`;
+  - npm, pnpm and yarn scripts;
+  - `jq … | xargs npx prettier` and `tsc -p tsconfig.json`;
+  - `sh ./hook.sh`, `sh "$OXGRAFT_WORKSPACE/hook.sh"` and `cd
+    "$OXGRAFT_WORKSPACE" && ./x.sh`.
+
+  A hook that needs more stays runnable when its logic moves to a script
+  file called as `sh ./script.sh`.
+- **AC137** (review, iteration 760; amends AC120) Command substitutions
+  are read as commands in these places:
+  - inside `${…}`, in a default, alternative, pattern, offset or length;
+  - inside `$((…))` and `$[…]`;
+  - in an unquoted here-document's body.
+
+  A `${` closes at its matching `}`, not the first one.
+  A `$(` is not modelled when its body holds any of these:
+  - a comment;
+  - a here-document;
+  - `case`;
+  - a substitution nested inside quotes.
+- **AC138** (review, iteration 760; amends AC120)
+  - Assignments made by expansions (`${x=v}`, `${x:=v}`) are followed.
+  - `read`, `mapfile`/`readarray`, `getopts`, `printf -v`, `eval`,
+    `.`/`source` and `unset` make the variables they may set unknown.
+  - `declare`/`typeset` with options does the same.
+  - Names given to these builtins must be plain names, not subscripts.
+  - Assignments before a special builtin (`:`, `.`, `eval`, `exec`,
+    `export`, `readonly`, `set`, `shift`, `trap`, `unset`, …) make the
+    variable unknown afterwards, since dash keeps them and bash doesn't.
+  - Assignments before other commands, and through `env NAME=v`, reach the
+    command's child code (`sh -c`) and are undone after it.
+  - An `env` name that is not a valid variable name (`BASH_FUNC_x%%`) is
+    unreadable.
+  - An empty program or script word is unreadable. This covers `"$EMPTY"`
+    and a variable that splits to nothing. It never passes silently.
+- **AC139** (review, iteration 761; amends AC132) Options that make a
+  known data program run code it is given are read. A path value is
+  pinned as a file the hook runs. Any other value, or a directory, is not
+  modelled.
+  The options are:
+  - `rg --pre` and `--hostname-bin`;
+  - `ag --pager`;
+  - `sort --compress-program`;
+  - `zip -TT` and `--unzip-command`;
+  - `prettier --plugin` and `--config`;
+  - `eslint -c`, `--rulesdir`, `--plugin` and `-f`, except eslint's
+    built-in formatters;
+  - `rubocop -r`;
+  - `pylint --load-plugins`, `--rcfile` and `--init-hook`;
+  - `flake8 --config`;
+  - `mypy --config-file`;
+  - the config and plugin options of `markdownlint`, `cspell`, `dprint`,
+    `ktlint`, `vale`, `actionlint` and `buf`.
+
+  For `git`:
+  - a `-c` or `--config-env` key outside a list that runs nothing
+    (`color.*`, `user.name`, `log.*`, …) is not modelled;
+  - so are `--exec-path`, `--git-dir`, `config` other than a read,
+    `difftool`, `mergetool`, `bisect`, `submodule`, `filter-branch` and
+    `rebase -x`/`--exec`.
+
+  For awk and sed:
+  - an awk program holding `system`, `getline`, `@` or a `|` other than
+    `||` is not modelled;
+  - a sed script with an `e` command or `s///e` flag, or one the scan
+    can't parse, is not modelled unless `--sandbox` is given.
+
+  The runners are `npx`, `pnpx`, `bunx`, `npm exec`, `pnpm`, `yarn`, `uv
+  run`, `uvx`, `poetry`/`pdm`/`hatch`/`pipenv`/`rye`/`pixi`/`conda run`,
+  `pipx run`, `bundle exec` and `mise exec`. After a runner:
+  - only the first plain word after it and its known options may be the
+    data program;
+  - an option the runner is not known to take makes the program unknown;
+  - a scoped package (`@biomejs/biome`) and a version (`prettier@3`) are
+    reduced to the package's name.
+
+  An exported path-like value is given to every program the hook runs, so
+  it counts as a path given to a program the scan doesn't know (AC132).
+  AC130's variables are excepted, as are `PATH`, `CDPATH`, `PWD`, `OLDPWD`,
+  `HOME`, `IFS` and names ending in `DIR`.
+- **AC140** (review, iteration 761; amends AC120) Arithmetic is modelled
+  only on numbers, operators and variables that hold integers the scan
+  knows.
+  It applies to:
+  - `$((…))` and `((…))`;
+  - `let`;
+  - the offset and length of `${x:o:l}`;
+  - the operands of `[[ … -eq … ]]` and the like.
+
+  bash evaluates a name's text as an expression, and a subscript in that
+  text runs a command substitution. So arithmetic on anything else is not
+  modelled. Variables set by arithmetic (`i=0; ((i++))`) stay known
+  integers.
+
+  These are not modelled either, for the same reason:
+  - `[[ -v name ]]` and `test -v`;
+  - `${x@P}` and the other `@` operators;
+  - `declare -i` and `-n`;
+  - `printf -v`;
+  - `PS4`.
+- **AC141** (review, iteration 762; amends AC126) A path counts as inside
+  when, read as written, a `..` steps up from a directory that is inside a
+  root but is not the root itself. A command that can write there can
+  replace that directory with a link, and the `..` then lands anywhere.
+  So `sh sub/../../outside/tools/h.sh` run from the workspace is pinned,
+  and refused once `sub` is replaced.
+  `ws/../x` does not count: the root itself can't be replaced from inside.
+  `oxgraft-tools`' copy (`util::reaches`) follows the same rule, checked by
+  a shared test vector.
+- **AC142** (review, iteration 762; amends AC124) On Windows, a program
+  named by path (`./tools/lint`) or found on `PATH` also pins the same
+  name with `.exe`, `.com`, `.bat` and `.cmd` added. Git Bash runs one of
+  those for the bare name when it is absent. The rule is a pure function,
+  tested with the Windows flag on every platform.
+- **AC143** (review, iteration 762; amends AC120 and AC132) A directory
+  given to an interpreter as its script is not modelled:
+  - `python3 pkg/` runs `pkg/__main__.py`;
+  - `node dir` runs its `index.js`.
+
+  Formatters and linters run from scoped packages (`npx @biomejs/biome`)
+  are known by their package name.
+- **AC144** (review, iteration 763; amends AC121) Some variables Oxgraft
+  sets per call hold text the agent controls: `OXGRAFT_TOOL`,
+  `OXGRAFT_TOOL_INPUT`, `OXGRAFT_TOOL_OUTPUT`, `OXGRAFT_PROMPT` and
+  `OXGRAFT_FINAL_MESSAGE`. Not included are the `_FILE` paths and
+  `OXGRAFT_HOOK_EVENT`.
+  - Used as a file, a program or code, such a variable is unreadable.
+  - Given to a program the scan doesn't know, it is not modelled, since
+    the text could be an option or a path.
+  - Known data programs, and the arguments of an interpreter's script, may
+    take it.
+- **AC145** (review, iteration 763; amends AC120) Where shells disagree,
+  the stricter reading is used:
+  - `\r` is a character of the word, not a blank (as dash reads it);
+  - a `$'…'` holding an escaped quote is a lexer error;
+  - `NAME+=v` is not modelled: an append in bash, a command named
+    `NAME+=v` in dash;
+  - assignments before special builtins are handled as AC138 says;
+  - `~` after `NAME=` and after a `:` in an assignment expands, as bash
+    does.

@@ -119,7 +119,8 @@ fn normalize(path: &Path) -> PathBuf {
 /// `.` and `..` taken as text, lies in `root`; or it does once its links are
 /// resolved; or a link met on the way (the path itself, a directory above it,
 /// or a link a link points to) sits in a directory inside `root`, where the
-/// command could replace it. A copy of `Roots::reach` in `oxgraft-core`'s
+/// command could replace it; or it goes up (`..`) from a directory inside
+/// `root` other than `root` itself (AC141). A copy of `Roots::reach` in `oxgraft-core`'s
 /// hooks for one root (core and tools may not depend on each other); the two
 /// share a test vector and must stay identical.
 pub fn reaches(root: &Path, path: &Path) -> bool {
@@ -130,10 +131,23 @@ pub fn reaches(root: &Path, path: &Path) -> bool {
         [&given, &real].iter().any(|root| dir.starts_with(root) || r.starts_with(root))
     };
     let lex = lexical(path);
+    // A `..` right after a directory inside `root` (not `root` itself): the
+    // command could replace that directory with a link (SPEC-0005 AC141).
+    let mut at = PathBuf::new();
+    let mut up_from_inside = false;
+    for c in path.components() {
+        if c == Component::ParentDir {
+            let dir = lexical(&at);
+            let r = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            up_from_inside |= dir != given && r != real && holds(&dir);
+        }
+        at.push(c);
+    }
     lex.starts_with(&given)
         || lex.starts_with(&real)
         || holds(&resolve_existing(path))
         || links_on_the_way(path).iter().any(|dir| holds(dir))
+        || up_from_inside
 }
 
 /// `path` with `.` dropped and `..` taking off the name before it, as text.

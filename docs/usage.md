@@ -439,14 +439,63 @@ hooks to programs outside the workspace or use a sandboxed profile.
 When part of a command can't be read for sure (a `$(…)`, `$1`, a glob, a
 variable set by `read`, a script piped from `echo` or a here-document, a
 `<(…)`, `NODE_OPTIONS`), Oxgraft names the hook at start. If the workspace
-is untrusted or commands run in an OS sandbox, that hook is not run at all;
-write the path out, or use `$OXGRAFT_WORKSPACE`. There, a program Oxgraft
-doesn't know that is given a workspace file (`uv run ./x.py`, `npx ./x.js`)
-is not run either, since it may run that file: call the interpreter
-(`python3 ./x.py`) instead. Formatters and linters given `.`, a directory
-or a glob (`cargo fmt`, `prettier --write .`, `ruff check src/`) still run.
-In a trusted workspace without a sandbox all of these still run (those
-that can't be read, with the warning).
+is untrusted or commands run in an OS sandbox (strict mode), that hook is
+not run at all.
+
+Strict mode works from an allowlist: a hook runs only if Oxgraft models
+every construct in it. Anything else is refused, with a warning that names
+the hook, even when it looks harmless. Oxgraft models these constructs:
+
+- Plain commands, pipelines, `&&`/`||`/`;`, `if`/`while`/`for`/`case`, and
+  subshells.
+- Quotes and literal paths.
+- Variables Oxgraft can follow, including when they are word-split and
+  globbed unquoted. Changing `IFS` makes a variable unknown.
+- `cd`, wrappers (`timeout`, `env`, `nice`, `xargs` …), and interpreters
+  given a script file.
+- Known formatters, linters and runners (`npx`, `pnpm`, `uv run`, `bunx` …).
+  For a runner, only the first plain word after it and its options is
+  treated as the program.
+- `git` with read-only `-c` keys.
+- Arithmetic on numbers and numeric variables.
+
+These constructs are refused:
+
+- Aliases, functions, `trap`, `eval`, and brace expansion.
+- Arrays, and `read`, `mapfile`, `printf -v` or `declare` that set
+  something later used.
+- Assignments inside `${…}`.
+- Arithmetic or `[[ -v` on text.
+- Prompt expansion (`${x@P}`, `PS4`), `hash -p` and `enable -f`.
+- `shopt` and `set` options other than the common safe ones.
+- Options that make a program run code it is given (`rg --pre`,
+  `git -c core.pager=…`, `awk 'BEGIN{system(…)}'`, `sed 'e …'`,
+  `eslint --rulesdir`).
+- An agent-controlled `OXGRAFT_*` value handed to a program Oxgraft
+  doesn't know.
+- A directory given to an interpreter as its script.
+- `..` that climbs out of a writable directory (`sh sub/../../x.sh`).
+- A program that comes out empty.
+
+To keep a hook runnable in strict mode, put its logic in a script file and
+call it as `sh ./script.sh` (or `sh "$OXGRAFT_WORKSPACE/script.sh"`).
+Oxgraft pins the script's content, and the script can use any shell
+feature. Name files with literal paths or `$OXGRAFT_WORKSPACE`. A program
+Oxgraft doesn't know that is given a workspace file (`uv run ./x.py`,
+`npx ./x.js`) is not run either, since it may run that file, so call the
+interpreter (`python3 ./x.py`) instead. These hooks still run:
+
+- Formatters and linters given `.`, a directory or a glob (`cargo fmt`,
+  `prettier --write .`, `ruff check src/`, `npx @biomejs/biome check .`).
+- `just`, `make`, `pre-commit run`, `go vet ./...` and `tsc -p
+  tsconfig.json`.
+- Package scripts run through npm, pnpm, yarn, deno or bun.
+
+On Windows, a program named by path (`./tools/lint`) also has its `.exe`,
+`.com`, `.bat` and `.cmd` versions pinned.
+
+In a trusted workspace without a sandbox, all of these hooks still run.
+Those that can't be read run with the warning.
 
 The check and the shell opening the file are two steps, so a sandboxed
 background command racing the hook could still swap the file in between.

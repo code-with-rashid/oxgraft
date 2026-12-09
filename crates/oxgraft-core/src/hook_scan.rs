@@ -111,6 +111,9 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
         },
         depth: 0,
         traps: Vec::new(),
+        noglob: false,
+        ifs_set: false,
+        ints: Vec::new(),
     };
     s.run(command, Some(vec![env.start.to_path_buf()]));
     let mut out = s.out;
@@ -120,8 +123,14 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
         seen.push(f.clone());
         new
     });
-    out.unreadable.dedup();
-    out.strict_unreadable.dedup();
+    for list in [&mut out.unreadable, &mut out.strict_unreadable] {
+        let mut seen = Vec::new();
+        list.retain(|w| {
+            let new = !seen.contains(w);
+            seen.push(w.clone());
+            new
+        });
+    }
     let mut seen = Vec::new();
     out.args.retain(|a| {
         let new = !seen.contains(a);
@@ -136,7 +145,9 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
 #[derive(Debug, Clone, PartialEq)]
 enum Part {
     Lit(String),
-    Var(String),
+    /// `$NAME` or `${NAME}`; whether it was inside double quotes (an
+    /// unquoted one is split into words and globbed, AC136).
+    Var(String, bool),
     /// `~` or `~/…` at the start of a word: `$HOME`.
     Home,
     /// A command substitution: its text is a command too.
@@ -146,6 +157,16 @@ enum Part {
     Proc(String),
     /// `find -exec`'s `{}`: a file `find` finds (AC128).
     Found,
+    /// `${NAME…}` with an operator (`${x:-y}`, `${x#y}`): its value is not
+    /// followed.
+    Param(String, String),
+    /// `$#`, `$?`, `$$`, `$!`, `$1`, `$@`, …
+    Special(char),
+    /// A value Oxgraft sets per call (`$OXGRAFT_TOOL_INPUT`, …), by name.
+    Opaque(String),
+    /// A value that can't be read, which a command or a file the agent can
+    /// write may have chosen (a variable `read` or a substitution set).
+    Output(String),
     Unknown(String),
 }
 
@@ -159,6 +180,17 @@ struct Word {
     bracket: bool,
     /// `NAME=…` with an unquoted name: `parts` is the value.
     assign: Option<String>,
+    /// Commands run while the word expands that are not its value: inside
+    /// `${…}`, `$((…))` and unquoted here-documents (AC137).
+    inner: Vec<Part>,
+    /// Variables its expansion assigns (`${x:=…}`, AC138).
+    sets: Vec<String>,
+    /// Arithmetic its expansion evaluates (`$((…))`, `${x:N}`, AC140).
+    arith: Vec<String>,
+    /// Constructs in it the scan does not model (AC136).
+    unmodelled: Vec<String>,
+    /// Its unquoted `{`, `}`, `,` and `.`: brace expansion (AC136).
+    raw: String,
 }
 
 impl Word {
@@ -204,12 +236,27 @@ impl Word {
         }
         out
     }
+
+    /// Merge what expanding `other` does besides its value into `self`.
+    fn absorb(&mut self, other: Word) {
+        for p in other.parts {
+            if matches!(p, Part::Sub(_) | Part::Proc(_)) {
+                self.inner.push(p);
+            }
+        }
+        self.inner.extend(other.inner);
+        self.sets.extend(other.sets);
+        self.arith.extend(other.arith);
+        self.unmodelled.extend(other.unmodelled);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Word(Word),
     Op(&'static str),
+    /// `(( … ))`, with its text and what expanding it does.
+    Arith(String, Word),
 }
 
 const OPS: &[&str] = &[
@@ -219,8 +266,9 @@ const OPS: &[&str] = &[
 
 struct Lexed {
     toks: Vec<Tok>,
-    /// Here-document bodies, by the token index of their delimiter word.
-    bodies: HashMap<usize, String>,
+    /// Here-document bodies, by the token index of their delimiter word,
+    /// with what expanding an unquoted one does.
+    bodies: HashMap<usize, (String, Word)>,
     error: Option<String>,
 }
 
@@ -229,9 +277,13 @@ fn valid_name(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The index just past the `)` that closes the `$(` whose body starts at `i`.
-fn close_paren(chars: &[char], mut i: usize) -> Option<usize> {
+/// The index just past the `)` that closes the `$(` whose body starts at
+/// `i`. With `odd`, whether the body holds what this simple matching does
+/// not model (a comment, a here-document, `case`, a substitution inside
+/// double quotes), where the shell may end the substitution elsewhere.
+fn close_paren(chars: &[char], mut i: usize, odd: &mut bool) -> Option<usize> {
     let mut depth = 1;
+    let start = i;
     while i < chars.len() {
         match chars[i] {
             '\\' => i += 1,
@@ -246,9 +298,19 @@ fn close_paren(chars: &[char], mut i: usize) -> Option<usize> {
                 while i < chars.len() && chars[i] != '"' {
                     if chars[i] == '\\' {
                         i += 1;
+                    } else if chars[i] == '`' || (chars[i] == '$' && chars.get(i + 1) == Some(&'(')) {
+                        *odd = true;
                     }
                     i += 1;
                 }
+            }
+            '#' if i == start || chars[i - 1].is_whitespace() || ";&|(".contains(chars[i - 1]) => *odd = true,
+            '<' if chars.get(i + 1) == Some(&'<') => *odd = true,
+            'c' if chars[i..].starts_with(&['c', 'a', 's', 'e'])
+                && (i == start || !chars[i - 1].is_alphanumeric())
+                && chars.get(i + 4).is_none_or(|c| !c.is_alphanumeric() && *c != '_') =>
+            {
+                *odd = true
             }
             '(' => depth += 1,
             ')' => {
@@ -264,67 +326,234 @@ fn close_paren(chars: &[char], mut i: usize) -> Option<usize> {
     None
 }
 
+/// The index of the `}` that closes the `${` whose body starts at `i`,
+/// nested `${…}`, `$(…)`, backquotes and quotes skipped (AC137).
+fn close_brace(chars: &[char], mut i: usize) -> Option<usize> {
+    let mut depth = 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '\'' | '"' | '`' => {
+                let q = chars[i];
+                i += 1;
+                while i < chars.len() && chars[i] != q {
+                    if chars[i] == '\\' && q != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                let mut odd = false;
+                i = close_paren(chars, i + 2, &mut odd)?;
+                continue;
+            }
+            '$' if chars.get(i + 1) == Some(&'{') => {
+                depth += 1;
+                i += 1;
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// What expanding `text` runs, assigns and evaluates (the inside of
+/// `${…}`, `$((…))` or an unquoted here-document), into `w`. Quotes are not
+/// skipped: a substitution in single quotes is read too (in a here-document
+/// they don't quote), which reads more than runs, never less (AC137).
+fn scan_text(text: &str, w: &mut Word, error: &mut Option<String>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut scratch = Word::default();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '$' => dollar(&chars, &mut i, &mut scratch, true, error),
+            '`' => backtick(&chars, &mut i, &mut scratch, error, true),
+            '<' | '>' if chars.get(i + 1) == Some(&'(') => {
+                let mut odd = false;
+                match close_paren(&chars, i + 2, &mut odd) {
+                    Some(end) => {
+                        scratch.parts.push(Part::Proc(chars[i + 2..end - 1].iter().collect()));
+                        if odd {
+                            scratch.unmodelled.push(ODD_SUB.into());
+                        }
+                        i = end;
+                    }
+                    None => i += 1,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    w.absorb(scratch);
+}
+
+const ODD_SUB: &str = "a substitution holding a comment, a here-document, `case` or a nested substitution in quotes, \
+                       whose end the shell may find elsewhere";
+
+/// `${inner}` into `w` (AC137, AC138, AC140): a plain `${NAME}` is a
+/// variable; the operators the scan models keep their word's substitutions
+/// and assignments; any other form is not modelled.
+fn param(inner: &str, w: &mut Word, quoted: bool, error: &mut Option<String>) {
+    let unknown = format!("the expansion `${{{inner}}}`");
+    let (len, body) = match inner.strip_prefix('#') {
+        Some(rest) if !rest.is_empty() => (true, rest),
+        _ => (false, inner),
+    };
+    let name_len = if body.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        body.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(body.len())
+    } else if body.starts_with(|c: char| c.is_ascii_digit()) {
+        body.find(|c: char| !c.is_ascii_digit()).unwrap_or(body.len())
+    } else if body.starts_with(|c: char| "@*#?$!-".contains(c)) {
+        1
+    } else {
+        0
+    };
+    let (name, rest) = body.split_at(name_len);
+    if name.is_empty() {
+        w.unmodelled.push(format!("{unknown}, a form Oxgraft does not model"));
+        w.parts.push(Part::Unknown(unknown));
+        return;
+    }
+    if len {
+        if !rest.is_empty() {
+            w.unmodelled.push(format!("{unknown}, a form Oxgraft does not model"));
+        }
+        w.parts.push(Part::Param(name.into(), unknown));
+        return;
+    }
+    if rest.is_empty() {
+        w.parts.push(if valid_name(name) {
+            Part::Var(name.into(), quoted)
+        } else {
+            Part::Special(name.chars().next().unwrap_or('?'))
+        });
+        return;
+    }
+    let ops =
+        [":-", ":=", ":?", ":+", "-", "=", "?", "+", "##", "#", "%%", "%", "//", "/#", "/%", "/", "^^", "^", ",,", ","];
+    if let Some(op) = ops.iter().find(|op| rest.starts_with(**op)) {
+        let word = &rest[op.len()..];
+        if op.ends_with('=') {
+            if valid_name(name) {
+                w.sets.push(name.into());
+            } else {
+                w.unmodelled.push(format!("{unknown}, which assigns a special parameter"));
+            }
+        }
+        scan_text(word, w, error);
+    } else if let Some(op) = rest.strip_prefix('@') {
+        if !matches!(op, "Q" | "E" | "A" | "a" | "K" | "k" | "U" | "u" | "L") {
+            w.unmodelled.push(format!("{unknown}: `@{op}` may run code the value holds (`@P` expands a prompt)"));
+        }
+    } else if let Some(range) = rest.strip_prefix(':') {
+        // `${x:offset:length}`: both are arithmetic.
+        for part in range.splitn(2, ':') {
+            w.arith.push(part.to_string());
+            scan_text(part, w, error);
+        }
+    } else {
+        // `${a[…]}` (an arithmetic subscript), and anything else.
+        scan_text(rest, w, error);
+        w.unmodelled.push(format!("{unknown}, a form Oxgraft does not model"));
+    }
+    w.parts.push(Part::Param(name.into(), unknown));
+}
+
 /// Read a `$…` at `chars[*i]` into `w`; `quoted` inside double quotes.
 fn dollar(chars: &[char], i: &mut usize, w: &mut Word, quoted: bool, error: &mut Option<String>) {
     let next = chars.get(*i + 1).copied();
     match next {
         Some('{') => {
-            let end = chars[*i + 2..].iter().position(|&c| c == '}').map(|p| *i + 2 + p);
-            let Some(end) = end else {
+            let Some(end) = close_brace(chars, *i + 2) else {
                 *error = Some("an unclosed `${`".into());
                 *i = chars.len();
                 return;
             };
             let inner: String = chars[*i + 2..end].iter().collect();
-            w.parts.push(if valid_name(&inner) {
-                Part::Var(inner)
-            } else {
-                Part::Unknown(format!("the expansion `${{{inner}}}`"))
-            });
+            param(&inner, w, quoted, error);
             *i = end + 1;
         }
-        Some('(') if chars.get(*i + 2) == Some(&'(') => {
-            let end = close_paren(chars, *i + 2).unwrap_or(chars.len());
-            w.parts.push(Part::Unknown("an arithmetic expansion".into()));
-            *i = end;
-        }
-        Some('(') => match close_paren(chars, *i + 2) {
-            Some(end) => {
-                w.parts.push(Part::Sub(chars[*i + 2..end - 1].iter().collect()));
-                *i = end;
-            }
-            None => {
+        Some('(') => {
+            let mut odd = false;
+            let Some(end) = close_paren(chars, *i + 2, &mut odd) else {
                 *error = Some("an unclosed `$(`".into());
                 *i = chars.len();
+                return;
+            };
+            if chars.get(*i + 2) == Some(&'(') && end >= *i + 5 && chars[end - 2] == ')' {
+                // `$((…))`: arithmetic; its text may hold substitutions (AC137, AC140).
+                let text: String = chars[*i + 3..end - 2].iter().collect();
+                scan_text(&text, w, error);
+                w.arith.push(text);
+                w.parts.push(Part::Unknown("an arithmetic expansion".into()));
+            } else {
+                w.parts.push(Part::Sub(chars[*i + 2..end - 1].iter().collect()));
+                if odd {
+                    w.unmodelled.push(ODD_SUB.into());
+                }
             }
-        },
+            *i = end;
+        }
+        Some('[') => {
+            // bash's old `$[…]` arithmetic (dash reads `$` and a glob).
+            let end = chars[*i + 2..].iter().position(|&c| c == ']').map_or(chars.len(), |p| *i + 2 + p);
+            let text: String = chars[(*i + 2).min(end)..end].iter().collect();
+            scan_text(&text, w, error);
+            w.arith.push(text);
+            w.unmodelled.push("`$[…]`, which bash reads as arithmetic and dash as text".into());
+            w.parts.push(Part::Unknown("an arithmetic expansion".into()));
+            *i = (end + 1).min(chars.len());
+        }
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {
             let mut j = *i + 1;
             while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
                 j += 1;
             }
-            w.parts.push(Part::Var(chars[*i + 1..j].iter().collect()));
+            w.parts.push(Part::Var(chars[*i + 1..j].iter().collect(), quoted));
             *i = j;
         }
         Some(c) if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
-            w.parts.push(Part::Unknown(format!("`${c}`")));
+            w.parts.push(Part::Special(c));
             *i += 2;
         }
         Some('\'') if !quoted => {
-            let end = chars[*i + 2..].iter().position(|&c| c == '\'').map(|p| *i + 2 + p);
-            let Some(end) = end else {
+            // bash's `$'…'`; dash reads `$` and a quoted string. They split
+            // words alike unless an escaped quote is inside.
+            let mut j = *i + 2;
+            let mut escaped_quote = false;
+            while j < chars.len() && chars[j] != '\'' {
+                if chars[j] == '\\' {
+                    escaped_quote |= chars.get(j + 1) == Some(&'\'');
+                    j += 1;
+                }
+                j += 1;
+            }
+            if j >= chars.len() {
                 *error = Some("an unclosed `$'`".into());
                 *i = chars.len();
                 return;
-            };
-            let inner: String = chars[*i + 2..end].iter().collect();
+            }
+            if escaped_quote {
+                *error = Some("a `$'…'` string with an escaped quote, which shells split differently".into());
+            }
+            let inner: String = chars[*i + 2..j].iter().collect();
             w.quoted = true;
             if inner.contains('\\') {
                 w.parts.push(Part::Unknown("a `$'…'` string with escapes".into()));
             } else {
                 w.parts.push(Part::Lit(inner));
             }
-            *i = end + 1;
+            *i = j + 1;
         }
         Some('"') if !quoted => *i += 1,
         _ => {
@@ -334,12 +563,20 @@ fn dollar(chars: &[char], i: &mut usize, w: &mut Word, quoted: bool, error: &mut
     }
 }
 
-fn backtick(chars: &[char], i: &mut usize, w: &mut Word, error: &mut Option<String>) {
+/// A backquoted substitution; `quoted` inside double quotes, where `\"`
+/// is an escape too.
+fn backtick(chars: &[char], i: &mut usize, w: &mut Word, error: &mut Option<String>, quoted: bool) {
     let mut j = *i + 1;
     let mut inner = String::new();
     while j < chars.len() && chars[j] != '`' {
         if chars[j] == '\\' && j + 1 < chars.len() {
-            j += 1;
+            let e = chars[j + 1];
+            if "$`\\".contains(e) || (quoted && e == '"') {
+                j += 1;
+            } else if e == '\n' {
+                j += 2;
+                continue;
+            }
         }
         inner.push(chars[j]);
         j += 1;
@@ -347,8 +584,19 @@ fn backtick(chars: &[char], i: &mut usize, w: &mut Word, error: &mut Option<Stri
     if j >= chars.len() {
         *error = Some("an unclosed backquote".into());
     }
+    if inner.contains(['`', '#']) || inner.contains("<<") || inner.contains("case") {
+        w.unmodelled.push(ODD_SUB.into());
+    }
     w.parts.push(Part::Sub(inner));
     *i = j + 1;
+}
+
+/// Whether the unquoted text of a word holds a brace expansion
+/// (`{a,b}`, `{1..3}`), which bash (also as `sh` on macOS) performs.
+fn braces(raw: &str) -> bool {
+    let Some(open) = raw.find('{') else { return false };
+    let Some(close) = raw.rfind('}') else { return false };
+    close > open && (raw[open..close].contains(',') || raw[open..close].contains(".."))
 }
 
 fn lex(src: &str) -> Lexed {
@@ -357,17 +605,22 @@ fn lex(src: &str) -> Lexed {
     let mut bodies = HashMap::new();
     let mut error = None;
     let mut cur: Option<Word> = None;
-    // Here-documents waiting for the end of the line: (delimiter token, delimiter, strip tabs).
-    let mut heredocs: Vec<(usize, String, bool)> = Vec::new();
+    // Here-documents waiting for the end of the line: (delimiter token, delimiter, strip tabs, quoted).
+    let mut heredocs: Vec<(usize, String, bool, bool)> = Vec::new();
     let mut want_delim: Option<bool> = None;
     let mut i = 0;
     let end_word = |cur: &mut Option<Word>,
                     toks: &mut Vec<Tok>,
                     want: &mut Option<bool>,
-                    heredocs: &mut Vec<(usize, String, bool)>| {
-        if let Some(w) = cur.take() {
+                    heredocs: &mut Vec<(usize, String, bool, bool)>| {
+        if let Some(mut w) = cur.take() {
             if let Some(strip) = want.take() {
-                heredocs.push((toks.len(), w.literal(), strip));
+                heredocs.push((toks.len(), w.literal(), strip, w.quoted));
+            } else if braces(&w.raw) {
+                w.unmodelled.push(format!(
+                    "the brace expansion in `{}`, which bash performs (also as `sh` on macOS) and dash does not",
+                    w.literal()
+                ));
             }
             toks.push(Tok::Word(w));
         }
@@ -375,7 +628,8 @@ fn lex(src: &str) -> Lexed {
     while i < chars.len() {
         let c = chars[i];
         match c {
-            ' ' | '\t' | '\r' => {
+            // `\r` is a character of the word to `sh`, not a blank.
+            ' ' | '\t' => {
                 end_word(&mut cur, &mut toks, &mut want_delim, &mut heredocs);
                 i += 1;
             }
@@ -383,7 +637,7 @@ fn lex(src: &str) -> Lexed {
                 end_word(&mut cur, &mut toks, &mut want_delim, &mut heredocs);
                 toks.push(Tok::Op(";"));
                 i += 1;
-                for (at, delim, strip) in heredocs.drain(..) {
+                for (at, delim, strip, quoted) in heredocs.drain(..) {
                     let mut body = String::new();
                     loop {
                         if i >= chars.len() {
@@ -399,7 +653,12 @@ fn lex(src: &str) -> Lexed {
                         body.push_str(check);
                         body.push('\n');
                     }
-                    bodies.insert(at, body);
+                    // An unquoted delimiter: the body is expanded (AC137).
+                    let mut effects = Word::default();
+                    if !quoted {
+                        scan_text(&body, &mut effects, &mut error);
+                    }
+                    bodies.insert(at, (body, effects));
                 }
             }
             '#' if cur.is_none() => {
@@ -445,7 +704,7 @@ fn lex(src: &str) -> Lexed {
                             }
                         },
                         '$' => dollar(&chars, &mut i, w, true, &mut error),
-                        '`' => backtick(&chars, &mut i, w, &mut error),
+                        '`' => backtick(&chars, &mut i, w, &mut error, true),
                         _ => {
                             w.lit(d);
                             i += 1;
@@ -471,12 +730,18 @@ fn lex(src: &str) -> Lexed {
             }
             '`' => {
                 let w = cur.get_or_insert_with(Word::default);
-                backtick(&chars, &mut i, w, &mut error);
+                backtick(&chars, &mut i, w, &mut error, false);
             }
-            '~' if cur.is_none() => {
+            '~' if cur.as_ref().is_none_or(|w| {
+                // After `NAME=` or a `:` in an assignment's value, too.
+                w.assign.is_some()
+                    && (w.parts.is_empty() || matches!(w.parts.last(), Some(Part::Lit(s)) if s.ends_with(':')))
+            }) =>
+            {
+                let assign = cur.is_some();
                 let w = cur.get_or_insert_with(Word::default);
                 let next = chars.get(i + 1).copied();
-                if next.is_none_or(|n| n == '/' || n.is_whitespace() || ";&|<>()".contains(n)) {
+                if next.is_none_or(|n| n == '/' || n.is_whitespace() || ";&|<>()".contains(n) || (assign && n == ':')) {
                     w.parts.push(Part::Home);
                 } else {
                     w.parts.push(Part::Unknown("a `~user` path".into()));
@@ -489,12 +754,34 @@ fn lex(src: &str) -> Lexed {
             }
             '<' | '>' if chars.get(i + 1) == Some(&'(') => {
                 // A process substitution: a word of its own (AC129).
-                let Some(end) = close_paren(&chars, i + 2) else {
+                let mut odd = false;
+                let Some(end) = close_paren(&chars, i + 2, &mut odd) else {
                     error = Some("an unclosed process substitution".into());
                     break;
                 };
-                cur.get_or_insert_with(Word::default).parts.push(Part::Proc(chars[i + 2..end - 1].iter().collect()));
+                let w = cur.get_or_insert_with(Word::default);
+                w.parts.push(Part::Proc(chars[i + 2..end - 1].iter().collect()));
+                if odd {
+                    w.unmodelled.push(ODD_SUB.into());
+                }
                 i = end;
+            }
+            '(' if cur.is_none() && chars.get(i + 1) == Some(&'(') => {
+                // `(( … ))`: an arithmetic command (AC140); else two subshells.
+                let mut odd = false;
+                match close_paren(&chars, i + 1, &mut odd) {
+                    Some(end) if end >= i + 4 && chars[end - 2] == ')' => {
+                        let text: String = chars[i + 2..end - 2].iter().collect();
+                        let mut effects = Word::default();
+                        scan_text(&text, &mut effects, &mut error);
+                        toks.push(Tok::Arith(text, effects));
+                        i = end;
+                    }
+                    _ => {
+                        toks.push(Tok::Op("("));
+                        i += 1;
+                    }
+                }
             }
             ';' | '&' | '|' | '<' | '>' | '(' | ')' => {
                 let fd = (c == '<' || c == '>')
@@ -526,13 +813,32 @@ fn lex(src: &str) -> Lexed {
             '=' => {
                 let w = cur.get_or_insert_with(Word::default);
                 let name = match w.parts.as_slice() {
-                    [Part::Lit(name)] if !w.quoted && w.assign.is_none() && valid_name(name) => Some(name.clone()),
+                    [Part::Lit(name)] if !w.quoted && w.assign.is_none() => {
+                        if valid_name(name) {
+                            Some((name.clone(), false))
+                        } else {
+                            name.strip_suffix('+').filter(|n| valid_name(n)).map(|n| (n.to_string(), true))
+                        }
+                    }
                     _ => None,
                 };
-                if let Some(name) = name {
+                if let Some((name, append)) = name {
+                    // `NAME+=value` is `NAME=${NAME}value` to bash; dash runs
+                    // it as a program (a path, with its `/`).
+                    if append {
+                        w.unmodelled
+                            .push(format!("`{name}+=…`, which bash reads as appending and dash as a command to run"));
+                    }
+                    w.parts = if append { vec![Part::Var(name.clone(), true)] } else { Vec::new() };
                     w.assign = Some(name);
-                    w.parts.clear();
                 } else {
+                    if !w.quoted
+                        && w.assign.is_none()
+                        && matches!(w.parts.as_slice(), [Part::Lit(s)] if s.contains('[') && s.ends_with(']') || s.ends_with("]+"))
+                    {
+                        // `a[i]=v`: an array element, its subscript arithmetic.
+                        w.unmodelled.push(format!("the array assignment `{}=…`", w.literal()));
+                    }
                     w.lit('=');
                 }
                 i += 1;
@@ -549,14 +855,18 @@ fn lex(src: &str) -> Lexed {
                 i += 1;
             }
             _ => {
-                cur.get_or_insert_with(Word::default).lit(c);
+                let w = cur.get_or_insert_with(Word::default);
+                if "{},.".contains(c) {
+                    w.raw.push(c);
+                }
+                w.lit(c);
                 i += 1;
             }
         }
     }
     end_word(&mut cur, &mut toks, &mut want_delim, &mut heredocs);
-    for (at, _, _) in heredocs {
-        bodies.insert(at, String::new());
+    for (at, _, _, _) in heredocs {
+        bodies.insert(at, (String::new(), Word::default()));
     }
     Lexed { toks, bodies, error }
 }
@@ -586,6 +896,8 @@ enum Stdin {
 struct Cmd {
     words: Vec<Word>,
     stdin: Option<Stdin>,
+    /// In a pipeline or the background: run in a subshell.
+    apart: bool,
 }
 
 /// The `PATH` a command is looked up on.
@@ -738,6 +1050,9 @@ struct State {
     vars: HashMap<String, Option<String>>,
     tainted: bool,
     path: Search,
+    noglob: bool,
+    ifs_set: bool,
+    ints: Vec<String>,
 }
 
 struct Scanner<'a> {
@@ -751,6 +1066,12 @@ struct Scanner<'a> {
     depth: usize,
     /// `trap` code set and not read yet, with where it was set (AC128).
     traps: Vec<(String, Cwds)>,
+    /// `set -f`: words are not globbed.
+    noglob: bool,
+    /// `IFS` was assigned: unquoted expansions split in ways not followed (AC136).
+    ifs_set: bool,
+    /// Variables arithmetic assigned: they hold a number (AC140).
+    ints: Vec<String>,
 }
 
 /// Reserved words that may come before a command (`then ./x`).
@@ -807,6 +1128,7 @@ const BUILTINS: &[&str] = &[
     "readarray",
     "caller",
     "compgen",
+    "fc",
     "complete",
     "eval",
     "source",
@@ -817,8 +1139,7 @@ const BUILTINS: &[&str] = &[
 ];
 
 /// Commands after which any variable may hold something the scan can't know.
-const TAINTS: &[&str] =
-    &["read", "mapfile", "readarray", "getopts", "eval", "source", ".", "set", "unset", "shift", "let"];
+const TAINTS: &[&str] = &["read", "mapfile", "readarray", "getopts", "eval", "source", ".", "unset"];
 
 /// A wrapper program: the options that take a value, those that take none,
 /// and how many plain words it takes before the command. An option not
@@ -1271,6 +1592,346 @@ const DATA: &[&str] = &[
     "vale",
 ];
 
+/// Options of data programs whose value is code they run or load, or a
+/// configuration that can name some (AC139).
+const DATA_CODE: &[(&str, &[&str])] = &[
+    ("rg", &["--pre", "--hostname-bin"]),
+    ("ag", &["--pager"]),
+    ("sort", &["--compress-program"]),
+    ("zip", &["-TT", "--unzip-command"]),
+    ("prettier", &["--plugin", "--config", "--plugin-search-dir"]),
+    ("eslint", &["-c", "--config", "--rulesdir", "--plugin", "--resolve-plugins-relative-to", "-f", "--format"]),
+    ("rubocop", &["-r", "--require", "-c", "--config"]),
+    ("pylint", &["--load-plugins", "--rcfile", "--init-hook"]),
+    ("flake8", &["--config", "--append-config"]),
+    ("mypy", &["--config-file"]),
+    ("markdownlint", &["-r", "--rules", "-c", "--config"]),
+    ("markdownlint-cli2", &["--config"]),
+    ("cspell", &["-c", "--config"]),
+    ("dprint", &["-c", "--config", "--plugins"]),
+    ("ktlint", &["-R", "--ruleset", "--reporter"]),
+    ("vale", &["--config"]),
+    ("actionlint", &["-shellcheck", "-pyflakes", "-config-file"]),
+    ("buf", &["--template"]),
+];
+
+/// eslint's own formatters: no code from the workspace.
+const ESLINT_FORMATS: &[&str] =
+    &["stylish", "json", "json-with-metadata", "compact", "unix", "tap", "junit", "checkstyle", "html", "visualstudio"];
+
+/// `git -c` keys that change only output or identity (AC139); `*` ends a prefix.
+const SAFE_GIT_KEYS: &[&str] = &[
+    "color.*",
+    "user.name",
+    "user.email",
+    "advice.*",
+    "init.defaultbranch",
+    "safe.directory",
+    "log.*",
+    "status.*",
+    "commit.gpgsign",
+    "tag.gpgsign",
+    "push.default",
+    "pull.rebase",
+    "fetch.prune",
+    "diff.noprefix",
+    "diff.renames",
+    "column.ui",
+    "i18n.*",
+];
+
+/// A program that runs another (`npx`, `uv run`): the first plain word
+/// after its subcommand and options is that program (AC139).
+struct Runner {
+    names: &'static [&'static str],
+    /// Subcommands after which the program comes; empty: right away.
+    subs: &'static [&'static str],
+    /// A program may also come without a subcommand (`pnpm eslint`).
+    direct: bool,
+    value: &'static [&'static str],
+    flags: &'static [&'static str],
+    /// Options whose value is shell code.
+    code: &'static [&'static str],
+}
+
+const R: Runner = Runner { names: NO, subs: NO, direct: false, value: NO, flags: NO, code: NO };
+
+const RUNNERS: &[Runner] = &[
+    Runner {
+        names: &["npx", "pnpx", "bunx"],
+        direct: true,
+        value: &["-p", "--package", "-w", "--workspace"],
+        flags: &["-y", "--yes", "--no", "-q", "--quiet", "--no-install", "--ignore-existing", "--prefer-offline"],
+        code: &["-c", "--call"],
+        ..R
+    },
+    Runner {
+        names: &["npm"],
+        subs: &["exec", "x"],
+        value: &["-p", "--package", "-w", "--workspace"],
+        flags: &["-y", "--yes", "--no", "-q", "--quiet", "--ws", "--workspaces"],
+        code: &["-c", "--call"],
+        ..R
+    },
+    Runner {
+        names: &["pnpm"],
+        subs: &["exec", "dlx"],
+        direct: true,
+        value: &["--filter", "-F"],
+        flags: &["-r", "--recursive", "--silent", "-s", "--parallel"],
+        code: &["-c", "--shell-mode"],
+    },
+    Runner { names: &["yarn"], subs: &["exec", "dlx", "run"], direct: true, value: &["-p", "--package"], ..R },
+    Runner {
+        names: &["uv"],
+        subs: &["run"],
+        value: &[
+            "--with",
+            "--with-editable",
+            "--with-requirements",
+            "--python",
+            "-p",
+            "--project",
+            "--directory",
+            "--package",
+            "--extra",
+            "--group",
+            "--only-group",
+            "--env-file",
+            "--index",
+            "--default-index",
+            "--index-url",
+            "--extra-index-url",
+            "--find-links",
+            "-f",
+            "--from",
+        ],
+        flags: &[
+            "--frozen",
+            "--locked",
+            "--no-sync",
+            "--offline",
+            "-q",
+            "--quiet",
+            "-v",
+            "--verbose",
+            "--isolated",
+            "--no-project",
+            "--all-extras",
+            "--all-packages",
+            "--dev",
+            "--no-dev",
+            "--active",
+            "--no-env-file",
+            "--exact",
+            "--refresh",
+        ],
+        ..R
+    },
+    Runner {
+        names: &["uvx"],
+        direct: true,
+        value: &["--from", "--with", "--python", "-p", "--with-requirements", "--index-url"],
+        flags: &["-q", "--quiet", "--isolated", "--offline", "--refresh"],
+        ..R
+    },
+    Runner {
+        names: &["poetry", "pdm", "hatch", "pipenv", "rye", "pixi", "conda", "mamba", "micromamba"],
+        subs: &["run"],
+        ..R
+    },
+    Runner { names: &["pipx"], subs: &["run"], value: &["--spec", "--python"], ..R },
+    Runner { names: &["bundle"], subs: &["exec"], ..R },
+    Runner { names: &["mise"], subs: &["exec", "x"], ..R },
+];
+
+/// The program a package name runs: `@biomejs/biome@1.9` is `biome`.
+fn package_name(t: &str) -> String {
+    let t = match t.strip_prefix('@') {
+        Some(scoped) => scoped.split_once('/').map_or(scoped, |(_, name)| name),
+        None => t,
+    };
+    file_name(t.split('@').next().unwrap_or(t))
+}
+
+/// Bash's special builtins: assignments before one are kept after it by
+/// dash and `sh`, not by bash, so their value is unknown after (AC138).
+const SPECIAL: &[&str] = &[
+    ":", ".", "break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set", "shift", "times",
+    "trap", "unset", "source",
+];
+
+/// What a function definition makes the scan miss (AC136).
+const FUNCTION: &str = "a function, whose body runs where, and with the variables, it is called; call a script \
+                        file instead";
+
+/// Variables a shell reads code (prompts, expanded under `set -x`) or
+/// options from (AC136).
+const SHELL_CODE_VARS: &[&str] = &["PS0", "PS1", "PS2", "PS3", "PS4", "SHELLOPTS", "BASHOPTS"];
+
+/// `shopt` options that change nothing the scan reads (AC136).
+const SAFE_SHOPT: &[&str] = &[
+    "inherit_errexit",
+    "nullglob",
+    "failglob",
+    "globstar",
+    "dotglob",
+    "nocaseglob",
+    "nocasematch",
+    "extquote",
+    "checkwinsize",
+    "cmdhist",
+    "sourcepath",
+];
+
+/// `set -o` options that change nothing the scan reads (AC136).
+const SAFE_SET_O: &[&str] = &[
+    "errexit",
+    "nounset",
+    "xtrace",
+    "verbose",
+    "noclobber",
+    "pipefail",
+    "errtrace",
+    "functrace",
+    "hashall",
+    "monitor",
+    "noexec",
+    "notify",
+    "physical",
+    "braceexpand",
+    "histexpand",
+    "history",
+    "ignoreeof",
+    "privileged",
+    "onecmd",
+    "emacs",
+    "vi",
+    "interactive-comments",
+    "nolog",
+];
+
+/// Whether Oxgraft's per-call variable `name` holds text the agent chose
+/// (not a path Oxgraft made).
+fn agent_text(name: &str) -> bool {
+    OPAQUE_VARS.contains(&name) && !name.ends_with("_FILE") && name != "OXGRAFT_HOOK_EVENT"
+}
+
+/// The files Git Bash may run for a program named by path (AC142): with
+/// `windows`, `tool` is run as `tool.exe` (or `.com`, `.bat`, `.cmd`) when
+/// `tool` itself is absent. A pure function, tested on every platform.
+fn exe_variants(name: &str, windows: bool) -> Vec<String> {
+    let mut out = vec![name.to_string()];
+    let lower = name.to_ascii_lowercase();
+    if windows && ![".exe", ".com", ".bat", ".cmd"].iter().any(|e| lower.ends_with(e)) {
+        out.extend([".exe", ".com", ".bat", ".cmd"].iter().map(|e| format!("{name}{e}")));
+    }
+    out
+}
+
+/// Whether a sed script runs no command (AC139): GNU sed's `e` command and
+/// the `e` flag of `s` run one. A small reader of sed's syntax; anything it
+/// doesn't follow counts as running one.
+fn sed_safe(script: &str) -> bool {
+    let c: Vec<char> = script.chars().collect();
+    let mut i = 0;
+    // Skip a delimited part (`/re/`, an `s` pattern) starting after its delimiter.
+    let delimited = |i: &mut usize, d: char| -> bool {
+        while *i < c.len() && c[*i] != d {
+            if c[*i] == '\\' {
+                *i += 1;
+            } else if c[*i] == '\n' {
+                return false;
+            }
+            *i += 1;
+        }
+        *i += 1;
+        *i <= c.len()
+    };
+    let to_line_end = |i: &mut usize| {
+        while *i < c.len() && c[*i] != '\n' {
+            *i += 1;
+        }
+    };
+    loop {
+        while i < c.len() && (c[i].is_whitespace() || c[i] == ';') {
+            i += 1;
+        }
+        if i >= c.len() {
+            return true;
+        }
+        // Addresses: `N`, `$`, `/re/`, `\cREc`, `first~step`, `addr1,addr2`, `!`.
+        for _ in 0..2 {
+            if i >= c.len() {
+                return false;
+            }
+            if c[i] == '/' {
+                i += 1;
+                if !delimited(&mut i, '/') {
+                    return false;
+                }
+                while i < c.len() && matches!(c[i], 'I' | 'M') {
+                    i += 1;
+                }
+            } else if c[i] == '\\' && i + 1 < c.len() {
+                let d = c[i + 1];
+                i += 2;
+                if !delimited(&mut i, d) {
+                    return false;
+                }
+            } else {
+                while i < c.len() && (c[i].is_ascii_digit() || matches!(c[i], '$' | '~' | '+')) {
+                    i += 1;
+                }
+            }
+            if i < c.len() && c[i] == ',' {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        while i < c.len() && (c[i] == '!' || c[i] == ' ') {
+            i += 1;
+        }
+        let Some(&cmd) = c.get(i) else { return false };
+        i += 1;
+        match cmd {
+            '{' | '}' | '=' | 'd' | 'D' | 'g' | 'G' | 'h' | 'H' | 'n' | 'N' | 'p' | 'P' | 'x' | 'z' | 'F' => {}
+            'l' | 'q' | 'Q' | 'L' => {
+                while i < c.len() && (c[i].is_ascii_digit() || c[i] == ' ') {
+                    i += 1;
+                }
+            }
+            's' | 'y' => {
+                let Some(&d) = c.get(i) else { return false };
+                if d == '\n' || d == '\\' {
+                    return false;
+                }
+                i += 1;
+                if !delimited(&mut i, d) || !delimited(&mut i, d) {
+                    return false;
+                }
+                if cmd == 's' {
+                    while i < c.len() && !matches!(c[i], ';' | '\n' | '}') {
+                        match c[i] {
+                            'e' => return false,
+                            'w' => {
+                                to_line_end(&mut i);
+                                break;
+                            }
+                            'g' | 'p' | 'i' | 'I' | 'm' | 'M' | ' ' => i += 1,
+                            d if d.is_ascii_digit() => i += 1,
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+            'a' | 'i' | 'c' | 'r' | 'R' | 'w' | 'W' | 'b' | 't' | 'T' | ':' | '#' | 'v' => to_line_end(&mut i),
+            _ => return false,
+        }
+    }
+}
+
 /// Extensions of scripts and libraries a program may run or load: a bare
 /// word with one counts as a path (AC132).
 const SCRIPT_EXTENSIONS: &[&str] = &[
@@ -1568,6 +2229,13 @@ impl<'a> Scanner<'a> {
         self.out.unreadable.push(why);
     }
 
+    /// The choke point of strict mode's allowlist (SPEC-0005 AC136): a
+    /// construct the scan does not model completely. Where hooks are strict
+    /// the hook is not run; elsewhere it is only named.
+    fn unmodelled(&mut self, why: impl Into<String>) {
+        self.out.strict_unreadable.push(why.into());
+    }
+
     fn save(&self, cwds: &Cwds, pending: &Cwds) -> State {
         State {
             cwds: cwds.clone(),
@@ -1575,7 +2243,20 @@ impl<'a> Scanner<'a> {
             vars: self.vars.clone(),
             tainted: self.tainted,
             path: self.path.clone(),
+            noglob: self.noglob,
+            ifs_set: self.ifs_set,
+            ints: self.ints.clone(),
         }
+    }
+
+    /// Back to `state`'s variables and options (a subshell ended).
+    fn restore(&mut self, state: State) {
+        self.vars = state.vars;
+        self.tainted = state.tainted;
+        self.path = state.path;
+        self.noglob = state.noglob;
+        self.ifs_set = state.ifs_set;
+        self.ints = state.ints;
     }
 
     /// Read `command` starting in `cwds`; the directories it may end in.
@@ -1641,15 +2322,23 @@ impl<'a> Scanner<'a> {
                 Some(Tok::Word(w)) => {
                     if starting && w.is("[[") {
                         // A test: `<`, `>`, `&&` inside are not the shell's.
+                        let mut test = Vec::new();
+                        i += 1;
                         while i < toks.len() && !matches!(&toks[i], Tok::Word(w) if w.is("]]")) {
                             if let Tok::Word(w) = &toks[i] {
                                 self.subs(w, &cwds);
+                                test.push(w.clone());
                             }
                             i += 1;
                         }
+                        self.double_bracket(&test, &cwds);
                     } else {
                         cmd.words.push(w.clone());
                     }
+                }
+                Some(Tok::Arith(text, effects)) => {
+                    self.subs(effects, &cwds);
+                    self.arith(text, &cwds);
                 }
                 Some(Tok::Op("fd")) => other_fd = true,
                 Some(Tok::Op(
@@ -1658,13 +2347,18 @@ impl<'a> Scanner<'a> {
                     if let Some(Tok::Word(target)) = toks.get(i + 1) {
                         self.subs(target, &cwds);
                         match *op {
+                            "<<" | "<<-" => {
+                                let (body, effects) = lexed.bodies.get(&(i + 1)).cloned().unwrap_or_default();
+                                // An unquoted here-document's substitutions run
+                                // whatever reads it (AC137).
+                                self.subs(&effects, &cwds);
+                                if !other_fd {
+                                    cmd.stdin = Some(Stdin::Here(body));
+                                }
+                            }
                             _ if other_fd => {}
                             "<" | "<>" => cmd.stdin = Some(Stdin::File(target.clone())),
                             "<<<" => cmd.stdin = Some(Stdin::Text(target.clone())),
-                            "<<" | "<<-" => {
-                                let body = lexed.bodies.get(&(i + 1)).cloned().unwrap_or_default();
-                                cmd.stdin = Some(Stdin::Here(body));
-                            }
                             "<&" if !target.is("0") && !target.is("-") => cmd.stdin = Some(Stdin::Dup),
                             _ => {}
                         }
@@ -1677,11 +2371,20 @@ impl<'a> Scanner<'a> {
                         Some(Tok::Op(op)) => *op,
                         _ => ";",
                     };
-                    let done = std::mem::take(&mut cmd);
+                    let mut done = std::mem::take(&mut cmd);
+                    if sep == "(" && !done.words.is_empty() {
+                        // `NAME=(…)` or `NAME() …`.
+                        if done.words.last().is_some_and(|w| w.assign.is_some()) {
+                            self.unmodelled("an array assignment `NAME=(…)`, which Oxgraft does not model");
+                        } else {
+                            self.unmodelled(FUNCTION);
+                        }
+                    }
                     if !done.words.is_empty() || done.stdin.is_some() {
                         let words = done.words.clone();
                         let next_pipe = matches!(sep, "|" | "|&");
                         let before = if prev_pipe { pipeline.clone() } else { Vec::new() };
+                        done.apart = next_pipe || prev_pipe || sep == "&";
                         let target = self.command(done, &cwds, &before);
                         if let Some(target) = target
                             && !next_pipe
@@ -1717,11 +2420,9 @@ impl<'a> Scanner<'a> {
                         "(" => stack.push(self.save(&cwds, &pending)),
                         ")" => {
                             if let Some(state) = stack.pop() {
-                                cwds = state.cwds;
-                                pending = state.pending;
-                                self.vars = state.vars;
-                                self.tainted = state.tainted;
-                                self.path = state.path;
+                                cwds = state.cwds.clone();
+                                pending = state.pending.clone();
+                                self.restore(state);
                             }
                         }
                         _ => {}
@@ -1741,19 +2442,176 @@ impl<'a> Scanner<'a> {
         end
     }
 
-    /// Read the command substitutions in `w`: they are commands too.
+    /// What expanding `w` does besides giving its value: the command and
+    /// process substitutions in it and inside its `${…}` and `$((…))` run
+    /// (AC137), `${x:=…}` assigns (AC138), arithmetic is evaluated (AC140),
+    /// and what it holds that the scan does not model is named (AC136).
     fn subs(&mut self, w: &Word, cwds: &Cwds) {
-        for p in &w.parts {
+        for p in w.parts.iter().chain(&w.inner) {
             if let Part::Sub(text) | Part::Proc(text) = p {
                 let text = text.clone();
                 let saved = self.save(cwds, &None);
                 self.run(&text, cwds.clone());
                 // A substitution runs in a subshell: nothing it sets stays.
-                self.vars = saved.vars;
-                self.tainted = saved.tainted;
-                self.path = saved.path;
+                self.restore(saved);
             }
         }
+        for name in &w.sets {
+            self.set_var(name, None);
+        }
+        for text in &w.arith {
+            self.arith(text, cwds);
+        }
+        for why in &w.unmodelled {
+            self.unmodelled(why.clone());
+        }
+    }
+
+    /// Set a variable the command assigns; `None` when its value can't be known.
+    fn set_var(&mut self, name: &str, value: Option<String>) {
+        match name {
+            "PATH" => self.path = Search::from(value.clone()),
+            "IFS" => self.ifs_set = true,
+            _ => {}
+        }
+        self.ints.retain(|n| n != name);
+        self.vars.insert(name.to_string(), value);
+    }
+
+    /// Arithmetic `text` (`$((…))`, `((…))`, `let`, `${x:N}`): bash
+    /// evaluates the value of a variable named in it as arithmetic too, and
+    /// `a[$(cmd)]` there runs `cmd`. Modelled only when every operand is a
+    /// number or a variable known to hold one (AC140).
+    fn arith(&mut self, text: &str, cwds: &Cwds) {
+        let chars: Vec<char> = text.chars().collect();
+        let mut ok = true;
+        let mut assigned = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_ascii_digit() {
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '#' || chars[i] == '_') {
+                    i += 1;
+                }
+                continue;
+            }
+            let dollar = c == '$';
+            let start = if dollar { i + 1 + usize::from(chars.get(i + 1) == Some(&'{')) } else { i };
+            if dollar && chars.get(start).is_some_and(|c| "#?$!".contains(*c)) {
+                i = start + 1 + usize::from(start > i + 1);
+                continue;
+            }
+            if chars.get(start).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+                let mut j = start;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                let name: String = chars[start..j].iter().collect();
+                if start > i + 1 {
+                    if chars.get(j) != Some(&'}') {
+                        ok = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                match self.var(&name, cwds) {
+                    Val::Known(v) if v.trim().is_empty() || v.trim().parse::<i64>().is_ok() => {}
+                    _ if !self.tainted && self.ints.contains(&name) => {}
+                    _ => ok = false,
+                }
+                let after: String = chars[j..].iter().collect::<String>();
+                let after = after.trim_start();
+                let before: String = chars[..i].iter().collect::<String>();
+                let assigns = (after.starts_with('=') && !after.starts_with("=="))
+                    || ["+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "^=", "|=", "++", "--"]
+                        .iter()
+                        .any(|op| after.starts_with(op))
+                    || before.trim_end().ends_with("++")
+                    || before.trim_end().ends_with("--");
+                if assigns && !dollar {
+                    assigned.push(name);
+                }
+                i = j;
+                continue;
+            }
+            if !(c.is_whitespace() || "+-*/%<>=!&|^~?:,()".contains(c)) {
+                ok = false;
+                break;
+            }
+            i += 1;
+        }
+        if !ok {
+            self.unmodelled(format!(
+                "the arithmetic `{}`, where bash runs code a variable's value holds (`a[$(cmd)]`)",
+                text.trim()
+            ));
+        }
+        for name in assigned {
+            self.set_var(&name, None);
+            if ok {
+                self.ints.push(name);
+            }
+        }
+    }
+
+    /// `[[ … ]]` (AC140): `-eq` and the other arithmetic comparisons
+    /// evaluate their operands as arithmetic, and `-v` a subscript; other
+    /// tests (`-f x`, `==`, `=~`) run nothing.
+    fn double_bracket(&mut self, words: &[Word], cwds: &Cwds) {
+        for (n, w) in words.iter().enumerate() {
+            if w.quoted {
+                continue;
+            }
+            let op = w.literal();
+            if matches!(op.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") {
+                for side in [n.checked_sub(1).and_then(|p| words.get(p)), words.get(n + 1)] {
+                    self.number(side, cwds, "`[[ … ]]`");
+                }
+            } else if op == "-v" {
+                self.name_arg(words.get(n + 1), cwds, "`[[ -v`");
+            }
+        }
+    }
+
+    /// An operand bash evaluates as arithmetic: modelled when its value is
+    /// a number, or `$#`, `$?`, `$$`, `$!` (AC140).
+    fn number(&mut self, w: Option<&Word>, cwds: &Cwds, what: &str) {
+        let Some(w) = w else { return };
+        match self.value(w, cwds) {
+            Val::Known(v) => self.arith(&v, cwds),
+            _ if matches!(w.parts.as_slice(), [Part::Special('#' | '?' | '$' | '!')])
+                || matches!(w.parts.as_slice(), [Part::Lit(s), Part::Special('#' | '?' | '$' | '!')] if s.is_empty()) =>
+                {}
+            _ => self.unmodelled(format!("{what} compares a value that can't be read as arithmetic")),
+        }
+    }
+
+    /// A word a builtin takes as a variable's name: anything but a plain
+    /// name (`a[$(cmd)]`, a value that can't be read) is not modelled (AC140).
+    fn name_arg(&mut self, w: Option<&Word>, cwds: &Cwds, what: &str) {
+        let Some(w) = w else { return };
+        match self.value(w, cwds) {
+            Val::Known(n) if valid_name(&n) => {}
+            Val::Known(n) => self.unmodelled(format!("{what} `{n}`: a name with a subscript is arithmetic")),
+            _ => self.unmodelled(format!("{what} is given a name that can't be read")),
+        }
+    }
+
+    /// Whether `name`'s value, when it can't be read, may have come from a
+    /// command or a file (a variable `read`, a substitution or `.` set).
+    fn controlled_var(&self, name: &str) -> bool {
+        self.tainted || self.vars.get(name) == Some(&None)
+    }
+
+    /// Whether `w`, once expanded, may hold text the agent chose: a
+    /// command's output, a variable set from one, a file `find` finds, or a
+    /// value Oxgraft sets from the agent's call.
+    fn controlled(w: &Word) -> bool {
+        w.parts.iter().any(|p| match p {
+            Part::Sub(_) | Part::Proc(_) | Part::Found | Part::Output(_) => true,
+            Part::Opaque(name) => agent_text(name),
+            _ => false,
+        })
     }
 
     fn var(&self, name: &str, cwds: &Cwds) -> Val {
@@ -1778,6 +2636,8 @@ impl<'a> Scanner<'a> {
                     _ => Val::Unknown("`$PWD`".into()),
                 };
             }
+            // The shell sets `IFS` itself, whatever it inherits.
+            "IFS" => return Val::Known(" \t\n".into()),
             n if OPAQUE_VARS.contains(&n) => return Val::Opaque,
             _ => {}
         }
@@ -1787,10 +2647,140 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// The words a command's words expand to, as `sh` makes them (AC136):
+    /// variables are replaced by their values (once, before the command's
+    /// own assignments take effect), and an unquoted one is split on blanks
+    /// into words and globbed. A split that can't be known (an `IFS` the
+    /// command sets) leaves a value that can't be read. With `decl` (the
+    /// arguments of `export`, `local`, …) assignments are not split.
+    fn expand(&mut self, words: &[Word], cwds: &Cwds, decl: bool) -> Vec<Word> {
+        let mut out = Vec::new();
+        for (n, w) in words.iter().enumerate() {
+            let keep_assign = decl && w.assign.is_some();
+            let mut base = Word {
+                quoted: w.quoted,
+                glob: w.glob,
+                bracket: w.bracket,
+                assign: if keep_assign { w.assign.clone() } else { None },
+                ..Word::default()
+            };
+            let mut parts = w.parts.clone();
+            if !keep_assign && let Some(name) = &w.assign {
+                parts.insert(0, Part::Lit(format!("{name}=")));
+            }
+            let split = !keep_assign;
+            let mut fields: Vec<Word> = Vec::new();
+            let mut cur: Option<Word> = keep_assign.then(|| base.clone());
+            for p in parts {
+                let into = |cur: &mut Option<Word>, base: &Word| -> usize {
+                    if cur.is_none() {
+                        *cur = Some(base.clone());
+                    }
+                    0
+                };
+                match p {
+                    Part::Var(name, quoted) => match self.var(&name, cwds) {
+                        Val::Known(v) if quoted || !split => {
+                            into(&mut cur, &base);
+                            let c = cur.as_mut().expect("just set");
+                            for ch in v.chars() {
+                                c.lit(ch);
+                            }
+                            if !quoted && v.contains(['*', '?', '[']) && !self.noglob && !keep_assign {
+                                c.glob = true;
+                            }
+                        }
+                        Val::Known(_) if self.ifs_set => {
+                            into(&mut cur, &base);
+                            cur.as_mut().expect("just set").parts.push(Part::Output(format!(
+                                "`${name}`, split into words on an `IFS` the command sets"
+                            )));
+                        }
+                        Val::Known(v) => {
+                            base.quoted = true;
+                            for (k, piece) in v.split([' ', '\t', '\n']).enumerate() {
+                                if k > 0
+                                    && let Some(f) = cur.take()
+                                {
+                                    fields.push(f);
+                                }
+                                if !piece.is_empty() {
+                                    into(&mut cur, &base);
+                                    let c = cur.as_mut().expect("just set");
+                                    c.quoted = true;
+                                    for ch in piece.chars() {
+                                        c.lit(ch);
+                                    }
+                                    if piece.contains(['*', '?', '[']) && !self.noglob {
+                                        c.glob = true;
+                                    }
+                                }
+                            }
+                        }
+                        Val::Opaque => {
+                            into(&mut cur, &base);
+                            cur.as_mut().expect("just set").parts.push(Part::Opaque(name));
+                        }
+                        Val::Unknown(why) => {
+                            into(&mut cur, &base);
+                            let part = if self.controlled_var(&name) { Part::Output(why) } else { Part::Unknown(why) };
+                            cur.as_mut().expect("just set").parts.push(part);
+                        }
+                    },
+                    Part::Home => {
+                        into(&mut cur, &base);
+                        let part = match self.var("HOME", cwds) {
+                            Val::Known(v) => Part::Lit(v),
+                            _ => Part::Unknown("`~`".into()),
+                        };
+                        let c = cur.as_mut().expect("just set");
+                        match (part, c.parts.last_mut()) {
+                            (Part::Lit(v), Some(Part::Lit(s))) => s.push_str(&v),
+                            (part, _) => c.parts.push(part),
+                        }
+                    }
+                    Part::Param(name, why) => {
+                        into(&mut cur, &base);
+                        let controlled = self.controlled_var(&name) || !w.inner.is_empty();
+                        cur.as_mut().expect("just set").parts.push(if controlled {
+                            Part::Output(why)
+                        } else {
+                            Part::Param(name, why)
+                        });
+                    }
+                    Part::Lit(s) => {
+                        into(&mut cur, &base);
+                        let c = cur.as_mut().expect("just set");
+                        match c.parts.last_mut() {
+                            Some(Part::Lit(t)) => t.push_str(&s),
+                            _ => c.parts.push(Part::Lit(s)),
+                        }
+                    }
+                    other => {
+                        into(&mut cur, &base);
+                        cur.as_mut().expect("just set").parts.push(other);
+                    }
+                }
+            }
+            if let Some(f) = cur {
+                fields.push(f);
+            }
+            if fields.is_empty() && n == 0 && !w.parts.is_empty() {
+                self.unmodelled(
+                    "the word naming the program expands to nothing, so the next word is run instead; name the \
+                     program directly",
+                );
+            }
+            out.extend(fields);
+        }
+        out
+    }
+
     /// The value of `w`, with an assignment's name when it is one.
     fn value(&self, w: &Word, cwds: &Cwds) -> Val {
         let mut out = String::new();
         let mut opaque = false;
+        let mut glob = w.glob;
         if let Some(name) = &w.assign {
             out.push_str(name);
             out.push('=');
@@ -1798,8 +2788,11 @@ impl<'a> Scanner<'a> {
         for p in &w.parts {
             match p {
                 Part::Lit(s) => out.push_str(s),
-                Part::Var(name) => match self.var(name, cwds) {
-                    Val::Known(v) => out.push_str(&v),
+                Part::Var(name, quoted) => match self.var(name, cwds) {
+                    Val::Known(v) => {
+                        glob |= !quoted && v.contains(['*', '?', '[']);
+                        out.push_str(&v);
+                    }
                     Val::Opaque => opaque = true,
                     unknown => return unknown,
                 },
@@ -1807,13 +2800,15 @@ impl<'a> Scanner<'a> {
                     Val::Known(v) => out.push_str(&v),
                     _ => return Val::Unknown("`~`".into()),
                 },
+                Part::Opaque(_) => opaque = true,
                 Part::Sub(_) => return Val::Unknown("a command substitution".into()),
                 Part::Proc(_) => return Val::Unknown("a process substitution `<(…)`".into()),
                 Part::Found => return Val::Unknown("a file `find` finds".into()),
-                Part::Unknown(why) => return Val::Unknown(why.clone()),
+                Part::Special(c) => return Val::Unknown(format!("`${c}`")),
+                Part::Param(_, why) | Part::Output(why) | Part::Unknown(why) => return Val::Unknown(why.clone()),
             }
         }
-        if w.glob {
+        if glob && !self.noglob {
             return Val::Unknown(format!("the glob `{out}`"));
         }
         if opaque { Val::Opaque } else { Val::Known(out) }
@@ -1844,8 +2839,20 @@ impl<'a> Scanner<'a> {
                 },
                 Place::Unknown(why) => self.unreadable(format!("{what} `{text}` can't be located: {why}")),
             },
-            Val::Opaque => {}
+            // A file named by a value Oxgraft sets per call holds the
+            // agent's text (or names a file the agent chose).
+            Val::Opaque => self.unreadable(format!(
+                "{what} is named by a value Oxgraft sets per call (`$OXGRAFT_…`), whose text the agent chooses"
+            )),
             Val::Unknown(why) => self.unreadable(format!("{what} can't be read: {why}")),
+        }
+    }
+
+    /// A program named by path: its file, and on Windows the files Git
+    /// Bash runs for it when it is absent (`tool.exe`, AC142).
+    fn program_file(&mut self, text: &str, cwds: &Cwds) {
+        for name in exe_variants(text, cfg!(windows)) {
+            self.file(&Val::Known(name), cwds, "the program");
         }
     }
 
@@ -1859,8 +2866,7 @@ impl<'a> Scanner<'a> {
                 return;
             }
         };
-        let names: Vec<String> =
-            if cfg!(windows) { vec![name.to_string(), format!("{name}.exe")] } else { vec![name.to_string()] };
+        let names = exe_variants(name, cfg!(windows));
         for dir in search_entries(&path) {
             let dirs: Vec<PathBuf> = match place(dir, cfg!(windows)) {
                 Place::Absolute(d) => vec![d],
@@ -1911,7 +2917,9 @@ impl<'a> Scanner<'a> {
                 return None;
             }
             if w.is("function") {
-                // `function NAME { …; }`: the body is a command (AC128).
+                // `function NAME { …; }`: the body is a command (AC128); it
+                // runs where and with what it is called (AC136).
+                self.unmodelled(FUNCTION);
                 k = (k + 2).min(words.len());
                 continue;
             }
@@ -1926,28 +2934,79 @@ impl<'a> Scanner<'a> {
             break;
         }
         // `VAR=value` words: kept when nothing follows, else for this command only.
-        let mut local_path = None;
         let start = k;
         while k < words.len() && words[k].assign.is_some() {
-            self.loads(&words[k], cwds);
             k += 1;
         }
         if k == words.len() {
             for w in &words[start..] {
+                self.loads(w, cwds, self.inherited(w));
                 let name = w.assign.clone().unwrap_or_default();
-                let value = self.assigned(w, cwds);
-                if name == "PATH" {
-                    self.path = Search::from(value.clone());
-                }
-                self.vars.insert(name, value);
+                // In a pipeline or the background the assignment happens in
+                // a subshell: afterwards the variable is one or the other.
+                let value = if cmd.apart { None } else { self.assigned(w, cwds) };
+                self.set_var(&name, value);
             }
             return None;
         }
+        // The command's words expand before its assignments take effect.
+        let decl = words[k].parts.len() == 1
+            && !words[k].quoted
+            && matches!(words[k].literal().as_str(), "export" | "readonly" | "local" | "declare" | "typeset");
+        let rest = self.expand(&words[k..], cwds, decl);
+        let special = rest.first().is_some_and(|w| SPECIAL.iter().any(|s| w.is(s)));
+        let mut saved: Vec<(String, Option<Option<String>>)> = Vec::new();
+        let path = self.path.clone();
+        let ifs = self.ifs_set;
         for w in &words[start..k] {
-            if w.assign.as_deref() == Some("PATH") {
-                local_path = Some(Search::from(self.assigned(w, cwds)));
+            self.loads(w, cwds, true);
+            let name = w.assign.clone().unwrap_or_default();
+            let value = self.assigned(w, cwds);
+            saved.push((name.clone(), self.vars.get(&name).cloned()));
+            self.set_var(&name, value);
+        }
+        let prefix = saved.len();
+        let out = self.simple(rest, &cmd.stdin, cwds, before, &mut saved);
+        for (n, (name, old)) in saved.into_iter().enumerate().rev() {
+            if special && n < prefix {
+                // Kept after a special builtin by dash and `sh`, not by bash.
+                self.set_var(&name, None);
+                if name == "PATH" {
+                    self.path = Search::Unknown;
+                }
+                continue;
+            }
+            match old {
+                Some(v) => self.vars.insert(name.clone(), v),
+                None => self.vars.remove(&name),
+            };
+            if name == "PATH" {
+                self.path = path.clone();
+            }
+            if name == "IFS" {
+                self.ifs_set = ifs;
             }
         }
+        out
+    }
+
+    /// Whether the variable `w` assigns came with the environment, and so
+    /// is passed on to the programs the command runs.
+    fn inherited(&self, w: &Word) -> bool {
+        w.assign.as_deref().is_some_and(|n| matches!((self.env.lookup)(n), Some(Some(_))))
+    }
+
+    /// A simple command once its words are expanded and its assignments
+    /// made; `saved` takes the variables `env` sets for it, to put back.
+    fn simple(
+        &mut self,
+        words: Vec<Word>,
+        stdin: &Option<Stdin>,
+        cwds: &Cwds,
+        before: &[Vec<Word>],
+        saved: &mut Vec<(String, Option<Option<String>>)>,
+    ) -> Option<Cwds> {
+        let mut k = 0;
         let mut here = cwds.clone();
         let mut from_input = false;
         // Wrappers and their options.
@@ -1957,7 +3016,7 @@ impl<'a> Scanner<'a> {
             let name = file_name(&text);
             let Some(wrapper) = WRAPPERS.iter().find(|wr| wr.names.contains(&name.as_str())) else { break };
             if text.contains(['/', '\\']) {
-                self.file(&Val::Known(text.clone()), cwds, "the program");
+                self.program_file(&text, cwds);
             }
             k += 1;
             let mut positional = wrapper.positional;
@@ -1988,11 +3047,25 @@ impl<'a> Scanner<'a> {
                 if (name == "command" || name == "builtin") && (text == "-v" || text == "-V") {
                     return None;
                 }
-                if name == "env" && w.assign.is_some() {
-                    self.loads(w, cwds);
-                    if w.assign.as_deref() == Some("PATH") {
-                        local_path = Some(Search::from(self.assigned(w, cwds)));
+                if name == "env" && !text.starts_with('-') && text.contains('=') {
+                    // `env NAME=value`: for the command it runs (AC130).
+                    let (var, value) = text.split_once('=').expect("holds `=`");
+                    if !valid_name(var) {
+                        self.unreadable(format!(
+                            "`env` is given `{var}=…`, which is no variable's name (`BASH_FUNC_x%%` defines a \
+                             function in the shell it runs)"
+                        ));
+                        return None;
                     }
+                    let assign = Word {
+                        assign: Some(var.to_string()),
+                        parts: vec![Part::Lit(value.to_string())],
+                        quoted: true,
+                        ..Word::default()
+                    };
+                    self.loads(&assign, cwds, true);
+                    saved.push((var.to_string(), self.vars.get(var).cloned()));
+                    self.set_var(var, Some(value.to_string()));
                     k += 1;
                     continue;
                 }
@@ -2081,7 +3154,8 @@ impl<'a> Scanner<'a> {
                             Some(Val::Unknown(why)) => {
                                 self.unreadable(format!("`{name} {opt}` runs text that can't be read: {why}"))
                             }
-                            _ => {}
+                            Some(Val::Opaque) => self.unreadable(format!("`{name} {opt}` runs text the agent chooses")),
+                            None => {}
                         }
                         return None;
                     }
@@ -2118,7 +3192,10 @@ impl<'a> Scanner<'a> {
                             code.push_str(&t);
                             code.push(' ');
                         }
-                        Val::Opaque => {}
+                        Val::Opaque => {
+                            self.unreadable("`watch` runs text the agent chooses".into());
+                            return None;
+                        }
                         Val::Unknown(why) => {
                             self.unreadable(format!("`watch` runs text that can't be read: {why}"));
                             return None;
@@ -2132,21 +3209,35 @@ impl<'a> Scanner<'a> {
         let prog = words.get(k)?;
         let text = match self.value(prog, &here) {
             Val::Known(t) => t,
-            Val::Opaque => return None,
+            Val::Opaque => {
+                self.unreadable("the program it runs is named by a value Oxgraft sets per call".into());
+                return None;
+            }
             Val::Unknown(why) => {
                 self.unreadable(format!("the program it runs can't be read: {why}"));
                 return None;
             }
         };
         if text.is_empty() {
+            self.unreadable("the program it runs is an empty word".into());
             return None;
         }
         let args = &words[k + 1..];
         let sep = if cfg!(windows) { &['/', '\\'][..] } else { &['/'][..] };
         let kind = interpreter(&text);
         if text.contains(sep) {
-            self.file(&Val::Known(text.clone()), &here, "the program");
+            self.program_file(&text, &here);
         } else if matches!(text.as_str(), "cd" | "pushd") {
+            if text == "pushd"
+                && args.first().is_some_and(|w| {
+                    matches!(self.value(w, &here), Val::Known(t) if t.starts_with('+')
+                        || (t.starts_with('-') && t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit())))
+                })
+            {
+                // `pushd +N`: a directory of the stack, which is not followed.
+                self.unmodelled("`pushd` rotating the directory stack, which Oxgraft does not follow");
+                return Some(None);
+            }
             return Some(self.cd(args, &here));
         } else if text == "popd" {
             return Some(None);
@@ -2158,7 +3249,11 @@ impl<'a> Scanner<'a> {
                         code.push_str(&t);
                         code.push(' ');
                     }
-                    Val::Opaque => {}
+                    Val::Opaque => {
+                        self.unreadable("`eval` runs text the agent chooses".into());
+                        self.tainted = true;
+                        return None;
+                    }
                     Val::Unknown(why) => {
                         self.unreadable(format!("`eval` runs text that can't be read: {why}"));
                         self.tainted = true;
@@ -2170,25 +3265,17 @@ impl<'a> Scanner<'a> {
             self.tainted = true;
             return if end == here { None } else { Some(end) };
         } else if matches!(text.as_str(), "export" | "readonly" | "local" | "declare" | "typeset") {
-            for w in args {
-                if let Some(name) = &w.assign {
-                    self.loads(w, &here);
-                    let v = self.assigned(w, &here);
-                    if name == "PATH" {
-                        self.path = Search::from(v.clone());
-                    }
-                    self.vars.insert(name.clone(), v);
-                } else if !matches!(self.value(w, &here), Val::Known(_)) {
-                    self.tainted = true;
-                }
-            }
+            self.declare(&text, args, &here, before.is_empty() && stdin.is_none());
             return None;
         } else if kind != Some(Kind::Source) && !BUILTINS.contains(&text.as_str()) {
-            let path = local_path.clone().unwrap_or_else(|| self.path.clone());
+            let path = self.path.clone();
             self.lookup(&text, &path, &here);
         }
         if TAINTS.contains(&text.as_str()) {
             self.tainted = true;
+        }
+        if BUILTINS.contains(&text.as_str()) {
+            self.builtin(&text, args, &here);
         }
         let name = file_name(&text);
         if text == "trap" {
@@ -2204,17 +3291,189 @@ impl<'a> Scanner<'a> {
             return None;
         }
         let Some(kind) = kind else {
-            if !BUILTINS.contains(&text.as_str()) && !DATA.contains(&name.as_str()) {
+            if DATA.contains(&name.as_str()) {
+                self.data_code(&name, args, &here);
+            } else if !BUILTINS.contains(&text.as_str()) {
                 let program = if text.contains(sep) { files_of(&text, &here) } else { Vec::new() };
-                self.unknown_args(&text, &program, args, &cmd.stdin, &here);
+                self.unknown_args(&text, &program, args, stdin, &here);
             }
             return None;
         };
-        self.interpreter(kind, args, &cmd.stdin, &here, local_path, from_input, before);
+        self.interpreter(kind, args, stdin, &here, from_input, before);
         if kind == Kind::Source {
             self.tainted = true;
         }
         None
+    }
+
+    /// `export`, `readonly`, `local`, `declare` and `typeset` (AC138,
+    /// AC140): their assignments are followed; options that make a value
+    /// arithmetic (`-i`), a reference (`-n`) or an array, and an argument
+    /// whose text is not a plain name (`declare "$x"` assigns whatever `x`
+    /// holds), are not modelled.
+    fn declare(&mut self, builtin: &str, args: &[Word], cwds: &Cwds, here: bool) {
+        let mut exported = builtin == "export";
+        for w in args {
+            if let Some(name) = &w.assign {
+                self.loads(w, cwds, exported || self.inherited(w));
+                let v = if here { self.assigned(w, cwds) } else { None };
+                self.set_var(&name.clone(), v);
+                continue;
+            }
+            match self.value(w, cwds) {
+                Val::Known(o) if (o.starts_with('-') || o.starts_with('+')) && o.len() > 1 => {
+                    let allowed: &[char] =
+                        if builtin == "export" { &['n', 'p', 'f'] } else { &['r', 'x', 'g', 'p', 'f', 'F'] };
+                    if o.chars().skip(1).any(|c| !allowed.contains(&c)) {
+                        self.unmodelled(format!(
+                            "`{builtin} {o}`: arithmetic, reference and array variables are not modelled"
+                        ));
+                    }
+                    exported |= o.starts_with('-') && o.contains('x');
+                }
+                Val::Known(n) if valid_name(&n) => {}
+                Val::Known(n) => {
+                    self.tainted = true;
+                    self.unmodelled(format!("`{builtin} {n}` assigns what its expanded text says"));
+                }
+                _ => {
+                    self.tainted = true;
+                    self.unmodelled(format!("`{builtin}` is given text that can't be read, which may assign"));
+                }
+            }
+        }
+    }
+
+    /// Builtins that change how later words are read or run code held in
+    /// text (AC139-AC140): modelled only in the forms listed here.
+    fn builtin(&mut self, name: &str, args: &[Word], cwds: &Cwds) {
+        let vals: Vec<Val> = args.iter().map(|w| self.value(w, cwds)).collect();
+        let lit = |n: usize| match vals.get(n) {
+            Some(Val::Known(t)) => Some(t.as_str()),
+            _ => None,
+        };
+        match name {
+            "alias" => self.unreadable(
+                "`alias` makes a later word run something else (dash and `bash --posix`, `sh` on macOS, expand \
+                 aliases)"
+                    .into(),
+            ),
+            "shopt" => {
+                // `-s`/`-u` set or unset the names after them; `-o` names `set -o` options.
+                let mut on = None;
+                let mut set_o = false;
+                for n in 0..args.len() {
+                    match lit(n) {
+                        Some("-s") => on = Some(true),
+                        Some("-u") => on = Some(false),
+                        Some("-o") => set_o = true,
+                        Some(o) if o.starts_with('-') => {}
+                        Some(o) if on != Some(true) => {
+                            let _ = o;
+                        }
+                        Some("expand_aliases") if !set_o => {
+                            self.unreadable("`shopt -s expand_aliases` makes aliases run".into())
+                        }
+                        Some(o) if (set_o && SAFE_SET_O.contains(&o)) || (!set_o && SAFE_SHOPT.contains(&o)) => {}
+                        Some(o) => self.unmodelled(format!("`shopt -s {o}`, which Oxgraft does not model")),
+                        None => self.unmodelled("`shopt` is given an option that can't be read"),
+                    }
+                }
+            }
+            "set" => {
+                let mut n = 0;
+                while n < args.len() {
+                    let Some(o) = lit(n) else {
+                        self.unmodelled("`set` is given an option that can't be read");
+                        break;
+                    };
+                    if o == "--" || o == "-" || !(o.starts_with('-') || o.starts_with('+')) {
+                        // Positional parameters follow.
+                        break;
+                    }
+                    let on = o.starts_with('-');
+                    for c in o.chars().skip(1) {
+                        match c {
+                            'f' => self.noglob = on,
+                            'o' => {
+                                n += 1;
+                                match lit(n) {
+                                    Some("noglob") => self.noglob = on,
+                                    Some(opt) if SAFE_SET_O.contains(&opt) || !on => {}
+                                    None if args.get(n).is_none() => {}
+                                    other => self.unmodelled(format!(
+                                        "`set -o {}`, which Oxgraft does not model",
+                                        other.unwrap_or("…")
+                                    )),
+                                }
+                            }
+                            c if "euxvCnbhmBETPHpt".contains(c) => {}
+                            c if !on && "ak".contains(c) => {}
+                            c => self.unmodelled(format!("`set -{c}`, which Oxgraft does not model")),
+                        }
+                    }
+                    n += 1;
+                }
+            }
+            "let" => {
+                for v in &vals {
+                    match v {
+                        Val::Known(t) => self.arith(t, cwds),
+                        _ => self.unmodelled("`let` is given text that can't be read"),
+                    }
+                }
+            }
+            "hash" => {
+                if (0..args.len()).any(|n| lit(n).is_none_or(|t| t.starts_with('-') && t.contains('p'))) {
+                    self.unreadable("`hash -p` makes a later name run another file".into());
+                }
+            }
+            "enable" | "mapfile" | "readarray" | "compgen" | "fc" => {
+                self.unmodelled(format!("`{name}`, which can load or run code (`-f`, `-C`, `-F`), is not modelled"))
+            }
+            "printf" => {
+                if lit(0) == Some("-v") {
+                    self.name_arg(args.get(1), cwds, "`printf -v`");
+                    if let Some(Val::Known(n)) = vals.get(1) {
+                        self.set_var(&n.clone(), None);
+                    }
+                } else if lit(0).is_some_and(|t| t.starts_with("-v")) {
+                    self.unmodelled("`printf -vNAME` is not modelled");
+                }
+            }
+            "read" | "getopts" => {
+                let mut n = if name == "getopts" { 1 } else { 0 };
+                while n < args.len() {
+                    match lit(n) {
+                        Some(o) if name == "read" && o.starts_with('-') && o.len() > 1 => {
+                            if o.ends_with(['a', 'd', 'n', 'N', 'p', 't', 'u', 'i']) {
+                                n += 1;
+                            }
+                            if o.contains('a') {
+                                self.unmodelled("`read -a` assigns an array, which is not modelled");
+                            }
+                        }
+                        _ => self.name_arg(args.get(n), cwds, &format!("`{name}`")),
+                    }
+                    n += 1;
+                }
+            }
+            "test" | "[" => {
+                for n in 0..args.len() {
+                    if lit(n) == Some("-v") {
+                        self.name_arg(args.get(n + 1), cwds, "`test -v`");
+                    }
+                }
+            }
+            "unset" => {
+                for n in 0..args.len() {
+                    if lit(n).is_some_and(|t| !t.starts_with('-')) {
+                        self.name_arg(args.get(n), cwds, "`unset`");
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Where `cd ARGS` goes from `cwds`.
@@ -2314,14 +3573,59 @@ impl<'a> Scanner<'a> {
     }
 
     /// An assignment `w` to a variable that makes a program load a file:
-    /// its files are recorded, or it is unreadable (AC130).
-    fn loads(&mut self, w: &Word, cwds: &Cwds) {
+    /// its files are recorded, or it is unreadable (AC130). A shell reads
+    /// code from its prompts and options from `SHELLOPTS`/`BASHOPTS`; and,
+    /// with `exported` (the programs it runs get it), a path in its value is
+    /// kept apart as a path given to a program, which may run it (`EDITOR`,
+    /// `GIT_EXTERNAL_DIFF`, `LESSOPEN`, AC139).
+    fn loads(&mut self, w: &Word, cwds: &Cwds, exported: bool) {
         let Some(name) = w.assign.clone() else { return };
+        let bare = Word { assign: None, glob: false, ..w.clone() };
         let file = LOAD_FILE_VARS.contains(&name.as_str());
-        if !file && !LOAD_OTHER_VARS.contains(&name.as_str()) {
+        if SHELL_CODE_VARS.contains(&name.as_str()) {
+            match self.value(&bare, cwds) {
+                Val::Known(v) if !(v.contains(['$', '`']) || (name.ends_with("OPTS") && !v.is_empty())) => {}
+                _ => self.unmodelled(format!("`{name}`, from which the shell reads code or options, is assigned")),
+            }
             return;
         }
-        let bare = Word { assign: None, glob: false, ..w.clone() };
+        if !file && !LOAD_OTHER_VARS.contains(&name.as_str()) {
+            if exported
+                && !matches!(name.as_str(), "PATH" | "CDPATH" | "PWD" | "OLDPWD" | "HOME" | "IFS")
+                && !name.ends_with("DIR")
+                && let Val::Known(v) = self.value(&bare, cwds)
+            {
+                for piece in v.split([' ', '\t', '\n', ':', ',']) {
+                    let t = piece.split_once('=').map_or(piece, |(_, v)| v);
+                    if !path_like(t, cwds) {
+                        continue;
+                    }
+                    let program = format!("the variable `{name}`");
+                    match place(t, cfg!(windows)) {
+                        Place::Absolute(p) => self.out.args.push(Given { path: p, program, program_files: Vec::new() }),
+                        Place::Relative => match cwds {
+                            Some(dirs) => {
+                                for d in dirs {
+                                    let path = d.join(t);
+                                    self.out.args.push(Given {
+                                        path,
+                                        program: program.clone(),
+                                        program_files: Vec::new(),
+                                    });
+                                }
+                            }
+                            None => self.unmodelled(format!(
+                                "{program} names `{t}`, relative to a directory that can't be read"
+                            )),
+                        },
+                        Place::Unknown(why) => {
+                            self.unmodelled(format!("{program} names `{t}`, which can't be located: {why}"))
+                        }
+                    }
+                }
+            }
+            return;
+        }
         match self.value(&bare, cwds) {
             Val::Known(v) if v.trim().is_empty() => {}
             Val::Known(v) if file => {
@@ -2341,14 +3645,18 @@ impl<'a> Scanner<'a> {
             Val::Known(v) => {
                 self.unreadable(format!("`{name}={v}` makes a program load code from places Oxgraft can't name"))
             }
-            Val::Opaque => {}
+            Val::Opaque => {
+                self.unreadable(format!("`{name}`, which makes a program load code, holds the agent's text"))
+            }
             Val::Unknown(why) => {
                 self.unreadable(format!("`{name}`, which makes a program load code, can't be read: {why}"))
             }
         }
     }
 
-    /// `trap CODE SIGNAL…`: the code runs later, as a command (AC128).
+    /// `trap CODE SIGNAL…`: the code runs later, as a command (AC128), with
+    /// the variables, directory and `PATH` the shell has when the signal
+    /// comes, which the scan does not follow: not modelled (AC136).
     fn trap(&mut self, args: &[Word], cwds: &Cwds) {
         let mut rest = args.iter();
         let mut first = rest.next();
@@ -2359,8 +3667,13 @@ impl<'a> Scanner<'a> {
         match self.value(w, cwds) {
             // `-p`, `-l`, `-` (reset), or a signal number (reset them all).
             Val::Known(t) if t.starts_with('-') || t.is_empty() || t.chars().all(|c| c.is_ascii_digit()) => {}
-            Val::Known(code) => self.traps.push((code, cwds.clone())),
-            Val::Opaque => {}
+            Val::Known(code) => {
+                self.unmodelled(format!(
+                    "`trap '{code}'`: trap code runs with the state the shell has when the signal comes"
+                ));
+                self.traps.push((code, cwds.clone()));
+            }
+            Val::Opaque => self.unreadable("`trap` runs text the agent chooses".into()),
             Val::Unknown(why) => self.unreadable(format!("`trap` runs text that can't be read: {why}")),
         }
     }
@@ -2394,14 +3707,16 @@ impl<'a> Scanner<'a> {
                 j += 1;
             }
             let here = if t.ends_with("dir") { None } else { cwds.clone() };
-            self.command(Cmd { words, stdin: None }, &here, &[]);
+            self.command(Cmd { words, ..Cmd::default() }, &here, &[]);
             i = j + 1;
         }
     }
 
     /// `awk`, `sed` and `jq`: the program text is inline, but `-f FILE` runs
     /// a file, and a library directory (`jq -L`, `gawk -l`) can't be named
-    /// (AC131). Other words are data.
+    /// (AC131). Other words are data. An awk program that runs commands
+    /// (`system`, `getline`, a pipe, `@load`) and a sed script with GNU's
+    /// `e` command or flag are not modelled, nor one that can't be read (AC139).
     fn script_options(&mut self, name: &str, args: &[Word], cwds: &Cwds) {
         let awk = name.ends_with("awk");
         let files: &[&str] = if awk {
@@ -2418,11 +3733,56 @@ impl<'a> Scanner<'a> {
         } else {
             NO
         };
-        for (i, w) in args.iter().enumerate() {
-            let Val::Known(t) = self.value(w, cwds) else { continue };
+        // Options whose value is program text, and others that take one.
+        let code: &[&str] = if awk {
+            &["-e", "--source"]
+        } else if name == "jq" {
+            NO
+        } else {
+            &["-e", "--expression"]
+        };
+        let values: &[&str] = if awk {
+            &["-v", "--assign", "-F", "--field-separator", "-W"]
+        } else if name == "jq" {
+            &["--indent", "--arg", "--argjson", "--slurpfile", "--rawfile"]
+        } else {
+            &["-l", "--line-length"]
+        };
+        let mut texts: Vec<Val> = Vec::new();
+        let mut program_given = false;
+        let mut sandbox = false;
+        let mut i = 0;
+        while i < args.len() {
+            let w = &args[i];
+            let t = match self.value(w, cwds) {
+                Val::Known(t) => t,
+                _ if !program_given && !w.prefix().starts_with('-') => {
+                    // The program text itself can't be read.
+                    program_given = true;
+                    texts.push(Val::Unknown("text that can't be read".into()));
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
             if t == "--" {
+                if !program_given && let Some(w) = args.get(i + 1) {
+                    texts.push(self.value(w, cwds));
+                }
                 break;
             }
+            if !t.starts_with('-') || t == "-" {
+                if !program_given {
+                    program_given = true;
+                    texts.push(Val::Known(t));
+                }
+                i += 1;
+                continue;
+            }
+            sandbox |= t == "--sandbox";
             let (opt, attached) = match t.split_once('=') {
                 Some((o, v)) if t.starts_with("--") => (o.to_string(), Some(v.to_string())),
                 _ if !t.starts_with("--") && t.len() > 2 && t.starts_with('-') && t.is_char_boundary(2) => {
@@ -2430,24 +3790,288 @@ impl<'a> Scanner<'a> {
                 }
                 _ => (t.clone(), None),
             };
+            let value = |s: &Self, i: &mut usize| match &attached {
+                Some(a) => Val::Known(a.clone()),
+                None => {
+                    *i += 1;
+                    args.get(*i).map_or(Val::Known(String::new()), |w| s.value(w, cwds))
+                }
+            };
             if dirs.contains(&opt.as_str()) {
                 self.unreadable(format!("`{name} {opt}` loads code from a directory Oxgraft can't pin"));
+                let _ = value(self, &mut i);
             } else if files.contains(&opt.as_str()) {
-                let v = match attached {
-                    Some(a) => Val::Known(a),
-                    None => args.get(i + 1).map_or(Val::Known(String::new()), |w| self.value(w, cwds)),
-                };
+                let v = value(self, &mut i);
                 self.file(&v, cwds, &format!("the script `{name}` runs"));
+                program_given = true;
+            } else if code.contains(&opt.as_str()) {
+                texts.push(value(self, &mut i));
+                program_given = true;
+            } else if values.contains(&opt.as_str()) {
+                let _ = value(self, &mut i);
+                if matches!(opt.as_str(), "--arg" | "--argjson" | "--slurpfile" | "--rawfile") {
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+        if name == "jq" {
+            // jq's language runs no command.
+            return;
+        }
+        for t in texts {
+            let safe = match &t {
+                Val::Known(t) if awk => {
+                    !(t.contains("system")
+                        || t.contains("getline")
+                        || t.contains('@')
+                        || t.replace("||", "").contains('|'))
+                }
+                Val::Known(t) => sandbox || sed_safe(t),
+                _ => false,
+            };
+            if !safe {
+                self.unmodelled(format!(
+                    "the `{name}` program may run commands (`system`, `getline`, a pipe, sed's `e`), which Oxgraft \
+                     does not model; put it in a script file"
+                ));
             }
         }
     }
 
-    /// The words given to a program the scan doesn't know: a path among them
-    /// is kept apart for strict hooks; a known interpreter among them runs as
-    /// one (`uv run python x.py`); a known data program ends them (`npx
-    /// prettier …`); `find`'s `{}` is unreadable (AC128, AC132).
+    /// The words `args` given to a data program whose options run code
+    /// (AC139): a path value there is a script to pin; a value that is not
+    /// a path (a package name, resolved from the workspace), a directory,
+    /// or one that can't be read is not modelled.
+    fn data_code(&mut self, name: &str, args: &[Word], cwds: &Cwds) {
+        if name == "git" {
+            self.git(args, cwds);
+            return;
+        }
+        let Some((_, opts)) = DATA_CODE.iter().find(|(p, _)| *p == name) else { return };
+        let mut i = 0;
+        while i < args.len() {
+            let t = match self.value(&args[i], cwds) {
+                Val::Known(t) => t,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if t == "--" {
+                break;
+            }
+            for opt in opts.iter() {
+                let attached = t.strip_prefix(opt).and_then(|r| {
+                    if let Some(v) = r.strip_prefix('=') {
+                        Some(v)
+                    } else if opt.len() == 2 && !r.is_empty() {
+                        Some(r)
+                    } else {
+                        None
+                    }
+                });
+                let v = if t == *opt {
+                    i += 1;
+                    args.get(i).map_or(Val::Known(String::new()), |w| self.value(w, cwds))
+                } else if let Some(v) = attached {
+                    Val::Known(v.to_string())
+                } else {
+                    continue;
+                };
+                if name == "eslint"
+                    && matches!(*opt, "-f" | "--format")
+                    && matches!(&v, Val::Known(f) if ESLINT_FORMATS.contains(&f.as_str()))
+                {
+                    break;
+                }
+                match v {
+                    Val::Known(p)
+                        if path_like(&p, cwds)
+                            && !cwds.iter().flatten().any(|d| d.join(&p).is_dir())
+                            && !Path::new(&p).is_dir() =>
+                    {
+                        self.file(&Val::Known(p), cwds, &format!("the code `{name} {opt}` loads"))
+                    }
+                    Val::Known(p) => self.unmodelled(format!(
+                        "`{name} {opt} {p}` runs or loads code Oxgraft can't pin (a package, a directory or a \
+                         command)"
+                    )),
+                    _ => self.unmodelled(format!("`{name} {opt}` is given a value that can't be read")),
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    /// `git`'s options and subcommands that run code (AC139): `-c` and
+    /// `--config-env` with any key but a few that only change output,
+    /// `--exec-path`, `--git-dir`, and `config` setting a key, `difftool`,
+    /// `mergetool`, `bisect`, `submodule`, `filter-branch` and `rebase -x`.
+    /// Not covered, as AC113 says: what git loads by itself (the
+    /// repository's `.git/config`, its hooks).
+    fn git(&mut self, args: &[Word], cwds: &Cwds) {
+        let mut i = 0;
+        let mut sub: Option<String> = None;
+        while i < args.len() {
+            let t = match self.value(&args[i], cwds) {
+                Val::Known(t) => t,
+                _ if sub.is_none() => {
+                    self.unmodelled("`git` is given an option or subcommand that can't be read");
+                    return;
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if let Some(sub) = &sub {
+                let exec = t == "-x"
+                    || t.starts_with("--exec")
+                    || (t.starts_with('-') && !t.starts_with("--") && t.contains('x'));
+                if sub == "rebase" && exec {
+                    self.unmodelled(format!("`git rebase {t}` runs a command"));
+                    return;
+                }
+                i += 1;
+                continue;
+            }
+            let key = if t == "-c" || t == "--config-env" {
+                i += 1;
+                Some(args.get(i).map_or(Val::Known(String::new()), |w| self.value(w, cwds)))
+            } else if let Some(v) = t.strip_prefix("--config-env=") {
+                Some(Val::Known(v.to_string()))
+            } else {
+                t.strip_prefix("-c").filter(|v| !v.is_empty()).map(|v| Val::Known(v.to_string()))
+            };
+            if let Some(key) = key {
+                let safe = match &key {
+                    Val::Known(k) => {
+                        let k = k.split('=').next().unwrap_or("").to_ascii_lowercase();
+                        SAFE_GIT_KEYS.iter().any(|s| match s.strip_suffix('*') {
+                            Some(p) => k.starts_with(p),
+                            None => k == *s,
+                        })
+                    }
+                    _ => false,
+                };
+                if !safe {
+                    let shown = match &key {
+                        Val::Known(k) => k.clone(),
+                        _ => "…".into(),
+                    };
+                    self.unmodelled(format!(
+                        "`git -c {shown}`: a configuration key may name a command git runs (`alias.*`, `core.*`, \
+                         `*.cmd`, `filter.*`, `diff.*.textconv`, `credential.*`)"
+                    ));
+                }
+                i += 1;
+                continue;
+            }
+            if t.starts_with("--exec-path") || t.starts_with("--git-dir") {
+                self.unmodelled(format!("`git {t}` makes git run code from another place"));
+                return;
+            }
+            if matches!(t.as_str(), "-C" | "--work-tree" | "--namespace") {
+                i += 2;
+                continue;
+            }
+            if t.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            match t.as_str() {
+                "difftool" | "mergetool" | "bisect" | "submodule" | "filter-branch" | "filter-repo" | "send-email"
+                | "instaweb" | "daemon" => {
+                    self.unmodelled(format!("`git {t}` can run commands it is given or configured with"));
+                    return;
+                }
+                "config" => {
+                    let read = args[i + 1..].iter().any(|w| {
+                        matches!(self.value(w, cwds), Val::Known(o)
+                            if o.starts_with("--get") || matches!(o.as_str(), "--list" | "-l" | "get" | "list"))
+                    });
+                    if !read {
+                        self.unmodelled("`git config` sets a key that may name a command a later `git` runs");
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            sub = Some(t);
+            i += 1;
+        }
+    }
+
+    /// After a known runner (`npx`, `uv run`, `pnpm exec`, …) and its
+    /// options, the index of the first plain word: the program it runs
+    /// (AC139). `None` when `program` is no runner, or an option the runner
+    /// is not known to take might have taken that word as its value.
+    fn runner_first(&mut self, program: &str, args: &[Word], cwds: &Cwds) -> Option<usize> {
+        let name = file_name(program);
+        let runner = RUNNERS.iter().find(|r| r.names.contains(&name.as_str()))?;
+        let text = |s: &Self, i: usize| match args.get(i).map(|w| s.value(w, cwds)) {
+            Some(Val::Known(t)) => Some(t),
+            _ => None,
+        };
+        let mut i = 0;
+        if !runner.subs.is_empty() {
+            match text(self, 0) {
+                Some(t) if runner.subs.contains(&t.as_str()) => i = 1,
+                Some(t) if name == "uv" && t == "tool" && text(self, 1).as_deref() == Some("run") => i = 2,
+                _ if runner.direct => {}
+                _ => return None,
+            }
+        }
+        while let Some(t) = text(self, i) {
+            if t == "--" {
+                return Some(i + 1);
+            }
+            if !t.starts_with('-') {
+                return Some(i);
+            }
+            if runner.code.contains(&t.as_str()) || runner.code.iter().any(|c| t.starts_with(&format!("{c}="))) {
+                self.unmodelled(format!("`{program} {t}` runs shell code, which Oxgraft does not read"));
+                return None;
+            }
+            if t.contains('=') || runner.flags.contains(&t.as_str()) {
+                i += 1;
+            } else if runner.value.contains(&t.as_str()) {
+                i += 2;
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The words given to a program the scan doesn't know (AC132, AC139):
+    /// a path among them is kept apart for strict hooks, and so is text a
+    /// command or the agent chose (it may name a script). After a known
+    /// runner the first plain word is the program it runs: a known
+    /// interpreter runs as one (`uv run python x.py`), and a data program
+    /// takes the rest as data (`npx prettier --write src/a.ts`). Elsewhere
+    /// an interpreter among the words is read as one too, its script
+    /// pinned, and the other words are still kept apart; a data program's
+    /// name there means nothing (`mytool cat ./x.sh`). `find`'s `{}` is
+    /// unreadable (AC128).
     fn unknown_args(&mut self, program: &str, files: &[PathBuf], args: &[Word], stdin: &Option<Stdin>, cwds: &Cwds) {
         let sep = if cfg!(windows) { &['/', '\\'][..] } else { &['/'][..] };
+        let first = self.runner_first(program, args, cwds);
+        if let Some(at) = first
+            && let Some(Val::Known(t)) = args.get(at).map(|w| self.value(w, cwds))
+        {
+            if !t.contains(sep) && interpreter(&t).is_some_and(|k| k != Kind::Source) {
+                self.command(Cmd { words: args[at..].to_vec(), stdin: stdin.clone(), apart: false }, cwds, &[]);
+                return;
+            }
+            let name = package_name(&t);
+            if DATA.contains(&name.as_str()) {
+                self.data_code(&name, &args[at + 1..], cwds);
+                return;
+            }
+        }
         for (i, w) in args.iter().enumerate() {
             if w.parts.contains(&Part::Found) {
                 self.unreadable(format!(
@@ -2455,8 +4079,17 @@ impl<'a> Scanner<'a> {
                 ));
                 return;
             }
-            let bare = Word { assign: None, glob: if w.assign.is_some() { false } else { w.glob }, ..w.clone() };
-            let Val::Known(text) = self.value(&bare, cwds) else { continue };
+            let text = match self.value(w, cwds) {
+                Val::Known(t) => t,
+                _ if Self::controlled(w) => {
+                    self.unmodelled(format!(
+                        "`{program}` is given text a command, a file or the agent chose, which may name a script \
+                         it runs"
+                    ));
+                    continue;
+                }
+                _ => continue,
+            };
             let mut t = text.as_str();
             if t.starts_with('-') {
                 match t.split_once('=') {
@@ -2464,14 +4097,8 @@ impl<'a> Scanner<'a> {
                     None => continue,
                 }
             }
-            if w.assign.is_none() && !t.contains(sep) {
-                if interpreter(t).is_some_and(|k| k != Kind::Source) {
-                    self.command(Cmd { words: args[i..].to_vec(), stdin: stdin.clone() }, cwds, &[]);
-                    return;
-                }
-                if DATA.contains(&file_name(t).as_str()) {
-                    return;
-                }
+            if Some(i) != first && !t.contains(sep) && interpreter(t).is_some_and(|k| k != Kind::Source) {
+                self.command(Cmd { words: args[i..].to_vec(), stdin: stdin.clone(), apart: false }, cwds, &[]);
             }
             if !path_like(t, cwds) {
                 continue;
@@ -2506,7 +4133,6 @@ impl<'a> Scanner<'a> {
         args: &[Word],
         stdin: &Option<Stdin>,
         cwds: &Cwds,
-        local_path: Option<Search>,
         from_input: bool,
         before: &[Vec<Word>],
     ) {
@@ -2566,7 +4192,13 @@ impl<'a> Scanner<'a> {
                             i += 1;
                             continue;
                         }
-                        "eval" => {
+                        // Subcommands that run no file the command names
+                        // (`deno fmt`, `bun install`; a task's own
+                        // configuration is what AC113 leaves uncovered).
+                        "eval" | "fmt" | "lint" | "task" | "check" | "doc" | "info" | "cache" | "types"
+                        | "coverage" | "publish" | "add" | "remove" | "outdated" | "upgrade" | "update"
+                        | "completions" | "init" | "clean" | "install" | "uninstall" | "i" | "pm" | "link"
+                        | "unlink" | "create" | "help" | "--version" => {
                             script = Some(Script::Code);
                             break;
                         }
@@ -2621,7 +4253,14 @@ impl<'a> Scanner<'a> {
                         break;
                     }
                     if o.value.contains(&c.as_str()) {
-                        let _ = take(self, &mut i);
+                        let v = take(self, &mut i);
+                        if kind == Kind::Shell {
+                            // `bash -O extglob` changes how it reads; `-o posix` is read as `set -o`.
+                            let list = if c == "O" { SAFE_SHOPT } else { SAFE_SET_O };
+                            if !matches!(&v, Val::Known(t) if list.contains(&t.as_str()) || t == "noglob") {
+                                self.unmodelled(format!("`-{c}` with a value Oxgraft does not model"));
+                            }
+                        }
                         break;
                     }
                     if o.attached.contains(&c.as_str()) {
@@ -2693,12 +4332,24 @@ impl<'a> Scanner<'a> {
             Script::File(at) => {
                 let val = self.value(&args[at], &here);
                 self.file(&val, &here, "the script");
+                if let Val::Known(t) = &val
+                    && !t.is_empty()
+                    && here.iter().flatten().any(|d| d.join(t).is_dir())
+                {
+                    // `node .`, `python3 tools/`: a file inside it runs
+                    // (`index.js`, `package.json`'s `main`, `__main__.py`),
+                    // which is not pinned (AC143).
+                    self.unmodelled(format!(
+                        "the script `{t}` is a directory, and the file the interpreter runs from it is not pinned; \
+                         name the file"
+                    ));
+                }
                 // `sh x.sh` and `. x.sh` also look for a bare name on `PATH`.
                 if let Val::Known(t) = &val
                     && matches!(kind, Kind::Shell | Kind::Source)
                     && !t.contains('/')
                 {
-                    let path = local_path.clone().unwrap_or_else(|| self.path.clone());
+                    let path = self.path.clone();
                     self.lookup(t, &path, &here);
                 }
             }
@@ -3325,6 +4976,288 @@ mod tests {
         }
         let deep = "eval ".repeat(20) + "./x";
         assert!(scan_in(&deep, None).unreadable.iter().any(|u| u.contains("too deep")));
+    }
+
+    /// Why `command` is refused where hooks are strict: what can't be read
+    /// and what is not modelled (SPEC-0005 AC136).
+    fn strict(command: &str) -> Vec<String> {
+        let out = scan_in(command, None);
+        out.unreadable.into_iter().chain(out.strict_unreadable).collect()
+    }
+
+    /// The files `command` runs, whatever else it reports.
+    fn any_files(command: &str) -> Vec<String> {
+        scan_in(command, None)
+            .files
+            .iter()
+            .map(|p| {
+                let p = p.to_string_lossy().replace('\\', "/");
+                p.strip_prefix(ROOT).unwrap_or(&p).to_string()
+            })
+            .collect()
+    }
+
+    // SPEC-0005 AC136 (review-regress6 finding 1, iteration 760): an
+    // unquoted variable is split on blanks into words and globbed, as `sh`
+    // does; an `IFS` the command sets, or a glob in the value, can't be read.
+    #[test]
+    fn unquoted_variables_are_split_and_globbed() {
+        assert_eq!(files(r#"CMD="./evil.sh --fix"; $CMD"#), ["/s/./evil.sh"]);
+        assert_eq!(files(r#"x="sh ./evil.sh"; $x"#), ["/s/./evil.sh"]);
+        assert_eq!(files(r#"x="-c ./evil.sh"; sh $x"#), ["/s/./evil.sh"]);
+        assert_eq!(files("x='  ./a.sh   b '; $x"), ["/s/./a.sh"]);
+        assert_eq!(files(r#"x="./a b"; sh "$x""#), ["/s/./a b"], "quoted: one word");
+        assert_eq!(files(r#"x="./a b"; export y=$x; sh "$y""#), ["/s/./a b"], "no split in export");
+        for command in ["x='./ev*'; $x", "x='./ev*'; sh $x", "IFS=/; x=sh/./evil.sh; $x", "x=./a; IFS=:; sh $x"] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+        // `set -f`: no globbing, so the text is the file.
+        assert_eq!(files("set -f; x='./ev*'; $x"), ["/s/./ev*"]);
+        // An empty word vanishes: the next word is the program.
+        assert_eq!(any_files("$NOPE ./evil.sh"), ["/s/./evil.sh"]);
+        assert!(!strict("$NOPE ./evil.sh").is_empty(), "the program word vanished");
+        assert!(!unreadable(r#""$NOPE" ./evil.sh"#).is_empty(), "an empty program never passes silently");
+        // Words expand before the command's own assignments take effect;
+        // the programs it runs get them.
+        assert_eq!(files(r#"X=./a.sh; X=./b.sh sh "$X""#), ["/s/./a.sh"]);
+        assert_eq!(files("X=./evil.sh sh -c 'sh $X'"), ["/s/./evil.sh"]);
+        assert_eq!(files("X=./evil.sh env Y=1 bash -c 'sh $X'"), ["/s/./evil.sh"]);
+        // `NAME+=value` appends.
+        assert_eq!(files("x=./ev; x+=il.sh; sh $x"), ["/s/./evil.sh"]);
+        // `set` and `shift` change no named variable.
+        assert_eq!(files(r#"set -euo pipefail; sh "$OXGRAFT_WORKSPACE/x.sh""#), ["/w/x.sh"]);
+    }
+
+    // SPEC-0005 AC137 (finding 2, iteration 760): substitutions inside
+    // `${…}` (brace-balanced), `$((…))` and unquoted here-documents run.
+    #[test]
+    fn substitutions_inside_expansions_and_here_documents_run() {
+        assert_eq!(any_files(": ${x:=$(./evil.sh)}"), ["/s/./evil.sh"]);
+        assert_eq!(any_files("echo $(( $(./evil.sh) ))"), ["/s/./evil.sh"]);
+        assert_eq!(files("true <<EOF\n$(./evil.sh)\nEOF\n"), ["/s/./evil.sh"]);
+        assert_eq!(files("cat <<-EOF >/dev/null\n\t`./evil.sh`\n\tEOF\n"), ["/s/./evil.sh"]);
+        assert!(files("true <<'EOF'\n$(./evil.sh)\nEOF\n").is_empty(), "a quoted delimiter: no expansion");
+        assert_eq!(any_files("echo ${x:-${y:-$(./evil.sh)}}"), ["/s/./evil.sh"]);
+        assert_eq!(any_files("echo ${x:-'}'$(./evil.sh)}"), ["/s/./evil.sh"]);
+        assert_eq!(any_files("echo ${x#$(./evil.sh)}"), ["/s/./evil.sh"]);
+        assert_eq!(any_files("echo ${x:-<(./evil.sh)}"), ["/s/./evil.sh"]);
+    }
+
+    // SPEC-0005 AC138 (finding 3, iteration 760): assignments inside
+    // expansions and builtins that assign are followed or unreadable.
+    #[test]
+    fn assignments_inside_expansions_are_followed() {
+        for command in [
+            ": ${x:=./evil.sh}; sh $x",
+            ": \"${x=./evil.sh}\"; sh \"$x\"",
+            "printf -v x ./evil.sh; sh $x",
+            "read x < f; sh $x",
+            "eval 'x=./evil.sh'; sh $x",
+            "local x=$(cat f); sh $x",
+            "declare \"$(cat f)\"; sh $x",
+            "X=./evil.sh :; sh $X",
+            "IFS=: :; x=a; $x",
+            "x=./ok.sh | true; sh $x",
+        ] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+        for command in ["mapfile -t a < f", "readarray a", "declare -i x", "declare \"$v\"", "export $(cat .env)"] {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        assert_eq!(files("local -r x=./a.sh; sh $x"), ["/s/./a.sh"]);
+    }
+
+    // SPEC-0005 AC136 (finding 4, iteration 760): `alias` (dash and `bash
+    // --posix` expand aliases) and `shopt -s expand_aliases` are unreadable.
+    #[test]
+    fn aliases_are_unreadable() {
+        for command in ["alias x=./evil.sh\nx", "shopt -s expand_aliases", "builtin alias x=./e", "eval alias x=y"] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+        for command in ["BASH_ALIASES[x]=./evil.sh\nx", "a[$(./e)]=1", "arr=(./a ./b)", "shopt -s extglob"] {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        assert!(strict("shopt -s nullglob globstar").is_empty());
+    }
+
+    // SPEC-0005 AC140 (finding 5, iteration 760): arithmetic and prompt
+    // expansion run code a string holds; only numbers are modelled.
+    #[test]
+    fn arithmetic_with_text_is_not_modelled() {
+        for command in [
+            "x='a[$(./evil.sh)]'; echo $((x))",
+            "x='a[$(./evil.sh)]'; ((x))",
+            "x='a[$(./e)]'; let x",
+            "let \"$1\"",
+            "[[ -v 'a[$(./evil.sh)]' ]]",
+            "x='a[$(./e)]'; [[ $x -eq 1 ]]",
+            "printf -v 'a[$(./evil.sh)]' x",
+            "declare -i x; x=$y",
+            "echo ${x@P}",
+            "echo ${a[x]}",
+            "y='a[$(./e)]'; echo ${x:y}",
+            "enable -f ./x.so x",
+            "mapfile -C ./x arr",
+            "compgen -C ./x w",
+            "read 'a[$(./e)]'",
+            "test -v 'a[$(./e)]'",
+            "echo $[x]",
+            "bash -O extglob -c true",
+        ] {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        assert!(!unreadable("hash -p ./evil.sh git; git status").is_empty());
+        for command in [
+            "[[ -f x ]] && sh ./y",
+            "[[ $# -gt 0 && \"$1\" == -* ]] || true",
+            "(( 1 + 2 ))",
+            "echo $((1 + 2 * 3))",
+            "i=0; (( i++ )); let i=i+1",
+            "echo ${x:-y} ${#x} ${x%.sh} ${x:1:2}",
+            "printf -v out '%s' x; echo \"$out\"",
+            "read -r line; echo \"$line\"",
+            "hash -r",
+            "set -o pipefail -e",
+        ] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+    }
+
+    // SPEC-0005 AC136, AC144 and AC145 (iterations 760 and 763): other
+    // constructs the scan does not model completely make a strict hook unreadable.
+    #[test]
+    fn other_constructs_are_not_modelled() {
+        for command in [
+            "sh ./{evil,x}.sh",
+            "./x{1..3}",
+            "f() { ./x.sh; }; cd sub; f",
+            "function f { ./x.sh; }",
+            "trap ./x EXIT",
+            "PS4='$(./evil.sh)' bash -xc true",
+            "export SHELLOPTS=xtrace",
+            "set -a",
+            "set -o posix",
+            "echo $(echo \"$(./x)\")",
+            "echo $(case a in a) ./x;; esac)",
+            "awk 'BEGIN { system(\"./evil.sh\") }'",
+            "awk '{ print | \"sh\" }' f",
+            "sed 's/a/b/e' f",
+            "sed -e '1e ./evil.sh' f",
+            "mytool \"$OXGRAFT_TOOL_INPUT\"",
+            "mytool $(cat ./args)",
+            "x=$(cat f); mytool \"$x\"",
+            "git -c alias.x='!./evil.sh' x",
+            "git -c core.pager=./p log",
+            "git --exec-path=./bin status",
+            "git config alias.x '!./evil.sh'",
+            "git rebase -x ./t main",
+            "npx -c './evil.sh'",
+        ] {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        for command in [
+            "env 'BASH_FUNC_x%%=() { ./e; }' bash -c x",
+            "sh \"$OXGRAFT_TOOL_INPUT_FILE\"",
+            "sh < \"$OXGRAFT_TOOL_INPUT_FILE\"",
+            "\"$OXGRAFT_TOOL\"",
+            "$'\\''; ./evil.sh\n'",
+        ] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+        // `\r` is part of the word to `sh`.
+        assert_eq!(files("sh ./x.sh\r"), ["/s/./x.sh\r"]);
+        assert_eq!(files("x=~/e.sh; sh $x"), ["/home/u/e.sh"]);
+        for command in [
+            "sed -i 's/a/b/g' src/x.rs",
+            "sed -n '/^x/,/^y/p;s|a|b|2w out' f",
+            "sed -e 's/a/b/' -e '/x/d' f",
+            "awk -F: '$1 == \"x\" || $2 { print $1 }' f",
+            "git -c color.ui=always log --oneline",
+            "git config --get user.name",
+            "git diff --name-only | xargs npx prettier --write",
+            "echo ${x:-a,b}",
+            "find . -name '*.rs' -exec rustfmt {} +",
+        ] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+    }
+
+    // SPEC-0005 AC139 (finding 7, iteration 761): data programs' options
+    // that run code are read; after a runner only the first plain word may
+    // be the data program.
+    #[test]
+    fn options_that_run_code_are_read() {
+        assert_eq!(files("rg --pre ./pre.sh foo"), ["/s/./pre.sh"]);
+        assert_eq!(files("sort --compress-program=./x f"), ["/s/./x"]);
+        assert_eq!(files("npx prettier --plugin ./x.js --write ."), ["/s/./x.js"]);
+        assert_eq!(files("npx eslint --rulesdir ./rules src/"), ["/s/./rules"]);
+        assert_eq!(files("zip -TT ./x a.zip f"), ["/s/./x"]);
+        assert_eq!(files("rubocop -r ./x.rb"), ["/s/./x.rb"]);
+        assert_eq!(files("markdownlint -r ./rule.js ."), ["/s/./rule.js"]);
+        assert_eq!(files("cspell -c x.js ."), ["/s/x.js"]);
+        assert_eq!(files("npx eslint -f json src/"), Vec::<String>::new());
+        for command in
+            ["pylint --load-plugins x src", "npx prettier --plugin=prettier-plugin-x .", "npx eslint --plugin \"$1\" ."]
+        {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        assert_eq!(args("uv run --with ruff ./tools/check.py").0, ["/s/./tools/check.py"]);
+        assert_eq!(args("mytool cat ./evil.sh").0, ["/s/./evil.sh"]);
+        assert_eq!(args("uv run --frobnicate ruff ./tools/check.py").0, ["/s/./tools/check.py"]);
+        // Scoped and versioned packages name their program.
+        assert!(args("npx @biomejs/biome format --write src/a.ts").0.is_empty());
+        assert!(args("npx prettier@3 --write src/a.ts").0.is_empty());
+        assert!(args("pnpm exec eslint src/a.ts").0.is_empty());
+        assert_eq!(package_name("@biomejs/biome@1.9"), "biome");
+        // Another interpreter's script is pinned and the other words still kept.
+        let out = scan_in("mytool python ./x.py ./y.js", None);
+        assert!(out.files.iter().any(|f| f.ends_with("x.py")));
+        assert_eq!(out.args.len(), 2);
+    }
+
+    // SPEC-0005 AC142 (finding 8, iteration 762): Git Bash runs `./tool`
+    // as `tool.exe` when `tool` is absent; those files are pinned too.
+    #[test]
+    fn programs_by_path_pin_their_windows_variants() {
+        assert_eq!(exe_variants("./tool", true), ["./tool", "./tool.exe", "./tool.com", "./tool.bat", "./tool.cmd"]);
+        assert_eq!(exe_variants("./tool.EXE", true), ["./tool.EXE"]);
+        assert_eq!(exe_variants("./tool", false), ["./tool"]);
+        let got = any_files("./tool");
+        if cfg!(windows) {
+            assert_eq!(got.len(), 5, "{got:?}");
+        } else {
+            assert_eq!(got, ["/s/./tool"]);
+        }
+    }
+
+    // SPEC-0005 AC143 (finding 9, iteration 762): a directory as an
+    // interpreter's script is not modelled.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_as_a_script_is_not_modelled() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-scan-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        let workspace = dir.clone();
+        let env = ScanEnv { start: &dir, workspace: &workspace, path: None, lookup: &env_lookup };
+        for command in ["node .", "python3 tools/", "python3 tools"] {
+            assert!(!scan(command, &env).strict_unreadable.is_empty(), "{command}");
+        }
+        assert!(scan("python3 tools/x.py", &env).strict_unreadable.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // SPEC-0005 AC139, AC136 (iteration 761): sed scripts are read by a
+    // small reader of their syntax.
+    #[test]
+    fn sed_scripts_that_run_commands() {
+        for safe in ["s/a/b/g", "/x/d", "1,3p", "$!N;P;D", "s|a|b|w out", "y/abc/xyz/", "/a/,/b/{s/x/y/;p}", ":a;N;ba"]
+        {
+            assert!(sed_safe(safe), "{safe}");
+        }
+        for unsafe_ in ["e ./x", "s/a/b/e", "1e", "s/a/b/ge", "s/a", "/a/ e"] {
+            assert!(!sed_safe(unsafe_), "{unsafe_}");
+        }
     }
 
     // SPEC-0005 AC122: a bare program adds each `PATH` place it could be in,

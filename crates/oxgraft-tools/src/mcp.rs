@@ -749,7 +749,7 @@ mod tests {
     fn path_outside_drops_entries_a_sandboxed_command_can_replace() {
         let base = std::env::temp_dir().join(format!("oxgraft-path-outside-mcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        for d in ["ws/real", "outside/bin", "outside/other"] {
+        for d in ["ws/real", "outside/bin", "outside/other", "outside/third"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
         let base = base.canonicalize().unwrap();
@@ -769,9 +769,16 @@ mod tests {
             base.join("through"),
             std::path::PathBuf::from("bin"),
             base.join("outside/other"),
+            // `..` after a workspace directory (SPEC-0005 AC141): `real`
+            // can be replaced by a link, which moves where `..` goes.
+            ws.join("real/../../outside/third"),
+            // `..` after the workspace itself: it can't be replaced.
+            ws.join("../outside/third"),
         ])
         .unwrap();
-        let kept = std::env::join_paths([base.join("outside/bin"), base.join("outside/other")]).unwrap();
+        let kept =
+            std::env::join_paths([base.join("outside/bin"), base.join("outside/other"), ws.join("../outside/third")])
+                .unwrap();
         assert_eq!(path_outside(&ws, &path), kept);
         let _ = std::fs::remove_dir_all(&base);
     }

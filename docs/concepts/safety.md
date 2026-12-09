@@ -189,6 +189,20 @@ against a planted repository:
   a notice names what moved. `cwd = "workspace"` on an entry in your user
   config opts it back into the workspace, at your own risk (see
   [configuration](configuration.md)).
+- **What your hooks run** is pinned at start: the scripts and programs a
+  hook names in the workspace, the temporary directory or a sandbox's
+  writable paths. If the workspace is untrusted or commands run in an OS
+  sandbox, Oxgraft is strict. It runs a hook only if it models every
+  construct in it, and refuses the rest.
+
+  Refused constructs include aliases, functions, `eval`, arrays, `read` or
+  `printf -v` targets, assignments inside `${…}`, arithmetic on text, and
+  prompt expansion. Options that make a program run passed code are refused
+  too (`rg --pre`, `git -c core.pager=…`, awk `system()`, sed `e`), as is a
+  path that climbs out of a writable directory with `..`.
+
+  To keep a hook runnable there, put the logic in a script file and call it
+  as `sh ./script.sh`. See [usage](../usage.md) for the full list.
 - **Oxgraft's own files** under `.oxgraft/` (sessions, locks, undo backups)
   are never written through a symlink; a planted `.oxgraft` or
   `.oxgraft/sessions` link makes the session unsaved, with a warning.
