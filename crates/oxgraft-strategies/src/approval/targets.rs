@@ -135,6 +135,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         functions: Rc::new(
             functions(command).into_iter().chain(if quoted { functions(&plain) } else { HashSet::new() }).collect(),
         ),
+        inert_line: only_inert_commands(command),
         ..Vars::default()
     };
     // A line that keeps a finder's output and signals anything: the pids may
@@ -462,6 +463,9 @@ struct Vars {
     /// The names of the functions the line defines (see [`functions`]):
     /// review fix 464.
     functions: Rc<HashSet<String>>,
+    /// Every command of the line besides loop headers only prints, lists or
+    /// does nothing (see [`only_inert_commands`]): review fix M6.
+    inert_line: bool,
 }
 
 /// How many names a copy of [`Names`] keeps apart from the shared ones
@@ -826,6 +830,26 @@ fn inert(part: &str) -> bool {
             let words: Vec<&str> = raw_words(part).into_iter().map(|w| w.trim_matches(['"', '\''])).collect();
             words.iter().any(|w| takes_command(w)) || runs_commands(&name, &words)
         }
+}
+
+/// Whether every command of `command` (substitutions lifted; they are
+/// judged on their own) is a loop header (`for x in …`, `select x in …`),
+/// an assignment, a reserved word alone (`done`), `:`, `true`, `break`,
+/// `continue`, or [`inert`] (review fix M6, iteration 507).
+fn only_inert_commands(command: &str) -> bool {
+    let (outer, _) = lift_substitutions(command, Cx::default());
+    split_quoted(&flatten_groups(&outer)).into_iter().all(|part| {
+        let words: Vec<&str> = part.split_ascii_whitespace().collect();
+        let skip = words.iter().take_while(|w| RESERVED.contains(w) && !matches!(**w, "for" | "select")).count();
+        let rest = &words[skip..];
+        match rest.first() {
+            None => true,
+            Some(&("for" | "select")) => true,
+            Some(&(":" | "true" | "break" | "continue")) => rest.len() == 1,
+            Some(_) if rest.iter().all(|w| assignment_name(w).is_some()) => true,
+            Some(_) => inert(part),
+        }
+    })
 }
 
 /// Whether the version control or manual program `name` with the words
@@ -2233,10 +2257,70 @@ const RECALLED: &[&str] = &[
 /// Programs that never run their arguments as commands: text, patterns and
 /// messages (`echo rm -r ~`, `grep 'rm -r ~' docs`, `git commit -m 'rm -r ..'`).
 const NOT_RUNNERS: &[&str] = &[
-    "grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack", "jq", "yq", "gojq", "jaq", "git", "gh", "hg", "jj", "svn",
-    "man", "info", "help", "tldr", "whatis", "apropos", "type", "which", "whereis", "cat", "less", "more", "head",
-    "tail", "wc", "ls", "test", "[", "[[", ":", "true", "false", "read", "cd", "pushd", "mkdir", "cp", "mv", "ln",
-    "touch", "tee", "stat", "file", "realpath", "readlink", "basename", "dirname",
+    "grep",
+    "egrep",
+    "fgrep",
+    "zgrep",
+    "rg",
+    "ag",
+    "ack",
+    "jq",
+    "yq",
+    "gojq",
+    "jaq",
+    "git",
+    "gh",
+    "hg",
+    "jj",
+    "svn",
+    "man",
+    "info",
+    "help",
+    "tldr",
+    "whatis",
+    "apropos",
+    "type",
+    "which",
+    "whereis",
+    "cat",
+    "less",
+    "more",
+    "head",
+    "tail",
+    "wc",
+    "ls",
+    "test",
+    "[",
+    "[[",
+    ":",
+    "true",
+    "false",
+    "read",
+    "cd",
+    "pushd",
+    "mkdir",
+    "cp",
+    "mv",
+    "ln",
+    "touch",
+    "tee",
+    "stat",
+    "file",
+    "realpath",
+    "readlink",
+    "basename",
+    "dirname",
+    // Review fix M6 (iteration 507): sizes, trees and checksums of what they
+    // are given, never a program run (`du -sh ~/.cache/*`).
+    "du",
+    "df",
+    "tree",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "b2sum",
+    "cksum",
 ];
 
 /// Programs whose words name files, tests, targets or packages, not a program
@@ -2375,6 +2459,14 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
     // fix 464: `cat() { "$@"; }; cat rm -r ~`).
     let words: Vec<&str> = args.iter().map(|(v, _)| v.as_str()).collect();
     if known && !vars.functions.contains(&name) && !runs_commands(&name, &words) {
+        return None;
+    }
+    // A `for`/`select` header (`for f in /tmp/*`) on a line whose commands
+    // only print, list or do nothing: its words are values nothing runs, so
+    // an outside glob there is no signaller (review fix M6, iteration 507).
+    // Where anything else runs (`$f -9 -1`, `eval`, a script) the header is
+    // judged as before: the loop variable's values aren't followed.
+    if matches!(name.as_str(), "for" | "select") && vars.inert_line && vars.functions.is_empty() {
         return None;
     }
     // `docker exec app rm -r /app/node_modules`, `kubectl exec pod -- rm -r
@@ -3972,7 +4064,8 @@ mod tests {
         let act = |c: &str| Action { tool: "bash".into(), resource: c.into() };
         let allow = vec![Rule::new("bash", "*", Decision::Allow)];
         let extra = ExtraRoots::default();
-        let p = OrderedRules::with_extra(allow).in_workspace(std::path::Path::new("/abs/workspace"))
+        let p = OrderedRules::with_extra(allow)
+            .in_workspace(std::path::Path::new("/abs/workspace"))
             .with_extra_roots(extra.clone());
         let inside = ["rm /data/scratchpad/s-1/a.py", "rm -r /data/scratchpad/s-1/sub", "rm -f /abs/workspace/x"];
         assert!(p.needs_fresh_yes(&act(inside[0])).is_some(), "not known yet: outside");
@@ -5134,6 +5227,36 @@ mod tests {
             "pgrep -f server; kill %1",
             "ps aux | grep node",
             "kill $(cat server.pid)",
+        ]);
+    }
+
+    // Review fix M6 (iteration 507), SPEC-0006 AC249: a `for`/`select`
+    // header's words are values, and `du`, `df`, `tree` and checksum tools
+    // run nothing, so an outside glob there no longer reads as a signaller;
+    // what the loop body or a substitution does is still judged.
+    #[test]
+    fn loop_headers_and_size_tools_with_outside_globs_are_no_signallers() {
+        assert_not_rails(&[
+            "for f in /tmp/*; do cat $f; done",
+            "for f in $(mktemp -d)/*; do :; done",
+            "D=$(mktemp -d); for f in \"$D\"/*; do echo \"$f\"; done",
+            "select f in /var/log/*; do echo $f; break; done",
+            "du -sh ~/.cache/*",
+            "du -sh /var/log/*",
+            "sha256sum /tmp/* > sums.txt",
+        ]);
+        assert_rails(&[
+            "for f in /tmp/*; do rm -r $f; done",
+            "for x in $(pkill node); do :; done",
+            "for x in $(rm -r ~); do :; done",
+            "for p in $(pgrep node); do kill $p; done",
+            "for f in /bin/k*; do $f -9 -1; done",
+            "for f in /bin/*; do \"$f\" -9 -1; done",
+            "for f in /bin/k*; do eval \"$f -9 -1\"; done",
+            "for f in /tmp/*; do sh $f; done",
+            "for f in /tmp/*; do cat $f | sh; done",
+            "du -sh ~/.cache/* | xargs rm -r",
+            "fakeroot /tmp/* -9 -1",
         ]);
     }
 

@@ -626,7 +626,8 @@ mod tests {
         // SPEC-0003 AC168 (review fix M3, iteration 504): found by the session
         // id even when the workspace moved (another hash); another session's,
         // a link and an odd id are left alone.
-        for name in ["20261209-101010-ffff-0123abcd", "20261209-101010-ffff-89abcdef", "20261209-101010-ffffx-0123abcd"] {
+        for name in ["20261209-101010-ffff-0123abcd", "20261209-101010-ffff-89abcdef", "20261209-101010-ffffx-0123abcd"]
+        {
             std::fs::create_dir_all(root.join(name).join("sub")).unwrap();
         }
         #[cfg(unix)]

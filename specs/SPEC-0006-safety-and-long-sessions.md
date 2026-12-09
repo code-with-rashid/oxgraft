@@ -1315,3 +1315,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   from the newest modification anywhere in a scratchpad (the directory and
   everything below it, links not followed), so a file changed in a
   subdirectory keeps it; one with more than 10 000 entries is never swept.
+- **AC249** (GRAFT-0195, review fix M6, iteration 507) A glob outside the
+  workspace is no signal rail where nothing runs what it names: `du`, `df`,
+  `tree` and checksum tools never run their arguments (`du -sh ~/.cache/*`),
+  and a `for`/`select` header's words are values when every other command
+  on the line only prints, lists, assigns or does nothing (`for f in
+  /tmp/*; do cat $f; done`, `for f in $(mktemp -d)/*; do :; done`). Where
+  anything else runs (`for f in /bin/k*; do $f -9 -1; done`, `eval`, `sh
+  $f`, `| sh`) the header is judged as before; substitutions in it always
+  are (`for x in $(pkill node)`).

@@ -238,3 +238,20 @@ written and with quotes removed) or runs `eval`, and names a sender, is a
 rail (SPEC-0006 AC232). Function lines without a sender (`build() { cargo
 build "$@"; }`) stay allowed. Test:
 `functions_and_eval_beside_any_signal_are_rails`.
+
+## Review fix (iteration 507)
+
+M6 of review 498: `for f in /tmp/*; do cat $f; done`, `for f in $(mktemp
+-d)/*; do :; done` and `du -sh ~/.cache/*` asked with "it signals processes
+beyond its own": the loop header and `du` were read as unknown runners, and
+an outside glob among their words as each signaller it might name. `du`,
+`df`, `tree` and checksum tools join the programs that never run their
+words, and a `for`/`select` header is skipped when every other command on
+the line only prints, lists, assigns or does nothing
+(`only_inert_commands`); otherwise (`$f -9 -1`, `eval`, `sh $f`) it is
+judged as before. On the review's corpora (53 321 commands) 27 verdicts went
+from rail to allowed, all such headers or `du`, none the other way (SPEC-0006
+AC249). Left as is: an unknown program with an outside glob argument
+(`mytool /tmp/*`) still gives the signal reason, since the glob may name a
+signaller it runs. Test:
+`loop_headers_and_size_tools_with_outside_globs_are_no_signallers`.
