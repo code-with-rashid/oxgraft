@@ -133,7 +133,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
   - [x] (415) GRAFT-0199 minimal-scaffolding eval profile (tool allowlist + system-prompt override)
   - [x] (416) GRAFT-0200 opt-in model fallback chain with rests
-  - [ ] GRAFT-0198 model-directed context pruning: write the ADR (proposed) now; implement after 0199 results
+  - [x] GRAFT-0198 ADR 0017 (proposed): request-view stubs via a `prune_context` tool, stored history untouched
+  - [ ] GRAFT-0198 implementation: blocked on GRAFT-0199 eval results and maintainer acceptance of ADR 0017
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
@@ -384,5 +385,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 03:45: review of 387–399: 4 serious (exponential time on short brace/extglob/variable lines; a panic on `FOO=1 > out.txt` under an allow rule; `cd`/variable tracking ignores subshells, `||`, failed `cd`, `unset`), 4 correctness (`cargo test skill` asks; `-$PPID` missed; mktemp with suffix). CI flakes fixed (macOS hook-interrupt timing, Windows signal test). Fixes 400+ started (R44).
 - 2026-12-09 03:55: discovery: added freehand and janus (30 harnesses), proposals GRAFT-0197–0200; 0197, 0199, 0200 started.
 - 2026-12-09 04:00: GRAFT-0197, 0199, 0200 merged as opt-in trials (414–416); review fixes 400–411 merged (no panics or >200 ms lines in 183k fuzzed inputs).
+- 2026-12-09 04:20: ADR 0017 (model-directed context pruning, proposed) written for GRAFT-0198; implementation waits for 0199 evidence and the maintainer.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).

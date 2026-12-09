@@ -60,6 +60,8 @@ skipped files and bash names the signal that killed a command (0196).
 `summary-fallback` (0159), `hashline` (0172), `lean-context` (0111/0155), `minimal` (0199: profile `tools` allowlist and `system_prompt` override; tests Freehand's minimal-scaffolding claim). Interactive additions:
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`
 (0164).
+Proposed and waiting for the maintainer: ADR 0017 (model-directed context
+pruning, GRAFT-0198; request-view stubs, stored history untouched), ADR 0018.
 
 **Docs:** `docs/README.md` is the entry point: getting started, a no-key
 tutorial with the `mock:` model, six concept pages with Mermaid diagrams
