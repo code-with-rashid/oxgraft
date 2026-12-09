@@ -32,6 +32,9 @@ ctrlc = "3"
 [target.'cfg(unix)'.dependencies]
 # SIGTERM/SIGHUP stop background commands before exiting (ctrlc only sees SIGINT).
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
+# Discard input typed before an approval prompt (GRAFT-0213): `tcflush`
+# without `unsafe`; already in the tree through oxgraft-core and oxgraft-tools.
+rustix = { version = "1", default-features = false, features = ["std", "termios"] }
 
 [lints]
 workspace = true

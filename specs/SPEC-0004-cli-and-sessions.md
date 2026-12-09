@@ -508,3 +508,18 @@ otherwise an error explaining how to choose one.
   a line of input that is not valid UTF-8 is decoded lossily (invalid bytes
   become U+FFFD) with a warning, and the chat goes on with the following
   lines instead of ending with exit 2.
+- **AC82** (iteration 716; GRAFT-0213, after Codewhale v0.10.5) When stdin
+  is a terminal, a line read less than 750 ms after an approval prompt (a
+  tool call or a sandbox expansion) was shown never answers it, whatever it
+  says (`ok`, `sure`, `always`, free text): a notice names the line as
+  typed before the prompt appeared and the prompt is shown again, with its
+  own new 750 ms. So text typed or pasted while the agent worked (still in
+  the terminal's queue or already buffered by the chat's reader) cannot
+  approve or answer it. End of input still declines.
+- **AC83** (iteration 716; GRAFT-0213) On Unix, input the terminal holds
+  unread is discarded (`tcflush`, input queue) each time an approval prompt
+  is shown. Windows has no safe call for it, so there, and wherever the
+  discard fails, AC82's window alone sets such input aside.
+- **AC84** (iteration 716; GRAFT-0213, keeps AC51) Answers that are not
+  read from a terminal (`chat --approvals-from-stdin` with piped stdin) are
+  taken as they come, with no window and nothing discarded.

@@ -93,7 +93,8 @@ What matters to a coding harness, compared with Oxgraft:
   typing, is ignored** so a held, in-flight or pasted Enter can't approve; `default_selection = "deny"` makes Enter
   refuse (#5293). Oxgraft's Enter already denies, but **typed-ahead text answers its prompts** (by reading:
   `TerminalApprover::ask` reads the next stdin line, nothing discards earlier input, and "ok …"/"sure …"/"go …"
-  count as yes). Proposed as **GRAFT-0213**.
+  count as yes). Proposed as **GRAFT-0213**; trial since iteration 716 (terminal prompts set aside lines read
+  within 750 ms and, on Unix, discard unread input).
 - **Language servers start only in a folder the user approved for that exact command line** (`/lsp approve`), because
   a server runs project build scripts outside the sandbox. Oxgraft (GRAFT-0165) already takes the program only from
   user config, never project-local, runs it under the shell's sandbox or refuses, and asks approval; converging.

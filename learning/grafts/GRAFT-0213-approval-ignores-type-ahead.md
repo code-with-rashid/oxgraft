@@ -2,13 +2,13 @@
 id: GRAFT-0213
 title: Input typed before an approval prompt appeared never answers it
 kind: adopt
-status: proposed
+status: trial
 seam: approval
 donor: codewhale
 donor_version: "v0.10.5"
 license: MIT
 origin: clean-room
-strategy: ""
+strategy: ""  # none: CLI approval UI (TerminalApprover type-ahead guard), on for a terminal; no seam, no flag
 opened: 2026-12-09
 decided: ""
 ---
@@ -79,13 +79,48 @@ of `oxgraft-tools` and `oxgraft-core`).
 
 ## Implementation
 
-Proposed, not implemented. CLI only (`TerminalApprover`), no seam change:
-before printing the prompt, drop what std's `Stdin` has already buffered
-(needs care: `fill_buf` blocks when that buffer is empty, so the chat loop
-may have to own its reader instead) and flush the tty input queue
-(`TCIFLUSH`); fail safe: if either can't be done,
-treat any line that arrives within the guard window as not an answer. A
-SPEC-0004 criterion next to AC51.
+Trial, iteration 716 (SPEC-0004 AC82, AC83, AC84). CLI only, no seam and no
+strategy: `TerminalApprover::prompt_and_read` in `crates/oxgraft-cli/src/main.rs`,
+used by the tool-call prompt and the sandbox expansion prompt.
+
+- **Window** (`TYPE_AHEAD_WINDOW`, 750 ms as in Codewhale): a line read less
+  than 750 ms after the prompt was printed is not an answer. A notice names
+  it ("ignored "…": it was typed before this prompt appeared. Answer
+  again.") and the prompt is printed again, with a new window. This covers
+  both stores of early input: what is still in the terminal's queue and
+  what std's shared `Stdin` buffer already holds from the chat loop's
+  reader (a multi-line paste), since both come back at once. So the chat
+  loop did not have to own its reader, and nothing blocks on `fill_buf`.
+- **Discard** (Unix): `rustix::termios::tcflush(stdin, IFlush)` before each
+  prompt, safe, no `unsafe`; `rustix` was already in the tree through
+  `oxgraft-core` and `oxgraft-tools`, the CLI only enables its `termios`
+  feature (no new crate in `Cargo.lock`). It cannot reach std's buffer, so
+  the window stays the guarantee. **Windows**: `FlushConsoleInputBuffer`
+  is reachable only through `unsafe` (`windows-sys`), so nothing is
+  discarded there and the window alone applies; a pasted block then costs
+  one notice per line instead of being dropped silently. A failed
+  `tcflush` is ignored for the same reason.
+- **Piped answers** (`chat --approvals-from-stdin`) are not guarded
+  (SPEC-0004 AC84, keeping AC51); `run` and `chat` use `TerminalApprover`
+  on a terminal only, and there the guard is on.
+
+The early lines are dropped, not kept as the next chat message: what
+reaches a prompt was meant for the conversation, but re-queueing it would
+need the chat loop to share a reader with the approver; the notice shows
+the text so it can be sent again.
+
+**On by default, no flag (why).** AGENTS.md lets defaults change only with
+evidence, and that rule is about strategies and `profiles/default.toml`.
+This touches neither: no seam is consulted, no profile differs, and the
+change only refuses to take keystrokes the user typed before seeing the
+prompt as a decision about it (fail closed on an approval). The cost is a
+re-ask when someone answers within 750 ms of the prompt appearing. A
+profile flag would leave the default terminal prompt open to the failure
+it fixes while a trial ran, and there is no strategy to compare: the
+evaluation below is about whether the guard ever drops a real answer.
+Tests: `type_ahead_never_answers_an_approval_prompt`,
+`piped_answers_are_not_guarded`. A pty-driven test is still to do (no pty
+crate in the tree; not added for this).
 
 ## Evaluation
 
@@ -95,7 +130,9 @@ SPEC-0004 criterion next to AC51.
 | default (before) | | | | | |
 | with this graft | | | | | |
 
-A pty-driven CLI test with the `mock:` provider; no model eval needed.
+A pty-driven CLI test with the `mock:` provider; no model eval needed. To
+watch in the trial: how often the notice fires on a real answer (an answer
+typed within 750 ms of the prompt).
 
 ## Decision
 

@@ -1733,7 +1733,7 @@ fn run(
     let approver: Box<dyn Approver> = if common.yes || json || !std::io::stdin().is_terminal() {
         if common.yes { Box::new(Unattended::new(common.yes_risky, &s.ws)) } else { Box::new(Fixed(Answer::No)) }
     } else {
-        Box::new(TerminalApprover::new(&s.ws))
+        Box::new(TerminalApprover::new(&s.ws, true))
     };
     if !json
         && !output.quiet
@@ -2523,7 +2523,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
     let approver: Box<dyn Approver> = if common.yes {
         Box::new(Unattended::new(common.yes_risky, &s.ws))
     } else if std::io::stdin().is_terminal() || approvals_from_stdin {
-        Box::new(TerminalApprover::new(&s.ws))
+        // Only a terminal is guarded against type-ahead (GRAFT-0213): piped
+        // answers are read as they come (SPEC-0004 AC84).
+        Box::new(TerminalApprover::new(&s.ws, std::io::stdin().is_terminal()))
     } else {
         eprintln!(
             "oxgraft: notice: stdin is not a terminal: actions that need approval are declined (pass --yes to approve them)"
@@ -3046,11 +3048,65 @@ impl Approver for Unattended {
 struct TerminalApprover {
     /// The workspace root for the target rails (review fix 376).
     workspace: Vec<String>,
+    /// On a terminal: lines read sooner than this after a prompt appeared
+    /// were typed before it, and don't answer it (GRAFT-0213). `None` when
+    /// answers are piped (SPEC-0004 AC51's `--approvals-from-stdin`).
+    type_ahead: Option<std::time::Duration>,
 }
 
+/// GRAFT-0213 (after Codewhale v0.10.5's 750 ms Enter guard; clean-room): a
+/// line that arrives this soon after an approval prompt is shown was typed
+/// (or pasted) before it, or was already on its way, so it is set aside and
+/// the prompt asked again (SPEC-0004 AC82).
+const TYPE_AHEAD_WINDOW: std::time::Duration = std::time::Duration::from_millis(750);
+
 impl TerminalApprover {
-    fn new(ws: &Path) -> Self {
-        Self { workspace: oxgraft_strategies::approval::workspace_roots(ws) }
+    /// `terminal`: stdin is an interactive terminal, so type-ahead is guarded.
+    fn new(ws: &Path, terminal: bool) -> Self {
+        Self {
+            workspace: oxgraft_strategies::approval::workspace_roots(ws),
+            type_ahead: terminal.then_some(TYPE_AHEAD_WINDOW),
+        }
+    }
+
+    /// Show `prompt` and read one answer into `answer`; 0 at end of input.
+    /// With the type-ahead guard (GRAFT-0213), what the terminal holds unread
+    /// is discarded first, and a line read within the window is not returned:
+    /// a notice names it and the prompt is shown again (SPEC-0004 AC82, AC83).
+    fn prompt_and_read(&self, prompt: &str, answer: &mut String) -> usize {
+        loop {
+            if self.type_ahead.is_some() {
+                discard_pending_input();
+            }
+            eprint!("{prompt}");
+            let _ = std::io::stderr().flush();
+            let shown = std::time::Instant::now();
+            answer.clear();
+            let n = read_answer(answer);
+            match self.type_ahead {
+                Some(window) if n > 0 && shown.elapsed() < window => {
+                    let line = answer.trim();
+                    let cut: String = line.chars().take(60).collect();
+                    let more = if cut.len() < line.len() { "…" } else { "" };
+                    eprintln!(
+                        "    ignored \"{}{more}\": it was typed before this prompt appeared. Answer again.",
+                        printable(&cut)
+                    );
+                }
+                _ => return n,
+            }
+        }
+    }
+}
+
+/// Drop what was typed at the terminal and not read yet (SPEC-0004 AC83).
+/// Unix only (`tcflush`, safe through rustix); Windows has no safe call for
+/// it, so there the time window alone sets such input aside. A failure is
+/// ignored for the same reason: the window still applies.
+fn discard_pending_input() {
+    #[cfg(unix)]
+    {
+        let _ = rustix::termios::tcflush(std::io::stdin(), rustix::termios::QueueSelector::IFlush);
     }
 }
 
@@ -3067,12 +3123,24 @@ thread_local! {
     static ANSWERS: std::cell::RefCell<Vec<(&'static str, Option<bool>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A scripted answer that starts with `~` is typed this long after the
+/// prompt appeared (GRAFT-0213 tests); others arrive at once.
+#[cfg(test)]
+const LATE_ANSWER: std::time::Duration = std::time::Duration::from_millis(250);
+
 #[cfg(test)]
 fn read_answer(line: &mut String) -> usize {
     ANSWERS.with_borrow_mut(|answers| {
         let Some(next) = answers.iter_mut().find(|(_, open)| open.is_none()) else { return 0 };
         next.1 = Some(indicator::testing::prompt_open());
-        line.push_str(next.0);
+        let text = match next.0.strip_prefix('~') {
+            Some(late) => {
+                std::thread::sleep(LATE_ANSWER);
+                late
+            }
+            None => next.0,
+        };
+        line.push_str(text);
         line.push('\n');
         line.len()
     })
@@ -3125,10 +3193,10 @@ impl Approver for TerminalApprover {
         let _prompt = indicator::prompt();
         eprintln!("{header}");
         loop {
-            eprint!("  re-run it with {what}? [y]es, this command only / [a]lways for this session / [n]o: ");
-            let _ = std::io::stderr().flush();
+            let prompt =
+                format!("  re-run it with {what}? [y]es, this command only / [a]lways for this session / [n]o: ");
             let mut answer = String::new();
-            if read_answer(&mut answer) == 0 {
+            if self.prompt_and_read(&prompt, &mut answer) == 0 {
                 return Expand::No;
             }
             match answer.trim().to_ascii_lowercase().as_str() {
@@ -3185,8 +3253,8 @@ impl TerminalApprover {
         let offers_always = risk.is_none() && hook.is_none();
         let not_offered = || eprintln!("    \"always\" is not offered here: this is asked every time. Answer y or n.");
         loop {
-            if !offers_always {
-                eprint!("  allow {shown}: {detail}? [y]es / [n]o{edit}, or say what to do instead: ");
+            let prompt = if !offers_always {
+                format!("  allow {shown}: {detail}? [y]es / [n]o{edit}, or say what to do instead: ")
             } else {
                 // Keyed on what runs (C5 review fix): a custom tool gets bash's prefixes.
                 let scope = match if action.tool == "bash" { "bash" } else { tool } {
@@ -3208,13 +3276,12 @@ impl TerminalApprover {
                         }),
                     _ => format!("all {shown}"),
                 };
-                eprint!(
+                format!(
                     "  allow {shown}: {detail}? [y]es / [n]o / [a]lways for {scope}{edit}, or say what to do instead: "
-                );
-            }
-            let _ = std::io::stderr().flush();
+                )
+            };
             let mut answer = String::new();
-            if read_answer(&mut answer) == 0 {
+            if self.prompt_and_read(&prompt, &mut answer) == 0 {
                 return Answer::No;
             }
             match answer.trim().to_ascii_lowercase().as_str() {
@@ -3814,6 +3881,50 @@ mod approval_indicator_tests {
         let out = indicator::testing::take();
         assert!(out.starts_with(indicator::ERASE) && !out.contains("thinking…"), "{out:?}");
         assert!(!indicator::testing::prompt_open());
+        indicator::clear();
+    }
+
+    // GRAFT-0213, SPEC-0004 AC82: on a terminal, lines that arrive at once
+    // (typed or pasted before the prompt appeared) never answer it, whatever
+    // they say; the prompt is asked again and a later answer counts. The end
+    // of input still declines.
+    #[test]
+    fn type_ahead_never_answers_an_approval_prompt() {
+        let _serial = indicator::testing::serial();
+        let guarded =
+            TerminalApprover { type_ahead: Some(LATE_ANSWER / 2), ..TerminalApprover::new(Path::new("."), false) };
+        let action = Action { tool: "bash".into(), resource: "make deploy".into() };
+        let input = serde_json::json!({"command": "make deploy"});
+        answers(&["ok now also update the README", "sure, and the tests", "always", "~n"]);
+        assert_eq!(guarded.approve("bash", &action, &input), Answer::No);
+        assert_eq!(held().len(), 4, "each early line was read and set aside");
+        answers(&["go through the tests next", "~y"]);
+        assert_eq!(guarded.approve("bash", &action, &input), Answer::Yes);
+        answers(&["~always"]);
+        assert_eq!(guarded.approve("bash", &action, &input), Answer::Always, "a late answer counts at once");
+        answers(&["ok"]);
+        assert_eq!(guarded.approve("bash", &action, &input), Answer::No, "end of input declines");
+        let request =
+            Request { command: "touch /opt/x".into(), denied: "/opt/x".into(), grant: Grant::Write("/opt".into()) };
+        answers(&["yes", "~a"]);
+        assert_eq!(guarded.approve_expansion(&request), Expand::Session);
+        assert_eq!(held().len(), 2);
+        // Not a terminal here: nothing to discard, and no error.
+        discard_pending_input();
+        indicator::clear();
+    }
+
+    // SPEC-0004 AC84: answers read from a pipe (`--approvals-from-stdin`)
+    // are taken as they come, as before.
+    #[test]
+    fn piped_answers_are_not_guarded() {
+        let _serial = indicator::testing::serial();
+        let piped = TerminalApprover::new(Path::new("."), false);
+        assert_eq!(piped.type_ahead, None);
+        assert_eq!(TerminalApprover::new(Path::new("."), true).type_ahead, Some(TYPE_AHEAD_WINDOW));
+        let action = Action { tool: "bash".into(), resource: "make deploy".into() };
+        answers(&["ok now also update the README"]);
+        assert_eq!(piped.approve("bash", &action, &serde_json::json!({"command": "make deploy"})), Answer::Yes);
         indicator::clear();
     }
 
