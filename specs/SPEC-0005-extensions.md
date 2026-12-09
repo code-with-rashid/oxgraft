@@ -263,3 +263,9 @@ scripts) without letting a cloned repository run code unasked.
   decides to defer, so `tool_search` stays listed and runs.
 - **AC70** In an eager session a `tool_search` call fails with a message
   saying every MCP tool is already listed, not as an unknown tool.
+- **AC71** (review fix, iteration 562, amends AC3) A stdio MCP server's
+  output is read as raw lines: a line that is not UTF-8 (a stray Latin-1 log
+  line) is skipped like any other line that isn't JSON, and the client keeps
+  reading. Only end of output or a read error stops the reader; once it has
+  stopped, calls still waiting and every later call fail at once ("MCP server
+  stopped answering"), never after the call timeout.

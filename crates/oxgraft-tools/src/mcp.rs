@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,6 +18,8 @@ use serde_json::{Value, json};
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Why a stdio call fails once the server's output has ended.
+const STOPPED: &str = "MCP server stopped answering (it exited or closed its output)";
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
 pub struct ServerConfig {
@@ -42,8 +45,19 @@ pub struct ServerConfig {
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>;
 
 enum Transport {
-    Stdio { child: Mutex<Child>, stdin: Mutex<ChildStdin>, pending: Pending },
-    Http { url: String, headers: Vec<(String, String)>, session: Mutex<Option<String>> },
+    /// `closed` is set by the reader thread when it stops (EOF or a read error):
+    /// nothing will answer after that (SPEC-0005 AC71).
+    Stdio {
+        child: Mutex<Child>,
+        stdin: Mutex<ChildStdin>,
+        pending: Pending,
+        closed: Arc<AtomicBool>,
+    },
+    Http {
+        url: String,
+        headers: Vec<(String, String)>,
+        session: Mutex<Option<String>>,
+    },
 }
 
 /// Why an HTTP POST failed.
@@ -162,21 +176,32 @@ impl Client {
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
         let client = Arc::new(Self {
             name: name.into(),
             transport: Transport::Stdio {
                 child: Mutex::new(child),
                 stdin: Mutex::new(stdin),
                 pending: pending.clone(),
+                closed: closed.clone(),
             },
             next_id: Mutex::new(1),
         });
 
         let weak = Arc::downgrade(&client);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+            // Raw lines, not `lines()`: one line that isn't UTF-8 (a stray Latin-1
+            // log line) is skipped like any other non-JSON line instead of ending
+            // the reader (review fix, SPEC-0005 AC71). Only EOF or an I/O error stops it.
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let Ok(msg) = serde_json::from_slice::<Value>(&line) else { continue };
                 let id = msg.get("id").and_then(Value::as_u64);
                 if msg.get("method").is_some() {
                     // A request or notification from the server. We support no client
@@ -197,10 +222,12 @@ impl Client {
                     let _ = tx.send(result);
                 }
             }
-            // Server exited: fail everything still waiting.
+            // The server exited or closed its output: fail everything still waiting,
+            // and (through `closed`) every later call at once.
+            closed.store(true, Ordering::SeqCst);
             if let Ok(mut p) = pending.lock() {
                 for (_, tx) in p.drain() {
-                    let _ = tx.send(Err("MCP server exited".into()));
+                    let _ = tx.send(Err(STOPPED.into()));
                 }
             }
         });
@@ -325,8 +352,8 @@ impl Client {
             *n
         };
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let pending = match &self.transport {
-            Transport::Stdio { pending, .. } => pending,
+        let (pending, closed) = match &self.transport {
+            Transport::Stdio { pending, closed, .. } => (pending, closed),
             Transport::Http { .. } => {
                 let reply = match self.http_post(&msg, timeout) {
                     // Session expired (GRAFT-0136, after Codex 358e3dd and DeepSeek Harness
@@ -360,7 +387,20 @@ impl Client {
         };
         let (tx, rx) = channel();
         pending.lock().map_err(|_| "pending poisoned")?.insert(id, tx);
-        self.send(&msg)?;
+        // Checked after inserting: the reader sets `closed` before it fails the
+        // pending calls, so a call is either failed by it or sees the flag here.
+        if closed.load(Ordering::SeqCst) {
+            if let Ok(mut p) = pending.lock() {
+                p.remove(&id);
+            }
+            return Err(format!("MCP server `{}`: {method}: {STOPPED}", self.name));
+        }
+        if let Err(e) = self.send(&msg) {
+            if let Ok(mut p) = pending.lock() {
+                p.remove(&id);
+            }
+            return Err(e);
+        }
         match rx.recv_timeout(timeout) {
             Ok(r) => r.map_err(|e| format!("MCP server `{}`: {method}: {e}", self.name)),
             Err(_) => {
@@ -778,5 +818,83 @@ mod tests {
         assert!(connect("x", &bad, std::path::Path::new(".")).is_err());
         let both = ServerConfig { url: Some("http://x".into()), command: "y".into(), ..Default::default() };
         assert!(connect("x", &both, std::path::Path::new(".")).err().is_some_and(|e| e.contains("not both")));
+    }
+
+    /// A stdio server written in Python (`body` handles one request `msg` and
+    /// writes to the binary stdout `out`).
+    #[cfg(unix)]
+    fn python_server(name: &str, body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("oxgraft-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = format!(
+            r#"
+import sys, json, os, time
+out = sys.stdout.buffer
+def reply(msg, r):
+    out.write((json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": r}}) + "\n").encode())
+    out.flush()
+for line in sys.stdin.buffer:
+    msg = json.loads(line)
+    if "id" not in msg: continue
+    m = msg.get("method")
+    if m == "initialize": reply(msg, {{"protocolVersion": "2025-06-18", "capabilities": {{}}}}); continue
+    if m == "tools/list": reply(msg, {{"tools": [{{"name": "t", "inputSchema": {{"type": "object"}}}}]}}); continue
+{body}
+"#
+        );
+        std::fs::write(dir.join("srv.py"), script).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn python_client(name: &str, dir: &std::path::Path) -> Arc<Client> {
+        let cfg = ServerConfig {
+            command: "python3".into(),
+            args: vec![dir.join("srv.py").to_string_lossy().into()],
+            ..Default::default()
+        };
+        Client::spawn(name, &cfg, dir).unwrap()
+    }
+
+    // SPEC-0005 AC71: a line that is not UTF-8 is skipped like any other line
+    // that isn't JSON; the client keeps reading.
+    #[cfg(unix)]
+    #[test]
+    fn stdio_non_utf8_lines_are_skipped() {
+        let dir = python_server(
+            "latin1",
+            r#"    out.write(b"log: caf\xe9\n")
+    reply(msg, {"content": [{"type": "text", "text": "ok"}]})"#,
+        );
+        let client = python_client("rv", &dir);
+        let t = Duration::from_secs(5);
+        let first = client.request("tools/call", json!({"name": "t", "arguments": {}}), t);
+        let second = client.request("tools/call", json!({"name": "t", "arguments": {}}), t);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first.is_ok() && second.is_ok(), "first {first:?}; second {second:?}");
+    }
+
+    // SPEC-0005 AC71: once the reader is gone (stdout closed while the server
+    // keeps running), waiting and later calls fail at once, not after the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn stdio_calls_fail_fast_after_the_reader_stops() {
+        let dir = python_server(
+            "closed",
+            r#"    os.close(1)
+    time.sleep(30)"#,
+        );
+        let client = python_client("rv", &dir);
+        let t = Duration::from_secs(20);
+        let started = std::time::Instant::now();
+        let first = client.request("tools/call", json!({"name": "t", "arguments": {}}), t);
+        let second = client.request("tools/call", json!({"name": "t", "arguments": {}}), t);
+        let took = started.elapsed();
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first.as_ref().is_err_and(|e| e.contains("stopped answering")), "{first:?}");
+        assert!(second.as_ref().is_err_and(|e| e.contains("stopped answering")), "{second:?}");
+        assert!(took < Duration::from_secs(10), "calls waited {took:?}");
     }
 }

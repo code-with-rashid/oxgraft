@@ -45,3 +45,11 @@ without the untrusted fence (and saved unfenced when oversized), although
 error text from a third-party server is as untrusted as its output. They now
 go through `untrusted_output` like successful results. SPEC-0002 AC60; test
 `mcp_tools_work_end_to_end` (e2e).
+
+Review fix (iteration 562, review-core2 #2): `BufRead::lines()` fails on a
+line that isn't UTF-8, and the reader thread stopped there: pending calls got
+"MCP server exited" and later calls waited the full 300 s timeout. The reader
+now reads raw lines and skips what doesn't parse; when it really stops it sets
+a `closed` flag that `request` checks after registering, so calls fail at once
+(SPEC-0005 AC71). Tests: `stdio_non_utf8_lines_are_skipped`,
+`stdio_calls_fail_fast_after_the_reader_stops`.
