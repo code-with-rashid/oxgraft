@@ -198,8 +198,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Independent regression review of 740–757 (report review-regress6: 4 serious hook_scan bypasses — unsplit unquoted variables, substitutions inside `${…}`/`$((…))`/here-doc bodies, `${x:=…}` assignments, aliases; 4 correctness; 6 minor)
 - [x] (760–763) hook_scan strict mode as an allowlist: anything not fully modelled is unreadable (review-regress6 1–7, 11, 13)
 - [x] (768–772) review-regress6 sandbox and agents findings (8, 9, 10, 12)
-- [ ] Strict mode: refuse hooks when the hook shell isn't sh (PowerShell on Windows without Git Bash), since hook_scan models only sh (fail open today)
-- [ ] Flaky `sandbox::tests::config_files_whose_names_are_not_utf8_are_read_exactly`: "Text file busy" (ETXTBSY) when a fake `git` script is written then run while another test forks
+- [x] (774) Strict mode: refuse hooks when the hook shell isn't sh (PowerShell on Windows without Git Bash), since hook_scan models only sh (fail open today)
+- [x] (775) Flaky `sandbox::tests::config_files_whose_names_are_not_utf8_are_read_exactly`: "Text file busy" (ETXTBSY) when a fake `git` script is written then run while another test forks
 - [ ] Independent regression review of 758–772 (allowlist scanner, Seatbelt temp-dir pins, store coverage, agent `tools:` parsing): report review-regress7
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
 - [x] (712–713) Triage upstream releases: oh-my-pi v19.4.10, codewhale v0.10.5 (watcher --git 2026-12-09 20:20)
@@ -567,3 +567,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-09 22:29: review-regress6 fixes 768–772: Seatbelt store parents in temp dirs pinned, more credential stores hidden (git credentials, Azure, NETRC), `.env` dirs allowed again under Seatbelt, agent `tools:` quoted keys and flow maps read with fail-closed parsing, keycaps allowed.
 - 2026-12-09 23:04: hook_scan strict mode is an allowlist (760–763): one `unmodelled()` choke point, the reviewed bypasses pinned or refused, common hooks still run (regression test), 3M fuzz iterations without a panic. Queued: PowerShell hooks scanned as sh, ETXTBSY flaky test, review-regress7.
 - 2026-12-09 23:14: Windows CI fix: hook_scan tests now ignore the `.exe/.com/.bat/.cmd` variants pinned for a program named by path (AC142 keeps its own test of them).
+- 2026-12-09 23:20: 774–775: strict mode refuses hooks that would run through PowerShell (scan and runner share one shell lookup); executed test scripts are written by a child `sh` so no forked sibling holds a write handle (ETXTBSY); renaming into place would not have helped.
