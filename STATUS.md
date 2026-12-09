@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–741 and 750–757 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733 and 739 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745 and 750–757 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739 and 746–749 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -159,15 +159,21 @@ Windows hook paths (740–741): Git Bash drive paths (`/c/x`) and verbatim
 (`/usr`, `/opt`, `/bin/sh`) are reported unreadable, so on Windows a hook
 written as `/usr/bin/env ...` or `/bin/sh ./x.sh` is refused where the workspace
 is untrusted or sandboxed (write `env`/`sh` by name). Untested on Windows.
-Open (review-regress5, fixes 742–757 in flight): a hook script reached through
-a workspace symlink to an outside dir is not pinned; some hook forms (`trap`,
-`find -exec`, `echo ./x | sh`, `BASH_ENV=`, unknown wrappers) are not seen;
-named-agent `tools:` lists in YAML compact form or with a comment give the
-agent every tool (regression from 728); on macOS a `.env` can probably be
-read after `mv`/`ln` (unconfirmed). Questions: judge "inside a root" for hook
-pins by the path as written? refuse unknown wrappers with `./path` arguments
-in strict mode? treat every non-literal stdin to a shell as unreadable? can
-someone with a Mac check `mv .env x; cat x` under the Seatbelt profile?
+Review-regress5 fixes 742–745 (hooks, agents, prompt): hook scripts behind a
+workspace symlink are pinned (path as written, resolved, or any link on the
+way inside a root); absent piped scripts are pinned as absent; `trap`, `find
+-exec`, `coproc` and `function` bodies are read; non-file stdin to a shell,
+`<(…)` scripts and injection variables (`NODE_OPTIONS`, `PYTHONPATH`, …) are
+unreadable; under strict mode (untrusted or sandboxed) an unknown program given
+a workspace file path refuses the hook (formatters/linters on a built-in list
+still run: `cargo fmt`, `prettier --write .`, `ruff check src/`, `npm test`);
+a sandbox expansion that would make an unpinned hook file writable is refused;
+named-agent `tools:` compact and commented lists read correctly (fail closed
+otherwise); the approval `[e]dit` prompt has the type-ahead guard. Questions:
+make the formatter/linter allowlist configurable or extend it? refuse or
+re-pin on an expansion over a hook file? warn about unknown programs outside
+strict mode? fail closed on mixed list/map `tools:` blocks? Open: MCP's own
+`path_outside` copy keeps symlinked `PATH` entries (queued).
 Review-regress5 fixes 750–757 (sandbox and text): with credential hiding on,
 Seatbelt also denies writes to `.env` names and hidden stores (so `mv .env x`
 and creating a `.env` fail; hard links made in the session are still not
