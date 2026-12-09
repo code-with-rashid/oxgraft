@@ -81,6 +81,19 @@ pub struct Session {
     /// Never saved: a resumed or forked session starts without them.
     #[serde(skip)]
     pub sandbox_grants: crate::sandbox_expansion::Grants,
+    /// Top-level requests that missed the prompt cache (GRAFT-0188), and how
+    /// many of those Oxgraft caused by changing the cached prefix.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_misses: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub harness_cache_misses: u32,
+    /// What the previous top-level request looked like (never saved).
+    #[serde(skip)]
+    pub cache_watch: crate::cache_watch::CacheWatch,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn now_ms() -> u64 {
@@ -176,6 +189,9 @@ impl Session {
             shown_instructions: None,
             approved_by_hand: Vec::new(),
             sandbox_grants: Default::default(),
+            cache_misses: 0,
+            harness_cache_misses: 0,
+            cache_watch: Default::default(),
             run_start: None,
             ephemeral: false,
         }

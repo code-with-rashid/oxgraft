@@ -2,7 +2,7 @@
 id: GRAFT-0188
 title: Detect prompt-cache misses and name their cause
 kind: adopt
-status: proposed
+status: trial
 seam: context
 donor: jcode
 donor_version: "v1.5.0"
@@ -66,15 +66,65 @@ across the eval set (no value over GRAFT-0146's counters).
 
 ## Implementation
 
-Not implemented. Sketch: core already builds every `CompletionRequest` and
-receives `Usage::cached_input_tokens`; a monitor in core (no strategy, like the
-loop guard) keeps the previous request's signature and route and emits an
-append-only `cache_miss { reason, missed_tokens, harness_caused }` protocol
-event (no `PROTOCOL_VERSION` bump). Expected-cacheable size can come from the
-previous request's `input_tokens`. Providers that report no cache usage (or
-no prompt cache) are skipped, never flagged. The human renderer prints
-harness-caused misses as warnings; others stay in the JSONL only. Needs an ADR
-only if the provider seam must report a TTL or account.
+Iteration 379, clean-room from jcode's docs and described behaviour (no code
+read or copied). In core, like the loop guard (no strategy, no seam change,
+no ADR): `crates/oxgraft-core/src/cache_watch.rs`.
+
+- After each top-level completion, `cache_watch::observe` builds a signature
+  of the request as sent: `provider/model`, a hash of the system prompt, one
+  `(name, hash)` per tool definition, one hash per message (serde JSON
+  streamed into `DefaultHasher`, no string built), plus the session's
+  compaction count and elided-output count. It keeps only the previous one
+  on the session (`Session::cache_watch`, `#[serde(skip)]`).
+- Expected cacheable size is the previous request's `input_tokens` (no
+  `cache_creation` field needed, so `Usage` and the provider seam are
+  unchanged). A miss is a shortfall above jcode's floors: 1,024 tokens
+  (Anthropic, Bedrock, Vertex, mock), 3,072 (Gemini), 2,048 (other
+  OpenAI-compatible). Previous requests under the floor set no expectation.
+  Nothing fires until the provider has reported a cache read in the session,
+  so providers without a prompt cache (or that don't report one) are never
+  flagged; a resumed session starts unarmed.
+- Reasons, first match wins, others listed in `detail`: `model_switch`,
+  `expired` (over 5 min between sends), `compaction`, `system_changed`,
+  `tools_changed` / `mcp_tools_changed` (only `mcp__*` or `tool_search`
+  differ: GRAFT-0167 revealing tools, MCP servers changing), `context_pruned`
+  (ADR 0008 elided more outputs), `history_edited` (first differing message
+  named), `unknown`. `harness_caused` is true only for `system_changed`,
+  `tools_changed` and `history_edited`: the prefix changed without Oxgraft
+  meaning to. Compaction, pruning and MCP reveals are deliberate trades,
+  model switches and idle time are the user's, `unknown` is the provider's.
+  `expired` ranks above the prefix reasons, as in jcode: with an expired cache
+  the miss happens anyway; the prefix cause still shows in `detail`.
+- Protocol: new append-only `cache_miss { reason, harness_caused,
+  expected_tokens, cached_tokens, detail }` event; `PROTOCOL_VERSION`
+  unchanged. Session gains saved counters `cache_misses` and
+  `harness_cache_misses` (shown in `/cost` and `sessions --json`). The human
+  renderer prints nothing per miss; after a run with misses it prints one
+  summary line (`prompt cache missed 2 time(s): system_changed, compaction;
+  1 caused by Oxgraft changing the cached prefix`).
+- **On by default, no knob.** It changes no request and no decision, costs
+  one hash pass over the request (the provider serializes the same bytes to
+  send them), and is silent unless a miss happened. Off by default would mean
+  the regressions it exists to catch go unseen.
+- Mock provider: `"prompt_cache": true` simulates a prefix cache (shared
+  leading messages served when system and tools match), off by default.
+- Tests: `cache_watch` unit tests (every reason, harness flag, floors, the
+  unarmed and small-previous cases, `detail` listing); `agent_loop.rs`
+  `cache_misses_name_their_cause` (unpinned prompt + AGENTS.md edit =
+  harness-caused `system_changed`; `/compact` = `compaction`; appends no
+  miss), `a_pinned_prompt_keeps_the_cache_across_instruction_changes`
+  (GRAFT-0160 removes the `system_changed` miss), `no_cache_miss_without_cache_reads`;
+  render `cache_misses_are_summed_up`; mock `simulates_a_prefix_prompt_cache`.
+  Spec: SPEC-0001 AC105-AC107.
+- Finding from building it: with `pin_system_prompt` off (the default) the
+  system prompt carries git status, so in chat every user turn after a file
+  change is a harness-caused `system_changed` miss. The evaluation should
+  measure how often that happens on real sessions; it is evidence for
+  GRAFT-0160's default.
+- Not done: provider/account/upstream route switches beyond the model string,
+  per-session refinement of the tail floor, TTLs other than 5 minutes (1-hour
+  Anthropic caches are not requested by Oxgraft), misses across processes
+  (`run --resume`) since the watch is not saved.
 
 ## Evaluation
 

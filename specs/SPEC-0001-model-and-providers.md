@@ -2,7 +2,7 @@
 id: SPEC-0001
 title: Conversation model and providers
 status: implemented
-grafts: [GRAFT-0045, GRAFT-0146, GRAFT-0156, GRAFT-0177, GRAFT-0182, GRAFT-0183]
+grafts: [GRAFT-0045, GRAFT-0146, GRAFT-0156, GRAFT-0177, GRAFT-0182, GRAFT-0183, GRAFT-0188]
 ---
 
 # SPEC-0001: Conversation model and providers
@@ -404,3 +404,25 @@ provider-neutral conversation model and a small `Provider` trait.
   naming both keys but neither value: botocore reads `aws_security_token`
   first while the other AWS SDKs read only `aws_session_token`, so which
   token is meant is ambiguous. The same value under both names is used.
+- **AC105** (GRAFT-0188) After each top-level request the loop compares a
+  signature of what providers cache by prefix (provider and model, system
+  prompt, tool definitions, one hash per message as sent) with the previous
+  request's. When the provider read from its cache short of the previous
+  request's `input_tokens` by more than a floor (1,024 tokens for Anthropic,
+  Bedrock and Vertex; 3,072 for Gemini; 2,048 for other OpenAI-compatible
+  providers), a `cache_miss` event is emitted. Nothing about the request
+  changes. A provider that has reported no cache read in the session, a
+  previous request smaller than the floor, and subagent requests are never
+  flagged; appends that read the cache are no miss.
+- **AC106** The event names one `reason`, the first that applies of
+  `model_switch`, `expired` (over 5 minutes between the two requests),
+  `compaction`, `system_changed`, `tools_changed` (`mcp_tools_changed` when
+  only `mcp__` tools or `tool_search` were added, removed or changed),
+  `context_pruned` (more tool outputs elided), `history_edited` (a message the
+  previous request sent differs or is gone) and `unknown`; `detail` lists
+  the specifics and the other causes that also apply. `harness_caused` is
+  true only for `system_changed`, `tools_changed` and `history_edited`.
+- **AC107** The session counts its misses (`cache_misses`,
+  `harness_cache_misses`; saved, shown by `/cost` and `sessions --json`).
+  On a terminal a run's misses are one line after its summary (count,
+  reasons, how many Oxgraft caused); none is printed when there was none.

@@ -13,6 +13,9 @@ pub struct Human {
     /// or tool call yet: a notice printed meanwhile (a retry, a warning such as
     /// elided tool outputs) restarts the line, still counting from here.
     turn_since: Option<std::time::Instant>,
+    /// Prompt-cache misses of the run so far, `(reason, harness_caused)`
+    /// (GRAFT-0188): summed up after the run, never shown one by one.
+    cache_misses: Vec<(String, bool)>,
 }
 
 /// Model text without terminal control sequences (GRAFT-0091, after goose 1.61
@@ -106,7 +109,13 @@ fn one_line(s: &str, max: usize) -> String {
 impl Human {
     /// A renderer that shows the live "thinking" line in `style` (GRAFT-0180).
     pub fn with_indicator(style: Option<crate::indicator::Style>) -> Self {
-        Human { tools: Default::default(), streaming: false, indicator: style, turn_since: None }
+        Human {
+            tools: Default::default(),
+            streaming: false,
+            indicator: style,
+            turn_since: None,
+            cache_misses: Vec::new(),
+        }
     }
 
     pub fn event(&mut self, event: &Event) {
@@ -206,12 +215,18 @@ impl Human {
                     eprintln!("    ✗ {}: {}", one_line(&c.criterion, 80), one_line(&c.reason, 120));
                 }
             }
+            Event::CacheMiss { reason, harness_caused, .. } => {
+                self.cache_misses.push((reason.clone(), *harness_caused))
+            }
             Event::SessionFinished { ok, reason, turns, input_tokens, output_tokens, cached_input_tokens } => {
                 let status =
                     if *ok { "done".to_string() } else { format!("stopped: {}", reason.as_deref().unwrap_or("?")) };
                 let cached =
                     if *cached_input_tokens > 0 { format!(" ({cached_input_tokens} cached)") } else { String::new() };
                 eprintln!("\n[{status} · {turns} turns · {input_tokens} in{cached} / {output_tokens} out tokens]");
+                if let Some(line) = cache_summary(&std::mem::take(&mut self.cache_misses)) {
+                    eprintln!("{line}");
+                }
                 if let Some(hint) = reason.as_deref().and_then(failure_hint) {
                     eprintln!("hint: {hint}");
                 }
@@ -219,6 +234,27 @@ impl Human {
             _ => {}
         }
     }
+}
+
+/// One line about the run's prompt-cache misses (GRAFT-0188), if any: how
+/// many, why, and how many Oxgraft caused.
+fn cache_summary(misses: &[(String, bool)]) -> Option<String> {
+    if misses.is_empty() {
+        return None;
+    }
+    let mut reasons: Vec<(&str, usize)> = Vec::new();
+    for (reason, _) in misses {
+        match reasons.iter_mut().find(|(r, _)| r == reason) {
+            Some((_, n)) => *n += 1,
+            None => reasons.push((reason, 1)),
+        }
+    }
+    let why: Vec<String> =
+        reasons.iter().map(|(r, n)| if *n > 1 { format!("{r} x{n}") } else { r.to_string() }).collect();
+    let ours = misses.iter().filter(|(_, h)| *h).count();
+    let caused =
+        if ours > 0 { format!("; {ours} caused by Oxgraft changing the cached prefix") } else { String::new() };
+    Some(format!("prompt cache missed {} time(s): {}{caused}", misses.len(), why.join(", ")))
 }
 
 impl Drop for Human {
@@ -368,6 +404,29 @@ mod tests {
             assert_eq!(e(input), want, "{input:?}");
         }
         assert_eq!(super::one_line("run \u{202e}x\u{1b}[31m", 100), r"run \u{202e}x");
+    }
+
+    // GRAFT-0188, SPEC-0001 AC107: cache misses are summed up once per run, not shown one by one.
+    #[test]
+    fn cache_misses_are_summed_up() {
+        assert_eq!(super::cache_summary(&[]), None);
+        let misses = [("system_changed".to_string(), true), ("expired".into(), false), ("system_changed".into(), true)];
+        assert_eq!(
+            super::cache_summary(&misses).unwrap(),
+            "prompt cache missed 3 time(s): system_changed x2, expired; 2 caused by Oxgraft changing the cached prefix"
+        );
+        assert_eq!(super::cache_summary(&misses[1..2]).unwrap(), "prompt cache missed 1 time(s): expired");
+        let mut human = super::Human::default();
+        human.print(&oxgraft_protocol::Event::CacheMiss {
+            reason: "expired".into(),
+            harness_caused: false,
+            expected_tokens: 5000,
+            cached_tokens: 0,
+            detail: String::new(),
+        });
+        assert_eq!(human.cache_misses, [("expired".to_string(), false)]);
+        human.print(&oxgraft_protocol::Event::finished(true));
+        assert!(human.cache_misses.is_empty(), "reset after the summary");
     }
 
     #[test]

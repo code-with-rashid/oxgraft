@@ -13,6 +13,11 @@
 //! the media types and decoded sizes of the images in the request, e.g.
 //! `image/png:67`, or `none`, so tests can check what was sent; `{tool_images}`
 //! likewise lists the images inside tool results (ADR 0016, GRAFT-0181).
+//!
+//! `"prompt_cache": true` simulates a provider prompt cache (GRAFT-0188): a
+//! request reads from it the leading messages it shares with the previous
+//! request, when the system prompt and tools are the same, and reports them
+//! as `cached_input_tokens` (counted like `input_tokens`, a token per 4 bytes).
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -29,6 +34,9 @@ pub struct Script {
     /// Whether this scripted model takes image input (default yes).
     #[serde(default = "yes")]
     pub images: bool,
+    /// Simulate a prefix prompt cache (GRAFT-0188); off by default.
+    #[serde(default)]
+    pub prompt_cache: bool,
 }
 
 fn yes() -> bool {
@@ -62,11 +70,19 @@ pub struct Mock {
     turns: Mutex<VecDeque<Turn>>,
     served: Mutex<usize>,
     images: bool,
+    /// With `prompt_cache`: the previous request's system prompt and tools,
+    /// and its messages, serialized.
+    cache: Option<Mutex<(String, Vec<String>)>>,
 }
 
 impl Mock {
     pub fn new(script: Script) -> Self {
-        Self { turns: Mutex::new(script.turns.into()), served: Mutex::new(0), images: script.images }
+        Self {
+            turns: Mutex::new(script.turns.into()),
+            served: Mutex::new(0),
+            images: script.images,
+            cache: script.prompt_cache.then(|| Mutex::new(Default::default())),
+        }
     }
 
     pub fn from_file(path: &str) -> Result<Self, ProviderError> {
@@ -139,12 +155,23 @@ impl Provider for Mock {
             _ if !turn.tool_calls.is_empty() => StopReason::ToolUse,
             _ => StopReason::EndTurn,
         };
-        let input_chars: usize =
-            req.messages.iter().map(|m| serde_json::to_string(m).map(|s| s.len()).unwrap_or(0)).sum();
+        let sent: Vec<String> = req.messages.iter().map(|m| serde_json::to_string(m).unwrap_or_default()).collect();
+        let input_chars: usize = sent.iter().map(String::len).sum();
+        let cached_chars = self.cache.as_ref().map_or(0, |cache| {
+            let key = serde_json::to_string(&(&req.system, &req.tools)).unwrap_or_default();
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let hit = if cache.0 == key {
+                cache.1.iter().zip(&sent).take_while(|(a, b)| a == b).map(|(a, _)| a.len()).sum()
+            } else {
+                0
+            };
+            *cache = (key, sent.clone());
+            hit
+        });
         let usage = Usage {
             input_tokens: (input_chars / 4) as u64,
             output_tokens: (turn.text.len() / 4 + 1) as u64,
-            cached_input_tokens: 0,
+            cached_input_tokens: (cached_chars / 4) as u64,
         };
         Ok(Completion { content, stop, usage })
     }
@@ -214,6 +241,28 @@ mod tests {
         assert_eq!(mock.complete(&req()).unwrap().stop, StopReason::EndTurn);
         assert_eq!(mock.complete(&req()).unwrap_err().kind, ErrorKind::Exhausted);
         assert!(mock.accepts_images("m"));
+    }
+
+    // GRAFT-0188: the simulated prompt cache serves the shared leading messages.
+    #[test]
+    fn simulates_a_prefix_prompt_cache() {
+        let script: Script = serde_json::from_str(
+            r#"{"prompt_cache":true,"turns":[{"text":"a"},{"text":"b"},{"text":"c"},{"text":"d"}]}"#,
+        )
+        .unwrap();
+        let mock = Mock::new(script);
+        let first = mock.complete(&req()).unwrap().usage;
+        assert_eq!(first.cached_input_tokens, 0, "cold");
+        let mut longer = req();
+        longer.messages.push(Message::user("more"));
+        let second = mock.complete(&longer).unwrap().usage;
+        assert_eq!(second.cached_input_tokens, first.input_tokens, "the previous request is served");
+        let mut other = longer.clone();
+        other.system = "changed".into();
+        assert_eq!(mock.complete(&other).unwrap().usage.cached_input_tokens, 0, "another system prompt");
+        let off = Mock::new(serde_json::from_str(r#"{"turns":[{"text":"a"},{"text":"b"}]}"#).unwrap());
+        off.complete(&req()).unwrap();
+        assert_eq!(off.complete(&req()).unwrap().usage.cached_input_tokens, 0, "off by default");
     }
 
     // SPEC-0001 AC43 (GRAFT-0177): the mock reports the images it was sent, and

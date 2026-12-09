@@ -165,6 +165,25 @@ pub enum Event {
         #[serde(default)]
         limit: String,
     },
+    /// A top-level request read clearly less from the provider's prompt cache
+    /// than the previous request made cacheable (GRAFT-0188). `reason` is the
+    /// likely cause: `model_switch`, `expired`, `compaction`, `system_changed`,
+    /// `tools_changed`, `mcp_tools_changed`, `context_pruned`,
+    /// `history_edited` or `unknown`; `harness_caused` is true when Oxgraft
+    /// changed the cached prefix without meaning to (`system_changed`,
+    /// `tools_changed`, `history_edited`). `expected_tokens` is the previous
+    /// request's input, `cached_tokens` what this one read. Reporting only.
+    CacheMiss {
+        reason: String,
+        #[serde(default)]
+        harness_caused: bool,
+        #[serde(default)]
+        expected_tokens: u64,
+        #[serde(default)]
+        cached_tokens: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
     SessionFinished {
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,6 +292,13 @@ mod tests {
             Event::RubricGraded { round: 2, passed: false, criteria: Vec::new(), error: Some("malformed".into()) },
             Event::FinishChecklist { source: "built_in".into() },
             Event::WrapUp { limit: "max_turns".into() },
+            Event::CacheMiss {
+                reason: "system_changed".into(),
+                harness_caused: true,
+                expected_tokens: 9000,
+                cached_tokens: 0,
+                detail: String::new(),
+            },
             Event::SessionFinished {
                 ok: true,
                 reason: None,

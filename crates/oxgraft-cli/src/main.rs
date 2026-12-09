@@ -682,6 +682,8 @@ fn dispatch(cli: Cli) -> CliResult {
                         "input_tokens": s.usage.input_tokens,
                         "output_tokens": s.usage.output_tokens,
                         "cached_input_tokens": s.usage.cached_input_tokens,
+                        "cache_misses": s.cache_misses,
+                        "harness_cache_misses": s.harness_cache_misses,
                         "forked_from": s.forked_from,
                     });
                     println!("{line}");
@@ -2080,6 +2082,13 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>) -> CliRes
                     session.compactions
                 );
                 eprintln!("{}", context_line(session.context_tokens, agent.config.context_window));
+                if session.cache_misses > 0 {
+                    // GRAFT-0188: requests that found the prompt cache cold.
+                    eprintln!(
+                        "prompt cache missed {} time(s), {} caused by Oxgraft changing the cached prefix",
+                        session.cache_misses, session.harness_cache_misses
+                    );
+                }
                 continue;
             }
             "/checkpoints" => {

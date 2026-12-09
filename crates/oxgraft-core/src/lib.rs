@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod archive;
+pub mod cache_watch;
 mod changed_reads;
 pub mod checkpoint;
 pub mod context;

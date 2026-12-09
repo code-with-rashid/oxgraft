@@ -4426,3 +4426,100 @@ fn wrap_up_leaves_a_standing_checklist_answer_alone() {
     assert_eq!(asked, 0);
     assert!(wrap_ups(&events).is_empty());
 }
+
+/// Three user turns on one session against a mock with a prompt cache
+/// (GRAFT-0188): a long first task with a tool call, AGENTS.md edited before
+/// the second, and the context compacted before the third. Returns the
+/// `cache_miss` events, `(reason, harness_caused, expected > cached)`, per turn.
+type Misses = Vec<(String, bool, bool)>;
+
+fn cache_misses_by_turn(name: &str, pin: bool) -> (Vec<Misses>, Session) {
+    let ws = Ws::new(name);
+    std::fs::write(ws.0.join("AGENTS.md"), "rule one\n").unwrap();
+    std::fs::write(ws.0.join("notes.txt"), "notes\n").unwrap();
+    let script: Script = serde_json::from_value(json!({"prompt_cache": true, "turns": [
+        {"text": "reading", "tool_calls": [{"name": "read", "input": {"path": "notes.txt"}}]},
+        {"text": "done"}, {"text": "ok"}, {"text": "summary of the work"}, {"text": "fine"}
+    ]}))
+    .unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.pin_system_prompt = pin;
+    let mut agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let misses = |events: Vec<Event>| -> Misses {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::CacheMiss { reason, harness_caused, expected_tokens, cached_tokens, .. } => {
+                    Some((reason, harness_caused, expected_tokens > cached_tokens))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mut by_turn = Vec::new();
+    let mut events = Vec::new();
+    let task = format!("first task: {}", "context ".repeat(1_000));
+    agent.run(&mut session, &task, &mut |e| events.push(e.clone()));
+    by_turn.push(misses(std::mem::take(&mut events)));
+    std::fs::write(ws.0.join("AGENTS.md"), "rule two\n").unwrap();
+    agent.run(&mut session, "second", &mut |e| events.push(e.clone()));
+    by_turn.push(misses(std::mem::take(&mut events)));
+    assert!(agent.compact_session(&mut session, &mut |e| events.push(e.clone())));
+    agent.run(&mut session, "third", &mut |e| events.push(e.clone()));
+    by_turn.push(misses(std::mem::take(&mut events)));
+    (by_turn, session)
+}
+
+// GRAFT-0188, SPEC-0001 AC105-AC107: appends read the cache and are no miss;
+// an unpinned system prompt rebuilt with new instructions is a harness-caused
+// `system_changed` miss; compaction is named and not harness-caused. The
+// session counts both.
+#[test]
+fn cache_misses_name_their_cause() {
+    let (turns, session) = cache_misses_by_turn("cache-miss-unpinned", false);
+    assert_eq!(turns[0], [], "the tool call's follow-up read the cache");
+    assert_eq!(turns[1], [("system_changed".to_string(), true, true)]);
+    assert_eq!(turns[2], [("compaction".to_string(), false, true)]);
+    assert_eq!((session.cache_misses, session.harness_cache_misses), (2, 1));
+    assert!(session.usage.cached_input_tokens > 0);
+    let saved = serde_json::to_value(&session).unwrap();
+    assert_eq!((saved["cache_misses"].as_u64(), saved["harness_cache_misses"].as_u64()), (Some(2), Some(1)));
+}
+
+// GRAFT-0188 with GRAFT-0160: a pinned system prompt keeps the prefix, so the
+// instruction change costs no cache; only the compaction misses.
+#[test]
+fn a_pinned_prompt_keeps_the_cache_across_instruction_changes() {
+    let (turns, session) = cache_misses_by_turn("cache-miss-pinned", true);
+    assert_eq!(turns[0], []);
+    assert_eq!(turns[1], [], "the instruction diff is appended");
+    assert_eq!(turns[2], [("compaction".to_string(), false, true)]);
+    assert_eq!((session.cache_misses, session.harness_cache_misses), (1, 0));
+}
+
+// GRAFT-0188, SPEC-0001 AC105: a provider that reports no cache reads gets no
+// `cache_miss` events, however the prefix changes.
+#[test]
+fn no_cache_miss_without_cache_reads() {
+    let ws = Ws::new("cache-miss-none");
+    std::fs::write(ws.0.join("AGENTS.md"), "rule one\n").unwrap();
+    let script: Script = serde_json::from_value(json!({"turns": [{"text": "a"}, {"text": "b"}]})).unwrap();
+    let provider = Mock::new(script);
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let mut agent =
+        Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, AgentConfig::new("mock", ws.0.clone()));
+    agent.sleep = |_| {};
+    let mut session = Session::new("mock", "test", &ws.0);
+    let mut events = Vec::new();
+    agent.run(&mut session, &"long ".repeat(2_000), &mut |e| events.push(e.clone()));
+    std::fs::write(ws.0.join("AGENTS.md"), "rule two\n").unwrap();
+    agent.run(&mut session, "second", &mut |e| events.push(e.clone()));
+    assert!(!events.iter().any(|e| matches!(e, Event::CacheMiss { .. })));
+    assert_eq!(session.cache_misses, 0);
+}
