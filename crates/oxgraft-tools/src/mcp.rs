@@ -785,10 +785,12 @@ mod tests {
         for args in [&["."][..], &[".."], &["./x"], &["../up"], &["--root=."], &["-y", "pkg", "data/db.sqlite"]] {
             assert!(relative_path_arg(&with(args), &ws).is_some(), "{args:?}");
         }
+        // `/abs/path` has no drive on Windows, so it is relative there (refused).
+        let abs = if cfg!(windows) { r"C:\abs\path" } else { "/abs/path" };
         for args in [
             &["-y", "@modelcontextprotocol/server-github"][..],
             &["run", "-i", "--rm", "ghcr.io/github/github-mcp-server"],
-            &["/abs/path", "--flag", "~/notes"],
+            &[abs, "--flag", "~/notes"],
             &["--from", "git+https://example.com/a/b"],
             &["mcp-server-time"],
         ] {
