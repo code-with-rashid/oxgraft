@@ -796,3 +796,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `srm -r ~`, `wipe -r ~`, `grm -r ~` are rails; `rimraf dist` is not. The
   recursive-force word rail (GRAFT-0042) also covers `grm`, `gnurm` and
   `srm` (`grm -rf x`).
+- **AC176** (review fix 394, amends AC164 and AC172) An unquoted extglob
+  (`!(…)`, `?(…)`, `*(…)`, `+(…)`, `@(…)` inside a word) is part of the word,
+  not a subshell, and its `|` doesn't split the command: `!(…)` is broad
+  like `*`, and each alternative of the others (and nothing, for `?` and
+  `*`) is a target of its own (AC172). `rm -r !(src)`, `rm -r @(x|..)`,
+  `rm -r +(x|~)`, `find !(src) -delete` are rails; `rm -r build/!(keep)`
+  and `rm -r @(build|dist)` are not. A brace list or extglob that expands to
+  more than 64 words is outside.

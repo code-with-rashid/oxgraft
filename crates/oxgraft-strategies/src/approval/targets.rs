@@ -499,6 +499,7 @@ fn flatten_groups(command: &str) -> String {
     let bytes = command.as_bytes();
     let (mut single, mut double, mut escaped) = (false, false, false);
     let mut out = String::with_capacity(command.len());
+    let mut extglob = 0usize;
     for (i, c) in command.char_indices() {
         let quoted = single || double || escaped;
         if escaped {
@@ -515,6 +516,29 @@ fn flatten_groups(command: &str) -> String {
         let separator = |b: Option<&u8>| b.is_none_or(|b| b.is_ascii_whitespace() || b";&|()".contains(b));
         let before = i.checked_sub(1).and_then(|k| bytes.get(k));
         let after = bytes.get(i + 1);
+        // An extglob (`!(src)`, `@(x|..)`) is a word, not a subshell; `!(`
+        // starting a command is `!` before a subshell (review fix 394).
+        if c == '(' && (extglob > 0 || (!quoted && before.is_some_and(|b| b"?*+@!".contains(b)))) {
+            let started = || {
+                let line = out[..out.len() - 1].rsplit([';', '\n', '|', '&']).next().unwrap_or("");
+                !line.trim().is_empty()
+            };
+            if extglob > 0 || before != Some(&b'!') || started() {
+                extglob += 1;
+                out.push(c);
+                continue;
+            }
+        }
+        if c == ')' && extglob > 0 {
+            extglob -= 1;
+            out.push(c);
+            continue;
+        }
+        // Its `|` separates alternatives, not commands.
+        if c == '|' && extglob > 0 && !quoted {
+            out.push_str("\\|");
+            continue;
+        }
         let group = match c {
             // As before review fix 382, parentheses split even inside quotes:
             // a quoted one stays inside its quoted part.
@@ -806,6 +830,13 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
     {
         return worst(words.iter().map(|w| reach(w, &alternative_pattern(w), cx)));
     }
+    // `!(src)` matches (nearly) everything there, like `*`; `@(x|..)` each
+    // alternative (review fix 394).
+    if pattern.contains(ANY)
+        && let Some(words) = extglob_alternatives(value)
+    {
+        return worst(words.iter().map(|w| reach(w, &alternative_pattern(w), cx)));
+    }
     let unknown = if cx.fed { Reach::Fed } else { Reach::Unknown };
     // A lone `$` (or one at the end) is what is left of a substitution that
     // couldn't be read: only known when it runs (review fix 373).
@@ -864,7 +895,8 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
     Reach::Inside
 }
 
-/// How many words a brace list may expand to before it is read as one.
+/// How many words a brace list or extglob may expand to; past it, the word
+/// is read as outside (fail closed).
 const MAX_ALTERNATIVES: usize = 64;
 
 /// The words the first comma brace list of `value` (`{a,b}`, not `${x}` or
@@ -904,13 +936,66 @@ fn brace_alternatives(value: &str) -> Option<Vec<String>> {
                 None => words.push(word),
             }
             if words.len() > MAX_ALTERNATIVES {
-                return None;
+                return Some(vec!["..".to_string()]);
             }
             from = end + 1;
         }
         return Some(words);
     }
     None
+}
+
+/// The words the first extglob of `value` stands for (review fix 394):
+/// `!(…)` as `*`; `?(a|b)`, `*(a|b)` as each alternative or nothing;
+/// `+(a|b)`, `@(a|b)` as each alternative. `None` when there is none.
+fn extglob_alternatives(value: &str) -> Option<Vec<String>> {
+    let bytes = value.as_bytes();
+    let at = (1..bytes.len()).find(|&k| bytes[k] == b'(' && b"?*+@!".contains(&bytes[k - 1]))? - 1;
+    let mut depth = 0usize;
+    let mut bars = Vec::new();
+    let mut close = None;
+    for (k, &b) in bytes.iter().enumerate().skip(at + 1) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(k);
+                    break;
+                }
+            }
+            b'|' if depth == 1 => bars.push(k),
+            _ => {}
+        }
+    }
+    let close = close?;
+    let (prefix, suffix) = (&value[..at], &value[close + 1..]);
+    let mut words = Vec::new();
+    match bytes[at] {
+        b'!' => words.push(format!("{prefix}*{suffix}")),
+        kind => {
+            let mut from = at + 2;
+            for end in bars.into_iter().chain([close]) {
+                words.push(format!("{prefix}{}{suffix}", &value[from..end]));
+                from = end + 1;
+            }
+            if matches!(kind, b'?' | b'*') {
+                words.push(format!("{prefix}{suffix}"));
+            }
+        }
+    }
+    // Later extglobs in the same word.
+    let mut out = Vec::new();
+    for word in words {
+        match extglob_alternatives(&word) {
+            Some(more) => out.extend(more),
+            None => out.push(word),
+        }
+        if out.len() > MAX_ALTERNATIVES {
+            return Some(vec!["..".to_string()]);
+        }
+    }
+    Some(out)
 }
 
 /// The pattern of a word a brace list or extglob expanded to: an expansion
@@ -1964,6 +2049,40 @@ mod tests {
             "sh -c 'gnurm ~/.bashrc'",
         ]);
         assert_not_rails(&["rimraf dist", "npx rimraf node_modules", "grm build/x.o", "srm secrets/old.key"]);
+        for cmd in ["grm -rf build", "gnurm -fr x", "srm -rf x"] {
+            assert!(shell_risk(cmd).is_some(), "{cmd} should be a word rail");
+        }
+    }
+
+    // Review fix 394, SPEC-0006 AC176: an extglob is a word: `!(…)` is broad
+    // like `*`, and each alternative of the others is a target of its own.
+    #[test]
+    fn extglobs_are_broad_or_alternatives() {
+        assert_rails(&[
+            "shopt -s extglob\nrm -r !(src)",
+            "rm -r !(src)",
+            "rm -r @(x|..)",
+            "rm -r +(x|~)",
+            "rm -r ?(x|/etc)",
+            "rm -r *(..)",
+            "chmod -R 000 !(keep)",
+            "find !(src) -delete",
+            "rm -r x/@(a|../..)",
+        ]);
+        assert_not_rails(&[
+            "rm -r build/!(keep)",
+            "rm -r @(build|dist)",
+            "rm *.@(o|a)",
+            "rm '!(src)'",
+            "! (cd sub && rm -r build)",
+        ]);
+        assert_eq!(extglob_alternatives("a@(b|c)d").unwrap(), ["abd", "acd"]);
+        assert_eq!(extglob_alternatives("?(x)").unwrap(), ["x", ""]);
+    }
+
+    #[test]
+    fn expansions_past_the_limit_are_outside() {
+        assert_rails(&["rm {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}"]);
         for cmd in ["grm -rf build", "gnurm -fr x", "srm -rf x"] {
             assert!(shell_risk(cmd).is_some(), "{cmd} should be a word rail");
         }

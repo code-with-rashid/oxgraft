@@ -316,6 +316,21 @@ fn pattern(segs: &[Seg]) -> String {
         let close = match segs[k] {
             Seg::Bare('[') => segs[k + 1..].iter().position(|s| *s == Seg::Bare(']')).map(|c| c + 1),
             Seg::Bare('{') => brace_list(&segs[k..]),
+            // An extglob (`!(x)`, `@(a|b)`): review fix 394.
+            Seg::Bare('?' | '*' | '+' | '@' | '!') if segs.get(k + 1) == Some(&Seg::Bare('(')) => {
+                let mut depth = 0usize;
+                segs[k + 1..]
+                    .iter()
+                    .position(|s| {
+                        match s {
+                            Seg::Bare('(') => depth += 1,
+                            Seg::Bare(')') => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0
+                    })
+                    .map(|c| c + 1)
+            }
             _ => None,
         };
         match (segs[k], close) {

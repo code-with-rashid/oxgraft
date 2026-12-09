@@ -293,3 +293,12 @@ Delete commands under other names had no rail: `rimraf ~`, `npx rimraf ..`,
 too. They are now verbs (`rimraf`/`del-cli` always recursive), in the
 target rails, the recall fallback, `find -exec` and the word rail
 (SPEC-0006 AC175). Test: `other_delete_commands_are_verbs`.
+
+## Review fix (iteration 394)
+
+Extglobs were split like subshells (`rm -r !(src)` became the target `!`)
+and their `|` like a pipe, so `rm -r !(src)` and `rm -r @(x|..)` passed. An
+extglob now stays in its word (its pattern is any text), `!(…)` reads as
+`*` and the other forms as their alternatives, judged like brace lists;
+more than 64 expanded words fail closed (SPEC-0006 AC176). Tests:
+`extglobs_are_broad_or_alternatives`, `expansions_past_the_limit_are_outside`.
