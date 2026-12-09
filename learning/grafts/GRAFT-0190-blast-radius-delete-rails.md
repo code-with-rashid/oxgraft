@@ -332,3 +332,18 @@ A part of only assignments and redirections (`FOO=1 > out.txt`,
 which ended the session when an allow rule matched. It now looks at the
 first word only when there is one (SPEC-0006 AC193). Test:
 `assignments_with_only_redirections_are_judged_without_panicking`.
+
+## Review fix (iteration 401)
+
+The rails run on every bash call, and some inputs took exponential time or
+memory: a brace list past 64 words handed its parent a one-word stand-in, so
+the parent never hit the limit (`rm ` + `{a,b}`×26: 27 s), extglobs doubled
+alike, `x=$x$x` doubled a variable per step, and a `printf` format reused
+for 10k arguments fed to `sh` built 200 MB. Expansion is now a worklist that
+counts every word and byte it makes against the word's limits and a 256 KiB
+budget for the whole line (past either: outside, or a rail); variable and
+positional values over 4 KiB are only known when they run; printed output
+past 64 KiB is a rail. Matching brackets in `broad`, in a word's pattern and
+`!(` in group flattening scanned ahead per bracket (quadratic); each is now
+one pass (SPEC-0006 AC194). Test:
+`pathological_expansions_finish_quickly_and_fail_closed`.

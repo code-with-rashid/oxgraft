@@ -852,3 +852,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   command word; judging it never fails, with or without an allow rule, and
   the rest of the line is still judged (`FOO=1 > out.txt; rm -r ~` is a
   rail).
+- **AC194** (review fix 401, amends AC172 and AC169) Judging a command line
+  takes time and memory bounded by its length: brace lists and extglobs are
+  expanded with every word made counted (more than 64 words or 64 KiB for
+  one word is outside, so `rm ` + `{a,b}`×26 and `rm -r ` + `@(a|b)`×20 are
+  rails at once); a variable or the positional parameters holding more than
+  4 KiB are only known when they run; `echo`/`printf` output over 64 KiB fed
+  to a shell, or more than 256 KiB of expansions and alternatives on one
+  line, is a rail. Brackets and extglobs are matched in one pass, so many
+  unclosed `{`, `[` or `!(` cost no rescan.

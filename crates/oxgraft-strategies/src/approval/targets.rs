@@ -62,6 +62,21 @@ const OVERWRITES: &str =
 const PERMISSIONS: &str = "it changes permissions or owners recursively outside the workspace or across all of it";
 const CLEAN_IGNORED: &str = "it deletes ignored files too (`git clean -x`), such as local settings and secrets";
 const UNINSPECTABLE: &str = "it deletes or overwrites files and can't be inspected";
+const TOO_LARGE: &str = "it expands to more text than can be inspected (variables, brace lists or printed text)";
+
+/// How many bytes of text the walk of one command line may generate in all
+/// (variable expansions, brace and extglob alternatives, `echo`/`printf`
+/// output fed to a shell), shared across its recursion; past it the line is a
+/// rail (review fix 401: `rm ` + `{a,b}`×26 took 27 s).
+const MAX_GENERATED: usize = 256 * 1024;
+
+/// The longest value a variable or the positional parameters may hold to be
+/// followed; a longer one is only known when it runs (review fix 401).
+const MAX_VALUE: usize = 4 * 1024;
+
+/// The most `echo`/`printf` output read as code fed to a shell (review fix
+/// 401); more is a rail.
+const MAX_PRINTED: usize = 64 * 1024;
 
 /// Verbs whose mention in a part that can't be parsed is a rail on its own.
 const VERBS: &[&str] = &["rm", "unlink", "shred", "truncate", "grm", "gnurm", "srm", "wipe", "rimraf", "del-cli"];
@@ -99,7 +114,8 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         finds: signals::finds_pids(command),
         ..Vars::default()
     };
-    walk(command, &mut Cx { roots, ..Cx::default() }, &mut vars, 0)
+    let budget = std::cell::Cell::new(MAX_GENERATED);
+    walk(command, &mut Cx { roots, budget: Some(&budget), ..Cx::default() }, &mut vars, 0)
 }
 
 /// Whether a word of `command` that holds text (quoted, an assignment, a
@@ -116,8 +132,9 @@ fn line_mentions_verb(command: &str) -> bool {
 /// `f=~/.bashrc; rm "$f"`, `set -- rm -r ~; "$@"`): review fix 387.
 #[derive(Debug, Clone, Default)]
 struct Vars {
-    /// Name and value (quotes removed, expansions kept as text), latest last.
-    names: Vec<(String, String)>,
+    /// Name and value (quotes removed, expansions kept as text), latest last;
+    /// `None` when the value is only known when it runs.
+    names: Vec<(String, Option<String>)>,
     /// `$0`, when known.
     zero: Option<String>,
     /// `$1`…, when known.
@@ -139,14 +156,17 @@ const MKTEMP: &str = "/tmp/oxgraft-mktemp";
 
 impl Vars {
     fn get(&self, name: &str) -> Option<&str> {
-        self.names.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+        self.names.iter().rev().find(|(n, _)| n == name).and_then(|(_, v)| v.as_deref())
     }
 
-    /// Learns what the simple command `part` sets.
+    /// Learns what the simple command `part` sets. A value longer than
+    /// [`MAX_VALUE`] is only known when it runs (review fix 401).
     fn learn(&mut self, part: &str) {
         match shell_sets(part) {
-            Some(Sets::Vars(vars)) => self.names.extend(vars),
-            Some(Sets::Positional(args)) => self.args = Some(args),
+            Some(Sets::Vars(vars)) => {
+                self.names.extend(vars.into_iter().map(|(n, v)| (n, (v.len() <= MAX_VALUE).then_some(v))));
+            }
+            Some(Sets::Positional(args)) => self.args = capped(args),
             None => {}
         }
     }
@@ -188,10 +208,11 @@ impl Vars {
     }
 
     /// `part` with each known expansion (`$x`, `${x}`, `$1`, `"$@"`) not in
-    /// single quotes replaced by its value.
-    fn expand(&self, part: &str) -> String {
+    /// single quotes replaced by its value, or `None` when that spends the
+    /// line's budget (review fix 401).
+    fn expand(&self, part: &str, cx: Cx<'_>) -> Option<String> {
         if !part.contains('$') || (self.names.is_empty() && self.zero.is_none() && self.args.is_none()) {
-            return part.to_string();
+            return Some(part.to_string());
         }
         let bytes = part.as_bytes();
         let (mut single, mut double, mut escaped) = (false, false, false);
@@ -205,6 +226,9 @@ impl Vars {
                 && let Some((name, len)) = reference(&part[i + 1..])
                 && let Some(text) = self.expansion(name, double)
             {
+                if !cx.spend(text.len()) {
+                    return None;
+                }
                 out.push_str(&text);
                 i += 1 + len;
                 continue;
@@ -222,8 +246,14 @@ impl Vars {
             out.push(ch);
             i += ch.len_utf8();
         }
-        out
+        Some(out)
     }
+}
+
+/// `args` as positional parameters, or `None` (only known when they run)
+/// when they hold more than [`MAX_VALUE`] bytes (review fix 401).
+fn capped(args: Vec<String>) -> Option<Vec<String>> {
+    (args.iter().map(String::len).sum::<usize>() <= MAX_VALUE).then_some(args)
 }
 
 /// The parameter a `$` just before `text` expands, and the length of its
@@ -308,6 +338,26 @@ struct Cx<'a> {
     /// (`cd crates/x`: 2), so `..` climbs that far before it is outside
     /// (review fix 395).
     depth: usize,
+    /// What is left of the line's [`MAX_GENERATED`] (none: no limit).
+    budget: Option<&'a std::cell::Cell<usize>>,
+}
+
+impl Cx<'_> {
+    /// Takes `n` bytes of generated text from the line's budget; `false` once
+    /// it is spent (review fix 401).
+    fn spend(&self, n: usize) -> bool {
+        let Some(left) = self.budget else { return true };
+        match left.get().checked_sub(n) {
+            Some(rest) => {
+                left.set(rest);
+                true
+            }
+            None => {
+                left.set(0);
+                false
+            }
+        }
+    }
 }
 
 /// `value` and `pattern` below one of `roots` (a literal prefix ending at a
@@ -355,7 +405,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             .filter(|prev| flat.get(offset(prev) + prev.len()..offset(part)).is_some_and(|s| s.trim() == "|"));
         let part = part.trim().trim_start_matches('!').trim();
         // Variables set earlier on the line stand for their values (review fix 387).
-        let expanded = vars.expand(part);
+        let Some(expanded) = vars.expand(part, *cx) else { return Some(TOO_LARGE) };
         let part = expanded.as_str();
         let Some(args) = command_args(part) else {
             if mentions_verb(part) {
@@ -393,10 +443,15 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         if reads_code(&args, &unwrapped) {
             let mut feeds = here_strings(part).into_iter().map(Some).collect::<Vec<_>>();
             if let Some(prev) = piped {
-                feeds.push(printed(&vars.expand(prev.trim())));
+                let Some(prev) = vars.expand(prev.trim(), *cx) else { return Some(TOO_LARGE) };
+                feeds.push(printed(&prev));
             }
             if part.contains(SUBST_MARK) {
                 feeds.extend(inner.iter().map(|text| printed(text)));
+            }
+            // More output than can be read (review fix 401).
+            if feeds.iter().flatten().any(|text| text.len() > MAX_PRINTED || !cx.spend(text.len())) {
+                return Some(TOO_LARGE);
             }
             if feeds.is_empty() || feeds.iter().any(Option::is_none) {
                 if vars.line_verb {
@@ -419,8 +474,8 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
                 // A part of only assignments and redirections (`FOO=1 > out.txt`)
                 // has no command word (review fix 400).
-                let fed = cx.fed
-                    || args.first().is_some_and(|a| matches!(program(&a.0).as_str(), "xargs" | "parallel"));
+                let fed =
+                    cx.fed || args.first().is_some_and(|a| matches!(program(&a.0).as_str(), "xargs" | "parallel"));
                 let mut nested = Cx { fed, ..*cx };
                 // `env -C DIR`, `env --chdir=DIR` run the command there like
                 // a `cd` (review fix 391).
@@ -431,7 +486,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 let mut nested_vars = vars.clone();
                 // `sh -c 'shred -u "$0"' ~/.bashrc`: the words after the
                 // script are `$0`, `$1`… (review fix 396).
-                if let Some(params) = shell_script_args(part) {
+                if let Some(params) = shell_script_args(part).and_then(capped) {
                     let mut params = params.into_iter();
                     nested_vars.zero = params.next();
                     nested_vars.args = Some(params.collect());
@@ -540,6 +595,10 @@ fn flatten_groups(command: &str) -> String {
     let (mut single, mut double, mut escaped) = (false, false, false);
     let mut out = String::with_capacity(command.len());
     let mut extglob = 0usize;
+    // How far `out` was read for whether the command there has started, and
+    // the answer: read on as `out` grows, not again from the last separator at
+    // every `!(` (review fix 401: `echo` + `!(a) `×20000 took a second).
+    let (mut scanned, mut started) = (0usize, false);
     for (i, c) in command.char_indices() {
         let quoted = single || double || escaped;
         if escaped {
@@ -559,11 +618,19 @@ fn flatten_groups(command: &str) -> String {
         // An extglob (`!(src)`, `@(x|..)`) is a word, not a subshell; `!(`
         // starting a command is `!` before a subshell (review fix 394).
         if c == '(' && (extglob > 0 || (!quoted && before.is_some_and(|b| b"?*+@!".contains(b)))) {
-            let started = || {
-                let line = out[..out.len() - 1].rsplit([';', '\n', '|', '&']).next().unwrap_or("");
-                !line.trim().is_empty()
-            };
-            if extglob > 0 || before != Some(&b'!') || started() {
+            if before == Some(&b'!') {
+                // `out` ends with that `!`: has the command started before it?
+                let end = out.len() - 1;
+                for ch in out[scanned..end].chars() {
+                    if matches!(ch, ';' | '\n' | '|' | '&') {
+                        started = false;
+                    } else if !ch.is_whitespace() {
+                        started = true;
+                    }
+                }
+                scanned = end;
+            }
+            if extglob > 0 || before != Some(&b'!') || started {
                 extglob += 1;
                 out.push(c);
                 continue;
@@ -646,8 +713,9 @@ fn printed(part: &str) -> Option<String> {
             let args: Vec<&str> = rest.collect();
             let mut out = String::new();
             let mut used = 0;
-            // The format is used again while arguments are left.
-            loop {
+            // The format is used again while arguments are left; past
+            // [`MAX_PRINTED`] the output is too long to read (review fix 401).
+            while out.len() <= MAX_PRINTED {
                 let mut chars = format.chars();
                 let mut converted = false;
                 while let Some(c) = chars.next() {
@@ -910,19 +978,17 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
         return if cx.fed { Reach::Fed } else { Reach::Inside };
     }
     // `{~,x}`, `{x,/etc}`: each alternative of a brace list is a target of
-    // its own (review fix 390).
-    if pattern.contains(ANY)
-        && let Some(words) = brace_alternatives(value)
-    {
-        return worst(words.iter().map(|w| reach(w, &alternative_pattern(w), cx)));
+    // its own (review fix 390). `!(src)` matches (nearly) everything there,
+    // like `*`; `@(x|..)` each alternative (review fix 394). Past the limits,
+    // outside (review fix 401).
+    if pattern.contains(ANY) {
+        match alternatives(value, cx, &|w| brace_step(w).or_else(|| extglob_step(w))) {
+            Ok(Some(words)) => return worst(words.iter().map(|w| reach(w, &alternative_pattern(w), cx))),
+            Ok(None) => {}
+            Err(TooMany) => return Reach::Outside,
+        }
     }
-    // `!(src)` matches (nearly) everything there, like `*`; `@(x|..)` each
-    // alternative (review fix 394).
-    if pattern.contains(ANY)
-        && let Some(words) = extglob_alternatives(value)
-    {
-        return worst(words.iter().map(|w| reach(w, &alternative_pattern(w), cx)));
-    }
+
     let unknown = if cx.fed { Reach::Fed } else { Reach::Unknown };
     // A lone `$` (or one at the end) is what is left of a substitution that
     // couldn't be read: only known when it runs (review fix 373).
@@ -983,76 +1049,113 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
 /// is read as outside (fail closed).
 const MAX_ALTERNATIVES: usize = 64;
 
-/// The words the first comma brace list of `value` (`{a,b}`, not `${x}` or
-/// `{a..z}`) expands to, each expanded again; `None` when there is none
-/// (review fix 390).
-fn brace_alternatives(value: &str) -> Option<Vec<String>> {
-    let bytes = value.as_bytes();
-    let mut open = 0;
-    while let Some(at) = value[open..].find('{').map(|k| open + k) {
-        let (mut depth, mut commas, mut close) = (0usize, Vec::new(), None);
-        for (k, &b) in bytes.iter().enumerate().skip(at) {
-            match b {
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(k);
-                        break;
-                    }
-                }
-                b',' if depth == 1 => commas.push(k),
-                _ => {}
+/// How many bytes the alternatives of one word may hold in all; past it, the
+/// word is read as outside (review fix 401).
+const MAX_ALTERNATIVE_BYTES: usize = 64 * 1024;
+
+/// A word expands to more than [`MAX_ALTERNATIVES`] words or
+/// [`MAX_ALTERNATIVE_BYTES`] bytes, or past the line's budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TooMany;
+
+/// The words `value` expands to when `step` is applied until no word changes,
+/// in order; `None` when `step` doesn't apply to it. Every word made is
+/// counted, so the work is bounded however the lists nest (review fix 401:
+/// a branch past the limit used to hand its parent a one-word stand-in, so
+/// `rm ` + `{a,b}`×26 took 27 s).
+fn alternatives(
+    value: &str,
+    cx: Cx<'_>,
+    step: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, TooMany> {
+    let Some(first) = step(value) else { return Ok(None) };
+    let mut bytes = 0usize;
+    let mut charge = |words: &[String]| {
+        let n: usize = words.iter().map(String::len).sum();
+        bytes += n;
+        if bytes > MAX_ALTERNATIVE_BYTES || !cx.spend(n) { Err(TooMany) } else { Ok(()) }
+    };
+    charge(&first)?;
+    let (mut done, mut todo): (Vec<String>, Vec<String>) = (Vec::new(), first.into_iter().rev().collect());
+    while let Some(word) = todo.pop() {
+        match step(&word) {
+            Some(more) => {
+                charge(&more)?;
+                todo.extend(more.into_iter().rev());
             }
+            None => done.push(word),
         }
-        let close = close?;
-        if (at > 0 && bytes[at - 1] == b'$') || commas.is_empty() {
-            open = at + 1;
-            continue;
+        if done.len() + todo.len() > MAX_ALTERNATIVES {
+            return Err(TooMany);
         }
-        let (prefix, suffix) = (&value[..at], &value[close + 1..]);
-        let mut words = Vec::new();
-        let mut from = at + 1;
-        for end in commas.into_iter().chain([close]) {
-            let word = format!("{prefix}{}{suffix}", &value[from..end]);
-            match brace_alternatives(&word) {
-                Some(more) => words.extend(more),
-                None => words.push(word),
-            }
-            if words.len() > MAX_ALTERNATIVES {
-                return Some(vec!["..".to_string()]);
-            }
-            from = end + 1;
-        }
-        return Some(words);
     }
-    None
+    Ok(Some(done))
 }
 
-/// The words the first extglob of `value` stands for (review fix 394):
-/// `!(…)` as `*`; `?(a|b)`, `*(a|b)` as each alternative or nothing;
-/// `+(a|b)`, `@(a|b)` as each alternative. `None` when there is none.
-fn extglob_alternatives(value: &str) -> Option<Vec<String>> {
+/// The words the leftmost comma brace list of `value` (`{a,b}`, not `${x}` or
+/// `{a..z}`) stands for, not expanded further; `None` when there is none
+/// (review fix 390). One pass over `value` (review fix 401).
+fn brace_step(value: &str) -> Option<Vec<String>> {
     let bytes = value.as_bytes();
-    let at = (1..bytes.len()).find(|&k| bytes[k] == b'(' && b"?*+@!".contains(&bytes[k - 1]))? - 1;
-    let mut depth = 0usize;
-    let mut bars = Vec::new();
-    let mut close = None;
-    for (k, &b) in bytes.iter().enumerate().skip(at + 1) {
+    let mut open: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut best: Option<(usize, Vec<usize>, usize)> = None;
+    for (k, &b) in bytes.iter().enumerate() {
         match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(k);
-                    break;
+            b'{' => open.push((k, Vec::new())),
+            b',' => {
+                if let Some((_, commas)) = open.last_mut() {
+                    commas.push(k);
                 }
             }
-            b'|' if depth == 1 => bars.push(k),
+            b'}' => {
+                if let Some((at, commas)) = open.pop() {
+                    let list = !commas.is_empty() && !(at > 0 && bytes[at - 1] == b'$');
+                    if list && best.as_ref().is_none_or(|(first, _, _)| at < *first) {
+                        best = Some((at, commas, k));
+                    }
+                }
+            }
             _ => {}
         }
     }
-    let close = close?;
+    let (at, commas, close) = best?;
+    let (prefix, suffix) = (&value[..at], &value[close + 1..]);
+    let mut from = at + 1;
+    let mut words = Vec::new();
+    for end in commas.into_iter().chain([close]) {
+        words.push(format!("{prefix}{}{suffix}", &value[from..end]));
+        from = end + 1;
+    }
+    Some(words)
+}
+
+/// The words the leftmost extglob of `value` stands for, not expanded further
+/// (review fix 394): `!(…)` as `*`; `?(a|b)`, `*(a|b)` as each alternative or
+/// nothing; `+(a|b)`, `@(a|b)` as each alternative. `None` when there is none.
+/// One pass over `value` (review fix 401).
+fn extglob_step(value: &str) -> Option<Vec<String>> {
+    let bytes = value.as_bytes();
+    let mut open: Vec<(usize, bool, Vec<usize>)> = Vec::new();
+    let mut best: Option<(usize, Vec<usize>, usize)> = None;
+    for (k, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => open.push((k, k > 0 && b"?*+@!".contains(&bytes[k - 1]), Vec::new())),
+            b'|' => {
+                if let Some((_, _, bars)) = open.last_mut() {
+                    bars.push(k);
+                }
+            }
+            b')' => {
+                if let Some((paren, true, bars)) = open.pop()
+                    && best.as_ref().is_none_or(|(first, _, _)| paren - 1 < *first)
+                {
+                    best = Some((paren - 1, bars, k));
+                }
+            }
+            _ => {}
+        }
+    }
+    let (at, bars, close) = best?;
     let (prefix, suffix) = (&value[..at], &value[close + 1..]);
     let mut words = Vec::new();
     match bytes[at] {
@@ -1068,18 +1171,19 @@ fn extglob_alternatives(value: &str) -> Option<Vec<String>> {
             }
         }
     }
-    // Later extglobs in the same word.
-    let mut out = Vec::new();
-    for word in words {
-        match extglob_alternatives(&word) {
-            Some(more) => out.extend(more),
-            None => out.push(word),
-        }
-        if out.len() > MAX_ALTERNATIVES {
-            return Some(vec!["..".to_string()]);
-        }
-    }
-    Some(out)
+    Some(words)
+}
+
+/// The words the comma brace lists of `value` expand to (review fix 390).
+#[cfg(test)]
+fn brace_alternatives(value: &str) -> Option<Vec<String>> {
+    alternatives(value, Cx::default(), &brace_step).unwrap_or_else(|_| Some(vec!["/".to_string()]))
+}
+
+/// The words the extglobs of `value` stand for (review fix 394).
+#[cfg(test)]
+fn extglob_alternatives(value: &str) -> Option<Vec<String>> {
+    alternatives(value, Cx::default(), &extglob_step).unwrap_or_else(|_| Some(vec!["/".to_string()]))
 }
 
 /// The pattern of a word a brace list or extglob expanded to: an expansion
@@ -1114,17 +1218,31 @@ fn worst(reaches: impl Iterator<Item = Reach>) -> Reach {
 /// `{a..z}*`, `a*`; not `*.o`, `src*`, `{build,dist}`). Review fix 377.
 fn broad(v: &str) -> bool {
     let chars: Vec<char> = v.chars().collect();
+    // Where the next `]` and `}` after each position are, and how many `..`
+    // start before it: one pass each, not a scan per bracket (review fix 401).
+    let next = |shut: char| {
+        let mut out = vec![None; chars.len() + 1];
+        for k in (0..chars.len()).rev() {
+            out[k] = if chars[k] == shut { Some(k) } else { out[k + 1] };
+        }
+        out
+    };
+    let (brackets, braces) = (next(']'), next('}'));
+    let mut dots = vec![0usize; chars.len() + 1];
+    for k in 0..chars.len() {
+        dots[k + 1] = dots[k] + usize::from(chars[k] == '.' && chars.get(k + 1) == Some(&'.'));
+    }
     let (mut glob, mut run, mut longest) = (false, 0usize, 0usize);
     let mut k = 0;
     while k < chars.len() {
-        let close = |open: char, shut: char| {
-            (chars[k] == open).then(|| chars[k + 1..].iter().position(|c| *c == shut).map(|c| k + 1 + c)).flatten()
-        };
-        let skip = match (close('[', ']'), close('{', '}')) {
+        let close = |open: char, after: &[Option<usize>]| (chars[k] == open).then(|| after[k + 1]).flatten();
+        let skip = match (close('[', &brackets), close('{', &braces)) {
             (Some(end), _) => Some(end),
-            (_, Some(end)) if chars[k + 1..end].windows(2).any(|w| w == ['.', '.']) => Some(end),
+            // A `..` that lies within `{…}` (`{a..z}`).
+            (_, Some(end)) if end >= k + 3 && dots[end - 1] > dots[k + 1] => Some(end),
             _ => None,
         };
+
         if let Some(end) = skip {
             glob = true;
             run = 0;
@@ -2274,5 +2392,47 @@ mod tests {
             assert_eq!(p.decide(&act(cmd)), Decision::Allow, "{cmd}");
             assert!(p.needs_fresh_yes(&act(cmd)).is_none(), "{cmd}");
         }
+    }
+
+    /// `cmd` judged in the workspace, and how long that took.
+    fn timed(cmd: &str) -> (Option<&'static str>, std::time::Duration) {
+        let start = std::time::Instant::now();
+        let why = in_ws(cmd);
+        (why, start.elapsed())
+    }
+
+    // Review fix 401, SPEC-0006 AC194: brace lists, extglobs, variables and
+    // printed text that expand past their limits are judged in bounded time
+    // and fail closed (each took seconds to minutes, or gigabytes, before).
+    #[test]
+    fn pathological_expansions_finish_quickly_and_fail_closed() {
+        let cmds = [
+            format!("rm {}", "{a,b}".repeat(26)),
+            format!("rm -r {}", "@(a|b)".repeat(20)),
+            format!("rm -r {}{}", "{a,b}".repeat(13), "@(a|b)".repeat(13)),
+            format!("rm -r {}b{}", "{a,".repeat(3000), "}".repeat(3000)),
+            format!("rm -r {}", "@(a)".repeat(5000)),
+            format!("x=ab; {}rm -r \"$x\"", "x=$x$x; ".repeat(34)),
+            format!("printf '{}%s' {}| sh", "x".repeat(20_000), "a ".repeat(10_000)),
+            format!("set -- {}; {}", "a ".repeat(1000), "echo \"$@\" ".repeat(3000)),
+        ];
+        for cmd in &cmds {
+            let (why, took) = timed(cmd);
+            assert!(why.is_some(), "{}… should be a rail", &cmd[..40]);
+            assert!(took < std::time::Duration::from_secs(1), "{}… took {took:?}", &cmd[..40]);
+        }
+        // Many unclosed brackets cost no scan each (harmless: no rail needed).
+        for cmd in [
+            format!("rm -r {}a{}", "{".repeat(20_000), "}".repeat(20_000)),
+            format!("rm -r {}", "[a".repeat(20_000)),
+            format!("echo {}", "!(a) ".repeat(20_000)),
+        ] {
+            let (_, took) = timed(&cmd);
+            assert!(took < std::time::Duration::from_secs(1), "{}… took {took:?}", &cmd[..20]);
+        }
+        // A variable too long to follow is only known when it runs.
+        let long = "a".repeat(MAX_VALUE + 1);
+        assert_rails(&[&format!("x={long}; rm -r \"$x\"")]);
+        assert_not_rails(&[&format!("x={long}; rm \"$x\""), &format!("echo {long}")]);
     }
 }

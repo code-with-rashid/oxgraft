@@ -311,25 +311,15 @@ fn pattern(segs: &[Seg]) -> String {
             out.push(ANY);
         }
     };
+    let closes = Closes::of(segs);
     let mut k = 0;
     while k < segs.len() {
         let close = match segs[k] {
-            Seg::Bare('[') => segs[k + 1..].iter().position(|s| *s == Seg::Bare(']')).map(|c| c + 1),
-            Seg::Bare('{') => brace_list(&segs[k..]),
+            Seg::Bare('[') => closes.bracket[k + 1].map(|c| c - k),
+            Seg::Bare('{') => closes.brace[k].filter(|&(_, list)| list).map(|(c, _)| c - k),
             // An extglob (`!(x)`, `@(a|b)`): review fix 394.
             Seg::Bare('?' | '*' | '+' | '@' | '!') if segs.get(k + 1) == Some(&Seg::Bare('(')) => {
-                let mut depth = 0usize;
-                segs[k + 1..]
-                    .iter()
-                    .position(|s| {
-                        match s {
-                            Seg::Bare('(') => depth += 1,
-                            Seg::Bare(')') => depth -= 1,
-                            _ => {}
-                        }
-                        depth == 0
-                    })
-                    .map(|c| c + 1)
+                closes.paren[k + 1].map(|c| c - k)
             }
             _ => None,
         };
@@ -346,26 +336,57 @@ fn pattern(segs: &[Seg]) -> String {
     out
 }
 
-/// Where the brace list `segs` starts with closes (`{a,b}`, `{1..3}`: an
-/// unquoted `,` or `..` at its top level), or `None` when it isn't one.
-fn brace_list(segs: &[Seg]) -> Option<usize> {
-    let mut depth = 0;
-    let mut list = false;
-    for (k, s) in segs.iter().enumerate() {
-        match s {
-            Seg::Bare('{') => depth += 1,
-            Seg::Bare('}') => {
-                depth -= 1;
-                if depth == 0 {
-                    return list.then_some(k);
-                }
-            }
-            Seg::Bare(',') if depth == 1 => list = true,
-            Seg::Bare('.') if depth == 1 && segs.get(k + 1) == Some(&Seg::Bare('.')) => list = true,
-            _ => {}
+/// Where the brackets of a word's segments close, found in one pass each, so
+/// a word of many unclosed `{`, `[` or `(` costs no scan per bracket (review
+/// fix 401: `rm -r` + `[a`×20000 took a second).
+struct Closes {
+    /// The first unquoted `]` at or after each index.
+    bracket: Vec<Option<usize>>,
+    /// The `}` that closes the unquoted `{` at an index, and whether it is a
+    /// brace list (`{a,b}`, `{1..3}`: a `,` or `..` at its top level).
+    brace: Vec<Option<(usize, bool)>>,
+    /// The `)` that closes the unquoted `(` at an index.
+    paren: Vec<Option<usize>>,
+}
+
+impl Closes {
+    fn of(segs: &[Seg]) -> Self {
+        let n = segs.len();
+        let mut bracket = vec![None; n + 1];
+        for k in (0..n).rev() {
+            bracket[k] = if segs[k] == Seg::Bare(']') { Some(k) } else { bracket[k + 1] };
         }
+        let (mut brace, mut paren) = (vec![None; n], vec![None; n]);
+        let (mut braces, mut parens): (Vec<(usize, bool)>, Vec<usize>) = (Vec::new(), Vec::new());
+        for (k, s) in segs.iter().enumerate() {
+            match s {
+                Seg::Bare('{') => braces.push((k, false)),
+                Seg::Bare('}') => {
+                    if let Some((open, list)) = braces.pop() {
+                        brace[open] = Some((k, list));
+                    }
+                }
+                Seg::Bare(',') => {
+                    if let Some(top) = braces.last_mut() {
+                        top.1 = true;
+                    }
+                }
+                Seg::Bare('.') if segs.get(k + 1) == Some(&Seg::Bare('.')) => {
+                    if let Some(top) = braces.last_mut() {
+                        top.1 = true;
+                    }
+                }
+                Seg::Bare('(') => parens.push(k),
+                Seg::Bare(')') => {
+                    if let Some(open) = parens.pop() {
+                        paren[open] = Some(k);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Closes { bracket, brace, paren }
     }
-    None
 }
 
 /// The program names the command word at `toks[i]` may stand for: its base name
