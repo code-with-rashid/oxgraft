@@ -246,3 +246,8 @@ tools beat many overlapping ones) that is safe by default.
   `@@ ` lines gives the plain output; the header lines count toward the
   500-line cap. Other file types get none. The tool description mentions the
   headers only when the setting is on. `oxgraft config` shows `grep_symbols`.
+- **AC84** (review fix 385, amends AC83) `grep` shows hits while their
+  output lines (with `@@` headers, context lines and `--` separators) fit in
+  500 lines, a hit only together with the lines before it, and the closing
+  `… N more matches` line counts the hits not shown (not output lines), so
+  hits shown plus N is the number of matching lines.

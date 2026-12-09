@@ -109,3 +109,13 @@ opt-in `grep_fold_seen`.
 ## Decision
 
 Pending.
+
+## Review fix (iteration 385)
+
+The review of 373–380 found that `@@` headers took slots of `MAX_MATCHES`
+and the closing `… N more matches` line subtracted 500 from the total, so a
+capped search with headers (or context) showed fewer hits and under-reported
+the rest. `grep` now counts shown hits apart from output lines: headers,
+context lines and `--` still count toward the 500-line cap, a hit is shown
+only with the lines that must precede it, and N is the hits not shown
+(SPEC-0002 AC84). Test: `grep_more_matches_counts_hits_not_output_lines`.

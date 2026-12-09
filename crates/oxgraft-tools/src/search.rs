@@ -192,6 +192,10 @@ impl Tool for Grep {
         let context = input.get("context").and_then(Value::as_u64).unwrap_or(0).min(5) as usize;
         let mut matches = Vec::new();
         let mut total = 0usize;
+        // Hits shown, apart from the output lines (`@@` headers, context lines
+        // and `--` count toward the cap, not as hits): review fix 385.
+        let mut shown_hits = 0usize;
+        let mut full = false;
         let root = filter.as_ref().map_or_else(|| base.clone(), |g| walk_root(ctx.workspace, &base, g));
         for entry in walker(&root).filter_map(Result::ok) {
             if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
@@ -227,24 +231,31 @@ impl Tool for Grep {
                     continue;
                 }
                 total += 1;
-                if matches.len() >= MAX_MATCHES {
+                if full {
                     continue;
                 }
                 let from = i.saturating_sub(context);
                 let to = (i + context).min(lines.len().saturating_sub(1));
-                if context > 0 && last_shown.is_some_and(|l| from > l + 1) {
+                let separator = context > 0 && last_shown.is_some_and(|l| from > l + 1);
+                let symbol = symbols.then(|| crate::symbols::enclosing(ext, &lines, i));
+                let header = symbol.as_ref().is_some_and(|s| *s != announced);
+                // The hit and what must come before it fit under the cap, or
+                // no later hit is shown (review fix 385).
+                let before = i - from.max(last_shown.map_or(0, |l| l + 1)).min(i);
+                if matches.len() + usize::from(separator) + usize::from(header) + before + 1 > MAX_MATCHES {
+                    full = true;
+                    continue;
+                }
+                if separator {
                     matches.push("--".to_string());
                 }
-                if symbols {
-                    let symbol = crate::symbols::enclosing(ext, &lines, i);
-                    if symbol != announced {
-                        if let Some(label) = &symbol {
-                            matches.push(format!("@@ in {label}"));
-                        } else {
-                            matches.push("@@ (top level)".to_string());
-                        }
-                        announced = symbol;
+                if let Some(symbol) = symbol.filter(|_| header) {
+                    if let Some(label) = &symbol {
+                        matches.push(format!("@@ in {label}"));
+                    } else {
+                        matches.push("@@ (top level)".to_string());
                     }
+                    announced = symbol;
                 }
                 for (j, l) in lines.iter().enumerate().take(to + 1).skip(from) {
                     if last_shown.is_some_and(|shown_to| j <= shown_to) {
@@ -255,6 +266,10 @@ impl Tool for Grep {
                     if is_match && j != i {
                         break; // the next match prints itself, with its own context
                     }
+                    if j > i && matches.len() >= MAX_MATCHES {
+                        break;
+                    }
+                    shown_hits += usize::from(j == i);
                     matches.push(if j == i {
                         format!("{shown}:{}: {l}", j + 1)
                     } else {
@@ -268,8 +283,8 @@ impl Tool for Grep {
             return ToolOutput::ok(format!("no matches for `{pattern}`"));
         }
         let mut out = matches.join("\n");
-        if total > MAX_MATCHES {
-            out.push_str(&format!("\n… {} more matches; narrow the pattern or path", total - MAX_MATCHES));
+        if total > shown_hits {
+            out.push_str(&format!("\n… {} more matches; narrow the pattern or path", total - shown_hits));
         }
         ToolOutput::ok(crate::util::cap_output(ctx, "grep", &out))
     }
@@ -407,6 +422,40 @@ mod tests {
         assert_eq!(out.content, "notes.txt:2:     HIT");
         assert!(on.spec(&oxgraft_strategies::edit::SearchReplace).description.contains("@@ in"));
         assert!(!Grep::default().spec(&oxgraft_strategies::edit::SearchReplace).description.contains("@@"));
+    }
+
+    // SPEC-0002 AC84 (review fix 385): `@@` headers (and context lines) count
+    // toward the 500-line output cap but not as hits: the "… N more matches"
+    // line names exactly the hits not shown.
+    #[test]
+    fn grep_more_matches_counts_hits_not_output_lines() {
+        let f = Fixture::new("grepsym-cap");
+        let src: String = (0..600).map(|i| format!("fn f{i}() {{\n    HIT;\n}}\n")).collect();
+        f.file("src/lib.rs", &src);
+        for (grep, input) in [
+            (Grep { symbols: true }, json!({"pattern": "HIT"})),
+            (Grep::default(), json!({"pattern": "HIT", "context": 1})),
+            (Grep::default(), json!({"pattern": "HIT"})),
+        ] {
+            let mut input = input;
+            input["path"] = json!("src");
+            f.run(&grep, input.clone());
+            // Past `max_output_chars`, the whole output is saved: read that.
+            let saved = f.dir.join(".oxgraft/outputs");
+            let mut names: Vec<_> = std::fs::read_dir(&saved).unwrap().map(|e| e.unwrap().path()).collect();
+            names.sort();
+            let out = std::fs::read_to_string(names.last().unwrap()).unwrap();
+            let shown = out.lines().filter(|l| l.starts_with("src/lib.rs:")).count();
+            let more: usize = out
+                .lines()
+                .last()
+                .and_then(|l| l.strip_prefix("… "))
+                .and_then(|l| l.split(' ').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_else(|| panic!("{input}: no count line"));
+            assert_eq!(shown + more, 600, "{input}: {shown} shown, {more} more");
+            assert!(out.lines().count() <= MAX_MATCHES + 1, "{input}: the output cap holds");
+        }
     }
 
     // SPEC-0002 AC2: search never follows symlinks out of the workspace.
