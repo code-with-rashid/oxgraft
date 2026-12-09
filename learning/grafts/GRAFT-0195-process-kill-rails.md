@@ -415,3 +415,17 @@ time. `env X=1 cmd` now passes its assignments on with the command, so
 `env GIT_WORK_TREE=$HOME git clean -fd` is judged like AC281's prefix
 form. SPEC-0006 AC283. Test:
 `wrapper_chains_are_read_in_one_pass_and_still_counted`.
+
+Review fix (iteration 544, review 534 S3, C1 and C2 follow-up): the
+re-fuzz of iterations 535–543 against 0569703 found three everyday lines
+newly asking: `x=$(( $(wc -l < f) + 1 ))` (the inside of `$((…))` was
+read as a command whose name is only known at run time),
+`jobs -p | xargs kill` (only a `cat`/`head`/`tail` of files counted as a
+file feed) and `cp /dev/null ~/*` (the glob `*` matched `.gitconfig`,
+which the shell never does). Arithmetic is now never a command word (its
+substitutions are still walked), `jobs` feeds `xargs kill` like a pid
+file, and a glob matches a dot name only when it starts with `.`. On
+the 240 realistic lines in review 534's list no line moves from allow to
+ask. SPEC-0006 AC285. Tests: `command_words_and_git_keys_only_known_when_they_run`,
+`kill_targets_only_known_when_they_run`,
+`git_config_and_hook_writes_are_judged_by_where_they_write`.

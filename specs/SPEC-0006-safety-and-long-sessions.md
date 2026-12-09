@@ -1662,3 +1662,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`--yes-risky`; `d=…/.git/hooks; echo pwn > $d/pre-commit` is AC280's
   rail) is refused by the sandbox, and AC140 still never offers that
   directory for expansion, so the hook stays unwritten.
+- **AC285** (GRAFT-0195, GRAFT-0190, review fixes S3, C1 and C2,
+  iteration 544) AC278–AC280 leave everyday lines allowed: the inside of
+  `$((…))` is arithmetic and never a command word (`x=$(( $(wc -l < f) +
+  1 ))`), while each substitution in it is still walked;
+  `jobs -p | xargs kill` reads the shell's own jobs like `$(jobs -p)`;
+  and a glob only matches a dot name when it starts with `.`, as the
+  shell globs (`cp /dev/null ~/*` and `cp x */hooks/p` don't write to
+  `.git`; `cp x .gi?/hooks/p` does).

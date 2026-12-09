@@ -816,3 +816,9 @@ install`) are not caught. The same change written on the line asks once
 command output (`python3 -c "…check_output(…)"`, `perl -e 'print
 `date`'`, `awk '{ print | "sort -u" }'`). They still ask, which is coarse
 by design. No code change.
+
+Review fix (iteration 544, review 534 C2 follow-up): AC280's glob match
+let `*` match dot names, so `cp /dev/null ~/*` read as a write to
+`~/.gitconfig`. A glob now matches a dot name only when it starts with
+`.`, as the shell globs (`cp x .gi?/hooks/p` still asks). SPEC-0006
+AC285. Test: `git_config_and_hook_writes_are_judged_by_where_they_write`.

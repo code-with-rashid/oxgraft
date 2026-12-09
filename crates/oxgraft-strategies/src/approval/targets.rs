@@ -392,7 +392,7 @@ fn ifs_persists(command: &str) -> bool {
         return false;
     }
     split_quoted(&flatten_groups(command)).iter().any(|part| {
-        let words = raw_words(part);
+        let words = split_words(part);
         let reserved = words.iter().take_while(|w| RESERVED.contains(w)).count();
         let words = &words[reserved..];
         let n = words.iter().take_while(|w| assignment_name(w).is_some()).count();
@@ -662,6 +662,10 @@ fn captures_pids(command: &str) -> bool {
 /// (`kill $(cat server.pid)`, `kill $(jobs -p)`): review fix C1, iteration
 /// 537.
 fn only_pid_reads(command: &str) -> bool {
+    // Only a `kill` reads it: skip the scan on lines without one.
+    if !command.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"kill")) {
+        return true;
+    }
     let reads = |text: &str| {
         let text = text.trim_start();
         let file = text.starts_with('<') && !text.starts_with("<(") && !text[1..].contains(['$', '`', '(', '|', '&']);
@@ -727,6 +731,10 @@ fn runtime_command(
     depth: usize,
 ) -> Option<&'static str> {
     let (word, _) = args.first()?;
+    // The inside of `$((…))` is arithmetic: its words never run.
+    if cx.arithmetic {
+        return None;
+    }
     // `arr[0]=$(date)`: an array element's assignment, not a command.
     let target = word.split_once('=').map_or("", |(t, _)| t.trim_end_matches('+'));
     let name = target.split_once('[').map_or(target, |(n, rest)| if rest.ends_with(']') { n } else { "" });
@@ -1110,7 +1118,7 @@ fn inert(part: &str) -> bool {
         && (PRINTERS.contains(&name.as_str()) || NOT_RUNNERS.contains(&name.as_str()))
         && !matches!(name.as_str(), "git" | "cd" | "read" | ":")
         && !{
-            let words: Vec<&str> = raw_words(part).into_iter().map(|w| w.trim_matches(['"', '\''])).collect();
+            let words: Vec<&str> = split_words(part).into_iter().map(|w| w.trim_matches(['"', '\''])).collect();
             words.iter().any(|w| takes_command(w)) || runs_commands(&name, &words)
         }
 }
@@ -1628,9 +1636,14 @@ fn marked_git_path(word: &Word, git_level: Option<usize>, mentions_git: bool) ->
         return true;
     }
     let dynamic = pattern.contains(ANY);
-    // A name as written, or a glob that matches it.
+    // A name as written, or a glob that matches it (a leading `.` only by a
+    // `.`, as the shell globs).
     let is = |comp: &str, name: &str| {
-        comp == name || (dynamic && comp.contains(['*', '?', '[']) && glob_matches(comp.as_bytes(), name.as_bytes()))
+        comp == name
+            || (dynamic
+                && comp.contains(['*', '?', '['])
+                && (comp.starts_with('.') || !name.starts_with('.'))
+                && glob_matches(comp.as_bytes(), name.as_bytes()))
     };
     let absolute = value.starts_with(['/', '~']);
     let mut comps: Vec<&str> = Vec::new();
@@ -1815,19 +1828,25 @@ fn plain_word(word: &str) -> bool {
 
 /// The words of the simple command `part` as written (quotes kept), without
 /// its redirections and their targets wherever they stand: every reader of
-/// operands here (git and gh aliases, git configuration, `IFS`, inert
-/// commands) sees `git config 2>/dev/null core.pager id` as `git config
-/// core.pager id` (review fix S2, iteration 535). With a quote left open, the
-/// text split at whitespace outside quotes.
+/// a command's operands here (git and gh aliases, git configuration, the
+/// work tree) sees `git config 2>/dev/null core.pager id` as `git config
+/// core.pager id` (review fix S2, iteration 535). With a quote left open,
+/// [`split_words`].
 fn raw_words(part: &str) -> Vec<&str> {
-    // Without `<` or `>` there is no redirection to leave out: split at
-    // whitespace outside quotes, which is cheaper (review fix M4, iteration
-    // 542).
+    // Without `<` or `>` there is no redirection to leave out (review fix
+    // M4, iteration 542: splitting is cheaper).
     if part.contains(['<', '>'])
         && let Some(words) = source_words(part)
     {
         return words;
     }
+    split_words(part)
+}
+
+/// The words of `part` as written, split at whitespace outside quotes,
+/// redirections included: for the text scans that fail closed on any odd
+/// word (`IFS`, inert commands, history expansions).
+fn split_words(part: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut single, mut double, mut escaped) = (false, false, false);
     let mut start = None;
@@ -2064,7 +2083,7 @@ impl Vars {
             return None;
         }
         let words = assignment_words(part)?;
-        let raw = raw_words(part);
+        let raw = split_words(part);
         if raw.len() != words.len() || words.iter().any(|w| !matches!(assignment_name(w), Some((_, false)))) {
             return None;
         }
@@ -2173,7 +2192,7 @@ impl Vars {
     /// [`MAX_WORD_MIXES`]) names a destructive verb or a signaller. `None`
     /// (a rail) otherwise.
     fn harmless_reading(&self, part: &str, cx: Cx<'_>) -> Option<String> {
-        let words = raw_words(part);
+        let words = split_words(part);
         let at = words.iter().position(|w| !RESERVED.contains(w))?;
         let name = program(words[at]);
         let stateful = SPECIAL_BUILTINS.contains(&name.as_str()) || STATEFUL.contains(&name.as_str());
@@ -2184,7 +2203,7 @@ impl Vars {
         let table = self.table(part, true);
         let reading = Self::expand_one(part, cx, &[], &table)?;
         // The command without the reserved words before it.
-        let command = raw_words(&reading).get(at..).map(|w| w.join(" "))?;
+        let command = split_words(&reading).get(at..).map(|w| w.join(" "))?;
         let args = command_args(&command)?;
         if !matches!(unwrap(&command), Unwrapped::Plain) || reads_code(&args, &Unwrapped::Plain) {
             return None;
@@ -2659,6 +2678,9 @@ struct Cx<'a> {
     /// How deep in a `.git` directory an earlier `cd` went, if it went
     /// into one (see [`cd_git_level`]): review fix C2, iteration 538.
     git_level: Option<usize>,
+    /// The text walked is the inside of `$((…))`: arithmetic, whose words
+    /// are no commands (review fix S3, iteration 536).
+    arithmetic: bool,
     /// The line may delete something (see [`line_deletes`]) after this
     /// command: a link to, or a move of, a path outside the workspace may be
     /// what it deletes (review fix 470).
@@ -2724,7 +2746,9 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
     // They run in a subshell, so what they learn stays there.
     let (outer, inner) = lift_substitutions(command, *cx);
     for inner in &inner {
-        if let Some(why) = walk(inner, &mut { *cx }, &mut vars.clone(), depth + 1) {
+        // `$((…))` is lifted as `$(` around `(…)`; bash never runs it.
+        let arithmetic = inner.starts_with('(') && inner.ends_with(')');
+        if let Some(why) = walk(inner, &mut Cx { arithmetic, ..*cx }, &mut vars.clone(), depth + 1) {
             return Some(why);
         }
     }
@@ -2793,7 +2817,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         // `ls /bin/k*; !$ -9 -1`: a history expansion, not `!` negating a
         // pipeline, is the command word (review fix 520).
         if vars.reaches
-            && let Some(first) = raw_words(part.trim()).first()
+            && let Some(first) = split_words(part.trim()).first()
             && first.starts_with('!')
             && recalls_earlier_words(&(first.to_string(), first.to_string()))
         {
@@ -3259,8 +3283,9 @@ fn literal_feed(part: &str, piped: Option<&str>) -> Option<String> {
     (!words.is_empty() && !words.contains(['$', '`', ANY])).then_some(words)
 }
 
-/// Whether the stdin of `part` is a file: a `cat`, `head` or `tail` of
-/// named files piped into it (`piped`), or a `<` redirect without a pipe
+/// Whether the stdin of `part` is a file or the shell's own jobs: a `cat`,
+/// `head` or `tail` of named files, or `jobs -p`, piped into it (`piped`),
+/// or a `<` redirect without a pipe
 /// (review fix C1, iteration 537).
 fn feeds_file(part: &str, piped: Option<&str>) -> bool {
     let plain = |text: &str| !text.contains(['$', '`', ANY, '|', '<', '>']);
@@ -3271,7 +3296,7 @@ fn feeds_file(part: &str, piped: Option<&str>) -> bool {
                 && prev
                     .split_whitespace()
                     .next()
-                    .is_some_and(|w| matches!(program(w).as_str(), "cat" | "head" | "tail"))
+                    .is_some_and(|w| matches!(program(w).as_str(), "cat" | "head" | "tail" | "jobs"))
                 && prev.split_whitespace().count() > 1
         }
         None => part.split_whitespace().any(|w| {
@@ -7593,6 +7618,10 @@ mod tests {
             "[ -f app.pid ] && kill $(cat app.pid) && rm app.pid",
             "echo 4312 | xargs kill",
             "xargs kill <<< 4312",
+            // SPEC-0006 AC285
+            "jobs -p | xargs kill",
+            "x=$(( $(wc -l < f) + 1 ))",
+            "echo $(( $(nproc) * 2 ))",
             "cat pids.txt | xargs kill",
             "xargs kill < pids.txt",
         ]);
@@ -7611,6 +7640,7 @@ mod tests {
             "cp x .git/./hooks/p",
             "d=.git/hooks; cp x $d/p",
             "cp x .git/hook[s]/p",
+            "cp x .gi?/hooks/p",
             "cp x .gi?/hooks/p",
             "cp x .git/HOOKS/p",
             "cp x .GIT/hooks/p",
@@ -7643,6 +7673,9 @@ mod tests {
             "echo '# x' >> .gitignore",
             "tar xzf release.tar.gz",
             "unzip -o artifacts.zip -d build",
+            // SPEC-0006 AC285
+            "cp /dev/null ~/*",
+            "cp x */hooks/p",
             "rsync -avt src/ dst/",
         ]);
     }
