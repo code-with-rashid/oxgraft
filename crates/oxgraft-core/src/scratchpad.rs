@@ -160,13 +160,31 @@ pub fn ensure(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Whether any string in `input` names `dir` (so the call may use it).
+/// `dir` as a shell command can use it: without Windows' verbatim prefix
+/// (`\\?\C:\…`, which `canonicalize` adds and bash can't read) and, on
+/// Windows, with forward slashes (backslashes are escapes in bash).
+pub fn shell_path(dir: &Path) -> String {
+    let text = dir.to_string_lossy();
+    let text = match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.strip_prefix("UNC\\").map_or_else(|| rest.to_string(), |unc| format!(r"\\{unc}")),
+        None => text.to_string(),
+    };
+    if cfg!(windows) { text.replace('\\', "/") } else { text }
+}
+
+/// Whether any string in `input` names `dir` (so the call may use it), as
+/// given or as [`shell_path`] spells it (either slash on Windows).
 pub fn mentioned(input: &serde_json::Value, dir: &Path) -> bool {
-    let dir = dir.to_string_lossy();
+    let shown = shell_path(dir);
+    let spellings = [dir.to_string_lossy().to_string(), shown.replace('/', "\\"), shown.replace('\\', "/"), shown];
+    names(input, &spellings)
+}
+
+fn names(input: &serde_json::Value, spellings: &[String]) -> bool {
     match input {
-        serde_json::Value::String(s) => s.contains(dir.as_ref()),
-        serde_json::Value::Array(items) => items.iter().any(|v| mentioned(v, Path::new(dir.as_ref()))),
-        serde_json::Value::Object(map) => map.values().any(|v| mentioned(v, Path::new(dir.as_ref()))),
+        serde_json::Value::String(s) => spellings.iter().any(|d| s.contains(d.as_str())),
+        serde_json::Value::Array(items) => items.iter().any(|v| names(v, spellings)),
+        serde_json::Value::Object(map) => map.values().any(|v| names(v, spellings)),
         _ => false,
     }
 }
@@ -241,7 +259,7 @@ pub fn manifest(dir: &Path) -> Option<String> {
     let shown: Vec<String> = files.iter().take(MANIFEST_ENTRIES).map(|(n, s)| format!("{n} ({})", size(*s))).collect();
     let more =
         if total > MANIFEST_ENTRIES { format!(", and {} more", total - MANIFEST_ENTRIES) } else { String::new() };
-    Some(format!("\n\n[Your scratchpad {} still holds {total} file(s): {}{more}.]", dir.display(), shown.join(", ")))
+    Some(format!("\n\n[Your scratchpad {} still holds {total} file(s): {}{more}.]", shell_path(dir), shown.join(", ")))
 }
 
 /// The system prompt's note about the scratchpad (the same for every turn).
@@ -252,7 +270,7 @@ pub fn prompt_note(dir: &Path) -> String {
          absolute path (the file tools only reach the workspace); bash may write there even in the sandbox. Your \
          writing subagents share it. It is deleted with the session or after 30 days unused, so never put \
          deliverables there: anything the user asked for belongs in the workspace.\n",
-        dir.display()
+        shell_path(dir)
     )
 }
 
@@ -382,6 +400,32 @@ mod tests {
                 allowed_hosts: Vec::new()
             }
         );
+    }
+
+    // SPEC-0003 AC165 (GRAFT-0205): the path the model is shown is one bash
+    // can use (no `\\?\` prefix; forward slashes on Windows), and a call
+    // that spells it either way counts as naming the scratchpad.
+    #[test]
+    fn the_shown_path_is_one_a_shell_can_use() {
+        assert_eq!(shell_path(Path::new("/data/scratchpad/s-1")), "/data/scratchpad/s-1");
+        let verbatim = shell_path(Path::new(r"\\?\C:\Users\me\scratchpad\s-1"));
+        let unc = shell_path(Path::new(r"\\?\UNC\host\share\s-1"));
+        if cfg!(windows) {
+            assert_eq!(verbatim, "C:/Users/me/scratchpad/s-1");
+            assert_eq!(unc, "//host/share/s-1");
+        } else {
+            assert_eq!(verbatim, r"C:\Users\me\scratchpad\s-1");
+            assert_eq!(unc, r"\\host\share\s-1");
+        }
+        let dir = Path::new(r"\\?\C:\Users\me\scratchpad\s-1");
+        for command in [
+            r"cat C:\Users\me\scratchpad\s-1\a",
+            "cat C:/Users/me/scratchpad/s-1/a",
+            r"cat \\?\C:\Users\me\scratchpad\s-1",
+        ] {
+            assert!(mentioned(&serde_json::json!({ "command": command }), dir), "{command}");
+        }
+        assert!(!mentioned(&serde_json::json!({ "command": "cat C:/Users/me/other" }), dir));
     }
 
     #[test]

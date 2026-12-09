@@ -5589,9 +5589,13 @@ fn run_scratch(
 ) -> ScratchRun {
     let mut session = Session::new("mock", "test", &ws.0);
     let root = data.0.join("scratchpad");
-    let dir = root.join(oxgraft_core::scratchpad::dir_name(&session.id, &ws.0).unwrap());
+    // As the session will name it: canonical (on Windows `\\?\C:\…` with
+    // long names), and as a bash command spells it.
+    std::fs::create_dir_all(&root).unwrap();
+    let dir = root.canonicalize().unwrap().join(oxgraft_core::scratchpad::dir_name(&session.id, &ws.0).unwrap());
+    let shown = std::path::PathBuf::from(oxgraft_core::scratchpad::shell_path(&dir));
     let provider =
-        SystemRecording { inner: Mock::new(serde_json::from_value(script(&dir)).unwrap()), seen: Default::default() };
+        SystemRecording { inner: Mock::new(serde_json::from_value(script(&shown)).unwrap()), seen: Default::default() };
     let toolkit = toolkit_with("allow_all", sandbox);
     let mut config = AgentConfig::new("mock", ws.0.clone());
     config.scratchpad = Some(oxgraft_core::scratchpad::Settings { root });
@@ -5626,7 +5630,8 @@ fn the_scratchpad_is_named_once_and_created_by_its_first_use() {
         },
         |_, _| {},
     );
-    let note = format!("Scratchpad: {} is this session's scratch directory", run.dir.display());
+    let note =
+        format!("Scratchpad: {} is this session's scratch directory", oxgraft_core::scratchpad::shell_path(&run.dir));
     assert_eq!(run.seen.len(), 3);
     assert!(run.seen.iter().all(|(system, _)| system.matches(&note).count() == 1), "{:?}", run.seen[0].0);
     assert!(run.seen.windows(2).all(|w| w[0].0 == w[1].0), "the system prompt stays byte-stable");
@@ -5749,7 +5754,10 @@ fn compaction_lists_the_scratchpad() {
     assert_eq!(run.session.compactions, 1);
     let first = run.session.messages[0].text();
     assert!(
-        first.contains(&format!("[Your scratchpad {} still holds 1 file(s): probe.py (21 B).]", run.dir.display())),
+        first.contains(&format!(
+            "[Your scratchpad {} still holds 1 file(s): probe.py (21 B).]",
+            oxgraft_core::scratchpad::shell_path(&run.dir)
+        )),
         "{first}"
     );
     assert!(!first.contains("secret body"));
@@ -5778,7 +5786,7 @@ fn writing_subagents_share_the_scratchpad() {
         },
         |c, _| c.writing_subagents = true,
     );
-    let note = format!("Scratchpad: {} is this session's", run.dir.display());
+    let note = format!("Scratchpad: {} is this session's", oxgraft_core::scratchpad::shell_path(&run.dir));
     let child = |prompt: &str| run.seen.iter().find(|(_, first)| first.starts_with(prompt)).map(|(s, _)| s.clone());
     // Without an OS sandbox writing subagents are refused (SPEC-0003 AC72).
     let Some(writer) = child("write") else { return };
