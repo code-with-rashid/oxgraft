@@ -202,7 +202,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (775) Flaky `sandbox::tests::config_files_whose_names_are_not_utf8_are_read_exactly`: "Text file busy" (ETXTBSY) when a fake `git` script is written then run while another test forks
 - [x] Triage upstream releases: opencode v2.5.1, claude-code v2.1.341, pi v1.9.0, qwen-code v0.29.8 (watcher --git 2026-12-09 23:24)
 - [x] Independent regression review of 758–772 (allowlist scanner, Seatbelt temp-dir pins, store coverage, agent `tools:` parsing): report review-regress7: 8 serious, 5 correctness, 3 minor
-  - [ ] (790–794) scanner readings: `${x:-'}` in double quotes, `$'…'`/`$"…"` under dash, here-doc `\`-newline delimiter, shell-set variables (`OLDPWD`, `_`, `LINENO`, `BASH_REMATCH`, …), `{fd}<` redirections, `jobs -x`, empty script word, nesting depth cap, `complete`/quoted builtins
+  - [x] (790–794) scanner readings: `${x:-'}` in double quotes, `$'…'`/`$"…"` under dash, here-doc `\`-newline delimiter, shell-set variables (`OLDPWD`, `_`, `LINENO`, `BASH_REMATCH`, …), `{fd}<` redirections, `jobs -x`, empty script word, nesting depth cap, `complete`/quoted builtins
+  - [ ] Flaky `git::tests::submodule_config_runs_nothing` again under parallel `-p oxgraft-core` (despite the size-change fix)
   - [ ] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
   - [x] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
@@ -578,3 +579,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-09 23:27: review-regress7 of 758–772: strict hook scanning's allowlist covers syntax but not shell-set variables, dash/bash reading differences, or programs with run-command options (git, xargs -I, jobs -x); 3 fix agents started (790–802, R121–R123). Three maintainer questions in STATUS.md.
 - 2026-12-09 23:34: Windows CI fix 3: the AC142 test counts the raw scan files (`any_files` now drops the variants it checks).
 - 2026-12-09 23:49: 776–778 upstream triage (OpenAI refusals, MCP process groups, unsendable MCP tools, GRAFT-0214 proposed) and 800–802 (front matter BOM/fail-closed, relative XDG_CONFIG_HOME refuses) integrated.
+- 2026-12-09 23:52: 790–794 integrated: strict mode refuses constructs dash and bash read differently, shell-set variables, `{fd}<`, `jobs -x`, empty scripts, quoted builtins, deep nesting. Program-level fixes (795–799) still running.
