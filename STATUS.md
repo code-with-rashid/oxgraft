@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–552 (412–413, 424–429, 450–459 and 484–485 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–558 (412–413, 424–429, 450–459 and 484–485 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -64,7 +64,11 @@ Proposed and waiting for the maintainer: ADR 0017 (model-directed context
 pruning, GRAFT-0198; request-view stubs, stored history untouched), ADR 0018,
 ADR 0019 (reasoning-token count, GRAFT-0201; optional `Usage.reasoning_tokens`),
 ADR 0020 (the OS sandbox as the safety boundary with advisory shell rails;
-answers the "target rails vs indirection" design question under Known problems).
+answers the "target rails vs indirection" design question under Known problems),
+ADR 0021 (tools mask known secrets before they cut or save output: a
+`SecretMask` seam on `ToolContext`; until then a secret that straddles a
+tool's truncation point can reach the model partly unmasked, and saved full
+outputs under `.oxgraft/outputs/` are unmasked).
 
 **Docs:** `docs/README.md` is the entry point: getting started, a no-key
 tutorial with the `mock:` model, six concept pages with Mermaid diagrams
