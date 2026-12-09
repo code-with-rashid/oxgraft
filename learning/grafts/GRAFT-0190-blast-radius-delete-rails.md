@@ -633,8 +633,9 @@ every name) made `black src/* tests/*`, `du -sh node_modules/* | sort -h`,
 `scp dist/* host:/var/www/` and `for d in packages/*; do …; done` ask
 ("signals processes") and `mytool src/* --out ~/out` read as `rm --out
 ~/out`. Outside the runner's program slot a path glob now counts only
-where its text may leave the workspace (absolute, `~`, `..`, or an
-expansion), as a relative path names workspace files, not a system
+where its text may leave the workspace (absolute, `~`, `..`, an
+expansion or a `mktemp` output, whole or after an `=`), as a relative
+path names workspace files, not a system
 program (SPEC-0006 AC230). Tests:
 `globs_and_expansions_where_a_runner_expects_its_program_are_judged`,
 `everyday_commands_stay_allowed_after_the_coarse_rules`.

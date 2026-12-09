@@ -2428,14 +2428,20 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
 
 /// Whether the path `word` may name something outside the workspace from
 /// its text alone: absolute (`/bin/r*`, `C:\\x`), under home (`~/bin/k*`),
-/// with a `..` component or an expansion only known when it runs (`$D/r*`):
-/// review fix 475.
+/// with a `..` component or an expansion only known when it runs (`$D/r*`,
+/// a `mktemp` output), the whole word or the text after any `=` in it
+/// (`--out=/bin/r*`): review fix 475.
 fn leaves_workspace(word: &str) -> bool {
-    let b = word.as_bytes();
-    word.starts_with(['/', '\\', '~'])
-        || word.contains(['$', '`'])
-        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
-        || word.split(['/', '\\']).any(|c| c == "..")
+    let leaves = |w: &str| {
+        let b = w.as_bytes();
+        w.starts_with(['/', '\\', '~'])
+            || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+            || w.split(['/', '\\']).any(|c| c == "..")
+    };
+    word.contains(['$', '`'])
+        || word.contains(MKTEMP)
+        || leaves(word)
+        || word.match_indices('=').any(|(at, _)| leaves(&word[at + 1..]))
 }
 
 /// The judged programs (destructive verbs, `find`, `chmod` …, signallers)
@@ -5059,6 +5065,8 @@ mod tests {
             // Review fix 475, SPEC-0006 AC230: a path glob outside the
             // runner's program slot counts where it may leave the workspace.
             "fakeroot $D/r* -r ~/x",
+            "fakeroot x$(mktemp -d)/* -9 -1",
+            "mytool --tool=/bin/k* -9 -1",
             "fakeroot ../../../../bin/r? -r ~/x",
             "fakeroot ~/bin/k?ll -9 -1",
             "mytool /usr/bin/k* -9 -1",

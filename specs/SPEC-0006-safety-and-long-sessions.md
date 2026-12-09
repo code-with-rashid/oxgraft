@@ -1178,7 +1178,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   runner expects its program, a path glob counts as each judged program it
   may match only where the path may leave the workspace from its text
   alone: absolute (`/bin/r*`, `C:/…`), under home (`~/bin/k?ll`), with a
-  `..` component or an expansion only known when it runs (`$D/r*`). A glob
+  `..` component or an expansion only known when it runs (`$D/r*`, a
+  `mktemp` output), as the whole word or after any `=` in it. A glob
   under a relative path names files in the workspace, not a system
   program. `fakeroot /bin/r* -r ~/x`, `fakeroot $D/r* -r ~/x`, `fakeroot
   ../../../../bin/r? -r ~/x` and `uv run bin/k* -9 -1` are rails; `black
