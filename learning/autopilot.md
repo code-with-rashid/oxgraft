@@ -182,7 +182,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-cli 3, 4, 5, 6, 8 (660–664)
 - [x] CI: planted-session e2e failed on Linux: a skipped file's coarse mtime fell before the valid session's `updated`, so `last` resumed it; skipped files within the 2 s slack now count as newer (665)
 - [x] Review of context strategies (report review-context: 4 correctness — `trace_compaction` duplicates a large task so compaction grows the history and the run fails; an overflow from the newest tool results can't be recovered; Ctrl-C during overflow compaction ends Failed; `/compact` in chat restates the first run's task —, 4 minor)
-- [ ] Fix review-context findings (670–677)
+- [x] Fix review-context findings (670–677)
 - [x] Review of sandbox, network controls and web tools (report review-sandbox: 3 serious — bwrap as root keeps all capabilities (remount `/` rw, write anywhere), no `--new-session` (TIOCSTI types into the user's terminal), `core.hooksPath` dirs and nested `.git/config` writable —, 2 correctness — `web_fetch` follows cross-host redirects unapproved, workspace = `$HOME` leaves `~/.ssh` writable —, 2 minor; macOS Seatbelt Mach services unconfirmed)
 - [ ] Fix review-sandbox 1, 2, 3, 5, 6 (sandbox; 680–686, SPEC-0006 AC330–339)
 - [x] Fix review-sandbox 4, 7 (web_fetch; 690–691)
@@ -516,3 +516,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-10 05:40: review-cli 1, 2, 7 fixed (655–657): planted checkpoint commits and session ids are refused at load and in every checkpoint API; `restore --session` no longer saves to the planted file's workspace.
 - 2026-12-10 06:10: review-cli 3–6, 8 fixed (660–664): "always" refused at risky prompts, untrusted config only tightens (every key classified), more terminal escaping, bad env numbers are errors, invalid UTF-8 on chat stdin no longer ends the chat.
 - 2026-12-10 06:40: review-sandbox 4, 7 fixed (690–691): web_fetch follows only same-origin redirects (a cross-origin target is named, needing its own approved call; http→https counts as cross-origin) and judges IPv4 embedded in IPv6 as IPv4.
+- 2026-12-10 07:10: review-context fixes (670–677): compaction never grows the history with a duplicated task, overflow from the newest tool results recovers, Ctrl-C during compaction is an interruption, `/compact` uses the latest task, carried traces bounded. Sandbox escape fixes still running.
