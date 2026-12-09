@@ -295,6 +295,10 @@ struct Cx<'a> {
     /// `CDPATH` was set earlier on the line, so a `cd` may go anywhere
     /// (review fix 382).
     cdpath: bool,
+    /// How many named levels below the workspace root an earlier `cd` went
+    /// (`cd crates/x`: 2), so `..` climbs that far before it is outside
+    /// (review fix 395).
+    depth: usize,
 }
 
 /// `value` and `pattern` below one of `roots` (a literal prefix ending at a
@@ -366,7 +370,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             return Some(why);
         }
         vars.learn(part);
-        cx.away = cx.away || leaves_workspace(&args, *cx);
+        change_directory(&args, cx);
         let unwrapped = unwrap(part);
         // A shell, `source`, `eval` or `at` that runs code from a pipe, a
         // here-string or a substitution runs what feeds it (review fix 388).
@@ -403,7 +407,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 // a `cd` (review fix 391).
                 if let Some(dir) = env_chdir(&args) {
                     let cd = [("cd".to_string(), "cd".to_string()), dir];
-                    nested.away = nested.away || leaves_workspace(&cd, nested);
+                    change_directory(&cd, &mut nested);
                 }
                 let mut nested_vars = vars.clone();
                 if let Some(why) = walk(&inner, &mut nested, &mut nested_vars, depth + 1) {
@@ -414,6 +418,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 if same_shell(&args) {
                     cx.away = cx.away || nested.away;
                     cx.cdpath = cx.cdpath || nested.cdpath;
+                    cx.depth = nested.depth;
                     *vars = nested_vars;
                 }
             }
@@ -788,8 +793,20 @@ fn env_chdir(args: &[Word]) -> Option<Word> {
     None
 }
 
-/// Whether `args` is a `cd` (or `pushd`, `Set-Location`) that leaves the workspace.
-fn leaves_workspace(args: &[Word], cx: Cx<'_>) -> bool {
+/// Moves `cx` where the `cd` `args` goes, if it is one (review fix 395).
+fn change_directory(args: &[Word], cx: &mut Cx<'_>) {
+    match cd_effect(args, *cx) {
+        Some(None) => cx.away = true,
+        Some(Some(depth)) if !cx.away => cx.depth = depth,
+        _ => {}
+    }
+}
+
+/// What the simple command `args` does as a `cd` (or `pushd`, `Set-Location`):
+/// `None` when it is none, `Some(None)` when it leaves the workspace, and
+/// `Some(Some(depth))` when it goes to a named directory `depth` levels
+/// below the workspace root, as far as its text tells (review fix 395).
+fn cd_effect(args: &[Word], cx: Cx<'_>) -> Option<Option<usize>> {
     // `builtin cd`, `command cd` (not `command -v cd`): review fix 377; behind
     // a reserved word (`if cd ~`, `do cd /`, `{ cd ~`) or `time`: review fix 382.
     let skip = args
@@ -799,21 +816,50 @@ fn leaves_workspace(args: &[Word], cx: Cx<'_>) -> bool {
         })
         .count();
     let args = &args[skip..];
-    let Some((name, _)) = args.first() else { return false };
+    let (name, _) = args.first()?;
     if !matches!(program(name).as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl") {
-        return false;
+        return None;
     }
     // With `CDPATH` set, even `cd sub` may land outside (review fix 382).
     if cx.cdpath {
-        return true;
+        return Some(None);
     }
     let (operands, _) = operands(&args[1..], "", &[]);
-    match operands.first() {
+    Some(match operands.first() {
         // `cd` alone goes home; `cd -` goes wherever the last one was.
-        None => true,
-        Some((v, _)) if v == "-" => true,
-        Some((v, p)) => matches!(reach(v, p, Cx { away: false, ..cx }), Reach::Outside | Reach::Unknown | Reach::Fed),
+        None => None,
+        Some((v, _)) if v == "-" => None,
+        Some((v, p)) => match reach(v, p, Cx { away: false, ..cx }) {
+            Reach::Outside | Reach::Unknown | Reach::Fed => None,
+            // Under the root, or relative from here: as deep as it names.
+            _ => Some(match under_root(v, p, cx.roots) {
+                Some((rel, _)) => normalize(rel).1.len(),
+                None if v.starts_with('/') => 0,
+                None => {
+                    let (climbs, names) = normalize(v);
+                    (cx.depth + names.len()).saturating_sub(climbs)
+                }
+            }),
+        },
+    })
+}
+
+/// The relative path `value` resolved lexically: how many levels it climbs
+/// above where it starts (`..` beyond what it named), and the names left.
+fn normalize(value: &str) -> (usize, Vec<&str>) {
+    let (mut climbs, mut names) = (0, Vec::new());
+    for component in value.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if names.pop().is_none() {
+                    climbs += 1;
+                }
+            }
+            name => names.push(name),
+        }
     }
+    (climbs, names)
 }
 
 /// Where the target word `value` (with pattern `pattern`) lies.
@@ -857,7 +903,7 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
     // A path under the workspace root is judged by what it names there
     // (`/abs/ws/notes.txt` is inside, `/abs/ws` the whole of it): review fix 376.
     if let Some((v, p)) = under_root(value, pattern, cx.roots) {
-        return reach(v, p, Cx { away: false, fed: false, ..cx });
+        return reach(v, p, Cx { away: false, fed: false, depth: 0, ..cx });
     }
     let bytes = value.as_bytes();
     let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
@@ -868,28 +914,26 @@ fn reach(value: &str, pattern: &str, cx: Cx<'_>) -> Reach {
         const TEMP: &[&str] = &["/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/tmp/"];
         let under_temp = TEMP.iter().find_map(|t| Some((value.strip_prefix(t)?, pattern.strip_prefix(t)?)));
         return match under_temp {
-            Some((v, p)) if reach(v, p, Cx { away: false, ..cx }) == Reach::Inside => Reach::Inside,
+            Some((v, p)) if reach(v, p, Cx { away: false, depth: 0, ..cx }) == Reach::Inside => Reach::Inside,
             _ => Reach::Outside,
         };
     }
     if cx.away {
         return Reach::Outside;
     }
-    let mut depth = 0usize;
-    for component in value.split('/') {
-        match component {
-            "" | "." => {}
-            ".." if depth == 0 => return Reach::Outside,
-            ".." => depth -= 1,
-            _ => depth += 1,
-        }
+    // Resolved lexically from the directory a `cd` went to, `cx.depth` named
+    // levels below the root (review fix 395: `cd sub && rm -r ../build`).
+    let (climbs, names) = normalize(value);
+    if climbs > cx.depth {
+        return Reach::Outside;
     }
-    if depth == 0 {
-        return Reach::Whole;
-    }
-    let first = |s: &str| s.split('/').find(|c| !c.is_empty() && *c != ".").unwrap_or("").to_string();
-    let (v, p) = (first(value), first(pattern));
-    if p.contains(ANY) && broad(&v) {
+    let Some(first) = names.first() else { return Reach::Whole };
+    let first_pattern = if value.split('/').count() == pattern.split('/').count() {
+        normalize(pattern).1.first().map_or_else(String::new, |p| p.to_string())
+    } else {
+        alternative_pattern(first)
+    };
+    if first_pattern.contains(ANY) && broad(first) {
         return Reach::Whole;
     }
     Reach::Inside
@@ -2078,6 +2122,35 @@ mod tests {
         ]);
         assert_eq!(extglob_alternatives("a@(b|c)d").unwrap(), ["abd", "acd"]);
         assert_eq!(extglob_alternatives("?(x)").unwrap(), ["x", ""]);
+    }
+
+    // Review fix 395, SPEC-0006 AC177: a `cd` to a named directory inside is
+    // followed lexically, so `..` climbs that far before it is outside.
+    #[test]
+    fn cds_inside_the_workspace_are_followed_lexically() {
+        assert_not_rails(&[
+            "cd sub && rm -r ../build",
+            "cd crates/x && rm -r ../../target",
+            "cd src && cd .. && rm -r build",
+            "cd /home/me/ws/sub && rm -r ../build",
+            "{ cd sub; }; rm -r ../build",
+            "env -C sub rm -r ../build",
+            "cd a/b/.. && rm -r ../c",
+        ]);
+        assert_rails(&[
+            "cd sub && rm -r ../..",
+            "cd sub && rm -r ..",
+            "cd sub && rm -r ../*",
+            "cd crates/x && rm -r ../../..",
+            "cd src && cd .. && rm -r ..",
+            "cd src && cd ../.. && rm -r x",
+            "cd sub && cd ~ && cd sub && rm -r x",
+            "cd sub && find .. -delete",
+            "cd a/b/.. && rm -r ../../c",
+            "cd /home/me/ws/sub && rm -r ../..",
+            "cd /tmp/x && rm -r ../y",
+            "rm -r a/../*",
+        ]);
     }
 
     #[test]

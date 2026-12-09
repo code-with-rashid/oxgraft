@@ -302,3 +302,15 @@ extglob now stays in its word (its pattern is any text), `!(…)` reads as
 `*` and the other forms as their alternatives, judged like brace lists;
 more than 64 expanded words fail closed (SPEC-0006 AC176). Tests:
 `extglobs_are_broad_or_alternatives`, `expansions_past_the_limit_are_outside`.
+
+## Review fix (iteration 395)
+
+Any `..` read as outside even after a `cd` into a subdirectory, so
+`cd sub && rm -r ../build` and `cd crates/x && rm -r ../../target` asked
+every time. The walk now keeps how many named levels below the root the
+last `cd` (or `env -C`) went, and resolves relative targets lexically from
+there; a `cd` out, to an unknown place or with `CDPATH` still makes every
+relative path outside. No existing rail test changed. Caveat: like `cd`
+itself this is lexical, so a symlinked subdirectory (`cd link && rm -r
+../x`) is judged by its name, not where it points (SPEC-0006 AC177). Test:
+`cds_inside_the_workspace_are_followed_lexically`.

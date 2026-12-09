@@ -804,3 +804,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `rm -r +(x|~)`, `find !(src) -delete` are rails; `rm -r build/!(keep)`
   and `rm -r @(build|dist)` are not. A brace list or extglob that expands to
   more than 64 words is outside.
+- **AC177** (review fix 395, amends AC159 and AC166) A `cd` (or `env -C`) to
+  a named directory inside the workspace is followed lexically: a relative
+  path after it is resolved from there, and a `..` is outside only when it
+  climbs above the workspace root. `cd sub && rm -r ../build`,
+  `cd crates/x && rm -r ../../target` and `cd src && cd .. && rm -r build`
+  are not rails; `cd sub && rm -r ../..`, `cd sub && rm -r ..`,
+  `cd sub && rm -r ../*` and `cd /tmp/x && rm -r ../y` still are. A path
+  that resolves to the workspace or an ancestor inside it (`..` after
+  `cd sub`) is the whole workspace for recursive commands.
