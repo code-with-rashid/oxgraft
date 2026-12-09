@@ -53,9 +53,16 @@ pub struct Turn {
     #[serde(default)]
     pub stop: Option<String>,
     /// Simulate a provider error for this turn: "transient", "auth", "bad_request",
-    /// "context_overflow", "max_tokens_too_large".
+    /// "context_overflow", "max_tokens_too_large", and, with the HTTP status a
+    /// real provider sends (GRAFT-0200), "rate_limit" (429), "overloaded" (529),
+    /// "server_error" (500) and "quota" (429, not retryable). When streaming, a
+    /// turn with both `text` and `error` delivers the text, then fails: an
+    /// answer cut off midway.
     #[serde(default)]
     pub error: Option<String>,
+    /// With `error`: the server's `Retry-After`, in milliseconds (GRAFT-0200).
+    #[serde(default)]
+    pub retry_after_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -103,6 +110,29 @@ impl Provider for Mock {
         self.images
     }
 
+    fn stream(&self, req: &CompletionRequest, on_text: &mut dyn FnMut(&str)) -> Result<Completion, ProviderError> {
+        // A failing turn with text: the answer starts, then breaks off (GRAFT-0200).
+        let cut_off = self
+            .turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .front()
+            .filter(|t| t.error.is_some() && !t.text.is_empty())
+            .map(|t| t.text.clone());
+        if let Some(text) = cut_off {
+            on_text(&text);
+        }
+        let completion = self.complete(req)?;
+        for block in &completion.content {
+            if let Block::Text { text } = block
+                && !text.is_empty()
+            {
+                on_text(text);
+            }
+        }
+        Ok(completion)
+    }
+
     fn complete(&self, req: &CompletionRequest) -> Result<Completion, ProviderError> {
         let turn = self
             .turns
@@ -127,12 +157,19 @@ impl Provider for Mock {
                     format!("scripted: max_tokens {} is larger than the model allows", req.max_tokens),
                 ));
             }
-            let kind = match kind.as_str() {
-                "transient" => ErrorKind::Transient,
-                "auth" => ErrorKind::Auth,
-                _ => ErrorKind::BadRequest,
+            let (kind, status) = match kind.as_str() {
+                "transient" => (ErrorKind::Transient, None),
+                "auth" => (ErrorKind::Auth, Some(401)),
+                "rate_limit" => (ErrorKind::Transient, Some(429)),
+                "overloaded" => (ErrorKind::Transient, Some(529)),
+                "server_error" => (ErrorKind::Transient, Some(500)),
+                "quota" => (ErrorKind::BadRequest, Some(429)),
+                _ => (ErrorKind::BadRequest, Some(400)),
             };
-            return Err(ProviderError::new(ID, kind, format!("scripted {kind:?} error")));
+            let mut err = ProviderError::new(ID, kind, format!("scripted {kind:?} error"));
+            err.status = status;
+            err.retry_after_ms = turn.retry_after_ms;
+            return Err(err);
         }
         let mut content = Vec::new();
         if !turn.text.is_empty() {

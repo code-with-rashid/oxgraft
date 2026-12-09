@@ -117,6 +117,9 @@ pub struct FileConfig {
     /// The model's price in USD per million tokens, for the meter's cost:
     /// `price = { input = 3.0, output = 15.0, cached_input = 0.3 }`.
     pub price: Option<oxgraft_core::turn_meter::Price>,
+    /// `[provider] fallback = ["provider/model", …]` (GRAFT-0200, trial; empty
+    /// by default). User config or trusted workspaces only.
+    pub provider: Option<ProviderSection>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
     /// MCP servers to start (name -> command). Workspace entries need trust.
@@ -136,6 +139,15 @@ pub struct FileConfig {
     /// command = "make migrate DB={db}"`, `[tools.params]`. Workspace entries need trust.
     #[serde(default)]
     pub tools: Vec<oxgraft_tools::custom::ToolDef>,
+}
+
+/// The `[provider]` table (GRAFT-0200).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSection {
+    /// Models to try, in order, when the configured one fails with a rate
+    /// limit, overload, server error, quota or refused key.
+    pub fallback: Option<Vec<String>>,
 }
 
 /// `finish_checklist = true | false | "path/to/checklist.md"` (GRAFT-0179).
@@ -203,6 +215,8 @@ pub struct Config {
     /// GRAFT-0197: the turn meter (a profile may also turn it on).
     pub turn_meter: bool,
     pub price: Option<oxgraft_core::turn_meter::Price>,
+    /// GRAFT-0200: the models to fall back to, in order (empty: fail as before).
+    pub fallback: Vec<String>,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -294,6 +308,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         wrap_up_on_limit: false,
         turn_meter: false,
         price: None,
+        fallback: Vec::new(),
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -512,6 +527,13 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         {
             *p = workspace.join(p.as_str()).display().to_string();
         }
+        // GRAFT-0200: like `model`, a fallback sends prompts to a provider.
+        if !is_trusted && c.provider.take().and_then(|p| p.fallback).is_some_and(|v| !v.is_empty()) {
+            cfg.warnings.push(format!(
+                "ignoring `[provider] fallback` in {}: workspace not trusted (set it in the user config)",
+                ws_path.display()
+            ));
+        }
         if !is_trusted && let Some(model) = c.model.take() {
             cfg.warnings.push(format!(
                 "ignoring `model = \"{model}\"` in {}: workspace not trusted (add it to `trusted_workspaces`, or pass --model)",
@@ -713,6 +735,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
                 return Err(format!("{source}: `price` values must be zero or more (USD per million tokens)"));
             }
             cfg.price = Some(v);
+            used = true;
+        }
+        if let Some(v) = layer.provider.and_then(|p| p.fallback) {
+            cfg.fallback = v.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
             used = true;
         }
         if let Some(v) = layer.bell {

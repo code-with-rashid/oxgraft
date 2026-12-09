@@ -184,6 +184,20 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
     },
+    /// A request failed on `from` with an error another model may not have,
+    /// and goes to `to`, the next model of the `[provider] fallback` chain
+    /// (GRAFT-0200). `reason` is `rate_limit`, `overloaded`, `server_error`,
+    /// `unavailable` (no HTTP status: network or a broken stream), `quota` or
+    /// `auth`; `from` is not asked again for `rest_secs` (with `auth`, nor is
+    /// any model using the same key). `text_delta`s since the last
+    /// `turn_started` belonged to the failed attempt and are superseded.
+    ProviderFallback {
+        from: String,
+        to: String,
+        reason: String,
+        #[serde(default)]
+        rest_secs: u64,
+    },
     SessionFinished {
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +313,12 @@ mod tests {
                 cached_tokens: 0,
                 detail: String::new(),
             },
+            Event::ProviderFallback {
+                from: "anthropic/claude-opus-5-5".into(),
+                to: "openai/gpt-5".into(),
+                reason: "rate_limit".into(),
+                rest_secs: 60,
+            },
             Event::SessionFinished {
                 ok: true,
                 reason: None,
@@ -324,5 +344,18 @@ mod tests {
         let old = Event::from_jsonl(r#"{"type":"tool_result","id":"1","ok":true,"output":"x"}"#).unwrap();
         assert_eq!(old, Event::ToolResult { id: "1".into(), ok: true, output: "x".into(), error_kind: None });
         assert!(!old.to_jsonl().contains("error_kind"));
+    }
+
+    // GRAFT-0200, SPEC-0001 AC112: the `provider_fallback` line as documented.
+    #[test]
+    fn provider_fallback_serializes_as_documented() {
+        let e = Event::ProviderFallback { from: "a/x".into(), to: "b/y".into(), reason: "quota".into(), rest_secs: 7 };
+        assert_eq!(
+            e.to_jsonl(),
+            r#"{"type":"provider_fallback","from":"a/x","to":"b/y","reason":"quota","rest_secs":7}"#
+        );
+        let bare =
+            Event::from_jsonl(r#"{"type":"provider_fallback","from":"a/x","to":"b/y","reason":"auth"}"#).unwrap();
+        assert!(matches!(bare, Event::ProviderFallback { rest_secs: 0, .. }));
     }
 }

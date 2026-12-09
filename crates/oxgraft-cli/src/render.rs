@@ -189,6 +189,15 @@ impl Human {
                 eprintln!("  … retry {attempt} in {:.1}s: {}", *wait_ms as f64 / 1000.0, one_line(message, 120));
             }
             Event::Warning { message } => eprintln!("  ! {message}"),
+            // GRAFT-0200: say which model took over, and for how long the other rests.
+            Event::ProviderFallback { from, to, reason, rest_secs } => eprintln!(
+                "  … {} failed ({}); continuing on {} ({} rests {})",
+                escape_for_display(from),
+                escape_for_display(reason),
+                escape_for_display(to),
+                escape_for_display(from),
+                rest_duration(*rest_secs)
+            ),
             // GRAFT-0179: say why the model keeps going after "done".
             Event::FinishChecklist { .. } => eprintln!("  · files changed: asking the model to check its work once"),
             // GRAFT-0191: the answer that follows is a wrap-up, not a finish.
@@ -233,6 +242,15 @@ impl Human {
             }
             _ => {}
         }
+    }
+}
+
+/// `45 s`, `5 min`, `6 h` (GRAFT-0200).
+fn rest_duration(secs: u64) -> String {
+    match secs {
+        0..120 => format!("{secs} s"),
+        120..7200 => format!("{} min", secs.div_ceil(60)),
+        _ => format!("{} h", secs.div_ceil(3600)),
     }
 }
 
@@ -482,5 +500,13 @@ mod tests {
         assert!(!testing::waiting(), "the reply ended the wait");
         assert!(!testing::take().contains("thinking…"));
         drop(human);
+    }
+
+    // GRAFT-0200: rests read in the largest unit that fits.
+    #[test]
+    fn rests_are_shown_in_readable_units() {
+        assert_eq!(super::rest_duration(60), "60 s");
+        assert_eq!(super::rest_duration(300), "5 min");
+        assert_eq!(super::rest_duration(6 * 3600), "6 h");
     }
 }

@@ -8,6 +8,7 @@ mod awsfiles;
 pub mod bedrock;
 mod crypto;
 pub mod eventstream;
+pub mod fallback;
 mod http;
 pub mod mock;
 pub mod openai;
@@ -122,6 +123,67 @@ pub fn build(model: &ModelRef, options: &Options) -> Result<Box<dyn Provider>, P
     Ok(Box::new(openai::OpenAiCompatible::from_env(preset)?))
 }
 
+impl ModelRef {
+    /// The model as a model string, e.g. `anthropic/claude-opus-5-5`.
+    pub fn label(&self) -> String {
+        if self.provider == mock::ID {
+            format!("mock:{}", self.model)
+        } else {
+            format!("{}/{}", self.provider, self.model)
+        }
+    }
+
+    /// Which credentials the model uses: those of its provider (each mock
+    /// script is its own).
+    fn key(&self) -> String {
+        if self.provider == mock::ID { self.label() } else { self.provider.clone() }
+    }
+}
+
+/// Wrap `primary` (already built for `model`) in a fallback chain of the
+/// models in `fallback` (GRAFT-0200, SPEC-0001 AC109). An entry that does not
+/// parse is an error; one that can't be built (no key) or repeats an earlier
+/// model is left out with a warning. With no usable fallback, `primary` is
+/// returned unwrapped, so behaviour is unchanged.
+pub fn with_fallback(
+    model: &ModelRef,
+    primary: Box<dyn Provider>,
+    fallback: &[String],
+    options: &Options,
+    notify: std::sync::Arc<dyn Fn(&fallback::Notice) + Send + Sync>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    warnings: &mut Vec<String>,
+) -> Result<Box<dyn Provider>, ProviderError> {
+    let mut members = vec![fallback::Member {
+        label: model.label(),
+        model: model.model.clone(),
+        key: model.key(),
+        provider: primary,
+    }];
+    for spec in fallback {
+        let next = parse_model(spec).map_err(|e| {
+            ProviderError::new("oxgraft", ErrorKind::Config, format!("fallback `{spec}`: {}", e.message))
+        })?;
+        if members.iter().any(|m| m.label == next.label()) {
+            warnings.push(format!("fallback `{spec}` is already in the chain; left out"));
+            continue;
+        }
+        match build(&next, options) {
+            Ok(provider) => members.push(fallback::Member {
+                label: next.label(),
+                model: next.model.clone(),
+                key: next.key(),
+                provider,
+            }),
+            Err(e) => warnings.push(format!("fallback `{spec}` left out: {}", e.message)),
+        }
+    }
+    if members.len() == 1 {
+        return Ok(members.pop().map(|m| m.provider).expect("the primary is always there"));
+    }
+    Ok(Box::new(fallback::Chain::new(members, notify).with_cancel(cancel)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +207,41 @@ mod tests {
         );
         assert_eq!(parse_model(" Opus ").unwrap().model, "claude-opus-5-5");
         assert!(parse_model("openai/").is_err());
+    }
+
+    // GRAFT-0200, SPEC-0001 AC109, AC116: with no usable fallback the provider
+    // is returned as it was; bad entries are errors, unbuildable ones warnings.
+    #[test]
+    fn fallback_chains_are_built_only_when_needed() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("a.json");
+        std::fs::write(&script, r#"{"turns":[{"text":"hi"}]}"#).unwrap();
+        let spec = format!("mock:{}", script.display());
+        let model = parse_model(&spec).unwrap();
+        let build_with = |fallback: &[String], warnings: &mut Vec<String>| {
+            let primary = build(&model, &Options::default()).unwrap();
+            with_fallback(
+                &model,
+                primary,
+                fallback,
+                &Options::default(),
+                std::sync::Arc::new(|_| {}),
+                Default::default(),
+                warnings,
+            )
+        };
+        let mut warnings = Vec::new();
+        let p = build_with(&[spec.clone(), "mock:/no/such/script.json".into()], &mut warnings).unwrap();
+        assert_eq!(p.id(), "mock");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("already in the chain"));
+        assert!(warnings[1].contains("left out"));
+        let Err(e) = build_with(&["nope/x".into()], &mut warnings) else { panic!("a bad entry is an error") };
+        assert!(e.message.contains("fallback `nope/x`"), "{e}");
+        assert_eq!(model.label(), spec);
+        assert_eq!(parse_model("sonnet").unwrap().label(), "anthropic/claude-sonnet-5-5");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // GRAFT-0182, SPEC-0001 AC60: Bedrock model strings, `/` or `:` form; the

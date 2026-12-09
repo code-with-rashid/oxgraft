@@ -2,7 +2,7 @@
 id: GRAFT-0200
 title: Fall back to the next model in a configured chain, resting the one that failed
 kind: adopt
-status: proposed
+status: trial
 seam: provider
 donor: janus
 donor_version: "v0.3.2"
@@ -83,6 +83,61 @@ streaming seam, ADR 0007, allows without a seam change):
   data.
 
 Value: medium-high for headless and CI runs. Effort: medium.
+
+### As implemented (iteration 416, trial)
+
+Clean-room from Janus's README, CHANGELOG and documented behaviour; no
+Janus source was copied. SPEC-0001 AC109–AC118.
+
+- `[provider] fallback = ["provider/model", …]` in the user config or a
+  trusted workspace (ignored with a warning in an untrusted one, like
+  `model`); shown by `oxgraft config` as `provider.fallback`. Empty by
+  default: the provider is then not wrapped at all, so runs without it are
+  unchanged (GRAFT-0156 fail-fast stays the default).
+- `oxgraft_providers::fallback::Chain` implements `Provider` around the
+  configured model and the listed ones; `with_fallback` builds it (bad entry:
+  config error; entry without a key or repeated: warning, left out). No seam
+  or core change: the CLI wraps the provider, and the chain's notices are
+  queued and sent as `provider_fallback {from, to, reason, rest_secs}` ahead
+  of the next event the loop emits (new append-only protocol event,
+  `docs/headless.md`).
+- Classification uses only `ErrorKind` and HTTP status (never message text):
+  retryable 429 `rate_limit`; 503/529 `overloaded`; other 5xx
+  `server_error`; retryable without status `unavailable`; non-retryable
+  402/429 `quota`; `Auth` `auth`. Rests: Retry-After or 60 s (rate limit,
+  overload), 60 s (unavailable), Retry-After or 5 min (5xx), Retry-After or
+  00:00 UTC (quota), 6 h for every model on the same key (auth); hints capped
+  at a day. Rests live in memory only (persisting rests over 10 minutes
+  across restarts is not done).
+- Never moves after a refusal (a completed answer), a 400/404/413 or other
+  client error, a context overflow, protocol/config errors, 408/409/425
+  (retried in place by AC5), or once the run was interrupted.
+- All models resting: the latest (or soonest-waking) error with the wait to
+  the first wake as its retry hint, so the existing retry policy waits up to
+  `max_wait` or stops.
+- A cut-off answer is retried whole on the next model (a provider call never
+  runs a tool); its streamed deltas are superseded by the event. A request
+  continuing a tool loop goes first to the model that answered the previous
+  one, so models switch at user-turn boundaries unless that one fails too.
+- Thinking blocks go back only to the model that wrote them: a fallback
+  model's opaque blocks get `@<model string>` appended to their provider id
+  in its completion, and each request copy keeps only the receiving model's
+  own (history unchanged). Text-only models are skipped for requests with
+  images. Context-window skips (GRAFT-0064) are not done: an overflow is
+  never a reason to move.
+- Mock: new scripted errors `rate_limit`, `overloaded`, `server_error`,
+  `quota` with HTTP statuses and `retry_after_ms`; a streamed turn with text
+  and an error delivers the text, then fails.
+- Not done: `/model` in chat replaces the chain with the plain model; the
+  subagent model has no chain; no `/free`-style status view.
+
+Tests: `fallback::tests::*` (13), `fallback_chains_are_built_only_when_needed`,
+`provider_fallback_serializes_as_documented`,
+`rests_are_shown_in_readable_units`; e2e
+`rate_limited_runs_continue_on_the_fallback_model`,
+`without_a_fallback_or_after_a_refusal_nothing_changes`,
+`a_refused_key_skips_every_model_behind_it` (local fake HTTP server: two
+OpenAI models on one refused key, one request served).
 
 ## Evaluation
 

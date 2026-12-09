@@ -907,6 +907,24 @@ struct Setup {
     thinking: bool,
     /// Provider and model for the `task` subagent, when `subagent_model` is set.
     subagent: Option<(Box<dyn oxgraft_seams::Provider>, String)>,
+    /// `provider_fallback` events from the fallback chain (GRAFT-0200), sent
+    /// ahead of the next event the loop emits.
+    fallbacks: FallbackQueue,
+}
+
+/// Events the provider chain reports from inside a request (GRAFT-0200).
+#[derive(Clone, Default)]
+struct FallbackQueue(std::sync::Arc<std::sync::Mutex<Vec<Event>>>);
+
+impl FallbackQueue {
+    /// Pass `event` to `out`, preceded by any queued fallback events.
+    fn emit(&self, event: &Event, out: &mut dyn FnMut(&Event)) {
+        let queued = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for e in &queued {
+            out(e);
+        }
+        out(event);
+    }
 }
 
 /// What diagnostics after edits (GRAFT-0175) asks before each edit (SPEC-0002
@@ -1169,8 +1187,43 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         }
         None => None,
     };
+    // GRAFT-0200: with `[provider] fallback`, the model is the head of a chain;
+    // without it the provider is used as it is.
+    let fallbacks = FallbackQueue::default();
+    let provider = if cfg.fallback.is_empty() {
+        provider
+    } else {
+        let queue = fallbacks.clone();
+        let mut warnings = Vec::new();
+        let chain = oxgraft_providers::with_fallback(
+            &model_ref,
+            provider,
+            &cfg.fallback,
+            &oxgraft_providers::Options {
+                effort: cfg.effort.clone(),
+                no_thinking: !cfg.thinking,
+                workspace: Some(ws.clone()),
+            },
+            std::sync::Arc::new(move |n: &oxgraft_providers::fallback::Notice| {
+                queue.0.lock().unwrap_or_else(|e| e.into_inner()).push(Event::ProviderFallback {
+                    from: n.from.clone(),
+                    to: n.to.clone(),
+                    reason: n.reason.into(),
+                    rest_secs: n.rest_secs,
+                })
+            }),
+            config.cancel.clone(),
+            &mut warnings,
+        )
+        .map_err(usage)?;
+        for warning in warnings {
+            eprintln!("oxgraft: warning: {warning}");
+        }
+        chain
+    };
     Ok(Setup {
         ws,
+        fallbacks,
         effort: cfg.effort.clone(),
         thinking: cfg.thinking,
         bell: cfg.bell,
@@ -1358,6 +1411,7 @@ fn run(
     {
         eprintln!("{notice}");
     }
+    let fallbacks = s.fallbacks.clone();
     let mut agent = Agent::new(&s.toolkit, s.provider.as_ref(), s.tools, approver.as_ref(), s.config);
     agent.subagent = s.subagent.as_ref().map(|(p, m)| (p.as_ref(), m.clone()));
     // Refused images stop the run before anything is sent (GRAFT-0177).
@@ -1369,7 +1423,7 @@ fn run(
     });
     let started = std::time::Instant::now();
     let before = session.checkpoints.len();
-    let outcome = agent.run_with_images(&mut session, task.trim(), images, &mut |e: &Event| {
+    let mut out = |e: &Event| {
         if json {
             println!("{}", e.to_jsonl());
             let _ = std::io::stdout().flush();
@@ -1380,7 +1434,9 @@ fn run(
         } else {
             renderer.event(e);
         }
-    });
+    };
+    let outcome =
+        agent.run_with_images(&mut session, task.trim(), images, &mut |e: &Event| fallbacks.emit(e, &mut out));
     // With a schema, the answer is reported as compact JSON (fences removed).
     let answer = match &output.schema {
         Some(_) => oxgraft_core::schema::normalise(&outcome.final_text)
@@ -1551,6 +1607,11 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         ),
         format!("{:<20} {}", "model", or(cfg.model.clone(), "(none)")),
         format!("{:<20} {}", "subagent_model", or(cfg.subagent_model.clone(), "(same as model)")),
+        format!(
+            "{:<20} {}",
+            "provider.fallback",
+            if cfg.fallback.is_empty() { "(none)".to_string() } else { cfg.fallback.join(", ") }
+        ),
         format!("{:<20} {}", "profile", cfg.profile),
         format!("{:<20} {}", "approval_mode", cfg.approval_mode),
         format!("{:<20} {}", "effort", or(cfg.effort.clone(), "(provider default)")),

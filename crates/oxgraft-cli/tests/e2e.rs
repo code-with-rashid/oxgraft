@@ -3121,3 +3121,143 @@ fn profile_tool_lists_are_checked() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("`tools` must name at least one tool"));
 }
+
+/// GRAFT-0200: a mock script at `name`, as a model string.
+fn named_script(ws: &Ws, name: &str, turns: serde_json::Value) -> String {
+    let p = ws.0.join(name);
+    std::fs::write(&p, json!({ "turns": turns }).to_string()).unwrap();
+    format!("mock:{}", p.display())
+}
+
+/// GRAFT-0200: write the user config (the workspace's own is not trusted).
+fn user_config(ws: &Ws, text: &str) {
+    let dir = ws.0.join("no-user-config").join("oxgraft");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), text).unwrap();
+}
+
+fn fallbacks(ev: &[Event]) -> Vec<(String, String, String, u64)> {
+    ev.iter()
+        .filter_map(|e| match e {
+            Event::ProviderFallback { from, to, reason, rest_secs } => {
+                Some((from.clone(), to.clone(), reason.clone(), *rest_secs))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// GRAFT-0200, SPEC-0001 AC109, AC112, AC115: a rate-limited model hands the
+// same request to the next one; `provider_fallback` comes before its answer,
+// and the turn cut off midway is not kept.
+#[test]
+fn rate_limited_runs_continue_on_the_fallback_model() {
+    let ws = Ws::new("fallback-rate");
+    let a =
+        named_script(&ws, "a.json", json!([{"text": "half an ans", "error": "rate_limit", "retry_after_ms": 90_000}]));
+    let b = named_script(&ws, "b.json", json!([{"text": "answer from b"}]));
+    user_config(&ws, &format!("[provider]\nfallback = [{b:?}]\n"));
+    let out = ws.oxgraft(&["run", "--json", "--model", &a, "hi"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let ev = events(&out);
+    assert_eq!(fallbacks(&ev), [(a.clone(), b.clone(), "rate_limit".to_string(), 90)]);
+    let at = |pred: &dyn Fn(&Event) -> bool| ev.iter().position(pred).unwrap();
+    let fell = at(&|e| matches!(e, Event::ProviderFallback { .. }));
+    let answer = at(&|e| matches!(e, Event::Message { text, .. } if text == "answer from b"));
+    assert!(fell < answer);
+    assert!(!ev.iter().any(|e| matches!(e, Event::Message { text, .. } if text.contains("half"))));
+    // SPEC-0001 AC117: `oxgraft config` shows the chain.
+    let shown = String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
+    assert!(shown.lines().any(|l| l.starts_with("provider.fallback") && l.contains(&b)), "{shown}");
+    // The human view names both models.
+    let ws = Ws::new("fallback-rate-human");
+    let a = named_script(&ws, "a.json", json!([{"error": "overloaded"}]));
+    let b = named_script(&ws, "b.json", json!([{"text": "fine"}]));
+    user_config(&ws, &format!("[provider]\nfallback = [{b:?}]\n"));
+    let run = ws.oxgraft(&["run", "--model", &a, "hi"]);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("failed (overloaded); continuing on") && stderr.contains("rests 60 s"), "{stderr}");
+}
+
+// GRAFT-0200, SPEC-0001 AC113, AC116, AC117: with no fallback configured the
+// run fails exactly as before, with no new event; a refusal never falls back;
+// an untrusted workspace can't add a fallback.
+#[test]
+fn without_a_fallback_or_after_a_refusal_nothing_changes() {
+    let ws = Ws::new("fallback-none");
+    let a = named_script(&ws, "a.json", json!([{"error": "quota"}]));
+    let out = ws.oxgraft(&["run", "--json", "--model", &a, "hi"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(fallbacks(&events(&out)).is_empty());
+    let b = named_script(&ws, "b.json", json!([{"text": "should not be asked"}]));
+    let refused = named_script(&ws, "r.json", json!([{"text": "I can't help with that.", "stop": "refusal"}]));
+    user_config(&ws, &format!("[provider]\nfallback = [{b:?}]\n"));
+    let out = ws.oxgraft(&["run", "--json", "--model", &refused, "hi"]);
+    let ev = events(&out);
+    assert!(fallbacks(&ev).is_empty(), "{ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, Event::Message { text, .. } if text.contains("should not"))));
+    // A workspace config can't add a fallback unless trusted.
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), format!("[provider]\nfallback = [{b:?}]\n")).unwrap();
+    user_config(&ws, "");
+    let out = ws.oxgraft(&["run", "--json", "--model", &a, "hi"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ignoring `[provider] fallback`"));
+    assert!(fallbacks(&events(&out)).is_empty());
+}
+
+// GRAFT-0200, SPEC-0001 AC110, AC111: over real HTTP, a refused key (401)
+// rests every model behind it: the second OpenAI model is never asked.
+#[test]
+fn a_refused_key_skips_every_model_behind_it() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = served.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim_end().is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            let msg = r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{msg}",
+                msg.len()
+            );
+        }
+    });
+    let ws = Ws::new("fallback-auth");
+    let c = named_script(&ws, "c.json", json!([{"text": "answer from c"}]));
+    user_config(&ws, &format!("[provider]\nfallback = [\"openai/gpt-b\", {c:?}]\n"));
+    let out = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["run", "--json", "--model", "openai/gpt-a", "hi"])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OXGRAFT_MODEL")
+        .env("OPENAI_API_KEY", "sk-test")
+        .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let ev = events(&out);
+    assert_eq!(fallbacks(&ev), [("openai/gpt-a".to_string(), c.clone(), "auth".to_string(), 6 * 3600)]);
+    assert!(ev.iter().any(|e| matches!(e, Event::Message { text, .. } if text == "answer from c")));
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1, "gpt-b shares the refused key");
+}

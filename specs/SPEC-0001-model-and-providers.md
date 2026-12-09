@@ -433,3 +433,56 @@ provider-neutral conversation model and a small `Provider` trait.
   append-only. A compaction, an elision or another provider or model drops
   the kept hashes. So a long session with images doesn't re-serialize its
   whole history per request.
+- **AC109** (GRAFT-0200) `[provider] fallback = ["provider/model", …]`
+  (empty by default) puts the configured model at the head of a chain,
+  wrapped as one provider in `oxgraft-providers`. A request goes to the
+  first model of the chain that is not resting; when it fails as AC110
+  says, the failed model rests (AC111) and the same request goes at once to
+  the next model that is awake, with that model's name in it. An entry that
+  is not a model string is a configuration error; one that can't be built
+  (no key) or repeats an earlier model is left out with a warning.
+- **AC110** Errors are classified by their typed kind and HTTP status, never
+  by message text: a retryable 429 is `rate_limit`, a retryable 503 or 529
+  `overloaded`, another retryable 5xx `server_error`, a retryable error with
+  no status (network, stalled or broken stream) `unavailable`, a
+  non-retryable 402 or 429 (out of quota or credit, GRAFT-0156) `quota`, and
+  a refused key (401, 403) `auth`. Nothing else moves a request.
+- **AC111** A model rests, by cause: `rate_limit` and `overloaded` for the
+  server's `Retry-After` or 60 s; `unavailable` 60 s; `server_error` for
+  `Retry-After` or 5 minutes; `quota` for `Retry-After` or until 00:00 UTC;
+  `auth` 6 hours, and every model using the same key rests with it (the
+  same provider; each mock script is its own key). Hints are capped at a
+  day. Rests are kept in memory for the process.
+- **AC112** Each switch emits `provider_fallback {from, to, reason,
+  rest_secs}` (an append-only protocol addition) before any event of the
+  next model's answer; `reason` is the cause of AC110. On a terminal it is
+  one line naming both models and the rest. No event is sent when no model
+  is left to switch to.
+- **AC113** A request never moves to another model after a refusal (a
+  completed answer with stop reason `refusal`), a client error (400, 404,
+  413 and the other 4xx not named in AC110), a context overflow (compacted
+  by the loop, GRAFT-0131), a protocol or configuration error, a 408, 409
+  or 425 (retried in place, AC5), or once the user interrupted the run.
+- **AC114** When no model can take the request, the error is the latest
+  failure's (or, with none in this call, that of the model that wakes
+  first), naming the wait; a retryable one carries the time until the first
+  model wakes as its retry hint, so AC5 waits for it or, past its longest
+  wait, stops (GRAFT-0156). A non-retryable one stays non-retryable.
+- **AC115** A provider call never runs a tool, so an answer that broke off
+  midway is retried whole on the next model: nothing of it is kept, and the
+  `text_delta`s it streamed are superseded by `provider_fallback`. A
+  request that continues a tool loop (its last message carries tool
+  results) goes first to the model that answered the previous request; a
+  new user message starts again at the head of the chain.
+- **AC116** With no fallback configured, or none left after AC109, the
+  provider is not wrapped: requests, errors, retries and events are exactly
+  as before.
+- **AC117** Like `model`, `[provider] fallback` is read from the user config
+  and from trusted workspaces only; an untrusted workspace's setting is
+  ignored with a warning. `oxgraft config` shows the chain as
+  `provider.fallback`.
+- **AC118** Provider-specific blocks (thinking) go back only to the model
+  that wrote them: a fallback model's are marked with its model string in
+  the block's provider id, and each request is given only its own (the
+  history is not changed). A model that can't take images is skipped for a
+  request that has them.

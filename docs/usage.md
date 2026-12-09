@@ -311,6 +311,14 @@ writing_subagents = false      # trial: `task` may start subagents that edit and
 # User config only: workspaces whose own hooks and MCP servers may run.
 trusted_workspaces = ["/home/me/code/my-repo"]
 
+[provider]
+fallback = []                  # trial: models to try in order when the configured one is rate limited,
+                               # overloaded, failing (5xx), out of quota or its key is refused, e.g.
+                               # ["bedrock/us.anthropic.claude-opus-4-6-v1", "openai/gpt-5"]; the failed model
+                               # rests (rate limit 60 s or Retry-After, quota until 00:00 UTC, refused key 6 h
+                               # for every model on that key). Never after a refusal, a 400 or a context
+                               # overflow. Empty = fail as before. User config or trusted workspaces only
+
 [[hooks]]
 event = "post_tool"            # pre_tool | post_tool | session_start | session_end | user_prompt | stop
 tools = ["edit", "write"]      # empty = all tools
