@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–630 (412–413, 424–429, 450–459 and 484–485 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632 (412–413, 424–429, 450–459 and 484–485 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -81,6 +81,11 @@ NUL-separated checkpoint git output is no longer trimmed (629).
 Upstream: freehand v0.1.5 reviewed (630, GRAFT-0210 proposed). qwen-code
 v0.29.8 is NOT reviewed: this session can't read QwenLM/qwen-code (release
 page 403, repo access refused); `last_reviewed` stays v0.29.7.
+GRAFT-0210 trial (631–632): checkpoint snapshots/restores hold a lock on the
+checkpoint repo and clear stale git `*.lock` files (a timeout kill used to
+leave `index.lock` and break checkpoints for every later run); a failed
+checkpoint is retried, and checkpoints switch off only after 3 in a row. An
+oxgraft older than this, or a hand-run git in that repo, doesn't take the lock.
 Maintainer question (review-tools): workspace skills can shadow the user's own
 skills by name with no trust check (subagents have one). Not changed; decide
 whether untrusted workspaces may override user skills.

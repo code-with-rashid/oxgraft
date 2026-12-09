@@ -173,7 +173,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-regress2 findings (624–628)
 - [x] `changed_files` and other `git()` callers trim `-z` output (leading space on the first path lost); reproduce and fix (629)
 - [x] Triage upstream releases: freehand v0.1.5 (630, GRAFT-0210 proposed); qwen-code v0.29.8 blocked (repo not readable from this session)
-- [ ] GRAFT-0210: reproduce the stale checkpoint `index.lock` after a snapshot timeout; if confirmed, fix it
+- [x] GRAFT-0210: reproduce the stale checkpoint `index.lock` after a snapshot timeout; if confirmed, fix it (reproduced; 631–632, trial)
 - [x] Correctness review of oxgraft-tools built-in tools and skills (report review-tools: 1 serious — check-then-open race lets a sandboxed background command redirect `write`/`edit` outside the workspace or into `.git/hooks` —, 3 correctness — secret filter drops `GIT_CONFIG_KEY_n` but keeps `GIT_CONFIG_COUNT` (every git call fails), custom tools leave children running, `apply_patch` `@@` anchors match substrings —, 4 minor)
 - [ ] Fix review-tools 1, 5, 8 (file opening; from 640)
 - [ ] Fix review-tools 2, 3, 4, 6, 7 (from 645)
@@ -499,3 +499,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-10 02:40: review-providers fixes (615–623): cut-off replies (context window, `length`) no longer run their tool calls; in-stream provider errors classified by documented status; SSE line deadline and 16 MiB cap; BOM; object arguments; ADR 0022 proposed for unknown event types. review-regress2 fixes in flight (from 630).
 - 2026-12-10 03:10: review-regress2 fixes (624–628): nested-repo paths reach git literally (a `"`-prefixed path could read any file outside the workspace), rule fingerprint no-follow and capped, CR names skipped, cheaper `--only-agent` gitlink scan, failed check-ignore not cached.
 - 2026-12-10 03:40: freehand v0.1.5 triaged (630): GRAFT-0210 proposed (a SIGKILLed snapshot may leave `index.lock` and turn checkpoints off for good); qwen-code v0.29.8 can't be read here. Tools review running.
+- 2026-12-10 04:10: GRAFT-0210 (631–632): reproduced (a timeout-killed `git add` leaves `index.lock`; every later snapshot and restore failed); repo lock + stale-lock clearing, retry with off-after-3. review-tools fixes running.
