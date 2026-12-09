@@ -703,3 +703,13 @@ abbreviations (only for `man`/`ack` for `--pager`: `--page 2` is common
 elsewhere), the variable list has `DIFF`, `ASKPASS` and `GIT_SSH`, and the
 value of a program-running `git -c` key is judged as a script (SPEC-0006
 AC237). Test: `commands_named_in_options_and_configuration_are_judged`.
+
+## Review fix (iteration 483)
+
+463 railed every alias definition, so `alias ll='ls -la'` asked. An alias
+that only lists, prints or searches (plain words led by `ls`, `grep`,
+`cat` …, no judged program, no trailing blank, which would expand the next
+word as an alias) under a new name stays allowed; a name the rails read in
+their own way (`alias cd=ls` would make a later `cd sub && rm -r ../x`
+leave the workspace) or any other value is still a rail (SPEC-0006
+AC238). Test: `alias_definitions_are_rails`.

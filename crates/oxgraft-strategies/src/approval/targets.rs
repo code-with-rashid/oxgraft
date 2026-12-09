@@ -856,6 +856,33 @@ fn runs_commands(name: &str, words: &[&str]) -> bool {
     }
 }
 
+/// Programs an alias may stand for and stay allowed (review fix 483): they
+/// list, print or search, and run nothing they are given.
+const ALIAS_PROGRAMS: &[&str] =
+    &["ls", "grep", "egrep", "fgrep", "cat", "head", "tail", "wc", "echo", "pwd", "tree", "du", "df", "clear", "date"];
+
+/// Whether the alias `name` for `value` (quotes removed) only lists,
+/// prints or searches: plain words (no expansion, quote, glob or
+/// separator), the first one of [`ALIAS_PROGRAMS`], no judged program
+/// among them, and no trailing blank (which makes the shell expand the next
+/// word as an alias too); and its name is new, not a printer, file tool,
+/// shell, reserved word or builtin the rails read in their own way
+/// (`alias cd=ls` makes a later `cd sub && rm -r ../x` leave the
+/// workspace): review fix 483.
+fn harmless_alias(name: &str, value: &str) -> bool {
+    let modelled = [PRINTERS, NOT_RUNNERS, STATEFUL, SPECIAL_BUILTINS, RESERVED, SHELLS, RECALLED]
+        .iter()
+        .any(|list| list.contains(&name))
+        || signals::SIGNALLERS.contains(&name)
+        || matches!(name, "test" | "true" | "false" | "[" | "[[" | "kill" | "xargs" | "sudo" | "env");
+    let words: Vec<&str> = value.split(' ').collect();
+    plain_word(name)
+        && !modelled
+        && words.first().is_some_and(|w| ALIAS_PROGRAMS.contains(w))
+        && words.iter().all(|w| plain_word(w))
+        && !mentions_judged(value)
+}
+
 /// Options that name a command the program runs (`rg --pre CMD` on each
 /// file, `ack --pager=CMD`): review fix 469.
 const COMMAND_OPTIONS: &[&str] = &["--pre", "--pager"];
@@ -2000,8 +2027,12 @@ fn step(
         }
     }
     // `alias x='rm -r'`: the shell expands it in later lines of the same
-    // script, where it reads as another command (review fix 463).
-    if args.first().is_some_and(|(v, _)| program(v) == "alias") && args[1..].iter().any(|(v, _)| v.contains('=')) {
+    // script, where it reads as another command (review fix 463); unless
+    // each definition only lists, prints or searches (review fix 483:
+    // `alias ll='ls -la'`).
+    if args.first().is_some_and(|(v, _)| program(v) == "alias")
+        && args[1..].iter().any(|(v, _)| v.split_once('=').is_some_and(|(name, value)| !harmless_alias(name, value)))
+    {
         return Some(ALIAS);
     }
     // `CDPATH=/ cd etc`, `export CDPATH=/; cd etc`: a `cd` may go anywhere
@@ -4906,6 +4937,23 @@ mod tests {
             "BASH_ALIASES[x]='rm -r'",
         ]);
         assert_not_rails(&["alias", "alias ll", "git config alias.co checkout", "grep -rn alias src"]);
+        // Review fix 483, SPEC-0006 AC238: an alias that only lists,
+        // prints or searches stays allowed; any other is a rail.
+        assert_not_rails(&["alias ll='ls -la'", "alias g='grep -rn' l=ls", "alias ll='ls -la'\nll src"]);
+        assert_rails(&[
+            "alias ll='ls -la' x='rm -r'",
+            "alias l='ls '",
+            "alias l='ls $X'",
+            "alias l='ls; rm -r ~'",
+            "alias l='ls -la /home/me | xargs rm'",
+            "alias g=git",
+            "alias x=xargs",
+            "alias c='cat -- rm'",
+            "alias l=\"ls\tx\"",
+            "alias cd=ls",
+            "alias echo='ls'",
+            "alias true=pwd",
+        ]);
     }
 
     // Review fix 464, SPEC-0006 AC219: in a line that defines a function, a

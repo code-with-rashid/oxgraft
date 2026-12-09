@@ -1243,3 +1243,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   core.pager=less log`, `git -c user.name='rm -r ~' commit -m x`, `rsync
   -a --remote-option=--x src/ host:dst/` and `gh issue list --page 2` are
   not.
+- **AC238** (review fix 483, amends AC218) An alias definition is not a
+  rail when each one only lists, prints or searches: its value is plain
+  words (no expansion, quote, glob, separator or trailing blank) led by
+  `ls`, `grep`, `cat`, `head`, `tail`, `wc`, `echo`, `pwd`, `tree`, `du`,
+  `df`, `clear` or `date`, with no judged program among them, and its name
+  is new (not a printer, file tool, shell, reserved word, builtin,
+  signaller or judged program). `alias ll='ls -la'` and `alias g='grep
+  -rn' l=ls` are not rails; `alias l='ls '`, `alias g=git`, `alias
+  x=xargs`, `alias cd=ls` and `alias ll='ls -la' x='rm -r'` are.
