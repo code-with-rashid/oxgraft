@@ -170,7 +170,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fix review-regress 1, 2, 5, 6 (607–612)
 - [ ] Fix review-regress 3, 4 (checkpoints; after the review-grafts206 fixes land)
 - [x] Adversarial review of the GRAFT-0206–0209 trials (report review-grafts206: 1 high — `restore --only-agent` loses a renamed file —, 4 medium — rename conflicts missed, whitespace-ambiguous edit falls through to the typographic tier, user edits during a turn attributed to the agent, apply_patch rewrites context lines —, 5 low)
-- [ ] Fix review-grafts206 findings (599–606)
+- [x] Fix review-grafts206 findings (599–606)
 - [x] Capability-gap research: proposed GRAFT-0206 (edit already-applied hint, opencode), 0207 (typographic punctuation edit match, codex), 0208 (restore only agent-changed paths, opencode), 0209 (compaction file lists, pi)
 - [x] Implement GRAFT-0206, 0207, 0209 as trial strategies; 0208 behind an opt-in flag (595–598)
 - [x] Docs accuracy pass: docs/ and README claims checked against current behaviour after iterations 535–587; fix the docs
@@ -484,3 +484,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-10 00:00: review of the four new trials: 10 confirmed problems, the worst a renamed file lost by `restore --only-agent`; byte mapping and leak checks held. Fixing.
 - 2026-12-10 00:20: regression review: 6 regressions from today's fixes; the worst re-roots user MCP servers at $HOME (a filesystem server given `.` now sees the home directory). Fixing: private empty start dir, notice, opt-in `cwd = "workspace"`.
 - 2026-12-10 00:50: review-regress fixes (607–612): user hooks/MCP servers in untrusted workspaces start in a private empty dir (never $HOME), relative-path MCP args refused, `cwd = "workspace"` opt-in; `/commit` sees submodule bumps; session save/load share a 256 MiB limit. Watch: approval timing test `many_assignments_are_judged_in_linear_time` flaked twice under load.
+- 2026-12-10 01:20: review-grafts206 fixes (599–606): renames tracked in checkpoint diffs, `pre-turn N` snapshots so only tool-time changes count as the agent's (older sessions' turns are conflicts until --force), whitespace ambiguity stops the typographic tier, apply_patch keeps context lines, already-applied note only near the closest match, file-list escaping and caps.
