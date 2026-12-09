@@ -76,6 +76,12 @@ pub fn shell_risk(command: &str) -> Option<&'static str> {
         return Some("it deletes files recursively without confirmation");
     }
 
+    // Destructive commands judged by what they target (GRAFT-0190): `find -delete`,
+    // `shred`, `truncate`, `git clean -x`, `chmod -R`, `rm -r ~` without `-f` …
+    if let Some(why) = super::targets::target_risk(command) {
+        return Some(why);
+    }
+
     // Raw disk and filesystem formatting.
     const DISK: &[&str] = &[
         "mkfs",

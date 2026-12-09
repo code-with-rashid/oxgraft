@@ -1,0 +1,518 @@
+//! Destructive commands judged by what they target (GRAFT-0190, clean-room from
+//! the documented behaviour of jcode's shell-risk classifier: "classify by blast
+//! radius, not by command name"). The word rails of GRAFT-0042 catch `rm -rf`;
+//! this catches the commands that destroy data without that spelling.
+//!
+//! The rule, per simple command (behind wrappers, in `sh -c` payloads, in
+//! `find -exec`):
+//!
+//! - a destructive verb (`rm`, `unlink`, `shred`, `truncate`, `dd of=`,
+//!   `find … -delete`, `find … -exec rm`) is a rail when one of its targets is
+//!   **outside the workspace**: under home (`~`), absolute (other than a named
+//!   path under `/tmp` or `/var/tmp`), a drive path, a `..` that climbs out, a
+//!   `$HOME`, or any relative path after a `cd` out of the workspace (or to a
+//!   path only known when it runs);
+//! - a recursive one (`rm -r`, `shred`/`truncate` of many, `find` from the
+//!   workspace root with no name test, `chmod -R`, `chown -R`, `chgrp -R`) is
+//!   also a rail on the **whole workspace** (`.`, `a/..`) or a **broad glob**
+//!   (`*`, `.*`, `./*`: a glob whose first component names nothing) or a path
+//!   only known when it runs (`"$DIR"`; a single file `rm -f "$TMP"` is not);
+//! - `git clean` with `-x`/`-X` (ignored files: local config, secrets) or a
+//!   path or `-C` outside the workspace is a rail unless it is a dry run (`-n`).
+//!
+//! A named path inside the workspace (`rm -r target/`, `truncate -s 0 app.log`,
+//! `git clean -fd`, `find build -name '*.o' -delete`) is left to the normal
+//! rules. The rails don't know the workspace root, so an absolute path into the
+//! workspace counts as outside: a false alarm costs one question.
+
+use super::wrappers::{ANY, Unwrapped, command_args, program, split_quoted, unwrap};
+
+const DELETES: &str =
+    "it deletes files outside the workspace (home, root, `..`, an absolute or unresolved path) or a whole tree";
+const OVERWRITES: &str =
+    "it overwrites or truncates files outside the workspace (home, root, `..`, an absolute or unresolved path)";
+const PERMISSIONS: &str = "it changes permissions or owners recursively outside the workspace or across all of it";
+const CLEAN_IGNORED: &str = "it deletes ignored files too (`git clean -x`), such as local settings and secrets";
+const UNINSPECTABLE: &str = "it deletes or overwrites files and can't be inspected";
+
+/// Verbs whose mention in a part that can't be parsed is a rail on its own.
+const VERBS: &[&str] = &["rm", "unlink", "shred", "truncate"];
+
+/// One word: its value with quotes removed and its pattern ([`ANY`] for an
+/// expansion, glob or brace list).
+type Word = (String, String);
+
+/// Where a target lies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// A named path inside the workspace (or under a temp directory).
+    Inside,
+    /// The workspace itself, or a broad glob in it.
+    Whole,
+    /// Outside the workspace.
+    Outside,
+    /// Only known when it runs (a variable other than `$HOME`, a substitution):
+    /// a rail for recursive and tree-wide commands, not for a single file
+    /// (`rm -f "$TMP"`).
+    Unknown,
+}
+
+/// Why `command` destroys data by what it targets, or `None` (see the module docs).
+pub(super) fn target_risk(command: &str) -> Option<&'static str> {
+    walk(command, false, 0)
+}
+
+/// `away`: an earlier `cd` left the workspace, so relative paths are outside too.
+fn walk(command: &str, mut away: bool, depth: usize) -> Option<&'static str> {
+    if depth > 5 {
+        return mentions_verb(command).then_some(UNINSPECTABLE);
+    }
+    // Command and process substitutions start new commands.
+    let flat: String = command.chars().map(|c| if matches!(c, '(' | ')' | '`') { ';' } else { c }).collect();
+    for part in split_quoted(&flat) {
+        let part = part.trim().trim_start_matches(['$', '!']).trim();
+        let Some(args) = command_args(part) else {
+            if mentions_verb(part) {
+                return Some(UNINSPECTABLE);
+            }
+            continue;
+        };
+        if let Some(why) = judge(&args, away) {
+            return Some(why);
+        }
+        away = away || leaves_workspace(&args);
+        match unwrap(part) {
+            Unwrapped::Plain => {}
+            Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
+                if let Some(why) = walk(&inner, away, depth + 1) {
+                    return Some(why);
+                }
+            }
+            Unwrapped::Opaque => {
+                if mentions_verb(part) {
+                    return Some(UNINSPECTABLE);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mentions_verb(part: &str) -> bool {
+    part.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}'))
+        .map(|w| program(w.trim_matches(['"', '\''])))
+        .any(|w| VERBS.contains(&w.as_str()))
+}
+
+/// Whether `args` is a `cd` (or `pushd`, `Set-Location`) that leaves the workspace.
+fn leaves_workspace(args: &[Word]) -> bool {
+    let Some((name, _)) = args.first() else { return false };
+    if !matches!(program(name).as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl") {
+        return false;
+    }
+    let (operands, _) = operands(&args[1..], "", &[]);
+    match operands.first() {
+        // `cd` alone goes home; `cd -` goes wherever the last one was.
+        None => true,
+        Some((v, _)) if v == "-" => true,
+        Some((v, p)) => matches!(reach(v, p, false), Reach::Outside | Reach::Unknown),
+    }
+}
+
+/// Where the target word `value` (with pattern `pattern`) lies.
+fn reach(value: &str, pattern: &str, away: bool) -> Reach {
+    // `{}` of `find -exec`: a file the `find` found, judged by its starting points.
+    if value.len() == ANY.len_utf8() && value.starts_with(ANY) {
+        return Reach::Inside;
+    }
+    if pattern.contains(ANY) && value.contains(['$', '`']) {
+        let home = ["$HOME", "${HOME}"]
+            .iter()
+            .any(|h| value.strip_prefix(h).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+        return if home { Reach::Outside } else { Reach::Unknown };
+    }
+    let bytes = value.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if value.starts_with(['~', '\\']) || drive {
+        return Reach::Outside;
+    }
+    if value.starts_with('/') {
+        const TEMP: &[&str] = &["/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/tmp/"];
+        let under_temp = TEMP.iter().find_map(|t| Some((value.strip_prefix(t)?, pattern.strip_prefix(t)?)));
+        return match under_temp {
+            Some((v, p)) if reach(v, p, false) == Reach::Inside => Reach::Inside,
+            _ => Reach::Outside,
+        };
+    }
+    if away {
+        return Reach::Outside;
+    }
+    let mut depth = 0usize;
+    for component in value.split('/') {
+        match component {
+            "" | "." => {}
+            ".." if depth == 0 => return Reach::Outside,
+            ".." => depth -= 1,
+            _ => depth += 1,
+        }
+    }
+    if depth == 0 {
+        return Reach::Whole;
+    }
+    let first = |s: &str| s.split('/').find(|c| !c.is_empty() && *c != ".").unwrap_or("").to_string();
+    let (v, p) = (first(value), first(pattern));
+    if p.contains(ANY) && !v.chars().any(char::is_alphanumeric) {
+        return Reach::Whole;
+    }
+    Reach::Inside
+}
+
+/// The operands of `args` (the words after the command word) and the options
+/// seen (`-r` per letter of a cluster, `--name` for long ones). `short` lists the
+/// short options that take a value, `long` the long ones; `--` ends the options.
+fn operands<'a>(args: &'a [Word], short: &str, long: &[&str]) -> (Vec<&'a Word>, Vec<String>) {
+    let (mut out, mut flags) = (Vec::new(), Vec::new());
+    let mut options = true;
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        i += 1;
+        let v = word.0.as_str();
+        if !options || v == "-" || !v.starts_with('-') {
+            out.push(word);
+        } else if v == "--" {
+            options = false;
+        } else if let Some(name) = v.strip_prefix("--") {
+            let (name, attached) = name.split_once('=').map_or((name, false), |(n, _)| (n, true));
+            if !attached && long.contains(&name) {
+                i += 1;
+            }
+            flags.push(format!("--{name}"));
+        } else {
+            for (at, letter) in v.char_indices().skip(1) {
+                flags.push(format!("-{letter}"));
+                if short.contains(letter) {
+                    if at + letter.len_utf8() == v.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    (out, flags)
+}
+
+fn has(flags: &[String], names: &[&str]) -> bool {
+    flags.iter().any(|f| names.contains(&f.as_str()))
+}
+
+/// Why the simple command `args` (command word first) is a rail by its targets.
+fn judge(args: &[Word], away: bool) -> Option<&'static str> {
+    let (name, rest) = args.split_first()?;
+    let at = |w: &Word| reach(&w.0, &w.1, away);
+    let any = |words: &[&Word], hit: &dyn Fn(Reach) -> bool| words.iter().any(|w| hit(at(w)));
+    match program(&name.0).as_str() {
+        "rm" | "unlink" => {
+            let (targets, flags) = operands(rest, "", &[]);
+            let recursive = has(&flags, &["-r", "-R", "--recursive"]);
+            let hit = |r: Reach| r == Reach::Outside || (recursive && r != Reach::Inside);
+            (any(&targets, &hit) || has(&flags, &["--no-preserve-root"])).then_some(DELETES)
+        }
+        "shred" | "truncate" => {
+            let (targets, _) = operands(rest, "nsr", &["iterations", "size", "random-source", "reference"]);
+            any(&targets, &|r| matches!(r, Reach::Outside | Reach::Whole)).then_some(OVERWRITES)
+        }
+        "dd" => rest
+            .iter()
+            .filter_map(|(v, p)| Some((v.strip_prefix("of=")?, p.strip_prefix("of=")?)))
+            .any(|(v, p)| reach(v, p, away) == Reach::Outside)
+            .then_some(OVERWRITES),
+        "find" => find(rest, away),
+        "git" => git_clean(rest, away),
+        "chmod" | "chown" | "chgrp" => {
+            let (mut targets, flags) = operands(rest, "", &["reference"]);
+            if !has(&flags, &["-R", "--recursive"]) {
+                return None;
+            }
+            // `chmod -R -w x`: a mode that looks like options; else the first
+            // operand is the mode or owner, unless `--reference` gave it.
+            let dash_mode = program(&name.0) == "chmod"
+                && rest.iter().any(|(v, _)| {
+                    v.starts_with('-')
+                        && !v.starts_with("--")
+                        && v.len() > 1
+                        && !v[1..].chars().all(|c| "cfvR".contains(c))
+                });
+            if !dash_mode && !has(&flags, &["--reference"]) && !targets.is_empty() {
+                targets.remove(0);
+            }
+            any(&targets, &|r| r != Reach::Inside).then_some(PERMISSIONS)
+        }
+        _ => None,
+    }
+}
+
+/// `find START… EXPR` that deletes (`-delete`, `-exec rm …`): a rail when a
+/// starting point is outside, or is the whole workspace with no name test.
+fn find(rest: &[Word], away: bool) -> Option<&'static str> {
+    let mut i = 0;
+    // Leading options: `-H`, `-L`, `-P`, `-O3`, `-D tree`.
+    while let Some((v, _)) = rest.get(i) {
+        match v.as_str() {
+            "-H" | "-L" | "-P" => i += 1,
+            "-D" => i += 2,
+            v if v.starts_with("-O") => i += 1,
+            _ => break,
+        }
+    }
+    let expression = |v: &str| v.starts_with('-') || matches!(v, "(" | ")" | "!" | ",");
+    let starts: Vec<&Word> = rest[i.min(rest.len())..].iter().take_while(|(v, _)| !expression(v)).collect();
+    let tail = &rest[(i + starts.len()).min(rest.len())..];
+    let deletes = tail.iter().enumerate().any(|(k, (v, _))| {
+        v == "-delete"
+            || (matches!(v.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                && tail.get(k + 1).is_some_and(|(n, _)| {
+                    matches!(program(n).as_str(), "rm" | "unlink" | "shred" | "truncate" | "rmdir")
+                }))
+    });
+    if !deletes {
+        return None;
+    }
+    const TESTS: &[&str] = &["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex"];
+    let named = tail.windows(2).any(|w| TESTS.contains(&w[0].0.as_str()) && w[1].0.chars().any(char::is_alphanumeric));
+    let dot: Word = (".".into(), ".".into());
+    let starts = if starts.is_empty() { vec![&dot] } else { starts };
+    starts
+        .iter()
+        .any(|(v, p)| match reach(v, p, away) {
+            Reach::Outside | Reach::Unknown => true,
+            Reach::Whole => !named,
+            Reach::Inside => false,
+        })
+        .then_some(DELETES)
+}
+
+/// `git [global options] clean …`.
+fn git_clean(rest: &[Word], away: bool) -> Option<&'static str> {
+    let mut i = 0;
+    let mut outside = false;
+    while let Some((v, p)) = rest.get(i) {
+        if !v.starts_with('-') {
+            break;
+        }
+        i += 1;
+        let dir = |v: &str, p: &str| matches!(reach(v, p, away), Reach::Outside | Reach::Unknown);
+        match v.as_str() {
+            "-C" | "--work-tree" => {
+                if let Some((v, p)) = rest.get(i) {
+                    outside |= dir(v, p);
+                }
+                i += 1;
+            }
+            "-c" | "--git-dir" | "--namespace" | "--config-env" | "--super-prefix" => i += 1,
+            _ => {
+                if let Some((value, pattern)) = v.strip_prefix("--work-tree=").zip(p.strip_prefix("--work-tree=")) {
+                    outside |= dir(value, pattern);
+                }
+            }
+        }
+    }
+    if rest.get(i).is_none_or(|(v, _)| v != "clean") {
+        return None;
+    }
+    let (paths, flags) = operands(&rest[i + 1..], "e", &["exclude"]);
+    if has(&flags, &["-n", "--dry-run"]) {
+        return None;
+    }
+    if outside || paths.iter().any(|(v, p)| matches!(reach(v, p, away), Reach::Outside | Reach::Unknown)) {
+        return Some(DELETES);
+    }
+    has(&flags, &["-x", "-X"]).then_some(CLEAN_IGNORED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::shell_risk;
+    use super::*;
+
+    // GRAFT-0190, SPEC-0006 AC159: destructive commands are rails by what they
+    // target, behind wrappers and in payloads too.
+    #[test]
+    fn destructive_commands_outside_the_workspace_are_rails() {
+        for cmd in [
+            "find ~ -delete",
+            "find ~ -name '*.log' -delete",
+            "find . -exec rm {} +",
+            "find -delete",
+            "find / -type f -exec /bin/rm {} \\;",
+            "find .. -name x -delete",
+            "find $HOME -delete",
+            "find -L ~/src -execdir shred -u {} +",
+            "shred -u ~/.ssh/id_ed25519",
+            "shred -n 3 /dev/sda1",
+            "shred *",
+            "truncate -s 0 ~/.bash_history",
+            "truncate --size=0 /etc/hosts",
+            "truncate -s0 ../other/log",
+            "git clean -fdx",
+            "git clean -f -d -X",
+            "git -C ~/other clean -fd",
+            "git --work-tree=/srv/app clean -fd",
+            "git clean -fd -- ../sibling",
+            "chmod -R 000 ~",
+            "chmod -R 755 /",
+            "chmod -R -w ~/docs",
+            "chown -R nobody .",
+            "chown -R me:me /var/www",
+            "chgrp -R staff *",
+            "rm -r ~",
+            "rm -r /",
+            "rm -r ..",
+            "rm -R ../..",
+            "rm -r .",
+            "rm -r *",
+            "rm -r .*",
+            "rm -r ./*",
+            "rm -r src/..",
+            "rm -r ~/projects/old",
+            "rm -r \"$HOME\"",
+            "rm -r ${DIR}/build",
+            "rm -rv \"$1\"",
+            "rm ${HOME}/.netrc",
+            "find \"$DIR\" -delete",
+            "cd \"$DIR\" && rm -r build",
+            "chmod -R 700 \"$X\"",
+            "rm -r /home/me/proj",
+            "rm -r C:/Users/me",
+            "rm ~/.bashrc",
+            "rm --no-preserve-root -r x",
+            "unlink ~/.profile",
+            "dd if=/dev/zero of=/etc/passwd",
+            "dd if=x of=~/disk.img",
+            "dd of=../x if=y",
+            // Behind wrappers, in payloads, after `cd` out of the workspace.
+            "timeout 5 rm -r ~",
+            "env X=1 shred -u ~/.netrc",
+            "nice -n 5 truncate -s 0 /var/log/syslog",
+            "sh -c 'rm -r ~'",
+            "bash -c \"find ~ -delete\"",
+            "if true; then rm -r ..; fi",
+            "true && git clean -xfd",
+            "xargs -0 rm -r ~/cache",
+            "find . -name x -exec sh -c 'rm -r ~' \\;",
+            "cd / && rm -r etc",
+            "cd .. ; rm -r other",
+            "cd && rm -r Documents",
+            "cd ~ && find . -delete",
+            "2>/dev/null rm -r ~",
+            "rm -r 'unterminated",
+        ] {
+            let why = shell_risk(cmd).unwrap_or_else(|| panic!("{cmd} should be a rail"));
+            assert!(!why.is_empty(), "{cmd}");
+        }
+    }
+
+    // GRAFT-0190, SPEC-0006 AC160: a named path inside the workspace (or a temp
+    // directory), dry runs and non-recursive permission changes add no question.
+    #[test]
+    fn workspace_local_destructive_commands_are_not_rails() {
+        for cmd in [
+            "rm -r target/",
+            "rm -r build dist",
+            "rm -r empty_dir",
+            "rm file.txt",
+            "rm *.o",
+            "rm -r ./out",
+            "rm -r a/../b",
+            "rm -r {build,dist}",
+            "rm -r node_modules/.cache",
+            "rm -r /tmp/oxgraft-test",
+            "rm /var/tmp/x.log",
+            "unlink stale.lock",
+            "rm -f \"$TMP\"",
+            "rm \"$tmpfile\"",
+            "truncate -s 0 \"$LOG\"",
+            "git clean -n",
+            "git clean -nfdx",
+            "git clean --dry-run -x",
+            "git clean -fd",
+            "git clean -fd build/",
+            "git -C sub clean -f",
+            "git status",
+            "truncate -s 0 app.log",
+            "truncate -r ref.txt out.txt",
+            "shred -u secrets/tmp.key",
+            "find build -name '*.o' -delete",
+            "find . -name '*.pyc' -delete",
+            "find . -type d -name __pycache__ -exec rmdir {} +",
+            "find src -name '*.orig' -exec rm {} \\;",
+            "find . -name '*.rs'",
+            "find ~ -name notes.md",
+            "chmod -R u+w scripts",
+            "chmod +x ~/bin/tool",
+            "chmod 600 ~/.ssh/id_ed25519",
+            "chown me file",
+            "chown -R me:me vendor",
+            "dd if=a of=b",
+            "dd if=/dev/zero of=/tmp/disk.img bs=1M count=1",
+            "cd sub && rm -r build",
+            "echo rm -r ~",
+            "grep -rn 'rm -r ~' docs",
+            "git commit -m 'stop rm -r ..'",
+        ] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+    }
+
+    // GRAFT-0190, SPEC-0006 AC159: an earlier "always" (an allow rule) doesn't
+    // cover them, and they need a fresh yes (so `--yes` declines them, AC13).
+    #[test]
+    fn target_rails_beat_allow_rules() {
+        use super::super::{OrderedRules, Rule};
+        use oxgraft_seams::{Action, ApprovalPolicy, Decision};
+        let act = |c: &str| Action { tool: "bash".into(), resource: c.into() };
+        let p = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in ["find ~ -delete", "git clean -fdx", "chmod -R 000 ~", "rm -r ~", "truncate -s 0 ~/.zsh_history"] {
+            assert_eq!(p.decide(&act(cmd)), Decision::Ask, "{cmd}");
+            assert!(p.needs_fresh_yes(&act(cmd)).is_some(), "{cmd}");
+        }
+        for cmd in ["rm -r target/", "git clean -fd", "find build -name '*.o' -delete"] {
+            assert_eq!(p.decide(&act(cmd)), Decision::Allow, "{cmd}");
+            assert!(p.needs_fresh_yes(&act(cmd)).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn reasons_name_the_kind_of_damage() {
+        assert_eq!(target_risk("rm -r ~"), Some(DELETES));
+        assert_eq!(target_risk("truncate -s 0 ~/.bash_history"), Some(OVERWRITES));
+        assert_eq!(target_risk("chmod -R 000 ~"), Some(PERMISSIONS));
+        assert_eq!(target_risk("git clean -fdx"), Some(CLEAN_IGNORED));
+        assert_eq!(target_risk("rm -r \"unterminated"), Some(UNINSPECTABLE));
+    }
+
+    #[test]
+    fn reach_classes() {
+        let r = |v: &str| reach(v, &v.replace('*', &ANY.to_string()), false);
+        assert_eq!(r("src"), Reach::Inside);
+        assert_eq!(r("."), Reach::Whole);
+        assert_eq!(r("./"), Reach::Whole);
+        assert_eq!(r("*"), Reach::Whole);
+        assert_eq!(r("*.log"), Reach::Inside);
+        assert_eq!(r("src/*"), Reach::Inside);
+        assert_eq!(r(".."), Reach::Outside);
+        assert_eq!(r("~"), Reach::Outside);
+        assert_eq!(r("/"), Reach::Outside);
+        assert_eq!(r("/tmp"), Reach::Outside);
+        assert_eq!(r("/tmp/"), Reach::Outside);
+        assert_eq!(r("/tmp/*"), Reach::Outside);
+        assert_eq!(r("/tmp/../etc"), Reach::Outside);
+        assert_eq!(r("/tmp/x"), Reach::Inside);
+        assert_eq!(reach("src", "src", true), Reach::Outside);
+        let any = ANY.to_string();
+        assert_eq!(reach("$HOME", &any, false), Reach::Outside);
+        assert_eq!(reach("$HOME/x", &format!("{any}/x"), false), Reach::Outside);
+        assert_eq!(reach("$HOMEDIR", &any, false), Reach::Unknown);
+        assert_eq!(reach("$TMP", &any, false), Reach::Unknown);
+    }
+}

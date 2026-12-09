@@ -2,7 +2,7 @@
 id: GRAFT-0190
 title: Risk rails judge destructive commands by target, not only rm -rf
 kind: adopt
-status: proposed
+status: trial
 seam: approval
 donor: jcode
 donor_version: "v1.5.0"
@@ -61,10 +61,56 @@ answer decides).
 
 ## Implementation
 
-Not implemented. A change to the `rails` strategy only (no seam change): reuse
-`wrappers.rs` unwrapping (GRAFT-0117) to reach the real command, resolve target
-words against the workspace root and `HOME`, and return a reason naming the
-target ("it deletes files outside the workspace: ~/"). Tests cite SPEC-0006.
+Iteration 370. A change to the risk rails only (no seam change, no new
+strategy): `crates/oxgraft-strategies/src/approval/targets.rs`, called from
+`shell_risk` (`rails.rs`), so it applies wherever the rails do:
+`ordered_rules` (an allow rule or an earlier "always" becomes a fresh ask),
+the interactive prompt (no "always" offered), `--yes` (declined, GRAFT-0149),
+`inert_reads` and `approvals suggest`. Clean-room: written from jcode's
+documented rule and the issue, no source consulted.
+
+The rule, per simple command, found with the GRAFT-0117 unwrapping (behind
+`timeout`/`env`/`xargs`/`nice`, in `sh -c` payloads, in `find -exec`, after
+leading redirections):
+
+- `rm`/`unlink`, `shred`, `truncate` and `dd of=` are a rail when a target is
+  **outside** the workspace: `~…`, `$HOME`/`${HOME}`, an absolute path other
+  than a named one under `/tmp` or `/var/tmp`, a drive path, a `..` that
+  climbs out (lexically: `a/../b` stays inside), or any relative path after a
+  `cd`/`pushd` that leaves the workspace (`cd`, `cd -`, `cd ..`, `cd /`,
+  `cd "$DIR"`).
+- Recursive ones (`rm -r` with or without `-f`, `find … -delete` and
+  `find … -exec rm|shred|unlink|truncate|rmdir`, `shred`/`truncate`, and
+  `chmod -R`/`chown -R`/`chgrp -R`) are also a rail on the **whole
+  workspace** (`.`, `src/..`, `find` with no start or `.` and no name test), a
+  **broad glob** (a glob whose first component names nothing: `*`, `.*`,
+  `./*`, `{…}` lists with names are fine) or a path **only known when it
+  runs** (`"$DIR"`). A single non-recursive file in a variable
+  (`rm -f "$TMP"`) is not.
+- `git clean` is a rail with `-x`/`-X` or with a path, `-C` or `--work-tree`
+  outside, unless `-n`/`--dry-run`. `git clean -fd` is not.
+- A part that can't be parsed (open quote) and mentions `rm`, `unlink`,
+  `shred` or `truncate` is a rail.
+
+Limitations: the rails don't know the workspace root, so an absolute path into
+the workspace counts as outside (one extra question); targets fed by `xargs`
+from a pipeline (`find ~ | xargs rm`) are not judged; output redirections
+(`> ~/.bashrc`) are not covered. Reasons are fixed strings per kind of damage
+(deletes / overwrites / permissions / ignored files), not the target itself,
+because `shell_risk` returns `&'static str` to its four callers. `dd of=/dev/…`
+was already a rail; `dd of=` outside the workspace is new.
+
+Default behaviour: the rails are on by default (`ordered_rules` in
+`profiles/default.toml`), so this changes what the default asks. It is a strict
+tightening: it only turns an allow into an ask (and a `--yes` approval into a
+refusal), never the other way. The eval smoke run (34/34 pass) has no
+destructive commands among its 8 recorded shell commands, so no new asks there.
+
+Tests (SPEC-0006 AC159, AC160): `targets::tests::
+destructive_commands_outside_the_workspace_are_rails` (fails before the
+change), `workspace_local_destructive_commands_are_not_rails`,
+`target_rails_beat_allow_rules`, `reasons_name_the_kind_of_damage`,
+`reach_classes`. Existing rail tests unchanged and passing.
 
 ## Evaluation
 

@@ -1998,6 +1998,29 @@ pub(super) fn path_words(part: &str) -> Vec<String> {
     out
 }
 
+/// The words of the simple command `part` from its command word on, quotes
+/// removed, each with its [`Token::pattern`] ([`ANY`] for an expansion, glob or
+/// brace list); redirections and their targets are left out (GRAFT-0190).
+/// `None` when a quote is left open.
+pub(super) fn command_args(part: &str) -> Option<Vec<(String, String)>> {
+    let toks = tokens(part)?;
+    let mut out = Vec::new();
+    let mut i = command_word(part, &toks);
+    while let Some(t) = toks.get(i) {
+        i += 1;
+        let op = redirection_op(&part[t.start..t.end]);
+        if op > 0 {
+            // `2>/dev/null` carries its target; `2> /dev/null` takes the next word.
+            if op == t.end - t.start {
+                i += 1;
+            }
+            continue;
+        }
+        out.push((t.value.clone(), t.pattern.clone()));
+    }
+    Some(out)
+}
+
 /// Whether [`unwrap`] reads `name` as a command that runs another command.
 fn is_wrapper(name: &str) -> bool {
     PREFIXES.iter().any(|(n, _, _)| *n == name)

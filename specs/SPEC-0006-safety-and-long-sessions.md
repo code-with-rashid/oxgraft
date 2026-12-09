@@ -636,3 +636,25 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   whole the same way: other programs run code kept there unconfined
   (pre-commit's hook environments under `$XDG_CACHE_HOME/pre-commit`). The
   default `~/.cache` is hidden and already refused.
+- **AC159** (GRAFT-0190, amends AC6) Destructive shell commands are risk
+  rails by what they target, not only `rm -rf`: `rm`/`unlink`, `shred`,
+  `truncate` and `dd of=` on a target outside the workspace (under home,
+  `$HOME`, an absolute path other than a named one under `/tmp` or
+  `/var/tmp`, a drive path, a `..` that climbs out, or a relative path after
+  a `cd` that leaves the workspace or goes somewhere only known when it
+  runs); recursive deletes (`rm -r` without `-f`, `find … -delete`,
+  `find … -exec rm`), `shred`/`truncate` of many, and `chmod -R`,
+  `chown -R`, `chgrp -R` also on the whole workspace (`.`, `a/..`, `find`
+  from the root without a name test), a broad glob (`*`, `.*`, `./*`) or a
+  path only known when it runs; `git clean` with `-x`/`-X`, or with a path,
+  `-C` or `--work-tree` outside the workspace, unless it is a dry run. They
+  are found behind wrappers, in `sh -c` payloads and in `find -exec`, and,
+  like every rail, are asked every time and never approved by `--yes`
+  (AC13). The rails don't know the workspace root, so an absolute path into
+  it counts as outside.
+- **AC160** (GRAFT-0190) A named path inside the workspace or under a temp
+  directory adds no rail: `rm -r target/`, `rm -f "$TMP"`,
+  `truncate -s 0 app.log`, `git clean -fd`, `git clean -n -x`,
+  `find build -name '*.o' -delete`, `find . -name '*.pyc' -delete`,
+  `chmod -R u+w scripts`, `rm -r /tmp/x`, and a non-recursive `chmod` of a
+  file in home.

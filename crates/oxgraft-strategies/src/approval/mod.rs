@@ -1,5 +1,6 @@
 mod inert;
 mod rails;
+mod targets;
 mod wrappers;
 pub use inert::{InertReads, is_inert};
 pub use rails::shell_risk;
