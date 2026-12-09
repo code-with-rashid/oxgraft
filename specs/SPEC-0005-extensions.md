@@ -919,6 +919,80 @@ scripts) without letting a cloned repository run code unasked.
   not modelled ("nested too deep"), as commands nested too deep already
   are unreadable. Before, about 500 nested `${x:-` or 2000 nested `$((`
   overflowed the stack.
+- **AC154** (review, iteration 795; amends AC120 and AC136) After `xargs
+  -I R`, `-IR`, `-i[R]` or `--replace[=R]` (`R` is `{}` when not given), a
+  word holding `R` is the text `xargs` reads from its input, never the file
+  it spells: as the program, a script or code it is unreadable (`xargs -I{}
+  sh {} < ./list`, `xargs -I{} sh -c '{}'`), and given to a program the
+  scan doesn't know it is not modelled; a data program may take it
+  (`xargs -I{} npx prettier --write {}`). A replace string that can't be
+  read is unreadable.
+- **AC155** (review, iteration 796; amends AC139) `git` is modelled only as
+  listed here; anything else is not modelled:
+  - its own options `-c`/`--config-env` with AC139's keys, `-C <dir>`,
+    `--namespace`, `--attr-source` and flags that run nothing (`-p`,
+    `--no-pager`, `--literal-pathspecs`, …); `--exec-path`, `--git-dir`,
+    `--work-tree`, `--bare` and any other option are not modelled;
+  - a list of common built-in subcommands (`add`, `diff`, `status`,
+    `commit`, `stash`, `rev-parse`, `log`, `grep`, `fetch`, `push`, …);
+    any other (`git lfs` and other `git-<name>` programs from `PATH`,
+    `difftool`, `submodule`, `bisect`, `receive-pack`) is not modelled;
+  - in them, options that run a program are not modelled: `grep -O` (also
+    in a cluster, `-nO./x`) and `--open-files-in-pager`; `--upload-pack`
+    and `-u` for `ls-remote`, `fetch`, `pull` and `clone`;
+    `--receive-pack` and `--exec` for `push`; `--exec` and `--remote` for
+    `archive`; `--template` for `clone` and `init`; `clone -c`/`--config`
+    outside AC139's keys; `rebase -x`/`--exec`; a merge strategy other than
+    git's own (`-s`/`--strategy` for `merge`, `pull` and `rebase`,
+    `--strategy` for `cherry-pick` and `revert`); a URL naming a remote
+    helper (`x::y`, or a scheme other than `http`, `https`, `ftp`, `ftps`,
+    `ssh` (and `git+ssh`), `git` and `file`). After these subcommands a
+    word that can't be read, or words from `xargs` input, are not
+    modelled either. `ssh` is
+    looked up on `PATH` for the subcommands that reach a remote;
+  - a `GIT_*` variable the hook sets (by assignment, `export` or `env`)
+    other than author, committer, date and pathspec ones, and `EDITOR`,
+    `VISUAL`, `PAGER` or `SSH_ASKPASS` set by the hook, are not modelled;
+    so is `git` after a command that may set any variable (`read`, `.`);
+  - the directories `git` runs in (where the command runs, or after `-C`)
+    are kept. Where hooks are strict, one below the top of a root the
+    agent can write (`git -C sub`, `cd sub && git status`) makes the hook
+    unreadable: a `.git` the agent makes there (a `core.fsmonitor`, hooks)
+    would be used, and only the one at a root's top is protected. One that
+    can't be read is not modelled.
+- **AC156** (review, iteration 797; amends AC132) A directory given to a
+  program the scan doesn't know is no longer taken for data: where hooks
+  are strict, one the agent can write makes the hook unreadable
+  (`run-parts ./hooks`, `npx ./pkg`, `uv run ./pkg`, `go run ./cmd`,
+  `make -C sub`), since the program may run what it holds. Programs that
+  only collect tests or sources from a directory they would read anyway
+  may take one: `pytest`, `py.test`, `jest`, `vitest`, `mocha`, and `go
+  test`, `vet`, `build`, `list` and `fmt`, called directly or through a
+  runner (`uv run pytest tests/`). An exported value naming a directory
+  (AC139) is given to programs the scan doesn't know, so it counts too.
+- **AC157** (review, iteration 798; amends AC132) The words given to a
+  program the scan doesn't know are read as paths in more forms:
+  - a short option's value glued on (`-s./x.sh`) when it is written as a
+    path (a separator, a leading `.`, a script's extension);
+  - a response file (`@./list`, `@list`), except a scoped package
+    (`@org/pkg`) whose scope names nothing where the command runs;
+  - a bare word (no separator) that names a file where the command runs,
+    as before; a bare word naming a directory counts when it is an
+    option's value (`make -C sub`) or given to `run-parts`.
+
+  Any other bare word (`make lint`, `npm test` beside a `test/`
+  directory, `mytool hook` before `hook` exists) is data, since a
+  subcommand or target looks like that, but where hooks are strict each
+  that the agent can write is pinned as not a file: if a file is there
+  when the hook is about to run, it is refused. A directory made there
+  later (a build's output) is still data, and is not checked again when
+  the hook ends.
+- **AC158** (review, iteration 799; amends AC122) After `unset PATH` (or
+  `unset -v PATH`; not `unset -f`), dash and bash look a bare program up in
+  the directory the command runs in, as with an empty `PATH`; the scan
+  does the same, so the workspace's file is pinned (`unset PATH;
+  faketool`). A hook that starts with no `PATH` still gets the shell's
+  default, outside any workspace.
 - **AC160** (iteration 777; after Pi v1.9.0) A stdio MCP server starts
   in its own process group (Unix), and stopping it (the session ends or
   the client is dropped) stops the whole group, or on Windows the whole

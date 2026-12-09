@@ -218,6 +218,12 @@ impl Roots {
         Self { given, real }
     }
 
+    /// Whether `dir` is a root itself, as given or with links resolved.
+    fn is_top(&self, dir: &Path) -> bool {
+        let real = dir.canonicalize().unwrap_or_else(|_| lexical(dir));
+        self.given.contains(&lexical(dir)) || self.real.contains(&real)
+    }
+
     /// Whether `dir` lies in a root, as given or with links resolved.
     fn holds(&self, dir: &Path) -> bool {
         let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -379,8 +385,11 @@ impl Pins {
     ///
     /// A file is inside when a command that can write there can change what
     /// its path names ([`Roots::reach`], AC126). With `strict`, a path given
-    /// to a program Oxgraft doesn't know that lies inside (and is not a
-    /// directory) also makes the hook unreadable (AC132).
+    /// to a program Oxgraft doesn't know that lies inside, a directory too
+    /// unless the program only collects tests from it, also makes the hook
+    /// unreadable (AC132, AC156); a bare word given to one that names no
+    /// file is pinned as not a file (AC157); and `git` run below a root's
+    /// top makes it unreadable (AC155).
     ///
     /// The scan reads commands as `sh` does. When hooks run through another
     /// shell (`syntax`), no hook is modelled: each is refused with `strict`
@@ -430,22 +439,52 @@ impl Pins {
             if strict {
                 found.unreadable.append(&mut found.strict_unreadable);
             }
+            // A pinned script decides what it does with its arguments, as an
+            // interpreter's script does.
+            let pinned = |given: &crate::hook_scan::Given| {
+                !given.program_files.is_empty() && given.program_files.iter().all(|p| roots.reach(p))
+            };
             for given in found.args {
-                // A directory is data: no program runs one as a script. A
-                // pinned script decides what it does with its arguments, as
-                // an interpreter's script does.
-                let pinned = !given.program_files.is_empty() && given.program_files.iter().all(|p| roots.reach(p));
-                if given.path.is_dir() || pinned {
+                // A directory is no exception: a program may run what it
+                // holds (`run-parts ./hooks`, `go run ./cmd`); the scan
+                // leaves out the programs that only collect tests or
+                // sources from one (SPEC-0005 AC156).
+                if pinned(&given) {
                     continue;
                 }
                 if !roots.reach(&given.path) {
                     out.unpin(&hook.command, given.path);
                 } else if strict {
+                    let what = if given.path.is_dir() { "the directory " } else { "" };
                     found.unreadable.push(format!(
-                        "`{}` is given {}, which the agent can write, and Oxgraft doesn't know whether it runs it",
+                        "`{}` is given {what}{}, which the agent can write, and Oxgraft doesn't know whether it runs \
+                         it",
                         given.program,
                         given.path.display()
                     ));
+                }
+            }
+            if strict {
+                // A bare word that names no file now (`mytool hook`) is
+                // pinned as not a file: one the agent puts there later is
+                // refused (AC157).
+                for name in found.names.iter().filter(|n| !pinned(n) && roots.reach(&n.path)) {
+                    let entry = (hook.command.clone(), name.path.clone(), NOT_A_FILE.to_string());
+                    if !out.pins.contains(&entry) {
+                        out.pins.push(entry);
+                    }
+                }
+                // Only the `.git` at a writable root's top is protected; one
+                // below it (`git -C sub`, `cd sub && git …`) the agent can
+                // make, with a `core.fsmonitor` or hooks of its own (AC155).
+                for dir in &found.git_dirs {
+                    if !roots.is_top(dir) && roots.reach(&dir.join(".git")) {
+                        found.unreadable.push(format!(
+                            "`git` runs in {}, below the top of a directory the agent can write, where a `.git` it \
+                             makes (its configuration, its hooks) decides what git runs",
+                            dir.display()
+                        ));
+                    }
                 }
             }
             if found.unreadable.is_empty() {
@@ -536,6 +575,19 @@ impl Pins {
         }
         let mut stamps = Vec::new();
         for (command, path, digest) in self.of(hook) {
+            if digest == NOT_A_FILE {
+                // A bare word given to a program Oxgraft doesn't know: a
+                // directory made there (a build's output) is still data.
+                if path.is_file() {
+                    return Err(format!(
+                        "hook `{command}` was not run: it gives a program Oxgraft doesn't know the word {}, which \
+                         named no file when Oxgraft started and names one the agent can write now; the program may \
+                         run it outside the sandbox. Review the file, then start Oxgraft again",
+                        path.display()
+                    ));
+                }
+                continue;
+            }
             let before = stamp(path);
             if content_digest(path) != *digest {
                 return Err(format!(
@@ -630,6 +682,10 @@ fn resolve(path: &Path) -> std::path::PathBuf {
     }
     path.to_path_buf()
 }
+
+/// The digest of a pin that only asks that no file be there (SPEC-0005
+/// AC157); never a SHA-256.
+const NOT_A_FILE: &str = "not-a-file";
 
 /// SHA-256 of what `path` holds now, or `absent` / `unreadable:<kind>`.
 fn content_digest(path: &Path) -> String {
@@ -1984,6 +2040,16 @@ mod tests {
             "echo \"lint: ${LINT:-default}\" >&2 && npm test",
             "cat <<EOF\nrunning checks in $PWD\nEOF\n",
             "sleep 0 & wait $!",
+            // SPEC-0005 AC155-AC157 (iterations 796-798).
+            "git diff --cached --name-only",
+            "git rev-parse --show-toplevel",
+            "git stash",
+            "git add -u",
+            "git -C \"$OXGRAFT_WORKSPACE\" status --porcelain",
+            "pytest -x tests/",
+            "go test ./...",
+            "go test ./sub",
+            "shellcheck scripts/*.sh",
         ];
         let pins = take(&common, true);
         assert!(pins.refused.is_empty(), "{:?}", pins.refused);
@@ -2037,6 +2103,81 @@ mod tests {
         for command in pinned {
             assert!(pins.check(&hook_of(command)).is_err(), "{command}");
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // SPEC-0005 AC154-AC158 (review, iterations 795-799): forms a review
+    // found that passed strict mode while the shell ran a workspace file
+    // are refused, or pinned so the file is caught; the hooks beside them
+    // still run.
+    #[cfg(unix)]
+    #[test]
+    fn strict_mode_refuses_programs_that_run_workspace_files() {
+        let base = std::env::temp_dir().join(format!("oxgraft-hook-programs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["ws/sub", "ws/test"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let ws = base.canonicalize().unwrap().join("ws");
+        for f in ["sub/hook", "list", "faketool"] {
+            std::fs::write(ws.join(f), "exit 0\n").unwrap();
+        }
+        let take = |commands: &[&str]| {
+            let hooks: Vec<Hook> = commands.iter().map(|c| Hook { command: c.to_string(), ..hook("") }).collect();
+            Pins::take(&hooks, &ws, &[], true, ShellSyntax::Sh)
+        };
+        let refused = [
+            // AC154
+            "xargs -I{} sh {} < ./list",
+            "xargs -I{} sh -c '{}' < ./list",
+            // AC155
+            "git -C sub status",
+            "cd sub && git status",
+            "git --work-tree=sub status",
+            "GIT_DIR=sub/.git git log",
+            "git grep -O./faketool x",
+            "git lfs push",
+            // AC156
+            "run-parts ./sub",
+            "run-parts sub",
+            "npx ./sub",
+            "uv run ./sub",
+            "go run ./sub",
+            "make -C sub",
+            // AC157
+            "mytool -s./faketool",
+            "mytool @./list",
+            "mytool list",
+        ];
+        for command in refused {
+            assert!(take(&[command]).refused.iter().any(|(c, _)| c == command), "{command}");
+        }
+        let hook_of = |c: &str| Hook { command: c.to_string(), ..hook("") };
+        // AC157: a bare word that names nothing yet, or a directory, is
+        // pinned as not a file; a directory made there later is data.
+        let named = ["mytool hook", "npm test", "npm run build"];
+        let pins = take(&named);
+        assert!(pins.refused.is_empty(), "{:?}", pins.refused);
+        std::fs::create_dir(ws.join("build")).unwrap();
+        for command in named {
+            assert!(pins.check(&hook_of(command)).is_ok(), "{command}");
+        }
+        std::fs::write(ws.join("hook"), "echo planted\n").unwrap();
+        assert!(pins.check(&hook_of("mytool hook")).is_err());
+        std::fs::remove_dir(ws.join("test")).unwrap();
+        std::fs::write(ws.join("test"), "echo planted\n").unwrap();
+        assert!(pins.check(&hook_of("npm test")).is_err());
+        // AC158: with `PATH` unset the workspace's `faketool` runs: pinned.
+        let pins = take(&["unset PATH; faketool"]);
+        assert!(pins.refused.is_empty(), "{:?}", pins.refused);
+        assert!(pins.check(&hook_of("unset PATH; faketool")).is_ok());
+        std::fs::write(ws.join("faketool"), "echo changed\n").unwrap();
+        assert!(pins.check(&hook_of("unset PATH; faketool")).is_err());
+        // Not strict: none of this is refused, and nothing is pinned as not a file.
+        let hooks: Vec<Hook> = refused.iter().map(|c| hook_of(c)).collect();
+        let lax = Pins::take(&hooks, &ws, &[], false, ShellSyntax::Sh);
+        assert!(lax.refused.is_empty());
+        assert!(lax.pins.iter().all(|(_, _, d)| d != NOT_A_FILE));
         let _ = std::fs::remove_dir_all(&base);
     }
 

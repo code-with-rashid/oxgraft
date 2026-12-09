@@ -67,6 +67,15 @@ pub struct HookFiles {
     /// Why a path given to such a program can't be named: unreadable only
     /// where hooks are strict (AC132).
     pub strict_unreadable: Vec<String>,
+    /// Bare words given to such a program that name no file where it runs
+    /// (`make lint`, `mytool hook`): where hooks are strict, one the agent
+    /// can write is pinned as not a file, so a file put there later is
+    /// refused (SPEC-0005 AC157).
+    pub names: Vec<Given>,
+    /// The directories `git` runs in: a `.git` there is the repository it
+    /// uses, and only the one at a writable root's top is protected
+    /// (SPEC-0005 AC155).
+    pub git_dirs: Vec<PathBuf>,
 }
 
 /// A path given to a program the scan doesn't know (SPEC-0005 AC132).
@@ -131,10 +140,18 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
             new
         });
     }
+    for list in [&mut out.args, &mut out.names] {
+        let mut seen = Vec::new();
+        list.retain(|a| {
+            let new = !seen.contains(a);
+            seen.push(a.clone());
+            new
+        });
+    }
     let mut seen = Vec::new();
-    out.args.retain(|a| {
-        let new = !seen.contains(a);
-        seen.push(a.clone());
+    out.git_dirs.retain(|d| {
+        let new = !seen.contains(d);
+        seen.push(d.clone());
         new
     });
     out
@@ -1704,6 +1721,172 @@ const SAFE_GIT_KEYS: &[&str] = &[
     "i18n.*",
 ];
 
+/// `GIT_*` variables that change only identity, dates or output: any other
+/// set by the hook makes `git` unmodelled (SPEC-0005 AC155).
+const SAFE_GIT_VARS: &[&str] = &[
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_OPTIONAL_LOCKS",
+    "GIT_MERGE_AUTOEDIT",
+    "GIT_FLUSH",
+    "GIT_ADVICE",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_REFLOG_ACTION",
+];
+
+/// `git`'s own options before the subcommand that take no value and run
+/// nothing (SPEC-0005 AC155); `--namespace` and `--attr-source` take one.
+const GIT_FLAGS: &[&str] = &[
+    "-p",
+    "--paginate",
+    "-P",
+    "--no-pager",
+    "--no-replace-objects",
+    "--no-lazy-fetch",
+    "--no-optional-locks",
+    "--no-advice",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+    "--version",
+    "-v",
+    "--help",
+    "-h",
+];
+
+/// `git` subcommands that are modelled (SPEC-0005 AC155): built in, and
+/// running nothing but what the repository's protected configuration and
+/// hooks name, apart from the options [`GIT_RUNS`] lists. Any other
+/// subcommand (`difftool`, `bisect`, `submodule`, `daemon`, an extension
+/// such as `git lfs` that runs `git-lfs` from `PATH`) is not modelled.
+const GIT_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "am",
+    "annotate",
+    "apply",
+    "archive",
+    "blame",
+    "branch",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "check-ref-format",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "column",
+    "commit",
+    "commit-graph",
+    "commit-tree",
+    "config",
+    "count-objects",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "fetch",
+    "for-each-ref",
+    "format-patch",
+    "fsck",
+    "gc",
+    "grep",
+    "hash-object",
+    "init",
+    "interpret-trailers",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "merge",
+    "merge-base",
+    "merge-file",
+    "merge-tree",
+    "mktag",
+    "mktree",
+    "mv",
+    "name-rev",
+    "notes",
+    "prune",
+    "pull",
+    "push",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "reflog",
+    "remote",
+    "repack",
+    "replace",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-ref",
+    "sparse-checkout",
+    "stash",
+    "status",
+    "stripspace",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "update-index",
+    "update-ref",
+    "var",
+    "verify-commit",
+    "verify-tag",
+    "version",
+    "whatchanged",
+    "worktree",
+    "write-tree",
+];
+
+/// Options of `git` subcommands whose value is a command or program it
+/// runs, or a template of hooks (SPEC-0005 AC155). Two-letter ones may
+/// have their value glued on (`-u./x`), long ones after `=`. After these
+/// subcommands a word that can't be read is not modelled either.
+const GIT_RUNS: &[(&str, &[&str])] = &[
+    ("grep", &["--open-files-in-pager"]),
+    ("ls-remote", &["--upload-pack", "-u"]),
+    ("fetch", &["--upload-pack", "-u"]),
+    ("pull", &["--upload-pack", "-u"]),
+    ("clone", &["--upload-pack", "-u", "--template"]),
+    ("init", &["--template"]),
+    ("push", &["--receive-pack", "--exec"]),
+    ("archive", &["--exec", "--remote"]),
+    ("rebase", &["--exec"]),
+    ("merge", &[]),
+    ("cherry-pick", &[]),
+    ("revert", &[]),
+];
+
+/// `git` subcommands that reach a remote: a URL may name a remote helper.
+const GIT_REMOTE: &[&str] = &["ls-remote", "fetch", "pull", "clone", "push", "archive"];
+
+/// URL schemes git handles without a remote helper from `PATH`.
+const GIT_SCHEMES: &[&str] = &["http", "https", "ftp", "ftps", "ssh", "git", "file", "git+ssh", "ssh+git"];
+
+/// Merge strategies git has built in; another runs `git-merge-<name>`.
+const GIT_STRATEGIES: &[&str] = &["ort", "recursive", "resolve", "octopus", "ours", "subtree"];
+
 /// A program that runs another (`npx`, `uv run`): the first plain word
 /// after its subcommand and options is that program (AC139).
 struct Runner {
@@ -2083,7 +2266,17 @@ const LOAD_OTHER_VARS: &[&str] = &[
 /// where the command runs. A bare `.`, a Go-style `./...` pattern, a URL
 /// and a scoped package name (`@org/pkg`) are data.
 fn path_like(t: &str, cwds: &Cwds) -> bool {
-    if t.is_empty() || t.contains("://") || t.starts_with('@') {
+    if t.starts_with('@') {
+        return false;
+    }
+    written_path(t) || names_file(t, cwds)
+}
+
+/// Whether `t` is written as a path (AC132, AC157): it holds a path
+/// separator, starts with `./`, `../` or `.name`, or ends in a script's
+/// extension; whatever is there now.
+fn written_path(t: &str) -> bool {
+    if t.is_empty() || t.contains("://") {
         return false;
     }
     if matches!(t, "." | ".." | "./" | "../" | "...") || t.ends_with("/...") {
@@ -2093,11 +2286,28 @@ fn path_like(t: &str, cwds: &Cwds) -> bool {
     if t.contains(sep) || t.strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_alphabetic() || c == '.')) {
         return true;
     }
-    if t.rsplit_once('.').is_some_and(|(_, ext)| SCRIPT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())) {
-        return true;
-    }
-    cwds.as_ref().is_some_and(|dirs| dirs.iter().any(|d| d.join(t).is_file()))
+    t.rsplit_once('.').is_some_and(|(_, ext)| SCRIPT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
+
+/// Whether `t` names a file in one of `cwds` now.
+fn names_file(t: &str, cwds: &Cwds) -> bool {
+    !t.is_empty() && cwds.as_ref().is_some_and(|dirs| dirs.iter().any(|d| d.join(t).is_file()))
+}
+
+/// Programs whose directory arguments are where they collect the tests or
+/// sources they would run anyway (`pytest tests/`, `go test ./pkg`), with
+/// the subcommands that do so (empty: any): a directory given to them is
+/// data (SPEC-0005 AC156). Any other program given a directory the agent
+/// can write is not modelled where hooks are strict (`run-parts ./hooks`,
+/// `go run ./cmd`, `npx ./pkg`).
+const DIR_COLLECTORS: &[(&str, &[&str])] = &[
+    ("pytest", &[]),
+    ("py.test", &[]),
+    ("jest", &[]),
+    ("vitest", &[]),
+    ("mocha", &[]),
+    ("go", &["test", "vet", "build", "list", "fmt"]),
+];
 
 /// The file a program named by path is, from each of `cwds`.
 fn files_of(program: &str, cwds: &Cwds) -> Vec<PathBuf> {
@@ -3132,7 +3342,7 @@ impl<'a> Scanner<'a> {
     /// made; `saved` takes the variables `env` sets for it, to put back.
     fn simple(
         &mut self,
-        words: Vec<Word>,
+        mut words: Vec<Word>,
         stdin: &Option<Stdin>,
         cwds: &Cwds,
         before: &[Vec<Word>],
@@ -3161,6 +3371,9 @@ impl<'a> Scanner<'a> {
                 |o: &str| wrapper.value.contains(&o) || wrapper.code.contains(&o) || wrapper.file.contains(&o);
             let is_flag = |o: &str| wrapper.flags.contains(&o) || wrapper.stop.contains(&o);
             let mut exec = false;
+            // `xargs -I R`, `-i[R]`, `--replace[=R]`: the text it
+            // puts in place of `R` (SPEC-0005 AC154).
+            let mut replace: Option<String> = None;
             while let Some(w) = words.get(k) {
                 let text = match self.value(w, cwds) {
                     Val::Known(t) => t,
@@ -3202,6 +3415,22 @@ impl<'a> Scanner<'a> {
                     continue;
                 }
                 if name == "env" && text == "-" {
+                    k += 1;
+                    continue;
+                }
+                if name == "xargs"
+                    && ((text.starts_with("-i") && !text.starts_with("--")) || text.starts_with("--replace"))
+                {
+                    let r = match text.strip_prefix("--replace") {
+                        Some("") => Some(""),
+                        Some(r) => r.strip_prefix('='),
+                        None => text.strip_prefix("-i"),
+                    };
+                    let Some(r) = r else {
+                        self.unreadable(format!("`xargs` is given an option this check doesn't know, `{text}`"));
+                        return None;
+                    };
+                    replace = Some(if r.is_empty() { "{}".into() } else { r.into() });
                     k += 1;
                     continue;
                 }
@@ -3297,6 +3526,13 @@ impl<'a> Scanner<'a> {
                         self.file(v, &here, &format!("a file `{name}` loads"));
                     }
                     match (name.as_str(), opt.as_str()) {
+                        ("xargs", "-I") => match value {
+                            Some(Val::Known(r)) => replace = Some(r),
+                            _ => {
+                                self.unreadable(format!("`xargs {opt}` is given a replace string that can't be read"));
+                                return None;
+                            }
+                        },
                         ("systemd-run", "-d" | "--same-dir") => here = cwds.clone(),
                         ("systemd-run", "--working-directory") => here = self.cd_target(value.as_ref(), cwds),
                         ("watch", "-x" | "--exec") => exec = true,
@@ -3314,6 +3550,25 @@ impl<'a> Scanner<'a> {
             }
             if name == "xargs" {
                 from_input = true;
+                // A word holding the replace string is the input's text:
+                // never the literal file it names (SPEC-0005 AC154).
+                if let Some(r) = &replace {
+                    for w in &mut words[k..] {
+                        let text = match self.value(w, cwds) {
+                            Val::Known(t) => t,
+                            _ => w.literal(),
+                        };
+                        if text.contains(r.as_str()) {
+                            *w = Word {
+                                parts: vec![Part::Output(format!(
+                                    "text `xargs` puts in place of `{r}`, read from its input"
+                                ))],
+                                quoted: true,
+                                ..Word::default()
+                            };
+                        }
+                    }
+                }
             }
             if name == "watch" && !exec {
                 // `watch CMD…` hands its words, joined, to `sh -c`.
@@ -3438,7 +3693,7 @@ impl<'a> Scanner<'a> {
         }
         let Some(kind) = kind else {
             if DATA.contains(&name.as_str()) {
-                self.data_code(&name, args, &here);
+                self.data_code(&name, args, &here, from_input);
             } else if !BUILTINS.contains(&text.as_str()) {
                 let program = if text.contains(sep) { files_of(&text, &here) } else { Vec::new() };
                 self.unknown_args(&text, &program, args, stdin, &here);
@@ -3633,9 +3888,16 @@ impl<'a> Scanner<'a> {
                 }
             }
             "unset" => {
+                let functions = (0..args.len()).any(|n| lit(n).is_some_and(|t| t.starts_with('-') && t.contains('f')));
                 for n in 0..args.len() {
                     if lit(n).is_some_and(|t| !t.starts_with('-')) {
                         self.name_arg(args.get(n), cwds, "`unset`");
+                    }
+                    // With no `PATH`, dash and bash look a command up in the
+                    // directory it runs in, as an empty `PATH` does
+                    // (SPEC-0005 AC158).
+                    if !functions && lit(n) == Some("PATH") {
+                        self.path = Search::Known(String::new());
                     }
                 }
             }
@@ -4010,9 +4272,9 @@ impl<'a> Scanner<'a> {
     /// (AC139): a path value there is a script to pin; a value that is not
     /// a path (a package name, resolved from the workspace), a directory,
     /// or one that can't be read is not modelled.
-    fn data_code(&mut self, name: &str, args: &[Word], cwds: &Cwds) {
+    fn data_code(&mut self, name: &str, args: &[Word], cwds: &Cwds, from_input: bool) {
         if name == "git" {
-            self.git(args, cwds);
+            self.git(args, cwds, from_input);
             return;
         }
         let Some((_, opts)) = DATA_CODE.iter().find(|(p, _)| *p == name) else { return };
@@ -4072,33 +4334,65 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// `git`'s options and subcommands that run code (AC139): `-c` and
-    /// `--config-env` with any key but a few that only change output,
-    /// `--exec-path`, `--git-dir`, and `config` setting a key, `difftool`,
-    /// `mergetool`, `bisect`, `submodule`, `filter-branch` and `rebase -x`.
-    /// Not covered, as AC113 says: what git loads by itself (the
-    /// repository's `.git/config`, its hooks).
-    fn git(&mut self, args: &[Word], cwds: &Cwds) {
+    /// `git`'s options, subcommands and variables that run code (AC139,
+    /// AC155): `-c` and `--config-env` with any key but a few that only
+    /// change output, `--exec-path`, `--git-dir`, `--work-tree`, `--bare`,
+    /// `config` setting a key, a subcommand outside [`GIT_SUBCOMMANDS`]
+    /// (`difftool`, `bisect`, `submodule`, or `git-<name>` from `PATH`), the
+    /// options of [`GIT_RUNS`], a remote helper (`x::url`, an unknown
+    /// `scheme://`), a merge strategy git doesn't have, and `GIT_*`,
+    /// `EDITOR`, `VISUAL` or `PAGER` set by the hook. The directories it
+    /// runs in are kept ([`HookFiles::git_dirs`]): only the `.git` at a
+    /// writable root's top is protected. Not covered, as AC113 says: what
+    /// git loads by itself from there (`.git/config`, its hooks).
+    fn git(&mut self, args: &[Word], cwds: &Cwds, from_input: bool) {
+        if self.tainted {
+            self.unmodelled("`git` after a command that may set variables that make it run code (`GIT_*`)");
+            return;
+        }
+        let mut set: Vec<&String> = self
+            .vars
+            .keys()
+            .filter(|n| {
+                (n.starts_with("GIT_") && !SAFE_GIT_VARS.contains(&n.as_str()))
+                    || matches!(n.as_str(), "EDITOR" | "VISUAL" | "PAGER" | "SSH_ASKPASS")
+            })
+            .collect();
+        set.sort();
+        if let Some(n) = set.first() {
+            let why = format!("`git` with `{n}` set by the hook, which can make it run code or use another repository");
+            self.unmodelled(why);
+            return;
+        }
+        let mut here = cwds.clone();
         let mut i = 0;
         let mut sub: Option<String> = None;
+        let mut options = true;
         while i < args.len() {
             let t = match self.value(&args[i], cwds) {
                 Val::Known(t) => t,
-                _ if sub.is_none() => {
-                    self.unmodelled("`git` is given an option or subcommand that can't be read");
-                    return;
-                }
-                _ => {
+                Val::Opaque if sub.is_some() && !Self::controlled(&args[i]) => {
                     i += 1;
                     continue;
                 }
+                _ if !options || sub.as_deref().is_some_and(|s| !GIT_RUNS.iter().any(|(r, _)| *r == s)) => {
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    let what = if sub.is_some() { "an argument" } else { "an option or subcommand" };
+                    self.unmodelled(format!(
+                        "`git` is given {what} that can't be read, which may be an option that runs code"
+                    ));
+                    return;
+                }
             };
-            if let Some(sub) = &sub {
-                let exec = t == "-x"
-                    || t.starts_with("--exec")
-                    || (t.starts_with('-') && !t.starts_with("--") && t.contains('x'));
-                if sub == "rebase" && exec {
-                    self.unmodelled(format!("`git rebase {t}` runs a command"));
+            if let Some(sub) = sub.clone() {
+                if t == "--" {
+                    options = false;
+                }
+                if let Some(why) = self.git_arg(&sub, &t, options, args.get(i + 1), cwds) {
+                    self.unmodelled(why);
                     return;
                 }
                 i += 1;
@@ -4113,62 +4407,181 @@ impl<'a> Scanner<'a> {
                 t.strip_prefix("-c").filter(|v| !v.is_empty()).map(|v| Val::Known(v.to_string()))
             };
             if let Some(key) = key {
-                let safe = match &key {
-                    Val::Known(k) => {
-                        let k = k.split('=').next().unwrap_or("").to_ascii_lowercase();
-                        SAFE_GIT_KEYS.iter().any(|s| match s.strip_suffix('*') {
-                            Some(p) => k.starts_with(p),
-                            None => k == *s,
-                        })
-                    }
-                    _ => false,
-                };
-                if !safe {
-                    let shown = match &key {
-                        Val::Known(k) => k.clone(),
-                        _ => "…".into(),
-                    };
-                    self.unmodelled(format!(
-                        "`git -c {shown}`: a configuration key may name a command git runs (`alias.*`, `core.*`, \
-                         `*.cmd`, `filter.*`, `diff.*.textconv`, `credential.*`)"
-                    ));
-                }
+                self.git_key(&key);
                 i += 1;
                 continue;
             }
-            if t.starts_with("--exec-path") || t.starts_with("--git-dir") {
-                self.unmodelled(format!("`git {t}` makes git run code from another place"));
+            if t == "-C" {
+                i += 1;
+                let dir = args.get(i).map_or(Val::Known(String::new()), |w| self.value(w, cwds));
+                here = match (&dir, &here) {
+                    (Val::Known(d), _) if d.is_empty() => here,
+                    (Val::Known(d), Some(dirs)) => match place(d, cfg!(windows)) {
+                        Place::Absolute(p) => Some(vec![p]),
+                        Place::Relative => Some(dirs.iter().map(|c| c.join(d)).collect()),
+                        Place::Unknown(_) => None,
+                    },
+                    _ => None,
+                };
+                i += 1;
+                continue;
+            }
+            if t.starts_with("--exec-path")
+                || t.starts_with("--git-dir")
+                || t.starts_with("--work-tree")
+                || t == "--bare"
+            {
+                self.unmodelled(format!("`git {t}` makes git use a repository or run code from another place"));
                 return;
             }
-            if matches!(t.as_str(), "-C" | "--work-tree" | "--namespace") {
+            if matches!(t.as_str(), "--namespace" | "--attr-source") {
                 i += 2;
                 continue;
             }
             if t.starts_with('-') {
+                if !GIT_FLAGS.contains(&t.as_str())
+                    && !t.starts_with("--namespace=")
+                    && !t.starts_with("--attr-source=")
+                {
+                    self.unmodelled(format!("`git` is given an option Oxgraft does not model, `{t}`"));
+                    return;
+                }
                 i += 1;
                 continue;
             }
-            match t.as_str() {
-                "difftool" | "mergetool" | "bisect" | "submodule" | "filter-branch" | "filter-repo" | "send-email"
-                | "instaweb" | "daemon" => {
-                    self.unmodelled(format!("`git {t}` can run commands it is given or configured with"));
+            if t == "config" {
+                let read = args[i + 1..].iter().any(|w| {
+                    matches!(self.value(w, cwds), Val::Known(o)
+                        if o.starts_with("--get") || matches!(o.as_str(), "--list" | "-l" | "get" | "list"))
+                });
+                if !read {
+                    self.unmodelled("`git config` sets a key that may name a command a later `git` runs");
                     return;
                 }
-                "config" => {
-                    let read = args[i + 1..].iter().any(|w| {
-                        matches!(self.value(w, cwds), Val::Known(o)
-                            if o.starts_with("--get") || matches!(o.as_str(), "--list" | "-l" | "get" | "list"))
-                    });
-                    if !read {
-                        self.unmodelled("`git config` sets a key that may name a command a later `git` runs");
-                    }
-                    return;
-                }
-                _ => {}
+            } else if !GIT_SUBCOMMANDS.contains(&t.as_str()) {
+                self.unmodelled(format!(
+                    "`git {t}`: a subcommand Oxgraft does not model; it may run commands it is given or configured \
+                     with, or `git-{t}` from `PATH`"
+                ));
+                return;
+            }
+            if from_input && GIT_RUNS.iter().any(|(r, _)| *r == t) {
+                self.unmodelled(format!(
+                    "`git {t}` is given words from `xargs` input, which may be options that run code"
+                ));
+                return;
+            }
+            if GIT_REMOTE.contains(&t.as_str()) {
+                // The transport for `ssh://` and `host:path` URLs.
+                let path = self.path.clone();
+                self.lookup("ssh", &path, &here);
             }
             sub = Some(t);
             i += 1;
         }
+        match here {
+            Some(dirs) => self.out.git_dirs.extend(dirs),
+            None => {
+                self.unmodelled("`git` runs in a directory that can't be read, and a `.git` there decides what it runs")
+            }
+        }
+    }
+
+    /// A `git -c` key: not modelled unless it only changes output (AC139).
+    fn git_key(&mut self, key: &Val) {
+        let safe = match key {
+            Val::Known(k) => {
+                let k = k.split('=').next().unwrap_or("").to_ascii_lowercase();
+                SAFE_GIT_KEYS.iter().any(|s| match s.strip_suffix('*') {
+                    Some(p) => k.starts_with(p),
+                    None => k == *s,
+                })
+            }
+            _ => false,
+        };
+        if !safe {
+            let shown = match key {
+                Val::Known(k) => k.clone(),
+                _ => "…".into(),
+            };
+            self.unmodelled(format!(
+                "`git -c {shown}`: a configuration key may name a command git runs (`alias.*`, `core.*`, `*.cmd`, \
+                 `filter.*`, `diff.*.textconv`, `credential.*`)"
+            ));
+        }
+    }
+
+    /// Why the word `t` after `git SUB` makes git run a command it names,
+    /// if it does (AC139, AC155); `next` is the word after it. `options`:
+    /// no `--` came before it.
+    fn git_arg(&mut self, sub: &str, t: &str, options: bool, next: Option<&Word>, cwds: &Cwds) -> Option<String> {
+        if !options {
+            return None;
+        }
+        let runs = Some(format!("`git {sub} {t}` runs a command it is given"));
+        if let Some((_, opts)) = GIT_RUNS.iter().find(|(s, _)| *s == sub) {
+            for o in opts.iter() {
+                let glued = o.len() == 2 && t.starts_with(o);
+                let long = o.len() > 2 && (t == *o || t.starts_with(&format!("{o}=")));
+                if glued || long {
+                    return runs;
+                }
+            }
+        }
+        let next_val = |s: &Self| next.map_or(Val::Known(String::new()), |w| s.value(w, cwds));
+        match sub {
+            "grep" if t.starts_with('-') && !t.starts_with("--") => {
+                // `-O[pager]` may come after other letters; `efABCm` take the rest as their value.
+                for c in t[1..].chars() {
+                    if c == 'O' {
+                        return runs;
+                    }
+                    if "efABCm".contains(c) {
+                        break;
+                    }
+                }
+            }
+            "rebase" if t.starts_with('-') && !t.starts_with("--") && t.contains('x') => return runs,
+            "clone" if t == "--config" || t.starts_with("--config=") => {
+                let key = match t.strip_prefix("--config=") {
+                    Some(k) => Val::Known(k.to_string()),
+                    None => next_val(self),
+                };
+                self.git_key(&key);
+            }
+            "clone" if t.starts_with("-c") => {
+                let key = match &t[2..] {
+                    "" => next_val(self),
+                    k => Val::Known(k.to_string()),
+                };
+                self.git_key(&key);
+            }
+            _ => {}
+        }
+        // `-s` is the strategy for these three; `--signoff` elsewhere.
+        let short = matches!(sub, "merge" | "pull" | "rebase").then(|| t.strip_prefix("-s")).flatten();
+        let long = matches!(sub, "merge" | "pull" | "rebase" | "cherry-pick" | "revert")
+            .then(|| if t == "--strategy" { Some("") } else { t.strip_prefix("--strategy=") })
+            .flatten();
+        if let Some(s) = short.or(long) {
+            let s = match (s, next_val(self)) {
+                ("", Val::Known(v)) => v,
+                ("", _) => String::new(),
+                (s, _) => s.to_string(),
+            };
+            if !GIT_STRATEGIES.contains(&s.as_str()) {
+                return Some(format!("`git {sub}` with the merge strategy `{s}` runs `git-merge-{s}` from `PATH`"));
+            }
+        }
+        if GIT_REMOTE.contains(&sub) && !t.starts_with('-') {
+            let helper = t.contains("::")
+                || t.split_once("://")
+                    .is_some_and(|(scheme, _)| !GIT_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()));
+            if helper {
+                return Some(format!("`git {sub} {t}` runs a remote helper (`git-remote-<name>`) from `PATH`"));
+            }
+        }
+        None
     }
 
     /// After a known runner (`npx`, `uv run`, `pnpm exec`, …) and its
@@ -4235,10 +4648,27 @@ impl<'a> Scanner<'a> {
             }
             let name = package_name(&t);
             if DATA.contains(&name.as_str()) {
-                self.data_code(&name, &args[at + 1..], cwds);
+                self.data_code(&name, &args[at + 1..], cwds, false);
                 return;
             }
         }
+        // Who reads the directories: the runner's program, else this one.
+        let (collector, sub) = match first {
+            Some(at) => (args.get(at), args.get(at + 1)),
+            None => (None, args.first()),
+        };
+        let text_of = |s: &Self, w: Option<&Word>| match w.map(|w| s.value(w, cwds)) {
+            Some(Val::Known(t)) => t,
+            _ => String::new(),
+        };
+        let collector = match collector {
+            Some(w) => package_name(&text_of(self, Some(w))),
+            None => file_name(program),
+        };
+        let sub = text_of(self, sub);
+        let dirs_are_data =
+            DIR_COLLECTORS.iter().any(|(p, subs)| *p == collector && (subs.is_empty() || subs.contains(&sub.as_str())));
+        let mut after_option = false;
         for (i, w) in args.iter().enumerate() {
             if w.parts.contains(&Part::Found) {
                 self.unreadable(format!(
@@ -4246,6 +4676,7 @@ impl<'a> Scanner<'a> {
                 ));
                 return;
             }
+            let option_value = std::mem::take(&mut after_option);
             let text = match self.value(w, cwds) {
                 Val::Known(t) => t,
                 _ if Self::controlled(w) => {
@@ -4258,21 +4689,64 @@ impl<'a> Scanner<'a> {
                 _ => continue,
             };
             let mut t = text.as_str();
+            // How sure the word is a path: written as one (an option's
+            // value glued on, `-s./x.sh`), or also a bare name (AC157).
+            let mut bare = true;
             if t.starts_with('-') {
                 match t.split_once('=') {
                     Some((_, v)) => t = v,
-                    None => continue,
+                    None if !t.starts_with("--") && t.len() > 2 => {
+                        t = &t[2..];
+                        bare = false;
+                    }
+                    None => {
+                        after_option = true;
+                        continue;
+                    }
                 }
+            } else if let Some(rest) = t.strip_prefix('@') {
+                // A response file (`@./list`, `@list`), unless a scoped
+                // package (`@org/pkg`) whose scope names nothing here.
+                let scope = rest.split(['/', '\\']).next().unwrap_or("");
+                let package = rest.contains('/')
+                    && !rest.starts_with(['.', '/', '\\', '~'])
+                    && !cwds.iter().flatten().any(|d| d.join(scope).exists());
+                if package || rest.is_empty() {
+                    continue;
+                }
+                t = rest;
             }
             if Some(i) != first && !t.contains(sep) && interpreter(t).is_some_and(|k| k != Kind::Source) {
                 self.command(Cmd { words: args[i..].to_vec(), stdin: stdin.clone(), apart: false }, cwds, &[]);
             }
-            if !path_like(t, cwds) {
+            let given = |path: PathBuf| Given { path, program: program.to_string(), program_files: files.to_vec() };
+            if !written_path(t) && !(bare && names_file(t, cwds)) {
+                if !bare || t.is_empty() || matches!(t, "." | "..") || t.contains("://") {
+                    continue;
+                }
+                // A bare name: a directory there is an option's value
+                // (`make -C sub`) or a subcommand (`npm test` beside
+                // `test/`); `run-parts` runs what a directory holds. Else it
+                // names nothing a program runs now, and one put there later
+                // is caught (AC157).
+                let dir = cwds.iter().flatten().any(|d| d.join(t).is_dir());
+                let given_dir = dir && !dirs_are_data && (option_value || file_name(program) == "run-parts");
+                if !given_dir {
+                    for d in cwds.iter().flatten() {
+                        self.out.names.push(given(d.join(t)));
+                    }
+                    continue;
+                }
+            }
+            if dirs_are_data && cwds.iter().flatten().any(|d| d.join(t).is_dir()) {
                 continue;
             }
-            let given = |path: PathBuf| Given { path, program: program.to_string(), program_files: files.to_vec() };
             match place(t, cfg!(windows)) {
-                Place::Absolute(p) => self.out.args.push(given(p)),
+                Place::Absolute(p) => {
+                    if !(dirs_are_data && p.is_dir()) {
+                        self.out.args.push(given(p));
+                    }
+                }
                 Place::Relative => match cwds {
                     Some(dirs) => {
                         for d in dirs {
@@ -5594,5 +6068,156 @@ mod tests {
         }
         let shallow = format!("echo {}x{}", "${x:-".repeat(10), "}".repeat(10));
         assert!(strict(&shallow).is_empty(), "{:?}", strict(&shallow));
+    }
+
+    /// `paths` as `/`-joined strings without the Windows `C:` root.
+    fn plain(paths: &[PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|p| {
+                let p = p.to_string_lossy().replace('\\', "/");
+                p.strip_prefix(ROOT).unwrap_or(&p).to_string()
+            })
+            .collect()
+    }
+
+    // SPEC-0005 AC154 (review, iteration 795): a word holding `xargs`'s
+    // replace string is its input, never the file it spells.
+    #[test]
+    fn xargs_replace_strings_are_its_input() {
+        for command in [
+            "xargs -I{} sh {} < ./list",
+            "xargs -I{} sh -c '{}' < ./list",
+            "xargs -I % sh %",
+            "xargs -i sh {}",
+            "xargs --replace sh -c 'x {}'",
+            "xargs --replace=X sh X",
+            "xargs -I{} {}",
+            "xargs -I{} ./x{}",
+            "xargs -I \"$R\" sh {}",
+        ] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+            assert!(!any_files(command).iter().any(|f| f.contains("{}") || f.ends_with("/X")), "{command}");
+        }
+        // Data programs may take it; a program the scan doesn't know may not.
+        assert!(strict("xargs -I{} npx prettier --write {}").is_empty());
+        assert!(strict("xargs -0 -I{} rm -f {}").is_empty());
+        assert!(!strict("xargs -I{} mytool {}").is_empty());
+        // Without a replace string `{}` is a word like any other.
+        assert_eq!(files("xargs sh ./x.sh"), ["/s/./x.sh"]);
+    }
+
+    // SPEC-0005 AC155 (review, iteration 796): git's options, subcommands
+    // and variables that run a program, and the directories it runs in.
+    #[test]
+    fn git_forms_that_run_programs_are_not_modelled() {
+        for command in [
+            "git grep -O./x foo",
+            "git grep -nO./x foo",
+            "git grep --open-files-in-pager=./x foo",
+            "git grep --open-files-in-pager foo",
+            "git ls-remote --upload-pack=./x .",
+            "git ls-remote -u ./x .",
+            "git fetch -u./x origin",
+            "git pull --upload-pack ./x origin",
+            "git clone --upload-pack ./x a b",
+            "git clone --template=./t a b",
+            "git clone -c core.fsmonitor=./x a b",
+            "git clone --config=core.hooksPath=./h a b",
+            "git init --template ./t",
+            "git push --receive-pack=./x origin",
+            "git push --exec=./x origin",
+            "git archive --exec=./x HEAD",
+            "git archive --remote=. HEAD",
+            "git fetch 'x::y'",
+            "git push hg://host/r",
+            "git merge -s mine topic",
+            "git pull --strategy=mine",
+            "git rebase -x ./t.sh main",
+            "git rebase --exec=./t.sh main",
+            "GIT_DIR=sub/.git git status",
+            "GIT_WORK_TREE=sub git status",
+            "export GIT_EXEC_PATH=./x; git status",
+            "env GIT_SSH_COMMAND=./x git fetch",
+            "EDITOR=./x git commit",
+            "git --work-tree=sub status",
+            "git --work-tree sub status",
+            "git --git-dir=sub/.git status",
+            "git --bare log",
+            "git --frobnicate status",
+            "git lfs push origin",
+            "git foo",
+            "git difftool",
+            "git submodule update",
+            "git \"$1\"",
+            "git grep \"$(cat p)\" .",
+            "ls | xargs git grep foo",
+            "read x; git status",
+        ] {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        for command in [
+            "git diff --cached --name-only",
+            "git diff --name-only --diff-filter=ACM HEAD",
+            "git rev-parse --show-toplevel",
+            "git stash",
+            "git stash pop",
+            "git add -u",
+            "git add -A .",
+            "git status --porcelain",
+            "git log -1 --format=%H",
+            "git --no-pager log --oneline -5",
+            "git -c color.ui=never diff",
+            "git grep -e TODO",
+            "git grep -eOops",
+            "git fetch origin",
+            "git fetch https://example.com/r.git",
+            "git push origin HEAD",
+            "git merge -s ours topic",
+            "git cherry-pick -s abc",
+            "git commit -m \"$OXGRAFT_FINAL_MESSAGE\"",
+            "GIT_AUTHOR_NAME=bot git commit -m x",
+            "git config --get user.name",
+            "git ls-files -z | xargs -0 rm -f --",
+        ] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+        assert_eq!(plain(&scan_in("git status", None).git_dirs), ["/s"]);
+        assert_eq!(plain(&scan_in("git -C sub status", None).git_dirs), ["/s/sub"]);
+        assert_eq!(plain(&scan_in("git -C \"$OXGRAFT_WORKSPACE\" -C sub status", None).git_dirs), ["/w/sub"]);
+        assert!(plain(&scan_in("cd sub && git status", None).git_dirs).contains(&"/s/sub".to_string()));
+        assert!(!strict("cd \"$(pwd)\" && git status").is_empty());
+    }
+
+    // SPEC-0005 AC157 (review, iteration 798): an option's glued value and
+    // a response file are read as paths; a bare word that names nothing is
+    // kept, to be pinned as not a file.
+    #[test]
+    fn glued_values_response_files_and_bare_names() {
+        assert_eq!(args("mytool -s./x.sh").0, ["/s/./x.sh"]);
+        assert_eq!(args("mytool -Itools/inc").0, ["/s/tools/inc"]);
+        assert_eq!(args("mytool @./list").0, ["/s/./list"]);
+        assert_eq!(args("mytool @./tools/list").0, ["/s/./tools/list"]);
+        assert!(args("mytool -Wall -O2 -j4").0.is_empty());
+        assert!(args("npm i @types/node").0.is_empty(), "a scoped package");
+        let out = scan_in("mytool hook --flag @list", None);
+        assert!(out.args.is_empty());
+        let names: Vec<PathBuf> = out.names.iter().map(|g| g.path.clone()).collect();
+        assert_eq!(plain(&names), ["/s/hook", "/s/list"]);
+        // A glued value is a path only when written as one.
+        assert!(scan_in("mytool -ohook", None).names.is_empty());
+    }
+
+    // SPEC-0005 AC158 (review, iteration 799): with `PATH` unset by the
+    // hook, a command is looked up where it runs.
+    #[test]
+    fn unset_path_looks_commands_up_where_they_run() {
+        assert_eq!(files("unset PATH; faketool"), ["/s/faketool"]);
+        assert_eq!(files("cd sub && unset -v PATH; faketool"), ["/s/sub/faketool", "/s/faketool"]);
+        assert_eq!(files("PATH=; faketool"), ["/s/faketool"]);
+        // `unset -f` removes a function, not the variable.
+        assert!(files("unset -f PATH; faketool").is_empty());
+        // The `PATH` the hook starts without is the shell's default.
+        assert!(files("faketool").is_empty());
     }
 }

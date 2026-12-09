@@ -456,7 +456,9 @@ the hook, even when it looks harmless. Oxgraft models these constructs:
 - Known formatters, linters and runners (`npx`, `pnpm`, `uv run`, `bunx` …).
   For a runner, only the first plain word after it and its options is
   treated as the program.
-- `git` with read-only `-c` keys.
+- `git` with read-only `-c` keys and its common built-in subcommands
+  (`diff`, `status`, `add`, `commit`, `stash`, `rev-parse`, `log`, `fetch`,
+  `push` …), run at the top of the workspace.
 - Arithmetic on numbers and numeric variables.
 
 These constructs are refused:
@@ -473,7 +475,20 @@ These constructs are refused:
   `eslint --rulesdir`).
 - An agent-controlled `OXGRAFT_*` value handed to a program Oxgraft
   doesn't know.
-- A directory given to an interpreter as its script.
+- A directory given to an interpreter as its script, or to a program
+  Oxgraft doesn't know (`run-parts ./hooks`, `go run ./cmd`, `npx ./pkg`,
+  `make -C sub`); test runners that only collect tests from it (`pytest
+  tests/`, `go test ./pkg`, `jest`, `vitest`, `mocha`) are fine.
+- `xargs -I {}` (or `-i`, `--replace`) where `{}` names the program, a
+  script or code, or is given to a program Oxgraft doesn't know.
+- `git` subcommands outside the common built-in ones (`git lfs`,
+  `difftool`, `submodule`, …), options that run a program (`grep -O`,
+  `--upload-pack`, `--receive-pack`, `--exec`, `archive --remote`,
+  `--template`, an unknown merge strategy, a `x::url` remote helper),
+  `--git-dir`, `--work-tree`, `--bare`, `GIT_*` variables (other than
+  author, committer and the like), `EDITOR`, `VISUAL` or `PAGER` set by the
+  hook, and `git` run below the top of the workspace (`git -C sub`, `cd sub
+  && git …`), where a `.git` the agent makes would be used.
 - `..` that climbs out of a writable directory (`sh sub/../../x.sh`).
 - A program or script that comes out empty (`sh "$NOPE"`).
 - Quoting that `sh` and bash read differently: `$'…'`, `$"…"`, and a `'`
@@ -484,6 +499,13 @@ These constructs are refused:
 - `jobs -x`, `complete`, and a builtin named by a quoted or expanded word
   (`"eval"`, `\cd`).
 - Expansions nested more than 32 deep.
+
+A bare word given to a program Oxgraft doesn't know (`mytool hook`) that
+names a workspace file is refused; one that names nothing yet, or a
+directory, runs, and the hook is refused later if a file appears there.
+Option values glued on (`-s./x.sh`) and response files (`@./list`) count
+as paths. After `unset PATH` a bare program is looked up in the current
+directory, as the shell does, and pinned there.
 
 To keep a hook runnable in strict mode, put its logic in a script file and
 call it as `sh ./script.sh` (or `sh "$OXGRAFT_WORKSPACE/script.sh"`).
