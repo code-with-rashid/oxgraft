@@ -68,3 +68,18 @@ Review fix (iteration 568, review-core2 #10): an untrusted workspace's
 with a notice, like the other safety keys; the user config or a trusted
 workspace can still turn checkpoints off (SPEC-0004 AC48). Test:
 `untrusted_workspaces_cannot_turn_checkpoints_off`.
+
+Review fix (iteration 613, review-regress #3): refusing every checkpoint that
+holds a gitlink made each checkpoint saved before iteration 567 unrestorable
+in any workspace with a submodule or cloned repo, even for the workspace's
+own files. `restore` now puts back every other path (`reset --hard` to a
+commit built in a separate index: the target's tree with each gitlink path
+replaced by what the safety checkpoint holds there) and names those
+directories as NOT restored, left as they are; `--only-agent` counts them
+as conflicts (refused without `--force`; with it the rest is restored and
+they are named, never listed as restored or forced). Fail-closed intent of
+567 kept: nothing is reported restored that wasn't (SPEC-0004 AC64). Tests:
+`old_checkpoints_with_a_submodule_restore_the_workspace_files`,
+`agent_only_restore_counts_old_gitlinks_as_conflicts`,
+`checkpoints_with_gitlinks_restore_the_rest` (was
+`checkpoints_with_gitlinks_refuse_to_restore`).

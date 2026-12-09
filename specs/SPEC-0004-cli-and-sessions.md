@@ -190,8 +190,8 @@ otherwise an error explaining how to choose one.
   special files and files its or the workspace's ignore rules exclude left
   out), so edits inside it are captured and `restore` puts them back. A
   checkpoint that holds a nested repository only as a commit id (taken
-  before this) is not restored; `restore` fails naming those directories and
-  changes nothing.
+  before this) restores everything else and leaves those directories as
+  they are, naming them (AC64; until then it was refused).
 - **AC48** (review fix, iteration 568, amends AC7) An untrusted workspace's
   `.oxgraft/config.toml` cannot turn checkpoints off: its `checkpoints =
   false` is ignored with a one-line notice (`checkpoints = true` is
@@ -281,8 +281,8 @@ otherwise an error explaining how to choose one.
   bytes at N, a path that did not exist at N is removed (with directories
   it leaves empty; never through a symlink), and one deleted since comes
   back. Shell-made changes count, and files inside nested repositories are
-  handled as by `restore` (AC47: a checkpoint holding one only as a commit
-  id is refused). Every other interval (ending at `start`, `pre-turn N` or
+  handled as by `restore` (AC47; a checkpoint holding one only as a commit
+  id makes it a conflict, AC64). Every other interval (ending at `start`, `pre-turn N` or
   `pre-restore`) and the changes since the last checkpoint are the user's
   and are left alone (within an agent interval, see AC60 for what counts
   as the agent's). A path changed in both is a conflict: without
@@ -333,3 +333,14 @@ otherwise an error explaining how to choose one.
   you changed were left as they are". When the restore fails after it began
   (the `pre-restore` checkpoint is recorded, say a removal refused below a
   symlink), the error ends with how to undo it.
+- **AC64** (review fix, iteration 613; amends AC47 and AC58) A checkpoint
+  that holds a nested repository only as a commit id (a submodule or cloned
+  repo, saved before iteration 567) still restores: every other path goes
+  back to the checkpoint (files added since removed, deleted ones back), and
+  each such directory is left exactly as it is now. The message says
+  "workspace files restored … except" and names those directories as NOT
+  restored; they are never reported restored. `--only-agent` counts each
+  one held by the target or a later checkpoint as a conflict: without
+  `--force` it is refused, naming them, and nothing changes; with it the
+  other paths are restored and those directories are left as they are and
+  named (not listed as restored or overwritten).

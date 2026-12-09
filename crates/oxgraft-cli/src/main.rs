@@ -2377,6 +2377,9 @@ fn restore_checkpoint(
         if !done.forced.is_empty() {
             message.push_str(&format!("\n  your changes overwritten (--force): {}", path_list(&done.forced)));
         }
+        if !done.left_alone.is_empty() {
+            message.push_str(&format!("\n  {}", left_alone_line(&done.left_alone)));
+        }
         message.push_str(&format!(
             "\nother paths were left as they are (a path changed while the agent ran a shell command, hook or \
              other tool that can change any file counts as the agent's); undo with: oxgraft restore {} --session {}",
@@ -2385,20 +2388,37 @@ fn restore_checkpoint(
         ));
         return Ok(message);
     }
-    let safety = cp.restore(&target.commit).map_err(|e| (EXIT_ERROR, e))?;
+    let done = cp.restore(&target.commit).map_err(|e| (EXIT_ERROR, e))?;
     session.checkpoints.push(oxgraft_core::session::CheckpointRecord {
         label: "pre-restore".into(),
-        commit: safety,
+        commit: done.safety,
         touched: None,
     });
     let _ = session.save();
+    let undo = format!("undo with: oxgraft restore {} --session {}", session.checkpoints.len() - 1, session.id);
+    if done.left_alone.is_empty() {
+        return Ok(format!(
+            "workspace restored to checkpoint {number} ({}) of session {}; {undo}",
+            target.label, session.id
+        ));
+    }
+    // Never "restored" for what wasn't (SPEC-0004 AC64).
     Ok(format!(
-        "workspace restored to checkpoint {number} ({}) of session {}; undo with: oxgraft restore {} --session {}",
+        "workspace files restored to checkpoint {number} ({}) of session {}, except:\n  {}\n{undo}",
         target.label,
         session.id,
-        session.checkpoints.len() - 1,
-        session.id
+        left_alone_line(&done.left_alone)
     ))
+}
+
+/// The restore message line for nested repositories an older checkpoint
+/// holds only as commit ids (SPEC-0004 AC64).
+fn left_alone_line(paths: &[String]) -> String {
+    format!(
+        "NOT restored, left as they are: {} (nested git repositories that an older version saved only as a \
+         commit id)",
+        path_list(paths)
+    )
 }
 
 /// After a run, list what changed in the workspace and how to roll it back

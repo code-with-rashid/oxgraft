@@ -66,6 +66,26 @@ pub struct AgentRestore {
     pub removed: Vec<String>,
     /// Paths someone else changed too, restored only because of `force`.
     pub forced: Vec<String>,
+    /// Nested repositories that the target or a later checkpoint holds only
+    /// as a commit id (saved before iteration 567): counted as conflicts and,
+    /// with `force`, left as they are (SPEC-0004 AC64).
+    pub left_alone: Vec<String>,
+}
+
+/// What [`Checkpoints::restore`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    /// The safety checkpoint taken first, so the restore can be undone.
+    pub safety: String,
+    /// Nested repositories the target holds only as a commit id (saved
+    /// before iteration 567): their files were left as they are, not
+    /// restored (SPEC-0004 AC64).
+    pub left_alone: Vec<String>,
+}
+
+/// Whether `path` is `dir` or below it (both relative, with `/`).
+fn under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +228,12 @@ impl Checkpoints {
 
     /// Run git with `input` (if any) on its stdin.
     fn git_with_input(&self, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+        self.git_in(args, input, None)
+    }
+
+    /// Run git with `input` (if any) on its stdin and, if given, `index` as
+    /// the index file in place of the checkpoint repo's own.
+    fn git_in(&self, args: &[&str], input: Option<&[u8]>, index: Option<&Path>) -> Result<String, String> {
         let hooks = self.git_dir.join("oxgraft-no-hooks");
         // The shared hardening (GRAFT-0125), with hooks pointed at our own empty dir.
         let mut cmd = Command::new("git");
@@ -231,6 +257,9 @@ impl Checkpoints {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.git_dir.join("oxgraft-empty.gitconfig"))
             .env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(index) = index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
         // Bounded (review fix, SPEC-0004 AC57): git opens the workspace's
         // `.gitignore` and `.gitattributes` files, and one that is a named pipe
         // (a tarball can carry one) would block it, and the session, for good.
@@ -279,37 +308,60 @@ impl Checkpoints {
     }
 
     /// Put the workspace back to `commit`. Takes a safety checkpoint first, so the
-    /// restore itself can be undone; returns that checkpoint's id. Files the
-    /// checkpoints never saw (ignored ones) are left alone.
-    pub fn restore(&self, commit: &str) -> Result<String, String> {
-        self.restorable(commit)?;
+    /// restore itself can be undone. Files the checkpoints never saw (ignored
+    /// ones) are left alone, and so are nested repositories the checkpoint
+    /// holds only as a commit id (named in the result, SPEC-0004 AC64).
+    pub fn restore(&self, commit: &str) -> Result<Restored, String> {
+        let (_, gitlinks) = self.restorable(commit)?;
         let safety = self.snapshot("before restore")?;
-        self.git(&["reset", "-q", "--hard", commit])?;
-        Ok(safety)
+        let target =
+            if gitlinks.is_empty() { commit.to_string() } else { self.keep_nested(commit, &safety, &gitlinks)? };
+        self.git(&["reset", "-q", "--hard", &target])?;
+        Ok(Restored { safety, left_alone: gitlinks })
     }
 
-    /// The paths in checkpoint `commit`, after checking it exists and can be
-    /// restored.
-    fn restorable(&self, commit: &str) -> Result<std::collections::HashSet<String>, String> {
+    /// A commit with the tree of `commit`, except that at each of `gitlinks`
+    /// it holds what `current` holds there, so `reset --hard` to it puts
+    /// back every other path and leaves those directories as they are. A
+    /// checkpoint taken before iteration 567 holds a nested repository with
+    /// commits (a submodule, a cloned repo) only as a commit id, which can't
+    /// be put back; refusing the whole restore for it made every older
+    /// checkpoint of such a workspace useless (review fix, SPEC-0004 AC64).
+    /// Built in a separate index, so the checkpoint repo's own (and its stat
+    /// data) is untouched.
+    fn keep_nested(&self, commit: &str, current: &str, gitlinks: &[String]) -> Result<String, String> {
+        let index = self.git_dir.join("oxgraft-restore-index");
+        let _ = std::fs::remove_file(&index);
+        let built = (|| {
+            self.git_in(&["read-tree", commit], None, Some(&index))?;
+            let mut info = Vec::new();
+            for link in gitlinks {
+                info.extend_from_slice(format!("0 {}\t{link}\0", "0".repeat(40)).as_bytes());
+            }
+            let now = self.git(&["ls-tree", "-r", "-z", "--full-tree", current])?;
+            for (meta, path) in now.split('\0').filter_map(|e| e.split_once('\t')) {
+                if gitlinks.iter().any(|link| under(path, link)) {
+                    info.extend_from_slice(format!("{meta}\t{path}\0").as_bytes());
+                }
+            }
+            self.git_in(&["update-index", "-z", "--index-info"], Some(&info), Some(&index))?;
+            let tree = self.git_in(&["write-tree"], None, Some(&index))?;
+            let message = format!("restore {commit}, nested repositories saved as commit ids left as they are");
+            self.git(&["commit-tree", &tree, "-p", commit, "-m", &message])
+        })();
+        let _ = std::fs::remove_file(&index);
+        built
+    }
+
+    /// The paths in checkpoint `commit` and the nested repositories it holds
+    /// only as commit ids (gitlinks), after checking it exists.
+    fn restorable(&self, commit: &str) -> Result<(std::collections::HashSet<String>, Vec<String>), String> {
         self.git(&["rev-parse", "-q", "--verify", &format!("{commit}^{{commit}}")])
             .map_err(|_| format!("no checkpoint `{commit}`"))?;
-        // A checkpoint taken before nested repos were captured by content holds
-        // only their commit ids, which `reset` can't put back: refuse rather than
-        // report a restore that left them as they are (SPEC-0004 AC47).
         let tree = self.git(&["ls-tree", "-r", "-z", "--full-tree", commit])?;
-        let gitlinks: Vec<&str> = tree
-            .split('\0')
-            .filter(|e| e.starts_with("160000 "))
-            .filter_map(|e| e.split_once('\t').map(|x| x.1))
-            .collect();
-        if !gitlinks.is_empty() {
-            return Err(format!(
-                "checkpoint `{commit}` holds nested git repositories only as commit ids ({}); \
-                 their files can't be restored, so nothing was restored",
-                gitlinks.join(", ")
-            ));
-        }
-        Ok(tree.split('\0').filter_map(|e| e.split_once('\t').map(|x| x.1.to_string())).collect())
+        let entries = || tree.split('\0').filter_map(|e| e.split_once('\t'));
+        let gitlinks = entries().filter(|(meta, _)| meta.starts_with("160000 ")).map(|(_, p)| p.to_string()).collect();
+        Ok((entries().map(|(_, p)| p.to_string()).collect(), gitlinks))
     }
 
     /// Put back only the paths the agent's own turns changed after checkpoint
@@ -333,7 +385,18 @@ impl Checkpoints {
         force: bool,
     ) -> Result<AgentRestore, String> {
         let target = records.get(number).ok_or_else(|| format!("no checkpoint {number}"))?.commit.clone();
-        let in_target = self.restorable(&target)?;
+        let (in_target, mut gitlinks) = self.restorable(&target)?;
+        // Checkpoints saved before iteration 567 hold a nested repository
+        // with commits only as a commit id: what changed inside it can't be
+        // told or put back, so it is a conflict (review fix, SPEC-0004 AC64).
+        let mut seen = std::collections::HashSet::from([target.clone()]);
+        for record in &records[number + 1..] {
+            if seen.insert(record.commit.clone()) {
+                gitlinks.extend(self.restorable(&record.commit)?.1);
+            }
+        }
+        gitlinks.sort();
+        gitlinks.dedup();
         let safety = self.snapshot("before restore")?;
         let (mut agent, mut others) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for i in number + 1..records.len() {
@@ -359,15 +422,33 @@ impl Checkpoints {
         }
         let last = &records.last().ok_or("no checkpoints")?.commit;
         others.extend(self.changed_files(last, &safety)?);
+        agent.retain(|p| !gitlinks.iter().any(|link| under(p, link)));
         let conflicts: Vec<String> = agent.intersection(&others).cloned().collect();
-        if !conflicts.is_empty() && !force {
+        if (!conflicts.is_empty() || !gitlinks.is_empty()) && !force {
+            let mut error = Vec::new();
+            if !conflicts.is_empty() {
+                error.push(format!(
+                    "{} path(s) were changed both by the agent and by someone else (between runs, while the \
+                     agent's turn ran but not by its tools, or since the last checkpoint; or the checkpoint does \
+                     not record which tools ran): {}",
+                    conflicts.len(),
+                    conflicts.join(", ")
+                ));
+            }
+            if !gitlinks.is_empty() {
+                error.push(format!(
+                    "{} nested git repositor{} saved by an older version only as a commit id, so what changed \
+                     inside can't be told or restored: {}",
+                    gitlinks.len(),
+                    if gitlinks.len() == 1 { "y was" } else { "ies were" },
+                    gitlinks.join(", ")
+                ));
+            }
             return Err(format!(
-                "{} path(s) were changed both by the agent and by someone else (between runs, while the agent's \
-                 turn ran but not by its tools, or since the last checkpoint; or the checkpoint does not record \
-                 which tools ran): {}; nothing was restored. Pass --force to restore them too, or restore the \
-                 whole workspace without --only-agent",
-                conflicts.len(),
-                conflicts.join(", ")
+                "{}; nothing was restored. Pass --force to restore {}, or restore the whole workspace without \
+                 --only-agent",
+                error.join("; "),
+                if gitlinks.is_empty() { "them too" } else { "the rest (nested repositories are left as they are)" }
             ));
         }
         records.push(crate::session::CheckpointRecord {
@@ -388,7 +469,8 @@ impl Checkpoints {
                 Some(&list),
             )?;
         }
-        Ok(AgentRestore { safety, restored, removed, forced: if force { conflicts } else { Vec::new() } })
+        let forced = if force { conflicts } else { Vec::new() };
+        Ok(AgentRestore { safety, restored, removed, forced, left_alone: gitlinks })
     }
 
     /// Remove the workspace file at `rel` (a path from a checkpoint diff) and
@@ -608,7 +690,7 @@ mod tests {
         assert_ne!(after, base);
         assert!(cp.diff_stat(&base, &after).unwrap().contains("a.txt"));
 
-        let safety = cp.restore(&base).unwrap();
+        let safety = cp.restore(&base).unwrap().safety;
         assert_eq!(std::fs::read_to_string(ws.join("src/a.txt")).unwrap(), "one\n");
         assert!(!ws.join("src/new.txt").exists(), "files added after the checkpoint are removed");
         assert!(ws.join("src/old.txt").exists(), "deleted files come back");
@@ -763,10 +845,10 @@ mod tests {
         }
     }
 
-    // SPEC-0004 AC47: a checkpoint that holds a nested repo only as a commit id
-    // (taken before the fix) is not restored, and says why.
+    // SPEC-0004 AC47, AC64: a checkpoint that holds a nested repo only as a
+    // commit id (taken before the fix) restores the rest and names it.
     #[test]
-    fn checkpoints_with_gitlinks_refuse_to_restore() {
+    fn checkpoints_with_gitlinks_restore_the_rest() {
         if !git_available() {
             return;
         }
@@ -778,10 +860,13 @@ mod tests {
         cp.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{blob},sub")]).unwrap();
         cp.git(&["commit", "-q", "-m", "old style"]).unwrap();
         let old = cp.git(&["rev-parse", "HEAD"]).unwrap();
-        let err = cp.restore(&old).unwrap_err();
+        std::fs::write(ws.join("a.txt"), "changed\n").unwrap();
+        let done = cp.restore(&old);
+        let a = std::fs::read_to_string(ws.join("a.txt")).unwrap();
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&git_dir);
-        assert!(err.contains("sub") && err.contains("nothing was restored"), "{err}");
+        assert_eq!(done.unwrap().left_alone, ["sub"]);
+        assert_eq!(a, "a\n");
     }
 
     /// Record a checkpoint; a `turn N` one as a turn that ran a shell command.
@@ -957,9 +1042,9 @@ mod tests {
         }
     }
 
-    // SPEC-0004 AC58 (GRAFT-0208): files inside a nested repository are
-    // restored and removed like any others (its `.git` kept), and a checkpoint
-    // holding a nested repo only as a commit id is refused as by `restore`.
+    // SPEC-0004 AC58 (GRAFT-0208), AC64: files inside a nested repository
+    // are restored and removed like any others (its `.git` kept), and a
+    // checkpoint holding a nested repo only as a commit id is a conflict.
     #[test]
     fn agent_only_restore_handles_nested_repos() {
         if !git_available() {
@@ -990,14 +1075,16 @@ mod tests {
         let mut old_records =
             vec![crate::session::CheckpointRecord { label: "start".into(), commit: old, touched: None }];
         let err = cp.restore_agent_changes(&mut old_records, 0, false).unwrap_err();
+        let forced = cp.restore_agent_changes(&mut old_records, 0, true).map(|d| d.left_alone);
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&git_dir);
+        assert_eq!(forced, Ok(vec!["sub".to_string()]));
         assert_eq!(
             (done.restored, done.removed),
             (vec!["vendor/lib/x.c".to_string()], vec!["vendor/lib/new.c".to_string()])
         );
         assert_eq!(got, ("original\n".to_string(), false, true));
-        assert!(err.contains("nothing was restored") && old_records.len() == 1, "{err}");
+        assert!(err.contains("nothing was restored") && err.contains("sub"), "{err}");
     }
 
     // SPEC-0004 AC59 (review fix R6): a rename by the agent, plain or with an
@@ -1072,6 +1159,128 @@ mod tests {
         for label in ["start", "pre-restore", "turn ", "turn x", "turn 1 ", "returned", ""] {
             assert!(!is_agent_label(label), "{label}");
         }
+    }
+
+    /// Run git in `dir` with only the test's own identity and no system config.
+    fn sh(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(["-c", "protocol.file.allow=always", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+    }
+
+    /// What `snapshot` did before iteration 567: `git add -A`, so a nested
+    /// repository with commits went in as a gitlink (its commit id only).
+    fn old_snapshot(cp: &Checkpoints, message: &str) -> String {
+        cp.git(&["add", "-A", "--ignore-errors", "."]).unwrap();
+        cp.git(&["commit", "-q", "--allow-empty", "-m", message]).unwrap();
+        cp.git(&["rev-parse", "HEAD"]).unwrap()
+    }
+
+    /// A workspace with `main.rs` and a submodule `vendor/lib` (holding
+    /// `lib.txt`), plus its checkpoint repo.
+    fn with_submodule(name: &str) -> (PathBuf, PathBuf, PathBuf, Checkpoints) {
+        let (ws, git_dir, up) = (fresh(name), fresh(&format!("{name}-git")), fresh(&format!("{name}-up")));
+        sh(&up, &["init", "-q"]);
+        std::fs::write(up.join("lib.txt"), "lib\n").unwrap();
+        sh(&up, &["add", "."]);
+        sh(&up, &["commit", "-q", "-m", "lib"]);
+        sh(&ws, &["init", "-q"]);
+        std::fs::write(ws.join("main.rs"), "v1\n").unwrap();
+        sh(&ws, &["submodule", "add", "-q", up.to_str().unwrap(), "vendor/lib"]);
+        sh(&ws, &["add", "."]);
+        sh(&ws, &["commit", "-q", "-m", "init"]);
+        let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
+        (ws, git_dir, up, cp)
+    }
+
+    // SPEC-0004 AC64 (review fix, iteration 613): a checkpoint saved before
+    // iteration 567, holding a submodule as a gitlink, still restores the
+    // workspace's own files; the submodule's files are left as they are and
+    // named, never reported restored.
+    #[test]
+    fn old_checkpoints_with_a_submodule_restore_the_workspace_files() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir, up, cp) = with_submodule("oldcp");
+        std::fs::write(ws.join("extra.rs"), "e\n").unwrap();
+        let old = old_snapshot(&cp, "turn 1");
+        assert!(
+            cp.git(&["ls-tree", "-r", &old]).unwrap().contains("160000 commit"),
+            "the old checkpoint has a gitlink"
+        );
+        std::fs::write(ws.join("main.rs"), "v2 broken by the agent\n").unwrap();
+        std::fs::remove_file(ws.join("extra.rs")).unwrap();
+        std::fs::write(ws.join("added.rs"), "added later\n").unwrap();
+        std::fs::write(ws.join("vendor/lib/lib.txt"), "edited inside the submodule\n").unwrap();
+        std::fs::write(ws.join("vendor/lib/new.txt"), "new inside the submodule\n").unwrap();
+        let got = cp.restore(&old);
+        let read = |p: &str| std::fs::read_to_string(ws.join(p)).ok();
+        let state = (
+            read("main.rs"),
+            read("extra.rs"),
+            read("added.rs"),
+            read("vendor/lib/lib.txt"),
+            read("vendor/lib/new.txt"),
+        );
+        let git_kept = ws.join("vendor/lib/.git").exists();
+        let undo = got.as_ref().ok().map(|r| cp.restore(&r.safety));
+        let undone = (read("main.rs"), read("vendor/lib/lib.txt"));
+        for d in [&ws, &git_dir, &up] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        let got = got.unwrap();
+        assert_eq!(got.left_alone, ["vendor/lib"]);
+        assert_eq!(state.0.as_deref(), Some("v1\n"), "the workspace's own file is restored");
+        assert_eq!(state.1.as_deref(), Some("e\n"), "a deleted file comes back");
+        assert_eq!(state.2, None, "a file added after the checkpoint is removed");
+        assert_eq!(state.3.as_deref(), Some("edited inside the submodule\n"), "the submodule is left as it is");
+        assert_eq!(state.4.as_deref(), Some("new inside the submodule\n"));
+        assert!(git_kept);
+        assert!(undo.is_some_and(|u| u.is_ok()));
+        assert_eq!(undone, (Some("v2 broken by the agent\n".into()), Some("edited inside the submodule\n".into())));
+    }
+
+    // SPEC-0004 AC64 (review fix, iteration 613): `--only-agent` counts a
+    // nested repository held as a commit id as a conflict: refused without
+    // `force`; with it, the other paths are restored and the nested repo is
+    // left as it is and named (not listed as restored or forced).
+    #[test]
+    fn agent_only_restore_counts_old_gitlinks_as_conflicts() {
+        if !git_available() {
+            return;
+        }
+        let (ws, git_dir, up, cp) = with_submodule("oldcp-agent");
+        let mut records = vec![crate::session::CheckpointRecord {
+            label: "start".into(),
+            commit: old_snapshot(&cp, "start"),
+            touched: None,
+        }];
+        std::fs::write(ws.join("main.rs"), "v2 agent\n").unwrap();
+        std::fs::write(ws.join("vendor/lib/lib.txt"), "agent edit in the submodule\n").unwrap();
+        record(&cp, &mut records, "turn 1");
+        let n = records.len();
+        let err = cp.restore_agent_changes(&mut records, 0, false).unwrap_err();
+        let refused = (std::fs::read_to_string(ws.join("main.rs")).unwrap(), records.len());
+        let done = cp.restore_agent_changes(&mut records, 0, true);
+        let main = std::fs::read_to_string(ws.join("main.rs")).unwrap();
+        let lib = std::fs::read_to_string(ws.join("vendor/lib/lib.txt")).unwrap();
+        for d in [&ws, &git_dir, &up] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        assert!(err.contains("vendor/lib") && err.contains("--force") && err.contains("commit id"), "{err}");
+        assert_eq!(refused, ("v2 agent\n".to_string(), n), "refused: nothing changed");
+        let done = done.unwrap();
+        assert_eq!(done.restored, ["main.rs"]);
+        assert_eq!(done.left_alone, ["vendor/lib"]);
+        assert!(done.forced.is_empty() && done.removed.is_empty(), "{done:?}");
+        assert_eq!((main.as_str(), lib.as_str()), ("v1\n", "agent edit in the submodule\n"));
     }
 
     #[test]
