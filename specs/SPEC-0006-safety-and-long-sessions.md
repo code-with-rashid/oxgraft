@@ -2088,25 +2088,28 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   config files git reads for the workspace's repository and for each nested
   repository are read-only in the sandbox when they are inside a writable
   root, with the directories leading to them (they can't be renamed away,
-  like AC349's). The trusted git of AC336 and AC351 lists them (`git config
-  --includes --show-origin --list -z`, `core.fsmonitor=false`, the location
-  variables dropped): the system, global and repository files and the files
-  their `include.path` and matching `includeIf.*.path` entries name. One
-  already inside a read-only path, or listed explicitly as writable, is
+  like AC349's). The files: the system and global ones and the
+  repository's own (AC356, AC374), and every file their `include.path` and
+  `includeIf.*.path` entries name (amended by AC374: the trusted git of
+  AC336 and AC351 no longer lists them per repository with `--includes`;
+  it lists the system and global files once, and reads each file alone).
+  One already inside a read-only path, or listed explicitly as writable, is
   left as it is. So `[include] path = ../shared.gitconfig` no longer lets a
   command write `core.fsmonitor` or `core.hooksPath` into
   `shared.gitconfig` for the user's next git to run outside the sandbox.
 - **AC356** (review fix, iteration 710) An include whose condition doesn't
   match now (`includeIf "onbranch:…"`, `"gitdir:…"`, `"hasconfig:…"`) can
   match later, so every file found is also read for its own includes
-  (`git config --file <f> --type=path -z --get-regexp
-  '^include(if)?\..*path$'`), whatever their condition, and those are
-  followed in turn. A relative path is taken from the directory of the
-  including file, as git takes it; git expands `~/`. An include cycle is
-  followed once. The repository's own `config` and `config.worktree` (in
-  the git directories of the nearest `.git`) are read too, since git leaves
-  a repository with an extension it doesn't know out of its listing while a
-  newer git reads it.
+  (`git config --file <f> --list -z`, amended by AC370 and AC374; the keys
+  that start `include.` or `includeif.` and end in `path`), whatever their
+  condition, and those are followed in turn. A relative path is taken from
+  the directory of the including file, as git takes it, and resolved as
+  the kernel resolves it (AC372, AC373); git expands `~/`, `~user/` and
+  `%(prefix)/` (one it can't expand names no file, AC375). An include
+  cycle is followed once. The repository's own `config` and
+  `config.worktree` (in the git directories of the nearest `.git`) are
+  read directly, since git leaves a repository with an extension it
+  doesn't know out of its listing while a newer git reads it.
 - **AC357** (review fix, iteration 710) An included file that doesn't
   exist yet and would sit inside a writable root gets an empty placeholder
   file (git reads it as an empty config), with placeholder directories on
@@ -2115,14 +2118,17 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   read-only: for the usual `../local.gitconfig` that is the workspace
   itself. Not a refusal: an optional per-developer include that is missing
   is common and would stop every sandboxed command.
-- **AC358** (review fix, iteration 710) The config lookup fails closed,
-  refusing the sandbox, when a symlink on the way to a config file sits in
-  a writable directory (it could be pointed at a writable file); when git
-  can't list the config or read a file's includes (a broken config); when
-  includes go more than 10 deep (git's own limit) or more than 64 config
-  files are found for one repository; and when the lookups pass AC348's
-  20 s budget (shared with the hooks lookups) or one git call takes over
-  5 s. A link inside a read-only path (`.git/config` as a link) is fine.
+- **AC358** (review fix, iteration 710; amended by AC370, AC375) The
+  config lookup fails closed, refusing the sandbox, when a symlink on the
+  way to a config file sits in a writable directory (it could be pointed at
+  a writable file); when git can't list the system and global config or
+  can't read a config file that exists (a broken config; the refusal names
+  the file and quotes git); when includes go more than 10 deep (git's own
+  limit; the refusal names the file and the key that included it) or more
+  than 64 config files inside the writable roots (1,024 in all) are found
+  for one repository; and when the lookups pass AC348's 20 s budget
+  (shared with the hooks lookups) or one git call takes over 5 s. A link
+  inside a read-only path (`.git/config` as a link) is fine.
 - **AC359** (documentation, iteration 711) What AC355–AC358 don't cover:
   an include added later from outside the workspace (the user's global
   config edited after the command started), includes of a repository the
@@ -2130,7 +2136,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   another `HOME` than Oxgraft, and nested repositories below extra
   writable paths (AC338). On macOS the same paths go into the Seatbelt
   profile's write denials, which also stop a missing file from being
-  created (no placeholder needed); unconfirmed for want of a Mac.
+  created (no placeholder needed); unconfirmed for want of a Mac. AC377
+  lists what is still open after AC370–AC376.
 - **AC360** (GRAFT-0212, trial; iteration 720) With
   `sandbox_hide_credentials = true`, sandboxed commands can't read these
   credential stores under `HOME`: the directories `~/.ssh`, `~/.aws`,
@@ -2211,3 +2218,84 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `HOME` or not, depending on the system); and secrets in the environment,
   which GRAFT-0094 covers instead. Windows has no OS sandbox, so nothing is
   hidden there.
+- **AC370** (review fix, iteration 734; amends AC356, AC358) A config file
+  is handed to git under its own name (`git config --file <f>`, the path
+  passed as bytes, never re-encoded). Before, a name that isn't UTF-8 was
+  re-encoded, git couldn't open it and exited 1, and that read as "no
+  includes", so what it included stayed writable. git exiting non-zero
+  reading a file that exists refuses the sandbox, naming the file and
+  quoting git.
+- **AC371** (review fix, iteration 734) Every path the sandbox names to
+  bubblewrap (its arguments) or Seatbelt (the profile) must be valid UTF-8:
+  the workspace, the writable roots, the read-only paths, the pinned
+  directories, the links and the hidden credential stores. One that isn't
+  refuses the sandbox before anything runs, naming it, rather than being
+  re-encoded, which named another path: bubblewrap then failed with "Can't
+  find source path", and a Seatbelt rule would have left the real path
+  writable (or readable).
+- **AC372** (review fix, iteration 735) Paths to config files and hooks
+  directories are resolved as the kernel resolves them, component by
+  component, not folded lexically. A `..` that steps out of a missing
+  directory pins the first missing component of that run: it gets an empty
+  read-only placeholder directory, removed after like AC10's, so the
+  command can't make it a link. With `include.path = ../later/../local.inc`
+  and `later` missing, Oxgraft protected `local.inc` alone, and a command
+  could `ln -s a/b later` and write `a/local.inc`, which the user's next
+  git read (confirmed with bubblewrap). Refusing such paths instead would
+  stop every sandboxed command for a config that only names a file that
+  doesn't exist; pinning the missing directory keeps the path pointing
+  where it points now, which the placeholder covers.
+- **AC373** (review fix, iteration 735) An existing directory that a `..`
+  on the way to a config file or hooks directory steps out of
+  (`../src/../other.inc`), and a directory an include names (AC375), is
+  pinned with the directories above it like AC349's work trees: it can't
+  be renamed or removed (under Seatbelt, a `literal` denial), so it can't be
+  replaced by a link or a file, while what is inside stays writable. One
+  inside a read-only path (`.git` in `.git/../x`) or a writable root
+  itself is left as it is.
+- **AC374** (review fix, iteration 736; amends AC336, AC355, AC356) The
+  lookups run git in no repository (`GIT_DIR=/dev/null`): once per
+  sandboxed command it lists the system and global config files and the
+  `-c`/`GIT_CONFIG_COUNT` entries (`git config --no-includes --show-origin
+  --list -z`); every config file is read alone (no system or global
+  config) at most once per command however many repositories read it, and
+  what it held is kept for later commands, keyed on the file's device,
+  inode, modification and change times (seconds and nanoseconds) and size,
+  read through links, and on `HOME`; a file whose change time is under 3 s
+  old is not kept (a change in the same clock tick could leave it as it
+  was, as AC347's walk). Every file in the include chain is checked on
+  every lookup, so a change anywhere in it reads that file again and a new
+  include is found. `core.hooksPath` is taken from every file followed,
+  whatever its include's condition (an `onbranch:` include can match
+  later), a relative value from the top of the work tree (the directory
+  holding the nearest `.git`, or a `core.worktree`), instead of asking git
+  in each repository: a repository git leaves out (an unknown extension)
+  or whose config git can't parse no longer hides its hooks directory.
+- **AC375** (review fix, iteration 737; amends AC358) Config that git only
+  warns about or never reads doesn't refuse the sandbox: an include naming
+  a directory (`../src`, `..`, an empty path) holds no config and is only
+  pinned (AC373) so it can't become a file; an include git can't expand
+  (`~nosuchuser/x`) names no file git could read; an include key without a
+  value names no file; and only config files inside a writable root (and
+  not in a read-only path) count toward the 64-file limit, so a large set
+  of the user's own includes elsewhere is followed (to 1,024 files in
+  all). Anything that could hide a writable config still refuses: a file
+  git can't parse, a link in a writable directory, a limit passed.
+- **AC376** (measurement, iteration 736) The git lookups for the workspace
+  alone and with 20 nested repositories, each with an include (the ignored
+  test `git_lookup_timings`, release build, this machine): before AC374,
+  10.7–12.8 ms and 68–89 ms per sandboxed command (warm median); after,
+  1.8 ms and 2.8–3.6 ms once the files are kept, 8.3–9.3 ms and
+  15–24 ms the first time.
+- **AC377** (documentation, iteration 738) Known gaps after AC370–AC376:
+  a hooks directory or include the user's later git takes from somewhere
+  else than Oxgraft's (another `HOME`, `GIT_CONFIG_GLOBAL` or `-c`), and
+  an empty system or global config file inside a writable root (git lists
+  no entry for it, so it isn't known to protect); a file changed without
+  moving its change time (a file system that doesn't keep it, as AC354
+  notes for the walk) can be read from the cache until it changes again;
+  hooks directories are now taken from every config file, so one an
+  include under another condition names is read-only too (more protected,
+  never less); a pinned directory (AC373) can't be renamed or removed by a
+  sandboxed command; and a path that isn't UTF-8 among the protected ones
+  stops the sandbox until it is renamed. macOS remains unconfirmed.

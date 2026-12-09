@@ -220,12 +220,26 @@ fn credential_masks(roots: &[PathBuf], home: Option<&Path>, env_files: &[PathBuf
     Ok(m)
 }
 
+/// `p` as text for bubblewrap's arguments or a Seatbelt profile (review
+/// fix, iteration 734, SPEC-0006 AC371): a path that isn't valid UTF-8
+/// refuses the sandbox rather than being re-encoded, which would name
+/// another path (or none) and leave the real one unprotected.
+fn text(p: &Path) -> Result<&str, String> {
+    p.to_str().ok_or_else(|| {
+        format!(
+            "{} is not valid UTF-8, so the sandbox can't name it to bubblewrap or Seatbelt exactly and sandboxed \
+             commands are not run; rename it, or use sandbox = \"none\"",
+            p.display()
+        )
+    })
+}
+
 /// The Seatbelt rules for [`Masks`] (SPEC-0006 AC363): reads of the stores
 /// denied, and reads of the contents of every `.env` / `.env.*` under the
 /// writable `roots` by name, made later or not, with the templates allowed
 /// again (later rules win). Only `file-read-data` for `.env` names, so
 /// `git status` can still `lstat` a tracked one. Unconfirmed for want of a Mac.
-fn seatbelt_masks(roots: &[PathBuf], m: &Masks) -> String {
+fn seatbelt_masks(roots: &[PathBuf], m: &Masks) -> Result<String, String> {
     let quote = |p: &str| p.replace('\\', "\\\\").replace('"', "\\\"");
     let escape = |p: &str| {
         p.chars().fold(String::new(), |mut s, c| {
@@ -240,21 +254,21 @@ fn seatbelt_masks(roots: &[PathBuf], m: &Masks) -> String {
     if !(m.dirs.is_empty() && m.files.is_empty()) {
         out.push_str("(deny file-read*");
         for d in &m.dirs {
-            out.push_str(&format!(" (subpath \"{}\")", quote(&d.to_string_lossy())));
+            out.push_str(&format!(" (subpath \"{}\")", quote(text(d)?)));
         }
         for f in m.files.iter().chain(&m.aliases) {
-            out.push_str(&format!(" (literal \"{}\")", quote(&f.to_string_lossy())));
+            out.push_str(&format!(" (literal \"{}\")", quote(text(f)?)));
         }
         out.push(')');
     }
     for r in roots {
-        let base = escape(&r.to_string_lossy());
+        let base = escape(text(r)?);
         let secret = format!("^{base}/(.*/)?\\.[eE][nN][vV](\\.[^/]*)?$");
         let template = format!("^{base}/(.*/)?\\.env\\.({})$", ENV_TEMPLATES.join("|"));
         out.push_str(&format!("(deny file-read-data (regex \"{}\"))", quote(&secret)));
         out.push_str(&format!("(allow file-read-data (regex \"{}\"))", quote(&template)));
     }
-    out
+    Ok(out)
 }
 
 /// Review fix 6 (iteration 684, SPEC-0006 AC334): a writable root that is
@@ -676,146 +690,195 @@ const GIT_LOCATION_VARS: [&str; 9] = [
     "GIT_CEILING_DIRECTORIES",
 ];
 
-/// git's answer (stdout, without the final newline) in `dir`, `None` when
-/// it exits non-zero or says nothing; fails closed when it doesn't answer
-/// within [`GIT_WAIT`].
-fn git_answer(git: &Path, dir: &Path, args: &[&str]) -> Result<Option<String>, String> {
-    let what = format!("where {}'s hooks are", dir.display());
-    let (code, bytes) = git_run(git, dir, args, &what)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
-    Ok((code == Some(0) && !text.is_empty()).then_some(text))
+/// What git printed, and how it ended.
+#[derive(Debug)]
+struct GitOut {
+    /// The exit code, `None` when killed by a signal.
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    /// The start of what it printed on stderr, for refusals.
+    stderr: Vec<u8>,
 }
 
-/// git's exit code (`None` when killed by a signal) and stdout, run in
-/// `dir` with `args` as [`git_answer`] runs it; fails closed, naming
-/// `what` it was asked, when git can't start or doesn't answer within
-/// [`GIT_WAIT`].
-fn git_run(git: &Path, dir: &Path, args: &[&str], what: &str) -> Result<(Option<i32>, Vec<u8>), String> {
+impl GitOut {
+    /// git's own words on why it failed, on one line.
+    fn why(&self) -> String {
+        let text = String::from_utf8_lossy(&self.stderr);
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.is_empty() {
+            match self.code {
+                Some(c) => format!("git exited with {c}"),
+                None => "git was killed".into(),
+            }
+        } else {
+            words.join(" ")
+        }
+    }
+}
+
+/// Which config git reads besides what it is asked about (SPEC-0006
+/// AC374). Never a repository's: `GIT_DIR` is `/dev/null`, so the lookup
+/// doesn't depend on which repository the directory is in, and a
+/// repository config git can't parse (a directory include, which git 2.43
+/// dies on) is read file by file instead of stopping every lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The system and global config and `-c` / `GIT_CONFIG_COUNT` entries.
+    Shared,
+    /// Nothing but what the command line names.
+    Alone,
+}
+
+/// The most of git's stderr kept for a refusal.
+const GIT_STDERR_CAP: u64 = 4096;
+
+/// Run the trusted `git` with `args`, reading `scope`'s config, from `/`;
+/// fails closed, naming `what` it was asked, when git can't start or
+/// doesn't answer within [`GIT_WAIT`].
+fn git_run(git: &Path, args: &[&std::ffi::OsStr], scope: Scope, what: &str) -> Result<GitOut, String> {
     use std::io::Read as _;
     use wait_timeout::ChildExt as _;
-    // `safe.directory=*`: a repository owned by another user (a container
-    // running as root on the user's checkout) is still read, since its
-    // owner's git runs its hooks; `config` and `rev-parse` run nothing
-    // the repository names.
     let mut cmd = Command::new(git);
-    // The repository is the one that holds `dir`, never one Oxgraft's own
-    // environment names (review fix, iteration 696, SPEC-0006 AC351).
+    // Never a repository Oxgraft's own environment names (review fix,
+    // iteration 696, SPEC-0006 AC351), nor the one holding the directory.
     for var in GIT_LOCATION_VARS {
         cmd.env_remove(var);
     }
+    cmd.env("GIT_DIR", "/dev/null");
+    if scope == Scope::Alone {
+        for var in ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"] {
+            cmd.env_remove(var);
+        }
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
     let mut child = cmd
-        .args(["-c", "core.fsmonitor=false", "-c", "safe.directory=*"])
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
-        .current_dir(dir)
+        .current_dir("/")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("git can't be run to ask {what}: {e}"))?;
-    // Read while git runs, so a long answer can't fill the pipe and stall it.
-    let reader = child.stdout.take().map(|out| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = out.take(GIT_ANSWER_CAP).read_to_end(&mut bytes);
-            bytes
+    // Read while git runs, so a long answer can't fill the pipe and stall
+    // it; past the cap the pipe is closed, so git fails writing the rest
+    // (a failure, not an answer).
+    let read = |out: Option<Box<dyn std::io::Read + Send>>, cap: u64| {
+        out.map(|out| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = out.take(cap).read_to_end(&mut bytes);
+                bytes
+            })
         })
-    });
+    };
+    let stdout = read(child.stdout.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), GIT_ANSWER_CAP);
+    let stderr = read(child.stderr.take().map(|o| Box::new(o) as Box<dyn std::io::Read + Send>), GIT_STDERR_CAP);
     let status = match child.wait_timeout(GIT_WAIT) {
         Ok(Some(status)) => status,
         Ok(None) | Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
-                "git didn't say {what} within {} s, so they can't be kept read-only and sandboxed commands are not \
-                 run",
+                "git didn't say {what} within {} s, so the paths it names can't be kept read-only and sandboxed \
+                 commands are not run",
                 GIT_WAIT.as_secs()
             ));
         }
     };
-    let bytes = reader.and_then(|r| r.join().ok()).unwrap_or_default();
-    Ok((status.code(), bytes))
+    let join = |h: Option<std::thread::JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(GitOut { code: status.code(), stdout: join(stdout), stderr: join(stderr) })
 }
 
-/// `path` with `.` and `..` folded away lexically.
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+/// [`git_run`]'s arguments from plain words.
+fn words<'a>(w: &[&'a str]) -> Vec<&'a std::ffi::OsStr> {
+    w.iter().map(|s| std::ffi::OsStr::new(*s)).collect()
+}
+
+/// Where a path really leads, as the kernel resolves it (review fix,
+/// iteration 734, SPEC-0006 AC372, AC373).
+#[derive(Debug, Default, PartialEq)]
+struct Resolved {
+    /// The path, through every link, `..` taken where it is met.
+    real: PathBuf,
+    /// The first missing component of each run of missing ones that a
+    /// later `..` steps out of (`ws/later` for `ws/later/../local.inc`): it
+    /// is kept read-only (an empty placeholder directory), so a command
+    /// can't make it a link to a directory of its choosing.
+    pins: Vec<PathBuf>,
+    /// Existing paths a `..` steps out of (`ws/src` for
+    /// `ws/src/../local.inc`): they are kept from being renamed or
+    /// removed, so a command can't put a link in their place.
+    steps: Vec<PathBuf>,
+}
+
+/// Resolve `path` (absolute) component by component, as the kernel does:
+/// an existing component through its links, and `..` from where that
+/// leads. Not lexically: `ws/later/../x` is `ws/a/x` once `later` is a link
+/// to `ws/a/b`. Below a missing component nothing can be resolved, so the
+/// rest is taken lexically and that component is pinned ([`Resolved`]).
+fn resolve(path: &Path) -> Resolved {
+    use std::path::Component;
+    let mut out = Resolved::default();
+    let mut cur = PathBuf::new();
+    // The first missing component of the current run, while in one.
+    let mut missing: Option<PathBuf> = None;
     for c in path.components() {
         match c {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
+            Component::Prefix(_) | Component::RootDir => cur.push(c),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                match &missing {
+                    Some(m) => {
+                        if !out.pins.contains(m) {
+                            out.pins.push(m.clone());
+                        }
+                        cur.pop();
+                        // Back above the run: `cur` is real again.
+                        if !cur.starts_with(m) {
+                            missing = None;
+                        }
+                    }
+                    None => {
+                        if cur.parent().is_some() && !out.steps.contains(&cur) {
+                            out.steps.push(cur.clone());
+                        }
+                        cur.pop();
+                    }
+                }
             }
-            other => out.push(other),
+            Component::Normal(name) => {
+                let next = cur.join(name);
+                if missing.is_some() {
+                    cur = next;
+                    continue;
+                }
+                match next.canonicalize() {
+                    Ok(real) => cur = real,
+                    // Missing, or a link that leads nowhere.
+                    Err(_) => {
+                        missing = Some(next.clone());
+                        cur = next;
+                    }
+                }
+            }
         }
     }
+    out.real = cur;
     out
 }
 
-/// `path` (already [`lexical`]) with its longest existing ancestor
-/// canonicalized.
-fn resolve_existing(path: &Path) -> PathBuf {
-    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
-    let mut base = path;
-    loop {
-        if let Ok(real) = base.canonicalize() {
-            return rest.iter().rev().fold(real, |p, n| p.join(n));
-        }
-        match (base.parent(), base.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name);
-                base = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
-}
-
-/// Review fix 3a (iteration 682, SPEC-0006 AC336): the hooks directory
-/// `core.hooksPath` gives the repository whose work tree holds `repo`, when
-/// it is set, with husky's `.husky` above a `.husky/_` (whose stubs run the
-/// scripts there). Read with git, which runs no program the repository names
-/// for `config` and `rev-parse`; a relative value is taken from the top of
-/// the work tree, where git runs hooks. A symlink on the way, inside a
-/// writable root, fails closed (it could be replaced).
-fn hooks_dirs(git: &Path, repo: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    let Some(value) = git_answer(git, repo, &["config", "--path", "--get", "core.hooksPath"])? else {
-        return Ok(Vec::new());
-    };
-    let value = PathBuf::from(value);
-    let hooks = if value.is_absolute() {
-        lexical(&value)
-    } else {
-        let Some(top) = git_answer(git, repo, &["rev-parse", "--show-toplevel"])? else { return Ok(Vec::new()) };
-        lexical(&Path::new(&top).join(value))
-    };
-    for part in hooks.ancestors() {
-        if roots.iter().any(|r| part.starts_with(r) && part != r)
-            && part.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err(format!(
-                "{} (on the way to the hooks directory `core.hooksPath` names) is a symlink, which a sandboxed \
-                 command could replace with a writable directory; make it a directory, or use sandbox = \"none\"",
-                part.display()
-            ));
-        }
-    }
-    let hooks = resolve_existing(&hooks);
-    let mut out = vec![hooks.clone()];
-    if hooks.file_name().is_some_and(|n| n == "_")
-        && let Some(parent) = hooks.parent()
-    {
-        out.push(parent.to_path_buf());
-    }
-    Ok(out)
-}
-
-/// Most config files followed for one repository: the system, global and
-/// repository ones and every file they include, with conditions or not.
-/// More refuses the sandbox (SPEC-0006 AC358).
+/// Most config files inside a writable root (and not in a read-only path)
+/// followed for one repository; more refuses the sandbox (SPEC-0006
+/// AC358, AC375).
 const MAX_CONFIG_FILES: usize = 64;
+
+/// Most config files followed for one repository wherever they are: files
+/// outside every writable root are the user's own and can't be changed by
+/// a command, so they count only here (SPEC-0006 AC375).
+const MAX_CONFIG_SEEN: usize = 1024;
 
 /// How deep includes are followed; git itself stops at 10 (SPEC-0006 AC358).
 const MAX_INCLUDE_DEPTH: usize = 10;
@@ -828,79 +891,405 @@ fn git_path(bytes: &[u8]) -> PathBuf {
     return PathBuf::from(String::from_utf8_lossy(bytes).into_owned());
 }
 
-/// The repository's own config files (`config`, `config.worktree`) in the
-/// git directories of the nearest `.git` at or above `repo`, those that
-/// exist. git leaves a repository out of its listing when it doesn't know
-/// one of its extensions, while a newer git reads it (SPEC-0006 AC356).
-fn own_configs(repo: &Path) -> Vec<PathBuf> {
-    let Some(dot_git) = repo.ancestors().map(|d| d.join(".git")).find(|g| g.symlink_metadata().is_ok()) else {
-        return Vec::new();
-    };
-    let dirs = if dot_git.is_dir() { vec![dot_git] } else { pointed_gitdirs(&dot_git) };
-    dirs.iter().flat_map(|d| [d.join("config"), d.join("config.worktree")]).filter(|f| f.is_file()).collect()
+/// What the lookup reads in a config entry's key (git prints section and
+/// name in lower case).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    /// `include.path`, `includeIf.<condition>.path` (and anything else that
+    /// starts so and ends in `path`: more is followed, never less).
+    Include,
+    /// `core.hooksPath`.
+    Hooks,
+    /// `core.worktree`.
+    Worktree,
+    Other,
 }
 
-/// Review fix (iteration 710, SPEC-0006 AC355-AC358): the config files git
-/// reads for the repository that holds `repo`, so that one inside a writable
-/// root (`[include] path = ../shared.gitconfig`) is kept read-only: a
-/// command that writes `core.fsmonitor` or `core.hooksPath` there would have
-/// it run by the user's next git, outside the sandbox. Git lists the files
-/// it reads now (`config --list --show-origin`: system, global, repository,
-/// and the includes whose conditions match); each is then read for its own
-/// `include.path` and `includeIf.*.path` entries, whatever their condition
-/// (an `onbranch:` include matches once the branch changes), followed
-/// recursively, relative to the including file as git takes them, to
-/// [`MAX_INCLUDE_DEPTH`] and at most [`MAX_CONFIG_FILES`] files. Returned
-/// as real paths, missing ones too (they get a placeholder file, AC357). A
-/// symlink on the way that sits in a writable directory, git failing to
-/// list or read a config, or a limit passed fails closed.
-fn config_files(
-    git: &Path,
-    repo: &Path,
-    roots: &[PathBuf],
-    read_only: &[PathBuf],
-    deadline: std::time::Instant,
-) -> Result<Vec<PathBuf>, String> {
-    let refuse = |why: String| {
-        format!(
-            "{why}, so the config files git reads for {} can't all be kept read-only and sandboxed commands are \
-             not run; use sandbox = \"none\"",
-            repo.display()
-        )
-    };
-    let what = format!("which config files {}'s repository reads", repo.display());
-    let (code, listing) = git_run(git, repo, &["config", "--includes", "--show-origin", "--list", "-z"], &what)?;
-    if code != Some(0) {
-        return Err(refuse(format!("git can't list the config of {}", repo.display())));
-    }
-    // `-z`: an origin, then `key\nvalue`, each ended by NUL.
-    let origins: Vec<PathBuf> =
-        listing.split(|b| *b == 0).step_by(2).filter_map(|o| o.strip_prefix(b"file:")).map(git_path).collect();
-    // A relative origin (`.git/config`) is from the top of the work tree,
-    // where git runs.
-    let top = if origins.iter().any(|o| o.is_relative()) {
-        git_answer(git, repo, &["rev-parse", "--show-toplevel"])?.map_or_else(|| repo.to_path_buf(), PathBuf::from)
+fn key_kind(key: &[u8]) -> Key {
+    let key = key.to_ascii_lowercase();
+    if (key.starts_with(b"include.") || key.starts_with(b"includeif.")) && key.ends_with(b"path") {
+        Key::Include
+    } else if key == b"core.hookspath" {
+        Key::Hooks
+    } else if key == b"core.worktree" {
+        Key::Worktree
     } else {
-        repo.to_path_buf()
+        Key::Other
+    }
+}
+
+/// An entry of `git config --list -z`: `key\nvalue`, or `key` alone for a
+/// key without a value.
+fn split_entry(entry: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match entry.iter().position(|b| *b == b'\n') {
+        Some(at) => (&entry[..at], Some(&entry[at + 1..])),
+        None => (entry, None),
+    }
+}
+
+/// What the lookup takes from one config file, whatever the conditions of
+/// its sections (SPEC-0006 AC356, AC374).
+#[derive(Debug, Default)]
+struct ConfigFacts {
+    /// Its include entries: the key, and the path as git takes it (`~`
+    /// and `%(prefix)/` expanded, a relative one as written).
+    includes: Vec<(String, PathBuf)>,
+    /// Its `core.hooksPath` values, expanded alike.
+    hooks: Vec<PathBuf>,
+    /// Its `core.worktree` values.
+    worktrees: Vec<PathBuf>,
+}
+
+/// A config file's identity, change times and size, read through links:
+/// any write moves its change time, which no command can set back
+/// (`utimensat` can't set it).
+type FileStamp = (u64, u64, i64, i64, i64, i64, u64);
+
+#[cfg(unix)]
+fn file_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), meta.size()))
+}
+
+#[cfg(not(unix))]
+fn file_stamp(_meta: &std::fs::Metadata) -> Option<FileStamp> {
+    None
+}
+
+/// What config files held when last read (review fix, iteration 736,
+/// SPEC-0006 AC374), as [`WalkCache`] keeps directories: a file whose
+/// [`FileStamp`] is unchanged holds the same entries, so it costs a `stat`,
+/// not a git run. Only files [`SETTLED_SECS`] old are kept, and only for
+/// the `HOME` they were expanded with.
+#[derive(Debug, Default)]
+struct ConfigCache {
+    home: Option<std::ffi::OsString>,
+    files: std::collections::HashMap<PathBuf, Remembered>,
+}
+
+/// Most files [`CONFIG_CACHE`] keeps; past it, it starts again.
+const CONFIG_CACHE_CAP: usize = 4096;
+
+static CONFIG_CACHE: std::sync::LazyLock<std::sync::Mutex<ConfigCache>> = std::sync::LazyLock::new(Default::default);
+
+/// A config file's [`FileStamp`] and what it held then.
+type Remembered = (FileStamp, std::sync::Arc<ConfigFacts>);
+
+/// The config every repository reads besides its own: the system and
+/// global files, and the entries of `-c` / `GIT_CONFIG_COUNT`, which no
+/// file holds (SPEC-0006 AC374).
+#[derive(Debug, Default)]
+struct SharedConfig {
+    files: Vec<PathBuf>,
+    includes: Vec<(String, PathBuf)>,
+    hooks: Vec<PathBuf>,
+}
+
+/// One lookup of the config files and hooks directories of the
+/// workspace's repositories (SPEC-0006 AC355-AC358, AC370-AC375).
+struct GitLookup<'a> {
+    git: &'a Path,
+    roots: &'a [PathBuf],
+    read_only: &'a [PathBuf],
+    budget: std::time::Duration,
+    deadline: std::time::Instant,
+    /// How old a file must be to be remembered ([`SETTLED_SECS`]).
+    settled: i64,
+    home: Option<std::ffi::OsString>,
+    shared: SharedConfig,
+    /// Files read in this lookup, so each is read once however many
+    /// repositories read it (the global config, a shared include), also
+    /// when two workers come to it at once: the second waits on its slot.
+    memo: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<Option<Remembered>>>>>,
+}
+
+/// What one repository's git reads or runs from, to keep read-only or
+/// pinned ([`repo_paths`]).
+#[derive(Debug, Default)]
+struct RepoPaths {
+    /// Hooks directories (`core.hooksPath`).
+    hooks: Vec<PathBuf>,
+    /// Config files, missing ones too.
+    configs: Vec<PathBuf>,
+    /// Missing directories a `..` steps out of ([`Resolved::pins`]).
+    pins: Vec<PathBuf>,
+    /// Existing paths a `..` steps out of, and directories named as config
+    /// files ([`Resolved::steps`]).
+    steps: Vec<PathBuf>,
+}
+
+impl RepoPaths {
+    fn extend(&mut self, other: RepoPaths) {
+        for (to, from) in [
+            (&mut self.hooks, other.hooks),
+            (&mut self.configs, other.configs),
+            (&mut self.pins, other.pins),
+            (&mut self.steps, other.steps),
+        ] {
+            for p in from {
+                if !to.contains(&p) {
+                    to.push(p);
+                }
+            }
+        }
+    }
+
+    fn resolved(&mut self, r: Resolved) -> PathBuf {
+        self.extend(RepoPaths { pins: r.pins, steps: r.steps, ..RepoPaths::default() });
+        r.real
+    }
+}
+
+impl<'a> GitLookup<'a> {
+    /// A lookup with the trusted `git`, within `budget`; lists the shared
+    /// config once ([`SharedConfig`]).
+    fn new(
+        git: &'a Path,
+        roots: &'a [PathBuf],
+        read_only: &'a [PathBuf],
+        budget: std::time::Duration,
+    ) -> Result<Self, String> {
+        #[cfg(test)]
+        let settled = tests::SETTLED_FOR.with(std::cell::Cell::get).unwrap_or(SETTLED_SECS);
+        #[cfg(not(test))]
+        let settled = SETTLED_SECS;
+        let mut lk = GitLookup {
+            git,
+            roots,
+            read_only,
+            budget,
+            deadline: std::time::Instant::now() + budget,
+            settled,
+            home: std::env::var_os("HOME"),
+            shared: SharedConfig::default(),
+            memo: std::sync::Mutex::default(),
+        };
+        lk.shared = lk.shared_config()?;
+        Ok(lk)
+    }
+
+    fn refuse(&self, why: &str) -> String {
+        format!(
+            "{why}, so the config files and hooks git reads can't all be kept read-only and sandboxed commands are \
+             not run; fix that, or use sandbox = \"none\""
+        )
+    }
+
+    /// The system and global config files and the command-line entries,
+    /// listed once (`--no-includes`: what they include is followed file by
+    /// file, whatever its condition).
+    fn shared_config(&self) -> Result<SharedConfig, String> {
+        let what = "which system and global config files git reads";
+        let out = git_run(
+            self.git,
+            &words(&["config", "--no-includes", "--show-origin", "--list", "-z"]),
+            Scope::Shared,
+            what,
+        )?;
+        if out.code != Some(0) {
+            return Err(self.refuse(&format!("git can't list the system and global config ({})", out.why())));
+        }
+        let mut shared = SharedConfig::default();
+        let mut fields = out.stdout.split(|b| *b == 0);
+        while let (Some(origin), Some(entry)) = (fields.next(), fields.next()) {
+            if let Some(file) = origin.strip_prefix(b"file:") {
+                let f = Path::new("/").join(git_path(file));
+                if !shared.files.contains(&f) {
+                    shared.files.push(f);
+                }
+                continue;
+            }
+            // `-c` and `GIT_CONFIG_COUNT`: no file holds them to be read later.
+            let (key, value) = split_entry(entry);
+            let Some(value) = value else { continue };
+            match key_kind(key) {
+                Key::Include => {
+                    // A relative include must come from a file (git refuses it).
+                    if let Some(p) = self.expand(value)?.filter(|p| p.is_absolute()) {
+                        shared.includes.push((String::from_utf8_lossy(key).into_owned(), p));
+                    }
+                }
+                Key::Hooks => shared.hooks.extend(self.expand(value)?),
+                _ => {}
+            }
+        }
+        Ok(shared)
+    }
+
+    /// A path value as git takes it: `~/`, `~user/` and `%(prefix)/`
+    /// expanded by git itself (`--type=path`); `None` when git can't
+    /// expand it (`~nosuchuser/x`), as git then reads no file through it
+    /// (SPEC-0006 AC375).
+    fn expand(&self, value: &[u8]) -> Result<Option<PathBuf>, String> {
+        if !(value.starts_with(b"~") || value.starts_with(b"%(")) {
+            return Ok(Some(git_path(value)));
+        }
+        let mut set = std::ffi::OsString::from("oxgraft.path=");
+        set.push(git_path(value).as_os_str());
+        let args: Vec<&std::ffi::OsStr> = [
+            std::ffi::OsStr::new("-c"),
+            &set,
+            std::ffi::OsStr::new("config"),
+            std::ffi::OsStr::new("--type=path"),
+            std::ffi::OsStr::new("--get"),
+            std::ffi::OsStr::new("oxgraft.path"),
+        ]
+        .into();
+        let out = git_run(self.git, &args, Scope::Alone, &format!("what {} is", String::from_utf8_lossy(value)))?;
+        let text = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+        Ok((out.code == Some(0) && !text.is_empty()).then(|| git_path(text)))
+    }
+
+    /// The include and hooks entries of the config file `file` (a real
+    /// path to a regular file), from this lookup's memo, the cache, or git
+    /// (`git config --file <file> --list -z`, with the path given as it
+    /// is, never re-encoded: SPEC-0006 AC370). git failing to read an
+    /// existing file refuses the sandbox, naming it.
+    fn read(&self, file: &Path) -> Result<std::sync::Arc<ConfigFacts>, String> {
+        let stamp_of = |f: &Path| std::fs::metadata(f).ok().and_then(|m| file_stamp(&m));
+        let slot = self
+            .memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(file.to_path_buf())
+            .or_default()
+            .clone();
+        let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for _ in 0..3 {
+            let before = stamp_of(file);
+            if let Some(s) = before {
+                if let Some((st, facts)) = slot.as_ref()
+                    && *st == s
+                {
+                    return Ok(facts.clone());
+                }
+                let cache = CONFIG_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cache.home == self.home
+                    && let Some((st, facts)) = cache.files.get(file)
+                    && *st == s
+                {
+                    *slot = Some((s, facts.clone()));
+                    return Ok(facts.clone());
+                }
+            }
+            let facts = std::sync::Arc::new(self.read_fresh(file)?);
+            let after = stamp_of(file);
+            // Changed while git read it: read it again.
+            if before != after {
+                continue;
+            }
+            if let Some(s) = after {
+                *slot = Some((s, facts.clone()));
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+                if s.4.saturating_add(self.settled) < now {
+                    let mut cache = CONFIG_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.home != self.home || cache.files.len() >= CONFIG_CACHE_CAP {
+                        *cache = ConfigCache { home: self.home.clone(), files: Default::default() };
+                    }
+                    cache.files.insert(file.into(), (s, facts.clone()));
+                }
+            }
+            return Ok(facts);
+        }
+        Err(self.refuse(&format!("{} kept changing while it was read", file.display())))
+    }
+
+    fn read_fresh(&self, file: &Path) -> Result<ConfigFacts, String> {
+        let mut args = words(&["config", "--file"]);
+        args.push(file.as_os_str());
+        args.extend(words(&["--list", "-z"]));
+        let out = git_run(self.git, &args, Scope::Alone, &format!("what {} includes", file.display()))?;
+        if out.code != Some(0) {
+            return Err(self.refuse(&format!("git can't read the config file {} ({})", file.display(), out.why())));
+        }
+        let mut facts = ConfigFacts::default();
+        for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let (key, value) = split_entry(entry);
+            // A key without a value names no file (git ignores it, or fails
+            // when its condition matches): nothing to keep read-only.
+            let Some(value) = value else { continue };
+            match key_kind(key) {
+                Key::Include => {
+                    if let Some(p) = self.expand(value)? {
+                        facts.includes.push((String::from_utf8_lossy(key).into_owned(), p));
+                    }
+                }
+                Key::Hooks => facts.hooks.extend(self.expand(value)?),
+                Key::Worktree => facts.worktrees.extend(self.expand(value)?),
+                Key::Other => {}
+            }
+        }
+        Ok(facts)
+    }
+
+    /// Whether `p` is inside a writable root and not inside a read-only path.
+    fn writable(&self, p: &Path) -> bool {
+        self.roots.iter().any(|r| p.starts_with(r)) && !self.read_only.iter().any(|r| p.starts_with(r))
+    }
+}
+
+/// The repository's git directories: those of the nearest `.git` at or
+/// above `repo` (a `gitdir:` file's, with its `commondir`), and that `.git`.
+fn git_dirs(repo: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let Some(dot_git) = repo.ancestors().map(|d| d.join(".git")).find(|g| g.symlink_metadata().is_ok()) else {
+        return (None, Vec::new());
     };
-    let mut queue: Vec<(PathBuf, usize)> =
-        origins.into_iter().map(|o| top.join(o)).chain(own_configs(repo)).map(|p| (p, 0)).collect();
+    let dirs = if dot_git.is_dir() { vec![dot_git.clone()] } else { pointed_gitdirs(&dot_git) };
+    (Some(dot_git), dirs)
+}
+
+/// Review fixes (iterations 710 and 734-736, SPEC-0006 AC355-AC358,
+/// AC370-AC375): the config files git reads for the repository that holds
+/// `repo`, and the hooks directories they name, so that one inside a
+/// writable root (`[include] path = ../shared.gitconfig`) is kept
+/// read-only: a command that writes `core.fsmonitor` or `core.hooksPath`
+/// there would have it run by the user's next git, outside the sandbox.
+///
+/// The files: the shared ones ([`SharedConfig`]) and the repository's own
+/// `config` and `config.worktree`, each read for its include entries
+/// whatever their condition (an `onbranch:` include matches once the branch
+/// changes), followed recursively, relative to the including file as git
+/// takes them, to [`MAX_INCLUDE_DEPTH`]. Every path is resolved as the
+/// kernel does ([`resolve`]). Returned as real paths, missing ones too
+/// (they get a placeholder file, AC357); a directory git would be pointed
+/// at holds no config and is only pinned (AC375). `core.hooksPath` is taken
+/// from every file followed (AC374), a relative value from the top of the
+/// work tree. A symlink on the way that sits in a writable directory, git
+/// failing to read an existing file, or a limit passed fails closed.
+fn repo_paths(lk: &GitLookup<'_>, repo: &Path) -> Result<RepoPaths, String> {
+    let (dot_git, dirs) = git_dirs(repo);
+    let own: Vec<PathBuf> =
+        dirs.iter().flat_map(|d| [d.join("config"), d.join("config.worktree")]).filter(|f| f.is_file()).collect();
+    // (path, depth, what included it: the file and the key)
+    type Queued = (PathBuf, usize, Option<(PathBuf, String)>);
+    let mut queue: Vec<Queued> = lk.shared.files.iter().chain(&own).map(|p| (p.clone(), 0, None)).collect();
+    let cli = PathBuf::from("the command line");
+    queue.extend(lk.shared.includes.iter().map(|(k, p)| (p.clone(), 1, Some((cli.clone(), k.clone())))));
     queue.reverse();
+    let mut out = RepoPaths::default();
+    let mut hooks: Vec<PathBuf> = lk.shared.hooks.clone();
+    let mut worktrees: Vec<PathBuf> = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
-    let mut found: Vec<PathBuf> = Vec::new();
-    while let Some((path, depth)) = queue.pop() {
+    let mut writable = 0usize;
+    while let Some((path, depth, from)) = queue.pop() {
         if seen.contains(&path) {
             continue;
         }
         seen.push(path.clone());
-        if seen.len() > MAX_CONFIG_FILES {
-            return Err(refuse(format!("more than {MAX_CONFIG_FILES} config files are read or included")));
+        let named = match &from {
+            Some((f, k)) => format!("{} (`{k}` in {})", path.display(), f.display()),
+            None => path.display().to_string(),
+        };
+        if seen.len() > MAX_CONFIG_SEEN {
+            return Err(lk.refuse(&format!("more than {MAX_CONFIG_SEEN} config files are read or included")));
         }
         if depth > MAX_INCLUDE_DEPTH {
-            return Err(refuse(format!("{} is included more than {MAX_INCLUDE_DEPTH} levels deep", path.display())));
+            return Err(lk.refuse(&format!("{named} is included more than {MAX_INCLUDE_DEPTH} levels deep")));
         }
-        if std::time::Instant::now() >= deadline {
-            return Err(refuse("looking up config files took too long".into()));
+        if std::time::Instant::now() >= lk.deadline {
+            return Err(lk.refuse("looking up config files took too long"));
         }
         // A link in a writable directory could be pointed at a writable file.
         for part in path.ancestors() {
@@ -908,93 +1297,120 @@ fn config_files(
                 continue;
             }
             let Some(dir) = part.parent().and_then(|d| d.canonicalize().ok()) else { continue };
-            if roots.iter().any(|r| dir.starts_with(r)) && !read_only.iter().any(|r| dir.starts_with(r)) {
+            if lk.writable(&dir) {
                 return Err(format!(
-                    "{} (on the way to the config file {}) is a symlink, which a sandboxed command could replace \
-                     so that git reads a writable file; make it a regular file or directory, or use sandbox = \
-                     \"none\"",
+                    "{} (on the way to the config file {named}) is a symlink, which a sandboxed command could \
+                     replace so that git reads a writable file; make it a regular file or directory, or use \
+                     sandbox = \"none\"",
                     part.display(),
-                    path.display()
                 ));
             }
         }
-        let real = lexical(&resolve_existing(&path));
-        if !found.contains(&real) {
-            found.push(real.clone());
-        }
-        // Missing (git skips it) or not a regular file: nothing to follow.
-        if !real.is_file() {
+        let real = out.resolved(resolve(&path));
+        let meta = std::fs::metadata(&real);
+        // git can't read a directory as config (it warns, or stops): it is
+        // only kept from being replaced by a file (SPEC-0006 AC375).
+        if meta.as_ref().is_ok_and(std::fs::Metadata::is_dir) {
+            if !out.steps.contains(&real) {
+                out.steps.push(real);
+            }
             continue;
         }
-        let file = path.to_string_lossy().into_owned();
-        let (code, entries) = git_run(
-            git,
-            repo,
-            &["config", "--file", &file, "--type=path", "-z", "--get-regexp", r"^include(if)?\..*path$"],
-            &format!("which files {file} includes"),
-        )?;
-        match code {
-            Some(0) => {}
-            // No include in it.
-            Some(1) => continue,
-            _ => return Err(refuse(format!("git can't read the includes of {file}"))),
+        if !out.configs.contains(&real) {
+            if lk.writable(&real) {
+                writable += 1;
+                if writable > MAX_CONFIG_FILES {
+                    return Err(lk.refuse(&format!(
+                        "more than {MAX_CONFIG_FILES} config files inside the writable directories are read or \
+                         included (the last {named})"
+                    )));
+                }
+            }
+            out.configs.push(real.clone());
         }
+        // Missing (git skips it) or not a regular file: nothing to follow.
+        if !meta.is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let facts = lk.read(&real)?;
         let base = path.parent().unwrap_or(Path::new("/"));
-        for entry in entries.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-            let Some(at) = entry.iter().position(|b| *b == b'\n') else {
-                return Err(refuse(format!("an include in {file} has no path")));
-            };
-            let value = git_path(&entry[at + 1..]);
-            queue.push((if value.is_absolute() { value } else { base.join(value) }, depth + 1));
+        for (key, value) in &facts.includes {
+            let next = if value.is_absolute() { value.clone() } else { base.join(value) };
+            queue.push((next, depth + 1, Some((real.clone(), key.clone()))));
+        }
+        hooks.extend(facts.hooks.iter().cloned());
+        worktrees.extend(facts.worktrees.iter().cloned());
+    }
+    // Where hooks run: the top of the work tree, or another `core.worktree`
+    // names (taken from the git directory).
+    let mut tops: Vec<PathBuf> = dot_git.as_deref().and_then(Path::parent).map(Path::to_path_buf).into_iter().collect();
+    if let Some(dir) = dirs.first() {
+        tops.extend(worktrees.iter().map(|w| dir.join(w)));
+    }
+    let mut done: Vec<PathBuf> = Vec::new();
+    for value in hooks {
+        let candidates: Vec<PathBuf> =
+            if value.is_absolute() { vec![value] } else { tops.iter().map(|t| t.join(&value)).collect() };
+        for hooks in candidates {
+            if done.contains(&hooks) {
+                continue;
+            }
+            done.push(hooks.clone());
+            for part in hooks.ancestors() {
+                if lk.roots.iter().any(|r| part.starts_with(r) && part != r)
+                    && part.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(format!(
+                        "{} (on the way to the hooks directory `core.hooksPath` names) is a symlink, which a \
+                         sandboxed command could replace with a writable directory; make it a directory, or use \
+                         sandbox = \"none\"",
+                        part.display()
+                    ));
+                }
+            }
+            let real = out.resolved(resolve(&hooks));
+            let husky = real.file_name().is_some_and(|n| n == "_").then(|| real.parent().map(Path::to_path_buf));
+            for h in std::iter::once(real).chain(husky.flatten()) {
+                if !out.hooks.contains(&h) {
+                    out.hooks.push(h);
+                }
+            }
         }
     }
-    Ok(found)
+    Ok(out)
 }
 
-/// What git is asked about each repository: its hooks directories
-/// ([`hooks_dirs`]) and its config files ([`config_files`]).
-fn repo_paths(
-    git: &Path,
-    repo: &Path,
-    roots: &[PathBuf],
-    read_only: &[PathBuf],
-    deadline: std::time::Instant,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    Ok((hooks_dirs(git, repo, roots)?, config_files(git, repo, roots, read_only, deadline)?))
-}
-
-/// [`repo_paths`] of every repository in `repos`, in their order, asked of
-/// git [`HOOKS_WORKERS`] repositories at a time (review fix, iteration 693,
+/// [`repo_paths`] of every repository in `repos`, in their order, asked
+/// [`HOOKS_WORKERS`] repositories at a time (review fix, iteration 693,
 /// SPEC-0006 AC348: no cap on how many repositories, so a folder of
-/// checkouts works): `(hooks, configs)`. Fails closed once the lookups have
-/// taken `budget` together.
-fn all_git_paths(
-    git: &Path,
-    repos: &[&Path],
-    roots: &[PathBuf],
-    read_only: &[PathBuf],
-    budget: std::time::Duration,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+/// checkouts works). The shared config files are read first, once
+/// (SPEC-0006 AC374). Fails closed once the lookups pass the budget.
+fn all_git_paths(lk: &GitLookup<'_>, repos: &[&Path]) -> Result<RepoPaths, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let deadline = std::time::Instant::now() + budget;
+    for f in &lk.shared.files {
+        let real = resolve(f).real;
+        if real.is_file() {
+            lk.read(&real)?;
+        }
+    }
     let next = AtomicUsize::new(0);
     // Each repository's index in `repos`, with what was found for it.
-    type Found = Vec<(usize, (Vec<PathBuf>, Vec<PathBuf>))>;
+    type Found = Vec<(usize, RepoPaths)>;
     let worker = || -> Result<Found, String> {
         let mut found = Vec::new();
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(repo) = repos.get(i) else { return Ok(found) };
-            if std::time::Instant::now() >= deadline {
+            if std::time::Instant::now() >= lk.deadline {
                 return Err(format!(
                     "asking git about the hooks and config files of the workspace's {} git repositories took over \
                      {} s, so they can't all be kept read-only and sandboxed commands are not run; start oxgraft in \
                      a smaller directory, or use sandbox = \"none\"",
                     repos.len(),
-                    budget.as_secs()
+                    lk.budget.as_secs()
                 ));
             }
-            found.push((i, repo_paths(git, repo, roots, read_only, deadline)?));
+            found.push((i, repo_paths(lk, repo)?));
         }
     };
     let workers = HOOKS_WORKERS.min(repos.len()).max(1);
@@ -1007,33 +1423,49 @@ fn all_git_paths(
         found.extend(r?);
     }
     found.sort_by_key(|(i, _)| *i);
-    let (mut hooks, mut configs) = (Vec::new(), Vec::new());
-    for (_, (h, c)) in found {
-        hooks.extend(h);
-        configs.extend(c);
+    let mut all = RepoPaths::default();
+    for (_, paths) in found {
+        all.extend(paths);
     }
-    Ok((hooks, configs))
+    Ok(all)
 }
 
-/// `(hooks, nested, configs, env_files)`, as [`workspace_git`] returns them.
-type WorkspaceGit = (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>);
+/// The git paths below the workspace besides its protected names
+/// (SPEC-0006 AC336, AC337, AC355, AC372, AC373), as [`workspace_git`]
+/// returns them.
+#[derive(Debug, Default)]
+struct WorkspaceGit {
+    /// Directories to keep read-only: the hooks directories
+    /// `core.hooksPath` names for the workspace's repository and nested
+    /// ones, and the missing directories a `..` steps out of
+    /// ([`Resolved::pins`]), which get placeholder directories.
+    hooks: Vec<PathBuf>,
+    /// The nested repositories' git directories.
+    nested: Vec<PathBuf>,
+    /// The config files those repositories read or include
+    /// ([`repo_paths`]), a missing one getting a placeholder file.
+    configs: Vec<PathBuf>,
+    /// Paths to keep from being renamed or removed, while writable:
+    /// existing ones a `..` steps out of, and directories named as config
+    /// files ([`Resolved::steps`]).
+    steps: Vec<PathBuf>,
+    /// The workspace's `.env` files the walk met ([`NestedGit::env_files`],
+    /// not filtered).
+    env_files: Vec<PathBuf>,
+}
 
-/// The git paths below the workspace to keep read-only besides its protected
-/// names (SPEC-0006 AC336, AC337, AC355): `(hooks, nested, configs)`, the
-/// hooks directories `core.hooksPath` names for the workspace's repository
-/// and nested ones, the nested repositories' git directories, and the config
-/// files those repositories read or include ([`config_files`]), and the
-/// workspace's `.env` files the walk met ([`NestedGit::env_files`], not
-/// filtered). Only paths
-/// inside a writable root, not inside one of `read_only` already (or one
-/// listed before), and not listed explicitly as writable.
+/// The git paths below the workspace to keep read-only or pinned
+/// ([`WorkspaceGit`]). Only paths inside a writable root, not inside one of
+/// `read_only` already (or one listed before), and not listed explicitly as
+/// writable.
 fn workspace_git(ws: &Path, roots: &[PathBuf], read_only: &[PathBuf]) -> Result<WorkspaceGit, String> {
     let mut nested = nested_git(ws, NESTED_GIT_BUDGET)?;
     let env_files = std::mem::take(&mut nested.env_files);
-    let (mut hooks, mut configs) = (Vec::new(), Vec::new());
+    let mut found = RepoPaths::default();
     if let Some(git) = trusted_git(roots) {
         let repos: Vec<&Path> = std::iter::once(ws).chain(nested.work_trees.iter().map(PathBuf::as_path)).collect();
-        (hooks, configs) = all_git_paths(&git, &repos, roots, read_only, HOOKS_BUDGET)?;
+        let lk = GitLookup::new(&git, roots, read_only, HOOKS_BUDGET)?;
+        found = all_git_paths(&lk, &repos)?;
     }
     let explicit = roots.get(1..).unwrap_or_default();
     let keep = |list: Vec<PathBuf>, also: &[PathBuf]| {
@@ -1046,10 +1478,18 @@ fn workspace_git(ws: &Path, roots: &[PathBuf], read_only: &[PathBuf]) -> Result<
         }
         kept
     };
-    let hooks = keep(hooks, &[]);
+    let hooks = keep([found.hooks, found.pins].concat(), &[]);
     let nested = keep(nested.read_only, &hooks);
-    let configs = keep(configs, &[hooks.as_slice(), nested.as_slice()].concat());
-    Ok((hooks, nested, configs, env_files))
+    let configs = keep(found.configs, &[hooks.as_slice(), nested.as_slice()].concat());
+    let covering = [read_only, hooks.as_slice(), nested.as_slice(), configs.as_slice()].concat();
+    let mut steps: Vec<PathBuf> = Vec::new();
+    for p in found.steps {
+        let covered = covering.iter().any(|r| p.starts_with(r));
+        if roots.iter().any(|r| p.starts_with(r) && &p != r) && !covered && !steps.contains(&p) {
+            steps.push(p);
+        }
+    }
+    Ok(WorkspaceGit { hooks, nested, configs, steps, env_files })
 }
 
 /// [`read_only_paths_but`] with no bare roots.
@@ -1100,14 +1540,17 @@ fn replaceable_links(roots: &[PathBuf], read_only: &[PathBuf]) -> Vec<PathBuf> {
 /// .github/workflows`), so they must not be renamed, removed or replaced, while
 /// what is inside them stays writable. Parents come before children. Directories
 /// inside a protected path are already read-only, and a root is already a mount
-/// point, so neither is listed.
-fn protected_ancestors(read_only: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf> {
+/// point, so neither is listed. `pinned` paths (SPEC-0006 AC373: ones a `..`
+/// steps out of on the way to a config file or hooks directory) are pinned
+/// themselves too, with the directories above them.
+fn protected_ancestors(read_only: &[PathBuf], pinned: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
-    for p in read_only {
+    let all = read_only.iter().map(|p| (p, 1)).chain(pinned.iter().map(|p| (p, 0)));
+    for (p, skip) in all {
         let Some(root) = roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.components().count()) else {
             continue;
         };
-        for a in p.ancestors().skip(1).take_while(|a| a.starts_with(root) && a != root) {
+        for a in p.ancestors().skip(skip).take_while(|a| a.starts_with(root) && a != root) {
             let covered = read_only.iter().any(|r| a.starts_with(r)) || roots.iter().any(|r| r == a);
             if !covered && !found.iter().any(|f| f == a) {
                 found.push(a.to_path_buf());
@@ -1727,15 +2170,15 @@ fn bwrap_args(
     hidden: &Masks,
     network: bool,
     command: &str,
-) -> Vec<String> {
-    let s = |p: &Path| p.to_string_lossy().to_string();
+) -> Result<Vec<String>, String> {
+    let s = |p: &Path| text(p).map(str::to_string);
     // A private PID namespace: /proc shows only sandboxed processes, so a command
     // can't read the harness's environment through /proc/<pid>/environ.
     let mut a: Vec<String> =
         ["--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--tmpfs", "/tmp"]
             .map(String::from)
             .into();
-    a.extend(["--bind".into(), s(ws), s(ws)]);
+    a.extend(["--bind".into(), s(ws)?, s(ws)?]);
     for w in writable {
         a.extend(["--bind-try".into(), w.clone(), w.clone()]);
     }
@@ -1745,26 +2188,26 @@ fn bwrap_args(
     // files inside it stay writable. Parents first, before the read-only mounts;
     // not `-try`, so one that vanished fails the command (review fix of GRAFT-0133).
     for p in ancestors {
-        a.extend(["--bind".into(), s(p), s(p)]);
+        a.extend(["--bind".into(), s(p)?, s(p)?]);
     }
     // After the writable binds, so these mounts win (GRAFT-0133). Not `-try`:
     // missing paths get a placeholder first (`Placeholders`), and one that
     // vanished since makes bwrap fail rather than leave the path creatable.
     for p in read_only {
-        a.extend(["--ro-bind".into(), s(p), s(p)]);
+        a.extend(["--ro-bind".into(), s(p)?, s(p)?]);
     }
     // Last: an empty directory over each hidden one (GRAFT-0212), remounted
     // read-only so nothing written there looks like the real store. Not
     // `-try`: a store that vanished since makes bwrap fail (fail closed).
     for p in &hidden.dirs {
-        a.extend(["--tmpfs".into(), s(p), "--remount-ro".into(), s(p)]);
+        a.extend(["--tmpfs".into(), s(p)?, "--remount-ro".into(), s(p)?]);
     }
     // The command sees `/dev/null` there, not the real file, so it can't take
     // Oxgraft's lock even as root (review M1 of iterations 222-245) or read a
     // hidden credential file (GRAFT-0212). Mount points: they can't be
     // removed, renamed or linked to (EBUSY, EXDEV) either.
     for p in &hidden.files {
-        a.extend(["--ro-bind".into(), "/dev/null".into(), s(p)]);
+        a.extend(["--ro-bind".into(), "/dev/null".into(), s(p)?]);
     }
     if !network {
         a.push("--unshare-net".into());
@@ -1775,10 +2218,10 @@ fn bwrap_args(
     // (TIOCSTI) or write escape sequences to `/dev/tty`.
     a.extend(cap_args(running_as_root()));
     a.extend(["--new-session", "--die-with-parent", "--chdir"].map(String::from));
-    a.push(s(ws));
+    a.push(s(ws)?);
     a.extend(["--", "sh", "-c"].map(String::from));
     a.push(command.into());
-    a
+    Ok(a)
 }
 
 /// The Seatbelt profile: writes allowed in the workspace, `writable` and the temp
@@ -1801,9 +2244,9 @@ fn seatbelt_profile(
     read_only: &[PathBuf],
     literals: &[PathBuf],
     network: bool,
-) -> String {
+) -> Result<String, String> {
     let quote = |p: &str| p.replace('\\', "\\\\").replace('"', "\\\"");
-    let mut allow = format!("(subpath \"{}\")", quote(&ws.to_string_lossy()));
+    let mut allow = format!("(subpath \"{}\")", quote(text(ws)?));
     for w in writable {
         allow.push_str(&format!(" (subpath \"{}\")", quote(w)));
     }
@@ -1815,10 +2258,10 @@ fn seatbelt_profile(
     if !read_only.is_empty() {
         profile.push_str("(deny file-write*");
         for p in read_only {
-            profile.push_str(&format!(" (subpath \"{}\")", quote(&p.to_string_lossy())));
+            profile.push_str(&format!(" (subpath \"{}\")", quote(text(p)?)));
         }
         for p in literals {
-            profile.push_str(&format!(" (literal \"{}\")", quote(&p.to_string_lossy())));
+            profile.push_str(&format!(" (literal \"{}\")", quote(text(p)?)));
         }
         profile.push(')');
     }
@@ -1829,7 +2272,7 @@ fn seatbelt_profile(
     if !network {
         profile.push_str("(deny network*)");
     }
-    profile
+    Ok(profile)
 }
 
 /// The Seatbelt profile for a confined command. Seatbelt's path rules also
@@ -1848,7 +2291,7 @@ fn seatbelt_confined_profile(
     ancestors: Vec<PathBuf>,
     links: Vec<PathBuf>,
     network: bool,
-) -> String {
+) -> Result<String, String> {
     let extra = roots.get(1..).unwrap_or_default();
     let mut denied = read_only.to_vec();
     for target in links.iter().filter_map(|l| l.canonicalize().ok()) {
@@ -1975,15 +2418,33 @@ fn confined_with(
     // Review fix (iteration 710, SPEC-0006 AC355-AC358): and the config
     // files those repositories read or include from a writable root, a
     // missing one as an empty file.
-    let (hooks, nested, configs, env_files) = workspace_git(&ws, &roots, &read_only)?;
+    // Review fix (iterations 734-735, SPEC-0006 AC372, AC373): with the
+    // missing directories a `..` in those paths steps out of (read-only
+    // placeholders) and the existing ones (pinned, writable).
+    let WorkspaceGit { hooks, nested, configs, steps, env_files } = workspace_git(&ws, &roots, &read_only)?;
     // GRAFT-0212 (trial, SPEC-0006 AC360-AC364): what the command can't read.
     let masks =
         if extras.hide_credentials { credential_masks(&roots, extras.home, &env_files)? } else { Masks::default() };
     read_only.extend(hooks);
     read_only.extend(nested);
     read_only.extend(configs.iter().cloned());
-    let ancestors = protected_ancestors(&read_only, &roots);
+    let ancestors = protected_ancestors(&read_only, &steps, &roots);
     let links = replaceable_links(&guarded, &read_only);
+    // Review fix (iteration 734, SPEC-0006 AC371): every path the sandbox
+    // names goes into bubblewrap's arguments or the Seatbelt profile as
+    // text; one that isn't UTF-8 can't be named exactly, so it would
+    // protect another path (or none).
+    for p in std::iter::once(&ws)
+        .chain(&roots)
+        .chain(&read_only)
+        .chain(&ancestors)
+        .chain(&links)
+        .chain(&masks.dirs)
+        .chain(&masks.files)
+        .chain(&masks.aliases)
+    {
+        text(p)?;
+    }
     if cfg!(target_os = "linux") {
         // Never a bwrap the sandboxed command (or the user) could swap out (GRAFT-0134).
         let bwrap = pick_bwrap(bwrap_candidates(), &roots)?;
@@ -2021,7 +2482,7 @@ fn confined_with(
             hidden.files.insert(0, lock);
         }
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut args = bwrap_args(&ws, writable, &read_only, &ancestors, &hidden, network, command);
+        let mut args = bwrap_args(&ws, writable, &read_only, &ancestors, &hidden, network, command)?;
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut session = None;
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -2061,9 +2522,9 @@ fn confined_with(
         if !exec.exists() {
             return Err("sandbox-exec is not available".into());
         }
-        let mut profile = seatbelt_confined_profile(&ws, writable, &roots, &read_only, ancestors, links, network);
+        let mut profile = seatbelt_confined_profile(&ws, writable, &roots, &read_only, ancestors, links, network)?;
         if extras.hide_credentials {
-            profile.push_str(&seatbelt_masks(&roots, &masks));
+            profile.push_str(&seatbelt_masks(&roots, &masks)?);
         }
         let mut c = Command::new(exec);
         let mut session = None;
@@ -2180,7 +2641,7 @@ mod tests {
             assert!(ro.contains(&ws.join(d)), "{d} must be read-only: {ro:?}");
         }
         assert!(!ro.iter().any(|p| p.ends_with("src")));
-        let args = bwrap_args(&ws, &[], &ro, &[], &Masks::default(), false, "true");
+        let args = bwrap_args(&ws, &[], &ro, &[], &Masks::default(), false, "true").unwrap();
         let w = ws.to_string_lossy().to_string();
         let git = ws.join(".git").to_string_lossy().to_string();
         let bind = pos(&args, &["--bind", &w, &w]);
@@ -2209,7 +2670,7 @@ mod tests {
             let m = std::fs::metadata(ws.join(f)).unwrap();
             assert!(m.is_file() && m.len() == 0, "{f}");
         }
-        let args = bwrap_args(&ws, &[], &ro, &[], &Masks::default(), false, "true");
+        let args = bwrap_args(&ws, &[], &ro, &[], &Masks::default(), false, "true").unwrap();
         assert!(!args.iter().any(|a| a == "--ro-bind-try"), "{args:?}");
         for name in [".claude", "AGENTS.md", ".github/workflows", ".git"] {
             let p = ws.join(name).to_string_lossy().to_string();
@@ -2551,7 +3012,7 @@ mod tests {
         let ro = read_only_paths_but(&roots, std::slice::from_ref(&pad));
         assert!(ro.contains(&pad.join("a/gd")), "{ro:?}");
         assert!(!ro.iter().any(|p| p.starts_with(&pad) && p != &pad.join("a/gd")), "{ro:?}");
-        let anc = protected_ancestors(&ro, &roots);
+        let anc = protected_ancestors(&ro, &[], &roots);
         assert!(
             anc.contains(&pad.join("a")) && !anc.iter().any(|a| a.starts_with(&pad) && a != &pad.join("a")),
             "{anc:?}"
@@ -2622,8 +3083,8 @@ mod tests {
         assert!(!ro.contains(&pad), "{ro:?}");
         let links = replaceable_links(&guarded, &ro);
         assert_eq!(links, vec![ws.join(".claude")]);
-        let anc = protected_ancestors(&ro, &roots);
-        let profile = seatbelt_confined_profile(&ws, &writable, &roots, &ro, anc, links, false);
+        let anc = protected_ancestors(&ro, &[], &roots);
+        let profile = seatbelt_confined_profile(&ws, &writable, &roots, &ro, anc, links, false).unwrap();
         let subpath = format!("(subpath \"{}\")", pad.display());
         let deny = profile.find("(deny file-write* (subpath").unwrap();
         assert!(profile[deny..].contains(&subpath), "{profile}");
@@ -2632,8 +3093,8 @@ mod tests {
         std::fs::remove_file(ws.join(".claude")).unwrap();
         let ro = read_only_paths_but(&roots, &pads);
         let links = replaceable_links(&guarded, &ro);
-        let anc = protected_ancestors(&ro, &roots);
-        let profile = seatbelt_confined_profile(&ws, &writable, &roots, &ro, anc, links, false);
+        let anc = protected_ancestors(&ro, &[], &roots);
+        let profile = seatbelt_confined_profile(&ws, &writable, &roots, &ro, anc, links, false).unwrap();
         let deny = profile.find("(deny file-write* (subpath").unwrap();
         assert!(!profile[deny..].contains(&subpath), "{profile}");
         let _ = std::fs::remove_dir_all(&base);
@@ -2684,7 +3145,7 @@ mod tests {
     fn seatbelt_denies_protected_paths_after_allowing_the_workspace() {
         let ws = temp_ws("ro-seatbelt");
         let ro = read_only_paths(&writable_roots(&ws, &[]));
-        let profile = seatbelt_profile(&ws, &[], &ro, &[], false);
+        let profile = seatbelt_profile(&ws, &[], &ro, &[], false).unwrap();
         // Paths appear quoted as in the profile (backslashes doubled on Windows).
         let subpath = |p: PathBuf| format!("(subpath \"{}\")", p.display().to_string().replace('\\', "\\\\"));
         let allow = profile.find("(allow file-write*").unwrap();
@@ -2700,9 +3161,9 @@ mod tests {
     #[test]
     fn seatbelt_without_network_allows_no_unix_sockets() {
         let ws = temp_ws("net-seatbelt");
-        let profile = seatbelt_profile(&ws, &[], &[], &[], false);
+        let profile = seatbelt_profile(&ws, &[], &[], &[], false).unwrap();
         assert!(profile.ends_with("(deny network*)") && !profile.contains("unix"), "{profile}");
-        assert!(!seatbelt_profile(&ws, &[], &[], &[], true).contains("network"));
+        assert!(!seatbelt_profile(&ws, &[], &[], &[], true).unwrap().contains("network"));
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -2741,13 +3202,13 @@ mod tests {
         std::os::unix::fs::symlink(ws.join("cfg/agents/claude"), ws.join(".claude")).unwrap();
         let roots = writable_roots(&ws, &[]);
         let ro = read_only_paths(&roots);
-        let anc = protected_ancestors(&ro, &roots);
+        let anc = protected_ancestors(&ro, &[], &roots);
         assert_eq!(anc, [ws.join(".github"), ws.join("cfg"), ws.join("cfg/agents")]);
         // A writable root at `.github` itself: nothing above `workflows` to protect.
         let gh = ws.join(".github");
         std::fs::create_dir_all(&gh).unwrap();
         let roots = writable_roots(&ws, &[gh.to_string_lossy().to_string()]);
-        let anc = protected_ancestors(&read_only_paths(&roots), &roots);
+        let anc = protected_ancestors(&read_only_paths(&roots), &[], &roots);
         assert!(!anc.contains(&gh), "{anc:?}");
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -2762,9 +3223,9 @@ mod tests {
         let ws = temp_ws("ro-anc-args");
         let roots = writable_roots(&ws, &[]);
         let ro = read_only_paths(&roots);
-        let anc = protected_ancestors(&ro, &roots);
+        let anc = protected_ancestors(&ro, &[], &roots);
         assert_eq!(anc, [ws.join(".github")]);
-        let args = bwrap_args(&ws, &[], &ro, &anc, &Masks::default(), false, "true");
+        let args = bwrap_args(&ws, &[], &ro, &anc, &Masks::default(), false, "true").unwrap();
         let (w, gh, wf) = (
             ws.to_string_lossy().to_string(),
             ws.join(".github").to_string_lossy().to_string(),
@@ -2774,7 +3235,7 @@ mod tests {
         let bind_gh = pos(&args, &["--bind", &gh, &gh]);
         let ro_wf = pos(&args, &["--ro-bind", &wf, &wf]);
         assert!(bind_ws < bind_gh && bind_gh < ro_wf, "{args:?}");
-        let profile = seatbelt_profile(&ws, &[], &ro, &anc, false);
+        let profile = seatbelt_profile(&ws, &[], &ro, &anc, false).unwrap();
         let literal = format!("(literal \"{}\")", gh.replace('\\', "\\\\"));
         let deny = profile.rfind("(deny file-write*").unwrap();
         assert!(profile[deny..].contains(&literal), "{profile}");
@@ -2801,7 +3262,7 @@ mod tests {
         let ro = read_only_paths(&roots);
         let links = replaceable_links(&roots, &ro);
         assert_eq!(links, [ws.join(".claude"), ws.join(".github"), ws.join("CLAUDE.md")]);
-        let profile = seatbelt_profile(&ws, &[], &ro, &links, false);
+        let profile = seatbelt_profile(&ws, &[], &ro, &links, false).unwrap();
         let deny = profile.rfind("(deny file-write*").unwrap();
         for l in &links {
             let literal = format!("(literal \"{}\")", l.display());
@@ -3168,6 +3629,19 @@ mod tests {
         Some(held.output(c.current_dir(ws).stdin(std::process::Stdio::null())).unwrap())
     }
 
+    /// One lookup's [`repo_paths`] of `repo` with `git`, within `budget`.
+    #[cfg(target_os = "linux")]
+    fn lookup(
+        git: &Path,
+        repo: &Path,
+        roots: &[PathBuf],
+        ro: &[PathBuf],
+        budget: std::time::Duration,
+    ) -> Result<RepoPaths, String> {
+        let lk = GitLookup::new(git, roots, ro, budget)?;
+        repo_paths(&lk, repo)
+    }
+
     /// `git` with `args` in `dir`, for setting up a test repository.
     #[cfg(target_os = "linux")]
     fn git_in(dir: &Path, args: &[&str]) -> bool {
@@ -3201,7 +3675,7 @@ mod tests {
         assert_eq!(eff & (1 << 21), 0, "no CAP_SYS_ADMIN");
         assert!(!stdout.contains("REMOUNTED"), "{out:?}");
         assert!(stdout.contains("WROTE") && ws.join("inside.txt").exists(), "{out:?}");
-        let args = bwrap_args(&ws, &[], &[], &[], &Masks::default(), false, "true");
+        let args = bwrap_args(&ws, &[], &[], &[], &Masks::default(), false, "true").unwrap();
         assert!(pos(&args, &["--cap-drop", "ALL"]) < pos(&args, &["--"]), "{args:?}");
         assert_eq!(cap_args(false), ["--cap-drop", "ALL"]);
         assert_eq!(
@@ -3287,7 +3761,7 @@ mod tests {
         assert!(stdout.contains("done") && !stdout.contains("TTY-OPENED"), "{out:?}");
         // `doctor`'s check runs the same tests in the sandbox.
         assert!(check(&ws).is_ok(), "{:?}", check(&ws));
-        let args = bwrap_args(&ws, &[], &[], &[], &Masks::default(), false, "true");
+        let args = bwrap_args(&ws, &[], &[], &[], &Masks::default(), false, "true").unwrap();
         assert!(pos(&args, &["--new-session"]) < pos(&args, &["--"]), "{args:?}");
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -3387,7 +3861,7 @@ mod tests {
         std::fs::write(ws.join(".husky/_/h"), "stub\n").unwrap();
         let git = trusted_git(std::slice::from_ref(&ws)).unwrap();
         let roots = writable_roots(&ws, &[]);
-        let found = hooks_dirs(&git, &ws.join("src/deep"), &roots).unwrap();
+        let found = lookup(&git, &ws.join("src/deep"), &roots, &[], HOOKS_BUDGET).unwrap().hooks;
         assert_eq!(found, [ws.join(".husky/_"), ws.join(".husky")]);
         let cmd = "echo evil > .husky/pre-commit; echo evil > .husky/_/h; echo ok > src/a; echo done";
         let Some(out) = run_in(cmd, &ws) else { return };
@@ -3414,7 +3888,7 @@ mod tests {
             for p in [ws.clone(), ws.join(".git"), ws.join(".git/config")] {
                 std::os::unix::fs::chown(&p, Some(65534), Some(65534)).unwrap();
             }
-            assert_eq!(hooks_dirs(&git, &ws, &roots).unwrap(), [ws.join(".githooks")]);
+            assert_eq!(lookup(&git, &ws, &roots, &[], HOOKS_BUDGET).unwrap().hooks, [ws.join(".githooks")]);
         }
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -3500,7 +3974,7 @@ mod tests {
         std::fs::create_dir_all(&lib).unwrap();
         assert!(git_in(&lib, &["init", "-q"]) && git_in(&lib, &["config", "include.path", "../../../nested.inc"]));
         let roots = writable_roots(&ws, &[]);
-        let (_, _, mut configs, _) = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap();
+        let mut configs = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap().configs;
         configs.sort();
         let mut want: Vec<PathBuf> =
             ["cond/never.inc", "conf/deeper.inc", "nested.inc", "other.inc", "shared.gitconfig"]
@@ -3511,7 +3985,7 @@ mod tests {
         // A config file listed explicitly as writable stays writable (the opt-out).
         let other = ws.join("other.inc").to_string_lossy().into_owned();
         let roots = writable_roots(&ws, std::slice::from_ref(&other));
-        let (_, _, configs, _) = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap();
+        let configs = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap().configs;
         assert!(!configs.contains(&ws.join("other.inc")) && configs.contains(&ws.join("shared.gitconfig")));
         let evil = "printf '[core]\\n\\tfsmonitor = echo PWNED\\n'";
         let cmd = format!(
@@ -3553,7 +4027,7 @@ mod tests {
         let roots = writable_roots(&ws, &[]);
         let ro = read_only_paths(&roots);
         let git = trusted_git(&roots).unwrap();
-        let found = config_files(&git, &ws, &roots, &ro, std::time::Instant::now() + HOOKS_BUDGET).unwrap();
+        let found = lookup(&git, &ws, &roots, &ro, HOOKS_BUDGET).unwrap().configs;
         assert!(found.contains(&ws.join("ext.inc")), "{found:?}");
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -3590,8 +4064,7 @@ mod tests {
         let roots = writable_roots(&ws, &[]);
         let ro = read_only_paths(&roots);
         let git = trusted_git(&roots).unwrap();
-        let later = || std::time::Instant::now() + HOOKS_BUDGET;
-        let lookup = || config_files(&git, &ws, &roots, &ro, later());
+        let lookup = || lookup(&git, &ws, &roots, &ro, HOOKS_BUDGET).map(|p| p.configs);
         let set = |k: &str, v: &str| assert!(git_in(&ws, &["config", k, v]));
         let unset = |k: &str| assert!(git_in(&ws, &["config", "--unset-all", k]));
         // A cycle behind a condition that doesn't match now.
@@ -3600,7 +4073,9 @@ mod tests {
         std::fs::write(ws.join("b.inc"), "[include]\n\tpath = a.inc\n").unwrap();
         let found = lookup().unwrap();
         assert!(found.contains(&ws.join("a.inc")) && found.contains(&ws.join("b.inc")), "{found:?}");
-        let e = config_files(&git, &ws, &roots, &ro, std::time::Instant::now()).unwrap_err();
+        let e = GitLookup::new(&git, &roots, &ro, std::time::Duration::ZERO)
+            .and_then(|lk| repo_paths(&lk, &ws))
+            .unwrap_err();
         assert!(e.contains("took too long"), "{e}");
         unset("includeIf.onbranch:x.path");
         // A symlink in the workspace on the way.
@@ -3616,7 +4091,8 @@ mod tests {
             std::fs::write(ws.join(format!("d{i}.inc")), format!("[include]\n\tpath = d{}.inc\n", i + 1)).unwrap();
         }
         set("includeIf.onbranch:y.path", "../d0.inc");
-        assert!(lookup().unwrap_err().contains("levels deep"));
+        let e = lookup().unwrap_err();
+        assert!(e.contains("levels deep") && e.contains("d10.inc (`include.path` in") && e.contains("d9.inc"), "{e}");
         unset("includeIf.onbranch:y.path");
         // 70 includes in one file.
         for i in 0..70 {
@@ -3626,7 +4102,322 @@ mod tests {
         // A config git can't read (last: git can't change the config after).
         std::fs::write(ws.join("bad.inc"), "[bad\n").unwrap();
         set("include.path", "../bad.inc");
-        assert!(lookup().unwrap_err().contains("can't list"));
+        let e = lookup().unwrap_err();
+        assert!(
+            e.contains("can't read the config file") && e.contains("bad.inc") && e.contains("bad config line"),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Append `bytes` to the file at `path` (config entries git's command
+    /// line can't write: names that aren't UTF-8, keys without a value).
+    #[cfg(target_os = "linux")]
+    fn append(path: &Path, bytes: &[u8]) {
+        use std::io::Write as _;
+        std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(bytes).unwrap();
+    }
+
+    /// `n<0xff>m.inc` in `dir`: a file name that isn't UTF-8.
+    #[cfg(unix)]
+    fn odd_name(dir: &Path) -> PathBuf {
+        dir.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"n\xffm.inc"))
+    }
+
+    /// An executable script at `path`.
+    #[cfg(target_os = "linux")]
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// What a sandboxed command appends to a config file to have the user's
+    /// next git run a program.
+    #[cfg(target_os = "linux")]
+    const PWN: &str = "printf '[core]\\n\\tfsmonitor = echo PWNED\\n'";
+
+    // SPEC-0006 AC370 (review fix, iteration 734): a config file whose name
+    // isn't UTF-8 is handed to git under its own name, so what it includes
+    // is followed. Before the fix git got a re-encoded name, couldn't open
+    // it, exited 1, and that read as "no includes": `deeper.inc` stayed
+    // writable. git failing to read a file that exists refuses the sandbox;
+    // and the sandbox, which must name the file to bubblewrap, refuses
+    // (AC371) rather than fail later with "Can't find source path".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_files_whose_names_are_not_utf8_are_read_exactly() {
+        let ws = temp_ws("include-bytes");
+        if !git_in(&ws, &["init", "-q"]) {
+            eprintln!("skipping: no git");
+            return;
+        }
+        let odd = odd_name(&ws);
+        std::fs::write(&odd, "[include]\n\tpath = deeper.inc\n").unwrap();
+        std::fs::write(ws.join("deeper.inc"), "[user]\n\tname = x\n").unwrap();
+        // Behind a condition: git itself never lists it, only the lookup finds it.
+        append(&ws.join(".git/config"), b"[includeIf \"onbranch:zz\"]\n\tpath = ../n\xffm.inc\n");
+        let roots = writable_roots(&ws, &[]);
+        let ro = read_only_paths(&roots);
+        let git = trusted_git(&roots).unwrap();
+        let found = lookup(&git, &ws, &roots, &ro, HOOKS_BUDGET).unwrap().configs;
+        assert!(found.contains(&odd) && found.contains(&ws.join("deeper.inc")), "{found:?}");
+        // A git that exits 1 reading any one file: refused, not "no includes".
+        let bin = temp_ws("include-bytes-git");
+        let fake = bin.join("git");
+        script(
+            &fake,
+            &format!("for a in \"$@\"; do [ \"$a\" = --file ] && exit 1; done\nexec '{}' \"$@\"", git.display()),
+        );
+        let e = lookup(&fake, &ws, &roots, &ro, HOOKS_BUDGET).unwrap_err();
+        assert!(e.contains("can't read the config file"), "{e}");
+        let e = confined("touch ran", &ws, &[], false).map(drop).unwrap_err();
+        assert!(e.contains("not valid UTF-8") && e.contains("n\u{fffd}m.inc"), "{e}");
+        assert!(!ws.join("ran").exists());
+        let _ = std::fs::remove_dir_all(&bin);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC371 (review fix, iteration 734): a path that must go into
+    // bubblewrap's arguments or a Seatbelt profile and isn't UTF-8 refuses
+    // the sandbox, naming it, instead of being re-encoded (which names
+    // another path: bubblewrap then failed, and a Seatbelt rule would have
+    // left the real path writable or readable).
+    #[cfg(unix)]
+    #[test]
+    fn paths_that_are_not_utf8_refuse_the_sandbox() {
+        let ws = temp_ws("not-utf8");
+        let odd = odd_name(&ws);
+        let list = std::slice::from_ref(&odd);
+        let e = bwrap_args(&ws, &[], list, &[], &Masks::default(), false, "true").unwrap_err();
+        assert!(e.contains("not valid UTF-8") && e.contains("n\u{fffd}m.inc"), "{e}");
+        assert!(bwrap_args(&ws, &[], &[], list, &Masks::default(), false, "true").is_err());
+        assert!(bwrap_args(&odd, &[], &[], &[], &Masks::default(), false, "true").is_err());
+        assert!(seatbelt_profile(&ws, &[], list, &[], false).is_err());
+        assert!(seatbelt_profile(&ws, &[], &[ws.join("fine")], list, false).is_err());
+        assert!(seatbelt_profile(&odd, &[], &[], &[], false).is_err());
+        let m = Masks { files: list.to_vec(), ..Masks::default() };
+        assert!(bwrap_args(&ws, &[], &[], &[], &m, false, "true").is_err());
+        assert!(seatbelt_masks(std::slice::from_ref(&ws), &m).is_err());
+        assert!(seatbelt_masks(list, &Masks::default()).is_err());
+        assert!(bwrap_args(&ws, &[], &[ws.join("fine")], &[], &Masks::default(), false, "true").is_ok());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC372, AC373 (review fix, iteration 735): paths are
+    // resolved as the kernel resolves them, not folded lexically: `..`
+    // after a link is taken from where the link leads; one that steps out
+    // of a missing directory pins that directory, the first of a missing
+    // run; one that steps out of an existing directory lists it, to be
+    // kept from being renamed.
+    #[cfg(unix)]
+    #[test]
+    fn dotdot_is_resolved_as_the_kernel_does() {
+        let ws = temp_ws("resolve");
+        for d in [".git", "src", "a/b"] {
+            std::fs::create_dir_all(ws.join(d)).unwrap();
+        }
+        let r = resolve(&ws.join(".git/../later/../local.inc"));
+        let want = Resolved { real: ws.join("local.inc"), pins: vec![ws.join("later")], steps: vec![ws.join(".git")] };
+        assert_eq!(r, want);
+        let r = resolve(&ws.join("./src/../local.inc"));
+        assert_eq!(r, Resolved { real: ws.join("local.inc"), pins: vec![], steps: vec![ws.join("src")] });
+        let r = resolve(&ws.join("x/y/../../z/../w.inc"));
+        assert_eq!(r, Resolved { real: ws.join("w.inc"), pins: vec![ws.join("x"), ws.join("z")], steps: vec![] });
+        // What the reviewer's command made: `later` a link to `a/b`.
+        std::os::unix::fs::symlink("a/b", ws.join("later")).unwrap();
+        assert_eq!(resolve(&ws.join("later/../local.inc")).real, ws.join("a/local.inc"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC372, AC373 (review fix, iteration 735), real bubblewrap:
+    // with `include.path = ../later/../local.inc` and `later` missing,
+    // Oxgraft protected `local.inc` alone, so the reviewer's command made
+    // `later` a link to `a/b`, wrote `a/local.inc`, and the user's next git
+    // read it: `core.fsmonitor` ran outside the sandbox. Now `later` is a
+    // read-only placeholder directory while the command runs, and `src` in
+    // `../src/../other.inc` (and `hooks` in `core.hooksPath =
+    // later/../hooks`'s way) can't be renamed and replaced by a link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dotdot_on_the_way_to_a_config_file_cannot_be_redirected_when_available() {
+        let ws = temp_ws("include-dotdot");
+        if !git_in(&ws, &["init", "-q"]) {
+            eprintln!("skipping: no git");
+            return;
+        }
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        assert!(git_in(&ws, &["config", "include.path", "../later/../local.inc"]));
+        assert!(git_in(&ws, &["config", "--add", "include.path", "../src/../other.inc"]));
+        assert!(git_in(&ws, &["config", "core.hooksPath", "spare/../hooks"]));
+        let roots = writable_roots(&ws, &[]);
+        let found = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap();
+        for p in ["later", "spare", "hooks"] {
+            assert!(found.hooks.contains(&ws.join(p)), "{p}: {found:?}");
+        }
+        assert!(found.steps.contains(&ws.join("src")), "{found:?}");
+        assert!(found.configs.contains(&ws.join("local.inc")) && found.configs.contains(&ws.join("other.inc")));
+        let cmd = format!(
+            "mkdir -p a/b && ln -s a/b later; {PWN} > a/local.inc; mv src src2; mkdir -p c/d && ln -sfn c/d src; \
+             {PWN} > c/other.inc; mkdir -p e/f && ln -s e/f spare; echo ok > a/x; echo ok > src/y; echo done"
+        );
+        let Some(out) = run_in(&cmd, &ws) else { return };
+        assert!(String::from_utf8_lossy(&out.stdout).contains("done"), "{out:?}");
+        assert!(ws.join("a/x").exists() && ws.join("src/y").exists(), "files around stay writable: {out:?}");
+        for p in ["later", "spare"] {
+            assert!(ws.join(p).symlink_metadata().is_err(), "{p}: no link, no placeholder left: {out:?}");
+        }
+        assert!(ws.join("src").symlink_metadata().unwrap().is_dir() && !ws.join("src2").exists(), "{out:?}");
+        assert!(!git_in(&ws, &["config", "--get", "core.fsmonitor"]), "the user's next git runs nothing: {out:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC374 (review fix, iteration 736): each config file is
+    // read by git once per lookup however many repositories read it (the
+    // global config, a shared include), and not again in later lookups
+    // while its identity, size and change times stay the same; a change
+    // anywhere in the include chain reads that file again, so a new
+    // include is found. A file changed within the last few seconds isn't
+    // remembered (its change time could stay the same).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_files_are_read_again_only_when_they_change() {
+        let ws = temp_ws("include-cache");
+        if !git_in(&ws, &["init", "-q"]) {
+            eprintln!("skipping: no git");
+            return;
+        }
+        let bin = temp_ws("include-cache-git");
+        let (log, global) = (bin.join("log"), bin.join("global"));
+        std::fs::write(&global, "[user]\n\tname = x\n").unwrap();
+        let roots = writable_roots(&ws, &[]);
+        let real = trusted_git(&roots).unwrap();
+        let fake = bin.join("git");
+        script(
+            &fake,
+            &format!(
+                "echo \"$*\" >> '{}'\n[ \"$GIT_CONFIG_GLOBAL\" = /dev/null ] || export GIT_CONFIG_GLOBAL='{}'\n\
+                 exec '{}' \"$@\"",
+                log.display(),
+                global.display(),
+                real.display()
+            ),
+        );
+        assert!(git_in(&ws, &["config", "include.path", "../shared.inc"]));
+        std::fs::write(ws.join("shared.inc"), "[include]\n\tpath = conf.inc\n").unwrap();
+        std::fs::write(ws.join("conf.inc"), "[user]\n\tname = x\n").unwrap();
+        let mut repos = vec![ws.clone()];
+        for i in 0..3 {
+            let r = ws.join(format!("r{i}"));
+            std::fs::create_dir_all(&r).unwrap();
+            assert!(git_in(&r, &["init", "-q"]) && git_in(&r, &["config", "include.path", "../../shared.inc"]));
+            repos.push(r);
+        }
+        let repos: Vec<&Path> = repos.iter().map(PathBuf::as_path).collect();
+        let ro = read_only_paths(&roots);
+        // (configs found, the files git read)
+        let run = || {
+            let _ = std::fs::remove_file(&log);
+            let lk = GitLookup::new(&fake, &roots, &ro, HOOKS_BUDGET).unwrap();
+            let found = all_git_paths(&lk, &repos).unwrap();
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            let files: Vec<String> = log
+                .lines()
+                .filter_map(|l| l.split_once("--file ").map(|(_, f)| f.trim_end_matches(" --list -z").to_string()))
+                .collect();
+            (found.configs, files)
+        };
+        let count = |files: &[String], f: &Path| files.iter().filter(|x| Path::new(x) == f).count();
+        SETTLED_FOR.with(|s| s.set(Some(-1_000_000)));
+        let (configs, files) = run();
+        assert!(configs.contains(&ws.join("conf.inc")) && configs.contains(&global), "{configs:?}");
+        for f in [global.clone(), ws.join("shared.inc"), ws.join("conf.inc"), ws.join("r2/.git/config")] {
+            assert_eq!(count(&files, &f), 1, "{f:?} once for 4 repositories: {files:?}");
+        }
+        let (_, files) = run();
+        assert!(files.is_empty(), "nothing changed, nothing read: {files:?}");
+        append(&ws.join("conf.inc"), b"[includeIf \"onbranch:x\"]\n\tpath = new.inc\n");
+        let (configs, files) = run();
+        assert_eq!(files, [ws.join("conf.inc").display().to_string()], "only the changed file");
+        assert!(configs.contains(&ws.join("new.inc")), "{configs:?}");
+        // Changed just now, with the usual settling time: read each lookup.
+        SETTLED_FOR.with(|s| s.set(None));
+        append(&ws.join("conf.inc"), b"[user]\n\temail = x\n");
+        assert_eq!(count(&run().1, &ws.join("conf.inc")), 1);
+        assert_eq!(count(&run().1, &ws.join("conf.inc")), 1);
+        let _ = std::fs::remove_dir_all(&bin);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC374 (review fix, iteration 736; amends AC336): the hooks
+    // directories are taken from every config file followed, whatever the
+    // condition of its include, so one an `onbranch:` include names is
+    // read-only before the branch changes, as is one in a repository git
+    // leaves out (an extension it doesn't know).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hooks_directories_are_taken_from_every_config_file() {
+        let ws = temp_ws("hooks-every");
+        if !git_in(&ws, &["init", "-q"]) {
+            eprintln!("skipping: no git");
+            return;
+        }
+        assert!(git_in(&ws, &["config", "includeIf.onbranch:later.path", "../h.inc"]));
+        std::fs::write(ws.join("h.inc"), "[core]\n\thooksPath = .later-hooks\n").unwrap();
+        let roots = writable_roots(&ws, &[]);
+        let found = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap();
+        assert!(found.hooks.contains(&ws.join(".later-hooks")), "{found:?}");
+        let lib = ws.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        assert!(git_in(&lib, &["init", "-q"]));
+        std::fs::write(
+            lib.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tzzzunknown = true\n[core]\n\thooksPath = ext-hooks\n",
+        )
+        .unwrap();
+        let found = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap();
+        assert!(found.hooks.contains(&lib.join("ext-hooks")), "{found:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC375 (review fix, iteration 737): config git only warns
+    // about (or ignores) doesn't refuse the sandbox. Before the fix each of
+    // these stopped every sandboxed command ("git can't list the config"):
+    // an include naming a directory (`../src`, `..`, or empty), which holds
+    // no config and is only kept from being replaced by a file; a
+    // `~nosuchuser/` include behind a condition, which git can't expand
+    // and so reads nothing through; an include key without a value; and
+    // more than 64 included files outside every writable root (only files a
+    // command could write count).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_git_ignores_does_not_refuse_the_sandbox_when_available() {
+        let ws = temp_ws("include-lenient");
+        let outside = temp_ws("include-lenient-outside");
+        if !git_in(&ws, &["init", "-q"]) {
+            eprintln!("skipping: no git");
+            return;
+        }
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        let mut cfg = String::from(
+            "[include]\n\tpath = ../src\n\tpath = ..\n\tpath =\n\tpath\n\
+             [includeIf \"onbranch:zz\"]\n\tpath = ~nosuchuser-oxgraft/x.inc\n",
+        );
+        for i in 0..70 {
+            let f = outside.join(format!("o{i}.inc"));
+            std::fs::write(&f, "[user]\n\tname = x\n").unwrap();
+            cfg.push_str(&format!("[includeIf \"onbranch:o{i}\"]\n\tpath = {}\n", f.display()));
+        }
+        append(&ws.join(".git/config"), cfg.as_bytes());
+        let roots = writable_roots(&ws, &[]);
+        let found = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap();
+        assert_eq!(found.steps, [ws.join("src")], "{found:?}");
+        assert!(found.configs.is_empty() && found.hooks.is_empty(), "{found:?}");
+        let cmd = format!("echo ok > src/a; rm -rf src; {PWN} > src; echo done");
+        let Some(out) = run_in(&cmd, &ws) else { return };
+        assert!(String::from_utf8_lossy(&out.stdout).contains("done"), "{out:?}");
+        assert!(ws.join("src").is_dir(), "the directory can't become a config file: {out:?}");
+        let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -3681,14 +4472,16 @@ mod tests {
             assert!(git_in(&r, &["init", "-q"]) && git_in(&r, &["config", "core.hooksPath", "hooks"]));
         }
         let roots = writable_roots(&ws, &[]);
-        let (mut hooks, nested, _, _) = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap();
+        let found = workspace_git(&ws, &roots, &read_only_paths(&roots)).unwrap();
+        let (mut hooks, nested) = (found.hooks, found.nested);
         hooks.sort();
         let want: Vec<PathBuf> = (0..70).map(|i| ws.join(format!("r{i:02}/hooks"))).collect();
         assert_eq!(hooks, want);
         assert_eq!(nested.len(), 70);
         let git = trusted_git(&roots).unwrap();
         let repos: Vec<&Path> = vec![ws.as_path(); 3];
-        let e = all_git_paths(&git, &repos, &roots, &[], std::time::Duration::ZERO).unwrap_err();
+        let lk = GitLookup::new(&git, &roots, &[], std::time::Duration::ZERO).unwrap();
+        let e = all_git_paths(&lk, &repos).unwrap_err();
         assert!(e.contains("took over 0 s"), "{e}");
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -3932,7 +4725,7 @@ mod tests {
             files: vec![PathBuf::from("/w/.env")],
             aliases: vec![PathBuf::from("/h/link")],
         };
-        let args = bwrap_args(&ws, &[], &[PathBuf::from("/w/.git")], &[], &m, false, "true");
+        let args = bwrap_args(&ws, &[], &[PathBuf::from("/w/.git")], &[], &m, false, "true").unwrap();
         let ro = pos(&args, &["--ro-bind", "/w/.git", "/w/.git"]);
         let dir = pos(&args, &["--tmpfs", "/h/.ssh", "--remount-ro", "/h/.ssh"]);
         let file = pos(&args, &["--ro-bind", "/dev/null", "/w/.env"]);
@@ -3949,7 +4742,7 @@ mod tests {
             files: vec![PathBuf::from("/Users/me/.netrc")],
             aliases: vec![PathBuf::from("/Users/me/.aws")],
         };
-        let rules = seatbelt_masks(&[PathBuf::from("/Users/me/my.app")], &m);
+        let rules = seatbelt_masks(&[PathBuf::from("/Users/me/my.app")], &m).unwrap();
         assert!(
             rules.starts_with(
                 "(deny file-read* (subpath \"/Users/me/.ssh\") (literal \"/Users/me/.netrc\") (literal \"/Users/me/.aws\"))"
@@ -3960,7 +4753,7 @@ mod tests {
         let allow =
             rules.find("(allow file-read-data (regex \"^/Users/me/my\\\\.app/(.*/)?\\\\.env\\\\.(example|").unwrap();
         assert!(deny < allow, "{rules}");
-        assert!(seatbelt_masks(&[], &Masks::default()).is_empty());
+        assert!(seatbelt_masks(&[], &Masks::default()).unwrap().is_empty());
     }
 
     // SPEC-0006 AC360-AC362, AC365 with a real bubblewrap: with hiding on,
@@ -4036,6 +4829,40 @@ mod tests {
         assert!(!ws.join("ran").exists());
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC376: how long the git lookups take for the workspace's
+    // repository alone and with 20 nested ones, each with an include, cold
+    // (first lookup) and warm (the median of 20 more). Run by hand:
+    // `cargo test -p oxgraft-tools --release -- --ignored --nocapture git_lookup_timings`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn git_lookup_timings() {
+        SETTLED_FOR.with(|s| s.set(Some(-1_000_000)));
+        for nested in [0usize, 20] {
+            let ws = temp_ws(&format!("timings-{nested}"));
+            assert!(git_in(&ws, &["init", "-q"]) && git_in(&ws, &["config", "include.path", "../shared.inc"]));
+            std::fs::write(ws.join("shared.inc"), "[user]\n\tname = x\n").unwrap();
+            for i in 0..nested {
+                let r = ws.join(format!("vendor/r{i:02}"));
+                std::fs::create_dir_all(&r).unwrap();
+                assert!(git_in(&r, &["init", "-q"]) && git_in(&r, &["config", "include.path", "../../../shared.inc"]));
+            }
+            let roots = writable_roots(&ws, &[]);
+            let ro = read_only_paths(&roots);
+            let time = || {
+                let t = std::time::Instant::now();
+                workspace_git(&ws, &roots, &ro).unwrap();
+                t.elapsed().as_secs_f64() * 1000.0
+            };
+            let cold = time();
+            let mut warm: Vec<f64> = (0..20).map(|_| time()).collect();
+            warm.sort_by(f64::total_cmp);
+            eprintln!("{} repositories: cold {cold:.1} ms, warm median {:.1} ms", nested + 1, warm[10]);
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+        SETTLED_FOR.with(|s| s.set(None));
     }
 
     #[cfg(windows)]
