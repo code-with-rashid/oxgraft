@@ -1001,3 +1001,28 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `times`, `exit`) may persist, so the name may hold that value or what it
   held before: `x=sub; x=~ :; rm -r $x` and `x=-1 :; kill $x` are rails;
   `x=sub; x=~ echo hi; rm -r "$x"` is not.
+- **AC212** (review fix 442, amends AC209) Judging a line takes time
+  linear in what it reads, however many values a name may hold: a part
+  made only of assignments gives each name the values its own word reads
+  with (`b=$a` shares `a`'s values) without reading every mix of the
+  part, the values of a command's variables are looked up once per
+  command, and each extra reading of a command costs a fixed share of the
+  line's budget. A line of 8 KB or more that reads a name of 63 values in
+  every part is judged in well under 200 ms in a debug build (it took up
+  to 14 s); past the budget it is a rail.
+- **AC213** (review fix 443, amends AC208) A command that never runs its
+  words (a printer, pattern tool, viewer or file tool such as `echo`,
+  `grep`, `cat`, `cp`; not `git`, `cd`, `read` or `:`) is judged once,
+  unexpanded, so it is never a rail because of how many values its
+  variables may hold. Past 64 mixes another command is read once, with
+  every value at its first, when its command word is a plain program that
+  isn't a destructive verb, a signaller, a shell, a runner of stdin, a
+  wrapper or a builtin that changes the shell, and no mix of the values in
+  any one of its words (at most 1,024) names a destructive verb, a judged
+  program or a signaller; otherwise it is a rail. `if [ -n "$CI" ]; then
+  MODE=release; TARGET=x86_64; OUT=dist; V=1; else MODE=debug;
+  TARGET=aarch64; OUT=build; V=0; fi; cargo build --profile "$MODE"
+  --target "$TARGET" && cp "target/$TARGET/$MODE/app" "$OUT/app-$V"` and
+  `case "$1" in a) X=1 Y=2 Z=3 W=4;; b) X=5 Y=6 Z=7 W=8;; esac; echo
+  $X$Y$Z$W` are not rails; `rm -f $A$B$C$D` and `foo $A$B -r ~` where
+  `$A$B` may be `rm` are.

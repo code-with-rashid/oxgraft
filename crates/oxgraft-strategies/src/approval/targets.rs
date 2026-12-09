@@ -182,16 +182,24 @@ const LOCAL_NAMES: usize = 16;
 /// made it worse).
 #[derive(Debug, Clone, Default)]
 struct Names {
-    shared: Rc<HashMap<String, Vec<Val<String>>>>,
-    local: HashMap<String, Vec<Val<String>>>,
+    shared: Rc<HashMap<String, Values>>,
+    local: HashMap<String, Values>,
 }
 
+/// The values a name may hold, shared between the names that copy them
+/// (`b=$a`): review fix 442.
+type Values = Rc<Vec<Val<String>>>;
+
 impl Names {
-    fn get(&self, name: &str) -> Option<&Vec<Val<String>>> {
+    fn get(&self, name: &str) -> Option<&Values> {
         self.local.get(name).or_else(|| self.shared.get(name))
     }
 
     fn insert(&mut self, name: String, vals: Vec<Val<String>>) {
+        self.insert_shared(name, Rc::new(vals));
+    }
+
+    fn insert_shared(&mut self, name: String, vals: Values) {
         self.local.insert(name, vals);
         if self.local.len() > LOCAL_NAMES {
             Rc::make_mut(&mut self.shared).extend(self.local.drain());
@@ -200,6 +208,13 @@ impl Names {
 
     fn is_empty(&self) -> bool {
         self.local.is_empty() && self.shared.is_empty()
+    }
+
+    /// Moves the names set since the last copy into the shared ones.
+    fn fold(&mut self) {
+        if !self.local.is_empty() {
+            Rc::make_mut(&mut self.shared).extend(self.local.drain());
+        }
     }
 
     /// Every name, each once.
@@ -448,6 +463,103 @@ const MKTEMP: &str = "/tmp/oxgraft-mktemp";
 /// expands may hold more than one value (review fix 422); more is a rail.
 const MAX_VARIANTS: usize = 64;
 
+/// What each extra reading of a command costs from the line's
+/// [`MAX_GENERATED`] besides its text, so the number of readings is bounded
+/// too (review fix 442).
+const READING_COST: usize = 128;
+
+/// The most mixes of the values in one word that are checked for a
+/// destructive verb when a command has more than [`MAX_VARIANTS`] (review
+/// fix 443); more is a rail.
+const MAX_WORD_MIXES: usize = 1024;
+
+/// Builtins that change the shell (directory, variables, parameters, code
+/// run later), beyond the [`SPECIAL_BUILTINS`]: a command of too many mixes
+/// that is one of them is a rail (review fix 443).
+const STATEFUL: &[&str] = &[
+    "cd",
+    "pushd",
+    "popd",
+    "local",
+    "declare",
+    "typeset",
+    "read",
+    "mapfile",
+    "readarray",
+    "getopts",
+    "let",
+    "builtin",
+    "command",
+    "alias",
+    "shopt",
+    "hash",
+    "enable",
+];
+
+/// Whether `part` is a command that never runs its words as a command or a
+/// path to destroy: its command word (after any reserved words), with no
+/// assignment before it, is a plain printer, pattern tool, viewer or file
+/// tool (`echo`, `grep`, `cat`, `cp` …; not `git`, `cd`, `read` or `:`). It
+/// is judged once, unexpanded (review fix 443).
+fn inert(part: &str) -> bool {
+    let Some(word) = part.split_ascii_whitespace().find(|w| !RESERVED.contains(w)) else { return false };
+    let name = program(word);
+    plain_word(word)
+        && (PRINTERS.contains(&name.as_str()) || NOT_RUNNERS.contains(&name.as_str()))
+        && !matches!(name.as_str(), "git" | "cd" | "read" | ":")
+}
+
+/// Whether `word` is written plainly: letters, digits and `._-/+[`, so no
+/// expansion, quote, glob or assignment changes it.
+fn plain_word(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/+[".contains(&b))
+}
+
+/// The words of `part` as written, split at whitespace outside quotes.
+fn raw_words(part: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut start = None;
+    for (i, c) in part.char_indices() {
+        if !(single || double || escaped) && c.is_whitespace() {
+            if let Some(s) = start.take() {
+                out.push(&part[s..i]);
+            }
+            continue;
+        }
+        start.get_or_insert(i);
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && !single {
+            escaped = true;
+        } else if c == '\'' && !double {
+            single = !single;
+        } else if c == '"' && !single {
+            double = !double;
+        }
+    }
+    if let Some(s) = start {
+        out.push(&part[s..]);
+    }
+    out
+}
+
+/// Whether `text` names a destructive verb, a program the rails judge
+/// (`find`, `chmod`, `git` …) or a signaller as a word.
+fn mentions_judged(text: &str) -> bool {
+    mentions_verb(text)
+        || signals::mentions_any_signaller(text)
+        || text
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`' | '$'))
+            .any(|w| RECALLED.contains(&program(w.trim_matches(['"', '\''])).as_str()))
+}
+
+/// What `text` assigned to a name counts as: known up to [`MAX_VALUE`],
+/// else see [`too_long`].
+fn value_of(text: String) -> Val<String> {
+    if text.len() <= MAX_VALUE { Val::Known(text) } else { too_long(&text) }
+}
+
 /// A value a variable or the positional parameters may hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Val<T> {
@@ -494,7 +606,7 @@ impl Vars {
     /// hold (see [`settings`]) may also hold whatever the line gives it
     /// anywhere, or what it held before (review fix 422).
     fn choices(&self, name: &str) -> Option<Vec<Val<String>>> {
-        let learned = self.names.get(name).cloned();
+        let learned = self.names.get(name).map(|v| v.as_ref().clone());
         if !self.volatile.contains(name) {
             return learned;
         }
@@ -548,7 +660,7 @@ impl Vars {
     /// fix 422), as after what `unset`, `read`, `x+=…` on an unknown `x`, a
     /// nameref, `source` or `eval` of unknown text touch (review fix 403).
     fn learn(&mut self, part: &str, args: &[Word], certain: bool) {
-        let val = |value: String| if value.len() <= MAX_VALUE { Val::Known(value) } else { too_long(&value) };
+        let val = |value: String| value_of(value);
         match shell_sets(part) {
             Some(Sets::Vars(vars)) => {
                 for (name, value) in vars {
@@ -635,6 +747,166 @@ impl Vars {
         }
     }
 
+    /// Learns what the simple command `part` sets when it is only plain
+    /// assignments (`a=$x b="$y/z"`): each name may hold each value its own
+    /// word reads with, found in time linear in those values rather than by
+    /// walking every mix of the part (review fix 442). More mixes in one word
+    /// than can be read make that name too long to follow. `None` when the
+    /// part isn't only assignments, or a reading doesn't read back as one.
+    fn assign_only(&mut self, part: &str, certain: bool, cx: &mut Cx<'_>) -> Option<Result<(), &'static str>> {
+        if !part.contains('$') {
+            return None;
+        }
+        let words = assignment_words(part)?;
+        let raw = raw_words(part);
+        if raw.len() != words.len() || words.iter().any(|w| !matches!(assignment_name(w), Some((_, false)))) {
+            return None;
+        }
+        let mut learned: Vec<(String, Values)> = Vec::new();
+        for word in raw {
+            let (name, value) = word.split_once('=').filter(|(n, _)| is_name(n))?;
+            // `b=$a`, `b="${a}"`: `b` holds what `a` holds, shared.
+            if let Some(vals) = self.copied(value) {
+                learned.push((name.to_string(), vals));
+                continue;
+            }
+            let vals = match self.expand(word, *cx, MAX_VARIANTS) {
+                Ok(readings) => {
+                    let mut vals = Vec::new();
+                    for reading in readings {
+                        let words = assignment_words(&reading)?;
+                        let [one] = words.as_slice() else { return None };
+                        let value = one.strip_prefix(name)?.strip_prefix('=')?;
+                        vals = union(vals, &[value_of(value.to_string())]);
+                    }
+                    vals
+                }
+                Err(Fail::Mixes) => vec![Val::TooLong],
+                Err(Fail::Spent) => return Some(Err(TOO_LARGE)),
+            };
+            learned.push((name.to_string(), Rc::new(vals)));
+        }
+        for (name, vals) in learned {
+            if certain {
+                self.names.insert_shared(name, vals);
+                continue;
+            }
+            let vals = union(self.choices(&name).unwrap_or_else(|| vec![Val::Unknown]), &vals);
+            // A new list of values counts against the line's budget.
+            let size: usize = vals.iter().map(|v| if let Val::Known(v) = v { v.len() } else { 0 }).sum();
+            if !cx.spend(size) {
+                return Some(Err(TOO_LARGE));
+            }
+            self.names.insert(name, vals);
+        }
+        for name in default_assignments(part) {
+            self.set(name, Val::Unknown, certain);
+        }
+        cx.cdpath = cx.cdpath || ["CDPATH", "cdable_vars", "BASH_ENV"].iter().any(|n| part.contains(n));
+        Some(Ok(()))
+    }
+
+    /// The values of the name `value` (an assignment's value as written)
+    /// expands when it is only that (`$a`, `"${a}"`) and the line set that
+    /// name where it holds: shared, not copied (review fix 442).
+    fn copied(&self, value: &str) -> Option<Values> {
+        let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+        let (name, len) = reference(value.strip_prefix('$')?)?;
+        (len + 1 == value.len() && is_name(name) && !self.volatile.contains(name))
+            .then(|| self.names.get(name).cloned())
+            .flatten()
+    }
+
+    /// How long the expansions of `part` may be at most, in all: what an
+    /// [`inert`] command, judged unexpanded, charges the line's budget
+    /// (review fix 443).
+    fn widest(&self, part: &str) -> usize {
+        if !part.contains('$') {
+            return 0;
+        }
+        let table = self.table(part);
+        let len = |v: &Val<String>| match v {
+            Val::Known(v) => v.len(),
+            Val::Unknown => 0,
+            Val::TooLong => MAX_VALUE,
+        };
+        let mut total = 0usize;
+        Self::scan(part, |name, _, _| {
+            let widest = match name.parse::<usize>() {
+                _ if matches!(name, "@" | "*") => table
+                    .args
+                    .iter()
+                    .map(|v| match v {
+                        Val::Known(list) => list.iter().map(|a| a.len() + 3).sum(),
+                        Val::Unknown => 0,
+                        Val::TooLong => MAX_VALUE,
+                    })
+                    .max(),
+                Ok(0) => table.zero.iter().map(len).max(),
+                Ok(n) => table
+                    .args
+                    .iter()
+                    .map(|v| match v {
+                        Val::Known(list) => list.get(n - 1).map_or(0, String::len),
+                        Val::Unknown => 0,
+                        Val::TooLong => MAX_VALUE,
+                    })
+                    .max(),
+                Err(_) => table.names.get(name).and_then(|vals| vals.iter().map(len).max()),
+            };
+            total = total.saturating_add(widest.unwrap_or(0));
+        });
+        total
+    }
+
+    /// The one reading of `part` to judge when it has more mixes than
+    /// [`MAX_VARIANTS`] (review fix 443): its values all at their first,
+    /// when its command word is a plain program that isn't a destructive
+    /// verb, a signaller, a shell, a wrapper or a builtin that changes the
+    /// shell, and no mix of the values in any one of its words (at most
+    /// [`MAX_WORD_MIXES`]) names a destructive verb or a signaller. `None`
+    /// (a rail) otherwise.
+    fn harmless_reading(&self, part: &str, cx: Cx<'_>) -> Option<String> {
+        let words = raw_words(part);
+        let at = words.iter().position(|w| !RESERVED.contains(w))?;
+        let name = program(words[at]);
+        let stateful = SPECIAL_BUILTINS.contains(&name.as_str()) || STATEFUL.contains(&name.as_str());
+        let runs = SHELLS.contains(&name.as_str()) || matches!(name.as_str(), "xargs" | "parallel" | "at" | "batch");
+        if !plain_word(words[at]) || stateful || runs || mentions_judged(&name) {
+            return None;
+        }
+        let table = self.table(part);
+        let reading = Self::expand_one(part, cx, &[], &table)?;
+        // The command without the reserved words before it.
+        let command = raw_words(&reading).get(at..).map(|w| w.join(" "))?;
+        let args = command_args(&command)?;
+        if !matches!(unwrap(&command), Unwrapped::Plain) || reads_code(&args, &Unwrapped::Plain) {
+            return None;
+        }
+        if mentions_judged(&reading) {
+            return None;
+        }
+        for word in &words {
+            let forks = table.forks(word);
+            let total =
+                forks.iter().try_fold(1usize, |acc, (_, n)| acc.checked_mul(*n).filter(|t| *t <= MAX_WORD_MIXES))?;
+            for mut combo in 0..total {
+                let pick: Vec<(&str, usize)> = forks
+                    .iter()
+                    .map(|(k, n)| {
+                        let at = combo % n;
+                        combo /= n;
+                        (*k, at)
+                    })
+                    .collect();
+                if mentions_judged(&Self::expand_one(word, cx, &pick, &table)?) {
+                    return None;
+                }
+            }
+        }
+        Some(reading)
+    }
+
     /// Joins what another reading of the same command learned (see
     /// [`walk`]): each name may hold what either gave it.
     fn merge(&mut self, other: &Vars) {
@@ -654,49 +926,48 @@ impl Vars {
         self.finds = self.finds || other.finds;
     }
 
-    /// `value` written so the shell reads it back as the expansion gives it:
-    /// inside double quotes, or unquoted (split on `IFS`, globs kept).
-    fn render(&self, value: &str, double: bool) -> String {
-        let ifs = self.get("IFS").filter(|_| !double);
-        let mut out = String::with_capacity(value.len());
-        for c in value.chars() {
-            if ifs.as_ref().is_some_and(|ifs| ifs.contains(c)) {
-                out.push(' ');
-                continue;
-            }
-            let special = if double { "\"`\\".contains(c) } else { "'\"`\\;&|<>()".contains(c) };
-            if special {
-                out.push('\\');
-            }
-            out.push(c);
-        }
-        out
-    }
-
     /// The choice key of the parameter `name`: `@` for the positional ones.
     fn key(name: &str) -> &str {
         if matches!(name, "@" | "*") || name.parse::<usize>().is_ok_and(|n| n > 0) { "@" } else { name }
     }
 
-    /// How many values the parameter `name` may be read with.
-    fn count(&self, name: &str) -> usize {
-        match Self::key(name) {
-            "@" => self.arg_choices().len(),
-            "0" => self.zero.len().max(1),
-            n => self.choices(n).map_or(1, |v| v.len()),
+    /// The values each parameter `part` expands may be read with, looked up
+    /// once per command rather than once per reading (review fix 442).
+    fn table(&self, part: &str) -> Table {
+        let mut names = HashMap::new();
+        let mut zero = Vec::new();
+        let mut args = None;
+        for name in Self::references(part) {
+            match Self::key(name) {
+                "@" => {
+                    if args.is_none() {
+                        args = Some(self.arg_choices());
+                    }
+                }
+                "0" => zero.clone_from(&self.zero),
+                n => {
+                    if !names.contains_key(n)
+                        && let Some(vals) = self.choices(n)
+                    {
+                        names.insert(n.to_string(), vals);
+                    }
+                }
+            }
         }
+        Table { names, args: args.unwrap_or_else(|| vec![Val::Unknown]), zero, ifs: self.get("IFS") }
     }
 
     /// What the expansion of `name` (`x`, `0`, `1`, `@`, `*`) is replaced by
-    /// when it is read with the value `pick` chose for it: `Ok(None)` when
-    /// that is only known when it runs, `Err` when it is too long to read.
-    fn expansion(&self, name: &str, double: bool, pick: &Pick<'_>) -> Result<Option<String>, ()> {
+    /// when it is read with the value `pick` chose for it from `table`:
+    /// `Ok(None)` when that is only known when it runs, `Err` when it is too
+    /// long to read.
+    fn expansion(name: &str, double: bool, pick: &Pick<'_>, table: &Table) -> Result<Option<String>, ()> {
         let at = pick.iter().find(|(k, _)| *k == Self::key(name)).map_or(0, |(_, i)| *i);
-        let args = || self.arg_choices().get(at).cloned().unwrap_or(Val::Unknown);
+        let args = || table.args.get(at).cloned().unwrap_or(Val::Unknown);
         let value: Val<String> = if matches!(name, "@" | "*") {
             match args() {
                 Val::Known(list) => {
-                    let words: Vec<String> = list.iter().map(|a| self.render(a, double)).collect();
+                    let words: Vec<String> = list.iter().map(|a| table.render(a, double)).collect();
                     // `"$@"` is a word per argument; `"$*"` one word.
                     return Ok(Some(words.join(if double && name == "@" { "\" \"" } else { " " })));
                 }
@@ -705,17 +976,17 @@ impl Vars {
             }
         } else {
             match name.parse::<usize>() {
-                Ok(0) => self.zero.get(at).cloned().unwrap_or(Val::Unknown),
+                Ok(0) => table.zero.get(at).cloned().unwrap_or(Val::Unknown),
                 Ok(n) => match args() {
                     Val::Known(list) => Val::Known(list.get(n - 1).cloned().unwrap_or_default()),
                     Val::Unknown => Val::Unknown,
                     Val::TooLong => Val::TooLong,
                 },
-                Err(_) => self.choices(name).and_then(|v| v.get(at).cloned()).unwrap_or(Val::Unknown),
+                Err(_) => table.names.get(name).and_then(|v| v.get(at).cloned()).unwrap_or(Val::Unknown),
             }
         };
         match value {
-            Val::Known(v) => Ok(Some(self.render(&v, double))),
+            Val::Known(v) => Ok(Some(table.render(&v, double))),
             Val::Unknown => Ok(None),
             Val::TooLong => Err(()),
         }
@@ -765,25 +1036,21 @@ impl Vars {
 
     /// The ways `part` reads with each known expansion (`$x`, `${x}`, `$1`,
     /// `"$@"`) not in single quotes replaced by its value: one per mix of
-    /// the values its variables may hold (review fix 422), or `None` when
-    /// that spends the line's budget, there are more than [`MAX_VARIANTS`],
-    /// or a value is too long to read (review fix 401).
-    fn expand(&self, part: &str, cx: Cx<'_>) -> Option<Vec<String>> {
+    /// the values its variables may hold (review fix 422), at most `cap`;
+    /// `Err` when there are more, that spends the line's budget, or a value
+    /// is too long to read (review fix 401).
+    fn expand(&self, part: &str, cx: Cx<'_>, cap: usize) -> Result<Vec<String>, Fail> {
         let none_set =
             self.names.is_empty() && self.zero.is_empty() && self.args.is_empty() && self.volatile.is_empty();
         if !part.contains('$') || none_set {
-            return Some(vec![part.to_string()]);
+            return Ok(vec![part.to_string()]);
         }
-        // The keys read with more than one value, and how many each has.
-        let mut forks: Vec<(&str, usize)> = Vec::new();
-        for name in Self::references(part) {
-            let key = Self::key(name);
-            let n = self.count(name);
-            if n > 1 && !forks.iter().any(|(k, _)| *k == key) {
-                forks.push((key, n));
-            }
-        }
-        let total = forks.iter().try_fold(1usize, |acc, (_, n)| acc.checked_mul(*n).filter(|t| *t <= MAX_VARIANTS))?;
+        let table = self.table(part);
+        let forks = table.forks(part);
+        let total = forks
+            .iter()
+            .try_fold(1usize, |acc, (_, n)| acc.checked_mul(*n).filter(|t| *t <= cap))
+            .ok_or(Fail::Mixes)?;
         let mut out: Vec<String> = Vec::new();
         for mut combo in 0..total {
             let pick: Vec<(&str, usize)> = forks
@@ -794,48 +1061,104 @@ impl Vars {
                     (*k, at)
                 })
                 .collect();
-            let text = self.expand_one(part, cx, &pick)?;
+            let text = Self::expand_one(part, cx, &pick, &table).ok_or(Fail::Spent)?;
             if total > 1 && !cx.spend(text.len()) {
-                return None;
+                return Err(Fail::Spent);
             }
             if !out.contains(&text) {
                 out.push(text);
             }
         }
-        Some(out)
+        Ok(out)
     }
 
-    /// `part` read with the values `pick` chose (see [`Vars::expand`]).
-    fn expand_one(&self, part: &str, cx: Cx<'_>, pick: &Pick<'_>) -> Option<String> {
+    /// `part` read with the values `pick` chose from `table` (see
+    /// [`Vars::expand`]).
+    fn expand_one(part: &str, cx: Cx<'_>, pick: &Pick<'_>, table: &Table) -> Option<String> {
         let mut out = String::with_capacity(part.len());
         let mut copied = 0;
-        let mut failed = false;
         let mut refs = Vec::new();
         Self::scan(part, |name, at, double| refs.push((name, at, double)));
         for (name, at, double) in refs {
             let len = 1 + reference(&part[at + 1..]).map_or(0, |(_, n)| n);
-            match self.expansion(name, double, pick) {
+            match Self::expansion(name, double, pick, table) {
                 Ok(Some(text)) => {
                     if !cx.spend(text.len()) {
-                        failed = true;
-                        break;
+                        return None;
                     }
                     out.push_str(&part[copied..at]);
                     out.push_str(&text);
                     copied = at + len;
                 }
                 Ok(None) => {}
-                Err(()) => {
-                    failed = true;
-                    break;
-                }
+                Err(()) => return None,
             }
-        }
-        if failed {
-            return None;
         }
         out.push_str(&part[copied..]);
         Some(out)
+    }
+}
+
+/// Why [`Vars::expand`] gave up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fail {
+    /// More mixes than its cap.
+    Mixes,
+    /// The line's budget is spent, or a value is too long to read.
+    Spent,
+}
+
+/// The values the parameters of one command may be read with (see
+/// [`Vars::table`]).
+struct Table {
+    names: HashMap<String, Vec<Val<String>>>,
+    args: Vec<Val<Vec<String>>>,
+    zero: Vec<Val<String>>,
+    /// `IFS`, when the line set it to one known value.
+    ifs: Option<String>,
+}
+
+impl Table {
+    /// How many values the parameter with choice key `key` may be read with.
+    fn count(&self, key: &str) -> usize {
+        match key {
+            "@" => self.args.len(),
+            "0" => self.zero.len().max(1),
+            n => self.names.get(n).map_or(1, Vec::len),
+        }
+    }
+
+    /// The choice keys `text` reads with more than one value, and how many
+    /// each has.
+    fn forks<'t>(&self, text: &'t str) -> Vec<(&'t str, usize)> {
+        let mut forks: Vec<(&str, usize)> = Vec::new();
+        for name in Vars::references(text) {
+            let key = Vars::key(name);
+            let n = self.count(key);
+            if n > 1 && !forks.iter().any(|(k, _)| *k == key) {
+                forks.push((key, n));
+            }
+        }
+        forks
+    }
+
+    /// `value` written so the shell reads it back as the expansion gives it:
+    /// inside double quotes, or unquoted (split on `IFS`, globs kept).
+    fn render(&self, value: &str, double: bool) -> String {
+        let ifs = self.ifs.as_ref().filter(|_| !double);
+        let mut out = String::with_capacity(value.len());
+        for c in value.chars() {
+            if ifs.is_some_and(|ifs| ifs.contains(c)) {
+                out.push(' ');
+                continue;
+            }
+            let special = if double { "\"`\\".contains(c) } else { "'\"`\\;&|<>()".contains(c) };
+            if special {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
     }
 }
 
@@ -1060,15 +1383,54 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         // fix 387); one that may hold more than one value is read with each
         // (review fix 422: `true && F=~/.bashrc; rm $F`), and what the
         // readings leave is joined.
-        let Some(readings) = vars.expand(part, *cx) else { return Some(TOO_LARGE) };
+        //
+        // A command that never runs its words (`echo`, `cp`, `grep` …) is
+        // judged once, unexpanded: no value of its variables makes it
+        // destroy or signal anything (review fix 443).
+        if inert(part) {
+            // What it would print still counts against the line's budget.
+            if !cx.spend(vars.widest(part)) {
+                return Some(TOO_LARGE);
+            }
+            if let Some(why) = step(part, piped, &inner, certain, cx, vars, depth) {
+                return Some(why);
+            }
+            continue;
+        }
+        // Only assignments: each name may hold each value its own word reads
+        // with, found without walking every reading (review fix 442).
+        match vars.assign_only(part, certain, cx) {
+            Some(Ok(())) => continue,
+            Some(Err(why)) => return Some(why),
+            None => {}
+        }
+        let readings = match vars.expand(part, *cx, MAX_VARIANTS) {
+            Ok(readings) => readings,
+            Err(Fail::Spent) => return Some(TOO_LARGE),
+            // More mixes than can be read: a rail when the command may
+            // destroy, signal or change the shell, else read once (review
+            // fix 443: four names of three values each made `echo` a rail).
+            Err(Fail::Mixes) => match vars.harmless_reading(part, *cx) {
+                Some(reading) => vec![reading],
+                None => return Some(TOO_LARGE),
+            },
+        };
         if let [part] = readings.as_slice() {
             if let Some(why) = step(part, piped, &inner, certain, cx, vars, depth) {
                 return Some(why);
             }
             continue;
         }
+        // Each reading starts from a copy: fold the names set since the last
+        // copy first, so the copies don't each fold (and copy) them again,
+        // and charge each reading a fixed cost (review fix 442: 63 values
+        // read by many assignments took seconds).
+        vars.names.fold();
         let (base_cx, base_vars) = (*cx, vars.clone());
         for (n, part) in readings.iter().enumerate() {
+            if !cx.spend(READING_COST) {
+                return Some(TOO_LARGE);
+            }
             let (mut c, mut v) = (base_cx, base_vars.clone());
             if let Some(why) = step(part, piped, &inner, certain, &mut c, &mut v, depth) {
                 return Some(why);
@@ -1151,7 +1513,7 @@ fn step(
     if reads_code(&args, &unwrapped) {
         let mut feeds = here_strings(part).into_iter().map(Some).collect::<Vec<_>>();
         if let Some(prev) = piped {
-            let Some(prevs) = vars.expand(prev.trim(), *cx) else { return Some(TOO_LARGE) };
+            let Ok(prevs) = vars.expand(prev.trim(), *cx, MAX_VARIANTS) else { return Some(TOO_LARGE) };
             feeds.extend(prevs.iter().map(|prev| printed(prev)));
         }
         if part.contains(SUBST_MARK) {
@@ -3505,12 +3867,16 @@ mod tests {
             "set -- a b; shift; rm \"$1\"",
             "for f in *.txt; do a=$f; b=$f; c=$f; d=$f; e=$f; echo \"$a $b $c $d $e\"; done",
         ]);
-        // More mixes than can be read fails closed, quickly.
+        // More mixes than can be read fails closed, quickly, for a command
+        // that destroys; one that only prints is no rail (review fix 443).
         let names = ["a", "b", "c", "d", "e", "g", "h"];
         let sets: String = names.iter().map(|n| format!("true && {n}=x; ")).collect();
         let reads: String = names.iter().map(|n| format!("${n} ")).collect();
-        let (why, took) = timed(&format!("{sets}echo {reads}"));
+        let (why, took) = timed(&format!("{sets}rm -r {reads}"));
         assert_eq!(why, Some(TOO_LARGE));
+        assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+        let (why, took) = timed(&format!("{sets}echo {reads}"));
+        assert_eq!(why, None);
         assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
     }
 
@@ -3612,5 +3978,70 @@ mod tests {
             "x=sub; x=/ export y=1; rm -r \"$x/etc\"",
         ]);
         assert_not_rails(&["x=sub; x=~ echo hi; rm -r \"$x\"", "x=sub; x=build :; rm -r \"$x\""]);
+    }
+
+    // Review fix 442, SPEC-0006 AC212: a name that may hold 63 values,
+    // read by many assignments or commands on a line of 8 KB or more, is
+    // judged well under 200 ms in a debug build (it took up to 14 s).
+    #[test]
+    fn many_reads_of_a_name_of_many_values_are_judged_quickly() {
+        let values: String = (1..63).map(|i| format!("true && a=v{i}; ")).collect();
+        let lines = [
+            (
+                format!("a=v0; {values}{}rm -f \"$n5\"", (0..900).map(|i| format!("n{i}=$a; ")).collect::<String>()),
+                true,
+            ),
+            (format!("a=v0; {values}{}echo done", (0..900).map(|_| "echo $a; ").collect::<String>()), true),
+            (
+                format!("a=v0; {values}{}echo done", (0..600).map(|i| format!("n{i}=\"$a/x\"; ")).collect::<String>()),
+                false,
+            ),
+            (
+                format!("a=v0; {values}{}echo done", (0..480).map(|i| format!("export n{i}=$a; ")).collect::<String>()),
+                false,
+            ),
+            (format!("a=v0; {values}{}echo done", (0..900).map(|_| "rm -f $a; ").collect::<String>()), false),
+        ];
+        for (cmd, safe) in &lines {
+            assert!(cmd.len() >= 8 * 1024, "{} bytes", cmd.len());
+            let (why, took) = timed(cmd);
+            if *safe {
+                assert_eq!(why, None, "{}…", &cmd[cmd.len() - 40..]);
+            } else {
+                // A line past the budget fails closed.
+                assert!(why.is_none() || why == Some(TOO_LARGE), "{why:?}");
+            }
+            assert!(took < std::time::Duration::from_millis(200), "{}… took {took:?}", &cmd[cmd.len() - 40..]);
+        }
+        // Assignments copy what they read, whatever their number.
+        assert_rails(&["true && a=~; b=$a; c=\"$b\"; d=${c}; rm \"$d/.bashrc\""]);
+        assert_not_rails(&["a=build; true && a=out; b=$a; c=\"$b\"; rm -r \"$c/x\""]);
+    }
+
+    // Review fix 443, SPEC-0006 AC213: past 64 mixes a command that only
+    // prints, copies or reads is judged once; one that may destroy, signal,
+    // run code or change the shell is a rail, and so is a word of an
+    // unknown program whose values join into a destructive verb.
+    #[test]
+    fn many_mixes_rail_only_commands_that_may_destroy() {
+        assert_not_rails(&[
+            "if [ -n \"$CI\" ]; then MODE=release; TARGET=x86_64; OUT=dist; V=1; else MODE=debug; TARGET=aarch64; \
+             OUT=build; V=0; fi; cargo build --profile \"$MODE\" --target \"$TARGET\" && cp \
+             \"target/$TARGET/$MODE/app\" \"$OUT/app-$V\"",
+            "case \"$1\" in a) X=1 Y=2 Z=3 W=4;; b) X=5 Y=6 Z=7 W=8;; esac; echo $X$Y$Z$W",
+            "case \"$1\" in a) X=1 Y=2 Z=3 W=4;; b) X=5 Y=6 Z=7 W=8;; esac; cargo build --features $X$Y$Z$W",
+            "case \"$1\" in a) X=1 Y=2 Z=3 W=4;; b) X=5 Y=6 Z=7 W=8;; esac; if true; then echo $X $Y $Z $W; fi",
+        ]);
+        let arms = "case \"$1\" in a) A=r B=m C=x D=y;; b) A=1 B=2 C=3 D=4;; esac; ";
+        for cmd in [
+            "rm -f $A$B$C$D",
+            "foo $A$B -r ~ $C$D",
+            "xargs $A $B $C $D",
+            "cd $A$B$C$D && rm x",
+            "sh -c \"$A $B $C $D\"",
+            "kill $A $B $C $D",
+        ] {
+            assert_eq!(in_ws(&format!("{arms}{cmd}")), Some(TOO_LARGE), "{cmd}");
+        }
     }
 }

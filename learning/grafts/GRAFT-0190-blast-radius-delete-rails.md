@@ -462,3 +462,22 @@ POSIX special builtin they persist (`x=sub; x=~ :; rm -r $x`,
 `shift`, `readonly`, `.`, `exec`, `source`, `trap`, `unset`, `return`,
 `break`, `continue`, `times` and `exit` they now count as uncertain sets
 (SPEC-0006 AC211). Test: `assignments_before_special_builtins_persist`.
+
+## Review fix (iterations 442 and 443)
+
+The value sets of 422 made lines slow and noisy. A name of 63 values read
+by many assignments (`aa=$a; ab=$a; …`) walked 63 readings per part, each
+copying and merging the names: 5.6 KB took 9 s (442). And a command whose
+variables had more than 64 mixes was a rail even for `echo` (four names
+set in branches, 81 mixes), 443. The reviewer judged that more modelling
+precision keeps creating problems, so both are fixed by coarser rules:
+assignment-only parts give each name the values its own word reads with
+(shared, not copied, for `b=$a`), values are looked up once per command,
+and every extra reading costs a fixed share of the budget; a command that
+never runs its words (`echo`, `cp`, `grep` …) is judged once, unexpanded;
+past the cap any other command is read once if it is a plain program and
+no mix of one word's values names a destructive verb or a signaller, else
+it is a rail (SPEC-0006 AC212, AC213). Tests:
+`many_reads_of_a_name_of_many_values_are_judged_quickly`,
+`many_mixes_rail_only_commands_that_may_destroy`; the 422 test that an
+`echo` of 128 mixes is a rail now checks `rm -r` (and that `echo` is not).
