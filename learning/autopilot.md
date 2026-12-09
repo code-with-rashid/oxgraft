@@ -191,6 +191,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Independent regression review of 700–711 (hook pinning, writer hooks, internal-tool guard, config-include lookup): report review-regress4: 2 serious (hook-script pin misses `$OXGRAFT_WORKSPACE`, `sh -e`, `timeout` and other forms; check-then-exec race), 3 correctness (non-UTF-8 include paths, `..` over a missing component, `diff.context=0` breaks worktree patches), 5 minor
 - [x] (726–731) Fix review-regress4 hook/worktree/memory findings (1, 2, 5, 6, 9, 10)
 - [x] (734–738) Fix review-regress4 sandbox config-include findings (3, 4, 7, 8), after 720–725 lands (same file)
+- [ ] Independent regression review of 714–738 (bash_output UTF-8, overflow wording, type-ahead approvals, credential hiding, leftover processes, hook_scan, hidden-character rule, include lookup cache): report review-regress5
 - [ ] Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
 - [x] (712–713) Triage upstream releases: oh-my-pi v19.4.10, codewhale v0.10.5 (watcher --git 2026-12-09 20:20)
 - [x] (714–716) Small fixes and GRAFT-0213 from that triage: `bash_output` splits a multibyte character between polls; gateway `400 … read body failed` not seen as a context overflow (GRAFT-0131); type-ahead text answers an approval prompt (GRAFT-0213, trial)
