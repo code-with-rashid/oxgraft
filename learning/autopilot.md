@@ -167,7 +167,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Fourth correctness review (report review-core4: 7 correctness — Ctrl-C ignored by retries and compaction, harness refusals feed the error breaker, parallel reads reset no checklist answer, subagent tokens escape the session budget, Ctrl-C with open todos, stale locks after PID reuse —, 2 minor)
 - [ ] Fix review-core4 findings (589–594)
 - [x] Capability-gap research: proposed GRAFT-0206 (edit already-applied hint, opencode), 0207 (typographic punctuation edit match, codex), 0208 (restore only agent-changed paths, opencode), 0209 (compaction file lists, pi)
-- [ ] Implement GRAFT-0206, 0207, 0209 as trial strategies; 0208 behind an opt-in flag (implement-graft skill) (595+)
+- [x] Implement GRAFT-0206, 0207, 0209 as trial strategies; 0208 behind an opt-in flag (595–598)
 - [x] Docs accuracy pass: docs/ and README claims checked against current behaviour after iterations 535–587; fix the docs
 - [x] Triage upstream releases: opencode v2.5.0, deepagents-code 0.2.19; grafts started:
   - [x] (490) GRAFT-0202 forks keep the pinned prompt and instruction snapshot (confirmed cache miss in `Session::fork`)
@@ -474,3 +474,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 21:00: every git command in the user's repository bounded (5 min) and refused up front for a pipe `.gitattributes`/`.gitignore` up to the repo top (588).
 - 2026-12-09 21:40: capability-gap research: 4 new grafts proposed (0206–0209), all adapt-licensed donors, none needs a seam change.
 - 2026-12-09 22:00: fourth review (agent loop): 9 confirmed bugs, none serious; cancellation and budget accounting gaps. Fixing.
+- 2026-12-09 22:40: GRAFT-0206–0209 implemented as trials (595–598): already-applied edit hint, typographic punctuation matching tier (new eval task), compaction file lists (opt-in), `restore --only-agent`. NOTICE updated for codex and pi.

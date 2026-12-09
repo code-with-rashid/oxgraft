@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–588 (412–413, 424–429, 450–459 and 484–485 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–588 and 595–598 (412–413, 424–429, 450–459 and 484–485 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -60,6 +60,12 @@ skipped files and bash names the signal that killed a command (0196).
 `summary-fallback` (0159), `hashline` (0172), `lean-context` (0111/0155), `minimal` (0199: profile `tools` allowlist and `system_prompt` override; tests Freehand's minimal-scaffolding claim). Interactive additions:
 `[e]dit` a command at the approval prompt (0161), `oxgraft approvals suggest`
 (0164).
+New trials (595–598, opt-in except as noted): GRAFT-0206 already-applied
+hint on failed edits and GRAFT-0207 typographic punctuation as the last edit
+matching tier (both always on in the edit tool and edit formats: they only
+change failure messages or apply a unique match that failed before);
+GRAFT-0209 `compaction_file_lists`; GRAFT-0208 `restore --only-agent`.
+Need an eval before any default change.
 Proposed and waiting for the maintainer: ADR 0017 (model-directed context
 pruning, GRAFT-0198; request-view stubs, stored history untouched), ADR 0018,
 ADR 0019 (reasoning-token count, GRAFT-0201; optional `Usage.reasoning_tokens`),

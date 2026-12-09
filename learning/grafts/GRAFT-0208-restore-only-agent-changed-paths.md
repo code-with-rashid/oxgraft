@@ -7,7 +7,7 @@ seam: session
 donor: opencode
 donor_version: "v2.5.0"
 license: MIT
-origin: adapted
+origin: clean-room
 strategy: ""
 opened: 2026-12-09
 decided: ""
