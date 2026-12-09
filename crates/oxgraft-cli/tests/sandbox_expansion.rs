@@ -129,7 +129,9 @@ fn headless_runs_decline_and_report_the_expansion() {
 // Review fix S1 (iteration 313, SPEC-0006 AC140), under the real sandbox: a
 // refused path in a directory that holds another repository, or in a
 // `.github` directory, is never offered: the policy refuses it before anyone
-// is asked, and the hook and workflow stay unwritten.
+// is asked, and the other repository and workflow stay unwritten. (The
+// payload isn't a hook: since review fix C3, iteration 529, SPEC-0006 AC271,
+// writing `.git/hooks` is a rail the approval refuses before the sandbox.)
 #[test]
 fn a_directory_holding_another_repository_is_never_offered() {
     let Some(s) = Setup::new("nested") else { return };
@@ -137,7 +139,7 @@ fn a_directory_holding_another_repository_is_never_offered() {
     std::fs::create_dir_all(other.join(".git/hooks")).unwrap();
     std::fs::create_dir_all(other.join(".github/workflows")).unwrap();
     s.config("sandbox_expansion = true\n");
-    let hook = other.join(".git/hooks/pre-commit");
+    let hook = other.join(".git/description");
     let workflow = other.join(".github/workflows/evil.yml");
     let model = s.script(json!([
         {"tool_calls": [{"name": "bash", "input": {"command": format!(
