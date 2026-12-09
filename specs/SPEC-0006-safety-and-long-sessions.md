@@ -812,7 +812,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   are not rails; `cd sub && rm -r ../..`, `cd sub && rm -r ..`,
   `cd sub && rm -r ../*` and `cd /tmp/x && rm -r ../y` still are. A path
   that resolves to the workspace or an ancestor inside it (`..` after
-  `cd sub`) is the whole workspace for recursive commands.
+  `cd sub`) is the whole workspace for recursive commands. `popd` goes back
+  to the root as far as this knows (`pushd sub && popd && rm -r ../x` is a
+  rail).
 - **AC178** (review fix 396, amends AC169) The words after a `sh -c` (or
   `bash -c` …) script are its `$0`, `$1`…, in place of any set on the line
   outside it: `sh -c 'shred -u "$0"' ~/.bashrc`, `bash -c 'rm "$1"' _

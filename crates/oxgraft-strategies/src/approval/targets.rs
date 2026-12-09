@@ -824,6 +824,11 @@ fn cd_effect(args: &[Word], cx: Cx<'_>) -> Option<Option<usize>> {
         .count();
     let args = &args[skip..];
     let (name, _) = args.first()?;
+    // `popd` goes back to a directory this doesn't track: the root at best,
+    // so a `..` after it is outside (`pushd sub; popd; rm -r ../x`).
+    if matches!(program(name).as_str(), "popd" | "pop-location" | "popl") {
+        return Some(Some(0));
+    }
     if !matches!(program(name).as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl") {
         return None;
     }
@@ -2157,6 +2162,8 @@ mod tests {
             "cd /home/me/ws/sub && rm -r ../..",
             "cd /tmp/x && rm -r ../y",
             "rm -r a/../*",
+            "pushd sub && popd && rm -r ../x",
+            "cd a/b && popd; rm -r ../x",
         ]);
     }
 

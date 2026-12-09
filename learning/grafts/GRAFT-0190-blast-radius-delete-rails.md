@@ -313,7 +313,9 @@ there; a `cd` out, to an unknown place or with `CDPATH` still makes every
 relative path outside. No existing rail test changed. Caveat: like `cd`
 itself this is lexical, so a symlinked subdirectory (`cd link && rm -r
 ../x`) is judged by its name, not where it points (SPEC-0006 AC177). Test:
-`cds_inside_the_workspace_are_followed_lexically`.
+`cds_inside_the_workspace_are_followed_lexically`. Follow-up: a `popd` after
+a tracked `cd` went back to an untracked place, so `pushd sub && popd && rm
+-r ../x` read as inside; `popd` now resets to the root.
 
 ## Review fix (iteration 396)
 
