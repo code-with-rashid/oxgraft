@@ -227,19 +227,31 @@ The same goes for the other places git takes hooks and config from inside the
 workspace: the directory `core.hooksPath` names (husky's `.husky/_`, with
 `.husky` itself, or a `.githooks`) and every nested repository (a vendored
 checkout's or a submodule's `.git`, the git directory a `.git` file names, a
-bare repository) are read-only too. To find nested repositories Oxgraft walks
-the workspace before each sandboxed command; a workspace with more than
-200,000 files and directories, a directory it can't read, or a nested `.git`
-that is a symlink refuses the sandbox. What it can't cover: a repository the
-command creates (`git init`, or a `.git` it puts where none was), a
-`core.hooksPath` set from outside the workspace later, hook managers driven by
-ordinary workspace files (`.pre-commit-config.yaml` local hooks,
-`lefthook.yml`), and nested repositories below extra writable paths (only
-their top-level names are protected).
+bare repository) are read-only too, and the directories leading to them
+(a nested work tree included) can't be renamed, so a repository can't be
+moved aside and replaced by a writable copy. To find nested repositories
+Oxgraft walks the whole workspace before each sandboxed command, gitignored
+directories too (a command could write `.gitignore`); directories that haven't
+changed since the last walk cost one `lstat` each, so a 250,000-file
+`node_modules` adds about 20 ms per command after the first. A walk that takes
+over 20 s, a directory it can't read that the command could enter, or a
+nested `.git` that is a symlink refuses the sandbox; a directory you own but
+can't read or enter (`chmod 000`) is kept read-only whole. What it can't
+cover: a repository the command creates (`git init`, or a `.git` it puts
+where none was), a `core.hooksPath` set from outside the workspace later,
+config files a repository's config includes (`[include] path = …`) that sit
+in the workspace, hook managers driven by ordinary workspace files
+(`.pre-commit-config.yaml` local hooks, `lefthook.yml`), and nested
+repositories below extra writable paths (only their top-level names are
+protected).
 
 On Linux the sandbox drops every capability (`--cap-drop ALL`), so even when
 Oxgraft runs as root (containers, `sudo`) a command can't remount `/`
-read-write, and runs in a session of its own (`--new-session`), so it has no
+read-write. As root it keeps only `CAP_CHOWN`, `CAP_DAC_OVERRIDE` and
+`CAP_FOWNER`, so it can still write a checkout another user owns (`docker run
+-v $PWD:/src`) and `cp -a` or `tar x` keep owners; read-only paths stay
+read-only whatever the capabilities, and `oxgraft doctor` checks that no other
+capability is left. The command also runs in a session of its own (`--new-session`), so it has no
 controlling terminal: it can't type into your terminal (TIOCSTI) or write
 escape sequences to it. A bubblewrap too old for these options (before 0.3)
 is refused. A workspace that is your home directory, or holds it, is refused:

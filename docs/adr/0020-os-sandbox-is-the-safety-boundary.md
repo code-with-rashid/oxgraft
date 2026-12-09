@@ -149,6 +149,21 @@ open, for the maintainer:
   creates, hook managers configured by ordinary files, and nested
   repositories below extra writable paths.
 
+Review-regress3 (iterations 692–699, SPEC-0006 AC345–AC354) found that
+dropping every capability made the sandbox unusable for root on a checkout
+owned by another user (root now keeps `CAP_CHOWN`, `CAP_DAC_OVERRIDE` and
+`CAP_FOWNER`, never `CAP_SYS_ADMIN`), that the nested-repository walk
+refused large workspaces (now a cached walk with a time budget), and that a
+command could move a nested repository aside or hide it with `chmod 000`
+(work trees are now pinned, hidden directories kept read-only). Still open
+(AC354): config files a repository's config includes from the workspace
+(`[include] path = ../shared.gitconfig`) stay writable, so a command can set
+`core.hooksPath` or `core.fsmonitor` for the user's next git; on macOS
+`trusted_git` may pick the `/usr/bin/git` stub of a Mac without the Command
+Line Tools, whose failure reads as "no hooks directory" (unconfirmed, no
+Mac); and the walk's cache trusts directory change times, which some network
+or FUSE file systems don't keep.
+
 Neither layer protects the workspace's own files (`rm -r src`). Checkpoints
 cover that. The default profile today has `sandbox = "none"`. Windows has no
 OS sandbox.

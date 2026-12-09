@@ -2000,3 +2000,87 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   address sits depends on the prefix length). Embedded loopback
   (`::ffff:127.0.0.1`, `64:ff9b::127.0.0.1`, …) stays allowed, as
   `127.0.0.1` itself is for local dev servers.
+- **AC345** (review fix, iteration 692; amends AC330) Started by root
+  (effective uid 0), where bubblewrap makes no user namespace, a sandboxed
+  command keeps `CAP_CHOWN`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER` and no
+  other capability (`--cap-drop ALL` then `--cap-add` for those three;
+  `CapEff` `0xb`); any other user keeps none (`CapEff` 0). So root can
+  write, `mkdir`, `chmod`, `touch -d`, `cp -a` and `tar x` (owners kept) in
+  a workspace owned by another user (`docker run -v $PWD:/src`), while
+  `mount -o remount,rw,bind /` still fails (no `CAP_SYS_ADMIN`), read-only
+  binds (`.git`, hooks, nested repositories) still fail with EROFS, and
+  `chmod` of one fails too.
+- **AC346** (review fix, iteration 692; amends AC331) The probe run before
+  every bubblewrap sandbox passes the same capability options the command
+  gets (as root, the `--cap-add`s too). `oxgraft doctor`'s sandbox check
+  passes when the command's `CapEff` has no bit outside `0xb` (AC345) and
+  fails, naming capabilities beyond file permissions, for any other
+  (`CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, all of them).
+- **AC347** (review fix, iteration 693; amends AC337, AC338) The walk for
+  nested repositories has no entry cap: it walks every directory below the
+  workspace, gitignored ones included (a sandboxed command can write
+  `.gitignore`, so skipping ignored directories would let it hide a
+  repository from the next walk). A directory whose device, inode,
+  modification and change times and link count are unchanged since an
+  earlier walk in the same process holds the same entries and is not read
+  again (one `lstat`); only directories whose change time is at least 3 s
+  old are remembered (a change in the same clock tick keeps it). A walk
+  that takes more than 20 s refuses the sandbox with a message saying so;
+  what it read is remembered, so the next command's walk goes further.
+  Measured (debug build, warm page cache): a workspace with a gitignored
+  `node_modules` of 250,000 files (280,000 entries, 30,000 directories)
+  runs sandboxed commands, the first one about 0.5 s slower and the next
+  ones about 20 ms slower than in an empty repository.
+- **AC348** (review fix, iteration 693; amends AC336) The hooks directory
+  of every work tree in the workspace (itself and each nested repository)
+  is looked up however many there are, up to 8 git lookups at a time, in
+  the walk's order; only lookups that take more than 20 s together refuse
+  the sandbox (a folder of 70 repositories runs sandboxed commands; more
+  than 64 used to refuse them).
+- **AC349** (review fix, iteration 694; amends AC337) The directories
+  between a writable root and each nested repository's protected path, the
+  nested work tree included, are bound onto themselves like AC336's
+  ancestors: they can't be renamed or removed (EBUSY), so a command can't
+  `mv vendor/lib vendor/moved`, recreate `vendor/lib/.git` from a copy and
+  write its config; files inside them stay writable.
+- **AC350** (review fix, iteration 695; amends AC337) A directory below
+  the workspace that the user owns but can't read or enter (`chmod 000`,
+  `0400`) is kept read-only whole, with the directories above it pinned
+  (AC349): the command could `chmod` it back and reach a repository the
+  walk didn't see. One owned by another user that the user can't enter is
+  skipped (the command can't enter or `chmod` it either); one the user can
+  enter but not read still refuses the sandbox.
+- **AC351** (review fix, iteration 696; amends AC336) The git the sandbox
+  asks about hooks directories runs without the location variables in
+  Oxgraft's environment (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
+  `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`,
+  `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`, `GIT_CONFIG`,
+  `GIT_CEILING_DIRECTORIES`), so it always answers for the repository that
+  holds the directory asked about: with `GIT_DIR` naming another
+  repository, the workspace's `core.hooksPath` directory stays read-only.
+- **AC352** (review fix, iteration 697; amends SPEC-0004 AC73) A checkpoint
+  that fails because one of its git commands ran past its timeout
+  (SPEC-0004 AC57) switches checkpoints off for the run at once, with a
+  warning saying it timed out and would again; other failures are still
+  retried until 3 in a row. A snapshot that always times out stalls a run
+  once (up to 10 minutes), not three times.
+- **AC353** (review fix, iteration 698) `write` saves "no file" for undo
+  only when the path holds no file (or a parent directory is missing). When
+  a file is there but can't be opened or read (a write-only file for a
+  user other than root, a path that changed while it was opened), the write
+  is refused with an error saying undo couldn't restore it, and the file
+  is left as it was.
+- **AC354** (documentation, iteration 699) Known gaps after AC345–AC353,
+  listed in ADR 0020: config files that a repository's config includes from
+  inside the workspace (`[include] path = ../shared.gitconfig`,
+  `includeIf`) stay writable, so a command can set `core.fsmonitor` or
+  `core.hooksPath` that the user's next git runs outside the sandbox; on
+  macOS the hooks lookup may use the `/usr/bin/git` stub of a Mac without
+  the Command Line Tools, whose failure reads as "no hooks directory"
+  (unconfirmed, no Mac); AC347's cache trusts directory change times,
+  which some network and FUSE file systems don't keep, so there a
+  repository made between two commands can be missed until the directory
+  changes again; root's sandboxed commands can read other users' files
+  again (`CAP_DAC_OVERRIDE`; reading was never confined); and nested
+  repositories inside a pinned directory can't be renamed or removed as a
+  whole from the sandbox.
