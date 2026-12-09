@@ -214,4 +214,6 @@ scripts) without letting a cloned repository run code unasked.
 - **AC57** (review fix 364, after SPEC-0003 AC109) A hook's sentinel is
   not a child of the hook's shell or command, so a hook that `exec`s a
   program reaping until no child is left (tini, a perl or python `wait`
-  loop) ends when that program does, not at its timeout.
+  loop) ends when that program does, not at its timeout. Where `/bin/sh`
+  doesn't exist (Termux), hooks still run, without a sentinel (SPEC-0003
+  AC110), so a `pre_tool` hook doesn't block every call there.

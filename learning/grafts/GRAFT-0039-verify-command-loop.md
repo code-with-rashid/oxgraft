@@ -136,3 +136,23 @@ subshell that exits at once (`( ( ... ) & )`, a double fork), so init adopts
 it and it stays in the group (SPEC-0003 AC109). Checked with dash, bash and
 bash in POSIX mode (macOS's `/bin/sh`). Test: hooks
 `a_command_that_reaps_every_child_is_not_held_by_the_sentinel`.
+
+## Review fix (iterations 365-366)
+
+365: the sentinel launcher is `/bin/sh`, so where that doesn't exist (Termux)
+every check failed to start. Without it a check now runs as before fix 361:
+its shell leads its own group (through `setsid` where installed) with no
+sentinel, is stopped only while the shell runs, and is forgotten as soon as
+the shell is reaped and never signalled after, since its id may be reused;
+leftovers keep running there (SPEC-0003 AC110). Test:
+`without_bin_sh_a_check_runs_without_a_sentinel` (a launcher path that
+doesn't exist; the real `/bin/sh` is untouched).
+
+366: at a timeout or interrupt the group was stopped (killing its sentinel)
+and the shell reaped before the check left the running list, and at the end
+the group was stopped before it left the list, so `stop_running_checks` could
+signal an id let go meanwhile. Stopping and forgetting now happen in one step
+under the list's lock, before the shell is reaped (SPEC-0003 AC111). The
+sentinel also ignores HUP, INT, QUIT and TERM, so a check's `kill 0` no longer
+frees the id; `kill -9 0` still can, documented. Test:
+`a_listed_checks_group_stays_taken_while_the_list_is_held`.

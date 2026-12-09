@@ -185,3 +185,12 @@ python `wait` loop) waited on the group's sentinel until its timeout, which
 blocks a `pre_tool` call. The sentinel is now double-forked, so it is not the
 hook's child (SPEC-0005 AC57, SPEC-0003 AC109). Test: hooks
 `a_command_that_reaps_every_child_is_not_held_by_the_sentinel`.
+
+## Review fix (iterations 365-366)
+
+Without `/bin/sh` (Termux) every hook failed to start, so every `pre_tool`
+hook blocked its call; hooks now run without a sentinel there, as checks do
+(SPEC-0003 AC110, SPEC-0005 AC57). A hook's group is stopped and taken off
+the running list in one step under its lock, before its shell is reaped
+(SPEC-0003 AC111). Tests: hooks `without_bin_sh_a_check_runs_without_a_sentinel`,
+`a_listed_checks_group_stays_taken_while_the_list_is_held`.

@@ -357,7 +357,9 @@ trips. Every step is an event on the protocol stream.
 - **AC105** (review fix 360, amends AC103 and SPEC-0005 AC54) SIGTERM and
   SIGHUP, which make Oxgraft exit at once (128 + signal), stop the running
   checks' and hooks' process groups first, as a second Ctrl-C does, besides
-  the bash tool's commands.
+  the bash tool's commands. Not covered: a signal in the instant between a
+  check's start and its shell's process group (or session) being created,
+  when there is no group to stop yet (review 364-367, not fixed).
 - **AC106** (review fix 361, amends AC102 and SPEC-0005 AC54) On Unix a
   check's or hook's process group holds a sentinel: a member that Oxgraft
   starts with the shell and that stays until the check or hook ends (or
@@ -396,3 +398,21 @@ trips. Every step is an event on the protocol stream.
   python `wait` loop) ends when its work does, not at its timeout. It stays
   in the check's process group. Where init doesn't reap (Oxgraft itself as a
   container's PID 1), an ended sentinel lingers as a zombie, as it did before.
+- **AC110** (review fix 365, amends AC106 and AC107) Where `/bin/sh` does
+  not exist (Termux), a check or hook still runs: its shell leads its own
+  process group (through `setsid` where installed) with no sentinel. Its
+  group is stopped at a timeout or interrupt, while the shell still runs; it
+  is forgotten as soon as the shell was reaped and never signalled after that
+  (its id may be reused), so what it left in the background keeps running
+  there, and a check whose output such a process holds still fails as
+  AC101 says.
+- **AC111** (review fix 366, amends AC106) A check or hook is taken off the
+  list of running ones (what a second Ctrl-C, SIGTERM or SIGHUP stops) under
+  the list's lock in the same step as its group is stopped, and at a timeout
+  or interrupt before its shell is reaped, so stopping all running checks
+  never signals a group whose id was let go meanwhile. The sentinel ignores
+  SIGHUP, SIGINT, SIGQUIT and SIGTERM, so a check that signals its own group
+  (`kill 0`) doesn't end it. One that sends its group SIGKILL (`kill -9 0`)
+  does: once its shell is reaped the group's id may then be reused before the
+  check ends, and an unrelated group that took it in that window could be
+  signalled. That case is documented, not prevented.

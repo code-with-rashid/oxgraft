@@ -494,9 +494,11 @@ struct Tracked {
 /// that shell may become with `exec` (bash does so for a single command): a
 /// command that reaps until no child is left (tini, dumb-init, a perl or
 /// python `wait` loop) is not kept waiting for it (review fix 364, SPEC-0003
-/// AC109). It still is in the group.
+/// AC109). It still is in the group. It ignores SIGHUP, SIGINT, SIGQUIT and
+/// SIGTERM, so a check that signals its own group (`kill 0`) does not end it
+/// (review fix 366, SPEC-0003 AC111); `kill -9 0` still does.
 #[cfg(unix)]
-const SENTINEL: &str = r#"exec 3<&0; ( ( exec >/dev/null 2>&1; read x <&3 ) & ); exec 3<&-; exec "$@" </dev/null"#;
+const SENTINEL: &str = r#"exec 3<&0; ( ( trap '' HUP INT QUIT TERM; exec >/dev/null 2>&1; read x <&3 ) & ); exec 3<&-; exec "$@" </dev/null"#;
 
 /// The `setsid` program, at a fixed system path (not looked up on `PATH`).
 #[cfg(unix)]
@@ -519,6 +521,13 @@ fn setsid_program() -> Option<&'static str> {
 /// group that touches the terminal is stopped (SIGTTIN, SIGTTOU) until its
 /// timeout or an interrupt ends it. No `unsafe` is needed either way.
 ///
+/// Where `/bin/sh` doesn't exist (Termux), there is no sentinel: the shell
+/// itself leads the group (with `setsid` where installed), the group is
+/// stopped only while the shell runs (at a timeout or interrupt), and it is
+/// forgotten as soon as the shell is reaped and never signalled after that,
+/// as its id may then be reused; what the check left in the background keeps
+/// running (review fix 365, SPEC-0003 AC110).
+///
 /// Not `isolated` (the user's `!command`): on Unix it stays in Oxgraft's
 /// process group, as a command typed at the terminal; not listed, as a second
 /// Ctrl-C reaches it from the terminal anyway.
@@ -528,23 +537,46 @@ fn spawn_tracked(
     isolated: bool,
     configure: impl FnOnce(&mut Command),
 ) -> std::io::Result<Tracked> {
+    spawn_tracked_via(LAUNCHER, shell, line, isolated, configure)
+}
+
+/// The shell that starts the sentinel ([`SENTINEL`]) on Unix.
+const LAUNCHER: &str = "/bin/sh";
+
+/// [`spawn_tracked`] with the sentinel started by `launcher` (Unix), if
+/// that exists.
+fn spawn_tracked_via(
+    launcher: &str,
+    shell: &Shell,
+    line: &str,
+    isolated: bool,
+    configure: impl FnOnce(&mut Command),
+) -> std::io::Result<Tracked> {
     #[cfg(unix)]
     let mut cmd = if isolated {
         use std::os::unix::process::CommandExt;
+        // Without the launcher, the shell leads its group itself (review fix 365).
+        let sentinel = Path::new(launcher).is_file();
+        let first = if sentinel { std::ffi::OsStr::new(launcher) } else { shell.program.as_ref() };
         let mut c = match setsid_program() {
             Some(setsid) => {
                 let mut c = Command::new(setsid);
-                c.arg("/bin/sh");
+                c.arg(first);
                 c
             }
             None => {
-                let mut c = Command::new("/bin/sh");
+                let mut c = Command::new(first);
                 c.process_group(0);
                 c
             }
         };
-        c.args(["-c", SENTINEL, "sh"]).arg(&shell.program).args(&shell.args).arg(line);
-        c.stdin(Stdio::piped());
+        if sentinel {
+            c.args(["-c", SENTINEL, "sh"]).arg(&shell.program);
+            c.stdin(Stdio::piped());
+        } else {
+            c.stdin(Stdio::null());
+        }
+        c.args(&shell.args).arg(line);
         c
     } else {
         let mut c = shell.command(line);
@@ -553,6 +585,7 @@ fn spawn_tracked(
     };
     #[cfg(not(unix))]
     let mut cmd = {
+        let _ = launcher;
         let mut c = shell.command(line);
         c.stdin(Stdio::null());
         c
@@ -573,9 +606,11 @@ fn spawn_tracked(
 
 /// Wait for a command started with `spawn_tracked` to exit, in short slices
 /// so an interrupt (`cancel`) stops it promptly. At `timeout` (from
-/// `started`), an interrupt or a wait error, its whole tree is stopped while
-/// the shell still runs (its pid can't be reused yet), then the shell is
-/// reaped and forgotten. After an exit, call `end_tracked`.
+/// `started`), an interrupt or a wait error, its whole tree is stopped and
+/// forgotten in one step while the shell still runs (its pid can't be reused
+/// yet), and only then is the shell reaped (review fix 366, SPEC-0003 AC111).
+/// After an exit, call `end_tracked`; one with no sentinel (Windows, or no
+/// `/bin/sh`) is forgotten here, as its id may be reused from now on.
 fn wait_tracked(
     t: &mut Tracked,
     started: Instant,
@@ -593,18 +628,17 @@ fn wait_tracked(
     };
     match waited {
         Ok(status) => {
-            // On Windows the shell's pid may be reused once it was reaped: forget it now.
-            #[cfg(not(unix))]
-            track_check(t.pid, false);
+            // Without a sentinel the shell's pid (and on Unix its group's id)
+            // may be reused once it was reaped: forget it now (review fix 365).
+            if t.sentinel.is_none() {
+                forget_check(t.pid, false);
+            }
             Ok(status)
         }
         Err(why) => {
-            if t.own_tree {
-                stop_check_tree(t.pid);
-            }
+            forget_check(t.pid, t.own_tree);
             let _ = t.child.kill();
             let _ = t.child.wait();
-            track_check(t.pid, false);
             t.sentinel = None;
             Err(why)
         }
@@ -612,18 +646,16 @@ fn wait_tracked(
 }
 
 /// After a tracked command exited (and its output was read): on Unix stop
-/// what is left in its process group if `stop_group`, then forget it and let
-/// its sentinel go. The group can't have been reused: its sentinel keeps the
-/// id taken until then (review fix 361, SPEC-0003 AC106). On Windows the tree
-/// can't be found once the shell is gone (SPEC-0003 AC102).
+/// what is left in its process group if `stop_group`, and forget it in the
+/// same step, then let its sentinel go. The group can't have been reused: its
+/// sentinel keeps the id taken until then (review fix 361, SPEC-0003 AC106),
+/// and it is no longer listed once the stop may have ended the sentinel
+/// (review fix 366). Without a sentinel (no `/bin/sh`: review fix 365) the
+/// group is never signalled here. On Windows the tree can't be found once the
+/// shell is gone (SPEC-0003 AC102).
 fn end_tracked(t: Tracked, stop_group: bool) {
-    #[cfg(unix)]
-    if stop_group && t.own_tree {
-        stop_check_tree(t.pid);
-    }
-    #[cfg(not(unix))]
-    let _ = stop_group;
-    track_check(t.pid, false);
+    let stop = cfg!(unix) && stop_group && t.own_tree && t.sentinel.is_some();
+    forget_check(t.pid, stop);
     drop(t.sentinel);
 }
 
@@ -640,6 +672,17 @@ fn track_check(pid: u32, running: bool) {
     if running {
         checks.push(pid);
     }
+}
+
+/// Take a check off the list, first stopping its process tree if `stop`,
+/// with the list locked throughout: [`stop_running_checks`] never signals a
+/// group id that was let go meanwhile (review fix 366, SPEC-0003 AC111).
+fn forget_check(pid: u32, stop: bool) {
+    let mut checks = RUNNING_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if stop {
+        stop_check_tree(pid);
+    }
+    checks.retain(|p| *p != pid);
 }
 
 /// Stop every check and hook running now and whatever it started. Call it
@@ -1157,6 +1200,111 @@ mod tests {
         let took = started.elapsed();
         assert_eq!(result, HookResult::Context("reaped".into()));
         assert!(took < Duration::from_secs(2), "the hook took {took:?}");
+    }
+
+    // Review fix 365, SPEC-0003 AC110 and SPEC-0005 AC57: without `/bin/sh`
+    // (Termux) a check or hook still runs, as the leader of its own process
+    // group but with no sentinel; it is forgotten once its shell is reaped,
+    // and that group is never signalled afterwards (its id may be reused),
+    // so what it left in the background keeps running.
+    #[cfg(unix)]
+    #[test]
+    fn without_bin_sh_a_check_runs_without_a_sentinel() {
+        use std::io::Read;
+        let line = "sleep 4 >/dev/null 2>&1 & echo \"$$ $(ps -o pgid= -p $$) $!\"; exit 4";
+        let mut tracked = spawn_tracked_via("/nonexistent/oxgraft-365/sh", &Shell::default(), line, true, |cmd| {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        })
+        .expect("a check starts without /bin/sh");
+        let pid = tracked.pid;
+        assert!(tracked.sentinel.is_none());
+        let listed = |pid: u32| RUNNING_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&pid);
+        assert!(listed(pid), "a running check is listed");
+        let status = wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(4), None).ok().unwrap();
+        assert_eq!(status.code(), Some(4));
+        assert!(!listed(pid), "a reaped leader's group is still listed: its id may be reused");
+        let mut out = String::new();
+        tracked.child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        end_tracked(tracked, true);
+        let f: Vec<&str> = out.split_whitespace().collect();
+        assert_eq!(f.len(), 3, "{out}");
+        let background = f[2].to_string();
+        let left_alone = still_running_now(&background);
+        let _ = Command::new("kill").args(["-KILL", &background]).stderr(Stdio::null()).status();
+        assert_eq!(f[0], pid.to_string(), "{out}");
+        assert_eq!(f[0], f[1], "not the leader of its own group: {out}");
+        assert!(left_alone, "the group of a reaped leader was signalled");
+    }
+
+    /// Whether `pid` is a live process right now.
+    #[cfg(unix)]
+    fn still_running_now(pid: &str) -> bool {
+        Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+
+    // Review fix 366, SPEC-0003 AC111: a check is forgotten (taken off the
+    // list `stop_running_checks` signals) under the list's lock in the same
+    // step as its group is stopped, and before its shell is reaped, so while
+    // the list is held a listed group's id is still taken.
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_checks_group_stays_taken_while_the_list_is_held() {
+        let quiet = |cmd: &mut Command| {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        };
+        // At a timeout: the shell is not reaped while the list is held.
+        let mut tracked = spawn_tracked(&Shell::default(), "sleep 5", true, quiet).unwrap();
+        let pid = tracked.pid;
+        let waiter = std::thread::spawn(move || {
+            let timed_out = matches!(
+                wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(1), None),
+                Err(Stopped::TimedOut)
+            );
+            end_tracked(tracked, true);
+            timed_out
+        });
+        std::thread::sleep(Duration::from_millis(700));
+        let held = RUNNING_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::thread::sleep(Duration::from_millis(700));
+        let shell_unreaped = still_running_now(&pid.to_string());
+        drop(held);
+        assert!(waiter.join().unwrap(), "the check did not time out");
+        assert!(shell_unreaped, "the shell {pid} was reaped while its group was still listed");
+        // After an exit: the sentinel is not stopped while the list is held.
+        #[cfg(target_os = "linux")]
+        {
+            let mut tracked = spawn_tracked(&Shell::default(), "exit 0", true, quiet).unwrap();
+            let pid = tracked.pid;
+            assert!(wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(4), None).is_ok());
+            let held = RUNNING_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ender = std::thread::spawn(move || end_tracked(tracked, true));
+            std::thread::sleep(Duration::from_millis(400));
+            let live_member = live_group_member(pid);
+            drop(held);
+            ender.join().unwrap();
+            assert!(live_member, "the group {pid} lost its sentinel while it was still listed");
+            // A check that signals its own group (`kill 0`) leaves the sentinel.
+            let mut tracked = spawn_tracked(&Shell::default(), "kill 0; sleep 2", true, quiet).unwrap();
+            let pid = tracked.pid;
+            let ended = wait_tracked(&mut tracked, Instant::now(), Duration::from_secs(4), None);
+            let reserved = live_group_member(pid);
+            end_tracked(tracked, true);
+            assert!(ended.is_ok_and(|s| !s.success()), "`kill 0` did not end the check");
+            assert!(reserved, "a check that signalled its own group let its id go");
+        }
+    }
+
+    /// Whether process group `pgid` has a member that is not a zombie.
+    #[cfg(target_os = "linux")]
+    fn live_group_member(pgid: u32) -> bool {
+        std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
+            std::fs::read_to_string(e.path().join("stat")).is_ok_and(|stat| {
+                stat.rsplit_once(')').is_some_and(|(_, rest)| {
+                    let f: Vec<&str> = rest.split_whitespace().collect();
+                    f.len() > 2 && f[0] != "Z" && f[2] == pgid.to_string()
+                })
+            })
+        })
     }
 
     #[test]
