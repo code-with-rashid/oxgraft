@@ -167,16 +167,26 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
 /// arithmetic (`test -v`, `[[ … -eq … ]]`, `$((X))` of such a value) runs it
 /// (review fix 468).
 fn subscript_runs_code(command: &str) -> bool {
+    // One pass from the right: where the next `]` is, and where the next
+    // `$(` or backquote is, so each `[` is judged in constant time (a line of
+    // many unclosed `[` stays linear).
     let bytes = command.as_bytes();
-    bytes.iter().enumerate().any(|(at, &b)| {
-        if b != b'[' {
-            return false;
+    let (mut close, mut code) = (bytes.len(), bytes.len());
+    for at in (0..bytes.len()).rev() {
+        match bytes[at] {
+            b']' => close = at,
+            b'`' => code = at,
+            b'$' if bytes.get(at + 1) == Some(&b'(') => code = at,
+            b'[' => {
+                let subscript = at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+                if code == at + 1 && bytes[at + 1] == b'$' || (subscript && code < close) {
+                    return true;
+                }
+            }
+            _ => {}
         }
-        let after = &command[at + 1..];
-        let inside = &after[..after.find(']').unwrap_or(after.len())];
-        let subscript = at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-        after.starts_with("$(") || (subscript && (inside.contains("$(") || inside.contains('`')))
-    })
+    }
+    false
 }
 
 /// Whether `command` assigns in arithmetic (`$((X=-1))`, `((i++))`,
@@ -4235,6 +4245,9 @@ mod tests {
         for cmd in [
             format!("rm -r {}a{}", "{".repeat(20_000), "}".repeat(20_000)),
             format!("rm -r {}", "[a".repeat(20_000)),
+            // Review fix 473: an array-subscript check scanned to the next `]`
+            // from each `[` (quadratic: 1.2 s on CI at 20 000).
+            format!("echo {}", "[a".repeat(40_000)),
             format!("echo {}", "!(a) ".repeat(20_000)),
         ] {
             let (_, took) = timed(&cmd);
