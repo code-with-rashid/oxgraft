@@ -40,6 +40,11 @@ pub fn sandbox_check(workspace: &std::path::Path) -> Result<String, String> {
     sandbox::check(workspace)
 }
 
+/// The names the OS sandbox keeps read-only at the top of every writable
+/// root: directories (`.github/workflows` below `.github`) and files. Kept in
+/// step with core's `sandbox_expansion::PROTECTED_NAMES` (SPEC-0006 AC335).
+pub use sandbox::{READ_ONLY_DIRS as SANDBOX_READ_ONLY_DIRS, READ_ONLY_FILES as SANDBOX_READ_ONLY_FILES};
+
 /// Default cap on characters returned to the model per tool call.
 pub const DEFAULT_MAX_OUTPUT: usize = 30_000;
 

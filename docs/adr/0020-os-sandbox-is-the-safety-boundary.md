@@ -126,6 +126,29 @@ names stay read-only. Where no sandbox works, commands are refused. On Linux
 it also uses `--unshare-pid`, so `kill -9 -1` reaches only the sandbox's own
 processes. On macOS the profile denies writes and network but not signals.
 
+### Known sandbox gaps (review-sandbox, iterations 680–686)
+
+The review of the sandbox itself found four serious escapes, fixed in
+680–684 (SPEC-0006 AC330–AC337): bubblewrap run as root kept every
+capability (a command could remount `/` read-write), commands shared the
+user's controlling terminal (TIOCSTI), hooks directories and nested
+repositories in the workspace stayed writable, and a workspace that holds
+the home directory made dotfiles writable; vsock is refused now too. Still
+open, for the maintainer:
+
+- **macOS Seatbelt, unconfirmed (no Mac to probe).** The profile is
+  `(allow default)`: Mach lookups are unrestricted, so a command may ask
+  launchd or another unsandboxed service to run code (`launchctl submit`,
+  `open -a Terminal x.command`, `osascript` Apple Events), the counterpart
+  of the D-Bus escape closed on Linux. Codex's policy is `(deny default)`
+  with an allowlist of Mach services. The profile also allows writes to
+  `/dev/tty` and Seatbelt has no `--new-session`, so the terminal exposure
+  fixed on Linux (AC332) remains there. Needs a macOS probe, then a
+  `(deny mach-lookup)` allowlist and a `setsid` start.
+- **What a workspace can still set up** (AC338): a repository the command
+  creates, hook managers configured by ordinary files, and nested
+  repositories below extra writable paths.
+
 Neither layer protects the workspace's own files (`rm -r src`). Checkpoints
 cover that. The default profile today has `sandbox = "none"`. Windows has no
 OS sandbox.

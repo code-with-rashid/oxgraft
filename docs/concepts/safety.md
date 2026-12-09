@@ -223,12 +223,36 @@ non-root user can't replace (`/usr/bin/bwrap` first; never one inside the
 workspace or in a user-writable directory on PATH); `oxgraft doctor` shows
 which one.
 
+The same goes for the other places git takes hooks and config from inside the
+workspace: the directory `core.hooksPath` names (husky's `.husky/_`, with
+`.husky` itself, or a `.githooks`) and every nested repository (a vendored
+checkout's or a submodule's `.git`, the git directory a `.git` file names, a
+bare repository) are read-only too. To find nested repositories Oxgraft walks
+the workspace before each sandboxed command; a workspace with more than
+200,000 files and directories, a directory it can't read, or a nested `.git`
+that is a symlink refuses the sandbox. What it can't cover: a repository the
+command creates (`git init`, or a `.git` it puts where none was), a
+`core.hooksPath` set from outside the workspace later, hook managers driven by
+ordinary workspace files (`.pre-commit-config.yaml` local hooks,
+`lefthook.yml`), and nested repositories below extra writable paths (only
+their top-level names are protected).
+
+On Linux the sandbox drops every capability (`--cap-drop ALL`), so even when
+Oxgraft runs as root (containers, `sudo`) a command can't remount `/`
+read-write, and runs in a session of its own (`--new-session`), so it has no
+controlling terminal: it can't type into your terminal (TIOCSTI) or write
+escape sequences to it. A bubblewrap too old for these options (before 0.3)
+is refused. A workspace that is your home directory, or holds it, is refused:
+your shell startup files and `~/.ssh` would be writable. `.ssh` and `.gnupg`
+in the workspace are read-only like the agent config.
+
 A sandboxed command can't reach the host's unix sockets either: no D-Bus
 session bus (through which `systemd-run --user` would start a process outside
 the sandbox), no `docker.sock`, no ssh or gpg agent. On Linux, where an empty
 network namespace doesn't cover socket files, bubblewrap loads a small seccomp
 filter that refuses to create unix sockets (socket pairs between processes
-still work) and refuses io_uring; on CPUs other than x86_64, aarch64 and
+still work) or any socket other than IPv4, IPv6 and netlink (vsock, for
+one, reaches a VM's host whatever the network namespace) and refuses io_uring; on CPUs other than x86_64, aarch64 and
 riscv64 Oxgraft doesn't know the system-call numbers and refuses the sandbox.
 On macOS a sandbox without network allows no unix sockets, which also stops
 DNS lookups through mDNSResponder. Tools that need such a socket (`docker`,
@@ -245,6 +269,14 @@ which path a socket connects to, and host sockets also live in your home
 directory (ssh `ControlMaster`, `~/.gnupg`) and elsewhere under the read-only
 `/`, so hiding a few directories wouldn't be enough; run such commands
 outside the sandbox.
+
+On macOS (not checked on a Mac): Seatbelt has no `--new-session`, and the
+profile allows writes to `/dev/tty`, so a sandboxed command started from a
+terminal can still write to it and, where the kernel allows TIOCSTI, push
+input into it. The profile is `(allow default)` and doesn't restrict Mach
+services, so a command may be able to ask launchd or another unsandboxed
+service to run something (`launchctl submit`, `open`, `osascript`); this is
+unconfirmed (ADR 0020, known sandbox gaps).
 
 On Windows there is no OS sandbox yet; use `read-only` or
 `suggest` there, or run inside a container with the `ci` profile.

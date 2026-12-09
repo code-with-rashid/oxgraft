@@ -213,3 +213,24 @@ fn chat_expands_for_the_session_and_clear_ends_it() {
     assert!(saved.contains("the user declined re-running"), "{saved}");
     assert!(!saved.contains("sandbox_grants"));
 }
+
+// SPEC-0006 AC335 (review fix 6, iteration 684): the names the OS sandbox
+// keeps read-only are the names core never grants, in step: each sandbox
+// name's first component is protected in core, and each of core's names is
+// kept read-only by the sandbox (`.github` through `.github/workflows`).
+#[test]
+fn sandbox_read_only_names_match_core_protected_names() {
+    use oxgraft_core::sandbox_expansion::PROTECTED_NAMES;
+    use oxgraft_tools::{SANDBOX_READ_ONLY_DIRS, SANDBOX_READ_ONLY_FILES};
+    let sandbox: Vec<&str> = SANDBOX_READ_ONLY_DIRS.iter().chain(SANDBOX_READ_ONLY_FILES).copied().collect();
+    for name in &sandbox {
+        let first = name.split('/').next().unwrap();
+        assert!(PROTECTED_NAMES.contains(&first), "{name} is read-only in the sandbox but not protected in core");
+    }
+    for name in PROTECTED_NAMES {
+        assert!(
+            sandbox.iter().any(|s| s == name || s.starts_with(&format!("{name}/"))),
+            "{name} is protected in core but not kept read-only by the sandbox"
+        );
+    }
+}

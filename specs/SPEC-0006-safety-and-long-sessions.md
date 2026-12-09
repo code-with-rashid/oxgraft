@@ -1912,6 +1912,71 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
 - **AC327** (review fix, iteration 677; amends AC299; GRAFT-0209) The
   compaction file lists' size cap counts each path as shown, after `<` and
   `>` are escaped.
+- **AC330** (review fix, iteration 680; amends AC1) On Linux the sandbox
+  drops every capability (`--cap-drop ALL`): run as root, where bubblewrap
+  makes no user namespace, a command has `CapEff` 0 and can't remount `/`
+  read-write (`mount -o remount,rw,bind /` fails); the workspace stays
+  writable.
+- **AC331** (review fix, iteration 685) The probe run before every
+  bubblewrap sandbox passes `--cap-drop ALL` and `--new-session`; a
+  bubblewrap without them (before 0.3) refuses the sandbox, saying it is too
+  old. `oxgraft doctor`'s sandbox check also runs, inside the sandbox, a test
+  that the command has no capabilities and can't open `/dev/tty`.
+- **AC332** (review fix, iteration 681) On Linux a sandboxed command runs in
+  a session of its own (`--new-session`), with no controlling terminal:
+  opening `/dev/tty` fails (ENXIO), so it can't push input into the user's
+  terminal with TIOCSTI or write escape sequences to it past Oxgraft's
+  output capture. Its session leader is inside the sandbox.
+- **AC333** (review fix, iteration 683; amends AC100) The seccomp filter's
+  `socket` rule is an allowlist: `AF_INET`, `AF_INET6` and `AF_NETLINK`.
+  Every other family is refused with `EAFNOSUPPORT`, with or without
+  network: `AF_UNIX` (as before), `AF_VSOCK` (which a network namespace
+  doesn't isolate: in a VM it reaches the hypervisor host), `AF_PACKET`,
+  `AF_ALG` and the rest. `socketpair` is allowed only for `AF_UNIX` stream
+  and seqpacket pairs.
+- **AC334** (review fix, iteration 684) A workspace (or an extra writable
+  path) that is the home directory (`$HOME`) or holds it refuses the sandbox
+  (fail closed) with a message saying why: shell startup files, `~/.ssh` and
+  `~/.config` would be writable and run outside the sandbox later.
+- **AC335** (review fix, iteration 684; amends AC10) `.ssh` and `.gnupg` are
+  read-only under every writable root, like `.aws`. The sandbox's read-only
+  names and core's `sandbox_expansion::PROTECTED_NAMES` are the same set (a
+  CLI test compares them).
+- **AC336** (review fix, iteration 682; amends AC10) The hooks directory
+  `core.hooksPath` names for the workspace's repository, and for each nested
+  repository, is read-only in the sandbox when it is inside a writable root,
+  with the directories leading to it (they can't be renamed away); for
+  husky's `.husky/_` the `.husky` above it too. It is read with a git outside
+  every writable root (`git config --path --get core.hooksPath`; a relative
+  value is taken from the top of the work tree), which runs no program the
+  repository names, also when the repository is owned by another user (its
+  owner's git runs the hooks); one that doesn't exist yet gets a placeholder. A symlink
+  on the way refuses the sandbox, as does git not answering within 5 s or
+  more than 64 repositories to ask about.
+- **AC337** (review fix, iteration 682; amends AC10) Every nested
+  repository below the workspace is read-only in the sandbox: a `.git`
+  directory, a `.git` file and the git directory it names, and a directory
+  that is a git directory by content (`HEAD` beside `objects`, `refs`,
+  `commondir` or `gitdir`: a bare repository). The walk doesn't follow
+  symlinks or enter the workspace's own protected directories, and fails
+  closed: a nested `.git` that is a symlink, a directory it can't read but
+  the command could enter, or more than 200,000 entries refuses the sandbox.
+  No directories above a nested repository are bound, so it can be removed
+  as a whole except for its mounted `.git` (`rm -rf` stops there with EBUSY).
+- **AC338** (documentation, iteration 686) What AC336 and AC337 can't
+  cover, by construction: a repository the command creates (`git init`, a
+  `.git` put where none was, including an empty submodule directory), a
+  `core.hooksPath` set later from outside the workspace, hook managers
+  configured by ordinary workspace files (`.pre-commit-config.yaml` local
+  hooks, `lefthook.yml`), and nested repositories below extra writable paths
+  (which keep only their top-level protected names). The walk runs before
+  each sandboxed command and costs time in proportion to the workspace.
+- **AC339** (documentation, iteration 686) macOS Seatbelt has no
+  counterpart to AC332 (the profile allows writes to `/dev/tty`, and the
+  command shares the terminal) and its `(allow default)` profile leaves Mach
+  services reachable (launchd, Apple Events). Both are unconfirmed for want
+  of a Mac and are listed in ADR 0020's known sandbox gaps and the safety
+  docs for the maintainer.
 - **AC340** (review fix, iteration 690) `web_fetch` follows a redirect
   only when it stays on the same scheme, host and port as the URL being
   fetched (the origin the call was approved for), at most 5 hops, and checks
