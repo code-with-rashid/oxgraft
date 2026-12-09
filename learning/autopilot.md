@@ -185,7 +185,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [ ] Fix review-context findings (670–677)
 - [x] Review of sandbox, network controls and web tools (report review-sandbox: 3 serious — bwrap as root keeps all capabilities (remount `/` rw, write anywhere), no `--new-session` (TIOCSTI types into the user's terminal), `core.hooksPath` dirs and nested `.git/config` writable —, 2 correctness — `web_fetch` follows cross-host redirects unapproved, workspace = `$HOME` leaves `~/.ssh` writable —, 2 minor; macOS Seatbelt Mach services unconfirmed)
 - [ ] Fix review-sandbox 1, 2, 3, 5, 6 (sandbox; 680–686, SPEC-0006 AC330–339)
-- [ ] Fix review-sandbox 4, 7 (web_fetch; 690–691, SPEC-0006 AC340–344)
+- [x] Fix review-sandbox 4, 7 (web_fetch; 690–691)
 - [x] Flaky once under load: `sandbox_expansion::unsafe_expansions_are_refused_without_asking` (the `touch /etc/x` case, line 364) failed in one full run while a sandbox reviewer ran bwrap experiments; passed 4 runs after. Reproduce under load and find the cause — cause: the sandbox reviewer's root-escape probe wrote `/etc/x` on the host during that run (review-sandbox 1); not a test bug
 - [x] Fix review-tools 2, 3, 4, 6, 7 (645–649)
 - [x] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers: 3 correctness — Anthropic `model_context_window_exceeded` and OpenAI `length`/`content_filter` with tool calls lose the cut-off stop reason (cut-off calls execute), Anthropic in-stream `timeout_error`/`billing_error` not retried or classified —, 6 minor)
@@ -515,3 +515,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-10 05:10: review-tools 1, 5, 8 fixed (640–642): write/edit open beneath a workspace handle with no symlink following (openat2, O_NOFOLLOW walk), links into protected paths refused, no FIFO hangs, clearer edit errors.
 - 2026-12-10 05:40: review-cli 1, 2, 7 fixed (655–657): planted checkpoint commits and session ids are refused at load and in every checkpoint API; `restore --session` no longer saves to the planted file's workspace.
 - 2026-12-10 06:10: review-cli 3–6, 8 fixed (660–664): "always" refused at risky prompts, untrusted config only tightens (every key classified), more terminal escaping, bad env numbers are errors, invalid UTF-8 on chat stdin no longer ends the chat.
+- 2026-12-10 06:40: review-sandbox 4, 7 fixed (690–691): web_fetch follows only same-origin redirects (a cross-origin target is named, needing its own approved call; http→https counts as cross-origin) and judges IPv4 embedded in IPv6 as IPv4.
