@@ -2162,8 +2162,16 @@ fn commit_staged(
         ));
     }
     let files = String::from_utf8_lossy(
-        &git(&["diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only", "--no-renames", STAGED_SUBMODULES])?
-            .stdout,
+        &git(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            STAGED_SUBMODULES,
+        ])?
+        .stdout,
     )
     .trim()
     .to_string();
