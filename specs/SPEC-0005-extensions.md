@@ -362,7 +362,8 @@ scripts) without letting a cloned repository run code unasked.
   `ask` to a person as for other tools) and `post_tool` hooks like any tool.
   A deny rule naming one of them (`--deny-tool task`, a `[[rules]]` deny),
   judged by name, removes it from the tools offered and refuses a call to
-  it; `ask` and `allow` rules change nothing for them.
+  it as to an unknown tool (amended in iteration 729: there is no separate
+  "denied" answer for them); `ask` and `allow` rules change nothing for them.
 - **AC115** (review fix, iteration 704) `session_end` hooks run once, when
   the top-level run ends, never when a subagent's run does.
 - **AC116** (review fix, iteration 705, amends AC31) A memory note holding a

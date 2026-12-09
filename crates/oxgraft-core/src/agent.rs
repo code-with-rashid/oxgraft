@@ -3922,7 +3922,11 @@ impl<'a> Agent<'a> {
         emit: &mut dyn FnMut(&Event),
     ) -> Prepared<'t> {
         // GRAFT-0199: a tool the profile does not offer never runs (fail closed).
-        if !self.offered(name, state.depth) && !self.internal_denied(name) {
+        // Nor does `task`, `tool_search` or `recall` when a deny rule names it
+        // (SPEC-0005 AC114): it is not offered, so the call is refused here
+        // as an unknown tool (review fix, iteration 729; the provider's reply
+        // parser already turns such a call into a malformed-call retry).
+        if !self.offered(name, state.depth) {
             let names: Vec<String> =
                 self.specs(state.depth, state.tools.as_deref(), state.writer).into_iter().map(|s| s.name).collect();
             return Prepared::Done(ToolOutput::failed(
@@ -3985,11 +3989,11 @@ impl<'a> Agent<'a> {
 
     /// The checks of [`Self::prepare_call`] for a tool the agent runs itself
     /// (`task`, `tool_search`, `recall`; review fix, iteration 702, SPEC-0005
-    /// AC115): a deny rule naming it (judged by name: these calls have no
-    /// path or command for a pattern to match), then its pre_tool hooks,
-    /// whose question goes to a person as for any tool. Rules that `ask` or
-    /// `allow` change nothing: what a subagent does is approved call by call.
-    /// `Ok` holds the input as JSON for the post_tool hooks.
+    /// AC114): its pre_tool hooks, whose question goes to a person as for any
+    /// tool. A deny rule naming it was judged before (the tool is not
+    /// offered, [`Self::internal_denied`]); rules that `ask` or `allow` change
+    /// nothing: what a subagent does is approved call by call. `Ok` holds the
+    /// input as JSON for the post_tool hooks.
     fn guard_internal(
         &self,
         state: &RunState,
@@ -3998,15 +4002,6 @@ impl<'a> Agent<'a> {
         input: &Value,
         emit: &mut dyn FnMut(&Event),
     ) -> Result<String, ToolOutput> {
-        if self.internal_denied(name) {
-            emit(&resolved(id, "deny", "policy"));
-            let named = Action { tool: name.into(), resource: String::new() };
-            let why = self.toolkit.approval.explain(&named).map(|w| format!(" Reason: {w}.")).unwrap_or_default();
-            return Err(ToolOutput::failed(
-                ToolErrorKind::Denied,
-                format!("Denied by the approval policy: `{name}` is not allowed.{why} Choose another approach."),
-            ));
-        }
         let input_json = input.to_string();
         let asks = self.pre_tool_hooks(id, name, &input_json, emit)?;
         if asks.is_empty() {
