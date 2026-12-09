@@ -58,6 +58,9 @@ enum Listed {
     /// ones set to `false` turned off, in order (a `*` in a name matches any
     /// text). The value is as written.
     Map(Vec<(String, String)>),
+    /// A block that holds something but no valid entry, or mixes forms: no
+    /// tools, with a warning saying why (fail closed; SPEC-0005 AC134).
+    Invalid(String),
 }
 
 fn listed_tools(text: &str) -> Listed {
@@ -75,29 +78,52 @@ fn listed_tools(text: &str) -> Listed {
     });
     let Some(value) = found else { return Listed::All };
     let clean = |t: &str| t.trim().trim_matches(['[', ']', '"', '\'']).trim().to_string();
-    // A trailing YAML comment is not a name.
-    let value = value.split(" #").next().unwrap_or("").trim().to_string();
-    if !value.is_empty() && !matches!(value.as_str(), "null" | "Null" | "NULL" | "~") {
+    // A YAML comment is not a name: a trailing one, or the whole value.
+    let uncomment = |t: &str| -> String {
+        let t = t.trim();
+        if t.starts_with('#') { String::new() } else { t.split(" #").next().unwrap_or("").trim().to_string() }
+    };
+    let value = uncomment(&value);
+    let null = matches!(value.as_str(), "null" | "Null" | "NULL" | "~");
+    if !value.is_empty() && !null {
         return Listed::List(value.split(',').map(clean).filter(|t| !t.is_empty()).collect());
     }
-    // The value is on the indented lines that follow, if any.
-    let nested: Vec<&str> = lines
-        .take_while(|l| l.starts_with([' ', '\t']) || l.trim().is_empty())
-        .filter(|l| !l.trim().is_empty())
+    // The value is on the lines that follow: indented ones, or `- ` lines
+    // at the key's own indent (a YAML compact list). Comment and blank
+    // lines are dropped before the form is chosen (review-regress5,
+    // SPEC-0005 AC134).
+    let nested: Vec<String> = lines
+        .take_while(|l| l.starts_with([' ', '\t', '-', '#']) || l.trim().is_empty())
+        .map(uncomment)
+        .filter(|l| !l.is_empty())
         .collect();
-    if nested.is_empty() || !value.is_empty() {
+    if nested.is_empty() {
         return Listed::All;
     }
-    if nested.iter().all(|l| l.trim_start().starts_with('-')) {
-        return Listed::List(
-            nested.iter().map(|l| clean(l.trim_start().trim_start_matches('-'))).filter(|t| !t.is_empty()).collect(),
-        );
+    if null {
+        return Listed::Invalid("`tools` is null but lines follow it".into());
+    }
+    let dashed = nested.iter().filter(|l| l.starts_with('-')).count();
+    if dashed == nested.len() {
+        let names: Vec<String> = nested.iter().map(|l| clean(&l[1..])).filter(|t| !t.is_empty()).collect();
+        if names.is_empty() {
+            return Listed::Invalid("its `tools` list names no tool".into());
+        }
+        return Listed::List(names);
+    }
+    if dashed > 0 {
+        return Listed::Invalid("its `tools` block mixes list (`- name`) and map (`name: true`) lines".into());
+    }
+    // A map needs at least one `name: value` line; a value other than true
+    // or false turns that tool off (AC119).
+    if !nested.iter().any(|l| l.split_once(':').is_some_and(|(k, _)| !clean(k).is_empty())) {
+        return Listed::Invalid("its `tools` block has no `name: true|false` entry".into());
     }
     Listed::Map(
         nested
             .iter()
             .map(|l| match l.split_once(':') {
-                Some((k, v)) => (clean(k), clean(v.split(" #").next().unwrap_or(""))),
+                Some((k, v)) => (clean(k), clean(v)),
                 None => (clean(l), String::new()),
             })
             .collect(),
@@ -175,6 +201,10 @@ fn scan(workspace: &Path, trusted: bool) -> (Vec<SubagentType>, Vec<(PathBuf, St
                     .collect();
                 let tools = match listed_tools(&text) {
                     Listed::All => None,
+                    Listed::Invalid(why) => {
+                        notes.push(format!("agent `{name}` ({}): {why}, so it gets no tools", path.display()));
+                        Some(Vec::new())
+                    }
                     // A list the agent gives bounds it, even when nothing in it is a
                     // subagent tool: never "every tool" (fail closed).
                     Listed::List(listed) => {
@@ -348,6 +378,44 @@ mod tests {
         assert_eq!(tools("nested"), None, "a nested `tools` key is not the agent's list");
         assert!(notes.iter().any(|n| n.contains("`webfetch`") && n.contains("not a subagent tool")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("`odd`") && n.contains("`ask`")), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0005 AC134 (review-regress5, iteration 743): a YAML block list
+    // with no indent, and comment or blank lines inside a block, are read as
+    // the list they are; a block mixing list and map lines, or one with
+    // content but no valid entry, gives no tools with a warning.
+    #[test]
+    fn agent_tool_blocks_read_compact_lists_and_comments() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-agents-blocks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".agents/agents")).unwrap();
+        let write = |name: &str, fm: &str| {
+            std::fs::write(ws.join(format!(".agents/agents/{name}.md")), format!("---\n{fm}---\nDo it.\n")).unwrap()
+        };
+        write("compact", "description: compact\ntools:\n- Read\n- Grep\n");
+        write("compact-next", "tools:\n- Read\ndescription: compact then a key\n");
+        write("commented", "description: commented\ntools:\n  # read-only\n  - Read\n\n  - Grep # search\n");
+        write("map-comment", "description: map\ntools:\n  # no writes\n  write: false\n  edit: false\n");
+        write("mixed", "description: mixed\ntools:\n  - Read\n  write: false\n");
+        write("junk", "description: junk\ntools:\n  Read Grep\n");
+        write("dashes", "description: dashes\ntools:\n  -\n  - \"\"\n");
+        write("only-comment", "description: only a comment\ntools: # none yet\n");
+        write("null-then-list", "description: odd\ntools: ~\n  - Read\n");
+        let ws = ws.canonicalize().unwrap();
+        let (found, notes) = discover_noting(&ws, true);
+        let tools = |n: &str| found.iter().find(|a| a.name == n).unwrap().tools.clone();
+        let v = |t: &[&str]| Some(t.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(tools("compact"), v(&["read", "grep"]));
+        assert_eq!(tools("compact-next"), v(&["read"]));
+        assert_eq!(found.iter().find(|a| a.name == "compact-next").unwrap().description, "compact then a key");
+        assert_eq!(tools("commented"), v(&["read", "grep"]));
+        assert_eq!(tools("map-comment"), v(&["read", "ls", "glob", "grep", "map", "skill", "bash"]));
+        for n in ["mixed", "junk", "dashes", "null-then-list"] {
+            assert_eq!(tools(n), Some(Vec::new()), "{n}: no tools, never all");
+            assert!(notes.iter().any(|m| m.contains(&format!("`{n}`")) && m.contains("no tools")), "{n}: {notes:?}");
+        }
+        assert_eq!(tools("only-comment"), None, "a comment is no value: every tool, as for `tools:`");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

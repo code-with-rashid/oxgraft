@@ -523,3 +523,8 @@ otherwise an error explaining how to choose one.
 - **AC84** (iteration 716; GRAFT-0213, keeps AC51) Answers that are not
   read from a terminal (`chat --approvals-from-stdin` with piped stdin) are
   taken as they come, with no window and nothing discarded.
+- **AC85** (review-regress5, iteration 744; amends AC82-AC83) The `[e]dit`
+  answer's "run instead:" line is read the way an approval prompt is: on a
+  terminal, unread input is discarded when it is shown, and a line read
+  less than 750 ms after it was never becomes the command; a notice names
+  it and the line is asked again. End of input declines the call.

@@ -59,7 +59,10 @@ and the smallest fix. Say "no problems found" if there are none.
   tool gives none. OpenCode's map form (`write: false` lines under `tools:`)
   turns the tools set to `false` off and keeps the rest; a value other than
   `true` or `false` turns that tool off, with a warning. Only a top-level
-  `tools:` key counts.
+  `tools:` key counts. A block list may sit at the key's own indent
+  (`tools:` then `- Read` lines), and comment lines inside a block are
+  ignored; a block that mixes `- name` and `name: value` lines, or holds no
+  valid entry, gives the agent no tools, with a warning.
 - A repository's agents load only in [trusted](safety.md#trusted-workspaces)
   workspaces; your home directory's always load.
 - In chat, `/agents` lists what loaded; `oxgraft doctor` says when a repo's

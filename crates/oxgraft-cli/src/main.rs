@@ -3317,10 +3317,9 @@ impl TerminalApprover {
                 "a" | "always" => not_offered(),
                 "e" | "edit" if command.is_some() => {
                     eprintln!("    current: {}", printable(command.unwrap_or_default()));
-                    eprint!("    run instead (empty to go back): ");
-                    let _ = std::io::stderr().flush();
+                    // Guarded like the approval prompt (SPEC-0004 AC85).
                     let mut line = String::new();
-                    if read_answer(&mut line) == 0 {
+                    if self.prompt_and_read("    run instead (empty to go back): ", &mut line) == 0 {
                         return Answer::No;
                     }
                     match line.trim() {
@@ -3937,6 +3936,25 @@ mod approval_indicator_tests {
         assert_eq!(held().len(), 2);
         // Not a terminal here: nothing to discard, and no error.
         discard_pending_input();
+        indicator::clear();
+    }
+
+    // SPEC-0004 AC85 (review-regress5, iteration 744): the `[e]dit` prompt's
+    // "run instead:" line is guarded like the approval prompt: a line that
+    // arrives at once is set aside and the line asked again; the end of
+    // input declines.
+    #[test]
+    fn type_ahead_never_answers_the_edit_prompt() {
+        let _serial = indicator::testing::serial();
+        let guarded =
+            TerminalApprover { type_ahead: Some(LATE_ANSWER / 2), ..TerminalApprover::new(Path::new("."), false) };
+        let action = Action { tool: "bash".into(), resource: "make deploy".into() };
+        let input = serde_json::json!({"command": "make deploy"});
+        answers(&["~e", "rm -rf ~", "~make deploy-dry"]);
+        assert_eq!(guarded.approve("bash", &action, &input), Answer::Edit("make deploy-dry".into()));
+        assert_eq!(held().len(), 3, "the early line was read and set aside");
+        answers(&["~e", "rm -rf ~"]);
+        assert_eq!(guarded.approve("bash", &action, &input), Answer::No, "end of input declines");
         indicator::clear();
     }
 
