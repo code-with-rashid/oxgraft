@@ -177,6 +177,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Correctness review of oxgraft-tools built-in tools and skills (report review-tools: 1 serious — check-then-open race lets a sandboxed background command redirect `write`/`edit` outside the workspace or into `.git/hooks` —, 3 correctness — secret filter drops `GIT_CONFIG_KEY_n` but keeps `GIT_CONFIG_COUNT` (every git call fails), custom tools leave children running, `apply_patch` `@@` anchors match substrings —, 4 minor)
 - [x] Fix review-tools 1, 5, 8 (file opening; 640–642)
 - [ ] Hashline edit wrapper `current_text` reads by path (can block on a FIFO); open it through the workspace handle
+- [ ] Correctness review of oxgraft-cli (config loading and merging, approvals UI, chat/TTY handling, session commands; report review-cli)
 - [x] Fix review-tools 2, 3, 4, 6, 7 (645–649)
 - [x] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers: 3 correctness — Anthropic `model_context_window_exceeded` and OpenAI `length`/`content_filter` with tool calls lose the cut-off stop reason (cut-off calls execute), Anthropic in-stream `timeout_error`/`billing_error` not retried or classified —, 6 minor)
 - [x] Fix review-providers findings (615–623; finding 6 is proposed ADR 0022)
