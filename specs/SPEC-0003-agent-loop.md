@@ -653,3 +653,11 @@ trips. Every step is an event on the protocol stream.
   found too), never following a link; one that can't be removed is reported
   (`oxgraft: warning: could not remove the scratchpad …`) and pruning goes
   on.
+- **AC169** (review fix C3, iteration 510) A scratchpad gets a marker file
+  (`.oxgraft-scratchpad`, naming the canonical workspace path) when it is
+  created, and the post-compaction listing leaves it out. Prune removes a
+  scratchpad of a pruned session only when its marker names this
+  workspace: one marked for another workspace (a copied workspace has the
+  same session ids, and a repository can ship session files) or not marked
+  is kept with a warning (`kept the scratchpad …: it is not marked as this
+  workspace's`), and the 30-day sweep takes it later.

@@ -20,8 +20,9 @@
 //! runs without it and a warning says why; shell commands are never run
 //! unconfined for it.
 //!
-//! Cleanup: removed with its session (`oxgraft sessions prune`), and any
-//! scratchpad untouched for [`MAX_AGE`] is swept when a session starts one.
+//! Cleanup: removed with its session (`oxgraft sessions prune`) when its
+//! [`MARKER`] names the workspace, and any scratchpad untouched for
+//! [`MAX_AGE`] is swept when a session starts one.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -203,10 +204,21 @@ pub fn plan(settings: &Settings, session_id: &str, workspace: &Path, sandbox: &d
     Ok(dir)
 }
 
-/// Create `dir` (`0700`) if it is missing, the first time a call names it.
-/// An existing one must be a plain directory (not a link) that only its
-/// owner can use; otherwise `Err` and it is not used.
-pub fn ensure(dir: &Path) -> Result<(), String> {
+/// The file a scratchpad gets when it is made, naming the workspace it was
+/// made for (its canonical path), so `sessions prune` removes only this
+/// workspace's (review fix C3, iteration 510).
+pub const MARKER: &str = ".oxgraft-scratchpad";
+
+/// The canonical path of `workspace` as [`MARKER`] records it.
+fn marker_text(workspace: &Path) -> String {
+    workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf()).to_string_lossy().to_string()
+}
+
+/// Create `dir` (`0700`) if it is missing, the first time a call names it,
+/// with a [`MARKER`] naming `workspace` (best effort: without one, prune
+/// leaves it to the sweep). An existing one must be a plain directory (not
+/// a link) that only its owner can use; otherwise `Err` and it is not used.
+pub fn ensure(dir: &Path, workspace: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
             Err(format!("{} is not a plain directory", dir.display()))
@@ -223,7 +235,9 @@ pub fn ensure(dir: &Path) -> Result<(), String> {
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            make_private_dir(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))
+            make_private_dir(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+            let _ = std::fs::write(dir.join(MARKER), marker_text(workspace) + "\n");
+            Ok(())
         }
         Err(e) => Err(format!("{} is not accessible: {e}", dir.display())),
     }
@@ -311,10 +325,14 @@ fn sweep(root: &Path, keep: &Path, now: SystemTime) {
 
 /// Remove a session's scratchpads (with the session): every directory (never
 /// a link) under the root named `<session id>-<8 hex digits>`, whatever
-/// workspace hash it has, so one is found even after its workspace moved
-/// (review fix M3, iteration 504). Best effort: what could not be removed is
-/// returned, one line each, and the rest is still removed.
-pub fn remove(settings: &Settings, session_id: &str) -> Vec<String> {
+/// workspace hash it has (review fix M3, iteration 504), whose [`MARKER`]
+/// names `workspace` (review fix C3, iteration 510: a copied workspace, or
+/// a session file a repository ships, has the ids of another workspace's
+/// live sessions). One without a marker, or with another workspace's, is
+/// kept, with a note; the 30-day sweep still takes it. Best effort: what
+/// could not be removed or was kept is returned, one line each, and the
+/// rest is still removed.
+pub fn remove(settings: &Settings, session_id: &str, workspace: &Path) -> Vec<String> {
     if dir_name(session_id, Path::new("/")).is_none() {
         return Vec::new();
     }
@@ -325,10 +343,18 @@ pub fn remove(settings: &Settings, session_id: &str) -> Vec<String> {
         let Some(name) = name.to_str() else { continue };
         let ours = is_scratchpad_name(name) && name.rsplit_once('-').is_some_and(|(id, _)| id == session_id);
         let path = entry.path();
-        if ours
-            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-            && let Err(e) = std::fs::remove_dir_all(&path)
-        {
+        if !ours || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+            continue;
+        }
+        let marked = std::fs::read_to_string(path.join(MARKER)).ok();
+        if marked.as_deref().map(str::trim_end) != Some(marker_text(workspace).as_str()) {
+            problems.push(format!(
+                "kept the scratchpad {}: it is not marked as this workspace's (removed after 30 days unused)",
+                path.display()
+            ));
+            continue;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&path) {
             problems.push(format!("could not remove the scratchpad {}: {e}", path.display()));
         }
     }
@@ -366,7 +392,9 @@ pub fn manifest(dir: &Path) -> Option<String> {
             }
             let rel =
                 entry.path().strip_prefix(dir).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-            files.push((rel, meta.len()));
+            if rel != MARKER {
+                files.push((rel, meta.len()));
+            }
         }
     }
     if files.is_empty() {
@@ -452,14 +480,17 @@ mod tests {
         assert_eq!(plan(&t.settings(), "20261209-101010-abcd", &t.ws(), &closed()).unwrap(), dir);
         std::fs::create_dir_all(t.0.join("ws2")).unwrap();
         assert_ne!(plan(&t.settings(), "20261209-101010-abcd", &t.0.join("ws2"), &closed()).unwrap(), dir);
-        ensure(&dir).unwrap();
+        ensure(&dir, &t.ws()).unwrap();
         assert!(dir.is_dir());
+        // SPEC-0003 AC169: marked with the workspace it was made for.
+        let marked = std::fs::read_to_string(dir.join(MARKER)).unwrap();
+        assert_eq!(marked.trim_end(), t.ws().canonicalize().unwrap().to_string_lossy());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         }
-        ensure(&dir).unwrap();
+        ensure(&dir, &t.ws()).unwrap();
     }
 
     #[test]
@@ -497,21 +528,21 @@ mod tests {
         // A link or a file in its place, or a directory open to others, is not used.
         let dir = plan(&t.settings(), id, &t.ws(), &closed()).unwrap();
         std::fs::write(&dir, "x").unwrap();
-        assert!(ensure(&dir).unwrap_err().contains("not a plain directory"));
+        assert!(ensure(&dir, &t.ws()).unwrap_err().contains("not a plain directory"));
         std::fs::remove_file(&dir).unwrap();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(t.ws(), &dir).unwrap();
-            assert!(ensure(&dir).unwrap_err().contains("not a plain directory"));
+            assert!(ensure(&dir, &t.ws()).unwrap_err().contains("not a plain directory"));
             std::fs::remove_file(&dir).unwrap();
             use std::os::unix::fs::PermissionsExt;
             std::fs::create_dir(&dir).unwrap();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(ensure(&dir).unwrap_err().contains("open to other users"));
+            assert!(ensure(&dir, &t.ws()).unwrap_err().contains("open to other users"));
             // SPEC-0006 AC246 (review fix M1, iteration 502): another user's
             // directory, or a root others may write, is not used.
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-            ensure(&dir).unwrap();
+            ensure(&dir, &t.ws()).unwrap();
             let root = t.0.join("data/scratchpad");
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
             assert!(plan(&t.settings(), id, &t.ws(), &closed()).unwrap_err().contains("open to other users"));
@@ -521,7 +552,7 @@ mod tests {
             if current_uid() == Some(0) {
                 use std::os::unix::fs::chown;
                 chown(&dir, Some(65534), None).unwrap();
-                assert!(ensure(&dir).unwrap_err().contains("belongs to another user"));
+                assert!(ensure(&dir, &t.ws()).unwrap_err().contains("belongs to another user"));
                 chown(&dir, Some(0), None).unwrap();
                 chown(&root, Some(65534), None).unwrap();
                 assert!(plan(&t.settings(), id, &t.ws(), &closed()).unwrap_err().contains("belongs to another user"));
@@ -621,26 +652,40 @@ mod tests {
         // Removed with its session.
         let s = Settings { root: root.clone() };
         let dir = plan(&s, "20261209-101010-eeee", &t.ws(), &closed()).unwrap();
-        ensure(&dir).unwrap();
+        ensure(&dir, &t.ws()).unwrap();
         std::fs::write(dir.join("x.py"), "print(1)").unwrap();
-        assert!(remove(&s, "20261209-101010-eeee").is_empty());
+        assert!(remove(&s, "20261209-101010-eeee", &t.ws()).is_empty());
         assert!(!dir.exists());
-        assert!(remove(&s, "20261209-101010-eeee").is_empty());
+        assert!(remove(&s, "20261209-101010-eeee", &t.ws()).is_empty());
         // SPEC-0003 AC168 (review fix M3, iteration 504): found by the session
-        // id even when the workspace moved (another hash); another session's,
-        // a link and an odd id are left alone.
+        // id whatever its hash; another session's, a link and an odd id are
+        // left alone.
+        let mark = |name: &str, ws: &Path| {
+            std::fs::create_dir_all(root.join(name).join("sub")).unwrap();
+            std::fs::write(root.join(name).join(MARKER), marker_text(ws) + "\n").unwrap();
+        };
         for name in ["20261209-101010-ffff-0123abcd", "20261209-101010-ffff-89abcdef", "20261209-101010-ffffx-0123abcd"]
         {
-            std::fs::create_dir_all(root.join(name).join("sub")).unwrap();
+            mark(name, &t.ws());
         }
+        // SPEC-0003 AC169 (review fix C3, iteration 510): one marked as another
+        // workspace's (a copied workspace has the same session ids) or not
+        // marked at all is kept, with a note.
+        std::fs::create_dir_all(t.0.join("other")).unwrap();
+        mark("20261209-101010-ffff-0000beef", &t.0.join("other"));
+        std::fs::create_dir_all(root.join("20261209-101010-ffff-0000cafe")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(t.ws(), root.join("20261209-101010-ffff-00000000")).unwrap();
-        assert!(remove(&s, "20261209-101010-ffff").is_empty());
+        let notes = remove(&s, "20261209-101010-ffff", &t.ws());
         assert!(!root.join("20261209-101010-ffff-0123abcd").exists());
         assert!(!root.join("20261209-101010-ffff-89abcdef").exists());
         assert!(root.join("20261209-101010-ffffx-0123abcd").exists(), "another session's");
         assert!(t.ws().exists(), "a link is not followed");
-        assert!(remove(&s, "../x").is_empty() && remove(&s, "").is_empty());
+        assert!(root.join("20261209-101010-ffff-0000beef/sub").is_dir(), "another workspace's");
+        assert!(root.join("20261209-101010-ffff-0000cafe").is_dir(), "unmarked");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes.iter().all(|n| n.contains("not marked as this workspace's")), "{notes:?}");
+        assert!(remove(&s, "../x", &t.ws()).is_empty() && remove(&s, "", &t.ws()).is_empty());
     }
 
     #[test]
@@ -655,6 +700,9 @@ mod tests {
         std::fs::write(dir.join("sub/data.csv"), vec![b'x'; 2048]).unwrap();
         let m = manifest(&dir).unwrap();
         assert!(m.contains("holds 2 file(s): a.py (9 B), sub/data.csv (2.0 KB)."), "{m}");
+        // SPEC-0003 AC169: the marker is not listed.
+        std::fs::write(dir.join(MARKER), "/ws\n").unwrap();
+        assert_eq!(manifest(&dir).unwrap(), m);
         for i in 0..25 {
             std::fs::write(dir.join(format!("f{i:02}.txt")), "").unwrap();
         }

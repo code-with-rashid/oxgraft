@@ -1340,7 +1340,7 @@ impl<'a> Agent<'a> {
         if !named && std::fs::symlink_metadata(dir).is_err() {
             return Ok(grants);
         }
-        match crate::scratchpad::ensure(dir) {
+        match crate::scratchpad::ensure(dir, &self.config.workspace) {
             Ok(()) => grants.writable.push(dir.to_string_lossy().to_string()),
             Err(why) if named => return Err(why),
             Err(_) => {}
@@ -3194,7 +3194,11 @@ impl<'a> Agent<'a> {
         let mut grants = session.sandbox_grants.clone();
         grants.add(&grant);
         // GRAFT-0205: the re-run keeps the scratchpad the first run had.
-        if let Some(dir) = session.scratchpad.as_ref().filter(|d| d.exists() && crate::scratchpad::ensure(d).is_ok()) {
+        if let Some(dir) = session
+            .scratchpad
+            .as_ref()
+            .filter(|d| d.exists() && crate::scratchpad::ensure(d, &self.config.workspace).is_ok())
+        {
             grants.writable.push(dir.to_string_lossy().to_string());
         }
         // Every check again (hooks, rules, risk rails, prompts) but the loop

@@ -199,3 +199,17 @@ binds, no link refusal for entries in it. The leaf-link refusal of 499 for
 the scratchpad path itself stays (SPEC-0006 AC251, AC252). Tests:
 `sandbox::tests::the_scratchpad_has_no_protected_names_across_calls` (two
 calls, bubblewrap live), `sandbox::tests::a_link_inside_the_scratchpad_is_no_refusal`.
+
+Review fix (iteration 510, review 508 C3): prune by id (504) removed every
+`<id>-<any hash>`, and the lock check only looked at this workspace's
+session lock, so `sessions prune` in a copied workspace (same session ids)
+deleted the original's live scratchpad, and a repository shipping
+`.oxgraft/sessions/<id>.json` could name another workspace's. `ensure` now
+writes a `.oxgraft-scratchpad` marker with the canonical workspace path when
+it creates a scratchpad (left out of the post-compaction listing), and
+`remove` deletes only one whose marker names this workspace; an unmarked or
+foreign one is kept with a warning and left to the 30-day sweep. Cost: a
+scratchpad made before its workspace moved, or by a writing subagent in a
+worktree first, is now kept until the sweep (SPEC-0003 AC169). Tests:
+`session::prune_tests::prune_removes_scratchpads_best_effort` (a copied
+workspace), `scratchpad::tests::sweeps_old_scratchpads_only`.

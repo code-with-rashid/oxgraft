@@ -304,7 +304,7 @@ impl Session {
                 }
                 // Its scratchpad (GRAFT-0205), wherever the data dir is.
                 if let Some(settings) = scratch {
-                    problems.extend(crate::scratchpad::remove(settings, id));
+                    problems.extend(crate::scratchpad::remove(settings, id, workspace));
                 }
                 let backups = dir.join(id);
                 if backups.is_dir() {
@@ -640,8 +640,9 @@ mod prune_tests {
     }
 
     // SPEC-0003 AC168 (GRAFT-0205, review fix M3, iteration 504): prune finds
-    // a session's scratchpad by its id even if the workspace moved since, and
-    // one that can't be removed is reported while the rest is pruned.
+    // a session's scratchpad by its id whatever its hash, and one that can't
+    // be removed is reported while the rest is pruned. SPEC-0003 AC169
+    // (review fix C3, iteration 510): only one marked as this workspace's.
     #[test]
     fn prune_removes_scratchpads_best_effort() {
         let base = std::env::temp_dir().join(format!("oxgraft-prune-pad-{}", std::process::id()));
@@ -655,9 +656,16 @@ mod prune_tests {
             s.save().unwrap();
             ids.push(s.id);
         }
-        // Made when the workspace was elsewhere: another hash.
+        let marked = |dir: &Path, ws: &Path| {
+            crate::scratchpad::ensure(dir, ws).unwrap();
+            assert!(dir.join(crate::scratchpad::MARKER).is_file());
+        };
+        std::fs::create_dir_all(&root).unwrap();
+        // Another hash, marked as this workspace's.
+        marked(&root.join(format!("{}-0badf00d", ids[0])), &ws);
         std::fs::create_dir_all(root.join(format!("{}-0badf00d/sub", ids[0]))).unwrap();
         let stuck = root.join(format!("{}-0123abcd", ids[1]));
+        marked(&stuck, &ws);
         std::fs::create_dir_all(stuck.join("locked")).unwrap();
         std::fs::write(stuck.join("locked/f"), "x").unwrap();
         #[cfg(unix)]
@@ -665,7 +673,20 @@ mod prune_tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(stuck.join("locked"), std::fs::Permissions::from_mode(0o500)).unwrap();
         }
+        // A copy of the workspace has the same session ids: pruning there
+        // leaves the original's scratchpads alone.
+        let copy = base.join("copy");
+        std::fs::create_dir_all(Session::dir(&copy)).unwrap();
+        for entry in std::fs::read_dir(Session::dir(&ws)).unwrap().flatten() {
+            if entry.path().is_file() {
+                std::fs::copy(entry.path(), Session::dir(&copy).join(entry.file_name())).unwrap();
+            }
+        }
         let settings = crate::scratchpad::Settings { root: root.clone() };
+        let (removed, notes) = Session::prune_in(&copy, 1, false, Some(&settings)).unwrap();
+        assert_eq!(removed, vec![ids[1].clone(), ids[0].clone()]);
+        assert!(root.join(format!("{}-0badf00d/sub", ids[0])).is_dir(), "the original's is kept");
+        assert!(notes.iter().any(|n| n.contains("not marked as this workspace's")), "{notes:?}");
         let (removed, problems) = Session::prune_in(&ws, 1, false, Some(&settings)).unwrap();
         assert_eq!(removed, vec![ids[1].clone(), ids[0].clone()]);
         assert!(!root.join(format!("{}-0badf00d", ids[0])).exists(), "found by its id");
