@@ -108,11 +108,12 @@ enum Reach {
 /// the command runs: an absolute path under one is judged like the relative
 /// path it names (review fix 376).
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
-    let (volatile, positional_volatile, set) = settings(command);
+    let Settings { volatile, positional_volatile, set, values } = settings(command);
     let mut vars = Vars {
         volatile,
         positional_volatile,
         set,
+        line_values: values,
         mentions: line_mentions_verb(command),
         line_verb: mentions_verb(command),
         finds: captures_pids(command),
@@ -136,13 +137,13 @@ fn line_mentions_verb(command: &str) -> bool {
 /// `f=~/.bashrc; rm "$f"`, `set -- rm -r ~; "$@"`): review fix 387.
 #[derive(Debug, Clone, Default)]
 struct Vars {
-    /// Name and value (quotes removed, expansions kept as text), latest last;
-    /// `None` when the value is only known when it runs.
-    names: Vec<(String, Option<String>)>,
-    /// `$0`, when known.
-    zero: Option<String>,
-    /// `$1`…, when known.
-    args: Option<Vec<String>>,
+    /// Name and the values it may hold (quotes removed, expansions kept as
+    /// text), latest last (review fix 422).
+    names: Vec<(String, Vec<Val<String>>)>,
+    /// The values `$0` may hold; none when the line didn't set it.
+    zero: Vec<Val<String>>,
+    /// The values `$1`… may hold; none when the line didn't set them.
+    args: Vec<Val<Vec<String>>>,
     /// The line has a quoted word or assignment that mentions a destructive
     /// verb (see [`line_mentions_verb`]).
     mentions: bool,
@@ -158,6 +159,9 @@ struct Vars {
     volatile: Vec<String>,
     /// The positional parameters are set or shifted in such a place.
     positional_volatile: bool,
+    /// Every value the line assigns to a name anywhere (see [`settings`]):
+    /// a volatile name may hold any of them (review fix 422).
+    line_values: Vec<(String, String)>,
     /// Every name set anywhere on the line (see [`settings`]): a command
     /// word that expands only a name not among them comes from the
     /// environment, not from text on the line (review fix 409).
@@ -204,9 +208,10 @@ fn from_environment(w: &Word, vars: &Vars) -> bool {
 /// There the text's order doesn't tell which value holds where (`x=sub; for
 /// i in 1 2; do rm -r "$x"; x=~; done`, `f() { x=~; }; x=sub; f; rm -r
 /// "$x"`), so such a name is only known when it runs (review fix 403).
-/// Third: every name set anywhere on the line, read the same way (review
-/// fix 409).
-fn settings(command: &str) -> (Vec<String>, bool, Vec<String>) {
+/// Also every name set anywhere on the line, read the same way (review
+/// fix 409), and every value an assignment there gives a name (review fix
+/// 422).
+fn settings(command: &str) -> Settings {
     let (mut names, mut anywhere): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     let mut positional = false;
     let (flat, marks) = flatten_groups_marked(command);
@@ -260,7 +265,33 @@ fn settings(command: &str) -> (Vec<String>, bool, Vec<String>) {
             bump(name);
         }
     }
-    (names, positional, anywhere)
+    // The values, read with substitutions lifted (`P=$(pgrep x)`).
+    let mut values = Vec::new();
+    let (outer, _) = lift_substitutions(command, Cx::default());
+    for part in split_quoted(&flatten_groups(&outer)) {
+        let part = part.trim();
+        match shell_sets(part) {
+            Some(Sets::Vars(vars)) => values.extend(vars),
+            Some(Sets::Positional(_)) => {}
+            None => {
+                for word in assignment_words(part).unwrap_or_default() {
+                    if let Some((name, false)) = assignment_name(&word) {
+                        let value = word.split_once('=').map_or("", |(_, v)| v);
+                        values.push((name.to_string(), value.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    Settings { volatile: names, positional_volatile: positional, set: anywhere, values }
+}
+
+/// What [`settings`] reads from a line.
+struct Settings {
+    volatile: Vec<String>,
+    positional_volatile: bool,
+    set: Vec<String>,
+    values: Vec<(String, String)>,
 }
 
 /// Whether `word` is a shell variable name.
@@ -339,54 +370,160 @@ fn touched(part: &str, args: &[Word]) -> Vec<String> {
 /// (review fix 387), while `$(mktemp -d)/..` still climbs out.
 const MKTEMP: &str = "/tmp/oxgraft-mktemp";
 
+/// The most ways one simple command may be read when the variables it
+/// expands may hold more than one value (review fix 422); more is a rail.
+const MAX_VARIANTS: usize = 64;
+
+/// A value a variable or the positional parameters may hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Val<T> {
+    /// Only known when it runs (from the environment, `read`, `unset` …).
+    Unknown,
+    /// This text.
+    Known(T),
+    /// Longer than [`MAX_VALUE`] and not a plain relative name: a rail
+    /// wherever it is read (review fix 422).
+    TooLong,
+}
+
+/// `vals` with `more` added, each once.
+fn union<T: PartialEq + Clone>(mut vals: Vec<Val<T>>, more: &[Val<T>]) -> Vec<Val<T>> {
+    for v in more {
+        if !vals.contains(v) {
+            vals.push(v.clone());
+        }
+    }
+    vals
+}
+
+/// What a value longer than [`MAX_VALUE`] counts as: only known when it runs
+/// when it is a plain relative name (`rm -r "$x"` stays a rail, `rm "$x"`
+/// doesn't), else a rail (`F=~////…/.bashrc`, `P='-1    …'`): review fix 422.
+fn too_long<T>(text: &str) -> Val<T> {
+    let plain = text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        && !text.starts_with(['/', '-'])
+        && !text.split('/').any(|c| c.is_empty() || c == "." || c == "..");
+    if plain { Val::Unknown } else { Val::TooLong }
+}
+
+/// The values a choice key (a name, or `@` for the positional parameters)
+/// may be read with, by index.
+type Pick<'a> = [(&'a str, usize)];
+
 impl Vars {
-    fn get(&self, name: &str) -> Option<&str> {
-        self.names.iter().rev().find(|(n, _)| n == name).and_then(|(_, v)| v.as_deref())
+    /// The values `name` may hold, or `None` when the line never set it
+    /// (its value comes from the environment). A name set where it may not
+    /// hold (see [`settings`]) may also hold whatever the line gives it
+    /// anywhere, or what it held before (review fix 422).
+    fn choices(&self, name: &str) -> Option<Vec<Val<String>>> {
+        let learned = self.names.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+        if !self.volatile.iter().any(|v| v == name) {
+            return learned;
+        }
+        let mut vals = union(learned.unwrap_or_default(), &[Val::Unknown]);
+        for (n, value) in &self.line_values {
+            if n == name {
+                let v = if value.len() <= MAX_VALUE { Val::Known(value.clone()) } else { too_long(value) };
+                vals = union(vals, &[v]);
+            }
+        }
+        Some(vals)
+    }
+
+    /// The single known value of `name`, if that is all it may hold.
+    fn get(&self, name: &str) -> Option<String> {
+        match self.choices(name)?.as_slice() {
+            [Val::Known(v)] => Some(v.clone()),
+            _ => None,
+        }
+    }
+
+    /// Records that `name` holds `val`: only that when `certain`, else that
+    /// or what it held before (review fix 422; before, only known when it
+    /// runs, so `true && F=~/.bashrc; rm $F` was allowed).
+    fn set(&mut self, name: &str, val: Val<String>, certain: bool) {
+        let vals =
+            if certain { vec![val] } else { union(self.choices(name).unwrap_or_else(|| vec![Val::Unknown]), &[val]) };
+        self.names.push((name.to_string(), vals));
+    }
+
+    /// Records the positional parameters `vals`, like [`Vars::set`]; where
+    /// they are set or shifted in a loop, function body, group or branch,
+    /// they may also be what they were, or anything (review fix 403).
+    fn set_args(&mut self, vals: Vec<Val<Vec<String>>>, certain: bool) {
+        if self.positional_volatile {
+            self.args = union(self.arg_choices(), &union(vals, &[Val::Unknown]));
+        } else {
+            self.args = if certain { vals } else { union(self.arg_choices(), &vals) };
+        }
+    }
+
+    /// The values the positional parameters may hold.
+    fn arg_choices(&self) -> Vec<Val<Vec<String>>> {
+        if self.args.is_empty() { vec![Val::Unknown] } else { self.args.clone() }
     }
 
     /// Learns what the simple command `part` (words `args`) sets. A value
-    /// longer than [`MAX_VALUE`] is only known when it runs (review fix 401).
-    /// Only a `certain` command, one that runs whenever the line gets there
-    /// and in this shell, sets known values; elsewhere (`true || x=sub`,
-    /// `(x=sub)`, `if …; then x=sub; fi`, `x=sub &`, `echo | x=sub`, a
-    /// function body) what it sets is only known when it runs, as is what
-    /// `unset`, `read`, `shift`, `x+=…` on an unknown `x`, a nameref,
-    /// `source` or `eval` of unknown text touch (review fix 403).
+    /// longer than [`MAX_VALUE`] is only known when it runs, or a rail (see
+    /// [`too_long`]). A `certain` command, one that runs whenever the line
+    /// gets there and in this shell, sets its value; elsewhere (`true ||
+    /// x=sub`, `(x=sub)`, `if …; then x=sub; fi`, `x=sub &`, `echo | x=sub`, a
+    /// function body) the name may hold that or what it held before (review
+    /// fix 422), as after what `unset`, `read`, `x+=…` on an unknown `x`, a
+    /// nameref, `source` or `eval` of unknown text touch (review fix 403).
     fn learn(&mut self, part: &str, args: &[Word], certain: bool) {
-        let known = |vars: &Vars, name: &str, value: String| {
-            (certain && value.len() <= MAX_VALUE && !vars.volatile.iter().any(|v| v == name)).then_some(value)
-        };
+        let val = |value: String| if value.len() <= MAX_VALUE { Val::Known(value) } else { too_long(&value) };
         match shell_sets(part) {
             Some(Sets::Vars(vars)) => {
                 for (name, value) in vars {
-                    let value = known(self, &name, value);
-                    self.names.push((name, value));
+                    self.set(&name, val(value), certain);
                 }
             }
-            Some(Sets::Positional(args)) => {
-                self.args = if certain && !self.positional_volatile { capped(args) } else { None };
-            }
+            Some(Sets::Positional(args)) => self.set_args(vec![capped(args)], certain),
             None => {
                 // `x+=/../..` (with plain assignments beside it).
                 for word in assignment_words(part).unwrap_or_default() {
                     let Some((name, append)) = assignment_name(&word) else { continue };
                     let value = word.split_once('=').map_or("", |(_, v)| v);
-                    let joined = if append {
-                        self.get(name).map(|old| format!("{old}{value}"))
+                    if !append {
+                        self.set(name, val(value.to_string()), certain);
+                        continue;
+                    }
+                    let joined: Vec<Val<String>> = self
+                        .choices(name)
+                        .unwrap_or_else(|| vec![Val::Unknown])
+                        .into_iter()
+                        .map(|old| match old {
+                            Val::Known(old) => val(format!("{old}{value}")),
+                            other => other,
+                        })
+                        .collect();
+                    let vals = if certain {
+                        joined
                     } else {
-                        Some(value.to_string())
+                        union(self.choices(name).unwrap_or_else(|| vec![Val::Unknown]), &joined)
                     };
-                    let value = joined.and_then(|v| known(self, name, v));
-                    self.names.push((name.to_string(), value));
+                    self.names.push((name.to_string(), vals));
                 }
             }
         }
         for name in touched(part, args) {
-            self.names.push((name, None));
+            self.set(&name, Val::Unknown, certain);
         }
         let first = args.first().map(|(v, _)| program(v));
         if first.as_deref() == Some("shift") {
-            self.args = None;
+            // `shift`, `shift 2`: the later parameters move down.
+            let n = args.get(1).map_or(Some(1), |(v, _)| v.parse::<usize>().ok());
+            let shifted = self
+                .arg_choices()
+                .into_iter()
+                .map(|v| match (v, n) {
+                    (Val::Known(list), Some(n)) => Val::Known(list.get(n..).unwrap_or_default().to_vec()),
+                    (Val::TooLong, _) => Val::TooLong,
+                    _ => Val::Unknown,
+                })
+                .collect();
+            self.set_args(shifted, certain);
         }
         // `source`, `.` and `eval` of text only known when it runs may set
         // anything.
@@ -396,11 +533,39 @@ impl Vars {
             _ => false,
         };
         if unknown_code {
-            for (_, value) in &mut self.names {
-                *value = None;
+            let names: Vec<String> = self.names.iter().map(|(n, _)| n.clone()).collect();
+            for name in names {
+                self.set(&name, Val::Unknown, false);
             }
-            self.args = None;
+            self.set_args(vec![Val::Unknown], false);
         }
+    }
+
+    /// Joins what another reading of the same command learned (see
+    /// [`walk`]): each name may hold what either gave it.
+    fn merge(&mut self, other: &Vars) {
+        let mut names: Vec<&str> = Vec::new();
+        for (n, _) in self.names.iter().chain(&other.names) {
+            if !names.contains(&n.as_str()) {
+                names.push(n);
+            }
+        }
+        let mut joined = Vec::new();
+        for name in names {
+            let (a, b) = (self.choices(name), other.choices(name));
+            if a != b {
+                let vals = union(a.unwrap_or_else(|| vec![Val::Unknown]), &b.unwrap_or_else(|| vec![Val::Unknown]));
+                joined.push((name.to_string(), vals));
+            }
+        }
+        self.names.extend(joined);
+        if self.args != other.args {
+            self.args = union(self.arg_choices(), &other.arg_choices());
+        }
+        if self.zero != other.zero {
+            self.zero = union(self.zero.clone(), &other.zero);
+        }
+        self.finds = self.finds || other.finds;
     }
 
     /// `value` written so the shell reads it back as the expansion gives it:
@@ -409,7 +574,7 @@ impl Vars {
         let ifs = self.get("IFS").filter(|_| !double);
         let mut out = String::with_capacity(value.len());
         for c in value.chars() {
-            if ifs.is_some_and(|ifs| ifs.contains(c)) {
+            if ifs.as_ref().is_some_and(|ifs| ifs.contains(c)) {
                 out.push(' ');
                 continue;
             }
@@ -422,33 +587,70 @@ impl Vars {
         out
     }
 
-    /// What the expansion of `name` (`x`, `0`, `1`, `@`, `*`) is replaced by,
-    /// or `None` when it isn't known.
-    fn expansion(&self, name: &str, double: bool) -> Option<String> {
-        if matches!(name, "@" | "*") {
-            let args = self.args.as_ref()?;
-            let words: Vec<String> = args.iter().map(|a| self.render(a, double)).collect();
-            // `"$@"` is a word per argument; `"$*"` one word.
-            return Some(words.join(if double && name == "@" { "\" \"" } else { " " }));
-        }
-        let value = match name.parse::<usize>() {
-            Ok(0) => self.zero.as_deref()?,
-            Ok(n) => self.args.as_ref()?.get(n - 1).map_or("", String::as_str),
-            Err(_) => self.get(name)?,
-        };
-        Some(self.render(value, double))
+    /// The choice key of the parameter `name`: `@` for the positional ones.
+    fn key(name: &str) -> &str {
+        if matches!(name, "@" | "*") || name.parse::<usize>().is_ok_and(|n| n > 0) { "@" } else { name }
     }
 
-    /// `part` with each known expansion (`$x`, `${x}`, `$1`, `"$@"`) not in
-    /// single quotes replaced by its value, or `None` when that spends the
-    /// line's budget (review fix 401).
-    fn expand(&self, part: &str, cx: Cx<'_>) -> Option<String> {
-        if !part.contains('$') || (self.names.is_empty() && self.zero.is_none() && self.args.is_none()) {
-            return Some(part.to_string());
+    /// How many values the parameter `name` may be read with.
+    fn count(&self, name: &str) -> usize {
+        match Self::key(name) {
+            "@" => self.arg_choices().len(),
+            "0" => self.zero.len().max(1),
+            n => self.choices(n).map_or(1, |v| v.len()),
         }
+    }
+
+    /// What the expansion of `name` (`x`, `0`, `1`, `@`, `*`) is replaced by
+    /// when it is read with the value `pick` chose for it: `Ok(None)` when
+    /// that is only known when it runs, `Err` when it is too long to read.
+    fn expansion(&self, name: &str, double: bool, pick: &Pick<'_>) -> Result<Option<String>, ()> {
+        let at = pick.iter().find(|(k, _)| *k == Self::key(name)).map_or(0, |(_, i)| *i);
+        let args = || self.arg_choices().get(at).cloned().unwrap_or(Val::Unknown);
+        let value: Val<String> = if matches!(name, "@" | "*") {
+            match args() {
+                Val::Known(list) => {
+                    let words: Vec<String> = list.iter().map(|a| self.render(a, double)).collect();
+                    // `"$@"` is a word per argument; `"$*"` one word.
+                    return Ok(Some(words.join(if double && name == "@" { "\" \"" } else { " " })));
+                }
+                Val::Unknown => Val::Unknown,
+                Val::TooLong => Val::TooLong,
+            }
+        } else {
+            match name.parse::<usize>() {
+                Ok(0) => self.zero.get(at).cloned().unwrap_or(Val::Unknown),
+                Ok(n) => match args() {
+                    Val::Known(list) => Val::Known(list.get(n - 1).cloned().unwrap_or_default()),
+                    Val::Unknown => Val::Unknown,
+                    Val::TooLong => Val::TooLong,
+                },
+                Err(_) => self.choices(name).and_then(|v| v.get(at).cloned()).unwrap_or(Val::Unknown),
+            }
+        };
+        match value {
+            Val::Known(v) => Ok(Some(self.render(&v, double))),
+            Val::Unknown => Ok(None),
+            Val::TooLong => Err(()),
+        }
+    }
+
+    /// The parameters `part` expands outside single quotes, each once.
+    fn references(part: &str) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        Self::scan(part, |name, _, _| {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        });
+        out
+    }
+
+    /// Calls `found` with each parameter `part` expands outside single quotes,
+    /// where its `$` is and whether that is in double quotes, in order.
+    fn scan<'p>(part: &'p str, mut found: impl FnMut(&'p str, usize, bool)) {
         let bytes = part.as_bytes();
         let (mut single, mut double, mut escaped) = (false, false, false);
-        let mut out = String::with_capacity(part.len());
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
@@ -456,12 +658,8 @@ impl Vars {
                 && !single
                 && b == b'$'
                 && let Some((name, len)) = reference(&part[i + 1..])
-                && let Some(text) = self.expansion(name, double)
             {
-                if !cx.spend(text.len()) {
-                    return None;
-                }
-                out.push_str(&text);
+                found(name, i, double);
                 i += 1 + len;
                 continue;
             }
@@ -474,18 +672,97 @@ impl Vars {
             } else if b == b'"' && !single {
                 double = !double;
             }
-            let ch = part[i..].chars().next().unwrap_or_default();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += 1;
         }
+    }
+
+    /// The ways `part` reads with each known expansion (`$x`, `${x}`, `$1`,
+    /// `"$@"`) not in single quotes replaced by its value: one per mix of
+    /// the values its variables may hold (review fix 422), or `None` when
+    /// that spends the line's budget, there are more than [`MAX_VARIANTS`],
+    /// or a value is too long to read (review fix 401).
+    fn expand(&self, part: &str, cx: Cx<'_>) -> Option<Vec<String>> {
+        let none_set =
+            self.names.is_empty() && self.zero.is_empty() && self.args.is_empty() && self.volatile.is_empty();
+        if !part.contains('$') || none_set {
+            return Some(vec![part.to_string()]);
+        }
+        // The keys read with more than one value, and how many each has.
+        let mut forks: Vec<(&str, usize)> = Vec::new();
+        for name in Self::references(part) {
+            let key = Self::key(name);
+            let n = self.count(name);
+            if n > 1 && !forks.iter().any(|(k, _)| *k == key) {
+                forks.push((key, n));
+            }
+        }
+        let total = forks.iter().try_fold(1usize, |acc, (_, n)| acc.checked_mul(*n).filter(|t| *t <= MAX_VARIANTS))?;
+        let mut out: Vec<String> = Vec::new();
+        for mut combo in 0..total {
+            let pick: Vec<(&str, usize)> = forks
+                .iter()
+                .map(|(k, n)| {
+                    let at = combo % n;
+                    combo /= n;
+                    (*k, at)
+                })
+                .collect();
+            let text = self.expand_one(part, cx, &pick)?;
+            if total > 1 && !cx.spend(text.len()) {
+                return None;
+            }
+            if !out.contains(&text) {
+                out.push(text);
+            }
+        }
+        Some(out)
+    }
+
+    /// `part` read with the values `pick` chose (see [`Vars::expand`]).
+    fn expand_one(&self, part: &str, cx: Cx<'_>, pick: &Pick<'_>) -> Option<String> {
+        let mut out = String::with_capacity(part.len());
+        let mut copied = 0;
+        let mut failed = false;
+        let mut refs = Vec::new();
+        Self::scan(part, |name, at, double| refs.push((name, at, double)));
+        for (name, at, double) in refs {
+            let len = 1 + reference(&part[at + 1..]).map_or(0, |(_, n)| n);
+            match self.expansion(name, double, pick) {
+                Ok(Some(text)) => {
+                    if !cx.spend(text.len()) {
+                        failed = true;
+                        break;
+                    }
+                    out.push_str(&part[copied..at]);
+                    out.push_str(&text);
+                    copied = at + len;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed {
+            return None;
+        }
+        out.push_str(&part[copied..]);
         Some(out)
     }
 }
 
-/// `args` as positional parameters, or `None` (only known when they run)
-/// when they hold more than [`MAX_VALUE`] bytes (review fix 401).
-fn capped(args: Vec<String>) -> Option<Vec<String>> {
-    (args.iter().map(String::len).sum::<usize>() <= MAX_VALUE).then_some(args)
+/// `args` as positional parameters: known when they hold at most
+/// [`MAX_VALUE`] bytes, else only known when they run or a rail (see
+/// [`too_long`]; review fixes 401 and 422).
+fn capped(args: Vec<String>) -> Val<Vec<String>> {
+    if args.iter().map(String::len).sum::<usize>() <= MAX_VALUE {
+        Val::Known(args)
+    } else if args.iter().any(|a| too_long::<()>(a) == Val::TooLong) {
+        Val::TooLong
+    } else {
+        Val::Unknown
+    }
 }
 
 /// The parameter a `$` just before `text` expands, and the length of its
@@ -692,138 +969,182 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             .map(|j| parts[j])
             .filter(|prev| flat.get(offset(prev) + prev.len()..offset(part)).is_some_and(|s| s.trim() == "|"));
         let part = part.trim().trim_start_matches('!').trim();
-        // Variables set earlier on the line stand for their values (review fix 387).
-        let Some(expanded) = vars.expand(part, *cx) else { return Some(TOO_LARGE) };
-        let part = expanded.as_str();
-        let Some(args) = command_args(part) else {
+        // Variables set earlier on the line stand for their values (review
+        // fix 387); one that may hold more than one value is read with each
+        // (review fix 422: `true && F=~/.bashrc; rm $F`), and what the
+        // readings leave is joined.
+        let Some(readings) = vars.expand(part, *cx) else { return Some(TOO_LARGE) };
+        if let [part] = readings.as_slice() {
+            if let Some(why) = step(part, piped, &inner, certain, cx, vars, depth) {
+                return Some(why);
+            }
+            continue;
+        }
+        let (base_cx, base_vars) = (*cx, vars.clone());
+        for (n, part) in readings.iter().enumerate() {
+            let (mut c, mut v) = (base_cx, base_vars.clone());
+            if let Some(why) = step(part, piped, &inner, certain, &mut c, &mut v, depth) {
+                return Some(why);
+            }
+            if n == 0 {
+                (*cx, *vars) = (c, v);
+            } else {
+                cx.away = cx.away || c.away;
+                cx.cdpath = cx.cdpath || c.cdpath;
+                cx.depth = cx.depth.min(c.depth);
+                vars.merge(&v);
+            }
+        }
+    }
+    None
+}
+
+/// Judges the simple command `part` (variables expanded) of a line [`walk`]
+/// reads, and learns what it sets: `piped` is the command whose output feeds
+/// it, `inner` the substitutions of the line, `certain` whether it runs
+/// whenever the line gets there, in this shell.
+fn step(
+    part: &str,
+    piped: Option<&str>,
+    inner: &[String],
+    certain: bool,
+    cx: &mut Cx<'_>,
+    vars: &mut Vars,
+    depth: usize,
+) -> Option<&'static str> {
+    let Some(args) = command_args(part) else {
+        if mentions_verb(part) {
+            return Some(UNINSPECTABLE);
+        }
+        if signals::mentions_signaller(part) {
+            return Some(signals::SIGNALS);
+        }
+        return None;
+    };
+    // `CDPATH=/ cd etc`, `export CDPATH=/; cd etc`: a `cd` may go anywhere
+    // from here on (review fix 382).
+    // So may one after `shopt -s cdable_vars` (`cd etc` goes to `$etc`),
+    // a shell reading `BASH_ENV`, or `source`/`.` or `eval` of text only
+    // known when it runs, which may set `CDPATH` (review fix 421).
+    let unknown_code = match args.first().map(|(v, _)| program(v)).as_deref() {
+        Some("source" | ".") => true,
+        Some("eval") => args[1..].iter().any(|(_, p)| p.contains(ANY)),
+        _ => false,
+    };
+    cx.cdpath = cx.cdpath || ["CDPATH", "cdable_vars", "BASH_ENV"].iter().any(|n| part.contains(n)) || unknown_code;
+    // A command only known when it runs (`$x`, `eval "$x"` of a variable
+    // not set on the line) may be any text on the line that names a
+    // destructive verb (review fix 387).
+    let dynamic = |w: &Word| w.1.contains(ANY) && !from_environment(w, vars);
+
+    let unknown_command = args.first().is_some_and(dynamic)
+        || (args.first().is_some_and(|w| program(&w.0) == "eval") && args[1..].iter().any(dynamic));
+    if vars.mentions && unknown_command {
+        return Some(UNINSPECTABLE);
+    }
+    if let Some(why) = judge(&args, *cx) {
+        return Some(why);
+    }
+    // Processes signalled beyond the command's own (GRAFT-0195).
+    if let Some(why) = signals::signal_risk(&args, cx.fed, vars.finds) {
+        return Some(why);
+    }
+    vars.learn(part, &args, certain);
+    change_directory(&args, cx);
+    // `command -v pkill` looks the name up (review fix 404).
+    let lookup = args.first().is_some_and(|(v, _)| program(v) == "command")
+        && args[1..].iter().take_while(|(v, _)| v.starts_with('-')).any(|(v, _)| v.contains(['v', 'V']));
+    if lookup {
+        return None;
+    }
+    let unwrapped = unwrap(part);
+
+    // A shell, `source`, `eval` or `at` that runs code from a pipe, a
+    // here-string or a substitution runs what feeds it (review fix 388).
+    if reads_code(&args, &unwrapped) {
+        let mut feeds = here_strings(part).into_iter().map(Some).collect::<Vec<_>>();
+        if let Some(prev) = piped {
+            let Some(prevs) = vars.expand(prev.trim(), *cx) else { return Some(TOO_LARGE) };
+            feeds.extend(prevs.iter().map(|prev| printed(prev)));
+        }
+        if part.contains(SUBST_MARK) {
+            feeds.extend(inner.iter().map(|text| printed(text)));
+        }
+        // More output than can be read (review fix 401).
+        if feeds.iter().flatten().any(|text| text.len() > MAX_PRINTED || !cx.spend(text.len())) {
+            return Some(TOO_LARGE);
+        }
+        if feeds.is_empty() || feeds.iter().any(Option::is_none) {
+            if vars.line_verb {
+                return Some(UNINSPECTABLE);
+            }
+        } else {
+            for text in feeds.iter().flatten() {
+                if let Some(why) = walk(text, &mut { *cx }, &mut vars.clone(), depth + 1) {
+                    return Some(why);
+                }
+            }
+        }
+    }
+    match unwrapped {
+        Unwrapped::Plain => {
+            if let Some(why) = recall(&args, *cx, vars, depth) {
+                return Some(why);
+            }
+        }
+        Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
+            // A part of only assignments and redirections (`FOO=1 > out.txt`)
+            // has no command word (review fix 400).
+            let fed = cx.fed || args.first().is_some_and(|a| matches!(program(&a.0).as_str(), "xargs" | "parallel"));
+            // What runs behind a reserved word other than `if` and `time`
+            // (`then`, `do`, `else`, a `case` arm) may not run, or run
+            // again; a new process keeps nothing (review fix 403).
+            let same = same_shell(&args);
+            let conditional = same
+                && !matches!(
+                    args.first().map(|(v, _)| v.as_str()),
+                    Some("if" | "time" | "eval" | "command" | "builtin")
+                );
+            let uncertain = same && (cx.uncertain || !certain || conditional);
+            let mut nested = Cx { fed, uncertain, ..*cx };
+            // `env -C DIR`, `env --chdir=DIR` run the command there like
+            // a `cd` (review fix 391).
+            if let Some(dir) = env_chdir(&args) {
+                let cd = [("cd".to_string(), "cd".to_string()), dir];
+                change_directory(&cd, &mut nested);
+            }
+            let mut nested_vars = vars.clone();
+            // `sh -c 'shred -u "$0"' ~/.bashrc`: the words after the
+            // script are `$0`, `$1`… (review fix 396).
+            if let Some(params) = shell_script_args(part).map(capped) {
+                (nested_vars.zero, nested_vars.args) = match params {
+                    Val::Known(params) => {
+                        let mut params = params.into_iter();
+                        let zero = params.next().map_or(Val::Unknown, Val::Known);
+                        (vec![zero], vec![Val::Known(params.collect())])
+                    }
+                    Val::Unknown => (vec![Val::Unknown], vec![Val::Unknown]),
+                    Val::TooLong => (vec![Val::TooLong], vec![Val::TooLong]),
+                };
+            }
+            if let Some(why) = walk(&inner, &mut nested, &mut nested_vars, depth + 1) {
+                return Some(why);
+            }
+            // `if cd ~`, `eval cd /`, `time cd /` move this shell; `sh -c`,
+            // `xargs`, `timeout` and the like start a new process.
+            if same {
+                cx.away = cx.away || nested.away;
+                cx.cdpath = cx.cdpath || nested.cdpath;
+                cx.depth = nested.depth;
+                *vars = nested_vars;
+            }
+        }
+        Unwrapped::Opaque => {
             if mentions_verb(part) {
                 return Some(UNINSPECTABLE);
             }
             if signals::mentions_signaller(part) {
                 return Some(signals::SIGNALS);
-            }
-            continue;
-        };
-        // `CDPATH=/ cd etc`, `export CDPATH=/; cd etc`: a `cd` may go anywhere
-        // from here on (review fix 382).
-        // So may one after `shopt -s cdable_vars` (`cd etc` goes to `$etc`),
-        // a shell reading `BASH_ENV`, or `source`/`.` or `eval` of text only
-        // known when it runs, which may set `CDPATH` (review fix 421).
-        let unknown_code = match args.first().map(|(v, _)| program(v)).as_deref() {
-            Some("source" | ".") => true,
-            Some("eval") => args[1..].iter().any(|(_, p)| p.contains(ANY)),
-            _ => false,
-        };
-        cx.cdpath = cx.cdpath || ["CDPATH", "cdable_vars", "BASH_ENV"].iter().any(|n| part.contains(n)) || unknown_code;
-        // A command only known when it runs (`$x`, `eval "$x"` of a variable
-        // not set on the line) may be any text on the line that names a
-        // destructive verb (review fix 387).
-        let dynamic = |w: &Word| w.1.contains(ANY) && !from_environment(w, vars);
-
-        let unknown_command = args.first().is_some_and(dynamic)
-            || (args.first().is_some_and(|w| program(&w.0) == "eval") && args[1..].iter().any(dynamic));
-        if vars.mentions && unknown_command {
-            return Some(UNINSPECTABLE);
-        }
-        if let Some(why) = judge(&args, *cx) {
-            return Some(why);
-        }
-        // Processes signalled beyond the command's own (GRAFT-0195).
-        if let Some(why) = signals::signal_risk(&args, cx.fed, vars.finds) {
-            return Some(why);
-        }
-        vars.learn(part, &args, certain);
-        change_directory(&args, cx);
-        // `command -v pkill` looks the name up (review fix 404).
-        let lookup = args.first().is_some_and(|(v, _)| program(v) == "command")
-            && args[1..].iter().take_while(|(v, _)| v.starts_with('-')).any(|(v, _)| v.contains(['v', 'V']));
-        if lookup {
-            continue;
-        }
-        let unwrapped = unwrap(part);
-
-        // A shell, `source`, `eval` or `at` that runs code from a pipe, a
-        // here-string or a substitution runs what feeds it (review fix 388).
-        if reads_code(&args, &unwrapped) {
-            let mut feeds = here_strings(part).into_iter().map(Some).collect::<Vec<_>>();
-            if let Some(prev) = piped {
-                let Some(prev) = vars.expand(prev.trim(), *cx) else { return Some(TOO_LARGE) };
-                feeds.push(printed(&prev));
-            }
-            if part.contains(SUBST_MARK) {
-                feeds.extend(inner.iter().map(|text| printed(text)));
-            }
-            // More output than can be read (review fix 401).
-            if feeds.iter().flatten().any(|text| text.len() > MAX_PRINTED || !cx.spend(text.len())) {
-                return Some(TOO_LARGE);
-            }
-            if feeds.is_empty() || feeds.iter().any(Option::is_none) {
-                if vars.line_verb {
-                    return Some(UNINSPECTABLE);
-                }
-            } else {
-                for text in feeds.iter().flatten() {
-                    if let Some(why) = walk(text, &mut { *cx }, &mut vars.clone(), depth + 1) {
-                        return Some(why);
-                    }
-                }
-            }
-        }
-        match unwrapped {
-            Unwrapped::Plain => {
-                if let Some(why) = recall(&args, *cx, vars, depth) {
-                    return Some(why);
-                }
-            }
-            Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
-                // A part of only assignments and redirections (`FOO=1 > out.txt`)
-                // has no command word (review fix 400).
-                let fed =
-                    cx.fed || args.first().is_some_and(|a| matches!(program(&a.0).as_str(), "xargs" | "parallel"));
-                // What runs behind a reserved word other than `if` and `time`
-                // (`then`, `do`, `else`, a `case` arm) may not run, or run
-                // again; a new process keeps nothing (review fix 403).
-                let same = same_shell(&args);
-                let conditional = same
-                    && !matches!(
-                        args.first().map(|(v, _)| v.as_str()),
-                        Some("if" | "time" | "eval" | "command" | "builtin")
-                    );
-                let uncertain = same && (cx.uncertain || !certain || conditional);
-                let mut nested = Cx { fed, uncertain, ..*cx };
-                // `env -C DIR`, `env --chdir=DIR` run the command there like
-                // a `cd` (review fix 391).
-                if let Some(dir) = env_chdir(&args) {
-                    let cd = [("cd".to_string(), "cd".to_string()), dir];
-                    change_directory(&cd, &mut nested);
-                }
-                let mut nested_vars = vars.clone();
-                // `sh -c 'shred -u "$0"' ~/.bashrc`: the words after the
-                // script are `$0`, `$1`… (review fix 396).
-                if let Some(params) = shell_script_args(part).and_then(capped) {
-                    let mut params = params.into_iter();
-                    nested_vars.zero = params.next();
-                    nested_vars.args = Some(params.collect());
-                }
-                if let Some(why) = walk(&inner, &mut nested, &mut nested_vars, depth + 1) {
-                    return Some(why);
-                }
-                // `if cd ~`, `eval cd /`, `time cd /` move this shell; `sh -c`,
-                // `xargs`, `timeout` and the like start a new process.
-                if same {
-                    cx.away = cx.away || nested.away;
-                    cx.cdpath = cx.cdpath || nested.cdpath;
-                    cx.depth = nested.depth;
-                    *vars = nested_vars;
-                }
-            }
-            Unwrapped::Opaque => {
-                if mentions_verb(part) {
-                    return Some(UNINSPECTABLE);
-                }
-                if signals::mentions_signaller(part) {
-                    return Some(signals::SIGNALS);
-                }
             }
         }
     }
@@ -3057,6 +3378,53 @@ mod tests {
             "docker exec app sh -c 'pkill node'",
             "docker cp app:/x . && rm -r ../x",
         ]);
+    }
+
+    // Review fix 422, SPEC-0006 AC208: a name set where it may not hold may
+    // hold that value or what it held before, and each is judged; a value
+    // too long to follow that isn't a plain relative name is a rail.
+    #[test]
+    fn values_that_may_hold_are_each_judged() {
+        let slashes = "/".repeat(5000);
+        let spaces = " ".repeat(5000);
+        assert_rails(&[
+            "true && F=~/.bashrc; rm $F",
+            "{ F=~/.bashrc; rm $F; }",
+            "( F=~/.bashrc; rm $F )",
+            "if true; then F=~/.bashrc; rm \"$F\"; fi",
+            "f() { F=~/.bashrc; rm $F; }; f",
+            "true && F=/etc/hosts; rm $F",
+            "true && F=~/.bashrc; rm -f $F",
+            "true && F=~/.bashrc; truncate -s0 $F",
+            "true && T=~/.ssh; shred -u $T/id_rsa",
+            "true && P=-1; kill $P",
+            "{ P=-1; kill $P; }",
+            "true && P=$(pgrep node); kill $P",
+            "for i in 1 2; do rm \"$F\"; F=~/.bashrc; done",
+            "x=build; true && x=~; G=$x; rm $G",
+            "set -- a ~; shift; rm \"$1\"",
+            &format!("F=~{slashes}.bashrc; rm $F"),
+            &format!("F=/etc{slashes}passwd; shred -u $F"),
+            &format!("set -- ~{slashes}.bashrc; rm \"$1\""),
+            &format!("P='-1{spaces}'; kill $P"),
+            &format!("sh -c 'rm \"$0\"' ~{slashes}.bashrc"),
+        ]);
+        assert_not_rails(&[
+            "true && F=build/out.txt; rm $F",
+            "{ F=build/out.txt; rm \"$F\"; }",
+            "if [ -f a ]; then F=build/x; fi; rm -f \"$F\"",
+            "true && P=$!; kill $P",
+            "x=a; true && x=b; y=c; true && y=d; rm \"$x\" \"$y\"",
+            "set -- a b; shift; rm \"$1\"",
+            "for f in *.txt; do a=$f; b=$f; c=$f; d=$f; e=$f; echo \"$a $b $c $d $e\"; done",
+        ]);
+        // More mixes than can be read fails closed, quickly.
+        let names = ["a", "b", "c", "d", "e", "g", "h"];
+        let sets: String = names.iter().map(|n| format!("true && {n}=x; ")).collect();
+        let reads: String = names.iter().map(|n| format!("${n} ")).collect();
+        let (why, took) = timed(&format!("{sets}echo {reads}"));
+        assert_eq!(why, Some(TOO_LARGE));
+        assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
     }
 
     // Review fix 421, SPEC-0006 AC207: after `source`, `eval` of unknown

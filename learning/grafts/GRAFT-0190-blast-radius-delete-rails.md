@@ -420,3 +420,15 @@ can't read that may set it (`source ./env.sh; cd etc && rm hosts`,
 `bash` tool also drops an inherited `BASH_ENV` and `ENV` (SPEC-0006 AC207).
 Tests: `cds_after_unknown_setup_code_may_go_anywhere`,
 `shell_startup_variables_are_not_inherited`.
+
+## Review fix (iteration 422)
+
+A name set where it may not hold (`true && F=~/.bashrc`, `{ F=…; }`, a
+branch or function body) became "only known when it runs", which the
+single-file rails (`rm`, `rm -f`, `shred`, `truncate`) and `kill` treat as
+fine, so `true && F=~/.bashrc; rm $F` and `{ P=-1; kill $P; }` were
+allowed; so was a value past the 4 KiB cap (`F=~////…/.bashrc; rm $F`).
+Each name now keeps the set of values it may hold, and a command is judged
+with each (worst wins, at most 64 mixes, more is a rail); a value too long
+to follow that isn't a plain relative name is a rail (SPEC-0006 AC208).
+Test: `values_that_may_hold_are_each_judged`.

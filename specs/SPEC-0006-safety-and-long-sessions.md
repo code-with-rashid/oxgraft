@@ -970,3 +970,17 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `shopt -s cdable_vars; etc=/etc; cd etc && rm hosts` are rails. The
   `bash` tool runs commands without an inherited `BASH_ENV` or `ENV`
   either.
+- **AC208** (review fix 422, amends AC196 and AC194) A name set where it
+  may not hold (after `&&`/`||`, in a group, subshell, branch, loop or
+  function body, or touched by `read`, `unset`, `source`/`eval` of unknown
+  text …) may hold that value or what it held before, and a command that
+  reads it is judged with each (at most 64 mixes per command; more is a
+  rail); a name set in a loop, function body, group or branch may also hold
+  any value the line gives it anywhere. `shift` moves known parameters down.
+  A value or positional parameters longer than 4 KiB are only known when
+  they run when they are plain relative names, and a rail otherwise.
+  `true && F=~/.bashrc; rm $F`, `{ F=~/.bashrc; rm $F; }`,
+  `f() { F=~/.bashrc; rm $F; }; f`, `true && T=~/.ssh; shred -u $T/id_rsa`,
+  `true && P=-1; kill $P`, `true && P=$(pgrep node); kill $P`,
+  `F=~////…(5000 slashes).bashrc; rm $F` and `P='-1' + 5000 spaces; kill $P`
+  are rails; `true && F=build/out.txt; rm $F` is not.

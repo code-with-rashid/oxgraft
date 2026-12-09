@@ -172,3 +172,10 @@ allowed. It now counts wherever it follows, failing closed, unless the
 runner's first word is a subcommand that takes names (`test`, `install` …)
 or the program a run verb starts takes names (SPEC-0006 AC205). Test:
 `signallers_behind_runner_wrappers_and_options_ask`.
+
+## Review fix (iteration 422)
+
+`true && P=-1; kill $P`, `{ P=-1; kill $P; }` and
+`true && P=$(pgrep node); kill $P` were allowed: a value set where it may
+not hold was only known when it ran. Each value it may hold is now judged
+(see GRAFT-0190, SPEC-0006 AC208). Test: `values_that_may_hold_are_each_judged`.
