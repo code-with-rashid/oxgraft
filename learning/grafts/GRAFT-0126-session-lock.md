@@ -72,3 +72,12 @@ the old code had two winners within a few rounds).
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 558)
+
+`prune_in` checked each old session's lock and then deleted its files, so a
+dead process's `<id>.lock` was left behind for good (confirmed by test), and a
+process could open the session between the check and the delete. Prune now
+takes the session's lock (reclaiming a stale one) for the delete and releases
+it after, skipping a session whose lock it can't take (SPEC-0004 AC45). Test:
+session `prune_removes_stale_locks_and_keeps_sessions_in_use`.

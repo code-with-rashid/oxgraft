@@ -171,3 +171,9 @@ otherwise an error explaining how to choose one.
   drawn again, still counting from the request's start. Once the model has
   produced text or a tool call, nothing redraws it until the next turn
   (review fix M3, iteration 333).
+- **AC45** (review fix, iteration 558, amends AC16) `sessions prune` takes
+  each old session's lock while it deletes the session's files, and skips
+  a session whose lock it can't take: one in use is kept with its lock,
+  no process can open a session between prune's check and its delete, and
+  a lock left by a dead process on this host is reclaimed and removed with
+  its session (no `<id>.lock` is left behind). A dry run takes no lock.

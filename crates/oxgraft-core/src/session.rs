@@ -287,30 +287,35 @@ impl Session {
     ) -> std::io::Result<(Vec<String>, Vec<String>)> {
         let dir = Self::dir(workspace);
         let mut problems = Vec::new();
-        let old: Vec<String> = by_recency(&dir)
-            .into_iter()
-            .skip(keep)
-            .map(|(_, s)| s.id)
+        let candidates = by_recency(&dir).into_iter().skip(keep).map(|(_, s)| s.id);
+        if dry_run {
             // Never delete a session another process is using (GRAFT-0126).
-            .filter(|id| crate::lock::holder(&dir.join(format!("{id}.lock"))).is_none())
-            .collect();
-        if !dry_run {
-            for id in &old {
-                std::fs::remove_file(dir.join(format!("{id}.json")))?;
-                // The compacted history `recall` reads (GRAFT-0169).
-                let archive = dir.join(format!("{id}.archive.jsonl"));
-                if archive.exists() {
-                    std::fs::remove_file(archive)?;
-                }
-                // Its scratchpad (GRAFT-0205), wherever the data dir is.
-                if let Some(settings) = scratch {
-                    problems.extend(crate::scratchpad::remove(settings, id, workspace));
-                }
-                let backups = dir.join(id);
-                if backups.is_dir() {
-                    std::fs::remove_dir_all(backups)?;
-                }
+            let old = candidates.filter(|id| crate::lock::holder(&dir.join(format!("{id}.lock"))).is_none()).collect();
+            return Ok((old, problems));
+        }
+        let mut old = Vec::new();
+        for id in candidates {
+            // Take the session's lock while deleting it (SPEC-0004 AC45): a
+            // session in use is kept, nobody can open it between the check
+            // and the delete, and a dead process's stale lock is reclaimed and
+            // then released, so no `<id>.lock` is left behind.
+            let Ok(lock) = crate::lock::acquire(&dir, &id) else { continue };
+            std::fs::remove_file(dir.join(format!("{id}.json")))?;
+            // The compacted history `recall` reads (GRAFT-0169).
+            let archive = dir.join(format!("{id}.archive.jsonl"));
+            if archive.exists() {
+                std::fs::remove_file(archive)?;
             }
+            // Its scratchpad (GRAFT-0205), wherever the data dir is.
+            if let Some(settings) = scratch {
+                problems.extend(crate::scratchpad::remove(settings, &id, workspace));
+            }
+            let backups = dir.join(&id);
+            if backups.is_dir() {
+                std::fs::remove_dir_all(backups)?;
+            }
+            drop(lock);
+            old.push(id);
         }
         Ok((old, problems))
     }
@@ -636,6 +641,43 @@ mod prune_tests {
         assert!(!Session::dir(&ws).join(format!("{}.archive.jsonl", ids[0])).exists());
         assert!(Session::dir(&ws).join(format!("{}.archive.jsonl", ids[3])).exists());
         assert!(Session::dir(&ws).join("notes.json").exists(), "non-session files stay");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0004 AC45 (review fix, iteration 558): prune takes each old
+    // session's lock while it deletes it, so a dead process's stale lock goes
+    // with the session, and a session in use is kept with its lock.
+    #[test]
+    fn prune_removes_stale_locks_and_keeps_sessions_in_use() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-prune-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let mut s = Session::new("m", "default", &ws);
+            s.id = format!("20261125-00000{i}-bbbb");
+            s.save().unwrap();
+            ids.push(s.id);
+        }
+        let dir = Session::dir(&ws);
+        let stale = dir.join(format!("{}.lock", ids[0]));
+        std::fs::write(&stale, format!("4000000000 {} gone\n", crate::lock::hostname())).unwrap();
+        let held = crate::lock::acquire(&dir, &ids[1]).unwrap();
+        assert_eq!(Session::prune(&ws, 1, true).unwrap(), vec![ids[0].clone()]);
+        assert!(stale.exists(), "a dry run deletes nothing");
+        assert_eq!(Session::prune(&ws, 1, false).unwrap(), vec![ids[0].clone()]);
+        assert!(!stale.exists(), "the stale lock of a pruned session is removed");
+        assert!(!dir.join(format!("{}.json", ids[0])).exists());
+        assert!(dir.join(format!("{}.json", ids[1])).exists(), "a session in use is kept");
+        assert!(dir.join(format!("{}.lock", ids[1])).exists(), "with its lock");
+        drop(held);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".lock"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
