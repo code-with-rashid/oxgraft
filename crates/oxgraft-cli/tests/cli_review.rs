@@ -239,6 +239,11 @@ fn stats_restore_and_chat_undo_are_escaped() {
     assert!(all.contains(r"\x1b]0;PWNED\x07start"), "{all}");
     assert!(!all.contains('\u{1b}'), "{all:?}");
 
+    // Windows refuses control characters in file names, so the `/undo` part
+    // (which needs that file) runs elsewhere only.
+    if cfg!(windows) {
+        return;
+    }
     // Put the file back so there is something to undo.
     std::fs::write(ws.0.join(evil_path), "x\n").unwrap();
     let model = ws.script(json!([{"text": "unused"}]));
