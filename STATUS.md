@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738 and 740–741 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733 and 739 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–741 and 750–757 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733 and 739 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -168,6 +168,19 @@ read after `mv`/`ln` (unconfirmed). Questions: judge "inside a root" for hook
 pins by the path as written? refuse unknown wrappers with `./path` arguments
 in strict mode? treat every non-literal stdin to a shell as unreadable? can
 someone with a Mac check `mv .env x; cat x` under the Seatbelt profile?
+Review-regress5 fixes 750–757 (sandbox and text): with credential hiding on,
+Seatbelt also denies writes to `.env` names and hidden stores (so `mv .env x`
+and creating a `.env` fail; hard links made in the session are still not
+denied), bwrap and Seatbelt share one secret-name rule (case-insensitive),
+stores moved by `XDG_CONFIG_HOME`/`KUBECONFIG`/`GNUPGHOME`/`DOCKER_CONFIG`/
+`AWS_*_FILE`/`GH_CONFIG_DIR`/`CLOUDSDK_CONFIG` are hidden, a looping `.env`
+link is skipped, and a hidden file fails to open ("Permission denied") rather
+than reading empty. Hidden characters are judged by Default_Ignorable + Cf
+(ZWJ only between pictographs; U+0600–0605 now refused). A `400 … read body
+failed` is an overflow only when the request is ≥ 50% of the context window.
+Questions: deny `.env` creation under Seatbelt, or only unlink/rename? probe
+`file-link` on a Mac? hidden file "Permission denied" vs empty? the 50%
+threshold? keep refusing U+0600–0605?
 Triage follow-ups (714–716), behaviour changes: `bash_output` holds back a
 split UTF-8 character until the next poll; a gateway `400 … read body failed`
 compacts and retries once, and a 402/429 never counts as a context overflow;
