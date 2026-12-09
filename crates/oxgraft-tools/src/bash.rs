@@ -236,16 +236,15 @@ impl Bash {
         if foreground_only && background {
             return ToolOutput::error("background commands are not available here; run the command in the foreground");
         }
-        // A background command gets its own process group, so stopping it also stops
-        // whatever it started (a dev server under `npm run dev`, for example). So
-        // does an unconfined foreground one, which may move to the background at
-        // its timeout (GRAFT-0141); a sandboxed one is killed at its timeout.
+        // Every command gets its own process group, so stopping it also stops
+        // whatever it started (a dev server under `npm run dev`, for example):
+        // a background command when it is stopped, a foreground one at its
+        // timeout or on Ctrl-C, sandboxed or not, a custom tool's included
+        // (review fix, SPEC-0002 AC114). An unconfined foreground command may
+        // instead move to the background at its timeout (GRAFT-0141).
         let promote = promote && sandboxed.is_none() && !foreground_only;
-        // Commands whose whole process group is stopped at their end (or timeout).
         #[cfg(unix)]
-        let group = promote || foreground_only;
-        #[cfg(unix)]
-        if background || group {
+        {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
@@ -362,11 +361,16 @@ impl Bash {
                             }
                         }
                         interrupted = cancelled;
-                        // The whole group, so nothing it started outlives it.
+                        // The whole group (process tree on Windows), so nothing
+                        // it started outlives it (SPEC-0002 AC114).
                         #[cfg(unix)]
-                        if group {
-                            crate::background::signal_pgid(pid, "KILL");
-                        }
+                        crate::background::signal_pgid(pid, "KILL");
+                        #[cfg(windows)]
+                        let _ = Command::new(crate::background::taskkill_program())
+                            .args(["/T", "/F", "/PID", &pid.to_string()])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
@@ -620,6 +624,12 @@ fn hide_shell_startup(cmd: &mut Command) {
 /// Environment variables hidden from commands the model runs: names containing
 /// KEY, TOKEN, SECRET, PASSWORD, PASSWD or CREDENTIAL (any case), except those
 /// listed in `OXGRAFT_SHELL_ENV_KEEP` (comma-separated), e.g. `GITHUB_TOKEN`.
+///
+/// git's `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` are
+/// one unit (review fix, SPEC-0002 AC113): git refuses to start when part of
+/// it is missing. They are all kept, or all hidden when one entry may hold a
+/// credential (see [`git_config_holds_secret`]); listing `GIT_CONFIG_COUNT`
+/// in `OXGRAFT_SHELL_ENV_KEEP` keeps them all.
 pub fn secret_env_names() -> Vec<String> {
     let keep: Vec<String> = std::env::var("OXGRAFT_SHELL_ENV_KEEP")
         .unwrap_or_default()
@@ -627,10 +637,79 @@ pub fn secret_env_names() -> Vec<String> {
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty())
         .collect();
-    std::env::vars_os()
-        .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| is_secret_name(k) && !keep.contains(&k.to_ascii_uppercase()))
-        .collect()
+    let vars: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
+        .collect();
+    hidden_env_names(&vars, &keep)
+}
+
+/// [`secret_env_names`] over `vars`, with `keep` already upper-cased.
+fn hidden_env_names(vars: &[(String, String)], keep: &[String]) -> Vec<String> {
+    let kept = |k: &str| keep.contains(&k.to_ascii_uppercase());
+    let mut hidden: Vec<String> = vars
+        .iter()
+        .map(|(k, _)| k)
+        .filter(|k| !is_git_config_var(k) && is_secret_name(k) && !kept(k))
+        .cloned()
+        .collect();
+    if !kept("GIT_CONFIG_COUNT") && git_config_holds_secret(vars) {
+        hidden.extend(vars.iter().map(|(k, _)| k).filter(|k| is_git_config_var(k)).cloned());
+    }
+    hidden
+}
+
+/// `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` or `GIT_CONFIG_VALUE_<n>`.
+fn is_git_config_var(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n == "GIT_CONFIG_COUNT"
+        || ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
+            .iter()
+            .any(|p| n.strip_prefix(p).is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Whether a `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` entry may carry a
+/// credential: a key such as `http.extraHeader`, `credential.helper` (any
+/// `credential.*` but `interactive` and `useHttpPath`), or one whose last part
+/// names a token, secret or password (`sendemail.smtpPass`); or a key or value
+/// holding a URL with a user name and password, or any user name on http(s)
+/// (`https://<token>@host/`).
+fn git_config_holds_secret(vars: &[(String, String)]) -> bool {
+    vars.iter().any(|(name, value)| {
+        let n = name.to_ascii_uppercase();
+        if !(n.starts_with("GIT_CONFIG_KEY_") || n.starts_with("GIT_CONFIG_VALUE_")) || !is_git_config_var(&n) {
+            return false;
+        }
+        if url_with_userinfo(value) {
+            return true;
+        }
+        if !n.starts_with("GIT_CONFIG_KEY_") {
+            return false;
+        }
+        let key = value.to_ascii_lowercase();
+        let section = key.split('.').next().unwrap_or_default();
+        let last = key.rsplit('.').next().unwrap_or_default();
+        last == "extraheader"
+            || (section == "credential" && !matches!(last, "interactive" | "usehttppath"))
+            || ["token", "secret", "pass", "credential"].iter().any(|p| last.contains(p))
+    })
+}
+
+/// Whether `text` holds `scheme://user:password@…`, or `http(s)://user@…`.
+fn url_with_userinfo(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let scheme = rest[..at].rsplit(|c: char| !c.is_ascii_alphanumeric()).next();
+        let after = &rest[at + 3..];
+        let authority = after.split(['/', '?', '#', ' ', '"', '\'']).next().unwrap_or_default();
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && (userinfo.contains(':')
+                || scheme.is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https")))
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 fn is_secret_name(name: &str) -> bool {
@@ -797,15 +876,42 @@ impl Capture {
         }
     }
 
+    /// The kept output as text. With nothing dropped, head and tail are one
+    /// stream and are decoded together; otherwise each is cut back to whole
+    /// UTF-8 characters at the gap, so a character split there is not turned
+    /// into U+FFFD (review fix, SPEC-0002 AC117).
     fn text(&self) -> String {
-        let mut text = String::from_utf8_lossy(&self.head).into_owned();
-        if self.dropped > 0 {
-            text.push_str(&format!("\n[… {} bytes dropped]\n", self.dropped));
-        }
         let (a, b) = self.tail.as_slices();
-        text.push_str(&String::from_utf8_lossy(&[a, b].concat()));
+        if self.dropped == 0 {
+            return String::from_utf8_lossy(&[&self.head[..], a, b].concat()).into_owned();
+        }
+        let head = &self.head[..utf8_complete_prefix(&self.head)];
+        let mut text = String::from_utf8_lossy(head).into_owned();
+        text.push_str(&format!("\n[… {} bytes dropped]\n", self.dropped));
+        let tail = [a, b].concat();
+        let start = tail.iter().take(3).take_while(|&&b| b & 0xC0 == 0x80).count();
+        text.push_str(&String::from_utf8_lossy(&tail[start..]));
         text
     }
+}
+
+/// Length of `bytes` without a UTF-8 sequence cut off at its end.
+fn utf8_complete_prefix(bytes: &[u8]) -> usize {
+    // A lead byte within the last 3 bytes whose sequence runs past the end.
+    for back in 1..=bytes.len().min(4) {
+        let b = bytes[bytes.len() - back];
+        if b & 0xC0 == 0x80 {
+            continue; // continuation byte: keep looking for the lead
+        }
+        let need = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if need > back { bytes.len() - back } else { bytes.len() };
+    }
+    bytes.len()
 }
 
 /// When a sandboxed command fails in a way the sandbox causes, say so, so the
@@ -1422,5 +1528,155 @@ mod tests {
         };
         let out = f.run(&Bash, json!({"command": cmd}));
         assert!(out.content.contains("characters truncated"), "{}", &out.content[..200.min(out.content.len())]);
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
+    }
+
+    // SPEC-0002 AC113 (review fix): git's GIT_CONFIG_COUNT/KEY_n/VALUE_n are
+    // kept or hidden as one unit; `GIT_CONFIG_KEY_0` is not a secret name.
+    #[test]
+    fn git_config_variables_are_kept_or_hidden_together() {
+        let plain = vars(&[
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "credential.interactive"),
+            ("GIT_CONFIG_VALUE_0", "false"),
+            ("GIT_CONFIG_KEY_1", "url.https://github.com/.insteadOf"),
+            ("GIT_CONFIG_VALUE_1", "git@github.com:"),
+            ("ANTHROPIC_API_KEY", "x"),
+        ]);
+        assert_eq!(hidden_env_names(&plain, &[]), vec!["ANTHROPIC_API_KEY".to_string()]);
+        let family =
+            ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"];
+        for (key, value) in [
+            ("http.https://example.com/.extraHeader", "AUTHORIZATION: bearer abc"),
+            ("credential.helper", "!f() { echo password=abc; }; f"),
+            ("sendemail.smtpPass", "abc"),
+            ("remote.origin.url", "https://ghp_abc@github.com/o/r.git"),
+            ("url.https://user:pw@example.com/.insteadOf", "https://example.com/"),
+            ("url.https://ghp_abc@github.com/.insteadOf", "https://github.com/"),
+            ("url.https://example.com/.insteadOf", "ssh://u:pw@example.com/"),
+        ] {
+            let mut v = plain.clone();
+            v[3].1 = key.into();
+            v[4].1 = value.into();
+            let mut want: Vec<String> = family.iter().map(|s| s.to_string()).collect();
+            want.push("ANTHROPIC_API_KEY".into());
+            assert_eq!(sorted(hidden_env_names(&v, &[])), sorted(want), "{key} = {value}");
+            // Kept on purpose: the whole family stays.
+            assert_eq!(hidden_env_names(&v, &["GIT_CONFIG_COUNT".into()]), vec!["ANTHROPIC_API_KEY".to_string()]);
+        }
+        // Not credentials: an ssh user name, a key id.
+        for (key, value) in [("url.ssh://git@github.com/.insteadOf", "https://github.com/"), ("user.signingKey", "ABC")]
+        {
+            let mut v = plain.clone();
+            v[3].1 = key.into();
+            v[4].1 = value.into();
+            assert_eq!(hidden_env_names(&v, &[]), vec!["ANTHROPIC_API_KEY".to_string()], "{key}");
+        }
+        assert!(!is_git_config_var("GIT_CONFIG_KEY_") && !is_git_config_var("GIT_CONFIG_KEY_X"));
+        assert!(is_git_config_var("GIT_CONFIG_VALUE_12"));
+    }
+
+    // SPEC-0002 AC113: with the variables filtered, git still starts.
+    #[cfg(unix)]
+    #[test]
+    fn git_runs_with_the_filtered_config_environment() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let f = Fixture::new("git-config-env");
+        let path = std::env::var("PATH").unwrap_or_default();
+        for (key, value, visible) in
+            [("user.name", "Ada", true), ("http.extraHeader", "Authorization: Bearer abc", false)]
+        {
+            let env = vars(&[
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", key),
+                ("GIT_CONFIG_VALUE_0", value),
+                ("PATH", &path),
+                ("HOME", f.dir.to_str().unwrap()),
+            ]);
+            let mut cmd = Command::new("git");
+            cmd.args(["config", "--list"]).current_dir(&f.dir).env_clear().envs(env.iter().cloned());
+            for name in hidden_env_names(&env, &[]) {
+                cmd.env_remove(name);
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{key}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(stdout.contains(&key.to_ascii_lowercase()), visible, "{key}: {stdout}");
+        }
+        // And through the tool, in whatever environment the tests run in.
+        if std::env::var_os("GIT_CONFIG_COUNT").is_some() {
+            let out = f.run(&Bash, json!({"command": "git config --list >/dev/null"}));
+            assert!(out.content.starts_with("exit code: 0"), "{}", out.content);
+        }
+    }
+
+    /// A custom tool's command: killed at its timeout, never moved.
+    #[cfg(unix)]
+    fn custom_tool_ctx(f: &Fixture) -> ToolContext<'_> {
+        ToolContext {
+            workspace: &f.dir,
+            edit_format: &oxgraft_strategies::edit::SearchReplace,
+            sandbox: &oxgraft_strategies::sandbox::NoSandbox,
+            snapshots: &f.snapshots,
+            max_output_chars: 2_000,
+            cancel: &f.cancel,
+            save_outputs: false,
+            read_images: false,
+        }
+    }
+
+    // SPEC-0002 AC114 (review fix): a command run without moving to the
+    // background (a custom tool's) stops everything it started at its timeout
+    // and on Ctrl-C, not only the shell.
+    #[cfg(unix)]
+    #[test]
+    fn killed_commands_take_their_children_with_them() {
+        let f = Fixture::new("kill-tree");
+        let input = json!({"command": "(sleep 2; touch late1.txt) & wait", "timeout_secs": 1});
+        let out = Bash.run_with(&input, &custom_tool_ctx(&f), false);
+        assert!(out.content.contains("timed out after 1s; process killed"), "{}", out.content);
+        let input = json!({"command": "(sleep 2; touch late2.txt) & wait", "timeout_secs": 30});
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                f.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let out = Bash.run_with(&input, &custom_tool_ctx(&f), false);
+            assert!(out.content.contains("interrupted by the user"), "{}", out.content);
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!f.dir.join("late1.txt").exists(), "a child outlived the timeout");
+        assert!(!f.dir.join("late2.txt").exists(), "a child outlived Ctrl-C");
+    }
+
+    // SPEC-0002 AC117 (review fix): a character split between the kept head
+    // and tail is decoded whole when nothing was dropped, and cut cleanly at
+    // the gap when bytes were.
+    #[test]
+    fn capture_never_splits_a_character() {
+        let no_file = || None;
+        let mut c = Capture::new(8);
+        c.push("aaaé".as_bytes(), &no_file); // é straddles the 4-byte head
+        c.push(b"bb", &no_file);
+        assert_eq!((c.text().as_str(), c.dropped), ("aaaébb", 0));
+        c.push("c€dd".as_bytes(), &no_file); // the tail keeps the last 4 bytes: 2 of €, then dd
+        assert!(c.dropped > 0);
+        let text = c.text();
+        assert!(!text.contains('\u{FFFD}'), "{text:?}");
+        assert!(text.starts_with("aaa\n[…") && text.ends_with("]\ndd"), "{text:?}");
+        assert_eq!(utf8_complete_prefix("a€".as_bytes()), 4);
+        assert_eq!(utf8_complete_prefix(&"a€".as_bytes()[..3]), 1);
+        assert_eq!(utf8_complete_prefix(&"😀".as_bytes()[..3]), 0);
+        assert_eq!(utf8_complete_prefix(b""), 0);
     }
 }

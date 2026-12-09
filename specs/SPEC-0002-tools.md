@@ -370,3 +370,42 @@ tools beat many overlapping ones) that is safe by default.
   when no line resembles it that much. Otherwise the new text is there for
   another reason, and the failure shows the closest-match lines around that
   line (numbered, as GRAFT-0035's hint does) in place of the note.
+- **AC113** (review fix, iteration 645; amends SPEC-0006 AC9) git's
+  `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` are
+  one unit for the secret filter of `bash`, custom tools and Oxgraft's
+  checks (`verify_command`, `--until`): `GIT_CONFIG_KEY_<n>` holds a config
+  key, not a secret, so its name alone never hides it. The whole set,
+  `GIT_CONFIG_COUNT` included, is hidden when one entry may hold a
+  credential: a key `http.extraHeader` (any URL), `credential.*` other than
+  `interactive` and `useHttpPath`, a key whose last part contains `token`,
+  `secret`, `pass` or `credential`, or a key or value holding a URL with a
+  user name and password (any user name for http and https). Otherwise
+  all of it is kept, so git sees a complete set and starts either way.
+  Listing `GIT_CONFIG_COUNT` in `OXGRAFT_SHELL_ENV_KEEP` keeps all of it.
+- **AC114** (review fix, iteration 646) Every `bash` command runs in its
+  own process group on Unix, sandboxed or not, a custom tool's included.
+  When one is killed at its timeout or on Ctrl-C, the whole group is
+  killed; on Windows the process tree is ended with `taskkill /T /F`.
+  A command that exits normally still leaves what it started in the
+  background running (unless it is a writing subagent's, SPEC-0003 AC71).
+  A process that leaves the group (`setsid`) is not covered, except under
+  bubblewrap, whose PID namespace ends with the command. Not tested: macOS
+  Seatbelt (`sandbox-exec` execs the shell, so the group is the same).
+- **AC115** (review fix, iteration 647; Codex's apply_patch grammar)
+  Consecutive `@@` lines in an `apply_patch` hunk narrow successively: each
+  anchor is sought after the line the previous one matched. An anchor
+  matches lines equal to it once both are trimmed and, only when there are
+  none, lines that contain it. A hunk with no old lines (a pure insertion)
+  goes right after the line its last anchor matched, and fails as ambiguous
+  (`ambiguous_match`, file unchanged) when its first anchor matches more
+  than one line; an anchor that matches nowhere after the previous one
+  fails as not found.
+- **AC116** (review fix, iteration 648) When `old_string` matches only with
+  whitespace tolerance (AC16), the leading and trailing newlines that were
+  trimmed off it are trimmed off `new_string` too (as many as both have),
+  so a pair like `"\nfoo()\n"` to `"\nbar()\n"` adds no blank line.
+- **AC117** (review fix, iteration 649) `bash` output kept in memory (head
+  and tail of each stream) is decoded as one text when nothing between them
+  was dropped, so the result and the saved full output never get U+FFFD for
+  a character on the head/tail boundary; when bytes were dropped, the head
+  and tail are cut back to whole characters at the gap.

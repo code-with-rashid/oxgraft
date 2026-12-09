@@ -529,7 +529,10 @@ fn keep_tail(text: &str, max: usize) -> String {
 /// passed and its combined output (tail-truncated), with a timeout.
 /// Environment variables that look like secrets (names containing KEY, TOKEN,
 /// SECRET, PASSWORD, PASSWD or CREDENTIAL), except those in OXGRAFT_SHELL_ENV_KEEP.
-/// Same rule as the bash tool (GRAFT-0094).
+/// Same rule as the bash tool (GRAFT-0094), git's `GIT_CONFIG_COUNT`/
+/// `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` included: kept or hidden as one
+/// unit (SPEC-0002 AC113). Kept in step with `oxgraft-tools`' `bash.rs`,
+/// which core can't depend on.
 pub fn secret_env_names() -> Vec<String> {
     let keep: Vec<String> = std::env::var("OXGRAFT_SHELL_ENV_KEEP")
         .unwrap_or_default()
@@ -537,14 +540,77 @@ pub fn secret_env_names() -> Vec<String> {
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| !s.is_empty())
         .collect();
-    std::env::vars_os()
-        .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| {
-            let n = k.to_ascii_uppercase();
-            ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"].iter().any(|p| n.contains(p))
-                && !keep.contains(&n)
-        })
-        .collect()
+    let vars: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
+        .collect();
+    hidden_env_names(&vars, &keep)
+}
+
+/// [`secret_env_names`] over `vars`, with `keep` already upper-cased.
+fn hidden_env_names(vars: &[(String, String)], keep: &[String]) -> Vec<String> {
+    let kept = |k: &str| keep.contains(&k.to_ascii_uppercase());
+    let secret = |k: &str| {
+        let n = k.to_ascii_uppercase();
+        ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"].iter().any(|p| n.contains(p))
+    };
+    let mut hidden: Vec<String> =
+        vars.iter().map(|(k, _)| k).filter(|k| !is_git_config_var(k) && secret(k) && !kept(k)).cloned().collect();
+    if !kept("GIT_CONFIG_COUNT") && git_config_holds_secret(vars) {
+        hidden.extend(vars.iter().map(|(k, _)| k).filter(|k| is_git_config_var(k)).cloned());
+    }
+    hidden
+}
+
+/// `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` or `GIT_CONFIG_VALUE_<n>`.
+fn is_git_config_var(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    n == "GIT_CONFIG_COUNT"
+        || ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
+            .iter()
+            .any(|p| n.strip_prefix(p).is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Whether a git config entry from the environment may carry a credential
+/// (same rule as `bash.rs`): `http.extraHeader`, `credential.*` but
+/// `interactive` and `useHttpPath`, a last key part naming a token, secret or
+/// password, or a URL with a password (any user name on http(s)).
+fn git_config_holds_secret(vars: &[(String, String)]) -> bool {
+    vars.iter().any(|(name, value)| {
+        let n = name.to_ascii_uppercase();
+        if !(n.starts_with("GIT_CONFIG_KEY_") || n.starts_with("GIT_CONFIG_VALUE_")) || !is_git_config_var(&n) {
+            return false;
+        }
+        if url_with_userinfo(value) {
+            return true;
+        }
+        if !n.starts_with("GIT_CONFIG_KEY_") {
+            return false;
+        }
+        let key = value.to_ascii_lowercase();
+        let section = key.split('.').next().unwrap_or_default();
+        let last = key.rsplit('.').next().unwrap_or_default();
+        last == "extraheader"
+            || (section == "credential" && !matches!(last, "interactive" | "usehttppath"))
+            || ["token", "secret", "pass", "credential"].iter().any(|p| last.contains(p))
+    })
+}
+
+/// Whether `text` holds `scheme://user:password@…`, or `http(s)://user@…`.
+fn url_with_userinfo(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let scheme = rest[..at].rsplit(|c: char| !c.is_ascii_alphanumeric()).next();
+        let after = &rest[at + 3..];
+        let authority = after.split(['/', '?', '#', ' ', '"', '\'']).next().unwrap_or_default();
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && (userinfo.contains(':')
+                || scheme.is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https")))
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// Whose command [`run_check`] runs (review fix 362, SPEC-0003 AC107).
@@ -1048,6 +1114,26 @@ mod tests {
     use super::*;
 
     static NEVER: AtomicBool = AtomicBool::new(false);
+
+    // SPEC-0002 AC113 (review fix): a check sees git's GIT_CONFIG_* variables
+    // whole, or none of them when one may hold a credential.
+    #[test]
+    fn git_config_variables_are_kept_or_hidden_together() {
+        let vars = |key: &str, value: &str| -> Vec<(String, String)> {
+            [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", key), ("GIT_CONFIG_VALUE_0", value), ("MY_API_KEY", "x")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(hidden_env_names(&vars("credential.interactive", "false"), &[]), vec!["MY_API_KEY"]);
+        let mut hidden = hidden_env_names(&vars("http.extraHeader", "Authorization: Bearer x"), &[]);
+        hidden.sort();
+        assert_eq!(hidden, vec!["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "MY_API_KEY"]);
+        let hidden =
+            hidden_env_names(&vars("url.https://tok@github.com/.insteadOf", "x"), &["GIT_CONFIG_COUNT".into()]);
+        assert_eq!(hidden, vec!["MY_API_KEY"]);
+        assert!(git_config_holds_secret(&vars("url.https://tok@github.com/.insteadOf", "x")));
+    }
 
     fn hook(command: &str) -> Hook {
         Hook {

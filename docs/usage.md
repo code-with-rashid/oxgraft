@@ -585,6 +585,12 @@ hides secrets from the command's own environment; on Linux, a command could
 still read Oxgraft's environment through `/proc` unless it runs in the
 `sandboxed` profile (which gets its own process namespace).
 
+git configuration passed through the environment (`GIT_CONFIG_COUNT`,
+`GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`) is passed on whole, so git keeps
+working; it is hidden whole when an entry may hold a credential
+(`http.extraHeader`, `credential.helper`, a URL with a user name and password).
+`OXGRAFT_SHELL_ENV_KEEP=GIT_CONFIG_COUNT` passes it on regardless.
+
 `verify_command` and `--until` stop whatever they started when they end: on
 Linux and macOS they run in their own process group, which is killed when the
 check exits, times out or is interrupted with Ctrl-C, so a `npm run dev &` in
