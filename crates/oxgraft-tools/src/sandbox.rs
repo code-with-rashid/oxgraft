@@ -830,6 +830,34 @@ fn seatbelt_profile(
     profile
 }
 
+/// The Seatbelt profile for a confined command. Seatbelt's path rules also
+/// deny creating paths that don't exist yet, so no placeholders are needed.
+/// The links on the way to protected names are denied as entries; one that
+/// leads to an extra writable root (`.claude -> <scratchpad>`) would leave
+/// what it protects writable through that root, so that root is denied too
+/// (review fix M3, iteration 518, SPEC-0006 AC259: fail closed, the
+/// scratchpad or grant then takes no writes; bubblewrap refuses such a link
+/// outright).
+fn seatbelt_confined_profile(
+    ws: &Path,
+    writable: &[String],
+    roots: &[PathBuf],
+    read_only: &[PathBuf],
+    ancestors: Vec<PathBuf>,
+    links: Vec<PathBuf>,
+    network: bool,
+) -> String {
+    let extra = roots.get(1..).unwrap_or_default();
+    let mut denied = read_only.to_vec();
+    for target in links.iter().filter_map(|l| l.canonicalize().ok()) {
+        if extra.contains(&target) && !denied.contains(&target) {
+            denied.push(target);
+        }
+    }
+    let literals: Vec<PathBuf> = ancestors.into_iter().chain(links).collect();
+    seatbelt_profile(ws, writable, &denied, &literals, network)
+}
+
 /// Build a command that runs `command` with writes limited to the workspace (plus
 /// `writable`) and, unless `network`, no network access. Keep the returned
 /// [`Placeholders`] alive until the command and everything it started has ended.
@@ -993,10 +1021,7 @@ fn confined_with(
         if !exec.exists() {
             return Err("sandbox-exec is not available".into());
         }
-        // Seatbelt's path rules also deny creating paths that don't exist yet,
-        // so no placeholders are needed.
-        let literals: Vec<PathBuf> = ancestors.into_iter().chain(links).collect();
-        let mut profile = seatbelt_profile(&ws, writable, &read_only, &literals, network);
+        let mut profile = seatbelt_confined_profile(&ws, writable, &roots, &read_only, ancestors, links, network);
         let mut c = Command::new(exec);
         let mut session = None;
         if let Some(p) = proxy {
@@ -1428,6 +1453,43 @@ mod tests {
         assert!(!text.contains("GDWROTE") && !text.contains("MOVED"), "{text}");
         assert!(text.contains("PADWROTE"), "{text}");
         assert_eq!(std::fs::read_to_string(pad.join("a/gd/HEAD")).unwrap(), "ref: refs/heads/main\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Review fix M3 (iteration 518), SPEC-0006 AC259: under Seatbelt a
+    // protected name that is a link to the scratchpad (or another extra
+    // writable root) denies writes to that root, not only to the link.
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_denies_a_writable_root_a_protected_link_leads_to() {
+        let base = temp_ws("sb-link-pad");
+        let (ws, pad) = (base.join("ws"), base.join("pad"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(pad.join("x")).unwrap();
+        std::os::unix::fs::symlink(&pad, ws.join(".claude")).unwrap();
+        let (ws, pad) = (ws.canonicalize().unwrap(), pad.canonicalize().unwrap());
+        let writable = [pad.to_string_lossy().to_string()];
+        let roots = writable_roots(&ws, &writable);
+        let pads = [pad.clone()];
+        let guarded = [ws.clone()];
+        let ro = read_only_paths_but(&roots, &pads);
+        assert!(!ro.contains(&pad), "{ro:?}");
+        let links = replaceable_links(&guarded, &ro);
+        assert_eq!(links, vec![ws.join(".claude")]);
+        let anc = protected_ancestors(&ro, &roots);
+        let profile = seatbelt_confined_profile(&ws, &writable, &roots, &ro, anc, links, false);
+        let subpath = format!("(subpath \"{}\")", pad.display());
+        let deny = profile.find("(deny file-write* (subpath").unwrap();
+        assert!(profile[deny..].contains(&subpath), "{profile}");
+        assert!(profile[deny..].contains(&format!("(literal \"{}\")", ws.join(".claude").display())), "{profile}");
+        // Without the link the scratchpad stays writable.
+        std::fs::remove_file(ws.join(".claude")).unwrap();
+        let ro = read_only_paths_but(&roots, &pads);
+        let links = replaceable_links(&guarded, &ro);
+        let anc = protected_ancestors(&ro, &roots);
+        let profile = seatbelt_confined_profile(&ws, &writable, &roots, &ro, anc, links, false);
+        let deny = profile.find("(deny file-write* (subpath").unwrap();
+        assert!(!profile[deny..].contains(&subpath), "{profile}");
         let _ = std::fs::remove_dir_all(&base);
     }
 

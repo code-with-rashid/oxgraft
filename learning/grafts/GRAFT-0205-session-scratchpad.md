@@ -250,3 +250,13 @@ workspace's or an expansion's names resolve to inside the pad stays
 read-only, and the directories leading to it can't be renamed (checked live
 under bubblewrap; the rest of the pad stays writable) (SPEC-0006 AC258).
 Test: `a_gitdir_in_the_scratchpad_named_by_the_workspace_stays_read_only`.
+
+Review fix (iteration 518, review 513 M3, macOS only): under Seatbelt a
+workspace protected name that is a link into an extra writable root
+(`ws/.claude -> $PAD`) was denied only as a link entry; its target, being
+an explicit writable root, stayed writable, so `ws/.claude/*` was writable
+through it (as before 509). The Seatbelt profile now also denies writes to
+an extra writable root that such a link leads to (fail closed: that pad or
+grant takes no writes while the link exists); Linux already refuses the
+link. Not run on macOS here; the generated profile is unit-tested
+(SPEC-0006 AC259). Test: `seatbelt_denies_a_writable_root_a_protected_link_leads_to`.

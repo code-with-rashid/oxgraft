@@ -1377,3 +1377,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   expansion's protected names resolve to inside the scratchpad (a
   workspace `.git` file whose `gitdir:` is there) stays read-only, with the
   directories leading to it, as before 509.
+- **AC259** (GRAFT-0205, GRAFT-0133, review fix M3, iteration 518) Under
+  Seatbelt, a protected name in the workspace that is a link to the
+  scratchpad or another extra writable path (`.claude -> <scratchpad>`)
+  denies writes to that path as well as to the link (fail closed), so what
+  the name protects is not writable through it; bubblewrap refuses such a
+  link outright (AC252).
