@@ -213,7 +213,9 @@ renders them (`pnpm site:dev`) and so does GitHub.
   `rsync --delete`. Recommendation for the maintainer: treat the rails as
   an advisory question layer and rely on the OS sandbox (write-protected
   home and root outside the workspace) as the safety boundary, rather
-  than growing the parser further. Cheap follow-ups if wanted: judge
+  than growing the parser further. (Review of 417–439 agreed: each round finds narrower
+  problems, but added modelling precision creates new ones; later fixes
+  prefer coarse fail-closed rules.) Cheap follow-ups if wanted: judge
   output redirection outside the workspace as an overwrite; make `mv` and
   `rsync --delete` with outside paths verbs. Side effects of 387–396:
   unknown tools with a quoted destructive command (`ssh host 'rm -r ~/x'`,

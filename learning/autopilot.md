@@ -131,7 +131,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Review of iterations 400–416 (rails budget and control-flow fixes, turn meter, minimal profile, fallback chain)
 - [x] Fix review 400–416 rails findings: nested pid finders, conditional values in non-recursive rails, signallers behind runner wrappers (418+)
 - [x] Fix review 400–416 fallback/profile findings: broken fallback member turns retryable into fatal, rests vs retries, merged cut-off text, chat fallback silent, allowlist and subagents, safety line in prompt overrides (430+)
-- [ ] Review of iterations 417–439 (value sets in the rails, runner fail-closed, fallback chain fixes, profile allowlist/prompt fixes)
+- [x] Review of iterations 417–439 (value sets in the rails, runner fail-closed, fallback chain fixes, profile allowlist/prompt fixes)
+- [ ] Fix review 417–439 findings with coarse fail-closed rules (shift past the end, special-builtin prefix assignments, mix enumeration slow and noisy, quoted pid finders, runner option values) (440+)
 - [x] Discovery: first reviews of freehand (microsoft/FreeHand) and janus; 13 non-harnesses ignored; grafts started:
   - [x] (414) GRAFT-0197 opt-in one-line turn meter shown to the model
   - [x] (415) GRAFT-0199 minimal-scaffolding eval profile (tool allowlist + system-prompt override)
@@ -391,5 +392,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 04:20: ADR 0017 (model-directed context pruning, proposed) written for GRAFT-0198; implementation waits for 0199 evidence and the maintainer.
 - 2026-12-09 04:30: hook interrupt during start-up was ignored (seen as a flaky macOS test); fixed (417). Review of 400–416: 3 serious rails regressions (nested `pgrep | xargs kill`, conditional values in `rm`/`shred`/`kill`, `uv run timeout 5 pkill`), 4 fallback-chain bugs; two fix agents started (R47 rails, R48 fallback/profile).
 - 2026-12-09 04:50: fixes 418–423 (rails) and 430–439 (fallback chain, profile allowlist and prompt) merged; 424–429 unused.
+- 2026-12-09 05:05: review of 417–439: 1 serious (`shift N` past the end under bash-as-sh), 4 correctness (value-set mixes up to 14 s per approval and rails on ordinary branch-configured scripts; quoted `"$(pgrep …)"` in nested scripts; runner option values); fallback/allowlist/prompt changes held up. Reviewer: findings narrower but not fewer; added precision creates new problems — fixes 440+ use coarse fail-closed rules instead (R49).
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
