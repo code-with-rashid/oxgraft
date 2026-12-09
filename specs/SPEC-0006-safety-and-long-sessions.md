@@ -1483,3 +1483,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   history expansions keep AC261's condition, where a `PATH` lookup
   (`which`, `command -v`, `compgen`), `$HOME` or a bare `cd` now count as
   reaching out.
+- **AC270** (GRAFT-0195, GRAFT-0117, review fix C2, iteration 528)
+  `xargs --replace=R` names a replacement string like `-I R`, and
+  `--replace` alone like `-i` (`{}`), so `ls /bin/k* | xargs --replace=X X
+  -9 -1` is AC267's rail; an `xargs` option the rails don't know (an
+  abbreviation such as `--repl=X`) makes it a rail too. A redirection
+  among a wrapper's options (`xargs 2>/dev/null -I{} {} -9 -1`, `timeout
+  2>/dev/null 5 kill -9 -1`) no longer hides the command: the options are
+  read without it (a wrapper with no command after them is read as
+  before).

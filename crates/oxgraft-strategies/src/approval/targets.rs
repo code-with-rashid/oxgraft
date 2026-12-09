@@ -2624,7 +2624,9 @@ fn names_program_by_input(args: &[Word], part: &str, cx: Cx<'_>) -> bool {
                 .any(|w| matches!(w[0].0.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") && w[1].0.contains("{}"))
                 && !(!cx.away && !cx.cdpath && workspace_find(part))
         }
-        Some("parallel") => true,
+        // An `xargs` option this doesn't know (`--repl=X`, an abbreviation)
+        // may name the replacement string (review fix C2, iteration 528).
+        Some("parallel" | "xargs") => true,
         _ => false,
     }
 }
@@ -6551,5 +6553,29 @@ mod tests {
             literal_loop_names("for a in x y; do $a; done; for b in $(z); do :; done"),
             ["a".to_string()].into()
         );
+    }
+
+    // Review fix C2 (iteration 528), SPEC-0006 AC270: `xargs --replace[=R]`
+    // names a replacement string like `-I R`/`-i`, an `xargs` option this
+    // doesn't know is a rail, and a redirection among a wrapper's options
+    // doesn't hide its command.
+    #[test]
+    fn xargs_long_replace_forms_and_redirections_among_options_are_read() {
+        assert_eq!(in_ws("ls /bin/k* | xargs --replace=X X -9 -1"), Some(FROM_INPUT));
+        assert_rails(&[
+            "ls /bin/k* | xargs --replace {} -9 -1",
+            "ls /bin/k* | xargs --repl=X X -9 -1",
+            "ls /bin/k* | xargs -iX X -9 -1",
+            "ls /bin/k* | xargs 2>/dev/null -I{} {} -9 -1",
+            "xargs < l -I{} {} -9 -1",
+            "timeout 2>/dev/null 5 kill -9 -1",
+            "nice 2> log -n 5 rm -rf ~",
+        ]);
+        assert_not_rails(&[
+            "git ls-files | xargs --replace=F cp F out/",
+            "find . -name '*.py' | xargs --null black",
+            "ls | xargs -r 2>/dev/null echo",
+            "timeout 2>/dev/null 60 cargo test",
+        ]);
     }
 }

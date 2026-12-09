@@ -336,3 +336,12 @@ history expansions keep 520's condition, with `PATH` lookups, `$HOME` and
 a bare `cd` counting as reaching out (SPEC-0006 AC269). Corpus: the
 everyday corpora unchanged (`for t in tests/*.sh; do $t; done` stays
 allowed). Test: `loop_variables_and_last_words_as_command_words_are_rails`.
+
+Review fix (iteration 528, review 522 C2, and a gap found while fixing
+it): `xargs --replace=X X -9 -1` wasn't read as a replacement string, and
+a redirection among a wrapper's options (`xargs 2>/dev/null -I{} {} -9
+-1`, `timeout 2>/dev/null 5 kill -9 -1`) ended the option scan, so the
+command was misread (the two `xargs` lines were allowed at the tip). `--replace[=R]` now works
+like `-I R`/`-i`, an unknown `xargs` option is a rail, and wrapper options
+are read without their redirections (SPEC-0006 AC270). Test:
+`xargs_long_replace_forms_and_redirections_among_options_are_read`.

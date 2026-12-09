@@ -1455,20 +1455,34 @@ pub fn unwrap(part: &str) -> Unwrapped {
         n => Some(program(&literal_first(&part[first.start..]))).filter(|l| is_wrapper(l)).unwrap_or(n),
     };
     if let Some((_, spec, positionals)) = PREFIXES.iter().find(|(n, _, _)| *n == name) {
-        let Some((mut i, seen)) = parse_options(&toks, 1, spec) else {
+        // A redirection may stand among the options (`xargs 2>/dev/null -I{}
+        // {} …`, `timeout <x 5 cmd`): the options are read without them
+        // (review fix 528). `read` gives where the options end and the
+        // command starts, reading only the tokens `kept`, as an index into
+        // `toks`.
+        let read = |kept: &[usize]| -> Option<(usize, Vec<Seen>)> {
+            let words: Vec<Token> = kept.iter().map(|&k| toks[k].clone()).collect();
+            let (mut i, seen) = parse_options(&words, 1, spec)?;
+            for _ in 0..*positionals {
+                // `chrt -m` has no priority: only skip a number there.
+                if name == "chrt" && !words.get(i).is_some_and(|t| t.value.parse::<i64>().is_ok()) {
+                    break;
+                }
+                i += 1;
+            }
+            if name == "sudo" {
+                i += words.iter().skip(i).take_while(|t| is_assignment(&t.value)).count();
+            }
+            Some((kept.get(i).copied().unwrap_or(toks.len()), seen))
+        };
+        // Without a command after them, read as before (`xargs <<< x`).
+        let all: Vec<usize> = (0..toks.len()).collect();
+        let Some((start, seen)) =
+            read(&unredirected(part, &toks)).filter(|(start, _)| *start < toks.len()).or_else(|| read(&all))
+        else {
             return Unwrapped::Opaque;
         };
-        for _ in 0..*positionals {
-            // `chrt -m` has no priority: only skip a number there.
-            if name == "chrt" && !toks.get(i).is_some_and(|t| t.value.parse::<i64>().is_ok()) {
-                break;
-            }
-            i += 1;
-        }
-        if name == "sudo" {
-            i += toks.iter().skip(i).take_while(|t| is_assignment(&t.value)).count();
-        }
-        let run = rest(part, &toks, i);
+        let run = rest(part, &toks, start);
         // `sudo -s`, `sudo -i`, `doas -s` with no command start a shell that reads stdin.
         let shell = match name.as_str() {
             "sudo" => saw(&seen, &["s", "i", "shell", "login"]),
@@ -1486,9 +1500,11 @@ pub fn unwrap(part: &str) -> Unwrapped {
         if name == "xargs"
             && let Unwrapped::Payload(p) = run
         {
+            // `--replace=R` is `-I R`, `--replace` alone `-i` (review fix C2,
+            // iteration 528).
             let replace = seen.iter().rev().find_map(|(n, v)| match (n.as_str(), v) {
-                ("I", Some(v)) | ("i", Some(v)) => Some(v.as_str()),
-                ("i", None) => Some("{}"),
+                ("I" | "i" | "replace", Some(v)) => Some(v.as_str()),
+                ("i" | "replace", None) => Some("{}"),
                 _ => None,
             });
             return Unwrapped::Payload(match replace {
@@ -1522,6 +1538,25 @@ pub fn unwrap(part: &str) -> Unwrapped {
         n if SHELLS.contains(&n) => script(unwrap_shell(&toks)),
         _ => Unwrapped::Plain,
     }
+}
+
+/// The indices of the tokens of `part` that aren't redirections or their
+/// targets (`2>/dev/null`, `< file`, `2> log`).
+fn unredirected(part: &str, toks: &[Token]) -> Vec<usize> {
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while let Some(t) = toks.get(i) {
+        let raw = &part[t.start..];
+        let n = redirection_op(raw);
+        if n == 0 {
+            kept.push(i);
+            i += 1;
+        } else {
+            let attached = raw[n..].starts_with(|c: char| !c.is_whitespace());
+            i += if attached { 1 } else { 2 };
+        }
+    }
+    kept
 }
 
 /// The source from token `i` on (quotes kept), or `Plain` when there is none.
