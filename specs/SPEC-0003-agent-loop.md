@@ -661,3 +661,6 @@ trips. Every step is an event on the protocol stream.
   same session ids, and a repository can ship session files) or not marked
   is kept with a warning (`kept the scratchpad …: it is not marked as this
   workspace's`), and the 30-day sweep takes it later.
+- **AC170** (review fix C2, iteration 515) The marker names the user's
+  workspace even when a writing subagent, which runs in its worktree, is
+  the first to use the scratchpad, so prune in the workspace removes it.

@@ -5854,3 +5854,39 @@ fn writing_subagents_share_the_scratchpad() {
     assert!(!child("look").expect("the read-only subagent ran").contains("Scratchpad:"));
     assert!(run.seen[0].0.contains(&note));
 }
+
+// SPEC-0003 AC170 (GRAFT-0205, review fix C2, iteration 515): a writing
+// subagent that is the first to use the scratchpad (it is rooted in its
+// worktree) marks it as the user's workspace's, so `sessions prune` there
+// removes it.
+#[test]
+fn a_writer_marks_the_scratchpad_as_the_users_workspace() {
+    let Some(ws) = git_ws("scratch-writer-mark") else { return };
+    let data = Ws::new("scratch-writer-mark-data");
+    let run = run_scratch(
+        &ws,
+        &data,
+        "workspace_write",
+        &Fixed(Answer::Yes),
+        |dir| {
+            let d = dir.display();
+            json!({"turns": [
+                {"tool_calls": [{"name": "task", "input": {"description": "w", "prompt": "write", "isolation": "worktree"}}]},
+                {"tool_calls": [{"name": "bash", "input": {"command": format!("printf hi > {d}/w.txt")}}]},
+                {"text": "REPORT: wrote"},
+                {"text": "done"}
+            ]})
+        },
+        |c, _| c.writing_subagents = true,
+    );
+    // Without an OS sandbox writing subagents are refused (SPEC-0003 AC72).
+    if !run.seen.iter().any(|(_, first)| first.starts_with("write")) {
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(run.dir.join("w.txt")).unwrap(), "hi");
+    let marker = std::fs::read_to_string(run.dir.join(oxgraft_core::scratchpad::MARKER)).unwrap();
+    assert_eq!(marker.trim_end(), ws.0.canonicalize().unwrap().to_string_lossy());
+    let settings = oxgraft_core::scratchpad::Settings { root: data.0.join("scratchpad") };
+    assert!(oxgraft_core::scratchpad::remove(&settings, &run.session.id, &ws.0).is_empty());
+    assert!(!run.dir.exists());
+}

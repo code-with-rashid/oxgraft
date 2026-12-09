@@ -246,9 +246,19 @@ pub struct AgentConfig {
     /// (`None`: it has none), so the binary's approval rails can judge paths
     /// in it like the workspace (review fix M2, iteration 503).
     pub scratchpad_notify: Option<crate::scratchpad::Notify>,
+    /// The user's workspace, which the scratchpad's marker names when a
+    /// writing subagent (rooted in its worktree) is the first to use it
+    /// (review fix C2, iteration 515). `None`: [`Self::workspace`].
+    pub scratchpad_workspace: Option<PathBuf>,
 }
 
 impl AgentConfig {
+    /// The workspace the session's scratchpad belongs to: the user's, also
+    /// in a writing subagent's worktree.
+    pub fn scratchpad_workspace(&self) -> &std::path::Path {
+        self.scratchpad_workspace.as_deref().unwrap_or(&self.workspace)
+    }
+
     pub fn new(model: &str, workspace: PathBuf) -> Self {
         Self {
             model: model.into(),
@@ -298,6 +308,7 @@ impl AgentConfig {
             argument_repair: false,
             scratchpad: None,
             scratchpad_notify: None,
+            scratchpad_workspace: None,
         }
     }
 
@@ -1190,6 +1201,7 @@ impl<'a> Agent<'a> {
             ),
         });
         let mut config = self.config.clone();
+        config.scratchpad_workspace = Some(self.config.scratchpad_workspace().to_path_buf());
         config.workspace = path.clone();
         config.model = self.backend(1).1.to_string();
         config.subagents = false;
@@ -1340,7 +1352,7 @@ impl<'a> Agent<'a> {
         if !named && std::fs::symlink_metadata(dir).is_err() {
             return Ok(grants);
         }
-        match crate::scratchpad::ensure(dir, &self.config.workspace) {
+        match crate::scratchpad::ensure(dir, self.config.scratchpad_workspace()) {
             Ok(()) => grants.writable.push(dir.to_string_lossy().to_string()),
             Err(why) if named => return Err(why),
             Err(_) => {}
@@ -3197,7 +3209,7 @@ impl<'a> Agent<'a> {
         if let Some(dir) = session
             .scratchpad
             .as_ref()
-            .filter(|d| d.exists() && crate::scratchpad::ensure(d, &self.config.workspace).is_ok())
+            .filter(|d| d.exists() && crate::scratchpad::ensure(d, self.config.scratchpad_workspace()).is_ok())
         {
             grants.writable.push(dir.to_string_lossy().to_string());
         }

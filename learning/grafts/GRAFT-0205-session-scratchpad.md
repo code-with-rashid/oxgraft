@@ -223,3 +223,11 @@ the deletes really happened. Coarse fix: the binary adds the scratchpad to
 the rails' extra roots only when the profile's sandbox confines writes
 (`confines_writes`); unconfined, deletes there ask like any outside path
 (SPEC-0006 AC255). Tests (CLI): `scratch_notify_tests::*`.
+
+Review fix (iteration 515, review 513 C2): `call_grants` and the expansion
+re-run created the pad with `self.config.workspace`, which in a writing
+subagent is its worktree, so a pad first used by a writer was marked for
+`.oxgraft/worktrees/<id>` and `sessions prune` kept it with a warning.
+`AgentConfig::scratchpad_workspace` now carries the top-level workspace into
+the writer and both calls use it (SPEC-0003 AC170). Test:
+`a_writer_marks_the_scratchpad_as_the_users_workspace`.
