@@ -2212,9 +2212,11 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         fed = fed || matches!(program(&args[k - 1].0).as_str(), "xargs" | "parallel");
         // A glob that may name a judged program counts as each (review fix
         // 467) where the runner expects its program or when it names a path
-        // (`fakeroot /bin/r*`); not a lone `*` (`du -sh *`).
+        // that may leave the workspace (`fakeroot /bin/r*`); not a lone `*`
+        // (`du -sh *`) or a path in the workspace (review fix 475: `black
+        // src/*`, `scp dist/* host:`), which can't name a system program.
         let readings =
-            if at == Some(k) || args[k].0.contains(['/', '\\']) { glob_readings(&args[k..]) } else { Vec::new() };
+            if at == Some(k) || leaves_workspace(&args[k].0) { glob_readings(&args[k..]) } else { Vec::new() };
         for here in std::iter::once(&args[k..]).chain(readings.iter().map(Vec::as_slice)) {
             if !in_container
                 && RECALLED.contains(&program(&here[0].0).as_str())
@@ -2251,6 +2253,18 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         }
     }
     None
+}
+
+/// Whether the path `word` may name something outside the workspace from
+/// its text alone: absolute (`/bin/r*`, `C:\\x`), under home (`~/bin/k*`),
+/// with a `..` component or an expansion only known when it runs (`$D/r*`):
+/// review fix 475.
+fn leaves_workspace(word: &str) -> bool {
+    let b = word.as_bytes();
+    word.starts_with(['/', '\\', '~'])
+        || word.contains(['$', '`'])
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || word.split(['/', '\\']).any(|c| c == "..")
 }
 
 /// The judged programs (destructive verbs, `find`, `chmod` …, signallers)
@@ -4807,6 +4821,13 @@ mod tests {
             "fakeroot /bin/r* -r ~/x",
             "pnpm exec /bin/[r]m -r ~/x",
             "uv run \"$TOOL\" -r ~/x",
+            // Review fix 475, SPEC-0006 AC230: a path glob outside the
+            // runner's program slot counts where it may leave the workspace.
+            "fakeroot $D/r* -r ~/x",
+            "fakeroot ../../../../bin/r? -r ~/x",
+            "fakeroot ~/bin/k?ll -9 -1",
+            "mytool /usr/bin/k* -9 -1",
+            "uv run bin/k* -9 -1",
         ]);
         assert_not_rails(&[
             "uv run python \"$SCRIPT\" ~/data",
@@ -5004,6 +5025,21 @@ mod tests {
             "docker exec app rm -r /app/node_modules",
             "$EDITOR notes.md",
             "source .venv/bin/activate && cd sub && rm -r build",
+            // Review fix 475, SPEC-0006 AC230: a path glob in the workspace
+            // is not every judged program.
+            "for d in packages/*; do (cd \"$d\" && npm test); done",
+            "for d in packages/*; do echo \"$d\"; done",
+            "black src/*",
+            "black src/* tests/*",
+            "mypy src/* --strict",
+            "shellcheck scripts/*",
+            "gofmt -w cmd/* internal/*",
+            "du -sh node_modules/* | sort -h",
+            "scp dist/* host:/var/www/",
+            "docker cp out/* app:/srv/",
+            "eslint --fix src/* --ignore-path ~/.eslintignore",
+            "npx prettier --write src/* ../shared/x",
+            "mytool src/* --out ~/out",
             "if [ -n \"$CI\" ]; then MODE=release; TARGET=x86_64; OUT=dist; V=1; else MODE=debug; TARGET=aarch64; \
              OUT=build; V=0; fi; cargo build --profile \"$MODE\" --target \"$TARGET\" && cp \
              \"target/$TARGET/$MODE/app\" \"$OUT/app-$V\"",

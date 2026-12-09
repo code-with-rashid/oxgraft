@@ -1174,3 +1174,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   /home/me; $X`, `export I""FS=,; …`, `x=I; eval ${x}FS=,; …` and `n=IFS;
   eval $n=,; …` are rails; `while IFS= read -r f; do rm "$f"; done <
   files.txt` and `eval "$(ssh-agent -s)"; ssh-add $KEY` are not.
+- **AC230** (review fix 475, amends AC222) Outside the place an unknown
+  runner expects its program, a path glob counts as each judged program it
+  may match only where the path may leave the workspace from its text
+  alone: absolute (`/bin/r*`, `C:/…`), under home (`~/bin/k?ll`), with a
+  `..` component or an expansion only known when it runs (`$D/r*`). A glob
+  under a relative path names files in the workspace, not a system
+  program. `fakeroot /bin/r* -r ~/x`, `fakeroot $D/r* -r ~/x`, `fakeroot
+  ../../../../bin/r? -r ~/x` and `uv run bin/k* -9 -1` are rails; `black
+  src/* tests/*`, `for d in packages/*; do (cd "$d" && npm test); done`,
+  `du -sh node_modules/* | sort -h`, `scp dist/* host:/var/www/` and
+  `eslint --fix src/* --ignore-path ~/.eslintignore` are not.

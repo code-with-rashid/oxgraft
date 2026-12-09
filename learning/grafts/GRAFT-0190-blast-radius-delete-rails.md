@@ -624,3 +624,17 @@ makes it stricter, and a line that may build an assigned name leaves
 `IFS` unknown (SPEC-0006 AC229). Tests:
 `ifs_set_through_quotes_or_built_names_is_followed`,
 `unquoted_expansions_split_on_an_unknown_ifs_are_rails`.
+
+## Review fix (iteration 475)
+
+467 read a glob holding `/` as each judged program it may match wherever
+it stood on an unknown program's line, so `src/*` (whose base `*` matches
+every name) made `black src/* tests/*`, `du -sh node_modules/* | sort -h`,
+`scp dist/* host:/var/www/` and `for d in packages/*; do …; done` ask
+("signals processes") and `mytool src/* --out ~/out` read as `rm --out
+~/out`. Outside the runner's program slot a path glob now counts only
+where its text may leave the workspace (absolute, `~`, `..`, or an
+expansion), as a relative path names workspace files, not a system
+program (SPEC-0006 AC230). Tests:
+`globs_and_expansions_where_a_runner_expects_its_program_are_judged`,
+`everyday_commands_stay_allowed_after_the_coarse_rules`.
