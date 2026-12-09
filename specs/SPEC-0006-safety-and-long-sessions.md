@@ -1619,3 +1619,16 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   --hard` are rails. `git config core.worktree DIR` is a key that
   redirects every later git command (AC271). `git stash -u`, `git reset
   --hard` and `git --work-tree=~ status` stay allowed.
+- **AC282** (GRAFT-0190, review fix M1, iteration 540) AC271 lets
+  everyday settings of program-running keys through: an empty value
+  (`core.pager ''`); `true`/`false` for `core.fsmonitor` (git's own
+  daemon) and `pager.<cmd>`; a known pager or editor by its name with
+  plain options (`core.pager 'less -R'`, `core.editor 'code --wait'`,
+  `'emacs -nw'`, `pager.diff 'delta --dark'`); git's own credential
+  helpers with plain options (`store`, `cache --timeout=3600`,
+  `osxkeychain`, `manager`); `gpg.program gpg2`; and a URL rewrite with
+  no transport helper in the key or value
+  (`url.git@github.com:.insteadOf https://github.com/`). Any other
+  program, an option with an expansion or a shell metacharacter (`less
+  $(id)`, `code -w; id`, `vim -c "!id"`), a `!` helper, or a value of
+  `core.hooksPath` still asks.

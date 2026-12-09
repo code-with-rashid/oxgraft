@@ -1271,6 +1271,90 @@ fn git_program_settings(part: &str) -> Vec<String> {
     out
 }
 
+/// Pagers and editors an everyday `core.pager`, `core.editor`,
+/// `sequence.editor` or `pager.<cmd>` names (review fix M1, iteration 540).
+const VIEWERS: &[&str] = &[
+    "less",
+    "more",
+    "most",
+    "cat",
+    "bat",
+    "delta",
+    "diff-so-fancy",
+    "vim",
+    "vi",
+    "nvim",
+    "gvim",
+    "mvim",
+    "nano",
+    "pico",
+    "micro",
+    "emacs",
+    "emacsclient",
+    "code",
+    "code-insiders",
+    "codium",
+    "cursor",
+    "subl",
+    "mate",
+    "zed",
+    "hx",
+    "helix",
+    "kak",
+    "kate",
+    "gedit",
+    "notepad",
+    "notepad++",
+    "idea",
+    "nova",
+    "bbedit",
+];
+
+/// git's own credential helpers (review fix M1, iteration 540).
+const CREDENTIAL_HELPERS: &[&str] = &[
+    "store",
+    "cache",
+    "osxkeychain",
+    "manager",
+    "manager-core",
+    "libsecret",
+    "wincred",
+    "gnome-keyring",
+    "git-credential-manager",
+];
+
+/// Whether `git config KEY VALUE` (`key` lowercased) is an everyday setting
+/// of a program-running key that runs nothing the user didn't pick by name
+/// (review fix M1, iteration 540): an empty value; `true`/`false` for
+/// `core.fsmonitor` (git's own daemon) and `pager.<cmd>`; a pager or editor
+/// from [`VIEWERS`], or a built-in credential helper, by its name and plain
+/// options (`less -R`, `code --wait`, `cache --timeout=3600`); `gpg` or
+/// `gpg2` as `gpg.program`; a URL rewrite without a transport helper
+/// (`url.git@github.com:.insteadOf`; the rewritten URL is the key).
+fn everyday_git_setting(key: &str, value: &str) -> bool {
+    let value = value.trim();
+    let words: Vec<&str> = value.split_whitespace().collect();
+    let first = words.first().map(|w| program(w)).unwrap_or_default();
+    let plain = |w: &&str| !w.contains(['$', '`', ';', '|', '&', '<', '>', '(', ')', '!', '\\']);
+    let options = words.iter().skip(1).all(|w| w.starts_with('-') && plain(w));
+    let viewer_key = matches!(key, "core.pager" | "core.editor" | "sequence.editor") || key.starts_with("pager.");
+    let boolean =
+        matches!(value.to_ascii_lowercase().as_str(), "true" | "false" | "yes" | "no" | "on" | "off" | "0" | "1");
+    value.is_empty()
+        || ((key == "core.fsmonitor" || key.starts_with("pager.")) && boolean)
+        || (viewer_key && VIEWERS.contains(&first.as_str()) && plain(&words[0]) && options)
+        || ((key == "credential.helper" || (key.starts_with("credential.") && key.ends_with(".helper")))
+            && CREDENTIAL_HELPERS.contains(&first.as_str())
+            && plain(&words[0])
+            && options)
+        || (key == "gpg.program" && matches!(value, "gpg" | "gpg2"))
+        || ((key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
+            && !key.contains("::")
+            && !value.contains("::")
+            && words.len() == 1
+            && plain(&value))
+}
+
 /// Whether `part` gives git configuration through the environment that may
 /// run a program (review fix S3, iteration 524), coarsely: any
 /// `GIT_CONFIG_PARAMETERS` (it holds `-c` settings), a `GIT_CONFIG_KEY_n`
@@ -1390,12 +1474,7 @@ fn persistent_git_programs(part: &str) -> bool {
         [key, _, ..] if key.eq_ignore_ascii_case("core.worktree") => true,
         [key, value, ..] => {
             let key = key.to_ascii_lowercase();
-            // An everyday pager or editor by its plain name stays allowed
-            // (`git config --global core.editor vim`).
-            let viewer =
-                (key == "core.pager" || key == "core.editor" || key == "sequence.editor" || key.starts_with("pager."))
-                    && matches!(*value, "less" | "more" | "cat" | "vim" | "vi" | "nvim" | "nano" | "emacs" | "delta");
-            !key.starts_with("alias.") && !viewer && git_key_runs_programs(&key, Some(value))
+            !key.starts_with("alias.") && !everyday_git_setting(&key, value) && git_key_runs_programs(&key, Some(value))
         }
         _ => false,
     }
@@ -7587,6 +7666,41 @@ mod tests {
             "export GIT_WORK_TREE=sub; git clean -fd",
             "git --work-tree=~ status",
             "GIT_DIR=.git git status",
+        ]);
+    }
+
+    // Review fix M1 (iteration 540), SPEC-0006 AC282: everyday git settings
+    // of program-running keys stay allowed; a command line in them asks.
+    #[test]
+    fn everyday_git_settings_stay_allowed() {
+        assert_not_rails(&[
+            "git config core.pager 'less -R'",
+            "git config core.pager 'less -FRX'",
+            "git config --global core.editor 'code --wait'",
+            "git config --global core.editor 'emacs -nw'",
+            "git config --global core.editor nano",
+            "git config pager.diff 'delta --dark'",
+            "git config credential.helper store",
+            "git config --global credential.helper osxkeychain",
+            "git config --global credential.helper manager",
+            "git config credential.helper 'cache --timeout=3600'",
+            "git config core.fsmonitor true",
+            "git config core.fsmonitor false",
+            "git config pager.branch false",
+            "git config core.pager ''",
+            "git config gpg.program gpg2",
+            "git config --global url.git@github.com:.insteadOf https://github.com/",
+        ]);
+        assert_rails(&[
+            "git config core.pager 'less; kill -9 -1'",
+            "git config core.pager 'less $(id)'",
+            "git config core.editor 'vim -c \"!id\"'",
+            "git config core.editor 'code -w; id'",
+            "git config credential.helper '!f() { echo x; }; f'",
+            "git config core.fsmonitor ./x.sh",
+            "git config core.hooksPath true",
+            "git config pager.log 'sh -c id'",
+            "git config url.ext::sh.insteadOf x",
         ]);
     }
 }

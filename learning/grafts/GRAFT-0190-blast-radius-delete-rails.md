@@ -796,3 +796,13 @@ or persisting on the line) and `-c core.worktree=` now read like
 `--work-tree`; `stash -u`/`-a` and `reset --hard` from an outside work
 tree are rails like `clean`; `core.worktree` is a redirecting key for
 AC271. SPEC-0006 AC281. Test: `git_work_tree_moves_are_judged_alike`.
+
+Review fix (iteration 540, review 534 M1): AC271 asked for everyday git
+settings: a pager or editor with flags (`core.pager 'less -R'`,
+`core.editor 'code --wait'`), built-in credential helpers (`store`,
+`osxkeychain`, `cache --timeout=…`), `core.fsmonitor true`, `pager.branch
+false`, `core.pager ''`, `gpg.program gpg2` and plain `insteadOf`
+rewrites. These are now allowed when the program is a known viewer or
+helper by name with plain options; a metacharacter, expansion, `!` helper
+or an unknown program still asks. SPEC-0006 AC282. Test:
+`everyday_git_settings_stay_allowed`.
