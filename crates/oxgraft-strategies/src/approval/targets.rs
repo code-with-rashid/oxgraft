@@ -1047,9 +1047,10 @@ fn git_program_settings(part: &str) -> Vec<String> {
 /// The shell commands `part` defines as `gh` or `git` aliases, the leading
 /// `!` removed: `gh alias set NAME '!cmd'`, `gh alias set --shell NAME
 /// cmd`, `git config [set] [--global …] alias.NAME '!cmd'` and `git -c
-/// alias.NAME='!cmd'`; `None` for a `gh` alias read from stdin (`gh alias
-/// set NAME -`). An alias of other `gh`/`git` words (`gh alias set co "pr
-/// checkout"`) runs no shell (review fix 521).
+/// alias.NAME='!cmd'` (git's with `"$@"` appended, as git runs them:
+/// review fix S1, iteration 522); `None` for a `gh` alias read from stdin
+/// (`gh alias set NAME -`). An alias of other `gh`/`git` words (`gh alias
+/// set co "pr checkout"`) runs no shell (review fix 521).
 fn alias_scripts(part: &str) -> Vec<Option<String>> {
     // A word's text: its outer quotes removed, or all quotes when it mixes
     // quoted and plain text.
@@ -1083,6 +1084,9 @@ fn alias_scripts(part: &str) -> Vec<Option<String>> {
             }
         }
         "git" => {
+            // git runs a `!` alias as `sh -c 'BODY "$@"'` with the alias's
+            // arguments (review fix S1, iteration 522).
+            let appended = |body: String| Some(format!("{body} \"$@\""));
             let mut config = false;
             for (j, w) in words.iter().enumerate().skip(k + 1) {
                 // `git -c alias.k='!…'`, `-calias.k=…`.
@@ -1094,14 +1098,14 @@ fn alias_scripts(part: &str) -> Vec<Option<String>> {
                 if let Some((key, value)) = setting.as_deref().and_then(|s| s.split_once('='))
                     && key.to_ascii_lowercase().starts_with("alias.")
                 {
-                    out.extend(shell(&text(value)).map(Some));
+                    out.extend(shell(&text(value)).map(appended));
                 }
                 // `git config [--global] alias.k '!…'`.
                 if config
                     && text(w).to_ascii_lowercase().starts_with("alias.")
                     && let Some(value) = words.get(j + 1)
                 {
-                    out.extend(shell(&text(value)).map(Some));
+                    out.extend(shell(&text(value)).map(appended));
                 }
                 config = config || unquoted(w) == "config";
             }
@@ -2105,11 +2109,22 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         // `gh alias set k '!kill -9 -1'`, `git config alias.k '!rm -r ~'`:
         // a shell alias is judged as a script (review fix 521); one read
         // from stdin is a rail where the line reaches out.
+        //
+        // The alias runs with arguments the line doesn't show (git appends
+        // them to a `!` alias, gh passes them as `$1`…), so the body is
+        // walked with unknown positional parameters, and one that names a
+        // destructive verb or a signaller is a rail whatever it reads
+        // (review fix S1, iteration 522: `git -c alias.k='!rm -rf' k ~`).
         for script in alias_scripts(part) {
             match script {
                 Some(script) => {
-                    if let Some(why) = walk(&script, &mut { *cx }, &mut vars.clone(), depth + 1) {
+                    let mut nested = vars.clone();
+                    (nested.zero, nested.args) = (vec![Val::Unknown], vec![Val::Unknown]);
+                    if let Some(why) = walk(&script, &mut { *cx }, &mut nested, depth + 1) {
                         return Some(why);
+                    }
+                    if mentions_verb(&script) || signals::mentions_any_signaller(&script) {
+                        return Some(ALIAS);
                     }
                 }
                 None if vars.reaches => return Some(ALIAS),
@@ -5932,7 +5947,7 @@ mod tests {
         assert_eq!(alias_scripts("gh alias set co 'pr checkout'"), Vec::<Option<String>>::new());
         assert_eq!(alias_scripts("gh alias set k '!x y'"), vec![Some("x y".to_string())]);
         assert_eq!(alias_scripts("gh alias set k -"), vec![None]);
-        assert_eq!(alias_scripts("git -c alias.k='!x y' k"), vec![Some("x y".to_string())]);
+        assert_eq!(alias_scripts("git -c alias.k='!x y' k"), vec![Some("x y \"$@\"".to_string())]);
     }
 
     // Review fixes 519–521, SPEC-0006 AC263: everyday `xargs`, `gh alias`
@@ -5981,5 +5996,34 @@ mod tests {
         for shape in shapes {
             assert_linear(shape, 250);
         }
+    }
+
+    // Review fix S1 (iteration 522), SPEC-0006 AC264: an alias body runs
+    // with arguments the line doesn't show (git appends them to a `!` alias,
+    // gh passes them as `$1`…), so it is walked with unknown positional
+    // parameters, and one that names a destructive verb or a signaller is a
+    // rail whatever it reads.
+    #[test]
+    fn alias_bodies_run_with_unknown_arguments() {
+        assert_eq!(in_ws("git -c alias.k='!rm -rf' k ~"), Some(DELETES));
+        assert_eq!(in_ws("git -c alias.k='!kill' k -9 -1"), Some(ALIAS));
+        assert_rails(&[
+            "git -c alias.k='!kill \"$@\"' k -9 -1",
+            "git -c alias.k='!rm -r' k ~",
+            "gh alias set k '!kill \"$@\"'",
+            "gh alias set k '!kill $1 $2'",
+            "gh alias set k --shell 'pkill \"$1\"'",
+            "git config alias.k '!kill' && git k -9 -1",
+            "git config --global alias.k '!shred -u'",
+            "git config alias.k '!f() { kill \"$@\"; }; f'",
+        ]);
+        assert_not_rails(&[
+            "git config alias.up '!git fetch && git rebase'",
+            "git -c alias.x='!echo hi' x",
+            "gh alias set igrep --shell 'gh issue list --label=\"$1\" | grep \"$2\"'",
+            "git config alias.lg '!f() { git log --oneline \"$@\"; }; f'",
+            "gh alias set co 'pr checkout'",
+            "git config alias.st status",
+        ]);
     }
 }

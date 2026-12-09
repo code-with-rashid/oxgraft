@@ -1417,3 +1417,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   rebase'`, `mkdir -p build && cd $_` and the rest of the test's list) add
   no rail, and the checks of AC260–AC262 grow linearly with the line
   (AC257's comparison).
+- **AC264** (GRAFT-0190, GRAFT-0195, review fix S1, iteration 522) A
+  `gh` or `git` shell alias (AC262) runs with arguments the line doesn't
+  show: git appends them to a `!` alias (`sh -c 'BODY "$@"'`) and gh
+  passes them as `$1`…. The body is walked with unknown positional
+  parameters (git's with `"$@"` appended), and a body that names a
+  destructive verb or a signaller is a rail whatever it reads: `git -c
+  alias.k='!rm -rf' k ~`, `git -c alias.k='!kill' k -9 -1` and `gh alias
+  set k '!kill "$@"'` ask; `git config alias.up '!git fetch && git
+  rebase'` stays allowed.

@@ -728,3 +728,11 @@ rail-to-allowed, 174 allowed-to-rail (reproducers or random fuzz), no
 panics, none over 200 ms. Tests: `shell_aliases_of_gh_and_git_are_judged_as_scripts`,
 `everyday_xargs_and_alias_commands_stay_allowed`,
 `earlier_word_xargs_and_alias_checks_grow_linearly`.
+
+Review fix (iteration 522, review 522 S1): an alias body was walked with
+the outer line's (empty) positional parameters, so `git -c
+alias.k='!rm -rf' k ~` (git appends the alias's arguments) and `gh alias
+set k '!kill "$@"'` were allowed. The body is now walked with unknown
+positional parameters, git's with `"$@"` appended as git runs it, and a
+body that names a destructive verb or a signaller is a rail whatever it
+reads (coarse; SPEC-0006 AC264). Test: `alias_bodies_run_with_unknown_arguments`.
