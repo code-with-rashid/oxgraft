@@ -1821,3 +1821,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   parallel batch of reads (`parallel_reads`) after the pre-finish checklist
   withdraw the earlier answer as sequential calls do: a run stopped after
   them ends stopped.
+- **AC304** (review fix, iteration 592; amends AC4) The tokens a subagent
+  (`task`) spends are the run's: they count toward `max_session_tokens`, the
+  turn meter, the run's reported usage and the `session_finished` totals
+  (and once only in the session's per-model totals). A subagent gets what is
+  left of its parent run's budget, not a budget of its own.

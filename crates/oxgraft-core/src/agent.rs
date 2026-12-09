@@ -687,6 +687,13 @@ struct RunState {
     /// The next check is for a sandbox expansion's re-run (GRAFT-0178): the
     /// same call, already counted, so the loop guard is skipped (review fix C3).
     rerun: bool,
+    /// The run's token budget (`max_session_tokens`; for a subagent, what
+    /// its parent run had left), the tokens the run had spent when this
+    /// turn's calls started, and what its subagents spent since: added to
+    /// the run's usage after the calls (SPEC-0006 AC304).
+    budget: Option<u64>,
+    spent: u64,
+    sub_usage: Usage,
     /// A sandbox expansion's re-run is being checked and run (GRAFT-0178):
     /// a command edited at its prompt is a new call that runs without the
     /// expansion and is never offered one of its own (review fix C2,
@@ -1107,7 +1114,13 @@ impl<'a> Agent<'a> {
 
     /// Run a read-only subagent (GRAFT-0026), or a writing one in its own
     /// worktree (GRAFT-0176), and return its final report.
-    fn subagent(&self, session: &mut Session, input: &Value, emit: &mut dyn FnMut(&Event)) -> ToolOutput {
+    fn subagent(
+        &self,
+        session: &mut Session,
+        state: &mut RunState,
+        input: &Value,
+        emit: &mut dyn FnMut(&Event),
+    ) -> ToolOutput {
         let Some(prompt) = input.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty()) else {
             return ToolOutput::error("missing required field `prompt`");
         };
@@ -1145,6 +1158,10 @@ impl<'a> Agent<'a> {
                 return ToolOutput::error(format!("unknown isolation {other}; the only one is \"worktree\""));
             }
         };
+        // The subagent spends from its parent run's budget: it gets what is
+        // left of it (SPEC-0006 AC304).
+        let spent = state.spent + state.sub_usage.input_tokens + state.sub_usage.output_tokens;
+        let budget = state.budget.map(|b| b.saturating_sub(spent));
         let mut sub = Session::new(self.backend(1).1, "subagent", &self.config.workspace);
         sub.ephemeral = session.ephemeral;
         let label = input.get("description").and_then(Value::as_str).unwrap_or("subagent");
@@ -1155,7 +1172,7 @@ impl<'a> Agent<'a> {
             // GRAFT-0205: a writing subagent shares its parent's scratchpad (a
             // read-only one has no shell to use it with).
             sub.scratchpad.clone_from(&session.scratchpad);
-            match self.run_writer(&mut sub, &role, prompt, label, allowed, emit) {
+            match self.run_writer(&mut sub, &role, prompt, label, allowed, budget, emit) {
                 Ok(done) => done,
                 Err(output) => return output,
             }
@@ -1164,12 +1181,15 @@ impl<'a> Agent<'a> {
                 "{role}{prompt}\n\nYou are a read-only subagent: investigate with the available tools, then reply \
                  with a concise, specific report (file paths, line numbers, findings). Do not ask questions."
             );
-            (self.run_at(&mut sub, &task, Vec::new(), &mut |_| {}, 1, allowed, false), String::new())
+            (self.run_at(&mut sub, &task, Vec::new(), &mut |_| {}, 1, allowed, false, budget), String::new())
         };
-        // Book the subagent's tokens to the model(s) it actually used.
+        // Book the subagent's tokens to the model(s) it actually used, and to
+        // its parent run's usage (budget, turn meter, `session_finished`):
+        // the session's totals are booked here only (SPEC-0006 AC304).
         for (model, usage) in &sub.usage_by_model {
             session.add_usage(model, *usage);
         }
+        state.sub_usage.add(outcome.usage);
         match outcome.status {
             Status::Done if !outcome.final_text.trim().is_empty() => {
                 ToolOutput::ok(format!("{}{changes}", outcome.final_text))
@@ -1189,6 +1209,7 @@ impl<'a> Agent<'a> {
     /// lent the parent's [`WRITER_TOOLS`]. Returns its outcome and the note on
     /// what it changed; nothing is merged into the workspace. `Err`: the
     /// worktree could not be made (fail closed).
+    #[allow(clippy::too_many_arguments)]
     fn run_writer(
         &self,
         sub: &mut Session,
@@ -1196,6 +1217,7 @@ impl<'a> Agent<'a> {
         prompt: &str,
         label: &str,
         allowed: Option<Vec<String>>,
+        budget: Option<u64>,
         emit: &mut dyn FnMut(&Event),
     ) -> Result<(Outcome, String), ToolOutput> {
         let ws = &self.config.workspace;
@@ -1258,7 +1280,7 @@ impl<'a> Agent<'a> {
              they apply it. Do the task, check your work, then reply with a concise report of what you changed and \
              why. Do not ask questions."
         );
-        let outcome = child.run_at(sub, &task, Vec::new(), &mut |_| {}, 1, allowed, true);
+        let outcome = child.run_at(sub, &task, Vec::new(), &mut |_| {}, 1, allowed, true, budget);
         let note = match crate::worktree::finish(ws, &path, &record) {
             Ok(None) => "\n\n[Worktree: no files changed; it was removed.]".to_string(),
             Ok(Some(changes)) => format!(
@@ -1453,7 +1475,7 @@ impl<'a> Agent<'a> {
     /// Run one user task to completion. `emit` receives every protocol event;
     /// `session` is saved after every turn.
     pub fn run(&self, session: &mut Session, task: &str, emit: &mut dyn FnMut(&Event)) -> Outcome {
-        self.run_at(session, task, Vec::new(), emit, 0, None, false)
+        self.run_at(session, task, Vec::new(), emit, 0, None, false, self.config.max_session_tokens)
     }
 
     /// `run` with images (from [`Agent::attach_images`]) attached to the task's
@@ -1465,7 +1487,7 @@ impl<'a> Agent<'a> {
         images: Vec<Block>,
         emit: &mut dyn FnMut(&Event),
     ) -> Outcome {
-        self.run_at(session, task, images, emit, 0, None, false)
+        self.run_at(session, task, images, emit, 0, None, false, self.config.max_session_tokens)
     }
 
     /// Whether the approval policy lets the model `read` this path; attached files
@@ -1528,6 +1550,7 @@ impl<'a> Agent<'a> {
         depth: u32,
         tools: Option<Vec<String>>,
         writer: bool,
+        budget: Option<u64>,
     ) -> Outcome {
         emit(&Event::SessionStarted {
             protocol: PROTOCOL_VERSION,
@@ -1672,6 +1695,9 @@ impl<'a> Agent<'a> {
             pushed: 0,
             rerun: false,
             in_rerun: false,
+            budget,
+            spent: 0,
+            sub_usage: Usage::default(),
         };
         // Attached files count as read, so the model can edit them straight away.
         for path in attached {
@@ -1756,7 +1782,7 @@ impl<'a> Agent<'a> {
             // (SPEC-0003 AC121), but only when the wrap-up then fits: else the
             // turn runs as it would with the wrap-up off (review fix 378, AC127).
             // Off, this is the plain budget check.
-            if let Some(budget) = self.config.max_session_tokens
+            if let Some(budget) = state.budget
                 && crate::wrap_up::stop_before_turn(
                     budget,
                     usage.input_tokens + usage.output_tokens,
@@ -2153,7 +2179,7 @@ impl<'a> Agent<'a> {
                     && !self.config.plan_mode
                     && self.config.max_turns.saturating_sub(turn) >= crate::finish_checklist::MIN_TURNS_LEFT
                     && !self.config.cancelled()
-                    && self.config.max_session_tokens.is_none_or(|budget| used.saturating_add(context) <= budget)
+                    && state.budget.is_none_or(|budget| used.saturating_add(context) <= budget)
                 {
                     checklist_sent = true;
                     // The earlier answer can stand only if no later finish check
@@ -2302,6 +2328,7 @@ impl<'a> Agent<'a> {
             // iteration 336; SPEC-0003 AC92, AC99). Calls in a parallel batch
             // count too (SPEC-0006 AC303).
             checklist_answer = None;
+            state.spent = usage.input_tokens + usage.output_tokens;
             let mut index = 0;
             while index < calls.len() {
                 // GRAFT-0173: a run of 2+ consecutive pure reads that need no prompt
@@ -2430,6 +2457,8 @@ impl<'a> Agent<'a> {
                     images: output.images,
                 });
             }
+            // What this turn's subagents spent is the run's too (SPEC-0006 AC304).
+            usage.add(std::mem::take(&mut state.sub_usage));
             // Ctrl-C during this turn's calls (SPEC-0006 AC300): the results are
             // kept and saved, but no automatic check runs, no nudge is added and
             // nothing is compacted; the run stops interrupted.
@@ -2505,7 +2534,7 @@ impl<'a> Agent<'a> {
                     context: completion.usage.input_tokens + completion.usage.output_tokens,
                     window: self.config.context_window,
                     usage,
-                    budget: self.config.max_session_tokens,
+                    budget: state.budget,
                     price: self.config.price,
                     elapsed: run_started.elapsed(),
                 };
@@ -3567,7 +3596,7 @@ impl<'a> Agent<'a> {
             ));
         }
         if name == "task" && state.depth == 0 && self.config.subagents {
-            return Prepared::Done(self.subagent(session, input, emit));
+            return Prepared::Done(self.subagent(session, state, input, emit));
         }
         if name == crate::deferred::TOOL_SEARCH
             && state.depth == 0

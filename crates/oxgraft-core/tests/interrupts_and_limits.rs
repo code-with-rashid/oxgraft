@@ -290,3 +290,63 @@ fn parallel_reads_after_the_checklist_withdraw_the_earlier_answer() {
     assert_eq!(seq, Status::Stopped("reached max turns (4)".into()));
     assert_eq!(run("cl-par", true), seq);
 }
+
+// SPEC-0006 AC304: what a subagent spends counts toward its parent run's
+// usage and `max_session_tokens`, once in the session's totals.
+#[test]
+fn subagent_tokens_count_toward_the_run_budget() {
+    let ws = Ws::new("sub-budget");
+    let provider = Counting::new(json!([
+        {"tool_calls": [{"name": "task", "input": {"description": "d", "prompt": "look"}}]},
+        // the subagent (~2,000 output tokens in the mock)
+        {"text": "x".repeat(8_000), "tool_calls": [{"name": "ls", "input": {"path": "."}}]},
+        {"text": "report"},
+        // the parent, which should not get this far
+        {"tool_calls": [{"name": "ls", "input": {"path": "."}}]},
+        {"text": "done"}
+    ]));
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.subagents = true;
+    config.max_session_tokens = Some(3_000);
+    let (out, events, session) = run(&ws, &provider, config, &mut |_, _| {});
+    let session_total: u64 = session.usage_by_model.values().map(|u| u.input_tokens + u.output_tokens).sum();
+    let run_total = out.usage.input_tokens + out.usage.output_tokens;
+    assert!(session_total > 3_000, "the subagent did spend past the budget: {session_total}");
+    assert_eq!(out.status, Status::Stopped("token budget exhausted (3000 tokens)".into()));
+    assert_eq!(provider.calls(), 3);
+    // One run, so the run's usage is the session's: nothing counted twice.
+    assert_eq!(run_total, session_total);
+    let finished = events.iter().rev().find_map(|e| match e {
+        Event::SessionFinished { input_tokens, output_tokens, .. } => Some(input_tokens + output_tokens),
+        _ => None,
+    });
+    assert_eq!(finished, Some(session_total));
+}
+
+// SPEC-0006 AC304: the subagent gets only what is left of its parent's
+// budget, so one subagent can't spend a whole budget of its own.
+#[test]
+fn a_subagent_gets_what_is_left_of_the_budget() {
+    let ws = Ws::new("sub-left");
+    let long = "x".repeat(8_000);
+    let provider = Counting::new(json!([
+        // the parent spends ~2,000 tokens, then starts a subagent
+        {"text": long, "tool_calls": [{"name": "task", "input": {"description": "d", "prompt": "look"}}]},
+        // the subagent: its second request would be past what the parent left
+        {"text": long, "tool_calls": [{"name": "ls", "input": {"path": "."}}]},
+        {"text": long, "tool_calls": [{"name": "ls", "input": {"path": "."}}]},
+        {"text": "report"},
+        {"text": "done"}
+    ]));
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.subagents = true;
+    config.max_session_tokens = Some(3_000);
+    let (out, events, _) = run(&ws, &provider, config, &mut |_, _| {});
+    let task_result = events.iter().find_map(|e| match e {
+        Event::ToolResult { output, .. } if output.contains("subagent stopped early") => Some(output.clone()),
+        _ => None,
+    });
+    assert!(task_result.is_some_and(|o| o.contains("token budget exhausted")), "{events:?}");
+    assert_eq!(out.status, Status::Stopped("token budget exhausted (3000 tokens)".into()));
+    assert_eq!(provider.calls(), 2);
+}
