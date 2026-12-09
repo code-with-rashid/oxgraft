@@ -22,7 +22,7 @@ repo = "openai/codex"
 license = "Apache-2.0"
 language = "Rust"
 policy = "adapt"
-last_reviewed = "rust-v0.174.0"
+last_reviewed = "rust-v0.175.0"
 tag_pattern = "^rust-v\\d+\\.\\d+\\.\\d+$"
 focus = ["sandbox", "approval", "edit_format"]
 
@@ -54,7 +54,7 @@ repo = "anthropics/claude-code"
 license = "proprietary"
 language = "TypeScript"
 policy = "reference"
-last_reviewed = "v2.1.339"
+last_reviewed = "v2.1.340"
 focus = ["context", "skills", "hooks", "subagents"]
 notes = "The public repo holds issues, plugins and the changelog, not the source."
 
@@ -65,7 +65,7 @@ repo = "google-gemini/gemini-cli"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.72.1"
+last_reviewed = "v0.73.0"
 focus = ["context", "tools"]
 
 [[harness]]
