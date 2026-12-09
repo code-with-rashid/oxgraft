@@ -18,7 +18,7 @@ mod web;
 
 use oxgraft_seams::Tool;
 
-pub use bash::{Bash, ShellKind, shell_kind, shell_program};
+pub use bash::{Bash, ShellKind, shell_kind, shell_program, shell_program_for};
 pub use extra::{
     SKILL_FILE_CAP, SKILL_FRONTMATTER_CAP, Skill, SkillInfo, SkippedSkill, Todo, discover_skills,
     discover_skills_reporting, skill_dirs, skills_prompt,
@@ -111,6 +111,24 @@ pub(crate) mod testing {
     use oxgraft_strategies::edit::SearchReplace;
     use oxgraft_strategies::sandbox::NoSandbox;
     use serde_json::Value;
+
+    /// Write an executable `#!/bin/sh` script with `body` at `path`.
+    ///
+    /// A child `sh` writes it, never this process. A write descriptor opened
+    /// here is inherited by any child another test thread forks while it is
+    /// open, and until that child execs, running the script fails with
+    /// "Text file busy" (ETXTBSY). Writing elsewhere and renaming doesn't
+    /// help: the busy count belongs to the file, not its name.
+    #[cfg(unix)]
+    pub fn write_script(path: &std::path::Path, body: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not write {}", path.display());
+    }
 
     pub struct Fixture {
         pub dir: PathBuf,

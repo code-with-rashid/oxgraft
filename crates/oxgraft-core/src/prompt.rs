@@ -499,19 +499,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn slow_git_status_is_skipped_not_waited_for() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("oxgraft-prompt-slowgit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("git");
-        let script = "#!/bin/sh\nfor a; do case \"$a\" in rev-parse) echo main; exit 0;; esac; done\nexec sleep 30\n";
-        std::fs::write(&fake, script).unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by a child process, so exec can't fail with ETXTBSY.
+        crate::test_util::write_script(
+            &fake,
+            "for a; do case \"$a\" in rev-parse) echo main; exit 0;; esac; done\nexec sleep 30",
+        );
         let start = std::time::Instant::now();
-        // Retry: exec of a just-written script can fail with ETXTBSY while other tests fork.
-        let summary = (0..5)
-            .find_map(|_| git_summary_with(&dir, fake.as_os_str(), std::time::Duration::from_millis(300)))
-            .unwrap();
+        let summary = git_summary_with(&dir, fake.as_os_str(), std::time::Duration::from_millis(300)).unwrap();
         assert_eq!(summary, "- Git branch: main\n- Git status: skipped (timed out)\n");
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&dir);

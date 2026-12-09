@@ -192,6 +192,29 @@ impl Toolkit {
     }
 }
 
+/// Helpers shared by this crate's tests.
+#[cfg(all(test, unix))]
+pub(crate) mod test_util {
+    use std::path::Path;
+
+    /// Write an executable `#!/bin/sh` script with `body` at `path`.
+    ///
+    /// A child `sh` writes it, never this process. A write descriptor opened
+    /// here is inherited by any child another test thread forks while it is
+    /// open, and until that child execs, running the script fails with
+    /// "Text file busy" (ETXTBSY). Writing elsewhere and renaming doesn't
+    /// help: the busy count belongs to the file, not its name.
+    pub fn write_script(path: &Path, body: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not write {}", path.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

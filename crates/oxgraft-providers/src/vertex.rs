@@ -975,10 +975,26 @@ mod tests {
 
     #[cfg(unix)]
     fn plant(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "#!/bin/sh\necho HIJACKED-token\n").unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(path, "echo HIJACKED-token");
+    }
+
+    /// Write an executable `#!/bin/sh` script with `body` at `path`.
+    ///
+    /// A child `sh` writes it, never this process. A write descriptor opened
+    /// here is inherited by any child another test thread forks while it is
+    /// open, and until that child execs, running the script fails with
+    /// "Text file busy" (ETXTBSY). Writing elsewhere and renaming doesn't
+    /// help: the busy count belongs to the file, not its name.
+    #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not write {}", path.display());
     }
 
     // Review fix S1 (iteration 335), SPEC-0001 AC80: a gcloud planted in the
@@ -1143,8 +1159,7 @@ mod tests {
         let dir = base.join("bin");
         let program = dir.join("gcloud");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&program, "#!/bin/sh\necho ya29.ok\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&program, "echo ya29.ok");
         let source = TokenSource::Command {
             program: program.clone(),
             args: vec![],

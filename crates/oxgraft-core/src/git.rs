@@ -811,7 +811,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn planted_drivers_and_signing_programs_run_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
             return;
         }
@@ -821,8 +820,9 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let marker = dir.join("PWNED");
         let script = dir.join("evil.sh");
-        std::fs::write(&script, format!("#!/bin/sh\necho \"$@\" >> {}\ncat\n", marker.display())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by a child process: if a driver did run, exec of a file
+        // still open for writing here would fail (ETXTBSY) and hide it.
+        crate::test_util::write_script(&script, &format!("echo \"$@\" >> {}\ncat", marker.display()));
         let ok = Command::new("git").args(["init", "-q"]).current_dir(&ws).output().unwrap();
         assert!(ok.status.success());
         let s = script.display();

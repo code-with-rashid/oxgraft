@@ -4311,12 +4311,11 @@ mod tests {
         dir.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"n\xffm.inc"))
     }
 
-    /// An executable script at `path`.
+    /// An executable script at `path`, written so that running it can't
+    /// fail with ETXTBSY while other tests fork ([`crate::testing::write_script`]).
     #[cfg(target_os = "linux")]
     fn script(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testing::write_script(path, body);
     }
 
     /// What a sandboxed command appends to a config file to have the user's
