@@ -19,7 +19,9 @@ use oxgraft_seams::{EditError, EditFormat, Origin, Provenance, Seam, Strategy, S
 /// after it) is taken as a plain `@@`: its line numbers and name are ignored.
 /// When a hunk ending in blank context lines (often a stray blank line before
 /// `*** End Patch`) matches nowhere, it is matched once more without them;
-/// either way it must match exactly one place (SPEC-0002 AC96).
+/// either way it must match exactly one place (SPEC-0002 AC96). A hunk that
+/// still matches nowhere is matched once more with typographic quotes, dashes
+/// and spaces read as ASCII (GRAFT-0207); the new lines go in as given.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ApplyPatch;
 
@@ -126,7 +128,20 @@ fn unified_header(rest: &str) -> bool {
 }
 
 fn apply_hunk(lines: &mut Vec<String>, hunk: &Hunk) -> Result<(), EditError> {
-    match apply_exact(lines, hunk) {
+    match apply_tier(lines, hunk, false) {
+        // GRAFT-0207 (as codex's seek_sequence does last): read typographic
+        // quotes, dashes and spaces as ASCII. Only a unique match applies;
+        // otherwise the first error stands.
+        Err(EditError::NotFound(why)) => match apply_tier(lines, hunk, true) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(EditError::NotFound(why)),
+        },
+        other => other,
+    }
+}
+
+fn apply_tier(lines: &mut Vec<String>, hunk: &Hunk, typographic: bool) -> Result<(), EditError> {
+    match apply_exact(lines, hunk, typographic) {
         Err(EditError::NotFound(why)) => {
             // Trailing blank context lines are often added or kept by mistake
             // (a blank line before `*** End Patch`): match without them too.
@@ -138,17 +153,18 @@ fn apply_hunk(lines: &mut Vec<String>, hunk: &Hunk) -> Result<(), EditError> {
             if trimmed.old.len() == hunk.old.len() || trimmed.old.is_empty() {
                 return Err(EditError::NotFound(why));
             }
-            apply_exact(lines, &trimmed)
+            apply_exact(lines, &trimmed, typographic)
         }
         other => other,
     }
 }
 
-fn apply_exact(lines: &mut Vec<String>, hunk: &Hunk) -> Result<(), EditError> {
+fn apply_exact(lines: &mut Vec<String>, hunk: &Hunk, typographic: bool) -> Result<(), EditError> {
+    use super::typographic::{contains, lines_eq};
     let start = match &hunk.anchor {
         Some(a) => lines
             .iter()
-            .position(|l| l.trim() == a.trim() || l.contains(a.trim()))
+            .position(|l| l.trim() == a.trim() || l.contains(a.trim()) || (typographic && contains(l, a.trim())))
             .map(|i| i + 1)
             .ok_or_else(|| EditError::NotFound(format!("@@ {a}")))?,
         None => 0,
@@ -159,7 +175,7 @@ fn apply_exact(lines: &mut Vec<String>, hunk: &Hunk) -> Result<(), EditError> {
         lines.splice(at..at, hunk.new.iter().cloned());
         return Ok(());
     }
-    let eq = |a: &str, b: &str| a.trim_end() == b.trim_end();
+    let eq = |a: &str, b: &str| if typographic { lines_eq(a, b) } else { a.trim_end() == b.trim_end() };
     let n = hunk.old.len();
     let found: Vec<usize> = (start..=lines.len().saturating_sub(n))
         .filter(|&i| i + n <= lines.len() && hunk.old.iter().enumerate().all(|(j, o)| eq(&lines[i + j], o)))
@@ -242,6 +258,17 @@ mod tests {
         assert_eq!(ApplyPatch.apply("a\nb\nc\n", "@@ -2 +2 @@ fn x\n-b\n+B\n"), Ok("a\nB\nc\n".into()));
         assert!(unified_header(" -1,3 +1,4 @@") && unified_header(" -0,0 +1 @@ main"));
         assert!(!unified_header(" fn b() {") && !unified_header(" -1,x +1 @@") && !unified_header(" -1 +1"));
+    }
+
+    // SPEC-0002 AC100/AC101 (GRAFT-0207): context and removed lines written in
+    // ASCII match typographic lines as a last pass; ambiguity still fails.
+    #[test]
+    fn typographic_context_matches_as_ascii() {
+        let file = "# “Setup” — notes\nRun it\u{a0}– then stop.\nend\n";
+        let patch = "@@ # \"Setup\" - notes\n-Run it - then stop.\n+Run it twice - then stop.\n end\n";
+        assert_eq!(ApplyPatch.apply(file, patch), Ok("# “Setup” — notes\nRun it twice - then stop.\nend\n".into()));
+        let twice = "‘a’\nx\n‘a’\n";
+        assert!(matches!(ApplyPatch.apply(twice, "-'a'\n+b\n"), Err(EditError::NotFound(_))));
     }
 
     // A move is refused, not silently turned into an in-place edit (kilocode review).

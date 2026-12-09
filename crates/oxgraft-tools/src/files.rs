@@ -350,17 +350,28 @@ impl Tool for Edit {
         // Models often send \r\n-free edits for CRLF files: normalise, then restore.
         let crlf = original.contains("\r\n");
         let base = if crlf { original.replace("\r\n", "\n") } else { original.clone() };
+        // Set when an old text matched only with typographic punctuation read as ASCII (GRAFT-0207).
+        let mut typographic = false;
         let result = if batch {
-            apply_batch(&base, &input["edits"], path)
+            apply_batch(&base, &input["edits"], path, &mut typographic)
         } else if legacy {
             let old = try_tool!(str_field(input, "old_string")).replace("\r\n", "\n");
             let new = try_tool!(str_field(input, "new_string")).replace("\r\n", "\n");
             let all = input.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
             match base.matches(old.as_str()).count() {
                 _ if old.is_empty() => Err((ToolErrorKind::MalformedEdit, "`old_string` is empty".to_string())),
-                0 => whitespace_tolerant_replace(&base, &old, &new).ok_or_else(|| {
-                    (ToolErrorKind::NoMatch, format!("`old_string` not found: {:?}", truncate(&old, 200)))
-                }),
+                0 => match whitespace_tolerant_replace(&base, &old, &new) {
+                    Some(text) => Ok(text),
+                    None => match typographic_span(&base, &old) {
+                        Some((from, to)) => {
+                            typographic = true;
+                            Ok(format!("{}{new}{}", &base[..from], &base[to..]))
+                        }
+                        None => {
+                            Err((ToolErrorKind::NoMatch, format!("`old_string` not found: {:?}", truncate(&old, 200))))
+                        }
+                    },
+                },
                 // Overlapping repeats (`aa` in `aaa`) are ambiguous too, as in `edits`.
                 1 if all || !base.find(old.as_str()).is_some_and(|s| repeats_from(&base, s, &old)) => {
                     Ok(base.replacen(old.as_str(), &new, 1))
@@ -420,8 +431,14 @@ impl Tool for Edit {
         match std::fs::write(&full, &updated) {
             Ok(()) => {
                 let (before, after) = (base.lines().count(), updated.lines().count());
+                let matched = if typographic {
+                    " (matched after treating typographic quotes/dashes/spaces as ASCII; your new text was inserted \
+                     as given)"
+                } else {
+                    ""
+                };
                 ToolOutput::ok(format!(
-                    "edited {} ({before} → {after} lines){}",
+                    "edited {} ({before} → {after} lines){matched}{}",
                     display(ctx.workspace, &full),
                     syntax_note(&full, Some(&base), &updated)
                 ))
@@ -574,6 +591,47 @@ fn whitespace_tolerant_replace(base: &str, old: &str, new: &str) -> Option<Strin
     Some(out)
 }
 
+/// Typographic dashes, quotes and spaces as their ASCII look-alikes, one
+/// character for one (GRAFT-0207). The table is adapted from OpenAI Codex
+/// (`codex-rs/apply-patch/src/seek_sequence.rs` at rust-v0.175.0, Copyright
+/// 2025 OpenAI, Apache-2.0; see NOTICE); `oxgraft-strategies` has the same one
+/// (`edit/typographic.rs`) for the edit formats.
+fn plain_punctuation(c: char) -> char {
+    match c {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{2018}'..='\u{201B}' => '\'',
+        '\u{201C}'..='\u{201F}' => '"',
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        c => c,
+    }
+}
+
+/// The byte span of the one place in `base` where `old` matches with
+/// typographic punctuation read as ASCII on both sides (GRAFT-0207), or
+/// `None` when there is no such place or more than one (overlapping matches
+/// count). The caller replaces just that span, so nothing outside it changes.
+fn typographic_span(base: &str, old: &str) -> Option<(usize, usize)> {
+    let needle: String = old.chars().map(plain_punctuation).collect();
+    if needle.is_empty() {
+        return None;
+    }
+    // The normalised text, and for each of its bytes the byte in `base` where
+    // the character it belongs to starts (plus the end).
+    let mut norm = String::with_capacity(base.len());
+    let mut offset = Vec::with_capacity(base.len() + 1);
+    for (at, c) in base.char_indices() {
+        let p = plain_punctuation(c);
+        offset.extend(std::iter::repeat_n(at, p.len_utf8()));
+        norm.push(p);
+    }
+    offset.push(base.len());
+    let start = norm.find(&needle)?;
+    if repeats_from(&norm, start, &needle) {
+        return None; // ambiguous: never guess
+    }
+    Some((offset[start], offset[start + needle.len()]))
+}
+
 /// Whether `old`, found at `start`, occurs again from the next character on, so
 /// overlapping repeats (`aa` in `aaa`) count as ambiguous (SPEC-0002 AC92).
 fn repeats_from(base: &str, start: usize, old: &str) -> bool {
@@ -584,8 +642,15 @@ fn repeats_from(base: &str, start: usize, old: &str) -> bool {
 /// Apply `[{old_string, new_string}, ...]` to `base`: every `old_string` must occur
 /// exactly once in the original text and the matches must not overlap. When
 /// some `old_string`s are not found, every such entry is reported, each with
-/// the GRAFT-0206 note when its new text is already in the file.
-fn apply_batch(base: &str, edits: &Value, path: &str) -> Result<String, (ToolErrorKind, String)> {
+/// the GRAFT-0206 note when its new text is already in the file. An
+/// `old_string` that is not there exactly may match one place with typographic
+/// punctuation read as ASCII (GRAFT-0207); `typographic` is then set.
+fn apply_batch(
+    base: &str,
+    edits: &Value,
+    path: &str,
+    typographic: &mut bool,
+) -> Result<String, (ToolErrorKind, String)> {
     use ToolErrorKind::{AmbiguousMatch, MalformedEdit, NoMatch};
     let Some(list) = edits.as_array().filter(|l| !l.is_empty()) else {
         return Err((MalformedEdit, "`edits` must be a non-empty list of {old_string, new_string}".into()));
@@ -609,6 +674,12 @@ fn apply_batch(base: &str, edits: &Value, path: &str) -> Result<String, (ToolErr
             return Err((MalformedEdit, format!("edit {n}: `old_string` is empty")));
         }
         let Some(start) = base.find(old.as_str()) else {
+            // GRAFT-0207: typographic quotes, dashes and spaces read as ASCII.
+            if let Some((from, to)) = typographic_span(base, &old) {
+                *typographic = true;
+                spans.push((from, to, new.replace("\r\n", "\n"), n));
+                continue;
+            }
             let note = already_applied(base, &old, &new.replace("\r\n", "\n"), path)
                 .map(|h| format!("\n  {h}"))
                 .unwrap_or_default();
@@ -905,6 +976,58 @@ mod tests {
         assert!(out.is_error && out.content.contains("matches more than once"), "{}", out.content);
     }
 
+    // SPEC-0002 AC100/AC101 (GRAFT-0207): an ASCII `old_string` matches text with
+    // curly quotes, dashes and odd spaces; only the matched span changes, the
+    // new text goes in as given; byte offsets survive multi-byte text before it.
+    #[test]
+    fn old_string_matches_typographic_punctuation_as_ascii() {
+        let f = Fixture::new("typo");
+        let file = "# Café — “notes”\nSet retries to\u{a0}3 – the default.\nIt’s “done”.\n";
+        f.file("a.md", file);
+        let out = f.run(&Edit, json!({"path": "a.md", "old_string": "to 3 - the", "new_string": "to 5 - the"}));
+        assert!(!out.is_error && out.content.contains("typographic quotes/dashes/spaces as ASCII"), "{}", out.content);
+        assert_eq!(f.read("a.md"), "# Café — “notes”\nSet retries to 5 - the default.\nIt’s “done”.\n");
+        // Each class: single quotes, double quotes, dashes, spaces.
+        for (old, new, want) in [("It's", "It is", "It is “done”."), ("\"done\"", "\"over\"", "It’s \"over\".")] {
+            f.file("b.md", "x\nIt’s “done”.\n");
+            let out = f.run(&Edit, json!({"path": "b.md", "old_string": old, "new_string": new}));
+            assert!(!out.is_error, "{}", out.content);
+            assert_eq!(f.read("b.md"), format!("x\n{want}\n"));
+        }
+        // CRLF files keep their endings (GRAFT-0112 path).
+        f.file("c.md", "a — b\r\nc\r\n");
+        let out = f.run(&Edit, json!({"path": "c.md", "old_string": "a - b", "new_string": "a + b"}));
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(f.read("c.md"), "a + b\r\nc\r\n");
+        // Exact matches never take the typographic path.
+        let out = f.run(&Edit, json!({"path": "c.md", "old_string": "c", "new_string": "d"}));
+        assert!(!out.content.contains("typographic"), "{}", out.content);
+    }
+
+    // SPEC-0002 AC101 (GRAFT-0207): two typographic matches are not applied,
+    // with `old_string` or in batched `edits`; a unique one in a batch is.
+    #[test]
+    fn ambiguous_typographic_matches_are_refused() {
+        let f = Fixture::new("typo-ambiguous");
+        let file = "say “hi”\nsay “hi”\nend — now\n";
+        f.file("a.md", file);
+        let out = f.run(&Edit, json!({"path": "a.md", "old_string": "say \"hi\"", "new_string": "x"}));
+        assert_eq!(out.error_kind, Some(ToolErrorKind::NoMatch), "{}", out.content);
+        let all = json!({"path": "a.md", "old_string": "say \"hi\"", "new_string": "x", "replace_all": true});
+        assert!(f.run(&Edit, all).is_error);
+        let out = f.run(&Edit, json!({"path": "a.md", "edits": [{"old_string": "say \"hi\"", "new_string": "x"}]}));
+        assert_eq!(out.error_kind, Some(ToolErrorKind::NoMatch), "{}", out.content);
+        assert_eq!(f.read("a.md"), file);
+        let out = f.run(
+            &Edit,
+            json!({"path": "a.md", "edits": [{"old_string": "end - now", "new_string": "end"}, {"old_string": "say", "new_string": "s"}]}),
+        );
+        assert!(out.is_error, "`say` is ambiguous: {}", out.content);
+        let out = f.run(&Edit, json!({"path": "a.md", "edits": [{"old_string": "end - now", "new_string": "end"}]}));
+        assert!(!out.is_error && out.content.contains("typographic"), "{}", out.content);
+        assert_eq!(f.read("a.md"), "say “hi”\nsay “hi”\nend\n");
+    }
+
     // GRAFT-0086: whitespace-tolerant fallback for old_string.
     #[test]
     fn old_string_tolerates_trailing_space_and_indentation() {
@@ -924,10 +1047,12 @@ mod tests {
         // Different text still fails.
         let out = f.run(&Edit, json!({"path": "a.py", "old_string": "def h(self):", "new_string": "x"}));
         assert!(out.is_error && out.content.contains("not found"));
-        // Non-ASCII whitespace never splits a character (review finding).
+        // Non-ASCII whitespace never splits a character (review finding); since
+        // GRAFT-0207 a no-break space matches an ASCII one as a whole character.
         f.file("c.txt", "\u{a0}x\n");
         let out = f.run(&Edit, json!({"path": "c.txt", "old_string": " x", "new_string": "y"}));
-        assert!(out.is_error && !out.content.contains("panicked"), "{}", out.content);
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(f.read("c.txt"), "y\n");
     }
 
     // GRAFT-0092: pipes and devices are refused instead of blocking.

@@ -324,3 +324,18 @@ tools beat many overlapping ones) that is safe by default.
   the note: the edit is refused before the tool runs (the read-before-edit
   guard, GRAFT-0028), so neither the note nor any of the file's lines reach
   the model.
+- **AC100** (GRAFT-0207) When an `old_string` (single or in batched
+  `edits`), a SEARCH text (`search_replace`, after
+  `search_replace_tolerant`'s other tiers) or an `apply_patch` hunk's
+  context and `@@` anchor match nowhere, they are matched once more with
+  typographic punctuation read as ASCII on both sides, one character for
+  one: dashes U+2010-2015 and U+2212 as `-`, quotes U+2018-201B as `'` and
+  U+201C-201F as `"`, and U+00A0, U+2002-200A, U+202F, U+205F, U+3000 as a
+  space. The new text is inserted as given and nothing outside the matched
+  span (or hunk lines) changes; the `edit` result says the match was made
+  this way. Exact matches never take this path; hashline edits are not
+  affected.
+- **AC101** (GRAFT-0207) That match applies only if it is in exactly one
+  place (overlapping matches count; `replace_all` does not widen it); two
+  or more fail as the edit failed before (not found), and nothing is
+  written.

@@ -11,7 +11,9 @@ use oxgraft_seams::{EditError, EditFormat, Origin, Provenance, Seam, Strategy, S
 /// ```
 ///
 /// Each SEARCH text must match exactly once; ambiguity is an error rather
-/// than a guess. Fuzzy matching is a candidate future graft.
+/// than a guess. When it matches nowhere, it is matched once more with
+/// typographic quotes, dashes and spaces read as ASCII on both sides
+/// (GRAFT-0207); that too must be exactly one place.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SearchReplace;
 
@@ -103,7 +105,11 @@ impl EditFormat for SearchReplace {
         let mut text = original.to_owned();
         for (search, replace) in parse(edit)? {
             match occurrences(&text, &search) {
-                0 => return Err(EditError::NotFound(search)),
+                // GRAFT-0207: typographic quotes, dashes and spaces read as ASCII.
+                0 => match super::typographic::replace_unique(&text, &search, &replace) {
+                    Some(t) => text = t,
+                    None => return Err(EditError::NotFound(search)),
+                },
                 1 => text = text.replacen(search.as_str(), &replace, 1),
                 n => return Err(EditError::Ambiguous(n)),
             }
@@ -132,6 +138,17 @@ mod tests {
         assert_eq!(occurrences("aaaa", "aa"), 3);
         assert_eq!(occurrences("éé", "é"), 2);
         assert_eq!(occurrences("abc", "d"), 0);
+    }
+
+    // SPEC-0002 AC100/AC101 (GRAFT-0207): ASCII SEARCH text matches typographic
+    // text; the REPLACE text goes in as given; ambiguity still fails.
+    #[test]
+    fn typographic_punctuation_matches_as_ascii() {
+        let file = "# Guide — “quick” start\nIt’s\u{a0}here – see below.\n";
+        let out = SearchReplace.apply(file, &block("It's here - see", "It's there - see")).unwrap();
+        assert_eq!(out, "# Guide — “quick” start\nIt's there - see below.\n");
+        let twice = "“a” x\n“a” y\n";
+        assert!(matches!(SearchReplace.apply(twice, &block("\"a\"", "b")), Err(EditError::NotFound(_))));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 id: GRAFT-0207
 title: Match typographic quotes, dashes and odd spaces when an edit is otherwise not found
 kind: adopt
-status: proposed
+status: trial
 seam: edit_format
 donor: codex
 donor_version: "rust-v0.175.0"
@@ -65,29 +65,49 @@ match that is applied anyway.
 
 ## Implementation
 
-Not started. Seam: none changed. It goes into the existing tolerant
-matchers.
+No new strategy and no seam change: a last matching tier in the existing
+matchers, so `strategy` stays empty and every profile gets it.
+SPEC-0002 AC100-AC101.
 
-- A shared `normalise_punctuation(char) -> char` in `oxgraft-strategies`
-  (one char to one char, the codex/OpenCode table), with tests.
-- `edit` with `old_string`: after exact and whitespace-tolerant matching
-  fail, search the normalised file for the normalised `old_string`. Map the
-  char offsets back to the original bytes. A unique match is replaced, as are
-  all matches with `replace_all`. Ambiguity fails as today.
-- To keep the file's own characters, lines of `new_string` that equal (after
-  normalisation) the matching line of `old_string` keep the original file
-  line. Only lines the model changed take the model's text. The result says
-  "matched after treating typographic quotes/dashes/spaces as ASCII".
-- `search_replace` and `search_replace_tolerant` use the same last tier.
-  `apply_patch` adds it as a final pass of its context search, as codex does.
-- Hashline (GRAFT-0172) is line-addressed and is not affected.
-- Tests: success for each character class. A unique match only, and
-  ambiguous normalised matches fail. Unchanged context keeps `“”—`. Byte
-  offsets stay correct with multi-byte characters before the match. CRLF
-  files go through the GRAFT-0112 path.
-
-Attribution: codex (Apache-2.0) in `NOTICE` for the character table if it is
-copied.
+- The character table (one char for one: U+2010-2015 and U+2212 to `-`,
+  U+2018-201B to `'`, U+201C-201F to `"`, U+00A0, U+2002-200A, U+202F,
+  U+205F, U+3000 to a space) is adapted from codex
+  `codex-rs/apply-patch/src/seek_sequence.rs` at rust-v0.175.0; attribution
+  goes in `NOTICE`. It lives twice, since tools may not depend on strategies:
+  `crates/oxgraft-strategies/src/edit/typographic.rs` (`plain`,
+  `lines_eq`, `contains`, `replace_unique`) and
+  `crates/oxgraft-tools/src/files.rs` (`plain_punctuation`,
+  `typographic_span`).
+- `edit` tool: an `old_string` (single, after exact and GRAFT-0086
+  whitespace matching) or a batched `edits` entry that is not found is
+  searched in the normalised file; char offsets map back to the original
+  bytes. Exactly one place (overlapping matches count; `replace_all` does
+  not widen it) is replaced; otherwise the edit fails as before (not found).
+  The result says "matched after treating typographic quotes/dashes/spaces
+  as ASCII; your new text was inserted as given". CRLF files go through the
+  GRAFT-0112 path unchanged.
+- `search_replace` and `search_replace_tolerant` (as tier 4) use
+  `replace_unique`; `apply_patch` reruns its context search (and `@@`
+  anchor) with normalised line comparison when the exact pass and the
+  blank-line retry find nothing; only a unique match applies. Hashline is
+  line-addressed and unchanged.
+- Deviation from the plan above: the new text is inserted **as given**
+  (as codex and OpenCode do), not merged line by line with the file's own
+  characters. Nothing outside the matched span changes, but inside it a
+  context line the model retyped in ASCII takes the ASCII spelling. Keeping
+  the file's characters on unchanged lines is a possible follow-up if the
+  eval shows it matters.
+- Eval task `evals/tasks/edit-typographic-text` (Markdown guide and Python
+  strings with curly quotes, en/em dashes, NBSP and narrow NBSP; ASCII
+  edits in the mock; the check compares the changed line with punctuation
+  read as ASCII and every other line byte for byte). Smoke eval passes on
+  default, baseline, tolerant and hashline.
+- Tests: `typographic::tests::*`,
+  `search_replace::tests::typographic_punctuation_matches_as_ascii`,
+  `tolerant::tests::typographic_punctuation_is_the_last_tier`,
+  `apply_patch::tests::typographic_context_matches_as_ascii`
+  (oxgraft-strategies); `old_string_matches_typographic_punctuation_as_ascii`,
+  `ambiguous_typographic_matches_are_refused` (oxgraft-tools).
 
 ## Evaluation
 

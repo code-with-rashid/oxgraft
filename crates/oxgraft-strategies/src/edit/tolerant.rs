@@ -8,7 +8,9 @@ use super::search_replace::{occurrences, parse};
 /// 1. exact text;
 /// 2. line-by-line, ignoring trailing whitespace;
 /// 3. line-by-line, ignoring indentation, re-indenting the replacement by
-///    the difference between the file's and the SEARCH block's indentation.
+///    the difference between the file's and the SEARCH block's indentation;
+/// 4. exact text with typographic quotes, dashes and spaces read as ASCII
+///    (GRAFT-0207), the replacement inserted as given.
 ///
 /// More than one match at a level is an error, never a guess.
 #[derive(Debug, Clone, Copy, Default)]
@@ -95,7 +97,9 @@ fn apply_one(text: &str, search: &str, replace: &str) -> Result<String, EditErro
                 .collect();
             Ok(rebuild(start, reindented))
         }
-        0 => Err(EditError::NotFound(search.to_string())),
+        // GRAFT-0207: last, typographic quotes, dashes and spaces read as ASCII.
+        0 => super::typographic::replace_unique(text, search, replace)
+            .ok_or_else(|| EditError::NotFound(search.to_string())),
         n => Err(EditError::Ambiguous(n)),
     }
 }
@@ -135,6 +139,18 @@ mod tests {
         let file = "fn f() {\n\n        old();\n}\n";
         let out = Tolerant.apply(file, &block("\n    old();", "\n    new();")).unwrap();
         assert_eq!(out, "fn f() {\n\n        new();\n}\n");
+    }
+
+    // SPEC-0002 AC100/AC101 (GRAFT-0207): the last tier reads typographic
+    // punctuation as ASCII; text outside the match keeps it.
+    #[test]
+    fn typographic_punctuation_is_the_last_tier() {
+        let file = "def f():\n    \"\"\"Return the user’s name — or “anon”.\"\"\"\n    return n\n";
+        let out = Tolerant.apply(file, &block("    return n", "    return m")).unwrap();
+        assert_eq!(out, file.replace("return n", "return m"), "exact matches are unaffected");
+        let out = Tolerant.apply(file, &block("user's name - or", "user's full name - or")).unwrap();
+        assert_eq!(out, "def f():\n    \"\"\"Return the user's full name - or “anon”.\"\"\"\n    return n\n");
+        assert!(matches!(Tolerant.apply("‘q’ ‘q’\n", &block("'q'", "x")), Err(EditError::NotFound(_))));
     }
 
     #[test]

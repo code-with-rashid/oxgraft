@@ -81,6 +81,7 @@ Each task is a directory in `evals/tasks/`:
 | `edit-mixed-line-endings` | edit, line-endings | one CRLF line in a file that mixes CRLF and LF |
 | `edit-repeated-blocks` | edit, look-alike | two lines of one entry among eight near-identical YAML blocks (mock: `hashline` only) |
 | `edit-multi-hunk` | edit, multi-hunk | insert, replace, delete and append in one module (mock: `hashline` only, two chained line edits) |
+| `edit-typographic-text` | edit, unicode, typographic | one line each in a Markdown guide and a Python strings module full of curly quotes, en/em dashes and no-break spaces, edited with ASCII text |
 | `rename-across-files` | edit, multi-file | rename a function in four files, but not its longer look-alike |
 | `fix-test-python` | fix-test, shell | a failing `unittest`; held-out cases stop special-casing |
 | `fix-test-node` | fix-test, shell | a failing `node --test`; held-out cases too |
