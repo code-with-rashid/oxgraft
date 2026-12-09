@@ -3189,6 +3189,20 @@ fn without_a_fallback_or_after_a_refusal_nothing_changes() {
     let out = ws.oxgraft(&["run", "--json", "--model", &a, "hi"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(fallbacks(&events(&out)).is_empty());
+    // Review fixes 430-434: with no chain, a 5xx and a rate limit are retried
+    // in place on the usual backoff and hints, as before.
+    let flaky = named_script(
+        &ws,
+        "f.json",
+        json!([{"error": "server_error"}, {"error": "rate_limit", "retry_after_ms": 40}, {"text": "fine"}]),
+    );
+    let out = ws.oxgraft(&["run", "--json", "--model", &flaky, "hi"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let ev = events(&out);
+    assert!(fallbacks(&ev).is_empty());
+    let waits: Vec<u64> =
+        ev.iter().filter_map(|e| if let Event::Retrying { wait_ms, .. } = e { Some(*wait_ms) } else { None }).collect();
+    assert!(matches!(waits.as_slice(), [first, 40] if (1_000..1_250).contains(first)), "{waits:?}");
     let b = named_script(&ws, "b.json", json!([{"text": "should not be asked"}]));
     let refused = named_script(&ws, "r.json", json!([{"text": "I can't help with that.", "stop": "refusal"}]));
     user_config(&ws, &format!("[provider]\nfallback = [{b:?}]\n"));
