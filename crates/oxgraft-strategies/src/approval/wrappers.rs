@@ -1354,7 +1354,7 @@ const SCRIPT: Spec = Spec {
 /// Shell keywords and operators that start a part but run what follows.
 const KEYWORDS: &[&str] = &["!", "{", "(", "then", "do", "else", "elif", "if", "while", "until", "&"];
 
-const SHELLS: &[&str] = &[
+pub(super) const SHELLS: &[&str] = &[
     "sh", "bash", "rbash", "zsh", "dash", "ksh", "mksh", "oksh", "loksh", "ash", "yash", "posh", "csh", "tcsh", "fish",
     "elvish", "nu", "xonsh",
 ];
@@ -2070,6 +2070,26 @@ pub(super) fn text_words(part: &str) -> Vec<String> {
         Some(toks) => toks.into_iter().filter(|t| t.quoted || is_assignment(&t.value)).map(|t| t.value).collect(),
         None => vec![part.to_string()],
     }
+}
+
+/// The texts the here-strings of `part` feed to its stdin (`<<< 'rm -r ~'`,
+/// `<<<x`), quotes removed (review fix 388).
+pub(super) fn here_strings(part: &str) -> Vec<String> {
+    let Some(toks) = tokens(part) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (k, t) in toks.iter().enumerate() {
+        let raw = &part[t.start..t.end];
+        let n = redirection_op(raw);
+        if n == 0 || !raw[..n].ends_with("<<<") {
+            continue;
+        }
+        if n < raw.len() {
+            out.push(t.value[n..].to_string());
+        } else if let Some(next) = toks.get(k + 1) {
+            out.push(next.value.clone());
+        }
+    }
+    out
 }
 
 /// Whether [`unwrap`] reads `name` as a command that runs another command.

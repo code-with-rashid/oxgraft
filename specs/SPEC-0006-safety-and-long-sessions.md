@@ -748,3 +748,14 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `chmod -R +x bin`, `truncate -s 0 app.log`, `rm -r /abs/ws/build`,
   `rm -r /tmp/x/`, `git clean -fdx -n`, `find . -type d -name __pycache__
   -exec rm -r {} +`) stay free of rails through AC185.
+- **AC170** (review fix 388, amends AC159 and AC161) A shell without `-c`
+  and no script file (`sh`, `bash -s`, `sh -`, `sh <(…)`), `source`/`.` of
+  stdin or a substitution, `at`/`batch` without `-f`, and `eval` or `sh -c`
+  of a substitution run what feeds them: the `echo`/`printf` before a `|`,
+  a here-string, or the substitution's `echo`/`printf` output is judged as a
+  script (`echo 'rm -r ~' | sh`, `printf 'rm -r ~\n' | sh -s`,
+  `sh <(echo rm -r ~)`, `source /dev/stdin <<< 'rm -r ~'`,
+  `eval "$(echo rm -r ~)"`, `echo 'rm -r ~' | at now` are rails;
+  `echo 'rm -r build' | sh` is not). When what feeds it can't be read
+  (`cat … | sh`, a wrapper between), it is a rail if a destructive verb
+  appears anywhere on the line.

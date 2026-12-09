@@ -45,9 +45,13 @@
 //! Variables and `set --` parameters set earlier on the line stand for their
 //! values (`x='rm -r ~'; $x`, `f=~/.bashrc; rm "$f"`); a command only known
 //! when it runs is a rail when text on the line names a destructive verb
-//! (review fix 387).
+//! (review fix 387). A shell, `source`, `eval` or `at` that runs code from a
+//! pipe, here-string or substitution runs the `echo`/`printf` text feeding it,
+//! or fails closed when that can't be read (review fix 388).
 
-use super::wrappers::{ANY, Sets, Unwrapped, command_args, program, shell_sets, split_quoted, text_words, unwrap};
+use super::wrappers::{
+    ANY, SHELLS, Sets, Unwrapped, command_args, here_strings, program, shell_sets, split_quoted, text_words, unwrap,
+};
 
 const DELETES: &str =
     "it deletes files outside the workspace (home, root, `..`, an absolute or unresolved path) or a whole tree";
@@ -87,7 +91,7 @@ enum Reach {
 /// the command runs: an absolute path under one is judged like the relative
 /// path it names (review fix 376).
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
-    let mut vars = Vars { mentions: line_mentions_verb(command), ..Vars::default() };
+    let mut vars = Vars { mentions: line_mentions_verb(command), line_verb: mentions_verb(command), ..Vars::default() };
     walk(command, &mut Cx { roots, ..Cx::default() }, &mut vars, 0)
 }
 
@@ -114,6 +118,8 @@ struct Vars {
     /// The line has a quoted word or assignment that mentions a destructive
     /// verb (see [`line_mentions_verb`]).
     mentions: bool,
+    /// A destructive verb appears anywhere on the line (review fix 388).
+    line_verb: bool,
 }
 
 /// Stands for the output of `mktemp`: a new path under a temp directory, so
@@ -324,7 +330,15 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         }
     }
     // Subshells and groups: `(cd / && rm -r etc)`, `{ cd ~; rm -r x; }`.
-    for part in split_quoted(&flatten_groups(&outer)) {
+    let flat = flatten_groups(&outer);
+    let parts = split_quoted(&flat);
+    let offset = |s: &str| s.as_ptr() as usize - flat.as_ptr() as usize;
+    for (k, part) in parts.iter().enumerate() {
+        // The part before, when it pipes its output into this one.
+        let piped = k
+            .checked_sub(1)
+            .map(|j| parts[j])
+            .filter(|prev| flat.get(offset(prev) + prev.len()..offset(part)).is_some_and(|s| s.trim() == "|"));
         let part = part.trim().trim_start_matches('!').trim();
         // Variables set earlier on the line stand for their values (review fix 387).
         let expanded = vars.expand(part);
@@ -352,7 +366,30 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         }
         vars.learn(part);
         cx.away = cx.away || leaves_workspace(&args, *cx);
-        match unwrap(part) {
+        let unwrapped = unwrap(part);
+        // A shell, `source`, `eval` or `at` that runs code from a pipe, a
+        // here-string or a substitution runs what feeds it (review fix 388).
+        if reads_code(&args, &unwrapped) {
+            let mut feeds = here_strings(part).into_iter().map(Some).collect::<Vec<_>>();
+            if let Some(prev) = piped {
+                feeds.push(printed(&vars.expand(prev.trim())));
+            }
+            if part.contains(SUBST_MARK) {
+                feeds.extend(inner.iter().map(|text| printed(text)));
+            }
+            if feeds.is_empty() || feeds.iter().any(Option::is_none) {
+                if vars.line_verb {
+                    return Some(UNINSPECTABLE);
+                }
+            } else {
+                for text in feeds.iter().flatten() {
+                    if let Some(why) = walk(text, &mut { *cx }, &mut vars.clone(), depth + 1) {
+                        return Some(why);
+                    }
+                }
+            }
+        }
+        match unwrapped {
             Unwrapped::Plain => {}
             Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
                 let fed = cx.fed || matches!(program(&args[0].0).as_str(), "xargs" | "parallel");
@@ -439,6 +476,83 @@ fn flatten_groups(command: &str) -> String {
 /// (`$(echo ~)`, `$(ls -d ~/*)`), read like `$HOME`.
 const SUBST: &str = "${OXGRAFT_SUBST}";
 const SUBST_OUT: &str = "${OXGRAFT_SUBST_OUT}";
+/// What [`SUBST`] and [`SUBST_OUT`] start with.
+const SUBST_MARK: &str = "${OXGRAFT_SUBST";
+
+/// Whether the simple command `args` (which [`unwrap`] read as `unwrapped`)
+/// runs code it reads from stdin or a substitution: a shell without `-c` and
+/// no script file (`sh`, `bash -s`, `sh -`, `sh <(…)`), `source`/`.` of stdin
+/// or a substitution, `at`/`batch` without `-f`, or a script (`eval`,
+/// `sh -c`) made of a substitution (review fix 388).
+fn reads_code(args: &[Word], unwrapped: &Unwrapped) -> bool {
+    let Some((name, rest)) = args.split_first() else { return false };
+    let stdin = |w: &&Word| {
+        matches!(w.0.as_str(), "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") || w.0.contains(SUBST_MARK)
+    };
+    match program(&name.0).as_str() {
+        n if SHELLS.contains(&n) && *unwrapped == Unwrapped::Opaque => {
+            operands(rest, "oO", &["rcfile", "init-file"]).0.first().is_none_or(stdin)
+        }
+        "source" | "." => operands(rest, "", &[]).0.first().is_some_and(stdin),
+        "at" | "batch" => !has(&operands(rest, "qtf", &[]).1, &["-f", "-l", "-r", "-d", "-c"]),
+        _ => matches!(unwrapped, Unwrapped::Script(s) if s.contains(SUBST_MARK)),
+    }
+}
+
+/// What the simple command `part` prints when it is `echo` or `printf` (escapes
+/// `\n` and `\t` read, `printf` conversions filled with its arguments), or
+/// `None` for any other command (review fix 388).
+fn printed(part: &str) -> Option<String> {
+    let unescape = |s: &str| s.replace("\\n", "\n").replace("\\t", "\t");
+    let parts = split_quoted(part);
+    let [part] = parts.as_slice() else { return None };
+    let args = command_args(part)?;
+    let (name, rest) = args.split_first()?;
+    let mut rest = rest.iter().map(|(v, _)| v.as_str());
+    match program(&name.0).as_str() {
+        "echo" => {
+            let words: Vec<&str> = rest
+                .skip_while(|v| v.len() > 1 && v.starts_with('-') && v[1..].chars().all(|c| "neE".contains(c)))
+                .collect();
+            Some(unescape(&words.join(" ")))
+        }
+        "printf" => {
+            let mut format = rest.next()?;
+            if format == "--" {
+                format = rest.next()?;
+            }
+            let format = unescape(format);
+            let args: Vec<&str> = rest.collect();
+            let mut out = String::new();
+            let mut used = 0;
+            // The format is used again while arguments are left.
+            loop {
+                let mut chars = format.chars();
+                let mut converted = false;
+                while let Some(c) = chars.next() {
+                    if c != '%' {
+                        out.push(c);
+                        continue;
+                    }
+                    match chars.by_ref().find(|c| c.is_ascii_alphabetic() || *c == '%') {
+                        Some('%') => out.push('%'),
+                        Some(_) => {
+                            out.push_str(&unescape(args.get(used).copied().unwrap_or_default()));
+                            used += 1;
+                            converted = true;
+                        }
+                        None => {}
+                    }
+                }
+                if !converted || used >= args.len() {
+                    break;
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
 
 /// `command` with each `$(…)`, `` `…` ``, `<(…)` and `>(…)` (not in single
 /// quotes; process substitutions not in double quotes either) replaced by
@@ -1455,6 +1569,45 @@ mod tests {
             "set -- a b; echo \"$@\"",
             "x='*'; rm -r \"$x\"",
             "echo '$x'; rm build/x",
+        ]);
+    }
+
+    // Review fix 388, SPEC-0006 AC170: a shell, `source`, `eval` or `at` that
+    // runs code from a pipe, a here-string or a substitution runs what feeds
+    // it; what can't be read is a rail when a destructive verb is on the line.
+    #[test]
+    fn shells_fed_by_pipes_and_substitutions_run_what_feeds_them() {
+        assert_rails(&[
+            "echo 'rm -r ~' | sh",
+            "echo rm -r ~ | bash",
+            "printf 'rm -r ~\\n' | sh -s",
+            "printf '%s -r %s\\n' rm ~ | sh",
+            "sh <(echo rm -r ~)",
+            "sh < <(echo rm -r ~)",
+            "source <(echo rm -r ~)",
+            ". <(echo 'rm -r ~')",
+            "source /dev/stdin <<< 'rm -r ~'",
+            "bash -c \"$(echo rm -r ~)\"",
+            "eval \"$(echo rm -r ~)\"",
+            "echo 'rm -r ~' | at now",
+            "at now <<< 'rm -r ~'",
+            "bash -s <<< 'rm -r ~'",
+            // Not readable: a rail when a verb is anywhere on the line.
+            "cat <<< 'rm -r ~' | sh",
+            "echo 'rm -r ~' | tee x | sh",
+            "echo 'rm -r ~' | timeout 5 sh",
+            "eval \"$(cat <<< 'rm -r ~')\"",
+            "sh <(cat <<< 'shred -u ~/.ssh/id_rsa')",
+        ]);
+        assert_not_rails(&[
+            "echo 'rm -r build' | sh",
+            "printf 'ls\\n' | bash -s",
+            "sh <(echo ls)",
+            "eval \"$(ssh-agent -s)\"",
+            "cat script.sh | sh",
+            "echo 'make test' | at now",
+            "at -f job.sh now",
+            "source .venv/bin/activate",
         ]);
     }
 

@@ -235,3 +235,15 @@ assignment on the line mentions a destructive verb. A lone `$(mktemp …)` is a
 temp path, so the common `d=$(mktemp -d); rm -r "$d"` no longer asks
 (SPEC-0006 AC169). Tests: `variables_set_on_the_line_are_expanded`,
 `review_must_stay_safe_commands_are_not_rails`.
+
+## Review fix (iteration 388)
+
+Pipes and process substitutions into a shell were not walked: `echo 'rm -r
+~' | sh`, `sh <(echo rm -r ~)`, `source /dev/stdin <<< 'rm -r ~'`,
+`eval "$(echo rm -r ~)"`, `echo 'rm -r ~' | at now` and seven more had no
+rail. A code sink (a shell reading stdin or a substitution, `source`/`.` of
+one, `at`/`batch`, `eval`/`sh -c` of a substitution) now walks the text that
+feeds it when that is an `echo`/`printf` (before the `|`, or in the
+substitution) or a here-string; anything else fails closed: a rail when a
+destructive verb is anywhere on the line (SPEC-0006 AC170). Test:
+`shells_fed_by_pipes_and_substitutions_run_what_feeds_them`.
