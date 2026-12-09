@@ -5879,8 +5879,10 @@ fn a_writer_marks_the_scratchpad_as_the_users_workspace() {
         },
         |c, _| c.writing_subagents = true,
     );
-    // Without an OS sandbox writing subagents are refused (SPEC-0003 AC72).
-    if !run.seen.iter().any(|(_, first)| first.starts_with("write")) {
+    // Without an OS sandbox writing subagents are refused (SPEC-0003 AC72),
+    // and on Windows (no OS sandbox) the writer starts but its bash is
+    // refused, so nothing reaches the scratchpad.
+    if cfg!(windows) || !run.seen.iter().any(|(_, first)| first.starts_with("write")) {
         return;
     }
     assert_eq!(std::fs::read_to_string(run.dir.join("w.txt")).unwrap(), "hi");
