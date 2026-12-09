@@ -433,5 +433,6 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-09 10:20: leftover rails gaps closed (519–521: xargs-named programs, `$_`/history as command, gh/git shell aliases); 0 ask→allow on 54k corpus.
 - 2026-12-09 10:40: review of 513–521 found 4 more structural escapes (alias arguments, env-set git config, find -exec {}, parallel/sh/awk/while-read forms); fixes started. The pattern supports the STATUS design question (OS sandbox as the boundary).
 - 2026-12-09 11:00: review-522 fixed (522–533) with coarse rules; 0 ask→allow beyond the intended M2 relaxation; one more quadratic found and fixed.
+- 2026-12-09 11:20: proposed ADR 0020 (OS sandbox as the safety boundary, rails advisory) with evidence from 10 review rounds; maintainer decision.
 - 2026-12-08: reviewed qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98; 6 proposals, 4 started (340–343). Not started: process-namespace isolation for the default profile (letta-code; low value, medium effort) and stating delegation limits in the prompt (vtcode; low value).
 - 2026-12-08: grafts 340–343 merged (overlapping secrets masked in full; pre_tool hooks can ask; schema-rejected nulls dropped or re-asked; opt-in notice of read files a command changed).
