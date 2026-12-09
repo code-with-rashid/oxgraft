@@ -361,8 +361,17 @@ impl Tool for Edit {
             match base.matches(old.as_str()).count() {
                 _ if old.is_empty() => Err((ToolErrorKind::MalformedEdit, "`old_string` is empty".to_string())),
                 0 => match whitespace_tolerant_replace(&base, &old, &new) {
-                    Some(text) => Ok(text),
-                    None => match typographic_span(&base, &old) {
+                    Tolerant::Found(text) => Ok(text),
+                    // Two places match with whitespace tolerance: never guess,
+                    // and never fall through to a third, typographic place
+                    // (review fix, SPEC-0002 AC102).
+                    Tolerant::Ambiguous => Err((
+                        ToolErrorKind::AmbiguousMatch,
+                        "`old_string` is not in the file exactly, and matches more than one place when \
+                         indentation and trailing whitespace are ignored; add context to make it unique"
+                            .to_string(),
+                    )),
+                    Tolerant::NotFound => match typographic_span(&base, &old, &new) {
                         Some((from, to)) => {
                             typographic = true;
                             Ok(format!("{}{new}{}", &base[..from], &base[to..]))
@@ -541,23 +550,32 @@ fn restore_line_endings(original: &str, updated: &str) -> String {
     out
 }
 
+/// What [`whitespace_tolerant_replace`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Tolerant {
+    /// One place matched: the text with it replaced.
+    Found(String),
+    /// More than one place matched.
+    Ambiguous,
+    NotFound,
+}
+
 /// Fallback when `old_string` doesn't match exactly (GRAFT-0086, after OpenCode's
 /// line-trimmed and indentation-flexible replacers): compare whole lines ignoring
 /// trailing whitespace and a uniform extra indentation. Only a unique match is
 /// replaced; `new_string` gets the same extra indentation.
-fn whitespace_tolerant_replace(base: &str, old: &str, new: &str) -> Option<String> {
+fn whitespace_tolerant_replace(base: &str, old: &str, new: &str) -> Tolerant {
     let old_lines: Vec<&str> = old.trim_matches('\n').lines().map(str::trim_end).collect();
-    if old_lines.iter().all(|l| l.is_empty()) {
-        return None;
-    }
+    // The extra indentation is measured from the first non-blank old line.
+    let Some(k) = old_lines.iter().position(|l| !l.is_empty()) else {
+        return Tolerant::NotFound;
+    };
     let lines: Vec<&str> = base.split_inclusive('\n').collect();
     // Only spaces and tabs count, so byte offsets stay on character boundaries.
     let indent = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
     let mut found: Option<(usize, String)> = None;
     for start in 0..lines.len().saturating_sub(old_lines.len() - 1) {
         let window = &lines[start..start + old_lines.len()];
-        // The extra indentation, from the first non-blank old line.
-        let k = old_lines.iter().position(|l| !l.is_empty())?;
         let b = window[k].trim_end();
         let o = old_lines[k];
         if b.len() < o.len() || indent(b) < indent(o) {
@@ -573,12 +591,14 @@ fn whitespace_tolerant_replace(base: &str, old: &str, new: &str) -> Option<Strin
         });
         if matches {
             if found.is_some() {
-                return None; // ambiguous: never guess
+                return Tolerant::Ambiguous; // never guess
             }
             found = Some((start, prefix.to_string()));
         }
     }
-    let (start, prefix) = found?;
+    let Some((start, prefix)) = found else {
+        return Tolerant::NotFound;
+    };
     let end = start + old_lines.len();
     let mut out: String = lines[..start].concat();
     let replacement: Vec<String> =
@@ -588,7 +608,7 @@ fn whitespace_tolerant_replace(base: &str, old: &str, new: &str) -> Option<Strin
         out.push('\n');
     }
     out.push_str(&lines[end..].concat());
-    Some(out)
+    Tolerant::Found(out)
 }
 
 /// Typographic dashes, quotes and spaces as their ASCII look-alikes, one
@@ -609,8 +629,15 @@ fn plain_punctuation(c: char) -> char {
 /// The byte span of the one place in `base` where `old` matches with
 /// typographic punctuation read as ASCII on both sides (GRAFT-0207), or
 /// `None` when there is no such place or more than one (overlapping matches
-/// count). The caller replaces just that span, so nothing outside it changes.
-fn typographic_span(base: &str, old: &str) -> Option<(usize, usize)> {
+/// count). The caller replaces just that span with `new`, so nothing
+/// outside it changes.
+///
+/// Also `None` when `new` holds `old` and more, and the file already reads
+/// as `new` around the match (both read as ASCII): the edit was applied
+/// before and is being replayed, so applying it again would repeat the
+/// added text; failing lets the GRAFT-0206 note say so (review fix,
+/// SPEC-0002 AC103).
+fn typographic_span(base: &str, old: &str, new: &str) -> Option<(usize, usize)> {
     let needle: String = old.chars().map(plain_punctuation).collect();
     if needle.is_empty() {
         return None;
@@ -626,10 +653,22 @@ fn typographic_span(base: &str, old: &str) -> Option<(usize, usize)> {
     }
     offset.push(base.len());
     let start = norm.find(&needle)?;
-    if repeats_from(&norm, start, &needle) {
-        return None; // ambiguous: never guess
+    if repeats_from(&norm, start, &needle) || replayed(&norm, start, &needle, new) {
+        return None; // ambiguous (never guess), or already applied
     }
     Some((offset[start], offset[start + needle.len()]))
+}
+
+/// Whether `norm` (the file read as ASCII) already reads as `new` (read as
+/// ASCII) where `needle` (the old text read as ASCII), found at `start`,
+/// sits inside it: an edit that adds text around its old text, replayed.
+/// An edit whose new text is no longer than its old text never counts.
+fn replayed(norm: &str, start: usize, needle: &str, new: &str) -> bool {
+    let new: String = new.chars().map(plain_punctuation).collect();
+    new.len() > needle.len()
+        && new
+            .match_indices(needle)
+            .any(|(k, _)| start.checked_sub(k).and_then(|from| norm.get(from..from + new.len())) == Some(new.as_str()))
 }
 
 /// Whether `old`, found at `start`, occurs again from the next character on, so
@@ -675,7 +714,7 @@ fn apply_batch(
         }
         let Some(start) = base.find(old.as_str()) else {
             // GRAFT-0207: typographic quotes, dashes and spaces read as ASCII.
-            if let Some((from, to)) = typographic_span(base, &old) {
+            if let Some((from, to)) = typographic_span(base, &old, &new.replace("\r\n", "\n")) {
                 *typographic = true;
                 spans.push((from, to, new.replace("\r\n", "\n"), n));
                 continue;
@@ -1026,6 +1065,52 @@ mod tests {
         let out = f.run(&Edit, json!({"path": "a.md", "edits": [{"old_string": "end - now", "new_string": "end"}]}));
         assert!(!out.is_error && out.content.contains("typographic"), "{}", out.content);
         assert_eq!(f.read("a.md"), "say “hi”\nsay “hi”\nend\n");
+    }
+
+    // SPEC-0002 AC102 (review fix R1): an `old_string` that matches two places
+    // with whitespace tolerance is ambiguous; it never falls through to a
+    // third place found with typographic punctuation read as ASCII.
+    #[test]
+    fn whitespace_ambiguity_does_not_fall_through_to_typographic() {
+        let f = Fixture::new("r1");
+        let file = "  x = \"a\";\n  y();\n    x = \"a\";\n    y();\nx = “a”;\ny();\n";
+        f.file("a.js", file);
+        let out =
+            f.run(&Edit, json!({"path": "a.js", "old_string": "x = \"a\";\ny();", "new_string": "x = \"b\";\ny();"}));
+        assert_eq!(out.error_kind, Some(ToolErrorKind::AmbiguousMatch), "{}\n{}", out.content, f.read("a.js"));
+        assert_eq!(f.read("a.js"), file);
+        assert_eq!(whitespace_tolerant_replace("a\n", "zzz", "q"), Tolerant::NotFound);
+        assert_eq!(whitespace_tolerant_replace("a\n", "\n\n", "q"), Tolerant::NotFound);
+        assert_eq!(whitespace_tolerant_replace("  a\n", "a", "b"), Tolerant::Found("  b\n".into()));
+    }
+
+    // SPEC-0002 AC103 (review fix R3): an edit that typographised its old text
+    // and added a line, replayed, is not applied again (single and batched);
+    // the GRAFT-0206 note says it looks applied.
+    #[test]
+    fn a_replayed_typographic_edit_is_not_applied_twice() {
+        let f = Fixture::new("r3");
+        f.file("a.md", "intro\nsay \"hi\" now\nend\n");
+        let input =
+            json!({"path": "a.md", "old_string": "say \"hi\" now", "new_string": "say “hi” now\nand then wave"});
+        assert!(!f.run(&Edit, input.clone()).is_error);
+        let once = f.read("a.md");
+        assert_eq!(once, "intro\nsay “hi” now\nand then wave\nend\n");
+        let out = f.run(&Edit, input);
+        assert_eq!(
+            out.error_kind,
+            Some(ToolErrorKind::NoMatch),
+            "replay applied again: {}\n{}",
+            out.content,
+            f.read("a.md")
+        );
+        assert!(out.content.contains("may already have been applied"), "{}", out.content);
+        let batch = json!({"path": "a.md", "edits": [{"old_string": "say \"hi\" now", "new_string": "say “hi” now\nand then wave"}]});
+        assert_eq!(f.run(&Edit, batch).error_kind, Some(ToolErrorKind::NoMatch));
+        assert_eq!(f.read("a.md"), once);
+        // Only the punctuation changes: still applied.
+        let out = f.run(&Edit, json!({"path": "a.md", "old_string": "say \"hi\" now", "new_string": "say ‘hi’ now"}));
+        assert!(!out.is_error, "{}", out.content);
     }
 
     // GRAFT-0086: whitespace-tolerant fallback for old_string.

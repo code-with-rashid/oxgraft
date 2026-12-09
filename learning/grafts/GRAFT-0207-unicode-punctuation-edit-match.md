@@ -121,6 +121,24 @@ SPEC-0002 AC100-AC101.
 
 Pending maintainer review.
 
+## Review fix (iteration 601)
+
+Two ways the typographic tier edited text it should not have. (1) The
+whitespace tier returned the same `None` for "no match" and "ambiguous", so an
+`old_string` matching two indented ASCII places fell through and the
+typographic tier edited a third, curly-quoted one; it now returns
+found/ambiguous/not found and an ambiguous match fails `ambiguous_match`
+(SPEC-0002 AC102). (2) A replayed "use proper quotes and add a line" edit
+matched its own typographised result and added the line twice; every
+typographic call site (`old_string`, batched `edits`, SEARCH/REPLACE,
+`apply_patch`) now refuses a match where the file already reads as the new
+text around it, so the edit fails as not found and GRAFT-0206's note fires
+(SPEC-0002 AC103). Tests: files
+`whitespace_ambiguity_does_not_fall_through_to_typographic`,
+`a_replayed_typographic_edit_is_not_applied_twice`; typographic
+`a_replayed_edit_does_not_match`; apply_patch
+`a_replayed_typographic_hunk_is_not_applied_twice`.
+
 ## Review fix (iteration 602)
 
 On a typographic match, `apply_patch` spliced the hunk's new lines as the

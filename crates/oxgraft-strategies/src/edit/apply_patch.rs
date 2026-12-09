@@ -197,6 +197,16 @@ fn apply_exact(lines: &mut Vec<String>, hunk: &Hunk, typographic: bool) -> Resul
         .filter(|&i| i + n <= lines.len() && hunk.old.iter().enumerate().all(|(j, o)| eq(&lines[i + j], o)))
         .collect();
     match found.as_slice() {
+        // A replayed hunk whose added lines follow its old ones (`say "hi"`
+        // made `say “hi”` plus a new line, sent twice): the file already
+        // reads as the new lines there, so it is not applied again (review
+        // fix, SPEC-0002 AC103).
+        [i] if typographic
+            && hunk.new.len() > n
+            && lines.get(*i..*i + hunk.new.len()).is_some_and(|w| w.iter().zip(&hunk.new).all(|(l, h)| eq(l, h))) =>
+        {
+            Err(EditError::NotFound(hunk.old.join("\n")))
+        }
         [i] => {
             // Context lines keep the file's own text (its typographic
             // punctuation, its trailing whitespace); only added lines go in
@@ -309,6 +319,16 @@ mod tests {
         assert_eq!(ApplyPatch.apply(file, " a\n-b\n+B\n c\n").unwrap(), "a  \nB\nc\t\n");
         // A stray trailing blank context line is still dropped.
         assert_eq!(ApplyPatch.apply("“a”\nb\n", " \"a\"\n-b\n+B\n\n"), Ok("“a”\nB\n".to_string()));
+    }
+
+    // SPEC-0002 AC103 (review fix R3): a hunk replayed after it typographised
+    // a line and added lines below it is not applied twice.
+    #[test]
+    fn a_replayed_typographic_hunk_is_not_applied_twice() {
+        let patch = " intro\n-say \"hi\" now\n+say “hi” now\n+and then wave\n";
+        let once = ApplyPatch.apply("intro\nsay \"hi\" now\nend\n", patch).unwrap();
+        assert_eq!(once, "intro\nsay “hi” now\nand then wave\nend\n");
+        assert!(matches!(ApplyPatch.apply(&once, patch), Err(EditError::NotFound(_))));
     }
 
     // A move is refused, not silently turned into an in-place edit (kilocode review).

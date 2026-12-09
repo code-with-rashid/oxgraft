@@ -339,6 +339,19 @@ tools beat many overlapping ones) that is safe by default.
   place (overlapping matches count; `replace_all` does not widen it); two
   or more fail as the edit failed before (not found), and nothing is
   written.
+- **AC102** (review fix, iteration 601; amends AC100) An `old_string` that
+  is not in the file exactly and matches more than one place with
+  whitespace tolerance (GRAFT-0086) fails `ambiguous_match`, file
+  unchanged; the typographic tier is tried only when the whitespace tier
+  matches nowhere.
+- **AC103** (review fix, iteration 601; amends AC100) A typographic match
+  does not apply when the new text, read as ASCII, holds the old text and
+  more, and the file already reads as the new text around the match (an
+  edit that added text next to its old text, replayed): `old_string`,
+  batched `edits`, SEARCH/REPLACE blocks and `apply_patch` hunks (whose
+  added lines already follow the matched lines) fail as not found, so the
+  AC97 note can say the edit looks applied. An edit whose new text is no
+  longer than its old text is not affected.
 - **AC104** (review fix, iteration 602; amends AC100) When an `apply_patch`
   hunk applies (any tier), each of its context lines (` ` or a bare empty
   line) keeps the file's own text at the matched place: its typographic

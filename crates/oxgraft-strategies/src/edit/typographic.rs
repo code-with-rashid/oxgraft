@@ -50,16 +50,49 @@ pub(crate) fn replace_unique(text: &str, search: &str, replace: &str) -> Option<
     offset.push(text.len());
     let start = norm.find(&needle)?;
     let next = start + norm[start..].chars().next().map_or(1, char::len_utf8);
-    if norm[next..].contains(&needle) {
-        return None; // ambiguous: never guess
+    if norm[next..].contains(&needle) || replayed(&norm, start, &needle, replace) {
+        return None; // ambiguous (never guess), or already applied
     }
     let (from, to) = (offset[start], offset[start + needle.len()]);
     Some(format!("{}{replace}{}", &text[..from], &text[to..]))
 }
 
+/// Whether `norm` (the file read as ASCII) already reads as `replace` (read
+/// as ASCII) where `needle` (the SEARCH text read as ASCII), found at
+/// `start`, sits inside it: an edit that adds text around its old text,
+/// replayed. Applying it again would repeat the added text, so it does not
+/// match (review fix, SPEC-0002 AC103). A replacement no longer than the
+/// SEARCH text never counts.
+fn replayed(norm: &str, start: usize, needle: &str, replace: &str) -> bool {
+    let new: String = replace.chars().map(plain).collect();
+    new.len() > needle.len()
+        && new
+            .match_indices(needle)
+            .any(|(k, _)| start.checked_sub(k).and_then(|from| norm.get(from..from + new.len())) == Some(new.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SPEC-0002 AC103 (review fix R3): a replayed edit that typographised its
+    // old text and added text after (or before) it is not matched again.
+    #[test]
+    fn a_replayed_edit_does_not_match() {
+        let (search, replace) = ("say \"hi\" now", "say “hi” now\nand then wave");
+        let once = replace_unique("intro\nsay \"hi\" now\nend\n", search, replace).unwrap();
+        assert_eq!(once, "intro\nsay “hi” now\nand then wave\nend\n");
+        assert_eq!(replace_unique(&once, search, replace), None);
+        let before = "first “a”\nsay “hi” now\n";
+        assert_eq!(replace_unique(before, search, "first \"a\"\nsay “hi” now"), None);
+        // Only the punctuation changes: applied as before (no added text).
+        assert_eq!(replace_unique("say “hi” now", search, "say ‘hi’ now").as_deref(), Some("say ‘hi’ now"));
+        // Text added after the old text that the file does not hold yet.
+        assert_eq!(
+            replace_unique("say “hi” now\nbye\n", search, replace).as_deref(),
+            Some("say “hi” now\nand then wave\nbye\n")
+        );
+    }
 
     // SPEC-0002 AC100 (GRAFT-0207): each character class maps to ASCII.
     #[test]
