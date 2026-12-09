@@ -399,6 +399,12 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
                 let fed = cx.fed || matches!(program(&args[0].0).as_str(), "xargs" | "parallel");
                 let mut nested = Cx { fed, ..*cx };
+                // `env -C DIR`, `env --chdir=DIR` run the command there like
+                // a `cd` (review fix 391).
+                if let Some(dir) = env_chdir(&args) {
+                    let cd = [("cd".to_string(), "cd".to_string()), dir];
+                    nested.away = nested.away || leaves_workspace(&cd, nested);
+                }
                 let mut nested_vars = vars.clone();
                 if let Some(why) = walk(&inner, &mut nested, &mut nested_vars, depth + 1) {
                     return Some(why);
@@ -715,6 +721,44 @@ fn mentions_verb(part: &str) -> bool {
     part.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}'))
         .map(|w| program(w.trim_matches(['"', '\''])))
         .any(|w| VERBS.contains(&w.as_str()))
+}
+
+/// The directory `env -C DIR`/`--chdir DIR` (also attached: `-CDIR`,
+/// `--chdir=DIR`) runs its command in, when `args` is such an `env`.
+fn env_chdir(args: &[Word]) -> Option<Word> {
+    let (name, rest) = args.split_first()?;
+    if program(&name.0) != "env" {
+        return None;
+    }
+    let mut words = rest.iter();
+    while let Some((v, p)) = words.next() {
+        if v == "--" || !v.starts_with('-') {
+            break;
+        }
+        if v == "--chdir" || v == "-C" {
+            return words.next().cloned();
+        }
+        if let Some(dir) = v.strip_prefix("--chdir=").zip(p.strip_prefix("--chdir=")) {
+            return Some((dir.0.to_string(), dir.1.to_string()));
+        }
+        // `-iC ..`, `-C..`: `C` in a short cluster takes the rest or the next word.
+        if !v.starts_with("--")
+            && let Some(at) = v.find('C')
+        {
+            let attached = (&v[at + 1..], p.get(at + 1..).unwrap_or(""));
+            return if attached.0.is_empty() {
+                words.next().cloned()
+            } else {
+                Some((attached.0.to_string(), attached.1.to_string()))
+            };
+        }
+        // Short options with a value (`-u NAME`, `-S STR`, `-P PATH`).
+        if (!v.starts_with("--") && v.ends_with(['u', 'S', 'P'])) || matches!(v.as_str(), "--unset" | "--split-string")
+        {
+            words.next();
+        }
+    }
+    None
 }
 
 /// Whether `args` is a `cd` (or `pushd`, `Set-Location`) that leaves the workspace.
@@ -1140,6 +1184,15 @@ fn git_clean(rest: &[Word], cx: Cx<'_>) -> Option<&'static str> {
                 }
             }
         }
+    }
+    // `git -C .. rm -r ws`: `git rm` deletes like `rm`, from where `-C` goes
+    // (review fix 391); `--cached` only touches the index.
+    if rest.get(i).is_some_and(|(v, _)| v == "rm") {
+        let words = &rest[i..];
+        if has(&operands(&words[1..], "", &[]).1, &["--cached"]) {
+            return None;
+        }
+        return judge(words, Cx { away: cx.away || outside, ..cx });
     }
     if rest.get(i).is_none_or(|(v, _)| v != "clean") {
         return None;
@@ -1818,6 +1871,34 @@ mod tests {
         ]);
         assert_eq!(brace_alternatives("a{b,c{d,e}}f").unwrap(), ["abf", "acdf", "acef"]);
         assert_eq!(brace_alternatives("${x}{a..c}"), None);
+    }
+
+    // Review fix 391, SPEC-0006 AC173: `env -C`/`--chdir` runs its command
+    // where it points, like a `cd`; `git rm` deletes like `rm`, from `-C`.
+    #[test]
+    fn env_and_git_directory_flags_move_like_cd() {
+        assert_rails(&[
+            "env -C .. rm -r ws",
+            "env --chdir=.. rm -r ws",
+            "env --chdir .. rm -r ws",
+            "env -C ~ rm -r x",
+            "env -i -C / rm -r etc",
+            "env -C/ rm -r etc",
+            "env -C \"$DIR\" rm -r build",
+            "git -C .. rm -r ws",
+            "git -C ~ rm -r x",
+            "git rm -r ~/x",
+            "git --work-tree=/srv rm -r app",
+        ]);
+        assert_not_rails(&[
+            "env -C sub rm -r build",
+            "env -C /home/me/ws/sub rm -r build",
+            "env X=1 rm -r build",
+            "git -C sub rm -r build",
+            "git rm -r build",
+            "git -C .. rm -r --cached ws",
+            "git -C .. status",
+        ]);
     }
 
     #[test]

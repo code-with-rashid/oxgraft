@@ -267,3 +267,12 @@ A brace list read as one named word, so an alternative starting with `~` or
 `rm -r {/etc,x}` passed. `reach` now expands comma brace lists lexically
 (nested, at most 64 words) and takes the worst alternative (SPEC-0006
 AC172). Test: `brace_alternatives_are_targets_of_their_own`.
+
+## Review fix (iteration 391)
+
+`env -C ..`/`env --chdir=..` and `git -C ..` change directory without a
+`cd`, so `env -C .. rm -r ws` and `git -C .. rm -r ws` read as deleting a
+named path inside. `env`'s chdir now counts like a `cd` for the command it
+runs, and `git rm` (not `--cached`) is judged like `rm` with `-C` or
+`--work-tree` outside making its paths outside (SPEC-0006 AC173). Test:
+`env_and_git_directory_flags_move_like_cd`.

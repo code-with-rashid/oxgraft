@@ -776,3 +776,9 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `rm -r {/etc,x}`, `rm -r x{,/..}` and `find {build,~} -delete` are rails;
   `rm -r {build,dist}`, `rm -r target/{debug,release}` and `rm -r '{~,x}'`
   are not.
+- **AC173** (review fix 391, amends AC159 and AC167) `env -C DIR` and
+  `env --chdir[=]DIR` run their command in `DIR` like a `cd` there
+  (`env -C .. rm -r ws`, `env --chdir=.. rm -r ws`, `env -C ~ rm -r x` are
+  rails; `env -C sub rm -r build` is not). `git rm` deletes like `rm`, judged
+  from where `-C`/`--work-tree` points (`git -C .. rm -r ws` is a rail;
+  `git rm -r build` and `git rm --cached` are not).
