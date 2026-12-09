@@ -313,3 +313,14 @@ a `find` of the workspace stays allowed (SPEC-0006 AC267). Corpus (54 224
 commands): 0 rail-to-allowed; the allowed-to-rail ones are fuzz lines
 with `xargs` before an expansion. Test:
 `programs_named_by_input_are_rails_on_any_line`.
+
+Review fix (iteration 526, review 522 S4): generated text piped into a
+shell was only a rail where the line named a destructive verb, so `ls
+/bin/k* | sed 's/$/ -9 -1/' | sh` ran a signaller nothing named, and
+`ls /bin/k* | awk '{system($0 " -9 -1")}'` (or `perl -ne`, `python -c`
+with `os.system`) wasn't read at all. Coarse rules: a shell fed by a pipe
+whose text isn't a literal `echo`/`printf` (or `cat` of workspace files)
+is a rail on any line, and so is interpreter code on the command line that
+starts commands (SPEC-0006 AC268). Corpus (54 224 commands): 0
+rail-to-allowed, 116 more `| sh` rails, all fuzz lines; the everyday
+corpora unchanged. Test: `generated_scripts_and_interpreter_commands_are_rails`.

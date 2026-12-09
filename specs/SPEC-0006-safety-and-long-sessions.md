@@ -1457,3 +1457,16 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   | xargs -I{} {} --check`), as do literal programs (`git ls-files | xargs
   -I{} cp {} out/`) and `xargs` with only redirections (`xargs <
   list.txt`, which runs `echo`).
+- **AC268** (GRAFT-0195, GRAFT-0042, review fix S4, iteration 526) A
+  shell (or `source`, `at`) reading a script from a pipe whose text can't
+  be read is a rail on any line, not only one naming a destructive verb:
+  output of another program (`ls /bin/k* | sed 's/$/ -9 -1/' | sh`) or an
+  `echo`/`printf` of expansions (`echo "$CMD" | sh`). A literal
+  `echo`/`printf` is walked as before (`echo 'echo hi' | sh` stays
+  allowed), and `cat` of plain relative files in the workspace runs them
+  like `sh FILE` (`cat script.sh | sh`). Interpreter code given on the
+  command line that starts other commands is a rail too: `awk`
+  (`system(…)`, a pipe to or from a command), `perl`/`ruby` `-e`
+  (`system`, `exec`, backquotes, `qx`), `python -c` (`os.system`,
+  `subprocess`), `node -e`/`-p` (`child_process`); a quoted `|` or a regex
+  alternative in awk (`print $1 "|" $2`, `/a|b/`) is not a pipe.
