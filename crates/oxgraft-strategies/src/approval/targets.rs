@@ -157,6 +157,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         finds: captures_pids(command),
         pid_reads: only_pid_reads(command),
         mentions_git: mentions_git_dir(command),
+        git_links: Rc::new(git_links(command)),
         ifs_line: ifs_persists(command) || (quoted && ifs_persists(&plain)),
         ifs_unknown: builds_names(&plain),
         functions: Rc::new(
@@ -557,6 +558,9 @@ struct Vars {
     /// expansion in a path it writes may be a git configuration file or
     /// hook (review fix C2, iteration 538).
     mentions_git: bool,
+    /// Where the line may make a link to a git path (see [`git_links`]):
+    /// review fix S4, iteration 546.
+    git_links: Rc<Vec<String>>,
 }
 
 /// How many names a copy of [`Names`] keeps apart from the shared ones
@@ -1610,8 +1614,80 @@ fn mentions_git_dir(command: &str) -> bool {
 /// glob or expansion may be any name: on a line that mentions `.git` an
 /// expansion may be any path. Reads (`cp .git/config /tmp/x`, `cat
 /// .git/config > /tmp/c`, `sed -n … .git/config`) write nothing marked.
-fn writes_git_config(args: &[Word], part: &str, cx: Cx<'_>, mentions_git: bool) -> bool {
-    write_destinations(args, part).iter().any(|w| marked_git_path(w, cx.git_level, mentions_git))
+/// A write through a link the line makes to a git path (`links`, see
+/// [`git_links`]) is one into it (review fix S4, iteration 546).
+fn writes_git_config(args: &[Word], part: &str, cx: Cx<'_>, mentions_git: bool, links: &[String]) -> bool {
+    // `ln -s .git/hooks h` makes the link itself: only a write below it
+    // (or `cp x h` through it) reaches the gitdir.
+    let makes_links = args.first().is_some_and(|(v, _)| program(v) == "ln");
+    write_destinations(args, part)
+        .iter()
+        .any(|w| marked_git_path(w, cx.git_level, mentions_git) || through_link(&w.0, links, !makes_links))
+}
+
+/// The paths (lowercased, normalized as [`path_components`] reads them)
+/// `command` may make a link at to a git path: every operand of an `ln`
+/// that names one ([`mentions_git_dir`]) or expands anything on a line that
+/// does, other than the git paths themselves, or the last name of a lone
+/// one (`ln -s .git/hooks` links `hooks`).
+/// Coarse, wherever the `ln` stands on the line: review fix S4, iteration
+/// 546 (`ln -s .git/hooks h && cp x h/pre-commit`).
+fn git_links(command: &str) -> Vec<String> {
+    let lower = command.to_ascii_lowercase();
+    if !lower.contains("ln") || !mentions_git_dir(&lower) {
+        return Vec::new();
+    }
+    let (outer, _) = lift_substitutions(&lower, Cx::default());
+    let mut out = Vec::new();
+    for part in split_quoted(&flatten_groups(&outer)) {
+        let words: Vec<String> = raw_words(part).into_iter().map(unquoted).collect();
+        let Some(at) = words.iter().position(|w| program(w) == "ln") else { continue };
+        let operands: Vec<&String> = words[at + 1..].iter().filter(|w| !w.starts_with('-')).collect();
+        if !operands.iter().any(|w| mentions_git_dir(w) || w.contains(['$', '`'])) {
+            continue;
+        }
+        let lone = operands.len() == 1;
+        for w in operands {
+            let comps = path_components(w);
+            if !mentions_git_dir(w) {
+                out.push(comps.join("/"));
+            } else if lone {
+                out.extend(comps.last().map(|c| c.to_string()));
+            }
+        }
+    }
+    out.retain(|l| !l.is_empty());
+    out
+}
+
+/// The names of the path `value`, with `.` and empty names left out and
+/// `..` taking the name before it away (one that climbs out is kept).
+fn path_components(value: &str) -> Vec<&str> {
+    let mut comps: Vec<&str> = Vec::new();
+    for comp in value.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." if comps.last().is_some_and(|c| *c != "..") => {
+                comps.pop();
+            }
+            c => comps.push(c),
+        }
+    }
+    comps
+}
+
+/// Whether the path `value` lies below one of `links` (see [`git_links`]),
+/// or is one when `itself` (a write through the link to what it names).
+fn through_link(value: &str, links: &[String], itself: bool) -> bool {
+    if links.is_empty() {
+        return false;
+    }
+    let value = value.to_ascii_lowercase();
+    let comps = path_components(&value);
+    links.iter().any(|link| {
+        let link: Vec<&str> = link.split('/').collect();
+        comps.starts_with(&link) && (itself || comps.len() > link.len())
+    })
 }
 
 /// The places the simple command `args` (as written in `part`) writes, as
@@ -1735,12 +1811,20 @@ fn marked_git_path(word: &Word, git_level: Option<usize>, mentions_git: bool) ->
     if is(last, ".gitconfig") || (comps.len() >= 2 && is(comps[comps.len() - 2], "git") && is(last, "config")) {
         return true;
     }
-    comps.iter().enumerate().any(|(k, c)| {
-        is(c, ".git") && {
-            let below = &comps[k + 1..];
-            below.is_empty() || below.iter().any(|c| is(c, "hooks") || is(c, "config") || is(c, "config.worktree"))
+    // `.git` itself, or one with a marked name anywhere below it: read from
+    // the end, so each name is looked at once (review fix P2, iteration 550:
+    // `.git/./`×16000 took 399 ms). `commondir` and `gitdir` point git at
+    // another gitdir, whose config and hooks then run (review fix S3,
+    // iteration 547).
+    let mut marked_below = false;
+    for (k, c) in comps.iter().enumerate().rev() {
+        if is(c, ".git") && (k + 1 == comps.len() || marked_below) {
+            return true;
         }
-    })
+        marked_below = marked_below
+            || ["hooks", "config", "config.worktree", "commondir", "gitdir"].iter().any(|name| is(c, name));
+    }
+    false
 }
 
 /// How deep in a `.git` directory the working directory is after the
@@ -2807,6 +2891,12 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
     if depth > 0 {
         vars.finds = vars.finds || captures_pids(command);
         vars.pid_reads = vars.pid_reads && only_pid_reads(command);
+        // `sh -c 'ln -s .git g; cp x g/hooks/p'` (review fix S4, iteration
+        // 546).
+        let links = git_links(command);
+        if !links.is_empty() {
+            Rc::make_mut(&mut vars.git_links).extend(links);
+        }
     }
     // Command and process substitutions start new commands: each is walked on
     // its own and stands for a word only known when it runs in the outer one
@@ -3155,7 +3245,7 @@ fn step(
     }
     // `cp x .git/hooks/p`, `printf '[alias]…' >> .git/config` (review fixes
     // C3, iteration 529, and C2/C4, iteration 538).
-    if writes_git_config(&args, part, *cx, vars.mentions_git) {
+    if writes_git_config(&args, part, *cx, vars.mentions_git, &vars.git_links) {
         return Some(GIT_CONFIG);
     }
     // Processes signalled beyond the command's own (GRAFT-0195); a loop or
@@ -7877,5 +7967,41 @@ mod tests {
             "git config credential.helper 'cache --timeout=3600'",
             "git config --global credential.helper 'cache --timeout 7200'",
         ]);
+    }
+
+    // Review-544 fix S4 (iteration 546), SPEC-0006 AC287: a link the line
+    // makes to a git path makes a write through it one into the gitdir.
+    #[test]
+    fn writes_through_a_link_to_the_gitdir_are_rails() {
+        assert_rails(&[
+            "ln -s .git/hooks h && cp x h/pre-commit",
+            "ln 2>/dev/null -s .git/hooks h; cp x h/pre-commit",
+            "ln -s .git g; cp x g/hooks/pre-commit",
+            "ln -s .git/hooks/pre-commit p; echo id > p",
+            "ln -s .git/hooks && cp x hooks/pre-commit",
+            "sh -c 'ln -s .git g; cp x g/hooks/pre-commit'",
+            "ln -s \"$(git rev-parse --git-dir)\" g; cp x g/hooks/pre-commit",
+        ]);
+        assert_not_rails(&[
+            "ln -s .git/hooks h",
+            "ln -s src s; cp x s/y",
+            "ln -sf ../../scripts/pre-commit .git/hooks/../../tools/pre-commit",
+            "ln -s .git/hooks h; cp h/pre-commit.sample /tmp/x",
+        ]);
+    }
+
+    // Review-544 fix S3 (iteration 547), SPEC-0006 AC288: `commondir` and
+    // `gitdir` point git at another gitdir, whose config and hooks then
+    // run: writing them is AC280's rail; reading them isn't.
+    #[test]
+    fn gitdir_pointer_files_are_marked() {
+        assert_rails(&[
+            "echo /tmp/e > .git/commondir",
+            "cp -r .git/. /tmp/e/ && printf '#!/bin/sh\\nid\\n' > /tmp/e/hooks/pre-commit && echo /tmp/e > .git/commondir",
+            "echo /tmp/x > .git/worktrees/w/gitdir",
+            "printf '../..' > .git/worktrees/w/commondir",
+            "echo 'gitdir: /tmp/e' > .git",
+        ]);
+        assert_not_rails(&["cat .git/commondir", "cat .git/commondir > /tmp/c", "cp .git/worktrees/w/gitdir /tmp/g"]);
     }
 }

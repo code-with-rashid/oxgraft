@@ -1679,3 +1679,17 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `./less`, `~/bin/less`) or any other option (`delta --pager=id`,
   `emacs --load=x.el`, `less --lesskey-src=k`, `less -O ~/.bashrc`, `code
   --extensions-dir=d`, `store --file=f`) asks, as it did before AC282.
+- **AC287** (GRAFT-0190, review-544 fix S4, iteration 546) A link the
+  line makes with `ln` to a git path (an operand that names `.git`,
+  `gitconfig` or `--git-dir`, or expands on a line that does) makes a
+  write below the link's name, or through it, one into the gitdir (AC280):
+  `ln -s .git/hooks h && cp x h/pre-commit`, `ln -s .git g; cp x
+  g/hooks/pre-commit`, `ln -s .git/hooks/pre-commit p; echo id > p`, also
+  inside `sh -c`. Coarse: wherever the `ln` stands on the line. Making
+  the link alone (`ln -s .git/hooks h`) and links to other paths stay
+  allowed.
+- **AC288** (GRAFT-0190, review-544 fix S3, iteration 547) AC280 also
+  marks `commondir` and `gitdir` below a `.git` component
+  (`.git/commondir`, `.git/worktrees/w/gitdir`): they point git at
+  another gitdir whose config and hooks then run. Reads stay allowed
+  (`cat .git/commondir`).

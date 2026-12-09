@@ -830,3 +830,14 @@ program) and `core.pager 'delta --pager=id'` were allowed. The value now
 has to be a bare name found in `PATH` with only options listed for that
 program (`less -R`, `code --wait`, `cache --timeout 7200`). SPEC-0006
 AC286. Test: `everyday_git_programs_are_bare_names_with_listed_options`.
+
+Review fix (iteration 546, review-544 S4, a regression from 538): `ln -s
+.git/hooks h && cp x h/pre-commit` wrote a hook through a link name.
+Coarse: after an `ln` on the line to a git path, a write below (or
+through) the link's name is a write into the gitdir. SPEC-0006 AC287.
+Test: `writes_through_a_link_to_the_gitdir_are_rails`.
+
+Review fix (iteration 547, review-544 S3): `.git/commondir` (and a
+worktree's `gitdir`) point git at another gitdir, whose config and hooks
+then run; writes to them are now marked, reads stay allowed. SPEC-0006
+AC288. Test: `gitdir_pointer_files_are_marked`.
