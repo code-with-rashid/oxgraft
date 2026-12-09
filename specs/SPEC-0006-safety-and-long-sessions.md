@@ -1050,3 +1050,13 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   sub && rm -r build` and `. venv/bin/activate; cd sub; rm -r build` are
   not rails; `source ../venv/bin/activate && cd etc && rm hosts` and
   `source "$VENV/bin/activate" && cd etc && rm hosts` still are.
+- **AC217** (review fix 462, amends AC169) Where `IFS` may hold anything
+  but one known value (set where it may not run, in a group or branch, to
+  an expansion, by `read`, `printf -v`, `for`, or before a special builtin
+  or a command word only known when it runs), a command that expands a
+  parameter or substitution outside double quotes is a rail: the value may
+  split into any command. An assignment to `IFS` before a plain command
+  word that isn't a special builtin reaches only that command.
+  `true && IFS=,; X=rm,-r,/home/me; $X`, `read IFS; X=…; uv run $X` and
+  `IFS=, :; X=…; uv run $X` are rails; `while IFS= read -r f; do rm "$f";
+  done < files.txt` and `IFS=,; X=a,b; echo $X` are not.

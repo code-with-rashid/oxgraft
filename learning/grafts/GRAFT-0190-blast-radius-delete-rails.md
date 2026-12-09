@@ -491,3 +491,17 @@ virtualenv activate script named by a relative path in the workspace
 exempt: it sets `PATH`, `VIRTUAL_ENV` and the prompt, not `CDPATH`. Every
 other sourced file still counts as unknown code (SPEC-0006 AC216). Test:
 `virtualenv_activation_keeps_cds_followed`.
+
+## Review fix (iteration 462)
+
+`Table.ifs` split unquoted expansions on `IFS` only when the line set it
+to one known value; anywhere else (`true && IFS=,`, `{ IFS=,; }`,
+`IFS=$1`, `read IFS`, `printf -v IFS ,`, `IFS=, :`) it split on spaces, so
+`X=rm,-r,/home/me; $X` ran `rm -r /home/me` in dash while the walk saw one
+word. 443's judge-once path widened it (`uv run $X $A $B …` past 64
+mixes). The reviewer asked for a coarse rule, not more modelling: when the
+line may change `IFS` for later commands and it may hold anything but one
+known literal value, a command that expands anything unquoted is a rail
+(SPEC-0006 AC217). Splitting on every punctuation character instead was
+rejected: `IFS` may be `.`, `-` or a letter. Test:
+`unquoted_expansions_split_on_an_unknown_ifs_are_rails`.

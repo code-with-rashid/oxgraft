@@ -66,6 +66,8 @@ const PERMISSIONS: &str = "it changes permissions or owners recursively outside 
 const CLEAN_IGNORED: &str = "it deletes ignored files too (`git clean -x`), such as local settings and secrets";
 const UNINSPECTABLE: &str = "it deletes or overwrites files and can't be inspected";
 const TOO_LARGE: &str = "it expands to more text than can be inspected (variables, brace lists or printed text)";
+const SPLIT: &str =
+    "it changes how words are split (`IFS`) and expands variables unquoted, so its commands can't be inspected";
 
 /// How many bytes of text the walk of one command line may generate in all
 /// (variable expansions, brace and extglob alternatives, `echo`/`printf`
@@ -121,6 +123,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         mentions: line_mentions_verb(command),
         line_verb: mentions_verb(command),
         finds: captures_pids(command),
+        ifs_line: ifs_persists(command),
         ..Vars::default()
     };
     let budget = std::cell::Cell::new(MAX_GENERATED);
@@ -133,6 +136,37 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
 fn line_mentions_verb(command: &str) -> bool {
     split_quoted(&flatten_groups(command)).iter().any(|part| {
         text_words(part).iter().any(|w| mentions_verb(w) || w.split_once('=').is_some_and(|(_, v)| mentions_verb(v)))
+    })
+}
+
+/// Whether `command` may change `IFS` for the commands after the change:
+/// anything that names `IFS` (`IFS=,`, `read IFS`, `printf -v IFS`, `for IFS
+/// in`, a quoted script that does) other than an assignment before a plain
+/// command word that isn't a special builtin (`while IFS= read -r f`), which
+/// only that command sees (review fix 462).
+fn ifs_persists(command: &str) -> bool {
+    if !command.contains("IFS") {
+        return false;
+    }
+    split_quoted(&flatten_groups(command)).iter().any(|part| {
+        let words = raw_words(part);
+        let reserved = words.iter().take_while(|w| RESERVED.contains(w)).count();
+        let words = &words[reserved..];
+        let n = words.iter().take_while(|w| assignment_name(w).is_some()).count();
+        let names_ifs = |w: &str| {
+            w.match_indices("IFS").any(|(at, _)| {
+                let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                !w[..at].ends_with(ident) && !w[at + 3..].starts_with(ident)
+            })
+        };
+        let prefix = words[..n].iter().any(|w| assignment_name(w).is_some_and(|(name, _)| name == "IFS"));
+        let plain_command = words.get(n).is_some_and(|w| {
+            let name = program(w);
+            plain_word(w)
+                && !SPECIAL_BUILTINS.contains(&name.as_str())
+                && !matches!(name.as_str(), "command" | "builtin")
+        });
+        words[n..].iter().any(|w| names_ifs(w)) || (prefix && !plain_command)
     })
 }
 
@@ -175,6 +209,9 @@ struct Vars {
     /// word that expands only a name not among them comes from the
     /// environment, not from text on the line (review fix 409).
     set: Rc<HashSet<String>>,
+    /// The line may change `IFS` for the commands after the change (see
+    /// [`ifs_persists`]): review fix 462.
+    ifs_line: bool,
 }
 
 /// How many names a copy of [`Names`] keeps apart from the shared ones
@@ -642,14 +679,6 @@ impl Vars {
         Some(vals)
     }
 
-    /// The single known value of `name`, if that is all it may hold.
-    fn get(&self, name: &str) -> Option<String> {
-        match self.choices(name)?.as_slice() {
-            [Val::Known(v)] => Some(v.clone()),
-            _ => None,
-        }
-    }
-
     /// Records that `name` holds `val`: only that when `certain`, else that
     /// or what it held before (review fix 422; before, only known when it
     /// runs, so `true && F=~/.bashrc; rm $F` was allowed).
@@ -794,7 +823,7 @@ impl Vars {
                 learned.push((name.to_string(), vals));
                 continue;
             }
-            let vals = match self.expand(word, *cx, MAX_VARIANTS) {
+            let vals = match self.expand(word, *cx, MAX_VARIANTS, false) {
                 Ok(readings) => {
                     let mut vals = Vec::new();
                     for reading in readings {
@@ -848,7 +877,7 @@ impl Vars {
         if !part.contains('$') {
             return 0;
         }
-        let table = self.table(part);
+        let table = self.table(part, false);
         let len = |v: &Val<String>| match v {
             Val::Known(v) => v.len(),
             Val::Unknown => 0,
@@ -899,7 +928,7 @@ impl Vars {
         if !plain_word(words[at]) || stateful || runs || mentions_judged(&name) {
             return None;
         }
-        let table = self.table(part);
+        let table = self.table(part, true);
         let reading = Self::expand_one(part, cx, &[], &table)?;
         // The command without the reserved words before it.
         let command = raw_words(&reading).get(at..).map(|w| w.join(" "))?;
@@ -957,7 +986,7 @@ impl Vars {
 
     /// The values each parameter `part` expands may be read with, looked up
     /// once per command rather than once per reading (review fix 442).
-    fn table(&self, part: &str) -> Table {
+    fn table(&self, part: &str, split: bool) -> Table {
         let mut names = HashMap::new();
         let mut zero = Vec::new();
         let mut args = None;
@@ -978,7 +1007,33 @@ impl Vars {
                 }
             }
         }
-        Table { names, args: args.unwrap_or_else(|| vec![Val::Unknown]), zero, ifs: self.get("IFS") }
+        let ifs = if split { self.ifs() } else { Ifs::Default };
+        Table { names, args: args.unwrap_or_else(|| vec![Val::Unknown]), zero, ifs }
+    }
+
+    /// How unquoted expansions are split where the line is now: on the
+    /// default `IFS` unless the line may change it (see [`ifs_persists`]),
+    /// on its one known value when that is all it may hold, else in a way
+    /// only known when it runs (review fix 462: `true && IFS=,; X=rm,-r,~;
+    /// $X`).
+    fn ifs(&self) -> Ifs {
+        if !self.ifs_line {
+            return Ifs::Default;
+        }
+        match self.choices("IFS").as_deref() {
+            None => Ifs::Default,
+            Some([Val::Known(v)]) if !v.contains(['$', '`', '\\', '\'', '"']) => Ifs::Known(v.clone()),
+            Some(_) => Ifs::Uncertain,
+        }
+    }
+
+    /// Whether `part` expands a parameter outside double quotes (where it is
+    /// split on `IFS`) while `IFS` is only known when it runs (review fix
+    /// 462).
+    fn splits_unknown(&self, part: &str) -> bool {
+        let mut unquoted = false;
+        Self::scan(part, |_, _, double| unquoted |= !double);
+        unquoted && self.ifs() == Ifs::Uncertain
     }
 
     /// What the expansion of `name` (`x`, `0`, `1`, `@`, `*`) is replaced by
@@ -986,6 +1041,10 @@ impl Vars {
     /// `Ok(None)` when that is only known when it runs, `Err` when it is too
     /// long to read.
     fn expansion(name: &str, double: bool, pick: &Pick<'_>, table: &Table) -> Result<Option<String>, ()> {
+        // Split in a way only known when it runs (review fix 462).
+        if !double && table.ifs == Ifs::Uncertain {
+            return Err(());
+        }
         let at = pick.iter().find(|(k, _)| *k == Self::key(name)).map_or(0, |(_, i)| *i);
         let args = || table.args.get(at).cloned().unwrap_or(Val::Unknown);
         let value: Val<String> = if matches!(name, "@" | "*") {
@@ -1063,13 +1122,13 @@ impl Vars {
     /// the values its variables may hold (review fix 422), at most `cap`;
     /// `Err` when there are more, that spends the line's budget, or a value
     /// is too long to read (review fix 401).
-    fn expand(&self, part: &str, cx: Cx<'_>, cap: usize) -> Result<Vec<String>, Fail> {
+    fn expand(&self, part: &str, cx: Cx<'_>, cap: usize, split: bool) -> Result<Vec<String>, Fail> {
         let none_set =
             self.names.is_empty() && self.zero.is_empty() && self.args.is_empty() && self.volatile.is_empty();
         if !part.contains('$') || none_set {
             return Ok(vec![part.to_string()]);
         }
-        let table = self.table(part);
+        let table = self.table(part, split);
         let forks = table.forks(part);
         let total = forks
             .iter()
@@ -1138,8 +1197,19 @@ struct Table {
     names: HashMap<String, Vec<Val<String>>>,
     args: Vec<Val<Vec<String>>>,
     zero: Vec<Val<String>>,
-    /// `IFS`, when the line set it to one known value.
-    ifs: Option<String>,
+    /// How unquoted expansions are split.
+    ifs: Ifs,
+}
+
+/// How unquoted expansions are split (see [`Vars::ifs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ifs {
+    /// On spaces, tabs and newlines.
+    Default,
+    /// On these characters.
+    Known(String),
+    /// Only known when it runs.
+    Uncertain,
 }
 
 impl Table {
@@ -1169,7 +1239,10 @@ impl Table {
     /// `value` written so the shell reads it back as the expansion gives it:
     /// inside double quotes, or unquoted (split on `IFS`, globs kept).
     fn render(&self, value: &str, double: bool) -> String {
-        let ifs = self.ifs.as_ref().filter(|_| !double);
+        let ifs = match &self.ifs {
+            Ifs::Known(ifs) if !double => Some(ifs),
+            _ => None,
+        };
         let mut out = String::with_capacity(value.len());
         for c in value.chars() {
             if ifs.is_some_and(|ifs| ifs.contains(c)) {
@@ -1428,7 +1501,12 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             Some(Err(why)) => return Some(why),
             None => {}
         }
-        let readings = match vars.expand(part, *cx, MAX_VARIANTS) {
+        // Split on an `IFS` only known when it runs, any value may be any
+        // command (review fix 462).
+        if vars.splits_unknown(part) {
+            return Some(SPLIT);
+        }
+        let readings = match vars.expand(part, *cx, MAX_VARIANTS, true) {
             Ok(readings) => readings,
             Err(Fail::Spent) => return Some(TOO_LARGE),
             // More mixes than can be read: a rail when the command may
@@ -1556,7 +1634,7 @@ fn step(
     if reads_code(&args, &unwrapped) {
         let mut feeds = here_strings(part).into_iter().map(Some).collect::<Vec<_>>();
         if let Some(prev) = piped {
-            let Ok(prevs) = vars.expand(prev.trim(), *cx, MAX_VARIANTS) else { return Some(TOO_LARGE) };
+            let Ok(prevs) = vars.expand(prev.trim(), *cx, MAX_VARIANTS, true) else { return Some(TOO_LARGE) };
             feeds.extend(prevs.iter().map(|prev| printed(prev)));
         }
         if part.contains(SUBST_MARK) {
@@ -4124,6 +4202,37 @@ mod tests {
             "source .venv/bin/activate.sh && cd etc && rm hosts",
             "source .venv/bin/activate x && cd etc && rm hosts",
             "source .venv/bin/activate && rm -r ~/x",
+        ]);
+    }
+    // Review fix 462, SPEC-0006 AC217: where `IFS` may hold anything but one
+    // known value, an unquoted expansion may split into any command; an
+    // assignment before a plain command word only that command sees.
+    #[test]
+    fn unquoted_expansions_split_on_an_unknown_ifs_are_rails() {
+        assert_rails(&[
+            "true && IFS=,; X=rm,-r,/home/me; $X",
+            "{ IFS=,; }; X=rm,-r,/home/me; uv run $X",
+            "IFS=$1; X=rm,-r,/home/me; uv run $X",
+            "read IFS; X=rm,-r,/home/me; uv run $X",
+            "printf -v IFS , ; X=rm,-r,/home/me; uv run $X",
+            "IFS=, :; X=rm,-r,/home/me; uv run $X",
+            "true && IFS=,; X=x,/home/me/.bashrc; rm $X",
+            "case x in x) ;; esac; IFS=,; X=rm,-r,/home/me; $X",
+            "true && IFS=.; X=rm.-r./home/me; $X",
+            "IFS=.; X=rm.-r./home/me; $X",
+            "sh -c 'true && IFS=,; X=rm,-r,/home/me; $X'",
+        ]);
+        let arms = "case \"$1\" in a) A=1 B=1 C=1;; b) A=2 B=2 C=2;; c) A=3 B=3 C=3;; esac; if true; then D=1 E=1 \
+                    F=1; else D=2 E=2 F=2; fi; IFS=,; X=rm,-r,/home/me; ";
+        for run in ["uv run", "pnpm exec", "bundle exec", "poetry run", "ssh host"] {
+            assert_rails(&[&format!("{arms}{run} $X $A $B $C $D $E $F")]);
+        }
+        assert_not_rails(&[
+            "while IFS= read -r f; do rm \"$f\"; done < files.txt",
+            "find . -name '*.txt' | while IFS= read -r f; do wc -l $f; done",
+            "IFS=, read -r a b <<< \"$x\"; rm \"build/$a\" $b",
+            "IFS=,; X=a,b; echo $X",
+            "true && IFS=,; X=build; rm -r \"$X\"",
         ]);
     }
 }
