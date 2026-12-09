@@ -13,6 +13,7 @@
 //! completion returns. So a turn that broke off midway may be sent to the next
 //! model: nothing of it was executed or kept.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,6 +88,9 @@ impl Cause {
 
 const DAY_MS: u64 = 86_400_000;
 
+/// Conversations whose serving fallback model is remembered at once.
+const MAX_CONVERSATIONS: usize = 256;
+
 /// A model switch, reported as a `provider_fallback` event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -142,8 +146,10 @@ type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 pub struct Chain {
     members: Vec<Member>,
     rests: Mutex<Vec<Option<Rest>>>,
-    /// The model that answered the latest request.
-    served: Mutex<usize>,
+    /// The model that answered the latest request, per conversation (the
+    /// request's session id), so a subagent never moves its parent's tool
+    /// loop (SPEC-0001 AC124). Only fallback models are kept.
+    served: Mutex<HashMap<Option<String>, usize>>,
     notify: Arc<dyn Fn(&Notice) + Send + Sync>,
     clock: Clock,
     cancel: Option<Arc<AtomicBool>>,
@@ -153,7 +159,7 @@ impl Chain {
     /// `members[0]` is the configured model; `notify` hears of each switch.
     pub fn new(members: Vec<Member>, notify: Arc<dyn Fn(&Notice) + Send + Sync>) -> Self {
         let rests = Mutex::new(members.iter().map(|_| None).collect());
-        Self { members, rests, served: Mutex::new(0), notify, clock: Box::new(now_ms), cancel: None }
+        Self { members, rests, served: Mutex::default(), notify, clock: Box::new(now_ms), cancel: None }
     }
 
     /// Use another clock (unix milliseconds), for tests.
@@ -184,7 +190,8 @@ impl Chain {
     fn order(&self, request: &CompletionRequest) -> Vec<usize> {
         let continuing =
             request.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
-        let served = *self.served.lock().unwrap_or_else(|e| e.into_inner());
+        let served =
+            self.served.lock().unwrap_or_else(|e| e.into_inner()).get(&request.session_id).copied().unwrap_or(0);
         let mut order: Vec<usize> = (0..self.members.len()).collect();
         if continuing && served != 0 {
             order.retain(|&i| i != served);
@@ -222,7 +229,17 @@ impl Chain {
             };
             let err = match result {
                 Ok(mut c) => {
-                    *self.served.lock().unwrap_or_else(|e| e.into_inner()) = i;
+                    let mut served = self.served.lock().unwrap_or_else(|e| e.into_inner());
+                    if i == 0 {
+                        served.remove(&request.session_id);
+                    } else {
+                        // Bounded: a long chat with many subagents forgets the oldest.
+                        if served.len() >= MAX_CONVERSATIONS {
+                            served.clear();
+                        }
+                        served.insert(request.session_id.clone(), i);
+                    }
+                    drop(served);
                     self.rests.lock().unwrap_or_else(|e| e.into_inner())[i] = None;
                     if i != 0 {
                         self.tag(&mut c, i);
@@ -623,6 +640,31 @@ mod tests {
             .push(Message { role: oxgraft_seams::Role::User, content: vec![Block::tool_result("t", "x", false)] });
         assert_eq!(text(&chain.complete(&tool_loop).unwrap()), "b2", "b keeps the tool loop");
         assert_eq!(text(&chain.complete(&req()).unwrap()), "a back", "a new turn starts at the head");
+    }
+
+    // GRAFT-0200 review fix, SPEC-0001 AC124: the model that keeps a tool loop
+    // is the one that answered that conversation, not a subagent's.
+    #[test]
+    fn a_subagent_does_not_move_the_parents_tool_loop() {
+        let (chain, _, clock) = chain(vec![
+            member(
+                "a",
+                "ka",
+                serde_json::json!([{"error": "rate_limit"}, {"text": "a for the subagent"}, {"text": "a"}]),
+            ),
+            member("b", "kb", serde_json::json!([{"text": "b1"}, {"text": "b keeps the loop"}])),
+        ]);
+        let mut parent = req();
+        parent.session_id = Some("parent".into());
+        assert_eq!(text(&chain.complete(&parent).unwrap()), "b1");
+        clock.fetch_add(120_000, Ordering::Relaxed);
+        let mut sub = req();
+        sub.session_id = Some("sub".into());
+        assert_eq!(text(&chain.complete(&sub).unwrap()), "a for the subagent");
+        parent
+            .messages
+            .push(Message { role: oxgraft_seams::Role::User, content: vec![Block::tool_result("t", "x", false)] });
+        assert_eq!(text(&chain.complete(&parent).unwrap()), "b keeps the loop");
     }
 
     // GRAFT-0200, SPEC-0001 AC118: provider-specific blocks (thinking) go back only to the model

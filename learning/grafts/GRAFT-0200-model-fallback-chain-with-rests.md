@@ -199,3 +199,11 @@ chat; `/model` silently replaced the chain with the plain model. Chat now
 sends events through the same queue as `oxgraft run`, and `/model` builds the
 chain again with the new model at its head (SPEC-0001 AC123). Test:
 `chat_shows_fallbacks_and_model_keeps_the_chain`.
+
+## Review fix (iteration 434)
+
+The model that keeps a tool loop was one index for the whole chain, so a
+subagent answered by the configured model sent its parent's next tool-loop
+request back to the configured model mid-loop (and the other way round).
+It is now kept per session id, bounded (SPEC-0001 AC124). Test:
+`a_subagent_does_not_move_the_parents_tool_loop`.

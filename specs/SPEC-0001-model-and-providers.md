@@ -515,3 +515,7 @@ provider-neutral conversation model and a small `Provider` trait.
   event. `/model` puts the new model at the head of the configured chain
   (a fallback equal to it is left out with a warning, as in AC109); with no
   chain configured, `/model` is as before.
+- **AC124** (review fix 434, amends AC115) "The model that answered the
+  previous request" is kept per conversation (the request's session id): a
+  subagent's requests never move its parent's tool loop to another model,
+  nor the parent's a subagent's.
