@@ -126,3 +126,105 @@ fn ctrl_c_during_a_failing_request_stops_the_retries() {
     assert_eq!(provider.calls(), 1, "status {:?}", out.status);
     assert_eq!(out.status, interrupted());
 }
+
+// SPEC-0006 AC300: Ctrl-C during a tool call leaves no work after the turn:
+// the threshold compaction (a summary request) doesn't run.
+#[test]
+fn ctrl_c_mid_tool_does_not_compact() {
+    let ws = Ws::new("ctrlc-compact");
+    let provider = Counting::new(json!([
+        {"text": "y".repeat(4_000), "tool_calls": [{"name": "ls", "input": {"path": "."}}]},
+        {"text": "summary of the work so far"},
+        {"text": "unused"}
+    ]));
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.context_window = Some(1_000);
+    let (out, events, _) = run(&ws, &provider, config, &mut |e, cancel| {
+        if matches!(e, Event::ToolCall { .. }) {
+            cancel.store(true, SeqCst);
+        }
+    });
+    assert_eq!(provider.calls(), 1, "{:?}", out.status);
+    assert!(!events.iter().any(|e| matches!(e, Event::ContextCompacted { .. })));
+    assert_eq!(out.status, interrupted());
+}
+
+// SPEC-0006 AC300: ... nor the automatic verify command, which would record
+// a failed check the model never sees.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_mid_tool_does_not_run_the_verify_command() {
+    let ws = Ws::new("ctrlc-verify");
+    let marker = ws.0.join("verified");
+    let provider = Counting::new(json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "two\n"}}]},
+        {"text": "unused"}
+    ]));
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.verify_command = Some(format!("touch {}", marker.display()));
+    let (out, _, session) = run(&ws, &provider, config, &mut |e, cancel| {
+        if matches!(e, Event::ToolResult { .. }) {
+            cancel.store(true, SeqCst);
+        }
+    });
+    assert_eq!(out.status, interrupted());
+    assert!(!marker.exists(), "the verify command ran after Ctrl-C");
+    let last = session.messages.last().unwrap();
+    assert!(!last.text().contains("Automatic check"), "{:?}", last.text());
+    assert_eq!(provider.calls(), 1);
+}
+
+// SPEC-0006 AC301: Ctrl-C while the final answer arrives with an open todo
+// item: the answer stands (as SPEC-0003 AC91 gives for the checklist), and no
+// reminder the model never sees is appended.
+#[test]
+fn ctrl_c_on_the_final_answer_with_an_open_todo_keeps_the_answer() {
+    let ws = Ws::new("todo-ctrlc");
+    let provider = Counting::new(json!([
+        {"tool_calls": [{"name": "todo", "input": {"items": [{"text": "write docs", "status": "pending"}]}}]},
+        {"text": "Done."},
+        {"text": "unused"}
+    ]));
+    let config = AgentConfig::new("mock", ws.0.clone());
+    let (out, _, session) = run(&ws, &provider, config, &mut |e, cancel| {
+        if matches!(e, Event::Message { text, .. } if text == "Done.") {
+            cancel.store(true, SeqCst);
+        }
+    });
+    let last = session.messages.last().unwrap().text();
+    assert_eq!(out.status, Status::Done, "last message: {last:?}");
+    assert_eq!(out.final_text, "Done.");
+    assert_eq!(last, "Done.");
+    assert_eq!(provider.calls(), 2);
+}
+
+// SPEC-0006 AC301: with an output schema, an answer that doesn't match ends
+// the run stopped (fail closed) without asking again; a reply cut off at
+// max_tokens is not continued and ends interrupted.
+#[test]
+fn ctrl_c_on_a_final_answer_never_asks_again() {
+    let ws = Ws::new("schema-ctrlc");
+    let provider = Counting::new(json!([{"text": "not json"}, {"text": "{}"}]));
+    let mut config = AgentConfig::new("mock", ws.0.clone());
+    config.output_schema = Some(json!({"type": "object"}));
+    let (out, _, session) = run(&ws, &provider, config, &mut |e, cancel| {
+        if matches!(e, Event::Message { .. }) {
+            cancel.store(true, SeqCst);
+        }
+    });
+    assert!(matches!(&out.status, Status::Stopped(r) if r.contains("output schema")), "{:?}", out.status);
+    assert_eq!(session.messages.last().unwrap().text(), "not json");
+    assert_eq!(provider.calls(), 1);
+
+    let ws = Ws::new("cutoff-ctrlc");
+    let provider = Counting::new(json!([{"text": "half an answ", "stop": "max_tokens"}, {"text": "er"}]));
+    let config = AgentConfig::new("mock", ws.0.clone());
+    let (out, _, session) = run(&ws, &provider, config, &mut |e, cancel| {
+        if matches!(e, Event::Message { .. }) {
+            cancel.store(true, SeqCst);
+        }
+    });
+    assert_eq!(out.status, interrupted());
+    assert_eq!(session.messages.last().unwrap().text(), "half an answ");
+    assert_eq!(provider.calls(), 1);
+}

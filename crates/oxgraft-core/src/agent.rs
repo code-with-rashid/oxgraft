@@ -1890,17 +1890,7 @@ impl<'a> Agent<'a> {
                 // Ctrl-C while the request was failing: the retries stopped, and
                 // the run stops as interrupted, not failed (SPEC-0006 AC299).
                 Err(_) if self.config.cancelled() => {
-                    let status = Status::Stopped("interrupted by the user".into());
-                    let mut stopped = Stopped {
-                        checklist_answer: &mut checklist_answer,
-                        limit: None,
-                        last_context: next_context,
-                        max_tokens,
-                        tools: &last_tools,
-                        system: &system,
-                        wrap_up,
-                    };
-                    return self.stop(session, emit, &mut stopped, status, turn - 1, usage, final_text);
+                    return self.interrupted(session, emit, &mut checklist_answer, turn - 1, usage, final_text);
                 }
                 // GRAFT-0138 review fix: the raised limit may be more than the model
                 // allows ("max_tokens too large"). Go back to the configured limit,
@@ -2071,6 +2061,19 @@ impl<'a> Agent<'a> {
             }
 
             if calls.is_empty() {
+                // Ctrl-C while the reply arrived (SPEC-0006 AC301): nothing more is
+                // asked of the model and nothing it would never see is appended. A
+                // reply cut off at max_tokens, or with no text, is no answer: the
+                // run stops interrupted. A complete answer stands as with the
+                // pre-finish checklist (SPEC-0003 AC91), unless a check that must
+                // pass first (output schema, `--until`, rubric) can't be run.
+                let interrupted = self.config.cancelled();
+                if interrupted
+                    && (completion.stop == StopReason::MaxTokens
+                        || session.messages.last().is_some_and(|m| m.text().trim().is_empty()))
+                {
+                    return self.interrupted(session, emit, &mut checklist_answer, turn, usage, final_text);
+                }
                 // Reasoning used the whole output budget and nothing visible came out
                 // (GRAFT-0138, after goose): continuing at the same limit hits the same
                 // wall, so raise the limit once (doubled, at most 64k tokens).
@@ -2119,7 +2122,7 @@ impl<'a> Agent<'a> {
                 let open: Vec<&str> =
                     state.todo.iter().filter(|(_, st)| st != "done").map(|(t, _)| t.as_str()).collect();
                 let last_turn = turn == self.config.max_turns;
-                if !open.is_empty() && !state.todo_reminded && self.config.todo_reminder && !last_turn {
+                if !open.is_empty() && !state.todo_reminded && self.config.todo_reminder && !last_turn && !interrupted {
                     state.todo_reminded = true;
                     emit(&Event::Warning {
                         message: format!("{} todo item(s) not done; reminding the model", open.len()),
@@ -2171,7 +2174,7 @@ impl<'a> Agent<'a> {
                     && depth == 0
                 {
                     let problems = crate::schema::check_answer(&final_text, schema);
-                    if !problems.is_empty() && (last_turn || schema_failures >= MAX_FINISH_ROUNDS) {
+                    if !problems.is_empty() && (last_turn || interrupted || schema_failures >= MAX_FINISH_ROUNDS) {
                         // Never report success with output a script can't use (review fix).
                         let reason = format!("final answer doesn't match the output schema: {}", problems.join("; "));
                         return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
@@ -2194,6 +2197,9 @@ impl<'a> Agent<'a> {
                 if let Some(check) = &self.config.finish_check
                     && depth == 0
                 {
+                    if interrupted {
+                        return self.interrupted(session, emit, &mut checklist_answer, turn, usage, final_text);
+                    }
                     // GRAFT-0193, SPEC-0003 AC113.
                     if let Some(message) = crate::hooks::pipeline_warning(&self.config.shell, check) {
                         emit(&Event::Warning { message });
@@ -2228,6 +2234,9 @@ impl<'a> Agent<'a> {
                 }
                 // Rubric grader (GRAFT-0163, after deepagents): see `crate::rubric`.
                 if self.config.rubric.is_some() && depth == 0 {
+                    if interrupted {
+                        return self.interrupted(session, emit, &mut checklist_answer, turn, usage, final_text);
+                    }
                     self.checkpoint(session, &mut state, "rubric", emit);
                     rubric_rounds += 1;
                     let cp = state.checkpoints.as_ref();
@@ -2252,7 +2261,7 @@ impl<'a> Agent<'a> {
                     }
                 }
                 // stop hooks (GRAFT-0062): exit 2 sends feedback and the run goes on.
-                if depth == 0 && stop_rounds < MAX_STOP_ROUNDS && !last_turn {
+                if depth == 0 && stop_rounds < MAX_STOP_ROUNDS && !last_turn && !interrupted {
                     let mut feedback = Vec::new();
                     for hook in self.config.hooks.iter().filter(|h| h.event == HookEvent::Stop) {
                         match hook.run(
@@ -2410,8 +2419,13 @@ impl<'a> Agent<'a> {
                     images: output.images,
                 });
             }
+            // Ctrl-C during this turn's calls (SPEC-0006 AC300): the results are
+            // kept and saved, but no automatic check runs, no nudge is added and
+            // nothing is compacted; the run stops interrupted.
+            let interrupted = self.config.cancelled();
             // Automatic verification after edits (GRAFT-0039, Aider's lint/test-and-fix loop).
             if changed_files
+                && !interrupted
                 && let Some(command) = &self.config.verify_command
                 && verify_failures < MAX_VERIFY_ROUNDS
             {
@@ -2441,13 +2455,13 @@ impl<'a> Agent<'a> {
             }
             changed_files = false;
             // Verify gate (GRAFT-0162, after VT Code's anti-blind-editing).
-            if let Some(nudge) = gate.nudge() {
+            if !interrupted && let Some(nudge) = gate.nudge() {
                 emit(&Event::Warning { message: "unverified file changes; asking the model to run checks".into() });
                 results.push(Block::text(nudge));
             }
             // Consecutive-mistake breaker (GRAFT-0041, after Cline's mistake tracker):
             // nudge at 6 failed tool calls in a row, stop at 12.
-            if consecutive_errors == MISTAKE_NUDGE {
+            if consecutive_errors == MISTAKE_NUDGE && !interrupted {
                 results.push(Block::text(format!(
                     "[{MISTAKE_NUDGE} tool calls in a row have failed. Stop and reconsider: re-read the relevant files, \
                      check your assumptions, and try a different approach.]"
@@ -2455,7 +2469,8 @@ impl<'a> Agent<'a> {
             }
             // Stale-results guard (GRAFT-0192, after DeepCode): warn, then stop a
             // later turn, when results keep repeating ones already seen.
-            let stale_stop = match stale.end_turn() {
+            let verdict = if interrupted { crate::stale_results::Verdict::Fine } else { stale.end_turn() };
+            let stale_stop = match verdict {
                 crate::stale_results::Verdict::Fine => None,
                 crate::stale_results::Verdict::Warn(note) => {
                     emit(&Event::Warning {
@@ -2491,6 +2506,9 @@ impl<'a> Agent<'a> {
                 self.checkpoint(session, &mut state, &format!("turn {turn}"), emit);
             }
             self.save(session, emit);
+            if interrupted {
+                return self.interrupted(session, emit, &mut checklist_answer, turn, usage, final_text);
+            }
             if stop {
                 let reason = format!("{MISTAKE_STOP} consecutive tool errors");
                 return self.finish(session, emit, Status::Stopped(reason), turn, usage, final_text);
@@ -2547,6 +2565,30 @@ impl<'a> Agent<'a> {
             system: &system,
             wrap_up,
         };
+        self.stop(session, emit, &mut stopped, status, turns, usage, final_text)
+    }
+
+    /// End a run stopped by Ctrl-C mid-turn: the pre-finish checklist rule
+    /// (AC92) applies as at the start of a turn; no wrap-up is asked for.
+    fn interrupted(
+        &self,
+        session: &mut Session,
+        emit: &mut dyn FnMut(&Event),
+        checklist_answer: &mut Option<String>,
+        turns: u32,
+        usage: Usage,
+        final_text: String,
+    ) -> Outcome {
+        let mut stopped = Stopped {
+            checklist_answer,
+            limit: None,
+            last_context: 0,
+            max_tokens: self.config.max_tokens,
+            tools: &[],
+            system: "",
+            wrap_up: false,
+        };
+        let status = Status::Stopped("interrupted by the user".into());
         self.stop(session, emit, &mut stopped, status, turns, usage, final_text)
     }
 

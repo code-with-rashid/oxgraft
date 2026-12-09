@@ -1796,3 +1796,17 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   between attempts (up to `max_wait`) ends within 100 ms, and the run stops
   "interrupted by the user" rather than failing or going on with a late
   success. The rubric grader's retries stop the same way.
+- **AC300** (review fix, iteration 590; amends AC2) Ctrl-C during a turn's
+  tool calls leaves no work after them: the results message is still added
+  and saved, but the automatic verify command doesn't run, no verify-gate,
+  mistake or stale-results note is added, the context is not compacted (no
+  summary request), and the run stops "interrupted by the user", also on the
+  last turn.
+- **AC301** (review fix, iteration 590; with SPEC-0003 AC91) Ctrl-C while
+  the model's final answer arrives asks nothing more of the model and
+  appends nothing it would never see: no todo reminder, continuation,
+  checklist or stop-hook round. A complete answer ends the run done with it;
+  a reply cut off at `max_tokens` or without text, or a finish that `--until`
+  or a rubric would have to judge, ends it stopped "interrupted by the
+  user"; an answer that doesn't match `--output-schema` ends it stopped with
+  the schema problems (fail closed).
