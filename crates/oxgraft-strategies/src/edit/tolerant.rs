@@ -1,6 +1,6 @@
 use oxgraft_seams::{EditError, EditFormat, Origin, Provenance, Seam, Strategy, StrategyInfo};
 
-use super::search_replace::parse;
+use super::search_replace::{occurrences, parse};
 
 /// SEARCH/REPLACE with whitespace-tolerant matching.
 ///
@@ -46,7 +46,7 @@ fn find_lines(hay: &[&str], needle: &[&str], eq: impl Fn(&str, &str) -> bool) ->
 }
 
 fn apply_one(text: &str, search: &str, replace: &str) -> Result<String, EditError> {
-    match text.matches(search).count() {
+    match occurrences(text, search) {
         1 => return Ok(text.replacen(search, replace, 1)),
         n if n > 1 => return Err(EditError::Ambiguous(n)),
         _ => {}
@@ -76,9 +76,11 @@ fn apply_one(text: &str, search: &str, replace: &str) -> Result<String, EditErro
     match loose.len() {
         1 => {
             let start = loose[0];
-            let file_indent = indent(hay[start]);
-            let first_search = needle.iter().find(|l| !l.trim().is_empty()).copied().unwrap_or("");
-            let search_indent = indent(first_search);
+            // Pair the first non-blank SEARCH line with its file line (review
+            // fix, SPEC-0002 AC95: a leading blank SEARCH line lost the indent).
+            let offset = needle.iter().position(|l| !l.trim().is_empty()).unwrap_or(0);
+            let file_indent = indent(hay[start + offset]);
+            let search_indent = indent(needle[offset]);
             let reindented = replace
                 .lines()
                 .map(|l| {
@@ -118,6 +120,21 @@ mod tests {
 
     fn block(s: &str, r: &str) -> String {
         format!("<<<<<<< SEARCH\n{s}\n=======\n{r}\n>>>>>>> REPLACE\n")
+    }
+
+    // SPEC-0002 AC94: overlapping matches are ambiguous.
+    #[test]
+    fn overlapping_matches_are_ambiguous() {
+        assert_eq!(Tolerant.apply("x\nx\nx\n", &block("x\nx", "y\ny")), Err(EditError::Ambiguous(2)));
+    }
+
+    // SPEC-0002 AC95: a SEARCH block that starts with a blank line is
+    // re-indented from its first non-blank line.
+    #[test]
+    fn reindents_when_the_search_starts_with_a_blank_line() {
+        let file = "fn f() {\n\n        old();\n}\n";
+        let out = Tolerant.apply(file, &block("\n    old();", "\n    new();")).unwrap();
+        assert_eq!(out, "fn f() {\n\n        new();\n}\n");
     }
 
     #[test]

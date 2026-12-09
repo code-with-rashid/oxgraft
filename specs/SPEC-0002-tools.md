@@ -291,3 +291,17 @@ tools beat many overlapping ones) that is safe by default.
   non-negative `offset` and `limit`: the line arithmetic saturates, so a huge
   `limit` reads to the end and a huge `offset` is reported as past the end,
   never a panic.
+- **AC94** (review fix, iteration 574, extends AC92 to the edit formats)
+  `search_replace` and `search_replace_tolerant` count overlapping
+  occurrences of a SEARCH text (`x\nx` is in `x\nx\nx` twice), so a SEARCH
+  text that matches in two overlapping places is `Ambiguous`, never applied
+  at the first.
+- **AC95** (review fix, iteration 575) When `search_replace_tolerant`
+  re-indents a replacement, the file's indentation is taken from the line
+  that matched the first non-blank SEARCH line, so a SEARCH block starting
+  with a blank line keeps the replacement's indentation.
+- **AC96** (review fix, iteration 576) `apply_patch` takes a unified-diff
+  header (`@@ -1,3 +1,3 @@`, with or without a section name after it) as a
+  plain `@@`. A hunk that ends in blank context lines and matches nowhere is
+  matched once more without them (a stray blank line before `*** End Patch`
+  or at the end of the patch); it must still match exactly one place.

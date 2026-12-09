@@ -32,6 +32,24 @@ const START: &str = "<<<<<<< SEARCH";
 const DIVIDER: &str = "=======";
 const END: &str = ">>>>>>> REPLACE";
 
+/// How many places `needle` occurs in `text`, overlapping ones included
+/// (`x\nx` is in `x\nx\nx` twice), so an edit never silently picks the
+/// first of two overlapping matches (review fix, SPEC-0002 AC94).
+pub(crate) fn occurrences(text: &str, needle: &str) -> usize {
+    let mut count = 0;
+    let mut from = 0;
+    while let Some(at) = text[from..].find(needle) {
+        count += 1;
+        let start = from + at;
+        // Step one character past the start of this match.
+        from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        if from > text.len() {
+            break;
+        }
+    }
+    count
+}
+
 pub(crate) fn parse(edit: &str) -> Result<Vec<(String, String)>, EditError> {
     let mut blocks = Vec::new();
     let mut lines = edit.lines();
@@ -84,7 +102,7 @@ impl EditFormat for SearchReplace {
     fn apply(&self, original: &str, edit: &str) -> Result<String, EditError> {
         let mut text = original.to_owned();
         for (search, replace) in parse(edit)? {
-            match text.matches(search.as_str()).count() {
+            match occurrences(&text, &search) {
                 0 => return Err(EditError::NotFound(search)),
                 1 => text = text.replacen(search.as_str(), &replace, 1),
                 n => return Err(EditError::Ambiguous(n)),
@@ -104,6 +122,16 @@ mod tests {
 
     fn block(search: &str, replace: &str) -> String {
         format!("{START}\n{search}\n{DIVIDER}\n{replace}\n{END}\n")
+    }
+
+    // SPEC-0002 AC94: overlapping matches are ambiguous, as in the edit tool.
+    #[test]
+    fn overlapping_matches_are_ambiguous() {
+        assert_eq!(SearchReplace.apply("x\nx\nx\n", &block("x\nx", "y\ny")), Err(EditError::Ambiguous(2)));
+        assert_eq!(SearchReplace.apply("}\n}\n}\n", &block("}\n}\n}", "]")), Ok("]\n".into()));
+        assert_eq!(occurrences("aaaa", "aa"), 3);
+        assert_eq!(occurrences("éé", "é"), 2);
+        assert_eq!(occurrences("abc", "d"), 0);
     }
 
     #[test]

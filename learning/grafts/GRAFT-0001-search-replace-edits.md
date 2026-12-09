@@ -46,3 +46,9 @@ has a working default; it is not yet "adopted".
 ## Decision
 
 Pending.
+
+Review fix (iteration 574, review-core3 #6): the SEARCH text was counted
+with `str::matches`, which skips overlapping occurrences, so `x\nx` in
+`x\nx\nx` was replaced at the first of two places. Occurrences are now
+counted overlapping, as the `edit` tool's `old_string` path already did, and
+two are `Ambiguous` (SPEC-0002 AC94). Test: `overlapping_matches_are_ambiguous`.
