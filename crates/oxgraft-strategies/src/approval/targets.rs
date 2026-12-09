@@ -17,7 +17,8 @@
 //!   `-not`, `-o`, `-or` or `,` (review fix 375), `chmod -R`, `chown -R`,
 //!   `chgrp -R`) is
 //!   also a rail on the **whole workspace** (`.`, `a/..`) or a **broad glob**
-//!   (`*`, `.*`, `./*`: a glob whose first component names nothing) or a path
+//!   (`*`, `.*`, `[a-z]*`, `a*`: a glob whose first component has no literal
+//!   run of two characters outside `[…]` and `{x..y}`) or a path
 //!   only known when it runs (`"$DIR"`; a single file `rm -f "$TMP"` is not);
 //! - `git clean` with `-x`/`-X` (ignored files: local config, secrets) or a
 //!   path or `-C` outside the workspace is a rail unless it is a dry run (`-n`).
@@ -28,6 +29,10 @@
 //! Behind `xargs` or `parallel` the words read from stdin are targets nothing
 //! places, so every destructive verb there is a rail, even `rm` of single
 //! files (`find . -name '*.o' | xargs rm` asks once; review fix 374).
+//! A command word only known when it runs (`${RM:-rm} -r ~`) is a rail on
+//! home, the root, a `..` out or, with `-r`, anything but a named path inside;
+//! `builtin cd` and `command cd` leave the workspace like `cd`; a script that
+//! `find -exec` runs in a shell counts as its delete (review fix 377).
 //!
 //! A named path inside the workspace (`rm -r target/`, `truncate -s 0 app.log`,
 //! `git clean -fd`, `find build -name '*.o' -delete`) is left to the normal
@@ -100,7 +105,7 @@ fn walk(command: &str, mut cx: Cx, depth: usize) -> Option<&'static str> {
     // Subshells and groups: `(cd / && rm -r etc)`.
     let flat: String = outer.chars().map(|c| if matches!(c, '(' | ')') { ';' } else { c }).collect();
     for part in split_quoted(&flat) {
-        let part = part.trim().trim_start_matches(['$', '!']).trim();
+        let part = part.trim().trim_start_matches('!').trim();
         let Some(args) = command_args(part) else {
             if mentions_verb(part) {
                 return Some(UNINSPECTABLE);
@@ -238,6 +243,9 @@ fn mentions_verb(part: &str) -> bool {
 
 /// Whether `args` is a `cd` (or `pushd`, `Set-Location`) that leaves the workspace.
 fn leaves_workspace(args: &[Word], cx: Cx) -> bool {
+    // `builtin cd`, `command cd` (not `command -v cd`): review fix 377.
+    let skip = args.iter().take_while(|(v, _)| matches!(v.as_str(), "builtin" | "command" | "-p" | "--")).count();
+    let args = &args[skip..];
     let Some((name, _)) = args.first() else { return false };
     if !matches!(program(name).as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl") {
         return false;
@@ -300,10 +308,49 @@ fn reach(value: &str, pattern: &str, cx: Cx) -> Reach {
     }
     let first = |s: &str| s.split('/').find(|c| !c.is_empty() && *c != ".").unwrap_or("").to_string();
     let (v, p) = (first(value), first(pattern));
-    if p.contains(ANY) && !v.chars().any(char::is_alphanumeric) {
+    if p.contains(ANY) && broad(&v) {
         return Reach::Whole;
     }
     Reach::Inside
+}
+
+/// Whether the path component `v` is a glob that names nothing: it has a glob
+/// (`*`, `?`, `[…]`) or a sequence (`{a..z}`) and no literal run of two or
+/// more characters outside them (`*`, `.*`, `?`, `[a-z]*`, `*[a-z]*`,
+/// `{a..z}*`, `a*`; not `*.o`, `src*`, `{build,dist}`). Review fix 377.
+fn broad(v: &str) -> bool {
+    let chars: Vec<char> = v.chars().collect();
+    let (mut glob, mut run, mut longest) = (false, 0usize, 0usize);
+    let mut k = 0;
+    while k < chars.len() {
+        let close = |open: char, shut: char| {
+            (chars[k] == open).then(|| chars[k + 1..].iter().position(|c| *c == shut).map(|c| k + 1 + c)).flatten()
+        };
+        let skip = match (close('[', ']'), close('{', '}')) {
+            (Some(end), _) => Some(end),
+            (_, Some(end)) if chars[k + 1..end].windows(2).any(|w| w == ['.', '.']) => Some(end),
+            _ => None,
+        };
+        if let Some(end) = skip {
+            glob = true;
+            run = 0;
+            k = end + 1;
+            continue;
+        }
+        match chars[k] {
+            '*' | '?' => {
+                glob = true;
+                run = 0;
+            }
+            '{' | '}' | ',' => run = 0,
+            _ => {
+                run += 1;
+                longest = longest.max(run);
+            }
+        }
+        k += 1;
+    }
+    glob && longest < 2
 }
 
 /// The operands of `args` (the words after the command word) and the options
@@ -350,6 +397,32 @@ fn judge(args: &[Word], cx: Cx) -> Option<&'static str> {
     let (name, rest) = args.split_first()?;
     let at = |w: &Word| reach(&w.0, &w.1, cx);
     let any = |words: &[&Word], hit: &dyn Fn(Reach) -> bool| words.iter().any(|w| hit(at(w)));
+    // A command word only known when it runs (`${RM:-rm} -r ~`, `"$r" -r ~`):
+    // whatever it is, a rail when an operand is home, the root or a `..` out,
+    // or, with `-r`/`-R`, anywhere but a named path inside (review fix 377).
+    if name.1.contains(ANY) {
+        let (targets, flags) = operands(rest, "", &[]);
+        let recursive = has(&flags, &["-r", "-R", "--recursive"]);
+        let severe = |w: &Word| {
+            let r = at(w);
+            let named_absolute = {
+                let v = w.0.replace('\\', "/");
+                let b = v.as_bytes();
+                let rest = if let Some(rest) = v.strip_prefix('/') {
+                    rest
+                } else if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                    v[2..].trim_start_matches('/')
+                } else {
+                    ""
+                };
+                !rest.trim_matches('/').is_empty() && !rest.split('/').any(|c| c == "..")
+            };
+            (r == Reach::Outside && !named_absolute) || (recursive && r != Reach::Inside)
+        };
+        if targets.iter().any(|w| severe(w)) {
+            return Some(DELETES);
+        }
+    }
     match program(&name.0).as_str() {
         "rm" | "unlink" => {
             let (targets, flags) = operands(rest, "", &[]);
@@ -412,6 +485,7 @@ fn find(rest: &[Word], cx: Cx) -> Option<&'static str> {
             || (matches!(v.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
                 && tail.get(k + 1).is_some_and(|(n, _)| {
                     matches!(program(n).as_str(), "rm" | "unlink" | "shred" | "truncate" | "rmdir")
+                        || runs_a_verb(&tail[k + 1..])
                 }))
     });
     if !deletes {
@@ -438,6 +512,22 @@ fn find(rest: &[Word], cx: Cx) -> Option<&'static str> {
             Reach::Inside => false,
         })
         .then_some(DELETES)
+}
+
+/// Whether the `find -exec` command `words` (up to `;` or `+`) runs a
+/// destructive verb through a wrapper or a shell script
+/// (`sh -c 'rm "$1"' _ {}`): review fix 377.
+fn runs_a_verb(words: &[Word]) -> bool {
+    let line: Vec<String> = words
+        .iter()
+        .take_while(|(v, _)| v != ";" && v != "+")
+        .map(|(v, _)| format!("'{}'", v.replace('\'', "'\\''")))
+        .collect();
+    match unwrap(&line.join(" ")) {
+        Unwrapped::Plain => false,
+        Unwrapped::Payload(inner) | Unwrapped::Script(inner) => mentions_verb(&inner),
+        Unwrapped::Opaque => words.iter().skip(1).any(|(v, _)| mentions_verb(v)),
+    }
 }
 
 /// `git [global options] clean …`.
@@ -715,6 +805,59 @@ mod tests {
             assert!(shell_risk(cmd).is_some(), "{cmd} should be a rail");
         }
         for cmd in ["find . -name '*.pyc' -delete", "find . -type f -name '*.o' -exec rm {} +", "find build -delete"] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+    }
+
+    // Review fix 377, SPEC-0006 AC164: a glob with no literal run of two
+    // characters is broad, letters or not.
+    #[test]
+    fn broad_globs_with_letters_are_whole_workspace() {
+        for cmd in [
+            "rm -r [a-z]*",
+            "rm -r *[a-z]*",
+            "rm -r {a..z}*",
+            "rm -r ?",
+            "rm -r [!.]*",
+            "rm -r a*",
+            "rm -r .[!.]*",
+            "chmod -R 777 [a-z]*",
+            "shred [a-z]*",
+        ] {
+            assert!(shell_risk(cmd).is_some(), "{cmd} should be a rail");
+        }
+        for cmd in ["rm -r *.o", "rm -r src*", "rm -r {build,dist}", "rm -r build/[a-z]*", "rm [a-z]*"] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+    }
+
+    // Review fix 377, SPEC-0006 AC165: `builtin cd`/`command cd`, command words
+    // only known when they run, and scripts `find -exec` runs in a shell.
+    #[test]
+    fn hidden_cds_dynamic_command_words_and_find_exec_scripts_are_judged() {
+        for cmd in [
+            "builtin cd / && rm -r etc",
+            "command cd ~ && rm -r x",
+            "${RM:-rm} -r ~",
+            "r=rm; \"$r\" -r ~",
+            "$RM ~/.bashrc",
+            "\"$X\" -rf /",
+            "$(which rm) -r ..",
+            "$DEL -r \"$DIR\"",
+            "find ~ -exec sh -c 'rm \"$1\"' _ {} \\;",
+            "find / -exec bash -c 'shred -u \"$0\"' {} +",
+            "find . -exec timeout 5 rm {} +",
+        ] {
+            assert!(shell_risk(cmd).is_some(), "{cmd} should be a rail");
+        }
+        for cmd in [
+            "command -v cd && rm -r build",
+            "\"$PYTHON\" /opt/tools/x.py",
+            "$CC -o out main.c",
+            "\"$EDITOR\" notes.md",
+            "find . -exec grep -l rm {} +",
+            "find . -name '*.o' -exec sh -c 'rm \"$1\"' _ {} \\;",
+        ] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }
     }

@@ -683,3 +683,18 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   -name x`, `find . ! -name x -delete`, `find . -name x -o -delete` and
   `find . -path ./keep -prune -o -delete` delete the whole workspace and are
   rails.
+- **AC164** (review fix 377, amends AC159) A broad glob is one whose first
+  component has a glob (`*`, `?`, `[…]`) or a sequence (`{a..z}`) and no
+  literal run of two or more characters outside `[…]` and `{x..y}`, letters
+  or not: `rm -r [a-z]*`, `rm -r *[a-z]*`, `rm -r {a..z}*` and `rm -r a*`
+  are rails like `rm -r ?` and `rm -r [!.]*`; `rm -r *.o`, `rm -r src*` and
+  `rm -r {build,dist}` are not.
+- **AC165** (review fix 377, amends AC159) `builtin cd` and `command cd`
+  leave the workspace like `cd`. A command word only known when it runs
+  (`${RM:-rm} -r ~`, `"$r" -r ~` after `r=rm`, `$(which rm) -r ..`) is a rail
+  when an operand is under home, the root, a drive root or a `..` that climbs
+  out, or, with `-r`/`-R`/`--recursive`, anything but a named path inside;
+  a named absolute path without `-r` (`"$PYTHON" /opt/x.py`) is not. `find
+  … -exec` of a wrapper or shell whose command or script runs a destructive
+  verb (`find ~ -exec sh -c 'rm "$1"' _ {} \;`) is a delete judged by
+  `find`'s starting points and name tests.

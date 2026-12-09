@@ -155,3 +155,23 @@ first), `find . ! -name x -delete` and `find . -path ./keep -prune -o
 test now counts only before the first action, and only when the expression
 has no `!`, `-not`, `-o`, `-or` or `,` (SPEC-0006 AC163). Test:
 `find_name_tests_count_only_before_the_delete_and_unnegated`.
+
+## Review fix (iteration 377)
+
+Globs with letters (`rm -r [a-z]*`, `*[a-z]*`, `{a..z}*`) were "named"
+because their first component had an alphanumeric character. A glob is now
+broad when it has no literal run of two or more characters outside `[…]` and
+`{x..y}` (SPEC-0006 AC164; `a*` asks too). Also (AC165): `builtin cd` and
+`command cd` count as `cd`; a command word only known when it runs is a rail
+on home, root, `..` or, recursive, anything but a named inside path; and
+`find -exec sh -c 'rm "$1"' _ {} \;` counts as `find`'s delete. Tests:
+`broad_globs_with_letters_are_whole_workspace`,
+`hidden_cds_dynamic_command_words_and_find_exec_scripts_are_judged`.
+
+Still out of scope (not judged by target, so no rail beyond the existing
+word rails): `rsync --delete` (and `--delete-after` …) to a path outside,
+`mv ~ x` or `mv x ~/.bashrc`, a redirection that overwrites (`> ~/.bashrc`),
+`cp /dev/null ~/.bash_history`, `ln -sf x ~/.profile`. Each destroys or
+replaces data outside the workspace; they need their own verbs in the
+target table (and, for redirections, the redirection targets the parser now
+drops) before they can be rails without false alarms.
