@@ -1290,3 +1290,11 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   scratchpad for a link; and an extra writable path that is a link when a
   sandboxed command starts is refused (the command is not run), never
   followed, so bubblewrap can't make the link's target writable.
+- **AC245** (GRAFT-0205, GRAFT-0133, review fix C3, iteration 501) Missing
+  protected names (`.git`, `AGENTS.md`, …) are kept from being created only
+  in the workspace (placeholders under bubblewrap, a deny under Seatbelt).
+  Under an extra writable path (the scratchpad, a sandbox expansion) only
+  protected paths that exist stay read-only and no placeholder is created,
+  so `ls -A <scratchpad>` lists only what commands put there, and `rm -rf
+  <scratchpad>/*`, `touch <scratchpad>/AGENTS.md` and `git init
+  <scratchpad>` work.

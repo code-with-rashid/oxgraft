@@ -858,7 +858,14 @@ pub(crate) fn confined_net(
         ));
     }
     let roots = writable_roots(&ws, writable);
-    let read_only = read_only_paths(&roots);
+    // Review fix C3 (iteration 501, SPEC-0006 AC245): missing protected names
+    // are kept from being created (placeholders, Seatbelt's deny) only in the
+    // workspace. Under an extra writable path (a sandbox expansion, the
+    // session's scratchpad) only what exists stays read-only: a private
+    // directory outside the project has no agent config to protect, and
+    // placeholders there broke `ls`, `rm -r dir/*` and `git init dir`.
+    let read_only: Vec<PathBuf> =
+        read_only_paths(&roots).into_iter().filter(|p| p.starts_with(&ws) || p.symlink_metadata().is_ok()).collect();
     let ancestors = protected_ancestors(&read_only, &roots);
     let links = replaceable_links(&roots, &read_only);
     if cfg!(target_os = "linux") {
@@ -1259,6 +1266,44 @@ mod tests {
             panic!("a link must be refused")
         };
         assert!(why.contains("is a symbolic link"), "{why}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Review fix C3 (iteration 501), SPEC-0006 AC245: no placeholders under an
+    // extra writable path (the scratchpad), so a command can list, empty and
+    // `git init` it; the workspace keeps its placeholders.
+    #[test]
+    fn extra_writable_paths_get_no_placeholders_when_available() {
+        let base = temp_ws("pad-clean");
+        let (ws, pad) = (base.join("ws"), base.join("pad"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(pad.join("sub")).unwrap();
+        std::fs::write(pad.join("a.py"), "1").unwrap();
+        let p = pad.to_string_lossy().to_string();
+        let cmd = format!(
+            "ls -A '{p}' | tr '\\n' ' '; echo; touch '{p}/AGENTS.md' && echo TOUCHED; rm -rf '{p}'/* && echo EMPTIED; \
+             mkdir -p '{p}/.claude' && echo MADE; test -e .claude || echo WS-PROTECTED"
+        );
+        let (mut c, mut held) = match confined(&cmd, &ws, std::slice::from_ref(&p), false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping: {e}");
+                return;
+            }
+        };
+        assert!(ws.join(".claude").exists() || cfg!(not(target_os = "linux")), "the workspace keeps placeholders");
+        let names: Vec<String> =
+            std::fs::read_dir(&pad).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(names.iter().all(|n| n == "a.py" || n == "sub"), "placeholders in the scratchpad: {names:?}");
+        let out = held.output(c.current_dir(&ws)).unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.lines().next().is_some_and(|l| l.trim() == "a.py sub"), "{out:?}");
+        for word in ["TOUCHED", "EMPTIED", "MADE"] {
+            assert!(text.contains(word), "{word} missing: {out:?}");
+        }
+        assert!(pad.join(".claude").is_dir() && !pad.join("a.py").exists());
+        drop(held);
+        assert!(!ws.join(".claude").exists(), "the workspace's placeholder is removed after");
         let _ = std::fs::remove_dir_all(&base);
     }
 

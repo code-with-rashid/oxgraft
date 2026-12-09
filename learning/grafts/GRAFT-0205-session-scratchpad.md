@@ -144,3 +144,12 @@ Pending.
   it" branch was dead and the fail-closed claim empty. The branch is removed;
   AC241 and the module doc now list only the real checks (C1's included).
   No regression test: dead code has no failing behaviour to pin.
+- C3 (iteration 501, SPEC-0006 AC245): the sandbox treated the scratchpad
+  like a project root and filled it with 13 read-only placeholders
+  (`.git`, `AGENTS.md`, …) for every command, so `ls` showed them, `rm -rf
+  $PAD/*` failed with EBUSY and `git init $PAD` with EROFS. Missing protected
+  names are now kept from being created only in the workspace; under extra
+  writable paths only existing protected paths stay read-only. Residual: a
+  `.git` or `AGENTS.md` a command creates in the scratchpad is read-only for
+  later commands (as in any extra writable path). Test:
+  `sandbox::tests::extra_writable_paths_get_no_placeholders_when_available`.
