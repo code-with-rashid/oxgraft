@@ -180,9 +180,13 @@ against a planted repository:
 - **File tools** resolve every symlink on a path, including one whose target
   doesn't exist yet: reading or writing through a link that leads outside the
   workspace is refused and nothing is created there.
-- **Your own hooks and MCP servers** start outside the repository, with no
-  `PATH` entry inside it, and an MCP server's program is never taken from it
-  (see [configuration](configuration.md)).
+- **Your own hooks and MCP servers** start in a private, empty directory
+  made for the run (never your home directory, never the repository), with no
+  `PATH` entry inside it, and an MCP server's program is never taken from it.
+  A server given a relative path (`.`) is refused rather than re-rooted, and
+  a notice names what moved. `cwd = "workspace"` on an entry in your user
+  config opts it back into the workspace, at your own risk (see
+  [configuration](configuration.md)).
 - **Oxgraft's own files** under `.oxgraft/` (sessions, locks, undo backups)
   are never written through a symlink; a planted `.oxgraft` or
   `.oxgraft/sessions` link makes the session unsaved, with a warning.

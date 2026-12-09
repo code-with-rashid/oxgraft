@@ -68,14 +68,42 @@ untrusted workspace, but not from inside it, so the repository can't supply
 the code they run (a planted `mcp_server_x.py` that `python3 -m
 mcp_server_x` would import, a `node_modules/.bin` that `npx` would use):
 
-- they start in your home directory (or, if the workspace contains it, an
-  empty directory in Oxgraft's data directory), and `PATH` loses relative
-  entries and entries inside the workspace;
+- they start in a private, empty directory made for the run (`0700`, under
+  the system temporary directory or else Oxgraft's data directory, removed
+  afterwards), never in your home directory (where a server's `.` would
+  reach all of it) and never in the workspace; one notice at start names the
+  hooks and servers this applies to. If no such directory can be made
+  outside the workspace (you run from `/`), they are skipped with a warning
+  and the session starts without them;
+- `PATH` loses relative entries and entries inside the workspace;
 - an MCP server's `command` must be an absolute path or a program on that
   `PATH`, as for language servers;
+- an MCP server whose arguments hold a relative path (`.`, `./data`, `..`,
+  `--root=.`, or `x/y` where `x` exists in the workspace) is not started, with
+  a message, instead of being pointed somewhere else;
 - hooks get the workspace in `OXGRAFT_WORKSPACE`. A hook that works on the
   repository (a formatter) can `cd "$OXGRAFT_WORKSPACE"` itself, which runs
   whatever that tool picks up from the repository, so do it knowingly.
+
+To run one hook or MCP server in the workspace anyway, add `cwd =
+"workspace"` to it in your **user** config. You accept the risk for that
+entry: the repository can then supply what it runs (a `python3 -m` module,
+`./node_modules`). Only the start directory changes; `PATH` is still filtered.
+The key is ignored, with a notice, in a workspace's `.oxgraft/config.toml` or
+`.mcp.json`.
+
+```toml
+[mcp_servers.fs]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+cwd = "workspace"          # user config only
+
+[[hooks]]
+event = "post_tool"
+tools = ["edit", "write"]
+command = "cargo fmt"
+cwd = "workspace"
+```
 
 In a trusted workspace they start in the workspace, as before.
 `verify_command` from your user config always runs in the workspace: its job
@@ -91,7 +119,8 @@ is to run the project's own checks, which run the project's code.
 | An allow rule never fires | a deny rule matches too, and deny wins; or a later rule matches the same thing |
 | ``rule `bash cargo *`: example `cargo test` is listed under `match` but the pattern does not match it`` | a rule's `match` / `not_match` self-test failed; fix the pattern |
 | Hooks or MCP servers from the repo don't run | the workspace isn't trusted |
-| Your own hook or MCP server can't find a file in the repo | in an untrusted workspace it starts in your home directory; use `$OXGRAFT_WORKSPACE` (hooks), or trust the workspace |
+| Your own hook or MCP server can't find a file in the repo | in an untrusted workspace it starts in a private empty directory; use `$OXGRAFT_WORKSPACE` (hooks), set `cwd = "workspace"` on it in your user config, or trust the workspace |
+| ``MCP server `fs` not started: its argument `.` is a relative path`` | the same, for a server given `.`: use an absolute path, `cwd = "workspace"`, or trust the workspace |
 | `verify_command = "auto"` does nothing | `auto` works only in trusted workspaces |
 | ``ignoring `max_turns` in …: workspace not trusted, and it may only lower the user's value`` | an untrusted workspace can tighten budgets, not raise them |
 | `checkpoints = false` in the repo, yet checkpoints are taken | only your user config or a trusted workspace can turn them off |

@@ -639,15 +639,123 @@ fn main() -> ExitCode {
 type CliResult = Result<u8, (u8, String)>;
 
 /// Where hooks and MCP servers (all from the user config) start in an untrusted
-/// workspace: outside it (review fix, SPEC-0005 AC75). `None` in a trusted one,
-/// where they start in the workspace.
-fn outside_start(cfg: &config::Config, ws: &Path) -> Result<Option<PathBuf>, String> {
-    if cfg.trusted || (cfg.hooks.is_empty() && cfg.mcp_servers.is_empty()) {
-        return Ok(None);
+/// workspace (review fixes, SPEC-0005 AC75-AC78): in a private, empty directory
+/// made for this run (never the home directory, never the workspace), unless
+/// the entry says `cwd = "workspace"`. In a trusted workspace everything starts
+/// in the workspace, as before. Dropping the plan removes the directory.
+struct StartPlan {
+    trusted: bool,
+    dir: Option<oxgraft_core::hooks::PrivateStartDir>,
+    /// Why no private directory could be made: entries that would need it are
+    /// skipped with a warning, and the session starts without them.
+    error: Option<String>,
+}
+
+impl StartPlan {
+    fn new(cfg: &config::Config, ws: &Path) -> Self {
+        let needs_dir = !cfg.trusted
+            && (cfg.hooks.iter().any(|h| h.cwd.is_none())
+                || cfg.mcp_servers.values().any(|s| s.url.is_none() && s.cwd.is_none()));
+        let (dir, error) = if needs_dir {
+            match oxgraft_core::hooks::PrivateStartDir::create(ws) {
+                Ok(d) => (Some(d), None),
+                Err(e) => (None, Some(e)),
+            }
+        } else {
+            (None, None)
+        };
+        StartPlan { trusted: cfg.trusted, dir, error }
     }
-    oxgraft_core::hooks::start_dir_outside(ws)
-        .map(Some)
-        .map_err(|e| format!("cannot start your hooks and MCP servers outside this untrusted workspace: {e}"))
+
+    /// Where `hook` starts: `None` is the workspace with the normal `PATH`
+    /// (trusted); `Some(dir)` is `dir` with the filtered `PATH`; an error skips it.
+    fn hook(&self, ws: &Path, hook: &oxgraft_core::hooks::Hook) -> Result<Option<PathBuf>, String> {
+        if self.trusted {
+            return Ok(None);
+        }
+        if hook.cwd == Some(oxgraft_core::hooks::StartCwd::Workspace) {
+            return Ok(Some(ws.to_path_buf()));
+        }
+        match (&self.dir, &self.error) {
+            (Some(d), _) => Ok(Some(d.path().to_path_buf())),
+            (None, e) => Err(format!(
+                "hook `{}` skipped: {}",
+                short(&hook.command),
+                e.as_deref().unwrap_or("no private start directory")
+            )),
+        }
+    }
+
+    /// As [`Self::hook`], for an MCP server. A stdio server whose arguments
+    /// hold a relative path is refused rather than re-rooted (SPEC-0005 AC77).
+    fn server<'a>(
+        &'a self,
+        ws: &'a Path,
+        name: &str,
+        server: &oxgraft_tools::mcp::ServerConfig,
+    ) -> Result<Option<&'a Path>, String> {
+        if self.trusted || server.url.is_some() {
+            return Ok(None);
+        }
+        if server.cwd == Some(oxgraft_tools::mcp::StartCwd::Workspace) {
+            return Ok(Some(ws));
+        }
+        if let Some(arg) = oxgraft_tools::mcp::relative_path_arg(server, ws) {
+            return Err(format!(
+                "MCP server `{name}` not started: its argument `{arg}` is a relative path, and in this untrusted \
+                 workspace it would start in a private empty directory, not the workspace. Use an absolute path, add \
+                 `cwd = \"workspace\"` to [mcp_servers.{name}] in your user config to run it in the workspace (the \
+                 repository can then supply what it runs), or add this workspace to `trusted_workspaces`"
+            ));
+        }
+        match (&self.dir, &self.error) {
+            (Some(d), _) => Ok(Some(d.path())),
+            (None, e) => {
+                Err(format!("MCP server `{name}` skipped: {}", e.as_deref().unwrap_or("no private start directory")))
+            }
+        }
+    }
+
+    /// The one notice naming what starts in the private directory (SPEC-0005 AC76).
+    fn notice(&self, cfg: &config::Config) -> Option<String> {
+        let dir = self.dir.as_ref()?;
+        let hooks: Vec<String> =
+            cfg.hooks.iter().filter(|h| h.cwd.is_none()).map(|h| format!("`{}`", short(&h.command))).collect();
+        let servers: Vec<String> = cfg
+            .mcp_servers
+            .iter()
+            .filter(|(_, s)| s.url.is_none() && s.cwd.is_none())
+            .map(|(n, _)| format!("`{n}`"))
+            .collect();
+        let mut what = Vec::new();
+        if !hooks.is_empty() {
+            what.push(format!("hooks {}", hooks.join(", ")));
+        }
+        if !servers.is_empty() {
+            what.push(format!("MCP servers {}", servers.join(", ")));
+        }
+        if what.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "this workspace is not trusted, so your {} start in a private empty directory ({}, removed afterwards), \
+             not the workspace; hooks get the workspace in OXGRAFT_WORKSPACE. To run one in the workspace, add \
+             `cwd = \"workspace\"` to it in your user config (the repository can then supply what it runs), or add \
+             this workspace to `trusted_workspaces`",
+            what.join(" and "),
+            dir.path().display()
+        ))
+    }
+}
+
+/// A hook command for a message: its first line, at most 40 characters.
+fn short(command: &str) -> String {
+    let line = command.lines().next().unwrap_or("").trim();
+    if line.chars().count() > 40 || command.trim().lines().nth(1).is_some() {
+        format!("{}…", line.chars().take(40).collect::<String>())
+    } else {
+        line.to_string()
+    }
 }
 
 fn usage(e: impl std::fmt::Display) -> (u8, String) {
@@ -984,6 +1092,9 @@ struct Setup {
     fallbacks: FallbackQueue,
     /// `[provider] fallback`, so `/model` puts the new model at its head.
     fallback: Vec<String>,
+    /// Where the user's hooks and MCP servers start in an untrusted workspace
+    /// (SPEC-0005 AC76): removed when the run ends. Last, so it outlives `tools`.
+    _start_dir: StartPlan,
 }
 
 /// Events the provider chain reports from inside a request (GRAFT-0200).
@@ -1195,10 +1306,19 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     let (program, args) = oxgraft_tools::shell_program();
     config.shell = oxgraft_core::hooks::Shell { program, args };
     // SPEC-0005 AC75: in an untrusted workspace every hook and MCP server comes from
-    // the user config; they start outside the repository so it can't supply their code.
-    let start_in = outside_start(&cfg, &ws).map_err(usage)?;
-    config.hooks =
-        cfg.hooks.iter().cloned().map(|h| oxgraft_core::hooks::Hook { start_in: start_in.clone(), ..h }).collect();
+    // the user config; they start outside the repository so it can't supply their code:
+    // in a private empty directory made for this run, never $HOME (AC76-AC78).
+    let start_plan = StartPlan::new(&cfg, &ws);
+    if let Some(notice) = start_plan.notice(&cfg) {
+        render::warn(notice);
+    }
+    config.hooks = Vec::new();
+    for h in &cfg.hooks {
+        match start_plan.hook(&ws, h) {
+            Ok(start_in) => config.hooks.push(oxgraft_core::hooks::Hook { start_in, ..h.clone() }),
+            Err(e) => render::warn(e),
+        }
+    }
     config.subagent_types = agents::discover(&ws, cfg.trusted);
     config.secrets = secrets::source(&cfg.mcp_servers);
     let (mut tools, skills, skipped_skills) = oxgraft_tools::for_workspace(&ws);
@@ -1230,7 +1350,14 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         tools.push(Box::new(tool.clone()));
     }
     for (name, server) in &cfg.mcp_servers {
-        match oxgraft_tools::mcp::connect(name, server, &ws, start_in.as_deref()) {
+        let start_in = match start_plan.server(&ws, name, server) {
+            Ok(dir) => dir,
+            Err(e) => {
+                render::warn(e);
+                continue;
+            }
+        };
+        match oxgraft_tools::mcp::connect(name, server, &ws, start_in) {
             Ok(found) => oxgraft_tools::mcp::register(&mut tools, found).into_iter().for_each(render::warn),
             // One broken server must not stop the session (stability over completeness).
             Err(e) => render::warn(e),
@@ -1362,6 +1489,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         model: model_spec,
         config,
         tools,
+        _start_dir: start_plan,
     })
 }
 
@@ -3183,12 +3311,12 @@ fn doctor(common: &Common, live: bool) -> CliResult {
             }
             Err(e) => line(false, "profile", e),
         }
-        let start_in = outside_start(cfg, &ws);
+        let plan = StartPlan::new(cfg, &ws);
         for (name, server) in &cfg.mcp_servers {
-            let start_in = match &start_in {
-                Ok(dir) => dir.as_deref(),
+            let start_in = match plan.server(&ws, name, server) {
+                Ok(dir) => dir,
                 Err(e) => {
-                    line(false, "mcp", format!("{name}: {e}"));
+                    line(false, "mcp", e);
                     continue;
                 }
             };

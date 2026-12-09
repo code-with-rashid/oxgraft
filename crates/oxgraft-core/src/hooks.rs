@@ -91,33 +91,86 @@ pub struct Hook {
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     /// Where the hook starts instead of the workspace: set by the CLI for the
-    /// user's own hooks in an untrusted workspace (review fix, SPEC-0005 AC75),
-    /// so the repository can't supply what a hook runs (`python3 -m x`, `npx x`).
+    /// user's own hooks in an untrusted workspace (review fix, SPEC-0005 AC75,
+    /// AC76), so the repository can't supply what a hook runs (`python3 -m x`,
+    /// `npx x`). Whenever it is set, `PATH` loses relative and workspace entries.
     /// Never read from config.
     #[serde(skip)]
     pub start_in: Option<std::path::PathBuf>,
+    /// `cwd = "workspace"` (user config only, SPEC-0005 AC78): start in the
+    /// workspace even when it is untrusted; the user accepts that the repository
+    /// can then supply what the hook runs.
+    #[serde(default)]
+    pub cwd: Option<StartCwd>,
 }
 
-/// A directory outside `workspace` for programs from the user config to start
-/// in when the workspace is untrusted (SPEC-0005 AC75): the user's home
-/// directory, or else an empty directory in Oxgraft's data directory, whichever
-/// is not the workspace or inside it.
-pub fn start_dir_outside(workspace: &Path) -> Result<std::path::PathBuf, String> {
-    let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    let home = if cfg!(windows) { var("USERPROFILE").or_else(|| var("HOME")) } else { var("HOME") };
-    let empty = crate::checkpoint::data_dir().map(|d| d.join("empty"));
-    for (dir, create) in [(home, false), (empty, true)] {
-        let Some(dir) = dir.filter(|d| d.is_absolute()) else { continue };
-        if create && std::fs::create_dir_all(&dir).is_err() {
-            continue;
+/// Where a hook or MCP server from the user config starts in an untrusted
+/// workspace, when the user opts out of the private start directory
+/// (SPEC-0005 AC78). Only `"workspace"` is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartCwd {
+    Workspace,
+}
+
+/// A private, empty directory created for one run, outside the workspace, for
+/// the user's hooks and MCP servers to start in when the workspace is untrusted
+/// (review fix, SPEC-0005 AC76). It is never the home directory (a `"."` there
+/// would widen a server's scope to all of it) and never the workspace. Created
+/// `0700` under the system temporary directory, or else Oxgraft's data
+/// directory, whichever is outside the workspace; removed when dropped.
+#[derive(Debug)]
+pub struct PrivateStartDir(std::path::PathBuf);
+
+impl PrivateStartDir {
+    pub fn create(workspace: &Path) -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+        let bases = [Some(std::env::temp_dir()), crate::checkpoint::data_dir()];
+        for base in bases.into_iter().flatten().filter(|b| b.is_absolute()) {
+            if base.canonicalize().is_ok_and(|real| real.starts_with(&ws)) {
+                continue;
+            }
+            let _ = std::fs::create_dir_all(&base);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let nanos =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            let dir = base.join(format!("oxgraft-start-{}-{n}-{nanos}", std::process::id()));
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            };
+            // Under the per-user temporary or data directory, private by default.
+            #[cfg(not(unix))]
+            let builder = std::fs::DirBuilder::new();
+            // `create`, not `create_all`: a directory that already exists (planted) is refused.
+            if builder.create(&dir).is_err() {
+                continue;
+            }
+            match dir.canonicalize() {
+                Ok(real) if real.is_dir() && !real.starts_with(&ws) => return Ok(Self(real)),
+                _ => {
+                    let _ = std::fs::remove_dir(&dir);
+                }
+            }
         }
-        match dir.canonicalize() {
-            Ok(real) if real.is_dir() && !real.starts_with(&ws) => return Ok(real),
-            _ => continue,
-        }
+        Err("no private directory outside the workspace could be created (the temporary and data directories are \
+             inside it or not writable)"
+            .into())
     }
-    Err("no directory outside the workspace to start it in (the home and data directories are inside it)".into())
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateStartDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// `path` (a `PATH` value) without relative entries and entries inside
@@ -1003,7 +1056,40 @@ mod tests {
             command: command.into(),
             timeout_secs: 5,
             start_in: None,
+            cwd: None,
         }
+    }
+
+    // SPEC-0005 AC76: a private, empty start directory outside the workspace,
+    // removed when dropped; none when every candidate is inside the workspace.
+    #[test]
+    fn private_start_dir_is_private_empty_and_removed() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-hook-psd-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let dir = PrivateStartDir::create(&ws).unwrap();
+        let path = dir.path().to_path_buf();
+        assert!(path.is_dir() && !path.starts_with(&ws), "{path:?}");
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        std::fs::write(path.join("left-behind"), "x").unwrap();
+        drop(dir);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&ws);
+        // The filesystem root contains every candidate.
+        let root = std::env::temp_dir().ancestors().last().unwrap().to_path_buf();
+        assert!(PrivateStartDir::create(&root).unwrap_err().contains("no private directory"));
+    }
+
+    // SPEC-0005 AC78: `cwd` accepts only "workspace".
+    #[test]
+    fn hook_cwd_accepts_only_workspace() {
+        let ok: Hook = toml::from_str("event = \"stop\"\ncommand = \"x\"\ncwd = \"workspace\"\n").unwrap();
+        assert_eq!(ok.cwd, Some(StartCwd::Workspace));
+        assert!(toml::from_str::<Hook>("event = \"stop\"\ncommand = \"x\"\ncwd = \"home\"\n").is_err());
     }
 
     #[test]

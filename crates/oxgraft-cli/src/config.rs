@@ -408,7 +408,13 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
             servers: BTreeMap<String, ServerConfig>,
         }
         match serde_json::from_str::<McpJson>(&text) {
-            Ok(m) if is_trusted => cfg.mcp_servers.extend(m.servers),
+            // SPEC-0005 AC78: `cwd` is for the user config only.
+            Ok(m) if is_trusted => {
+                if m.servers.values().any(|s| s.cwd.is_some()) {
+                    cfg.warnings.push("ignoring `cwd` in .mcp.json: only the user config can set it".into());
+                }
+                cfg.mcp_servers.extend(m.servers.into_iter().map(|(n, s)| (n, ServerConfig { cwd: None, ..s })));
+            }
             Ok(m) if !m.servers.is_empty() => cfg.warnings.push(format!(
                 "ignoring {} MCP server(s) in .mcp.json: add this workspace to `trusted_workspaces` in your user config to enable them",
                 m.servers.len()
@@ -424,9 +430,21 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
     if let Some(c) = read(&ws_path)? {
         // A repository's own hooks are code from whoever wrote the repo: run them only
         // for workspaces the user has trusted in their own config (GRAFT-0019).
+        // SPEC-0005 AC78: `cwd = "workspace"` is the user's own opt-in, so a
+        // workspace can't set it (it would mean nothing when trusted anyway).
+        let cwd_hooks = c.hooks.iter().filter(|h| h.cwd.is_some()).count();
+        let cwd_servers = c.mcp_servers.values().filter(|s| s.cwd.is_some()).count();
+        if is_trusted && cwd_hooks + cwd_servers > 0 {
+            cfg.warnings.push(format!(
+                "ignoring `cwd` on {} hook(s) and {} MCP server(s) in {}: only the user config can set it",
+                cwd_hooks,
+                cwd_servers,
+                ws_path.display()
+            ));
+        }
         if !c.hooks.is_empty() {
             if is_trusted {
-                cfg.hooks.extend(c.hooks.clone());
+                cfg.hooks.extend(c.hooks.iter().cloned().map(|h| Hook { cwd: None, ..h }));
             } else {
                 cfg.warnings.push(format!(
                     "ignoring {} hook(s) in {}: add this workspace to `trusted_workspaces` in your user config to enable them",
@@ -437,7 +455,8 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if !c.mcp_servers.is_empty() {
             if is_trusted {
-                cfg.mcp_servers.extend(c.mcp_servers.clone());
+                cfg.mcp_servers
+                    .extend(c.mcp_servers.iter().map(|(n, s)| (n.clone(), ServerConfig { cwd: None, ..s.clone() })));
             } else {
                 cfg.warnings.push(format!(
                     "ignoring {} MCP server(s) in {}: workspace not trusted",

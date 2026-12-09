@@ -302,3 +302,28 @@ scripts) without letting a cloned repository run code unasked.
   <module>` would import from the working directory never runs. In a trusted
   workspace both start in the workspace, as before. `verify_command` always
   runs in the workspace: it runs the project's own checks by design.
+- **AC76** (review fix, iteration 607, amends AC75) In an untrusted
+  workspace a hook or stdio MCP server from the user config starts in a
+  private, empty directory made for the run (`0700`, under the system
+  temporary directory or else Oxgraft's data directory, whichever is outside
+  the workspace; removed when the run ends), never in the home directory
+  and never in the workspace. One notice at start names those hooks and
+  servers, mentions `OXGRAFT_WORKSPACE` and says how to opt in (AC78) or
+  trust the workspace. When no such directory can be made outside the
+  workspace (the workspace is `/`, or holds both candidates), those entries
+  are skipped with a warning and the session starts anyway; it never fails
+  because the workspace contains the home directory.
+- **AC77** (review fix, iteration 608) In an untrusted workspace a stdio MCP
+  server from the user config whose arguments hold a relative path (`.`,
+  `..`, `./x`, `../x`, the same after a flag's `=`, or `x/y` whose first
+  component exists in the workspace; never a flag, an absolute path, `~`, an
+  `@scope/package` or a URL) is not started, with a message naming the
+  argument and the ways out (an absolute path, AC78, or trusting the
+  workspace), rather than being re-rooted elsewhere.
+- **AC78** (review fix, iteration 609) `cwd = "workspace"` on a hook or an
+  MCP server in the user config (the only accepted value) starts that entry
+  in the workspace even when it is untrusted; the user accepts that the
+  repository can then supply what it runs. Only the start directory changes:
+  `PATH` is still filtered and the program still resolved as in AC75. The
+  key is ignored, with a notice, in a workspace's `.oxgraft/config.toml` or
+  `.mcp.json`. Trusted workspaces are unchanged.

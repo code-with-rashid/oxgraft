@@ -71,6 +71,47 @@ pub struct ServerConfig {
     /// Extra HTTP headers, e.g. `Authorization`. Values may name env vars as `${VAR}`.
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    /// `cwd = "workspace"` (user config only, SPEC-0005 AC78): start this stdio
+    /// server in the workspace even when it is untrusted; the user accepts that
+    /// the repository can then supply what it runs. Ignored, with a notice, in a
+    /// workspace's own config.
+    #[serde(default)]
+    pub cwd: Option<StartCwd>,
+}
+
+/// See [`ServerConfig::cwd`]. Only `"workspace"` is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartCwd {
+    Workspace,
+}
+
+/// The first argument of a stdio server that reads as a path relative to where
+/// it starts (SPEC-0005 AC77): `.`, `..`, `./x`, `../x` (also with `\` on
+/// Windows), the same after a flag's `=` (`--root=.`), or `x/y` whose first
+/// component exists in `workspace` (so a package name such as `@scope/server`
+/// or an image such as `ghcr.io/org/server` is not taken for one). Flags
+/// themselves and absolute paths are not.
+pub fn relative_path_arg<'a>(config: &'a ServerConfig, workspace: &std::path::Path) -> Option<&'a str> {
+    let relative = |a: &str| {
+        if a == "." || a == ".." || ["./", "../", ".\\", "..\\"].iter().any(|p| a.starts_with(p)) {
+            return true;
+        }
+        if a.is_empty() || a.starts_with('-') || a.starts_with('@') || a.starts_with('~') || a.contains("://") {
+            return false;
+        }
+        let path = std::path::Path::new(a);
+        let separated = a.contains('/') || (cfg!(windows) && a.contains('\\'));
+        if path.is_absolute() || !separated {
+            return false;
+        }
+        path.components().next().is_some_and(|c| workspace.join(c).exists())
+    };
+    config
+        .args
+        .iter()
+        .map(String::as_str)
+        .find(|a| relative(a) || (a.starts_with('-') && a.split_once('=').is_some_and(|(_, v)| relative(v))))
 }
 
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>;
@@ -732,6 +773,28 @@ mod tests {
         let warnings = register(&mut tools, vec![tool("s", "x"), tool("s", "x"), tool("s", "y")]);
         assert_eq!(tools.len(), before + 2);
         assert_eq!(warnings, vec!["MCP tool `mcp__s__x` not added: another tool already has that name"]);
+    }
+
+    // SPEC-0005 AC77: which server arguments read as paths relative to where it starts.
+    #[test]
+    fn relative_path_args_are_found() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-mcp-rel-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join("data")).unwrap();
+        let with =
+            |args: &[&str]| ServerConfig { args: args.iter().map(|a| a.to_string()).collect(), ..Default::default() };
+        for args in [&["."][..], &[".."], &["./x"], &["../up"], &["--root=."], &["-y", "pkg", "data/db.sqlite"]] {
+            assert!(relative_path_arg(&with(args), &ws).is_some(), "{args:?}");
+        }
+        for args in [
+            &["-y", "@modelcontextprotocol/server-github"][..],
+            &["run", "-i", "--rm", "ghcr.io/github/github-mcp-server"],
+            &["/abs/path", "--flag", "~/notes"],
+            &["--from", "git+https://example.com/a/b"],
+            &["mcp-server-time"],
+        ] {
+            assert_eq!(relative_path_arg(&with(args), &ws), None, "{args:?}");
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     // SPEC-0005 AC3 (GRAFT-0135): stdio servers get an allowlisted environment.

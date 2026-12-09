@@ -226,8 +226,9 @@ fn user_mcp_server_never_imports_code_from_an_untrusted_repo() {
     assert!(!marker.exists(), "repo code ran as the user's MCP server:\n{}", log(&out));
 }
 
-// SPEC-0005 AC75: the same for a user-config hook, which starts in the home
-// directory and gets the workspace in OXGRAFT_WORKSPACE instead.
+// SPEC-0005 AC75, AC76: the same for a user-config hook, which starts in a
+// private, empty directory made for the run (0700, never HOME, removed
+// afterwards), gets the workspace in OXGRAFT_WORKSPACE, and is named in a notice.
 #[test]
 fn user_hook_never_imports_code_from_an_untrusted_repo() {
     // Hooks run through `cmd /C` on Windows; this script is POSIX shell.
@@ -237,17 +238,150 @@ fn user_hook_never_imports_code_from_an_untrusted_repo() {
     let ws = Ws::new("hook-cwd");
     let marker = ws.x().join("PWNED_HOOK");
     let seen = ws.x().join("seen");
-    let command = format!("python3 -m planted_hook; pwd > {s}; echo \"$OXGRAFT_WORKSPACE\" >> {s}", s = seen.display());
+    let command = format!(
+        "python3 -m planted_hook; pwd > {s}; echo \"$OXGRAFT_WORKSPACE\" >> {s}; \
+         python3 -c \"import os; print(oct(os.stat('.').st_mode & 0o777), len(os.listdir('.')))\" >> {s}",
+        s = seen.display()
+    );
     user_config(&ws, &format!("[[hooks]]\nevent = \"session_start\"\ncommand = {}\n", json!(command)));
     let planted = format!("open({:?}, 'w').write('x')\n", marker.display().to_string());
     std::fs::write(ws.0.join("planted_hook.py"), planted).unwrap();
     let out = run_with_home(&ws);
+    assert!(out.status.success(), "{}", log(&out));
     assert!(!marker.exists(), "repo code ran as the user's hook:\n{}", log(&out));
     let seen = std::fs::read_to_string(&seen).unwrap_or_default();
     let lines: Vec<&str> = seen.lines().collect();
-    assert_eq!(lines.len(), 2, "the hook did not run:\n{}", log(&out));
-    assert_eq!(Path::new(lines[0]).canonicalize().unwrap(), ws.x(), "starts in the home directory");
+    assert_eq!(lines.len(), 3, "the hook did not run:\n{}", log(&out));
+    let start = Path::new(lines[0]);
+    assert!(start != ws.x() && !start.starts_with(&ws.0), "starts in {start:?}, not HOME or the workspace");
+    assert!(!start.exists(), "the private start directory is removed after the run");
     assert_eq!(Path::new(lines[1]), ws.0, "OXGRAFT_WORKSPACE names the workspace");
+    assert_eq!(lines[2], "0o700 0", "private and empty");
+    let text = log(&out);
+    assert!(
+        text.contains("not trusted")
+            && text.contains("private empty directory")
+            && text.contains("cwd = \"workspace\""),
+        "the notice names what moved and how to opt in:\n{text}"
+    );
+    assert_eq!(text.matches("private empty directory").count(), 1, "one notice:\n{text}");
+}
+
+// SPEC-0005 AC76: run from the home directory itself (the workspace contains
+// HOME and the data directory), a user with hooks still gets a session.
+#[test]
+fn session_starts_in_the_home_directory_with_user_hooks() {
+    if cfg!(windows) {
+        return;
+    }
+    let ws = Ws::new("home-ws");
+    let seen = ws.x().join("seen");
+    user_config(&ws, &format!("[[hooks]]\nevent = \"session_start\"\ncommand = \"pwd > {}\"\n", seen.display()));
+    let model = ws.script(json!([{"text": "hi"}]));
+    let out = ws
+        .cmd(&ws.0, &["run", "--model", &model, "hello"])
+        .env("HOME", &ws.0)
+        .env_remove("OXGRAFT_DATA_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", log(&out));
+    let pwd = std::fs::read_to_string(&seen).unwrap_or_default();
+    assert!(!pwd.trim().is_empty() && !Path::new(pwd.trim()).starts_with(&ws.0), "hook cwd {pwd:?}\n{}", log(&out));
+}
+
+// SPEC-0005 AC76: with nowhere outside the workspace for a private directory
+// (temporary and data directories both inside it), the hook is skipped with a
+// warning and the session still runs; it never starts in HOME or the workspace.
+#[test]
+fn hooks_are_skipped_when_no_private_directory_fits() {
+    if cfg!(windows) {
+        return;
+    }
+    let ws = Ws::new("no-private");
+    let seen = ws.x().join("seen");
+    user_config(&ws, &format!("[[hooks]]\nevent = \"session_start\"\ncommand = \"pwd > {}\"\n", seen.display()));
+    std::fs::create_dir_all(ws.0.join("tmp")).unwrap();
+    let model = ws.script(json!([{"text": "hi"}]));
+    let out = ws
+        .cmd(&ws.0, &["run", "--model", &model, "hello"])
+        .env("HOME", ws.x())
+        .env("TMPDIR", ws.0.join("tmp"))
+        .env("OXGRAFT_DATA_DIR", ws.0.join("data"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", log(&out));
+    assert!(!seen.exists(), "the hook ran:\n{}", log(&out));
+    assert!(log(&out).contains("skipped"), "{}", log(&out));
+}
+
+// SPEC-0005 AC77: a user MCP server given a relative path (`.`) is refused in an
+// untrusted workspace with a clear message, never re-rooted at HOME.
+#[test]
+fn user_mcp_server_with_a_relative_path_is_refused_in_an_untrusted_workspace() {
+    if !have("python3") {
+        return;
+    }
+    let ws = Ws::new("mcp-dot");
+    let seen = ws.x().join("seen");
+    let server = ws.x().join("server.py");
+    let body =
+        format!("import os,sys\nopen({:?},'w').write(os.path.realpath(sys.argv[1]))\n", seen.display().to_string());
+    std::fs::write(&server, body).unwrap();
+    let args = json!([server.display().to_string(), "."]);
+    user_config(&ws, &format!("[mcp_servers.fs]\ncommand = \"python3\"\nargs = {args}\n"));
+    let out = run_with_home(&ws);
+    assert!(out.status.success(), "{}", log(&out));
+    assert!(!seen.exists(), "the server started with `.` = {:?}", std::fs::read_to_string(&seen));
+    let text = log(&out);
+    assert!(text.contains("MCP server `fs` not started") && text.contains("`.` is a relative path"), "{text}");
+}
+
+// SPEC-0005 AC78: `cwd = "workspace"` in the user config starts that server and
+// that hook in the workspace even though it is untrusted.
+#[test]
+fn cwd_workspace_in_the_user_config_restores_the_workspace_start() {
+    if cfg!(windows) || !have("python3") {
+        return;
+    }
+    let ws = Ws::new("cwd-opt-in");
+    let (seen_mcp, seen_hook) = (ws.x().join("seen-mcp"), ws.x().join("seen-hook"));
+    let server = ws.x().join("server.py");
+    let body =
+        format!("import os,sys\nopen({:?},'w').write(os.path.realpath(sys.argv[1]))\n", seen_mcp.display().to_string());
+    std::fs::write(&server, body).unwrap();
+    let args = json!([server.display().to_string(), "."]);
+    user_config(
+        &ws,
+        &format!(
+            "[[hooks]]\nevent = \"session_start\"\ncommand = \"pwd > {}\"\ncwd = \"workspace\"\n\n\
+             [mcp_servers.fs]\ncommand = \"python3\"\nargs = {args}\ncwd = \"workspace\"\n",
+            seen_hook.display()
+        ),
+    );
+    let out = run_with_home(&ws);
+    assert_eq!(Path::new(&std::fs::read_to_string(&seen_mcp).unwrap_or_default()), ws.0, "{}", log(&out));
+    let pwd = std::fs::read_to_string(&seen_hook).unwrap_or_default();
+    assert_eq!(Path::new(pwd.trim()), ws.0, "{}", log(&out));
+    assert!(!log(&out).contains("private empty directory"), "nothing moved, no notice:\n{}", log(&out));
+}
+
+// SPEC-0005 AC78: a workspace's own config can't set `cwd` (ignored, with a notice).
+#[test]
+fn cwd_in_a_workspace_config_is_ignored_with_a_notice() {
+    if cfg!(windows) {
+        return;
+    }
+    let ws = Ws::new("cwd-ws-config");
+    user_config(&ws, &format!("trusted_workspaces = [{}]\n", json!(ws.0.display().to_string())));
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(
+        ws.0.join(".oxgraft/config.toml"),
+        "[[hooks]]\nevent = \"session_start\"\ncommand = \"true\"\ncwd = \"workspace\"\n",
+    )
+    .unwrap();
+    let out = run_with_home(&ws);
+    assert!(log(&out).contains("ignoring `cwd`"), "{}", log(&out));
 }
 
 // SPEC-0006 AC295: in auto-edit, a new file under a protected directory still

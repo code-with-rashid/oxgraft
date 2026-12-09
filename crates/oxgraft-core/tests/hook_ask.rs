@@ -82,7 +82,7 @@ fn asking_hook() -> Hook {
         command: r#"case "$OXGRAFT_TOOL_INPUT" in *deploy*) echo '{"decision":"ask","reason":"deploys need a human"}';; esac"#
             .into(),
         timeout_secs: 5,
-        start_in: None,
+        start_in: None, cwd: None,
     }
 }
 
@@ -203,6 +203,7 @@ fn deny_rules_and_blocking_hooks_win_over_an_ask() {
         command: r#"echo '{"decision":"ask","reason":"check"}'"#.into(),
         timeout_secs: 5,
         start_in: None,
+        cwd: None,
     };
     let block = Hook {
         event: HookEvent::PreTool,
@@ -210,6 +211,7 @@ fn deny_rules_and_blocking_hooks_win_over_an_ask() {
         command: "echo no shell 1>&2; exit 2".into(),
         timeout_secs: 5,
         start_in: None,
+        cwd: None,
     };
     let (_, events) = go(
         &ws,
@@ -241,6 +243,7 @@ fn read_only_subagents_deny_a_hooks_ask() {
         command: r#"echo '{"decision":"ask","reason":"reads are checked"}'"#.into(),
         timeout_secs: 5,
         start_in: None,
+        cwd: None,
     };
     let (status, events) = go(
         &ws,
@@ -293,6 +296,7 @@ fn mcp_tools_are_asked_about_too() {
             .into(),
         timeout_secs: 5,
         start_in: None,
+        cwd: None,
     };
     let script: Script = serde_json::from_value(json!({"turns": [
         {"tool_calls": [{"name": "mcp__ops__deploy", "input": {}}]},

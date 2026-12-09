@@ -882,6 +882,7 @@ fn failing_pre_tool_hooks_fail_closed() {
         command: "exit 1".into(),
         timeout_secs: 5,
         start_in: None,
+        cwd: None,
     }];
     let (_, events, _) = run_with(
         &ws,
@@ -1209,8 +1210,14 @@ fn user_prompt_and_stop_hooks() {
         let outcome = agent.run(&mut session, "the task", &mut |_| {});
         (outcome.status, session)
     };
-    let hook =
-        |event, command: &str| Hook { event, tools: vec![], command: command.into(), timeout_secs: 10, start_in: None };
+    let hook = |event, command: &str| Hook {
+        event,
+        tools: vec![],
+        command: command.into(),
+        timeout_secs: 10,
+        start_in: None,
+        cwd: None,
+    };
 
     let (status, session) = run_with(vec![hook(HookEvent::UserPrompt, "echo extra-context")], json!([{"text": "ok"}]));
     assert_eq!(status, Status::Done);
@@ -1444,6 +1451,7 @@ fn session_start_hooks_run_once_per_session() {
         command: "echo ticket-42".into(),
         timeout_secs: 10,
         start_in: None,
+        cwd: None,
     }];
     let agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
     let mut session = Session::new("mock", "test", &ws.0);
@@ -2623,6 +2631,7 @@ fn edited_commands_refused_by_a_hook_are_reported_as_not_run() {
         command: "case \"$OXGRAFT_TOOL_INPUT\" in *forbidden*) echo nope 1>&2; exit 2;; esac".into(),
         timeout_secs: 5,
         start_in: None,
+        cwd: None,
     }];
     let script: Script = serde_json::from_value(json!({"turns": [
         {"tool_calls": [{"name": "bash", "input": {"command": "echo hi > out.txt"}}]},
@@ -3278,6 +3287,7 @@ mod parallel_reads {
                 command: "case \"$OXGRAFT_TOOL_INPUT\" in *secret*) echo nope 1>&2; exit 2;; esac".into(),
                 timeout_secs: 5,
                 start_in: None,
+                cwd: None,
             }];
         });
         assert_eq!(run.status, Status::Done);

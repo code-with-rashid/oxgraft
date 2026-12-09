@@ -333,12 +333,15 @@ tools = ["edit", "write"]      # empty = all tools
 command = "cargo fmt --all"    # exit 2 = feedback (post_tool, stop) or block (pre_tool, user_prompt);
                                # session_start / user_prompt stdout is added to the task; a pre_tool hook can
                                # also ask you to approve the call (see "Hooks")
+# cwd = "workspace"            # user config only: start in the workspace even when it is untrusted (your risk)
 
 [mcp_servers.github]
 command = "github-mcp-server"
 args = ["stdio"]
 env = { GITHUB_TOKEN = "…" }
 env_vars = ["GH_HOST"]             # passed through from your environment
+# cwd = "workspace"                # user config only: start in an untrusted workspace too (your risk); without it a
+#                                  # server there starts in a private empty dir and one given `.` is refused
 
 [mcp_servers.remote]               # Streamable HTTP server
 url = "https://mcp.example.com/mcp"
@@ -368,7 +371,8 @@ until you review the change and run `oxgraft trust`.
 ### Hooks
 
 A hook runs a command at a point in the session, in the workspace (in an
-untrusted workspace, your own hooks start in your home directory instead; see
+untrusted workspace, your own hooks start in a private empty directory
+instead unless they set `cwd = "workspace"`; see
 [configuration](concepts/configuration.md)), with `OXGRAFT_WORKSPACE`,
 `OXGRAFT_HOOK_EVENT`, `OXGRAFT_TOOL` and `OXGRAFT_TOOL_INPUT` (the call as
 JSON) set; `post_tool` hooks also get `OXGRAFT_TOOL_OUTPUT`. `session_start`

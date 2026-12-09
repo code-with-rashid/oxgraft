@@ -65,3 +65,19 @@ data-dir directory), resolves `command` with `lsp::resolve_program`, and
 strips relative and in-workspace `PATH` entries; trusted workspaces keep cwd =
 workspace. SPEC-0005 AC75; test
 `user_mcp_server_never_imports_code_from_an_untrusted_repo`.
+
+Review fix (iterations 607-609): review-regress 1+2 found that starting
+user-config servers in `$HOME` widened them (`server-filesystem .` saw the
+whole home directory) and that a workspace containing `$HOME` failed the run.
+In an untrusted workspace they now start in a private, empty `0700`
+directory made for the run (system temp dir, else the data dir; removed
+afterwards; never home or the workspace), a notice names them, and with no
+such directory they are skipped with a warning instead of failing the
+session. A server whose arguments hold a relative path (`.`, `./x`,
+`--root=.`, an `x/y` rooted in the workspace) is refused with a message.
+`cwd = "workspace"` on a server in the user config (ignored with a notice in
+workspace config and `.mcp.json`) opts it back into the workspace, PATH still
+filtered. SPEC-0005 AC76-AC78; tests
+`user_mcp_server_with_a_relative_path_is_refused_in_an_untrusted_workspace`,
+`cwd_workspace_in_the_user_config_restores_the_workspace_start`,
+`relative_path_args_are_found`.
