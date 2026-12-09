@@ -299,6 +299,28 @@ last_reviewed = "v0.10.4"
 tag_pattern = '^v\d+\.\d+\.\d+$'
 focus = ["permission_dial", "prompt_cache_stability", "rate_limits", "receipts"]
 
+[[harness]]
+id = "jcode"
+name = "jcode"
+repo = "1jehuang/jcode"
+license = "MIT"
+language = "Rust"
+policy = "adapt"
+last_reviewed = "v1.5.0"
+tag_pattern = '^v\d+\.\d+\.\d+$'  # skips selfdev-linux-*, mobile-*, v1.0.0-preview.* tags
+focus = ["prompt_cache_monitor", "search_tool", "command_risk", "swarm"]
+
+[[harness]]
+id = "deepcode"
+name = "DeepCode"
+repo = "HKUDS/DeepCode"
+license = "MIT"
+language = "Python"
+policy = "adapt"
+last_reviewed = "v2.4.0"
+tag_pattern = '^v\d+\.\d+\.\d+$'
+focus = ["goal_verification", "loop_guard", "budget_wrap_up"]
+
 [discover]
 active_days = 60
 queries = [
@@ -348,4 +370,18 @@ ignore = [
   "OthmanAdi/planning-with-files",     # planning skill
   "getpaseo/paseo",                    # agent orchestration UI
   "coleam00/Archon",                   # workflow builder around other agents
+  # Triaged 2026-12-09 (discovery pass; jcode and DeepCode added above):
+  "labring/sealos",                    # cloud deployment platform with a deploy agent, not a coding harness
+  "emcie-co/parlant",                  # framework for customer-facing chat agents
+  "google-labs-code/stitch-skills",    # skill pack
+  "ParadevAI/Paradev",                 # workspace/orchestrator that runs other CLI agents in worktrees
+  "The-PR-Agent/pr-agent",             # PR review bot, not a coding harness
+  "chenhg5/cc-connect",                # chat-app bridge to other agents
+  "GLips/Figma-Context-MCP",           # MCP server
+  "NanmiCoder/cc-haha",                # desktop workbench around Claude Code and other CLIs; source-available license
+  "kajisho5/ffmpeg-skill",             # skill/MCP tool for video editing
+  "miqdadbadjuber/anti-slop",          # rulebook/skill pack for other agents
+  "ccch1mneyyy/dsh-TUI",               # TUI front end for deepseek-harness (watched)
+  "vastsa/PI-Desktop",                 # desktop workspace built on pi (watched)
+  "microsoft/TokenEconomizer",         # cost-control plugin for other agents; ideas noted, not a harness
 ]
