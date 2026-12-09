@@ -138,3 +138,9 @@ Pending.
   writable path is a link at that moment. Tests:
   `scratchpad::tests::refuses_unsafe_places`,
   `sandbox::tests::a_writable_path_that_is_a_link_is_refused`.
+- C2 (iteration 500, SPEC-0006 AC241): `plan` asked the expansion wrapper
+  whether the scratchpad had been added to the writable paths, but the
+  wrapper always appends grants to a confined sandbox, so the "could not add
+  it" branch was dead and the fail-closed claim empty. The branch is removed;
+  AC241 and the module doc now list only the real checks (C1's included).
+  No regression test: dead code has no failing behaviour to pin.

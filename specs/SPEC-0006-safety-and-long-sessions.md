@@ -1269,8 +1269,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
 - **AC241** (GRAFT-0205) Fail closed: the scratchpad is not offered, with a
   warning `no scratchpad in this session: <why>`, when its directory is not
   an absolute path, it and the workspace overlap, its path goes through a
-  protected name (`.git`, `.oxgraft`, …), or the session id can't name a
-  directory; commands then run confined exactly as without it. A scratchpad
+  protected name (`.git`, `.oxgraft`, …), the session id can't name a
+  directory, or its root lies under a path the sandbox lets commands write
+  (AC244); commands then run confined exactly as without it. These are the
+  only planning checks: the wrapper of AC240 always adds the scratchpad to a
+  confined sandbox, so no "the sandbox could not add it" check exists (review
+  fix C2, iteration 500, removed one that could never fail). A scratchpad
   that is replaced by a link or a file, or is open to other users, is not
   made writable, and a call that names it is not run (`Not executed: this
   call uses the scratchpad, which is not safe to use (<why>)`).

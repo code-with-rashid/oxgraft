@@ -12,10 +12,13 @@
 //!
 //! Fail closed, where the donor fails open: the scratchpad is offered only
 //! when it lies outside the workspace (and the workspace outside it), its
-//! path goes through no protected name, and, under an OS sandbox, it can be
-//! added to the sandbox's writable paths (the same mechanism as a sandbox
-//! expansion, GRAFT-0178). Otherwise the session runs without it and a
-//! warning says why; shell commands are never run unconfined for it.
+//! path goes through no protected name, and its root is not under a path
+//! the OS sandbox already lets commands write (review fix C1). Under an OS
+//! sandbox it joins the writable paths of each call through the same wrapper
+//! as a sandbox expansion (GRAFT-0178), which adds it to any confined
+//! sandbox and leaves an unconfined one unconfined. Otherwise the session
+//! runs without it and a warning says why; shell commands are never run
+//! unconfined for it.
 //!
 //! Cleanup: removed with its session (`oxgraft sessions prune`), and any
 //! scratchpad untouched for [`MAX_AGE`] is swept when a session starts one.
@@ -25,7 +28,7 @@ use std::time::{Duration, SystemTime};
 
 use oxgraft_seams::{Command, Confinement, Sandbox};
 
-use crate::sandbox_expansion::{Expanded, Grants, PROTECTED_NAMES};
+use crate::sandbox_expansion::PROTECTED_NAMES;
 
 /// Scratchpads not modified for this long are removed (Command Code's 30 days).
 pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -120,7 +123,6 @@ pub fn plan(settings: &Settings, session_id: &str, workspace: &Path, sandbox: &d
     if let Some(p) = dir.iter().filter_map(|c| c.to_str()).find(|c| PROTECTED_NAMES.contains(c)) {
         return Err(format!("its path {} goes through `{p}`, which stays read-only", dir.display()));
     }
-    let shown = dir.to_string_lossy().to_string();
     let probe = Command { program: "shell".into(), args: vec![String::new()] };
     // Review fix C1 (iteration 499, SPEC-0006 AC244): a root that sandboxed
     // commands may write lets one of them swap the scratchpad for a link
@@ -138,13 +140,6 @@ pub fn plan(settings: &Settings, session_id: &str, workspace: &Path, sandbox: &d
             root.display(),
             w.display()
         ));
-    }
-    if let Confinement::Restricted { .. } = sandbox.confinement(&probe) {
-        let grants = Grants { writable: vec![shown.clone()], hosts: Vec::new() };
-        match Expanded::new(sandbox, grants).confinement(&probe) {
-            Confinement::Restricted { writable, .. } if writable.contains(&shown) => {}
-            _ => return Err("the OS sandbox could not add it to the paths commands may write".into()),
-        }
     }
     sweep(&root, &dir, SystemTime::now());
     Ok(dir)
@@ -294,6 +289,7 @@ pub fn prompt_note(dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox_expansion::{Expanded, Grants};
     use oxgraft_seams::{Strategy, StrategyInfo};
 
     struct Tmp(PathBuf);
