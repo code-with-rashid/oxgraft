@@ -176,6 +176,14 @@ replaces data outside the workspace; they need their own verbs in the
 target table (and, for redirections, the redirection targets the parser now
 drops) before they can be rails without false alarms.
 
+Since review fix 470 some are rails by coarse rules: `rsync` with
+`--delete…`/`--remove-source-files`, `tar --remove-files` and `zip -m`
+reaching anything but a named path inside, and `mv` or `ln` of such a path
+followed by a delete (`mv ~ trash; rm -r trash`). Still out of
+scope: `mv`/`ln -sf` onto a path outside (`mv x ~/.bashrc`), overwriting
+redirections, `cp /dev/null ~/.bash_history`, and interpreters
+(`awk 'BEGIN{system(…)}'`, `perl -e`, `vim -c '!…'`).
+
 ## Review fix (iteration 376)
 
 Models habitually write `cd /abs/workspace && rm notes.txt`; the rails didn't
@@ -569,3 +577,18 @@ assignment to a variable a program reads a command from (`*PAGER`,
 (SPEC-0006 AC224). Interpreters (`awk 'BEGIN{system(…)}'`, `perl -e`,
 `vim -c '!…'`) stay out of scope. Test:
 `commands_named_in_options_and_configuration_are_judged`.
+
+## Review fix (iteration 470)
+
+A link or a move made a delete's target look inside: `ln -s ~ x; rm -r
+x/*`, `ln -s /home/me lnk && rm -r lnk/*`, `mv ~/.ssh build; rm -r build`
+and `mv ~ trash; rm -r trash` were allowed, as were `rsync -a --delete
+empty/ ~/`, `tar --remove-files … ~/docs` and `zip -rm x.zip ~/docs`
+(listed as out of scope). Coarse rules without following names
+(SPEC-0006 AC225): where a delete is named later on the line (in a
+substitution, or anywhere on a line with a loop or a function), `ln`/`mv`
+of anything but a named inside path is a rail, so `rm -r build && ln -s
+../shared/build build` stays allowed; `rsync --del…`/`--remove-source-files`,
+`tar --remove-files` and `zip -m` are delete verbs for every non-option
+word. The out-of-scope list under iteration 377 is updated. Test:
+`links_moves_and_archivers_that_delete_outside_are_rails`.

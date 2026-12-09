@@ -1124,3 +1124,18 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   --checkpoint-action=exec='rm -r ~' -cf x.tar src` are rails; `rg 'rm -r
   ~' scripts`, `man -k signal`, `gh pr create --title 'rm -r ~ is gone'`
   and `GIT_PAGER=cat git log -5` are not.
+- **AC225** (review fix 470, amends AC164) Where a delete (a destructive
+  verb, `-delete`, `--delete…`, `--remove…`, `rmdir`, `clean`) is named
+  later on the line, in a substitution, or anywhere on a line with a loop
+  or a function, `ln` or `mv` of anything but a named path inside the
+  workspace is a rail: the delete may reach it through the link or new
+  name. `rsync`
+  with `--del…` or `--remove-source-files`, `tar --remove-files` and `zip
+  -m`/`--move` are rails when any word that isn't an option (operands and
+  option values alike) is anything but a named path inside. `ln -s ~ x; rm
+  -r x/*`, `mv ~ trash; rm -r trash`, `rsync -a --delete empty/ ~/`, `tar
+  --remove-files -cf x.tar ~/docs` and `zip -rm x.zip ~/docs` are rails;
+  `ln -s ~/.config/app/settings.json settings.json`, `rm -r build && ln
+  -s ../shared/build build`, `mv ~/Downloads/data.csv data/`, `rsync -a
+  --delete dist/ public/` and `tar --remove-files -cf logs.tar logs` are
+  not.

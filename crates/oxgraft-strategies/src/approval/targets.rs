@@ -151,7 +151,14 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         return Some(signals::SIGNALS);
     }
     let budget = std::cell::Cell::new(MAX_GENERATED);
-    walk(command, &mut Cx { roots, budget: Some(&budget), ..Cx::default() }, &mut vars, 0)
+    // Where a loop or a function may run a delete written earlier on the
+    // line again later, it may follow any command (review fix 470).
+    let reorders = !vars.functions.is_empty()
+        || command
+            .split(|c: char| c.is_whitespace() || ";&|(){}".contains(c))
+            .any(|w| matches!(w, "do" | "while" | "until"));
+    let deletes = reorders && line_deletes(command);
+    walk(command, &mut Cx { roots, budget: Some(&budget), deletes, ..Cx::default() }, &mut vars, 0)
 }
 
 /// Whether `command` has, anywhere in its text (quoted or not), an array
@@ -190,6 +197,19 @@ fn arithmetic_assigns(command: &str) -> bool {
         assigns(&rest[..rest.find("))").unwrap_or(rest.len())])
     });
     arithmetic || command.split(|c: char| c.is_whitespace() || ";&|(){}".contains(c)).any(|w| w == "let")
+}
+
+/// Whether `command` names a delete anywhere in its text: a destructive
+/// verb, `-delete`, `--delete…`, `--remove-…`, `rmdir` or `clean` (review
+/// fix 470).
+fn line_deletes(command: &str) -> bool {
+    mentions_verb(command)
+        || command.split(|c: char| c.is_whitespace() || ";&|(){}'\"`=".contains(c)).any(|w| {
+            let w = program(w);
+            matches!(w.as_str(), "-delete" | "rmdir" | "clean")
+                || w.starts_with("--delete")
+                || w.starts_with("--remove")
+        })
 }
 
 /// Whether a word of `command` that holds text (quoted, an assignment, a
@@ -1512,6 +1532,10 @@ struct Cx<'a> {
     uncertain: bool,
     /// What is left of the line's [`MAX_GENERATED`] (none: no limit).
     budget: Option<&'a std::cell::Cell<usize>>,
+    /// The line may delete something (see [`line_deletes`]) after this
+    /// command: a link to, or a move of, a path outside the workspace may be
+    /// what it deletes (review fix 470).
+    deletes: bool,
 }
 
 impl Cx<'_> {
@@ -1599,7 +1623,13 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
     };
     let mut groups = 0i64;
     let mut marks_before = marks.iter().peekable();
+    // The last part that names a delete, and whether a substitution does:
+    // a command before it may be followed by a delete (review fix 470).
+    let outer_deletes = cx.deletes;
+    let inner_deletes = inner.iter().any(|text| line_deletes(text));
+    let last_delete = parts.iter().rposition(|p| line_deletes(p));
     for (k, part) in parts.iter().enumerate() {
+        cx.deletes = outer_deletes || inner_deletes || last_delete.is_some_and(|last| k < last);
         // Whether the command runs whenever the line gets there, in this
         // shell: not in a group or function body, after `&&` or `||`, in a
         // pipeline or the background (review fix 403).
@@ -1728,6 +1758,7 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             }
         }
     }
+    cx.deletes = outer_deletes;
     None
 }
 
@@ -3094,6 +3125,28 @@ fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
             .any(|(v, p)| matches!(reach(v, p, cx), Reach::Outside | Reach::Fed))
             .then_some(OVERWRITES),
         "find" => find(rest, cx),
+        // `ln -s ~ x; rm -r x/*`, `mv ~ trash; rm -r trash`: on a line that
+        // deletes, a link to or a move of anything but a named path inside
+        // may be what it deletes (review fix 470).
+        "ln" | "mv" if cx.deletes => {
+            let (targets, _) = operands(rest, "tSb", &["target-directory", "suffix", "backup"]);
+            any(&targets, &|r| r != Reach::Inside).then_some(DELETES)
+        }
+        // `rsync --delete empty/ ~/`, `rsync --remove-source-files ~/x .`,
+        // `tar --remove-files -cf x.tar ~/docs`, `zip -rm x.zip ~/docs`:
+        // deletes on the far side or of what they read (review fix 470).
+        "rsync" | "tar" | "bsdtar" | "gtar" | "zip" => {
+            let flags: Vec<&str> = rest.iter().map(|(v, _)| v.as_str()).filter(|v| v.starts_with('-')).collect();
+            let deletes = flags.iter().any(|f| match program(&name.0).as_str() {
+                "rsync" => f.starts_with("--del") || f.starts_with("--remove-source"),
+                "zip" => *f == "--move" || (!f.starts_with("--") && f.contains('m')),
+                _ => f.starts_with("--remove-files"),
+            });
+            // Every word that isn't an option: operands and option values
+            // (`-C ~`, `-f x.tar`) alike, fail closed.
+            let words: Vec<&Word> = rest.iter().filter(|(v, _)| !v.starts_with('-')).collect();
+            (deletes && any(&words, &|r| r != Reach::Inside)).then_some(DELETES)
+        }
         "git" => git_clean(rest, cx),
         "chmod" | "chown" | "chgrp" => {
             let (mut targets, flags) = operands(rest, "", &["reference"]);
@@ -4724,6 +4777,43 @@ mod tests {
             "GIT_PAGER=cat git log -5",
             "EDITOR=vim git commit",
             "tar -czf x.tar.gz src",
+        ]);
+    }
+
+    // Review fix 470, SPEC-0006 AC225: on a line that deletes, a link to or
+    // a move of anything but a named path inside is a rail; `rsync
+    // --delete`, `tar --remove-files` and `zip -m` delete what they reach.
+    #[test]
+    fn links_moves_and_archivers_that_delete_outside_are_rails() {
+        assert_rails(&[
+            "ln -s ~ x; rm -r x/*",
+            "ln -s /home/me lnk && rm -r lnk/*",
+            "ln -s \"$DIR\" x && find x -delete",
+            "ln -s . all && rm -r all/*",
+            "mv ~/.ssh build; rm -r build",
+            "mv ~ trash; rm -r trash",
+            "rsync -a --delete empty/ ~/",
+            "rsync -a --remove-source-files ~/docs/ backup/",
+            "tar --remove-files -cf x.tar ~/docs",
+            "tar --remove-files -C ~ -cf x.tar docs",
+            "zip -rm x.zip ~/docs",
+            "zip -m x.zip .",
+            "for i in 1 2; do rm -r x/*; ln -s ~ x; done",
+            "ln -s ~ x; echo $(rm -r x/*)",
+            "sh -c 'ln -s ~ x'; rm -r x/*",
+        ]);
+        assert_not_rails(&[
+            "ln -s ~/.config/app/settings.json settings.json",
+            "ln -s ../shared/config.json config.json && cargo build",
+            "ln -s build/app bin/app && rm -r build/tmp",
+            "mv ~/Downloads/data.csv data/",
+            "mv old.txt new.txt && rm -r build",
+            "rsync -a --delete dist/ public/",
+            "rm -r build && ln -s ../shared/build build",
+            "rsync -a ~/notes/ notes/",
+            "tar --remove-files -cf logs.tar logs",
+            "tar -czf src.tar.gz src",
+            "zip -r site.zip dist",
         ]);
     }
 }
