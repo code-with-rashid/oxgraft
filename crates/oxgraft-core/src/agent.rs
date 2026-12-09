@@ -1846,6 +1846,7 @@ impl<'a> Agent<'a> {
                     &request,
                     &self.config.retry,
                     &|d| (self.sleep)(d),
+                    &self.config.cancel,
                     &mut |attempt, wait, err| {
                         masker.borrow_mut().discard();
                         (emit_cell.borrow_mut())(&Event::Retrying {
@@ -1878,6 +1879,7 @@ impl<'a> Agent<'a> {
                     &request,
                     &self.config.retry,
                     &|d| (self.sleep)(d),
+                    &self.config.cancel,
                     &mut |attempt, wait, err| {
                         emit(&Event::Retrying { attempt, wait_ms: wait.as_millis() as u64, message: err.to_string() })
                     },
@@ -1885,6 +1887,21 @@ impl<'a> Agent<'a> {
             };
             let mut completion = match completion {
                 Ok(c) => c,
+                // Ctrl-C while the request was failing: the retries stopped, and
+                // the run stops as interrupted, not failed (SPEC-0006 AC299).
+                Err(_) if self.config.cancelled() => {
+                    let status = Status::Stopped("interrupted by the user".into());
+                    let mut stopped = Stopped {
+                        checklist_answer: &mut checklist_answer,
+                        limit: None,
+                        last_context: next_context,
+                        max_tokens,
+                        tools: &last_tools,
+                        system: &system,
+                        wrap_up,
+                    };
+                    return self.stop(session, emit, &mut stopped, status, turn - 1, usage, final_text);
+                }
                 // GRAFT-0138 review fix: the raised limit may be more than the model
                 // allows ("max_tokens too large"). Go back to the configured limit,
                 // once; the raise never ends a run on its own.
@@ -1987,6 +2004,7 @@ impl<'a> Agent<'a> {
                     &retry,
                     &self.config.retry,
                     &|d| (self.sleep)(d),
+                    &self.config.cancel,
                     &mut |_, _, _| {},
                 ) {
                     Ok(c) => {
@@ -2625,6 +2643,7 @@ impl<'a> Agent<'a> {
             &request,
             &self.config.retry,
             &|d| (self.sleep)(d),
+            &self.config.cancel,
             &mut |attempt, wait, err| {
                 emit(&Event::Retrying { attempt, wait_ms: wait.as_millis() as u64, message: err.to_string() })
             },
@@ -3004,8 +3023,14 @@ impl<'a> Agent<'a> {
                 // Same prefix as the turn requests, so the same cache key (GRAFT-0146).
                 session_id: Some(session.id.clone()),
             };
-            match complete_with_retries(provider, &request, &self.config.retry, &|d| (self.sleep)(d), &mut |_, _, _| {})
-            {
+            match complete_with_retries(
+                provider,
+                &request,
+                &self.config.retry,
+                &|d| (self.sleep)(d),
+                &self.config.cancel,
+                &mut |_, _, _| {},
+            ) {
                 Ok(c) => {
                     usage.add(c.usage);
                     session.add_usage(model, c.usage);

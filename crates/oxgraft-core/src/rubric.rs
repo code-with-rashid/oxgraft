@@ -170,6 +170,7 @@ pub fn grade(
     max_tokens: u32,
     retry: &RetryPolicy,
     sleep: &dyn Fn(Duration),
+    cancel: &std::sync::atomic::AtomicBool,
     rubric: &Rubric,
     prompt: &str,
     on_usage: &mut dyn FnMut(Usage),
@@ -185,7 +186,7 @@ pub fn grade(
             max_tokens,
             session_id: None,
         };
-        let completion = complete_with_retries(provider, &request, retry, sleep, &mut |_, _, _| {})
+        let completion = complete_with_retries(provider, &request, retry, sleep, cancel, &mut |_, _, _| {})
             .map_err(|e| format!("the rubric grader request failed: {e}"))?;
         on_usage(completion.usage);
         let reply = Message::assistant(completion.content.clone());
@@ -279,6 +280,7 @@ impl Agent<'_> {
             self.config.max_tokens.min(8_192),
             &self.config.retry,
             &|d| (self.sleep)(d),
+            &self.config.cancel,
             rubric,
             &prompt,
             &mut |u| {
@@ -388,8 +390,17 @@ mod tests {
     fn run_grade(replies: Vec<Result<String, ()>>) -> (Result<Vec<RubricCriterion>, String>, usize) {
         let provider = Replies(Mutex::new(replies));
         let mut calls = 0;
-        let result =
-            grade(&provider, "m", 1000, &RetryPolicy::default(), &|_| {}, &rubric(1), "p", &mut |_| calls += 1);
+        let result = grade(
+            &provider,
+            "m",
+            1000,
+            &RetryPolicy::default(),
+            &|_| {},
+            &std::sync::atomic::AtomicBool::new(false),
+            &rubric(1),
+            "p",
+            &mut |_| calls += 1,
+        );
         (result, calls)
     }
 

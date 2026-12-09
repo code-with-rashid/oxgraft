@@ -1791,3 +1791,8 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   modified path leaves the read list. Each list shows at most 100 paths and
   2,800 characters, then `+N more`; control characters in a path show as
   `?`. With the key off, nothing is appended and the session stores nothing.
+- **AC299** (review fix, iteration 589; amends AC2) Ctrl-C while a provider
+  request is failing stops the retries: no further attempt is made, a wait
+  between attempts (up to `max_wait`) ends within 100 ms, and the run stops
+  "interrupted by the user" rather than failing or going on with a late
+  success. The rubric grader's retries stop the same way.

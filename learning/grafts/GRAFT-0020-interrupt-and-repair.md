@@ -37,3 +37,14 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 589): Ctrl-C stops provider retries
+
+Core's retry loop never looked at the cancel flag, and its waits (up to 60 s
+each, six attempts) could not be interrupted, so Ctrl-C during an overloaded
+or failing request was only seen once a late attempt succeeded, and the run
+could even end done. `complete_with_retries`/`stream_with_retries` now take
+the cancel flag: no attempt after Ctrl-C, waits sleep in 100 ms slices that
+check it, and the agent stops the run "interrupted by the user" (SPEC-0006
+AC299; tests `ctrl_c_stops_retries_and_cuts_the_wait_short`,
+`ctrl_c_during_a_failing_request_stops_the_retries`).
