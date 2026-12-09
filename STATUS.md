@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–386._
+_Last updated: 2026-12-08: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–396._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -192,6 +192,24 @@ renders them (`pnpm site:dev`) and so does GitHub.
    count on the thinking line (needs a new ADR).
 
 ## Known problems
+
+- **Design question: target rails (GRAFT-0190) vs indirection.** An
+  adversarial probe of ~630 command lines found the parse-based rails
+  converged on direct `rm`/`find`/`cd` forms but not on indirection
+  (pipe-to-shell, commands in variables, unknown runners like `uv run`).
+  Fixes 387–396 close those, but forms still escape by construction:
+  encoded code (`base64 -d | sh`), code written to a file then run,
+  interpreters (`perl -e 'system(...)'`, `python3 -c`), `for`/`read`/
+  function arguments, `${x:-…}`, redirections (`: > ~/.bashrc`), `mv`,
+  `rsync --delete`. Recommendation for the maintainer: treat the rails as
+  an advisory question layer and rely on the OS sandbox (write-protected
+  home and root outside the workspace) as the safety boundary, rather
+  than growing the parser further. Cheap follow-ups if wanted: judge
+  output redirection outside the workspace as an overwrite; make `mv` and
+  `rsync --delete` with outside paths verbs. Side effects of 387–396:
+  unknown tools with a quoted destructive command (`ssh host 'rm -r ~/x'`,
+  `docker run img rm -r /data`) now ask; `cd` into a symlinked subdir is
+  judged by name.
 
 - **Review of iterations 352–358** found one serious regression from the
   new process groups (Ctrl-C waited out a check's timeout while a
