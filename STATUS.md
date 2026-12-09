@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716 and 720–721 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719 and 722–725 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721 and 726–731 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725 and 732–733 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -126,13 +126,22 @@ Command Line Tools the `/usr/bin/git` stub now refuses the sandbox (unconfirmed;
 should `trusted_git` skip the stub?). Also: is refusing a symlinked include
 target in the workspace acceptable, and is the placeholder file for a missing
 include preferred over a read-only parent or refusal?
-Open (review-regress4, fixes 726–739 in flight): the hook-script pins from
-701 miss `$OXGRAFT_WORKSPACE/...` and other common command forms, and a
-background command can swap a pinned script between the check and the run;
-until fixed, treat hook pinning as partial. Questions: pin `$OXGRAFT_WORKSPACE`
-hooks by expanding it, or refuse them? may hooks run from a pinned private copy
-of the script (closes the race, breaks scripts that use `$0`)? is a non-UTF-8
-workspace path supported by the sandbox, or refused up front?
+Hook pinning after review-regress4 (726–731): hook commands are read as `sh`
+reads them (quotes, `$OXGRAFT_WORKSPACE`, leading `cd`, wrappers, interpreter
+options, `sh -c`, here-docs), bare programs are pinned at every `PATH` place
+up to the one that holds them (so `npm install` into a workspace `PATH` dir
+refuses that hook until restart), unreadable hook commands are named at start
+and not run where the workspace is untrusted or sandboxed, a writing subagent's
+hooks see the parent workspace, and a pinned file written while a hook runs
+fails it loudly (detected, not prevented). Worktree patches use `-U3`; notes and
+rails share one hidden-character rule (family emoji allowed in notes; selector
+runs hidden in commands); named agents: empty/null `tools:` means all, OpenCode
+maps honoured. Questions: run hooks from the hashed bytes (closes the race,
+changes `$0`)? refuse unreadable hooks in trusted unsandboxed workspaces too?
+pin `PATH` programs (current) or strip workspace `PATH` entries? accept that
+U+FE00–FE0D and supplementary variation selectors (CJK variation sequences)
+are always hidden? Is a non-UTF-8 workspace path supported by the sandbox, or
+refused up front (734–739 in flight)?
 Triage follow-ups (714–716), behaviour changes: `bash_output` holds back a
 split UTF-8 character until the next poll; a gateway `400 … read body failed`
 compacts and retries once, and a 402/429 never counts as a context overflow;
