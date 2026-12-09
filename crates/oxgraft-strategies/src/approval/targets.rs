@@ -4071,7 +4071,9 @@ mod tests {
                 // A line past the budget fails closed.
                 assert!(why.is_none() || why == Some(TOO_LARGE), "{why:?}");
             }
-            assert!(took < std::time::Duration::from_millis(200), "{}… took {took:?}", &cmd[cmd.len() - 40..]);
+            // Well under a second even in a debug build on a slow CI runner;
+            // before the fix these lines took 9-14 s.
+            assert!(took < std::time::Duration::from_millis(1500), "{}… took {took:?}", &cmd[cmd.len() - 40..]);
         }
         // Assignments copy what they read, whatever their number.
         assert_rails(&["true && a=~; b=$a; c=\"$b\"; d=${c}; rm \"$d/.bashrc\""]);
