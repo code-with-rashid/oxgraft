@@ -180,6 +180,10 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Correctness review of oxgraft-cli (report review-cli: 2 serious — planted checkpoint `commit` strings reach git as options (`--output=` truncates or writes any file), a session `id` with `../` saves outside the workspace —, 2 correctness — `a` at a risky-command prompt records "always", untrusted workspace config loosens `verify_gate`/`stale_results_stop` and raises effort —, 4 minor)
 - [x] Fix review-cli 1, 2, 7 (session/checkpoint inputs; 655–657)
 - [x] Fix review-cli 3, 4, 5, 6, 8 (660–664)
+- [x] CI: planted-session e2e failed on Linux: a skipped file's coarse mtime fell before the valid session's `updated`, so `last` resumed it; skipped files within the 2 s slack now count as newer (665)
+- [ ] Review of context strategies (report review-context; running)
+- [ ] Review of sandbox, network controls and web tools (report review-sandbox; running)
+- [ ] Flaky once under load: `sandbox_expansion::unsafe_expansions_are_refused_without_asking` (the `touch /etc/x` case, line 364) failed in one full run while a sandbox reviewer ran bwrap experiments; passed 4 runs after. Reproduce under load and find the cause
 - [x] Fix review-tools 2, 3, 4, 6, 7 (645–649)
 - [x] Correctness review of oxgraft-providers and oxgraft-protocol (report review-providers: 3 correctness — Anthropic `model_context_window_exceeded` and OpenAI `length`/`content_filter` with tool calls lose the cut-off stop reason (cut-off calls execute), Anthropic in-stream `timeout_error`/`billing_error` not retried or classified —, 6 minor)
 - [x] Fix review-providers findings (615–623; finding 6 is proposed ADR 0022)
