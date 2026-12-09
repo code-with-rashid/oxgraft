@@ -13,7 +13,9 @@
 //!   `$HOME`, or any relative path after a `cd` out of the workspace (or to a
 //!   path only known when it runs);
 //! - a recursive one (`rm -r`, `shred`/`truncate` of many, `find` from the
-//!   workspace root with no name test, `chmod -R`, `chown -R`, `chgrp -R`) is
+//!   workspace root with no name test before its first action and no `!`,
+//!   `-not`, `-o`, `-or` or `,` (review fix 375), `chmod -R`, `chown -R`,
+//!   `chgrp -R`) is
 //!   also a rail on the **whole workspace** (`.`, `a/..`) or a **broad glob**
 //!   (`*`, `.*`, `./*`: a glob whose first component names nothing) or a path
 //!   only known when it runs (`"$DIR"`; a single file `rm -f "$TMP"` is not);
@@ -416,7 +418,16 @@ fn find(rest: &[Word], cx: Cx) -> Option<&'static str> {
         return None;
     }
     const TESTS: &[&str] = &["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex"];
-    let named = tail.windows(2).any(|w| TESTS.contains(&w[0].0.as_str()) && w[1].0.chars().any(char::is_alphanumeric));
+    // A name test narrows the delete only when it comes before the first action
+    // and nothing negates it or offers an alternative (`! -name x -delete`,
+    // `-name x -o -delete`, `-prune -o -delete`): review fix 375.
+    const ACTIONS: &[&str] = &["-delete", "-exec", "-execdir", "-ok", "-okdir"];
+    let first_action = tail.iter().position(|(v, _)| ACTIONS.contains(&v.as_str())).unwrap_or(tail.len());
+    let operators = tail.iter().any(|(v, _)| matches!(v.as_str(), "!" | "-not" | "-o" | "-or" | ","));
+    let named = !operators
+        && tail[..first_action]
+            .windows(2)
+            .any(|w| TESTS.contains(&w[0].0.as_str()) && w[1].0.chars().any(char::is_alphanumeric));
     let dot: Word = (".".into(), ".".into());
     let starts = if starts.is_empty() { vec![&dot] } else { starts };
     starts
@@ -682,6 +693,28 @@ mod tests {
             assert!(shell_risk(cmd).is_some(), "{cmd} should be a rail");
         }
         for cmd in ["find . -name '*.rs' | xargs grep -n todo", "ls | xargs wc -l", "parallel rm ::: a.o b.o"] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
+    }
+
+    // Review fix 375, SPEC-0006 AC163: a name test spares a `find` from the
+    // workspace root only before its first action and with no `!`, `-not`,
+    // `-o`, `-or` or `,` in the expression.
+    #[test]
+    fn find_name_tests_count_only_before_the_delete_and_unnegated() {
+        for cmd in [
+            "find . -delete -name x",
+            "find . ! -name x -delete",
+            "find . -name x -o -delete",
+            "find . -path ./keep -prune -o -delete",
+            "find . -not -name '*.rs' -delete",
+            "find . -exec rm {} \\; -name x",
+            "find . -name a -or -name b -delete",
+            "find . \\( -name a -o -name b \\) -delete",
+        ] {
+            assert!(shell_risk(cmd).is_some(), "{cmd} should be a rail");
+        }
+        for cmd in ["find . -name '*.pyc' -delete", "find . -type f -name '*.o' -exec rm {} +", "find build -delete"] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }
     }

@@ -145,3 +145,13 @@ stdin word (and any path only known when it runs) is now its own reach,
 `Fed`, a rail for every destructive verb, non-recursive `rm` included; the
 cost is one question on `find . -name '*.o' | xargs rm` (SPEC-0006 AC162).
 Test: `destructive_verbs_fed_by_xargs_are_rails`.
+
+## Review fix (iteration 375)
+
+The name-test exemption for `find` from the workspace root looked for a test
+anywhere in the expression, so `find . -delete -name x` (the delete runs
+first), `find . ! -name x -delete` and `find . -path ./keep -prune -o
+-delete` (both delete the workspace, `.git` included) were no rail. A name
+test now counts only before the first action, and only when the expression
+has no `!`, `-not`, `-o`, `-or` or `,` (SPEC-0006 AC163). Test:
+`find_name_tests_count_only_before_the_delete_and_unnegated`.

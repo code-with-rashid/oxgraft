@@ -676,3 +676,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   question). So is a path only known when it runs there (`xargs sh -c 'rm
   "$@"' _`). `parallel rm ::: a.o b.o` names its targets and is judged by
   them.
+- **AC163** (review fix 375, amends AC159) A `find` from the workspace root
+  counts as named (AC160) only when its name test (`-name`, `-path`,
+  `-regex` …) comes before its first action (`-delete`, `-exec`, `-ok` …)
+  and its expression has no `!`, `-not`, `-o`, `-or` or `,`: `find . -delete
+  -name x`, `find . ! -name x -delete`, `find . -name x -o -delete` and
+  `find . -path ./keep -prune -o -delete` delete the whole workspace and are
+  rails.
