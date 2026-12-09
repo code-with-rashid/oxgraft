@@ -1,5 +1,6 @@
 mod inert;
 mod rails;
+mod signals;
 mod targets;
 mod wrappers;
 pub use inert::{InertReads, is_inert};
@@ -765,6 +766,22 @@ mod tests {
         // A deny still wins over a rail.
         let d = OrderedRules::with_extra(vec![Rule::new("bash", "rm *", Decision::Deny)]);
         assert_eq!(d.decide(&act("bash", "rm -rf target")), Decision::Deny);
+    }
+
+    // GRAFT-0195, SPEC-0006 AC192: the signal rail turns an allow into a fresh
+    // ask; a deny still wins and the command's own processes stay allowed.
+    #[test]
+    fn signal_rails_beat_allow_rules() {
+        let p = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in ["pkill -f node", "kill -9 -1", "sudo killall cargo", "taskkill /f /im node.exe"] {
+            assert_eq!(p.decide(&act("bash", cmd)), Decision::Ask, "{cmd}");
+            assert!(p.needs_fresh_yes(&act("bash", cmd)).is_some(), "{cmd}");
+        }
+        for cmd in ["sleep 5 & kill $!", "kill %1", "kill 4321"] {
+            assert_eq!(p.decide(&act("bash", cmd)), Decision::Allow, "{cmd}");
+        }
+        let d = OrderedRules::with_extra(vec![Rule::new("bash", "pkill *", Decision::Deny)]);
+        assert_eq!(d.decide(&act("bash", "pkill node")), Decision::Deny);
     }
 
     #[test]

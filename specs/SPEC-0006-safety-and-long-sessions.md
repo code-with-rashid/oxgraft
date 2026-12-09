@@ -820,3 +820,30 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   outside it: `sh -c 'shred -u "$0"' ~/.bashrc`, `bash -c 'rm "$1"' _
   ~/.netrc` and `sh -c 'rm -r "$@"' _ build ~` are rails;
   `sh -c 'rm "$0"' build/x.o` is not.
+- **AC186** (GRAFT-0195, amends AC6) `kill` of every process, a process
+  group, init, the shell or its parent is a risk rail: `kill -1`,
+  `kill -9 -1`, `kill -- -1`, `kill -s KILL -1`, `kill -TERM -4321`,
+  `kill 0`, `kill 1`, `kill $PPID`, `kill $$`, `kill $BASHPID`.
+- **AC187** (GRAFT-0195) Signalling by name, pattern or resource is a risk
+  rail: `pkill node`, `pkill -f oxgraft`, `killall cargo`, `killall5 -9`,
+  `skill -KILL node`, `fuser -k 3000/tcp`.
+- **AC188** (GRAFT-0195) The Windows forms are risk rails: `taskkill /im x`,
+  `taskkill /f /im x`, `taskkill /fi …`, `Stop-Process -Name x`,
+  `spps -Name x`, `Get-Process x | Stop-Process`, PowerShell's
+  `kill -Name x`.
+- **AC189** (GRAFT-0195) `kill` of pids found by name is a risk rail: a
+  substitution on a line that runs `pgrep`, `pidof`, `lsof`, `ps`, `fuser`
+  or `Get-Process` (`kill $(pgrep -f server)`, `kill -9 $(lsof -t -i:3000)`)
+  or `xargs kill` fed there (`pgrep node | xargs kill -9`).
+- **AC190** (GRAFT-0195) These are found through the same walk as the other
+  rails: `sudo pkill x`, `sh -c 'pkill x'`, `uv run pkill x`,
+  `timeout 5 killall x`, `cmd /c taskkill /f /im x`,
+  `pwsh -Command "Stop-Process -Name x"`, `x='pkill node'; $x`.
+- **AC191** (GRAFT-0195) Signalling a process the command started itself or a
+  literal pid is not a rail: `sleep 5 & kill $!`, `kill %1`, `kill 4321`,
+  `kill -s TERM 4321`, `kill "$pid"`, `kill -l`, `taskkill /pid 4321 /t /f`,
+  `Stop-Process -Id 4321`; nor are mentions in arguments
+  (`grep -rn pkill src`, `echo kill -9 -1`).
+- **AC192** (GRAFT-0195) The signal rail behaves as every risk rail: an allow
+  rule or an earlier "always" becomes a fresh ask, a deny still wins,
+  `--yes` declines it and `--yes-risky` approves it.

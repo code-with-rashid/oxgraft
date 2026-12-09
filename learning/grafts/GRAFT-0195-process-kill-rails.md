@@ -2,7 +2,7 @@
 id: GRAFT-0195
 title: Risk rails ask before commands that signal processes beyond the command's own
 kind: avoid
-status: proposed
+status: trial
 seam: approval
 donor: claude-code
 donor_version: "v2.1.340"
@@ -62,12 +62,46 @@ that only signals the command's own children more than once per 50 tasks.
 
 ## Implementation
 
-Proposed as part of the existing rails, default on with them (a rail never
-allows anything; a false alarm costs one question). Sketch: `runs_any(command,
-&["pkill", "killall", "taskkill", "stop-process", "spps"], 0)`; for `kill`,
-inspect its arguments for `-1` as a target, `$PPID`, or a literal pid equal to
-Oxgraft's pid or an ancestor (needs the harness pid passed into
-`shell_risk_in`, or a process-wide constant). No seam change.
+Iteration 399. A change to the risk rails only (no seam change, no new
+strategy): `crates/oxgraft-strategies/src/approval/signals.rs`, called per
+simple command from the GRAFT-0190 walk in `targets.rs`, so it sees through
+wrappers (`sudo`, `timeout`, `nohup`, `env`, `xargs`), `sh -c` and `pwsh
+-Command` payloads, `cmd /c`, unknown runners (`uv run pkill x`, the review
+fix 389 recall), subshells, pipelines and variables set on the line
+(`x='pkill node'; $x`, `p=-1; kill $p`). Like every rail it only turns an
+allow (rule, "always", auto mode) into a fresh ask, and `--yes` declines it
+(GRAFT-0149) while `--yes-risky` approves it. Clean-room: written from the
+changelog line alone.
+
+A rail:
+
+- `pkill`, `killall`, `killall5`, `skill` (by name or pattern, always), and
+  `fuser -k` (by file or port);
+- `taskkill` with `/im` or `/fi` (also `-im`), `Stop-Process`/`spps` with
+  `-Name`, `-InputObject`, or no `-Id` and no pid (processes piped in:
+  `Get-Process node | Stop-Process`), and PowerShell's `kill -Name`;
+- `kill` (also `/bin/kill`) of `0`, `1`, a negative pid (`-1`: every process;
+  `-N`: a process group; the first `-N` is the signal, so `kill -9 -1` and
+  `kill -- -1` are read right, and a lone `kill -1` counts as a target), of
+  `$$`, `$PPID` or `$BASHPID`, and of pids found by name: a substitution
+  (`kill $(pgrep -f x)`, `` kill `pidof node` ``, `kill $(lsof -t -i:3000)`)
+  or `xargs kill` on a line that runs `pgrep`, `pidof`, `lsof`, `ps`,
+  `fuser` or `Get-Process`;
+- a part that can't be parsed and mentions `pkill`, `killall`, `killall5`,
+  `skill`, `taskkill`, `Stop-Process` or `spps` (fail closed).
+
+Not a rail: `sleep 5 & kill $!`, `kill %1`, `kill 4321`, `kill -s TERM
+4321`, `kill "$pid"`, `kill -l`, `taskkill /pid 4321 /t /f`, `Stop-Process
+-Id 4321`, `pgrep`/`pidof` alone, `fuser 3000/tcp`, and mentions in
+arguments (`grep -rn pkill src`, `echo kill -9 -1`, `git commit -m '…killall'`).
+The literal-pid check against Oxgraft's own pid sketched above was left out:
+a literal pid is almost always one the command printed or started, and
+`$PPID`/`$$` cover the shell and the harness that spawned it.
+
+Tests: `approval::signals::tests` (six lists, SPEC-0006 AC186–AC191),
+`approval::tests::signal_rails_beat_allow_rules` and the CLI's
+`unattended_approvals_refuse_signalling_beyond_the_command` (AC192). Every
+earlier rail test is unchanged.
 
 ## Evaluation
 

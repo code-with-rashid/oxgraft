@@ -3059,6 +3059,21 @@ mod approval_indicator_tests {
         assert!(matches!(here.approve("bash", &action("rm -r /abs/workspace"), &input), Answer::NoWith(_)));
     }
 
+    // GRAFT-0195, SPEC-0006 AC192: `--yes` refuses the signal rail like the
+    // other risk rails; `--yes-risky` approves it.
+    #[test]
+    fn unattended_approvals_refuse_signalling_beyond_the_command() {
+        let action = |c: &str| Action { tool: "bash".into(), resource: c.into() };
+        let input = serde_json::json!({});
+        let yes = Unattended::new(false, Path::new("/abs/workspace"));
+        let risky = Unattended::new(true, Path::new("/abs/workspace"));
+        for cmd in ["pkill -f oxgraft", "kill $PPID", "sh -c 'killall node'"] {
+            assert!(matches!(yes.approve("bash", &action(cmd), &input), Answer::NoWith(_)), "{cmd}");
+            assert_eq!(risky.approve("bash", &action(cmd), &input), Answer::Yes, "{cmd}");
+        }
+        assert_eq!(yes.approve("bash", &action("sleep 5 & kill $!"), &input), Answer::Yes);
+    }
+
     // SPEC-0004 AC43 (review fix M4, iteration 334): through the terminal
     // approver itself: a line on screen is erased before the prompt is
     // printed, stays off while each answer (an edited command included) is

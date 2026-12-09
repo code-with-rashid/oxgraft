@@ -49,6 +49,7 @@
 //! pipe, here-string or substitution runs the `echo`/`printf` text feeding it,
 //! or fails closed when that can't be read (review fix 388).
 
+use super::signals;
 use super::wrappers::{
     ANY, PRINTERS, SHELLS, Sets, Unwrapped, command_args, here_strings, program, shell_script_args, shell_sets,
     split_quoted, text_words, unwrap,
@@ -92,7 +93,12 @@ enum Reach {
 /// the command runs: an absolute path under one is judged like the relative
 /// path it names (review fix 376).
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
-    let mut vars = Vars { mentions: line_mentions_verb(command), line_verb: mentions_verb(command), ..Vars::default() };
+    let mut vars = Vars {
+        mentions: line_mentions_verb(command),
+        line_verb: mentions_verb(command),
+        finds: signals::finds_pids(command),
+        ..Vars::default()
+    };
     walk(command, &mut Cx { roots, ..Cx::default() }, &mut vars, 0)
 }
 
@@ -121,6 +127,9 @@ struct Vars {
     mentions: bool,
     /// A destructive verb appears anywhere on the line (review fix 388).
     line_verb: bool,
+    /// The line runs a program that finds pids by name (`pgrep`, `pidof`):
+    /// `kill` of a substitution or of `xargs` input is a rail (GRAFT-0195).
+    finds: bool,
 }
 
 /// Stands for the output of `mktemp`: a new path under a temp directory, so
@@ -352,6 +361,9 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             if mentions_verb(part) {
                 return Some(UNINSPECTABLE);
             }
+            if signals::mentions_signaller(part) {
+                return Some(signals::SIGNALS);
+            }
             continue;
         };
         // `CDPATH=/ cd etc`, `export CDPATH=/; cd etc`: a `cd` may go anywhere
@@ -367,6 +379,10 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             return Some(UNINSPECTABLE);
         }
         if let Some(why) = judge(&args, *cx) {
+            return Some(why);
+        }
+        // Processes signalled beyond the command's own (GRAFT-0195).
+        if let Some(why) = signals::signal_risk(&args, cx.fed, vars.finds) {
             return Some(why);
         }
         vars.learn(part);
@@ -433,6 +449,9 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 if mentions_verb(part) {
                     return Some(UNINSPECTABLE);
                 }
+                if signals::mentions_signaller(part) {
+                    return Some(signals::SIGNALS);
+                }
             }
         }
     }
@@ -467,6 +486,12 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
     for k in 1..args.len() {
         if RECALLED.contains(&program(&args[k].0).as_str())
             && let Some(why) = judge(&args[k..], cx)
+        {
+            return Some(why);
+        }
+        // `uv run pkill x`, `npm exec -- killall node` (GRAFT-0195).
+        if signals::SIGNALLERS.contains(&program(&args[k].0).to_ascii_lowercase().as_str())
+            && let Some(why) = signals::signal_risk(&args[k..], cx.fed, vars.finds)
         {
             return Some(why);
         }
