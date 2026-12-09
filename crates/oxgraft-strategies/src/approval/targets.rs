@@ -23,6 +23,9 @@
 //! A command or process substitution (`$(…)`, `` `…` ``, `<(…)`) is a word
 //! only known when it runs, or outside when its own text names a path outside
 //! (`$(echo ~)`); its commands are judged on their own (review fix 373).
+//! Behind `xargs` or `parallel` the words read from stdin are targets nothing
+//! places, so every destructive verb there is a rail, even `rm` of single
+//! files (`find . -name '*.o' | xargs rm` asks once; review fix 374).
 //!
 //! A named path inside the workspace (`rm -r target/`, `truncate -s 0 app.log`,
 //! `git clean -fd`, `find build -name '*.o' -delete`) is left to the normal
@@ -59,24 +62,36 @@ enum Reach {
     /// a rail for recursive and tree-wide commands, not for a single file
     /// (`rm -f "$TMP"`).
     Unknown,
+    /// Read from stdin by `xargs` or `parallel` (`find ~ | xargs rm`), or only
+    /// known when it runs there: a rail for every destructive verb.
+    Fed,
 }
 
 /// Why `command` destroys data by what it targets, or `None` (see the module docs).
 pub(super) fn target_risk(command: &str) -> Option<&'static str> {
-    walk(command, false, 0)
+    walk(command, Cx::default(), 0)
 }
 
-/// `away`: an earlier `cd` left the workspace, so relative paths are outside too.
-fn walk(command: &str, mut away: bool, depth: usize) -> Option<&'static str> {
+/// What is known where a simple command runs.
+#[derive(Debug, Clone, Copy, Default)]
+struct Cx {
+    /// An earlier `cd` left the workspace, so relative paths are outside too.
+    away: bool,
+    /// Behind `xargs` or `parallel`: words read from stdin are targets, and
+    /// nothing says where they lie (review fix 374).
+    fed: bool,
+}
+
+fn walk(command: &str, mut cx: Cx, depth: usize) -> Option<&'static str> {
     if depth > 5 {
         return mentions_verb(command).then_some(UNINSPECTABLE);
     }
     // Command and process substitutions start new commands: each is walked on
     // its own and stands for a word only known when it runs in the outer one
     // (review fix 373: flattening them left `rm -r $(echo ~)` the target `$`).
-    let (outer, inner) = lift_substitutions(command);
+    let (outer, inner) = lift_substitutions(command, cx);
     for inner in &inner {
-        if let Some(why) = walk(inner, away, depth + 1) {
+        if let Some(why) = walk(inner, cx, depth + 1) {
             return Some(why);
         }
     }
@@ -90,14 +105,15 @@ fn walk(command: &str, mut away: bool, depth: usize) -> Option<&'static str> {
             }
             continue;
         };
-        if let Some(why) = judge(&args, away) {
+        if let Some(why) = judge(&args, cx) {
             return Some(why);
         }
-        away = away || leaves_workspace(&args);
+        cx.away = cx.away || leaves_workspace(&args, cx);
         match unwrap(part) {
             Unwrapped::Plain => {}
             Unwrapped::Payload(inner) | Unwrapped::Script(inner) => {
-                if let Some(why) = walk(&inner, away, depth + 1) {
+                let fed = cx.fed || matches!(program(&args[0].0).as_str(), "xargs" | "parallel");
+                if let Some(why) = walk(&inner, Cx { fed, ..cx }, depth + 1) {
                     return Some(why);
                 }
             }
@@ -121,7 +137,7 @@ const SUBST_OUT: &str = "${OXGRAFT_SUBST_OUT}";
 /// quotes; process substitutions not in double quotes either) replaced by
 /// [`SUBST`] or [`SUBST_OUT`], and the substitutions' texts. An unclosed one
 /// runs to the end.
-fn lift_substitutions(command: &str) -> (String, Vec<String>) {
+fn lift_substitutions(command: &str, cx: Cx) -> (String, Vec<String>) {
     let bytes = command.as_bytes();
     let (mut outer, mut inner) = (String::new(), Vec::new());
     let (mut single, mut double, mut escaped) = (false, false, false);
@@ -144,7 +160,7 @@ fn lift_substitutions(command: &str) -> (String, Vec<String>) {
             let end = if close == b'`' { closing_backtick(bytes, from) } else { closing_paren(bytes, from) };
             let text = &command[from..end.unwrap_or(bytes.len())];
             outer.push_str(&command[copied..i]);
-            outer.push_str(if names_outside(text) { SUBST_OUT } else { SUBST });
+            outer.push_str(if names_outside(text, cx) { SUBST_OUT } else { SUBST });
             inner.push(text.to_string());
             i = end.map_or(bytes.len(), |e| e + 1);
             copied = i;
@@ -206,11 +222,10 @@ fn closing_backtick(bytes: &[u8], from: usize) -> Option<usize> {
 
 /// Whether a substitution's text names a path outside the workspace in an
 /// argument (`echo ~`, `ls -d ~/*`, `cd .. && pwd`): its output likely does too.
-fn names_outside(text: &str) -> bool {
-    split_quoted(text)
-        .iter()
-        .filter_map(|part| command_args(part))
-        .any(|args| args.iter().skip(1).any(|(v, p)| !v.starts_with('-') && reach(v, p, false) == Reach::Outside))
+fn names_outside(text: &str, cx: Cx) -> bool {
+    split_quoted(text).iter().filter_map(|part| command_args(part)).any(|args| {
+        args.iter().skip(1).any(|(v, p)| !v.starts_with('-') && reach(v, p, Cx { away: false, ..cx }) == Reach::Outside)
+    })
 }
 
 fn mentions_verb(part: &str) -> bool {
@@ -220,7 +235,7 @@ fn mentions_verb(part: &str) -> bool {
 }
 
 /// Whether `args` is a `cd` (or `pushd`, `Set-Location`) that leaves the workspace.
-fn leaves_workspace(args: &[Word]) -> bool {
+fn leaves_workspace(args: &[Word], cx: Cx) -> bool {
     let Some((name, _)) = args.first() else { return false };
     if !matches!(program(name).as_str(), "cd" | "pushd" | "chdir" | "set-location" | "sl") {
         return false;
@@ -230,26 +245,28 @@ fn leaves_workspace(args: &[Word]) -> bool {
         // `cd` alone goes home; `cd -` goes wherever the last one was.
         None => true,
         Some((v, _)) if v == "-" => true,
-        Some((v, p)) => matches!(reach(v, p, false), Reach::Outside | Reach::Unknown),
+        Some((v, p)) => matches!(reach(v, p, Cx { away: false, ..cx }), Reach::Outside | Reach::Unknown | Reach::Fed),
     }
 }
 
 /// Where the target word `value` (with pattern `pattern`) lies.
-fn reach(value: &str, pattern: &str, away: bool) -> Reach {
-    // `{}` of `find -exec`: a file the `find` found, judged by its starting points.
+fn reach(value: &str, pattern: &str, cx: Cx) -> Reach {
+    // `{}` of `find -exec`: a file the `find` found, judged by its starting
+    // points; behind `xargs`/`parallel`, a word read from stdin.
     if value.len() == ANY.len_utf8() && value.starts_with(ANY) {
-        return Reach::Inside;
+        return if cx.fed { Reach::Fed } else { Reach::Inside };
     }
+    let unknown = if cx.fed { Reach::Fed } else { Reach::Unknown };
     // A lone `$` (or one at the end) is what is left of a substitution that
     // couldn't be read: only known when it runs (review fix 373).
     if value == "$" || value.ends_with('$') {
-        return Reach::Unknown;
+        return unknown;
     }
     if pattern.contains(ANY) && value.contains(['$', '`']) {
         let home = ["$HOME", "${HOME}", SUBST_OUT]
             .iter()
             .any(|h| value.strip_prefix(h).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
-        return if home { Reach::Outside } else { Reach::Unknown };
+        return if home { Reach::Outside } else { unknown };
     }
     let bytes = value.as_bytes();
     let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
@@ -260,11 +277,11 @@ fn reach(value: &str, pattern: &str, away: bool) -> Reach {
         const TEMP: &[&str] = &["/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/tmp/"];
         let under_temp = TEMP.iter().find_map(|t| Some((value.strip_prefix(t)?, pattern.strip_prefix(t)?)));
         return match under_temp {
-            Some((v, p)) if reach(v, p, false) == Reach::Inside => Reach::Inside,
+            Some((v, p)) if reach(v, p, Cx { away: false, ..cx }) == Reach::Inside => Reach::Inside,
             _ => Reach::Outside,
         };
     }
-    if away {
+    if cx.away {
         return Reach::Outside;
     }
     let mut depth = 0usize;
@@ -327,28 +344,28 @@ fn has(flags: &[String], names: &[&str]) -> bool {
 }
 
 /// Why the simple command `args` (command word first) is a rail by its targets.
-fn judge(args: &[Word], away: bool) -> Option<&'static str> {
+fn judge(args: &[Word], cx: Cx) -> Option<&'static str> {
     let (name, rest) = args.split_first()?;
-    let at = |w: &Word| reach(&w.0, &w.1, away);
+    let at = |w: &Word| reach(&w.0, &w.1, cx);
     let any = |words: &[&Word], hit: &dyn Fn(Reach) -> bool| words.iter().any(|w| hit(at(w)));
     match program(&name.0).as_str() {
         "rm" | "unlink" => {
             let (targets, flags) = operands(rest, "", &[]);
             let recursive = has(&flags, &["-r", "-R", "--recursive"]);
-            let hit = |r: Reach| r == Reach::Outside || (recursive && r != Reach::Inside);
+            let hit = |r: Reach| matches!(r, Reach::Outside | Reach::Fed) || (recursive && r != Reach::Inside);
             (any(&targets, &hit) || has(&flags, &["--no-preserve-root"])).then_some(DELETES)
         }
         "shred" | "truncate" => {
             let (targets, _) = operands(rest, "nsr", &["iterations", "size", "random-source", "reference"]);
-            any(&targets, &|r| matches!(r, Reach::Outside | Reach::Whole)).then_some(OVERWRITES)
+            any(&targets, &|r| matches!(r, Reach::Outside | Reach::Whole | Reach::Fed)).then_some(OVERWRITES)
         }
         "dd" => rest
             .iter()
             .filter_map(|(v, p)| Some((v.strip_prefix("of=")?, p.strip_prefix("of=")?)))
-            .any(|(v, p)| reach(v, p, away) == Reach::Outside)
+            .any(|(v, p)| matches!(reach(v, p, cx), Reach::Outside | Reach::Fed))
             .then_some(OVERWRITES),
-        "find" => find(rest, away),
-        "git" => git_clean(rest, away),
+        "find" => find(rest, cx),
+        "git" => git_clean(rest, cx),
         "chmod" | "chown" | "chgrp" => {
             let (mut targets, flags) = operands(rest, "", &["reference"]);
             if !has(&flags, &["-R", "--recursive"]) {
@@ -374,7 +391,7 @@ fn judge(args: &[Word], away: bool) -> Option<&'static str> {
 
 /// `find START… EXPR` that deletes (`-delete`, `-exec rm …`): a rail when a
 /// starting point is outside, or is the whole workspace with no name test.
-fn find(rest: &[Word], away: bool) -> Option<&'static str> {
+fn find(rest: &[Word], cx: Cx) -> Option<&'static str> {
     let mut i = 0;
     // Leading options: `-H`, `-L`, `-P`, `-O3`, `-D tree`.
     while let Some((v, _)) = rest.get(i) {
@@ -404,8 +421,8 @@ fn find(rest: &[Word], away: bool) -> Option<&'static str> {
     let starts = if starts.is_empty() { vec![&dot] } else { starts };
     starts
         .iter()
-        .any(|(v, p)| match reach(v, p, away) {
-            Reach::Outside | Reach::Unknown => true,
+        .any(|(v, p)| match reach(v, p, cx) {
+            Reach::Outside | Reach::Unknown | Reach::Fed => true,
             Reach::Whole => !named,
             Reach::Inside => false,
         })
@@ -413,7 +430,7 @@ fn find(rest: &[Word], away: bool) -> Option<&'static str> {
 }
 
 /// `git [global options] clean …`.
-fn git_clean(rest: &[Word], away: bool) -> Option<&'static str> {
+fn git_clean(rest: &[Word], cx: Cx) -> Option<&'static str> {
     let mut i = 0;
     let mut outside = false;
     while let Some((v, p)) = rest.get(i) {
@@ -421,7 +438,7 @@ fn git_clean(rest: &[Word], away: bool) -> Option<&'static str> {
             break;
         }
         i += 1;
-        let dir = |v: &str, p: &str| matches!(reach(v, p, away), Reach::Outside | Reach::Unknown);
+        let dir = |v: &str, p: &str| matches!(reach(v, p, cx), Reach::Outside | Reach::Unknown | Reach::Fed);
         match v.as_str() {
             "-C" | "--work-tree" => {
                 if let Some((v, p)) = rest.get(i) {
@@ -444,7 +461,7 @@ fn git_clean(rest: &[Word], away: bool) -> Option<&'static str> {
     if has(&flags, &["-n", "--dry-run"]) {
         return None;
     }
-    if outside || paths.iter().any(|(v, p)| matches!(reach(v, p, away), Reach::Outside | Reach::Unknown)) {
+    if outside || paths.iter().any(|(v, p)| matches!(reach(v, p, cx), Reach::Outside | Reach::Unknown | Reach::Fed)) {
         return Some(DELETES);
     }
     has(&flags, &["-x", "-X"]).then_some(CLEAN_IGNORED)
@@ -639,7 +656,34 @@ mod tests {
         ] {
             assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
         }
-        assert_eq!(lift_substitutions("a $(b (c)) `d` <(e) '$(f)'").1, ["b (c)", "d", "e"]);
+        assert_eq!(lift_substitutions("a $(b (c)) `d` <(e) '$(f)'", Cx::default()).1, ["b (c)", "d", "e"]);
+    }
+
+    // Review fix 374, SPEC-0006 AC162: behind `xargs` or `parallel` a destructive
+    // verb's targets come from stdin, so it is a rail even when not recursive.
+    #[test]
+    fn destructive_verbs_fed_by_xargs_are_rails() {
+        for cmd in [
+            "find ~ | xargs rm -r",
+            "find ~ -type f -print0 | xargs -0 rm",
+            "printf '%s\\0' ~ | xargs -0 rm -r",
+            "xargs rm -r <<< ~",
+            // The accepted question, and the same through other verbs and wrappers.
+            "find . -name '*.o' | xargs rm",
+            "ls | xargs -I{} rm {}",
+            "cat list | parallel rm",
+            "cat list | xargs shred -u",
+            "cat list | xargs -n1 truncate -s 0",
+            "cat list | timeout 9 xargs unlink",
+            "cat list | xargs sh -c 'rm \"$@\"' _",
+            "cat dirs | xargs -I{} find {} -delete",
+            "cat dirs | xargs git clean -fd",
+        ] {
+            assert!(shell_risk(cmd).is_some(), "{cmd} should be a rail");
+        }
+        for cmd in ["find . -name '*.rs' | xargs grep -n todo", "ls | xargs wc -l", "parallel rm ::: a.o b.o"] {
+            assert_eq!(shell_risk(cmd), None, "{cmd} should not be a rail");
+        }
     }
 
     #[test]
@@ -653,7 +697,7 @@ mod tests {
 
     #[test]
     fn reach_classes() {
-        let r = |v: &str| reach(v, &v.replace('*', &ANY.to_string()), false);
+        let r = |v: &str| reach(v, &v.replace('*', &ANY.to_string()), Cx::default());
         assert_eq!(r("src"), Reach::Inside);
         assert_eq!(r("."), Reach::Whole);
         assert_eq!(r("./"), Reach::Whole);
@@ -668,11 +712,12 @@ mod tests {
         assert_eq!(r("/tmp/*"), Reach::Outside);
         assert_eq!(r("/tmp/../etc"), Reach::Outside);
         assert_eq!(r("/tmp/x"), Reach::Inside);
-        assert_eq!(reach("src", "src", true), Reach::Outside);
+        let away = Cx { away: true, ..Cx::default() };
+        assert_eq!(reach("src", "src", away), Reach::Outside);
         let any = ANY.to_string();
-        assert_eq!(reach("$HOME", &any, false), Reach::Outside);
-        assert_eq!(reach("$HOME/x", &format!("{any}/x"), false), Reach::Outside);
-        assert_eq!(reach("$HOMEDIR", &any, false), Reach::Unknown);
-        assert_eq!(reach("$TMP", &any, false), Reach::Unknown);
+        assert_eq!(reach("$HOME", &any, Cx::default()), Reach::Outside);
+        assert_eq!(reach("$HOME/x", &format!("{any}/x"), Cx::default()), Reach::Outside);
+        assert_eq!(reach("$HOMEDIR", &any, Cx::default()), Reach::Unknown);
+        assert_eq!(reach("$TMP", &any, Cx::default()), Reach::Unknown);
     }
 }

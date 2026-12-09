@@ -135,3 +135,13 @@ outside (`$(echo ~)`, `$(ls -d ~/*)`), and its text is walked on its own; a
 lone or trailing `$` is unknown too (SPEC-0006 AC161). Test:
 `substitutions_are_targets_only_known_when_they_run` (the review's ten
 command lines).
+
+## Review fix (iteration 374)
+
+`xargs`/`parallel` append the words they read from stdin as `{}`-like
+"any text", which the rails read as a file `find` found (inside), so
+`find ~ | xargs rm -r` and `xargs rm -r <<< ~` were no rail. Behind them a
+stdin word (and any path only known when it runs) is now its own reach,
+`Fed`, a rail for every destructive verb, non-recursive `rm` included; the
+cost is one question on `find . -name '*.o' | xargs rm` (SPEC-0006 AC162).
+Test: `destructive_verbs_fed_by_xargs_are_rails`.

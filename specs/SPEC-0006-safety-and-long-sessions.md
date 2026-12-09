@@ -667,3 +667,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   clean -fd $(echo ..)` and `cd $(echo ~) && rm -r x` are rails. The
   substitution's own commands are judged as well (`echo $(rm -r ~)`); one in
   single quotes or escaped is text.
+- **AC162** (review fix 374, amends AC159) Behind `xargs` or `parallel`
+  (arguments read from stdin, or a replacement string such as `-I{}`), a
+  word read from stdin is a target nothing places, and every destructive verb
+  given one is a rail, even a non-recursive `rm`: `find ~ | xargs rm -r`,
+  `find ~ -type f -print0 | xargs -0 rm`, `printf '%s\0' ~ | xargs -0 rm -r`,
+  `xargs rm -r <<< ~`, and also `find . -name '*.o' | xargs rm` (one
+  question). So is a path only known when it runs there (`xargs sh -c 'rm
+  "$@"' _`). `parallel rm ::: a.o b.o` names its targets and is judged by
+  them.

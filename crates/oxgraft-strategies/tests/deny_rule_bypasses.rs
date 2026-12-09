@@ -309,7 +309,8 @@ fn deny_rules_resist_known_shell_bypasses() {
         "parallel -j4 'convert {} {.}.png' ::: a.jpg",
         "ls *.log | parallel gzip",
         "ls *.log | xargs wc -l",
-        "find . -name '*.o' | xargs rm -f",
+        // `find . -name '*.o' | xargs rm -f` is a rail since review fix 374 (stdin targets).
+        "find . -name '*.o' -delete",
         "ls | xargs -I{} cp {} out/",
         "find . -name '*.log' -exec gzip {} \\;",
         "unshare -r id",
