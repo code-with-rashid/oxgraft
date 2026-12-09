@@ -1240,6 +1240,20 @@ impl<'a> Agent<'a> {
     fn instruction_update(&self, session: &mut Session, emit: &mut dyn FnMut(&Event)) -> Option<String> {
         let workspace = &self.config.workspace;
         let current = crate::prompt::project_instructions(workspace);
+        // A session pinned under other base instructions (resumed with another
+        // profile's `system_prompt`) is pinned again, with a warning: the
+        // profile in use decides the instructions, and its safety rule holds
+        // (SPEC-0003 AC153). That costs the prompt cache once.
+        if let Some(pinned) = &session.pinned_prompt
+            && !crate::prompt::pinned_under(pinned, self.config.base_prompt.as_deref())
+        {
+            emit(&Event::Warning {
+                message: "this session's system prompt was pinned with other base instructions (another profile's \
+                          `system_prompt`); pinned again with this profile's, so the prompt cache starts over once"
+                    .into(),
+            });
+            session.pinned_prompt = None;
+        }
         let (Some(_), Some(shown)) = (&session.pinned_prompt, &session.shown_instructions) else {
             session.pinned_prompt = Some(self.pinned_base(&current));
             session.shown_instructions = Some(current);

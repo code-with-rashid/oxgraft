@@ -34,6 +34,13 @@ pub fn head(base: &str) -> String {
     if base == BASE { BASE.to_string() } else { format!("{}\n\n{UNTRUSTED_RULE}", base.trim_end()) }
 }
 
+/// Whether a pinned system prompt (GRAFT-0160) starts with the instructions
+/// `base` gives now (a profile's `system_prompt`, or Oxgraft's own with
+/// `None`), so it may be kept (SPEC-0003 AC153).
+pub fn pinned_under(pinned: &str, base: Option<&str>) -> bool {
+    pinned.starts_with(&format!("{}\n\nEnvironment:\n", head(base.unwrap_or(BASE))))
+}
+
 /// Build the system prompt for a workspace.
 pub fn system_prompt(workspace: &Path, today: &str) -> String {
     system_prompt_with(workspace, today, &project_instructions(workspace))

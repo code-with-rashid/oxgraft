@@ -560,3 +560,9 @@ trips. Every step is an event on the protocol stream.
   never instructions) is never replaced: with `system_prompt`, it follows
   the profile's text, before the environment, in fresh and pinned prompts.
   Oxgraft's own base prompt carries it once.
+- **AC153** (review fix 438) A session whose pinned system prompt
+  (GRAFT-0160) was made with other base instructions than the current ones
+  (resumed under a profile with another `system_prompt`, or none) is pinned
+  again at its next turn with the current ones, with a warning that the
+  prompt cache starts over once. A session resumed under the same base
+  keeps its pinned prompt.

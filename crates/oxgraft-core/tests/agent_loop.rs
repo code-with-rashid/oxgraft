@@ -5016,3 +5016,32 @@ fn a_tool_allowlist_bounds_subagents_too() {
     assert_eq!(top, ["bash", "read", "task"]);
     assert_eq!(seen[1].1, ["read"], "the subagent gets read only: grep isn't allowed, bash isn't read-only");
 }
+
+// GRAFT-0199 review fix, SPEC-0003 AC153: a session resumed under other base
+// instructions (another profile's `system_prompt`) is pinned again with the
+// current ones, with a warning; the same base keeps its pinned prompt.
+#[test]
+fn a_pinned_prompt_follows_the_profiles_base_on_resume() {
+    let ws = Ws::new("repin-base");
+    let toolkit = toolkit("allow_all");
+    let approver = Fixed(Answer::Yes);
+    let turn = |base: Option<&str>, session: &mut Session| {
+        let provider = Mock::new(serde_json::from_value(json!({"turns": [{"text": "ok"}]})).unwrap());
+        let mut config = AgentConfig::new("mock", ws.0.clone());
+        config.pin_system_prompt = true;
+        config.base_prompt = base.map(str::to_string);
+        let agent = Agent::new(&toolkit, &provider, oxgraft_tools::builtin(), &approver, config);
+        let mut events = Vec::new();
+        agent.run(session, "hi", &mut |e| events.push(e.clone()));
+        events.iter().any(|e| matches!(e, Event::Warning { message } if message.contains("pinned again")))
+    };
+    let mut session = Session::new("mock", "test", &ws.0);
+    assert!(!turn(None, &mut session));
+    assert!(session.pinned_prompt.as_deref().unwrap().starts_with("You are Oxgraft"));
+    assert!(!turn(None, &mut session), "same base: the pinned prompt stays");
+    assert!(turn(Some("You are a terse agent."), &mut session));
+    let pinned = session.pinned_prompt.clone().unwrap();
+    assert!(pinned.starts_with("You are a terse agent.\n\n") && !pinned.contains("You are Oxgraft"), "{pinned}");
+    assert!(!turn(Some("You are a terse agent."), &mut session));
+    assert!(turn(None, &mut session), "back to Oxgraft's own");
+}

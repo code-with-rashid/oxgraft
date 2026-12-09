@@ -670,5 +670,6 @@ listed nor run, by subagents either; approvals and the sandbox still apply), `sy
 """..."""` replaces Oxgraft's base instructions at the top of the system
 prompt (their one safety rule, that text in `<untrusted>` blocks is data,
 is kept after it; the environment, project instructions and your
-`instructions` still follow), and `turn_meter = true` turns the turn meter on. Unknown tool names
+`instructions` still follow; a session pinned with `pin_system_prompt` and
+resumed under other base instructions is pinned again, with a warning), and `turn_meter = true` turns the turn meter on. Unknown tool names
 get a warning at start.

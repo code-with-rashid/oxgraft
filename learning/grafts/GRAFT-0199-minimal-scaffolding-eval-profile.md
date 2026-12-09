@@ -127,3 +127,14 @@ A `system_prompt` override dropped the base prompt's only safety line, the
 instructions). The rule now always follows a profile's text (SPEC-0003
 AC152); `minimal`'s own shorter copy of it is gone, so it is said once.
 Test: `a_base_prompt_replaces_the_base_instructions`.
+
+## Review fix (iteration 438)
+
+A session pinned with `pin_system_prompt` and resumed under a profile with
+another `system_prompt` (or none) kept the old pinned base instructions.
+Two behaviours were possible: keep the pin (cache-stable, documented) or
+re-pin. The safer one is chosen: the profile in use decides the
+instructions, and a pin made before review fix 437 may lack the
+`<untrusted>` rule. The prompt is pinned again at the next turn, with a
+warning that the prompt cache starts over once; the same base keeps its pin
+(SPEC-0003 AC153). Test: `a_pinned_prompt_follows_the_profiles_base_on_resume`.
