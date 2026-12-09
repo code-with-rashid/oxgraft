@@ -134,6 +134,11 @@ impl Hook {
         };
         let capture = matches!(event, HookEvent::UserPrompt | HookEvent::SessionStart);
         let decides = event == HookEvent::PreTool;
+        // Only an interrupt that comes while the hook runs stops it: a
+        // session_end hook that runs after Ctrl-C ended the turn still runs.
+        // Decided before the hook starts, so an interrupt that comes while it
+        // is starting (which can take a while on a busy machine) still counts.
+        let cancel = (!cancel.load(Ordering::SeqCst)).then_some(cancel);
         // Its own process group, stopped at a timeout or interrupt, and after
         // exit only if something it left behind still held its output open
         // (review fix 358, SPEC-0005 AC54); never waiting on the terminal
@@ -162,9 +167,6 @@ impl Hook {
         let mut err_pipe = PipeReader::spawn(tracked.child.stderr.take());
         let mut out_pipe = PipeReader::spawn(tracked.child.stdout.take());
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
-        // Only an interrupt that comes while the hook runs stops it: a
-        // session_end hook that runs after Ctrl-C ended the turn still runs.
-        let cancel = (!cancel.load(Ordering::SeqCst)).then_some(cancel);
         let status = match wait_tracked(&mut tracked, started, timeout, cancel) {
             Ok(s) => s,
             Err(Stopped::TimedOut) => {
