@@ -122,6 +122,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (386) cache watch rehashes the whole history every request
 - [x] Adversarial review of the target rails after 382–386 (is the parse-based approach converging?)
 - [x] Fix the rails review findings (pipe-to-shell, variable-held commands, unknown wrappers, braces, env -C, find -exec chmod, verbs, extglob, cd-depth false positives) (387+)
+- [ ] Triage upstream releases: codex rust-v0.175.0, claude-code v2.1.340, gemini-cli v0.73.0 (watcher 2026-12-09)
 - [x] (381) GRAFT-0192 stop when tool results keep bringing nothing new (deepcode)
 - [x] Triage upstream releases: qwen-code v0.29.7, openhands v1.51.0, vtcode 0.189.0, letta-code v0.34.98 (all reviewed); grafts started:
   - [x] (340) mask overlapping secrets in full (update GRAFT-0145; after OpenHands): `aaaaXXXXbbbb` + `bbbbYYYYcccc` leaves `YYYYcccc` in cleartext
