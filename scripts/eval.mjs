@@ -514,15 +514,53 @@ export function profileToolsFrom(text, where) {
     }
     const m = /^tools\s*=\s*(.*)$/.exec(key);
     if (!m) continue;
-    try {
-      const tools = JSON.parse(m[1]);
-      if (Array.isArray(tools)) return tools;
-    } catch {
-      // reported below
-    }
+    const tools = tomlStringArray(m[1]);
+    if (tools) return tools;
     throw new UsageError(`${where}: write \`tools\` on one line as ["a", "b"]`);
   }
   return null;
+}
+
+/**
+ * A TOML array of strings written on one line (`["a", 'b',] # note`): basic
+ * strings with escapes or literal strings, a trailing comma and a comment
+ * allowed (GRAFT-0199 review fix 449), or null when `text` is anything else.
+ */
+function tomlStringArray(text) {
+  let i = 0;
+  const space = () => {
+    while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
+  };
+  space();
+  if (text[i] !== "[") return null;
+  i++;
+  const out = [];
+  for (;;) {
+    space();
+    if (text[i] === "]") break;
+    const quote = text[i];
+    if (quote !== '"' && quote !== "'") return null;
+    const start = i;
+    i++;
+    while (i < text.length && text[i] !== quote) i += quote === '"' && text[i] === "\\" ? 2 : 1;
+    if (i >= text.length) return null;
+    i++;
+    if (quote === "'") {
+      out.push(text.slice(start + 1, i - 1));
+    } else {
+      try {
+        out.push(JSON.parse(text.slice(start, i)));
+      } catch {
+        return null;
+      }
+    }
+    space();
+    if (text[i] === ",") i++;
+    else if (text[i] !== "]") return null;
+  }
+  i++;
+  space();
+  return i >= text.length || text[i] === "#" ? out : null;
 }
 
 /**

@@ -159,3 +159,11 @@ pinned session a wrong story. The warning now names what changed:
 Oxgraft's base (an upgrade), or a profile's `system_prompt` in either
 direction, told apart by the one-line `<untrusted>` rule that follows a
 profile's text (SPEC-0003 AC155). Test: `a_repin_warning_names_what_changed`.
+
+## Review fix (iteration 449)
+
+439 read a profile's `tools` line as JSON, so valid TOML such as
+`tools = ["bash"] # comment` or `tools = ['bash']` was a usage error. The
+runner now reads a one-line TOML array of basic or literal strings, with a
+trailing comma or comment (SPEC-0003 AC156). Test: `scripts/eval.test.mjs`
+("tools in valid one-line TOML is read").

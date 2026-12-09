@@ -34,3 +34,15 @@ test("a profile's own mock script wins over mock.json", () => {
   // The default profiles keep the script that also reads with `read`.
   assert.match(readFileSync(task.mock, "utf8"), /"name": "read"/);
 });
+
+// Review fix 449, SPEC-0003 AC156: any one-line TOML array of strings.
+test("tools in valid one-line TOML is read", () => {
+  assert.deepEqual(profileToolsFrom('tools = ["bash"] # comment\n', "p"), ["bash"]);
+  assert.deepEqual(profileToolsFrom("tools = ['bash', 'bash_output']\n", "p"), ["bash", "bash_output"]);
+  assert.deepEqual(profileToolsFrom("tools = [ \"read\", 'grep', ]\n", "p"), ["read", "grep"]);
+  assert.deepEqual(profileToolsFrom("tools = [\"a\\\"b\", 'c\\d']\n", "p"), ['a"b', "c\\d"]);
+  assert.deepEqual(profileToolsFrom("tools = []\n", "p"), []);
+  for (const bad of ['tools = ["bash" "read"]', "tools = [bash]", 'tools = ["bash"] extra', 'tools = "bash"']) {
+    assert.throws(() => profileToolsFrom(`${bad}\n`, "p.toml"), /p\.toml: write `tools` on one line/, bad);
+  }
+});

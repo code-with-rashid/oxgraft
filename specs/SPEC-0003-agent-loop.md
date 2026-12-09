@@ -577,3 +577,8 @@ trips. Every step is an event on the protocol stream.
   since the pin (an upgrade), or a profile's `system_prompt` (told apart by
   the one-line `<untrusted>` rule that follows a profile's text), so an
   upgrade of Oxgraft's base instructions isn't blamed on another profile.
+- **AC156** (review fix 449, amends AC154) The eval runner reads a
+  profile's one-line `tools` as TOML: basic or literal strings
+  (`['bash']`), a trailing comma and a trailing comment
+  (`tools = ["bash"] # comment`) are valid; anything else on the line is a
+  usage error.
