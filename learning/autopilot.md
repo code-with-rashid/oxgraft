@@ -184,7 +184,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Review of context strategies (report review-context: 4 correctness — `trace_compaction` duplicates a large task so compaction grows the history and the run fails; an overflow from the newest tool results can't be recovered; Ctrl-C during overflow compaction ends Failed; `/compact` in chat restates the first run's task —, 4 minor)
 - [x] Fix review-context findings (670–677)
 - [x] Review of sandbox, network controls and web tools (report review-sandbox: 3 serious — bwrap as root keeps all capabilities (remount `/` rw, write anywhere), no `--new-session` (TIOCSTI types into the user's terminal), `core.hooksPath` dirs and nested `.git/config` writable —, 2 correctness — `web_fetch` follows cross-host redirects unapproved, workspace = `$HOME` leaves `~/.ssh` writable —, 2 minor; macOS Seatbelt Mach services unconfirmed)
-- [ ] Fix review-sandbox 1, 2, 3, 5, 6 (sandbox; 680–686, SPEC-0006 AC330–339)
+- [x] Fix review-sandbox 1, 2, 3, 5, 6 (sandbox; 680–686)
 - [x] Fix review-sandbox 4, 7 (web_fetch; 690–691)
 - [x] Flaky once under load: `sandbox_expansion::unsafe_expansions_are_refused_without_asking` (the `touch /etc/x` case, line 364) failed in one full run while a sandbox reviewer ran bwrap experiments; passed 4 runs after. Reproduce under load and find the cause — cause: the sandbox reviewer's root-escape probe wrote `/etc/x` on the host during that run (review-sandbox 1); not a test bug
 - [x] Fix review-tools 2, 3, 4, 6, 7 (645–649)
@@ -517,3 +517,4 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - 2026-12-10 06:10: review-cli 3–6, 8 fixed (660–664): "always" refused at risky prompts, untrusted config only tightens (every key classified), more terminal escaping, bad env numbers are errors, invalid UTF-8 on chat stdin no longer ends the chat.
 - 2026-12-10 06:40: review-sandbox 4, 7 fixed (690–691): web_fetch follows only same-origin redirects (a cross-origin target is named, needing its own approved call; http→https counts as cross-origin) and judges IPv4 embedded in IPv6 as IPv4.
 - 2026-12-10 07:10: review-context fixes (670–677): compaction never grows the history with a duplicated task, overflow from the newest tool results recovers, Ctrl-C during compaction is an interruption, `/compact` uses the latest task, carried traces bounded. Sandbox escape fixes still running.
+- 2026-12-10 07:40: review-sandbox 1–3, 5, 6 fixed (680–686): bwrap `--cap-drop ALL` and `--new-session`, hooksPath dirs and nested `.git` read-only, socket-family allowlist, `$HOME` workspace refused; macOS Seatbelt gaps recorded in ADR 0020.
