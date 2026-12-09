@@ -86,6 +86,10 @@ checkpoint repo and clear stale git `*.lock` files (a timeout kill used to
 leave `index.lock` and break checkpoints for every later run); a failed
 checkpoint is retried, and checkpoints switch off only after 3 in a row. An
 oxgraft older than this, or a hand-run git in that repo, doesn't take the lock.
+Tools (645–649): git config from the environment no longer breaks git in
+`bash` (the set is kept whole, or hidden whole if an entry may hold a
+credential); every bash command runs in its own process group and is killed
+whole; `apply_patch` refuses an insertion whose anchor names several lines.
 Maintainer question (review-tools): workspace skills can shadow the user's own
 skills by name with no trust check (subagents have one). Not changed; decide
 whether untrusted workspaces may override user skills.
