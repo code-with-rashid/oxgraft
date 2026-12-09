@@ -638,19 +638,23 @@ fn bound_reference(v: &str, bound: &HashSet<String>) -> bool {
 /// Whether the word `w` only expands a variable the line never sets
 /// (`$EDITOR`, `"${PAGER}"`): its value comes from the environment, so it
 /// can't be text on the line that names a destructive verb (review fix 409).
-/// Not `$_`, which the shell sets to the previous command's last word
-/// (review fix 520).
+/// Not `$_`: bash sets it to the previous command's last word (review fix
+/// 520), dash leaves the value it inherited (review fix M1, iteration 531);
+/// either way it isn't a variable the user chose.
 fn from_environment(w: &Word, vars: &Vars) -> bool {
     let v = w.0.as_str();
     let name = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')).or_else(|| v.strip_prefix('$'));
     !v.contains(SUBST_MARK) && name.is_some_and(|n| is_name(n) && n != "_" && !vars.set.contains(n))
 }
 
-/// Whether the word `w` is a word of an earlier command: `$_` (the last
-/// argument of the previous one; `${_}`, `"$_"`, `$_/x`) or a bash history
-/// expansion (`!$`, `!!`, `!*`, `!-2`, `!:1`, `!ls`, `^a^b`). As a command
-/// word it may be any program an earlier command listed or globbed (review
-/// fix 520: `ls /bin/k*; $_ -9 -1`).
+/// Whether the word `w` is a word of an earlier command: `$_` (in bash the
+/// last argument of the previous one, in dash an inherited value; `${_}`,
+/// `"$_"`, `$_/x`) or a bash history expansion (`!$`, `!!`, `!*`, `!-2`,
+/// `!:1`, `!ls`, `^a^b`). As a command word it may be any program an
+/// earlier command listed or globbed (review fix 520: `ls /bin/k*; $_ -9
+/// -1`). A non-interactive shell (`bash -c`, `sh -c`) doesn't expand
+/// history, so those rails only ask more: cheap insurance against a shell
+/// that does (review fix M1, iteration 531).
 fn recalls_earlier_words(w: &Word) -> bool {
     let v = w.0.as_str();
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -6772,5 +6776,20 @@ mod tests {
             "gh alias set igrep --shell 'gh issue list --label=\"$1\" | grep \"$2\"'",
             "git config alias.st status",
         ]);
+    }
+
+    // Review fix M1 (iteration 531), SPEC-0006 AC273: `$_` is never text
+    // the line gives (bash: the last word; dash: an inherited value) and
+    // history expansions are off in a non-interactive shell, so the rails on
+    // them only ask more, whichever shell runs the line.
+    #[test]
+    fn earlier_word_rails_hold_in_any_shell() {
+        assert_rails(&[
+            "sh -c '$_ -9 -1'",
+            "dash -c 'ls; \"$_\" -9 -1'",
+            "bash -c 'ls /bin/k*; !$ -9 -1'",
+            "env -i _=/bin/kill sh -c '$_ -9 -1'",
+        ]);
+        assert_not_rails(&["sh -c 'mkdir -p build && cd $_'", "echo hi; !ls"]);
     }
 }

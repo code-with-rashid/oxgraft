@@ -345,3 +345,13 @@ command was misread (the two `xargs` lines were allowed at the tip). `--replace[
 like `-I R`/`-i`, an unknown `xargs` option is a rail, and wrapper options
 are read without their redirections (SPEC-0006 AC270). Test:
 `xargs_long_replace_forms_and_redirections_among_options_are_read`.
+
+Review fix (iteration 531, review 522 M1): the 520 note and AC261 said
+`$_` is "never an environment value". That holds for bash only: under
+dash (the default `sh`) `$_` is whatever `_` held in the inherited
+environment (`dash -c 'echo x /bin/true; echo $_'` prints the shell's own
+path), and `bash -c` doesn't expand history even with `set -H`. The rules
+stay (they only add prompts; the history ones are cheap insurance), the
+wording is corrected in AC261 and the code, and AC273 states it. Test:
+`earlier_word_rails_hold_in_any_shell`. (The iterations log row of 520
+still carries the old wording.)

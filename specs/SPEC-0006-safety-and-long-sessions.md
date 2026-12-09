@@ -1394,9 +1394,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   rustfmt`, `xargs -n1 echo`) and a program from a workspace list (`cat
   progs | xargs -I{} {} --version`) stay allowed.
 - **AC261** (GRAFT-0042, GRAFT-0195, review fix, iteration 520) `$_`
-  (`"$_"`, `${_}`; the previous command's last word, so never read as an
-  environment value) and bash history expansions (`!$`, `!!`, `!*`, `!-1`,
-  `!:1`, `^a^b`; not `!` negating a pipeline) used as a command word, behind
+  (`"$_"`, `${_}`; in bash the previous command's last word, in dash only
+  the value `_` had in the environment it inherited (review fix M1,
+  iteration 531), so never one the line's text gives) and bash history
+  expansions (`!$`, `!!`, `!*`, `!-1`, `!:1`, `^a^b`; not `!` negating a
+  pipeline; off in a non-interactive shell, so a rail on them only asks
+  more) used as a command word, behind
   a wrapper or where a runner expects its program, are a rail on a line
   that names a path that may lie outside the workspace, a destructive verb
   or a signaller (`ls /bin/k*; $_ -9 -1`, `echo /bin/k*; uv run !$ -9 -1`).
@@ -1513,3 +1516,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   from stdin (AC265). Single-quoted or escaped parameters
   (`'!f() { git log $1; }; f'`, `"!f() { git log \$1; }; f"`) are the
   alias's own and stay judged as AC264 says.
+- **AC273** (GRAFT-0195, review fix M1, iteration 531) AC261's and
+  AC269's rails don't depend on which shell runs the line: `$_` is the
+  previous command's last word in bash and the value `_` had in the
+  inherited environment in dash (`env -i _=/bin/kill sh -c '$_ -9 -1'`),
+  never text the line gives, and history expansions are off in a
+  non-interactive shell, so their rails only add prompts (kept as cheap
+  insurance against a shell that expands them).
