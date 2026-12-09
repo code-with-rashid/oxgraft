@@ -37,3 +37,11 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+Review fix (iterations 563-564, review-core2 #3 and #9): SSE replies were
+split on `\n\n` only, so a CRLF stream with a notification before the result
+lost the result; events are now parsed line by line after normalising line
+endings (SPEC-0005 AC72). HTTP replies over 10 MB failed with ureq's
+`into_string` error; they are now read up to a stated 64 MiB limit
+(SPEC-0005 AC73). Tests: `http_sse_with_crlf_and_a_notification`,
+`http_large_replies_are_read_up_to_a_stated_limit`.

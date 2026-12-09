@@ -18,6 +18,37 @@ use serde_json::{Value, json};
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// The largest MCP reply read over HTTP. Stdio replies are read whole and
+/// oversized tool results spill to `.oxgraft/outputs/` (GRAFT-0152); HTTP gets
+/// the same treatment up to this generous, stated cap (SPEC-0005 AC73).
+const MAX_HTTP_REPLY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The `data` of each event in a server-sent-event body (SPEC-0005 AC72). Lines
+/// may end in CRLF, LF or CR; an empty line ends an event; several `data:` lines
+/// are joined with `\n`; events without data are skipped. A last event with no
+/// blank line after it still counts.
+fn sse_data_events(body: &str) -> impl Iterator<Item = String> {
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut events = Vec::new();
+    let mut data: Option<String> = None;
+    for line in body.split('\n') {
+        if line.is_empty() {
+            events.extend(data.take());
+        } else if let Some(d) = line.strip_prefix("data:") {
+            let d = d.strip_prefix(' ').unwrap_or(d);
+            match &mut data {
+                Some(buf) => {
+                    buf.push('\n');
+                    buf.push_str(d);
+                }
+                None => data = Some(d.to_string()),
+            }
+        }
+    }
+    events.extend(data);
+    events.into_iter()
+}
+
 /// Why a stdio call fails once the server's output has ended.
 const STOPPED: &str = "MCP server stopped answering (it exited or closed its output)";
 
@@ -324,17 +355,23 @@ impl Client {
             return Ok(None); // a notification: 202 Accepted, no body
         }
         let is_sse = resp.content_type().starts_with("text/event-stream");
-        let body = resp.into_string().map_err(|e| format!("MCP server `{}`: {e}", self.name))?;
+        // Read up to an explicit limit, not `into_string`'s silent 10 MB cap
+        // (review fix, SPEC-0005 AC73); a bigger reply is refused plainly.
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(resp.into_reader(), MAX_HTTP_REPLY_BYTES + 1), &mut raw)
+            .map_err(|e| format!("MCP server `{}`: reading the reply: {e}", self.name))?;
+        if raw.len() as u64 > MAX_HTTP_REPLY_BYTES {
+            return Err(format!(
+                "MCP server `{}`: the reply is over the {} MiB limit for MCP replies over HTTP",
+                self.name,
+                MAX_HTTP_REPLY_BYTES / (1024 * 1024)
+            )
+            .into());
+        }
+        let body =
+            String::from_utf8(raw).map_err(|e| format!("MCP server `{}`: reply is not UTF-8: {e}", self.name))?;
         let candidates: Vec<Value> = if is_sse {
-            body.split("\n\n")
-                .filter_map(|event| {
-                    let data: Vec<&str> = event
-                        .lines()
-                        .filter_map(|l| l.strip_prefix("data:").map(|d| d.strip_prefix(' ').unwrap_or(d)))
-                        .collect();
-                    serde_json::from_str(&data.join("\n")).ok()
-                })
-                .collect()
+            sse_data_events(&body).filter_map(|data| serde_json::from_str(&data).ok()).collect()
         } else {
             vec![serde_json::from_str(&body).map_err(|e| format!("MCP server `{}`: bad JSON: {e}", self.name))?]
         };
@@ -896,5 +933,102 @@ for line in sys.stdin.buffer:
         assert!(first.as_ref().is_err_and(|e| e.contains("stopped answering")), "{first:?}");
         assert!(second.as_ref().is_err_and(|e| e.contains("stopped answering")), "{second:?}");
         assert!(took < Duration::from_secs(10), "calls waited {took:?}");
+    }
+
+    /// A tiny Streamable HTTP MCP server: answers `initialize` with JSON,
+    /// notifications with 202, and other requests with `call_reply(msg)`
+    /// (content type, body).
+    fn http_server(call_reply: fn(&Value) -> (&'static str, String)) -> String {
+        use std::io::{Read, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let t = h.trim_end().to_ascii_lowercase();
+                    if t.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = t.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                let (ct, out, status) = match (msg.get("id"), msg["method"].as_str()) {
+                    (None, _) => ("application/json", String::new(), "202 Accepted"),
+                    (Some(id), Some("initialize")) => (
+                        "application/json",
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}})
+                            .to_string(),
+                        "200 OK",
+                    ),
+                    (Some(_), _) => {
+                        let (ct, b) = call_reply(&msg);
+                        (ct, b, "200 OK")
+                    }
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+            }
+        });
+        format!("http://{addr}/mcp")
+    }
+
+    // SPEC-0005 AC72: SSE replies with CRLF or CR line endings and several
+    // events are split into events correctly.
+    #[test]
+    fn http_sse_with_crlf_and_a_notification() {
+        let url = http_server(|msg| {
+            let note = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}});
+            let res =
+                json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": "ok"}]}});
+            (
+                "text/event-stream",
+                format!("event: message\r\ndata: {note}\r\n\r\nevent: message\r\ndata: {res}\r\n\r\n"),
+            )
+        });
+        let client = Client::connect_http("rv", &url, &Default::default()).unwrap();
+        let r = client.request("tools/call", json!({"name": "t"}), Duration::from_secs(5));
+        assert_eq!(r.unwrap()["content"][0]["text"], "ok");
+        let url = http_server(|msg| {
+            let note = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}});
+            let res = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"n": 2}});
+            ("text/event-stream", format!(": comment\rdata: {note}\r\rdata: {res}\r"))
+        });
+        let client = Client::connect_http("rv", &url, &Default::default()).unwrap();
+        let r = client.request("tools/call", json!({"name": "t"}), Duration::from_secs(5));
+        assert_eq!(r.unwrap()["n"], 2);
+        assert_eq!(sse_data_events("data: a\n\ndata: b\ndata: c\n").collect::<Vec<_>>(), ["a", "b\nc"]);
+    }
+
+    // SPEC-0005 AC73: an HTTP reply over 10 MB (ureq's `into_string` cap) is read
+    // like a stdio one, up to an explicit limit that is reported plainly.
+    #[test]
+    fn http_large_replies_are_read_up_to_a_stated_limit() {
+        let url = http_server(|msg| {
+            let big = "x".repeat(11 * 1024 * 1024);
+            let res =
+                json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": big}]}});
+            ("application/json", res.to_string())
+        });
+        let client = Client::connect_http("rv", &url, &Default::default()).unwrap();
+        let r = client.request("tools/call", json!({"name": "t"}), Duration::from_secs(20));
+        assert_eq!(r.map(|v| v["content"][0]["text"].as_str().map(str::len)), Ok(Some(11 * 1024 * 1024)));
+        let url = http_server(|_| ("application/json", "x".repeat(MAX_HTTP_REPLY_BYTES as usize + 1)));
+        let client = Client::connect_http("rv", &url, &Default::default()).unwrap();
+        let r = client.request("tools/call", json!({"name": "t"}), Duration::from_secs(20));
+        assert!(r.as_ref().is_err_and(|e| e.contains("over the") && e.contains("MiB limit")), "{r:?}");
     }
 }

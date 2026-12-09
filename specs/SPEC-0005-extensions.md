@@ -269,3 +269,13 @@ scripts) without letting a cloned repository run code unasked.
   reading. Only end of output or a read error stops the reader; once it has
   stopped, calls still waiting and every later call fail at once ("MCP server
   stopped answering"), never after the call timeout.
+- **AC72** (review fix, iteration 563, amends AC9) A server-sent-event reply
+  from a Streamable HTTP server is split into events after normalising CRLF
+  and CR line endings to LF: an empty line ends an event, several `data:`
+  lines of one event are joined with `\n`, events without data are skipped,
+  so a progress notification before the response no longer hides it.
+- **AC73** (review fix, iteration 564, amends AC9) A Streamable HTTP reply is
+  read up to an explicit 64 MiB limit (not ureq's silent 10 MB cap for
+  `into_string`), so large results reach the model as over stdio (spilled to
+  `.oxgraft/outputs/` when oversized); a reply over the limit fails with an
+  error that names the limit.
