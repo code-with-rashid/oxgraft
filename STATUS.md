@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–860 and 866–872 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–872 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -66,6 +66,11 @@ delete it here and record the decision in the iteration log.
    and `. ~/.nvm/nvm.sh && npm test`. Exempt sourced files outside every
    writable root, or accept the cost? Also cover `pytest --junitxml`,
    `terraform -out` as declared outputs? (861–865)
+0. **Inherited `BASH_ENV` (861–865).** Now only `bash -c` (non-posix bash)
+   and interactive shells for `ENV` are refused when Oxgraft's own
+   environment sets them; `sh -c` passes. Allow `bash -c` too when the file
+   is outside every writable root (needs a new `HookFiles` field)? Pin an
+   inherited `BASH_ENV` that points into the workspace at scan start?
 1. **Run hooks from the hashed bytes, and/or sandbox the hooks themselves?**
    Today hook scripts are pinned by SHA-256 at start and stamped before and
    after each run, so a swap during the run is detected and fails the hook, but
