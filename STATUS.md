@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–814 and 822–824 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -244,6 +244,23 @@ strict mode refuse hook-running git subcommands when they point inside a root?
 (2) allow monorepo selector options (`--filter`, `-F`, `-w`, `--workspace`,
 `-p`) as data? (3) should the MCP parameter-name filter apply only to
 Anthropic/Bedrock? (4) are `pytest`/`go test` exemptions acceptable?
+Review-regress8 fixes 810–814 (git): `xargs git` with no literal subcommand,
+abbreviated long options (`--upload=`, `--templ=`) and short clusters
+(`-qnu./p`) refused; `git config K V --get` is a write; legacy reads (`git
+config user.email`), `fetch -u` and output-only `-c` keys allowed; strict mode
+refuses git when PATH holds an agent-writable directory (gpg, ssh, credential
+helpers). AC155 now states that protected config can name workspace files
+(husky `.husky/_` stubs, filters). Questions: refuse every strict git hook when
+PATH has a writable dir (e.g. direnv `PATH_add bin`), or pin a fixed program
+list? check inherited `GIT_EDITOR`/`EDITOR`/`GIT_SSH_COMMAND` with relative
+paths? are file-writing options like `git diff --output=` in scope?
+Review-regress8 fixes 822–824: an OpenAI refusal wins over `length`, and tool
+calls in a refused reply get error results so history stays valid; the MCP
+watcher stops an exited server's group before reaping it (no pid reuse race);
+agent front matter reads prose continuation lines (bullets, quotes, `...`) but
+still refuses anything that could change `tools`. Questions: any prose line
+mentioning "tool" still gives no tools; acceptable? should refused tool calls
+emit `tool_call`/`tool_result` events?
 Upstream triage (776–778, watcher 23:24): OpenAI structured refusals end the
 turn as a refusal (opencode v2.5.1); stdio MCP servers run in their own process
 group and are stopped with their helpers; MCP tools whose parameter names model
