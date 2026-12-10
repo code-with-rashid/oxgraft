@@ -719,3 +719,30 @@ provider-neutral conversation model and a small `Provider` trait.
   masked as `<secret-hidden>` in the error message, as in tool output
   (AC150), also when the error text was cut to its length limit in the
   middle of a token (at least 8 of its characters shown are masked).
+- **AC155** (iteration 890; GRAFT-0214) Masking a helper's values (AC154)
+  also finds them encoded or changed. The text is searched as given,
+  JSON-unescaped (`\/`, `\uXXXX`) and percent-decoded (`%2F`), ignoring
+  ASCII case, and the original span is masked. Each word of 8 or more
+  characters of a value (every word of a spaced value such as
+  `k1=…; k2=…`, not only the last) and the standard and URL-safe base64 of
+  each value and word (also inside a longer encoded string, such as
+  `user:token` in a `Basic` credential) count as tokens: any 8 characters of
+  a token in a row (a prefix, a suffix, a middle) are masked as far as the
+  text keeps matching it, and then to the end of the run of token
+  characters (letters, digits, `-._~+/=`). A spaced value is also masked
+  whole. Fewer than 8 characters of a value, and ordinary text, are left
+  alone. Tool-output masking (GRAFT-0145), which matches exactly, is given
+  each value, its words, their base64, JSON-escaped and percent-encoded
+  forms.
+- **AC156** (iteration 891; GRAFT-0214) A helper that exits non-zero has
+  its process group killed, as on a timeout (AC153), and one that prints
+  more than the output limit (AC146) is killed with its group at once
+  instead of at its timeout. A process left behind by a helper that exited
+  0 is still neither killed nor waited for (AC152), and costs no thread:
+  on Unix the helper's standard output is a socket read with a timeout by
+  the calling thread (Windows keeps a reader thread that ends when the pipe
+  closes), so running such a helper for every request (TTL 0) does not grow
+  the thread count. After a helper exits 0, its output is taken at end of
+  file, as soon as it ends in a newline with nothing more waiting (Unix), or
+  after the 250 ms grace, so a loaded machine can't cut what it printed
+  before exiting.

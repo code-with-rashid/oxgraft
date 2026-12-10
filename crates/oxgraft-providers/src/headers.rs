@@ -1,6 +1,6 @@
 //! Extra request headers from a user-configured helper command
 //! (GRAFT-0214, after Claude Code's `customHeadersHelper`; clean room from
-//! its changelog). SPEC-0001 AC144–AC154.
+//! its changelog). SPEC-0001 AC144–AC156.
 //!
 //! The helper prints `Name: value` lines (a gateway's short-lived token, for
 //! example). Its headers are cached for a time to live, fetched again once
@@ -10,10 +10,12 @@
 //! hangs past its timeout, prints nothing or a malformed line) fails the
 //! request with an error that never quotes its output: a request is never
 //! sent without the headers. Values are kept for masking tool output
-//! (GRAFT-0145) and never appear in errors (a server's error text that
-//! echoes one is masked), events or `Debug` output. The helper runs in its
-//! own process group, killed whole on timeout; a process it leaves running
-//! after exiting 0 is not waited for.
+//! (GRAFT-0145, with their words and encoded forms) and never appear in
+//! errors (a server's error text that echoes one, even encoded, cut short or
+//! case-changed, is masked), events or `Debug` output. The helper runs in its
+//! own process group, killed whole on timeout or failure; a process it leaves
+//! running after exiting 0 is neither waited for nor killed, and costs no
+//! thread here (Unix).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -255,7 +257,6 @@ impl HeadersCommand {
         cmd.args(&self.argv[1..])
             .current_dir(cwd)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
             // Its messages may hold secrets too: they are neither shown nor kept.
             .stderr(Stdio::null());
         // Its own process group, so a timeout stops what it started too (AC153).
@@ -270,12 +271,102 @@ impl HeadersCommand {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
             cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| auth_error(provider, format!("`[provider] headers_command` `{name}` could not start: {e}")))?;
-        // The reader passes output on as it arrives, so it can be taken once
-        // the helper exits even while a process it left behind holds the pipe.
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let could_not_start = |e: std::io::Error| {
+            auth_error(provider, format!("`[provider] headers_command` `{name}` could not start: {e}"))
+        };
+        let (mut child, mut out) = Output::spawn(cmd).map_err(could_not_start)?;
+        let malformed = |why: String| {
+            auth_error(provider, format!("`[provider] headers_command` `{name}` {why}; the request was not sent"))
+        };
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            if out.full() {
+                kill_group(&mut child);
+                return Err(malformed(parse(&out.buf).err().unwrap_or_default()));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    kill_group(&mut child);
+                    return Err(auth_error(
+                        provider,
+                        format!(
+                            "`[provider] headers_command` `{name}` did not finish in {} s; the request was not sent \
+                             (run it yourself to check: it may be waiting for a login)",
+                            self.timeout.as_secs_f64()
+                        ),
+                    ));
+                }
+                Ok(None) => {
+                    out.pull(POLL);
+                }
+                Err(e) => {
+                    kill_group(&mut child);
+                    return Err(auth_error(provider, format!("`[provider] headers_command` `{name}` failed: {e}")));
+                }
+            }
+        };
+        if !status.success() {
+            // Whatever it started goes with it (AC156). It is reaped, but a
+            // process left in its group keeps the group id from being reused.
+            kill_group(&mut child);
+            return Err(auth_error(
+                provider,
+                format!(
+                    "`[provider] headers_command` `{name}` failed ({status}); the request was not sent (its output \
+                     is not shown: run it yourself to see why)"
+                ),
+            ));
+        }
+        // The helper has exited, so what it wrote is waiting to be read. A
+        // process it left running may hold the output open: the output is
+        // taken at end of file, once it ends in a newline and nothing more is
+        // waiting, or after a short grace, whichever comes first (AC152, AC156).
+        let grace = Instant::now() + OUTPUT_GRACE;
+        while !out.eof && !out.full() {
+            if !out.pull(POLL) && ((out.direct() && out.buf.ends_with(b"\n")) || Instant::now() >= grace) {
+                break;
+            }
+        }
+        parse(&out.buf).map_err(malformed)
+    }
+}
+
+/// How long output is still read after the helper exited 0, for what is left
+/// while a process it started keeps the output open.
+const OUTPUT_GRACE: Duration = Duration::from_millis(250);
+/// How long one wait for output (or for the helper to exit) lasts.
+const POLL: Duration = Duration::from_millis(10);
+
+/// The helper's output as it arrives (SPEC-0001 AC152, AC156). On Unix its
+/// standard output is one end of a socket pair that this thread reads with a
+/// timeout, so a process the helper leaves holding it open costs no thread
+/// here. On Windows a reader thread passes the pipe's output on; it ends when
+/// the pipe is closed.
+struct Output {
+    #[cfg(unix)]
+    socket: std::os::unix::net::UnixStream,
+    #[cfg(windows)]
+    chunks: std::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    eof: bool,
+}
+
+impl Output {
+    #[cfg(unix)]
+    fn spawn(mut cmd: Command) -> std::io::Result<(std::process::Child, Self)> {
+        let (socket, theirs) = std::os::unix::net::UnixStream::pair()?;
+        cmd.stdout(Stdio::from(std::os::fd::OwnedFd::from(theirs)));
+        let child = cmd.spawn()?;
+        // `cmd` holds the helper's end: drop it, or end of file never comes.
+        drop(cmd);
+        Ok((child, Self { socket, buf: Vec::new(), eof: false }))
+    }
+
+    #[cfg(windows)]
+    fn spawn(mut cmd: Command) -> std::io::Result<(std::process::Child, Self)> {
+        let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+        let (tx, chunks) = std::sync::mpsc::channel::<Vec<u8>>();
         let stdout = child.stdout.take();
         std::thread::spawn(move || {
             let Some(mut pipe) = stdout else { return };
@@ -293,59 +384,59 @@ impl HeadersCommand {
                 }
             }
         });
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
-                    kill_group(&mut child);
-                    return Err(auth_error(
-                        provider,
-                        format!(
-                            "`[provider] headers_command` `{name}` did not finish in {} s; the request was not sent \
-                             (run it yourself to check: it may be waiting for a login)",
-                            self.timeout.as_secs_f64()
-                        ),
-                    ));
+        Ok((child, Self { chunks, buf: Vec::new(), eof: false }))
+    }
+
+    /// Whether a read sees all the exited helper wrote without waiting
+    /// (Unix); a reader thread may still be passing it on (Windows).
+    fn direct(&self) -> bool {
+        cfg!(unix)
+    }
+
+    /// More than the output limit arrived: no need to read on.
+    fn full(&self) -> bool {
+        self.buf.len() > MAX_OUTPUT
+    }
+
+    /// Wait at most `wait` for more output; whether any arrived.
+    fn pull(&mut self, wait: Duration) -> bool {
+        if self.eof || self.full() {
+            std::thread::sleep(wait);
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::io::{ErrorKind as Io, Read};
+            let mut chunk = [0u8; 8192];
+            if self.socket.set_read_timeout(Some(wait.max(Duration::from_millis(1)))).is_err() {
+                self.eof = true;
+                return false;
+            }
+            match self.socket.read(&mut chunk) {
+                Ok(0) => self.eof = true,
+                Ok(n) => {
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    return true;
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(e) => {
-                    kill_group(&mut child);
-                    return Err(auth_error(provider, format!("`[provider] headers_command` `{name}` failed: {e}")));
+                Err(e) if matches!(e.kind(), Io::WouldBlock | Io::TimedOut | Io::Interrupted) => {}
+                Err(_) => self.eof = true,
+            }
+            false
+        }
+        #[cfg(windows)]
+        {
+            use std::sync::mpsc::RecvTimeoutError;
+            match self.chunks.recv_timeout(wait) {
+                Ok(chunk) => {
+                    self.buf.extend_from_slice(&chunk);
+                    true
+                }
+                Err(RecvTimeoutError::Timeout) => false,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.eof = true;
+                    false
                 }
             }
-        };
-        if !status.success() {
-            return Err(auth_error(
-                provider,
-                format!(
-                    "`[provider] headers_command` `{name}` failed ({status}); the request was not sent (its output \
-                     is not shown: run it yourself to see why)"
-                ),
-            ));
-        }
-        // The helper has exited, so what it wrote is in the pipe. A process it
-        // left running may hold the pipe open: the output is taken at end of
-        // file or after a short grace, whichever comes first (AC152).
-        let out = collect_until(&rx, Instant::now() + OUTPUT_GRACE);
-        parse(&out).map_err(|why| {
-            auth_error(provider, format!("`[provider] headers_command` `{name}` {why}; the request was not sent"))
-        })
-    }
-}
-
-/// How long output is still read after the helper exited 0, for what is left
-/// in the pipe while a process it started keeps the pipe open.
-const OUTPUT_GRACE: Duration = Duration::from_millis(250);
-
-/// The chunks received until the sender is gone or `deadline` passes.
-fn collect_until(rx: &std::sync::mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(left) {
-            Ok(chunk) => out.extend_from_slice(&chunk),
-            Err(_) => return out,
         }
     }
 }
@@ -451,49 +542,253 @@ const PLACEHOLDER: &str = "<secret-hidden>";
 /// ordinary text.
 const MIN_MASKED_LEN: usize = 8;
 
-/// `text` with every value a helper printed (see [`fetched_values`]) replaced
-/// by [`PLACEHOLDER`]. Overlapping or touching occurrences are masked as one.
-/// A value without spaces (a token) is also masked where only its first
-/// [`MIN_MASKED_LEN`] or more characters appear: error text is cut to a
-/// length (`http::cut_message`), which can cut a token short.
+/// Every form a fetched value may be printed in, for exact-match masking of
+/// tool output (GRAFT-0145, SPEC-0001 AC155): each value and each of its
+/// words (a `k1=…; k2=…` value), their standard and URL-safe base64
+/// encodings (also as part of a longer encoded string, such as `user:token`
+/// inside a `Basic` credential), JSON-escaped (`\/`) and percent-encoded.
+/// Core drops forms shorter than its length floor.
+pub fn secret_forms() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in fetched_values() {
+        let mut plain: Vec<String> = vec![v.clone()];
+        plain.extend(words(&v).map(str::to_string));
+        let mut forms = plain.clone();
+        for p in &plain {
+            forms.extend(base64_forms(p.as_bytes()));
+            forms.push(p.replace('/', "\\/"));
+            forms.push(percent_encoded(p, false));
+            forms.push(percent_encoded(p, true));
+        }
+        for f in forms {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// The words of `value` long enough to be masked on their own.
+fn words(value: &str) -> impl Iterator<Item = &str> {
+    value.split_whitespace().filter(|w| w.len() >= MIN_MASKED_LEN)
+}
+
+/// `s` percent-encoded: every byte but an unreserved one as `%XX`.
+fn percent_encoded(s: &str, lower: bool) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                (b as char).to_string()
+            } else if lower {
+                format!("%{b:02x}")
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// Unpadded base64 of `bytes`, standard or URL-safe alphabet.
+fn base64(bytes: &[u8], url: bool) -> String {
+    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(c.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(c.get(2).copied().unwrap_or(0));
+        for k in 0..=c.len() {
+            let ch = STD[(n >> (18 - 6 * k)) as usize & 63];
+            out.push(match (url, ch) {
+                (true, b'+') => '-',
+                (true, b'/') => '_',
+                _ => ch as char,
+            });
+        }
+    }
+    out
+}
+
+/// The base64 text `bytes` show up as, in both alphabets and at the three
+/// offsets they can start at inside a longer encoded string (characters that
+/// depend on the neighbouring bytes dropped).
+fn base64_forms(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    for url in [false, true] {
+        out.push(base64(bytes, url));
+        for (pad, skip) in [(1usize, 2usize), (2, 3)] {
+            let mut shifted = vec![0u8; pad];
+            shifted.extend_from_slice(bytes);
+            let enc = base64(&shifted, url);
+            let keep = if shifted.len() % 3 == 0 { enc.len() } else { enc.len() - 1 };
+            if keep > skip + MIN_MASKED_LEN {
+                out.push(enc[skip..keep].to_string());
+            }
+        }
+    }
+    out
+}
+
+/// One view of a text: each byte with the span of the original text it was
+/// decoded from.
+type Form = Vec<(u8, usize, usize)>;
+
+fn hex_digit(b: u8) -> Option<u32> {
+    (b as char).to_digit(16)
+}
+
+/// `form` with JSON string escapes undone (`\/`, `\\`, `\"`, and `\uXXXX`
+/// for ASCII), so a value a server echoed inside JSON text matches.
+fn json_unescaped(form: &[(u8, usize, usize)]) -> Form {
+    let mut out = Vec::with_capacity(form.len());
+    let mut i = 0;
+    while i < form.len() {
+        let (b, s, e) = form[i];
+        if b == b'\\'
+            && let Some(&(n, _, ne)) = form.get(i + 1)
+        {
+            if matches!(n, b'/' | b'\\' | b'"') {
+                out.push((n, s, ne));
+                i += 2;
+                continue;
+            }
+            if n == b'u'
+                && let Some(code) = form
+                    .get(i + 2..i + 6)
+                    .and_then(|h| h.iter().try_fold(0u32, |acc, &(d, _, _)| Some(acc * 16 + hex_digit(d)?)))
+                && code < 0x80
+            {
+                out.push((code as u8, s, form[i + 5].2));
+                i += 6;
+                continue;
+            }
+        }
+        out.push((b, s, e));
+        i += 1;
+    }
+    out
+}
+
+/// `form` with `%XX` escapes of ASCII bytes decoded.
+fn percent_decoded(form: &[(u8, usize, usize)]) -> Form {
+    let mut out = Vec::with_capacity(form.len());
+    let mut i = 0;
+    while i < form.len() {
+        let (b, s, e) = form[i];
+        if b == b'%'
+            && let (Some(&(h, _, _)), Some(&(l, _, le))) = (form.get(i + 1), form.get(i + 2))
+            && let (Some(h), Some(l)) = (hex_digit(h), hex_digit(l))
+            && h < 8
+        {
+            out.push(((h * 16 + l) as u8, s, le));
+            i += 3;
+            continue;
+        }
+        out.push((b, s, e));
+        i += 1;
+    }
+    out
+}
+
+/// Characters a token (or its base64) is made of: a match is masked on to
+/// the end of such a run, so an echo that changes the token's tail still
+/// hides it.
+fn run_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)
+}
+
+/// `text` with every value a helper printed (see [`fetched_values`]) hidden
+/// by [`PLACEHOLDER`] (SPEC-0001 AC154, AC155). The text is searched as
+/// given, JSON-unescaped and percent-decoded (masking the original span),
+/// ignoring ASCII case. Each word of [`MIN_MASKED_LEN`] or more characters
+/// of a value, and each base64 form of a value or word, is a token: any
+/// [`MIN_MASKED_LEN`] characters of it in a row (a cut-short echo, a
+/// suffix) are masked as far as the text keeps matching it and then to the
+/// end of the run of token characters. A value with spaces is also masked
+/// whole. Overlapping or touching occurrences are masked as one.
 fn mask(text: &str) -> String {
-    let values: Vec<String> = fetched_values().into_iter().filter(|v| v.chars().count() >= MIN_MASKED_LEN).collect();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let values: Vec<String> = fetched_values().into_iter().filter(|v| v.len() >= MIN_MASKED_LEN).collect();
+    if values.is_empty() {
+        return text.to_string();
+    }
+    // Helper values are ASCII (`parse`), so bytes are characters.
+    let mut tokens: Vec<Vec<u8>> = Vec::new();
+    let mut whole: Vec<Vec<u8>> = Vec::new();
     for v in &values {
-        // Helper values are ASCII (`parse`), so byte offsets are characters.
-        let token = !v.contains([' ', '\t']);
-        let needle = if token { &v[..MIN_MASKED_LEN] } else { v.as_str() };
-        let mut from = 0;
-        while let Some(i) = text[from..].find(needle) {
-            let start = from + i;
-            let matched = text[start..].bytes().zip(v.bytes()).take_while(|(a, b)| a == b).count();
-            spans.push((start, start + matched));
-            from = start + 1;
+        if v.contains([' ', '\t']) {
+            whole.push(v.to_ascii_lowercase().into_bytes());
+        }
+        let mut forms: Vec<String> = words(v).map(str::to_string).collect();
+        forms.extend(base64_forms(v.as_bytes()));
+        for w in words(v) {
+            forms.extend(base64_forms(w.as_bytes()));
+        }
+        for f in forms {
+            let f = f.to_ascii_lowercase().into_bytes();
+            if !tokens.contains(&f) {
+                tokens.push(f);
+            }
+        }
+    }
+    // Every window of MIN_MASKED_LEN bytes of every token: where it starts.
+    let mut windows: std::collections::HashMap<&[u8], Vec<(usize, usize)>> = std::collections::HashMap::new();
+    for (t, tok) in tokens.iter().enumerate() {
+        for q in 0..=tok.len().saturating_sub(MIN_MASKED_LEN) {
+            if let Some(w) = tok.get(q..q + MIN_MASKED_LEN) {
+                windows.entry(w).or_default().push((t, q));
+            }
+        }
+    }
+    let given: Form = text.bytes().enumerate().map(|(i, b)| (b, i, i + 1)).collect();
+    let json = json_unescaped(&given);
+    let mut forms = vec![percent_decoded(&given), percent_decoded(&json), json, given];
+    forms.dedup();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for form in &forms {
+        let lower: Vec<u8> = form.iter().map(|(b, _, _)| b.to_ascii_lowercase()).collect();
+        let mut mark = |from: usize, to: usize| spans.push((form[from].1, form[to - 1].2));
+        for i in 0..lower.len().saturating_sub(MIN_MASKED_LEN - 1) {
+            let Some(hits) = windows.get(&lower[i..i + MIN_MASKED_LEN]) else { continue };
+            for &(t, q) in hits {
+                let tok = &tokens[t];
+                // Only from where the match starts: a later window of the
+                // same match adds nothing.
+                if i > 0 && q > 0 && lower[i - 1] == tok[q - 1] {
+                    continue;
+                }
+                let mut end = i + MIN_MASKED_LEN;
+                while end < lower.len() && q + (end - i) < tok.len() && lower[end] == tok[q + (end - i)] {
+                    end += 1;
+                }
+                while end < lower.len() && run_char(lower[end]) {
+                    end += 1;
+                }
+                mark(i, end);
+            }
+        }
+        for w in &whole {
+            for i in (0..lower.len()).filter(|&i| lower[i..].starts_with(w)) {
+                mark(i, i + w.len());
+            }
         }
     }
     if spans.is_empty() {
         return text.to_string();
     }
     spans.sort_unstable();
-    let mut out = String::with_capacity(text.len());
-    let (mut at, mut run): (usize, Option<(usize, usize)>) = (0, None);
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
     for (s, e) in spans {
-        match run.as_mut() {
-            Some(r) if s <= r.1 => r.1 = r.1.max(e),
-            _ => {
-                if let Some((rs, re)) = run.take() {
-                    out.push_str(&text[at..rs]);
-                    out.push_str(PLACEHOLDER);
-                    at = re;
-                }
-                run = Some((s, e));
-            }
+        match runs.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => runs.push((s, e)),
         }
     }
-    if let Some((rs, re)) = run {
-        out.push_str(&text[at..rs]);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (s, e) in runs {
+        out.push_str(&text[at..s]);
         out.push_str(PLACEHOLDER);
-        at = re;
+        at = e;
     }
     out.push_str(&text[at..]);
     out
@@ -633,6 +928,61 @@ mod tests {
         assert_eq!(mask("tok-mask"), "<secret-hidden>");
         assert_eq!(mask("tok-mas"), "tok-mas");
         assert_eq!(mask("nothing here"), "nothing here");
+    }
+
+    // SPEC-0001 AC155: encoded, case-changed, partial and spaced echoes of a
+    // fetched value are masked whole; ordinary words are not.
+    #[test]
+    fn encoded_and_partial_echoes_are_masked() {
+        let tok = "abcDEF12/xyz+QRSTuvw==";
+        let odd = "zz?>?>?>tok-9876543210";
+        remember(&[
+            ("X-Tok".into(), tok.into()),
+            ("X-Odd".into(), odd.into()),
+            ("X-Multi".into(), "k1=aaaaBBBB1111; k2=ccccDDDD2222".into()),
+        ]);
+        let cases = [
+            // JSON-escaped, URL-encoded (both cases of hex), case-changed.
+            (r#"{"got":"abcDEF12\/xyz+QRSTuvw=="}"#, r#"{"got":"<secret-hidden>"}"#),
+            (r#"{"got":"abcDEF12/xyz+QRSTuvw=="}"#, r#"{"got":"<secret-hidden>"}"#),
+            ("t=abcDEF12%2Fxyz%2BQRSTuvw%3D%3D&x=1", "t=<secret-hidden>&x=1"),
+            ("t=abcDEF12%2fxyz%2bQRSTuvw%3d%3d&x=1", "t=<secret-hidden>&x=1"),
+            ("echo ABCDEF12/XYZ+qrstUVW== done", "echo <secret-hidden> done"),
+            // A suffix only, a middle, and a prefix whose tail was changed.
+            ("tail xyz+QRSTuvw== end", "tail <secret-hidden> end"),
+            ("mid F12/xyz+QRS end", "mid <secret-hidden> end"),
+            ("got abcDEF12-changed+tail== end", "got <secret-hidden> end"),
+            // Standard and URL-safe base64 of the value, alone or inside a longer string.
+            ("b64 YWJjREVGMTIveHl6K1FSU1R1dnc9PQ== end", "b64 <secret-hidden> end"),
+            ("b64 eno/Pj8+Pz50b2stOTg3NjU0MzIxMA== end", "b64 <secret-hidden> end"),
+            ("b64 eno_Pj8-Pz50b2stOTg3NjU0MzIxMA end", "b64 <secret-hidden> end"),
+            ("Basic dXNlcjp6ej8+Pz4/PnRvay05ODc2NTQzMjEw", "Basic dXNlcjp<secret-hidden>"),
+            ("x YWJ6ej8-Pz4_PnRvay05ODc2NTQzMjEw", "x YWJ<secret-hidden>"),
+            // Each word of a spaced value, and the value whole.
+            ("only k2=ccccDDDD2222 here", "only <secret-hidden> here"),
+            ("only k1=aaaaBBBB1111; here", "only <secret-hidden> here"),
+            ("all k1=aaaaBBBB1111; k2=ccccDDDD2222.", "all <secret-hidden>"),
+            // Fewer than 8 characters of a value, and ordinary text, stay.
+            ("short abcDEF1 xyz+QRS", "short abcDEF1 xyz+QRS"),
+            ("plain words, 100% fine \\/ ok", "plain words, 100% fine \\/ ok"),
+        ];
+        for (text, wanted) in cases {
+            assert_eq!(mask(text), wanted, "{text}");
+        }
+        // The same forms are offered to tool-output masking, which matches exactly.
+        let forms = secret_forms();
+        for f in [
+            tok,
+            r"abcDEF12\/xyz+QRSTuvw==",
+            "abcDEF12%2Fxyz%2BQRSTuvw%3D%3D",
+            "abcDEF12%2fxyz%2bqrstuvw%3d%3d".replace("qrstuvw", "QRSTuvw").as_str(),
+            "YWJjREVGMTIveHl6K1FSU1R1dnc9PQ",
+            "eno_Pj8-Pz50b2stOTg3NjU0MzIxMA",
+            "k2=ccccDDDD2222",
+        ] {
+            assert!(forms.iter().any(|v| v == f), "{f} missing");
+        }
+        assert!(forms.iter().any(|v| "dXNlcjp6ej8+Pz4/PnRvay05ODc2NTQzMjEw".contains(v.as_str()) && v.len() > 20));
     }
 
     // SPEC-0001 AC145: where the program may come from.

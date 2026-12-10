@@ -1,5 +1,5 @@
 //! `[provider] headers_command` against a local fake server (GRAFT-0214,
-//! SPEC-0001 AC144–AC151). The helpers are `/bin/sh` scripts, so Unix only.
+//! SPEC-0001 AC144–AC156). The helpers are `/bin/sh` scripts, so Unix only.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -427,6 +427,46 @@ fn a_timed_out_helper_is_stopped_with_its_children() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// SPEC-0001 AC156: a helper that fails, or prints without end, is stopped
+// with everything it started; one that exits 0 without a final newline while
+// a process it left holds its output still has its headers read.
+#[test]
+fn a_failed_helper_is_stopped_with_its_children() {
+    let dir = scratch("failgroup");
+    let (url, rx) = serve(|s| if get(s, "x-api-key") == Some("tok-nonl-123456") { 200 } else { 401 }, REPLY);
+    for (name, body, wanted) in [
+        ("fails", "sleep 30 & echo $! > \"$1/pid\"; echo 'x-api-key: tok-fail-123456'; exit 3", "failed"),
+        ("floods", "yes 'x-api-key: tok-flood-123456' & echo $! > \"$1/pid\"; wait", "more than 64 KiB"),
+    ] {
+        let script = dir.join(format!("{name}.sh"));
+        write_script(&script, body);
+        let p =
+            Anthropic::new("k", &url, None, false).with_headers_command(timed(&script, &dir, Duration::from_secs(5)));
+        let started = Instant::now();
+        let e = p.complete(&req()).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3), "{name}: waited {:?}", started.elapsed());
+        assert!(e.message.contains(wanted), "{name}: {e}");
+        let pid = std::fs::read_to_string(dir.join("pid")).unwrap().trim().to_string();
+        let until = Instant::now() + Duration::from_secs(3);
+        while !gone(&pid) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = !gone(&pid);
+        stop(&pid);
+        assert!(!survived, "{name}: the helper's background child survived");
+    }
+    assert_eq!(rx.try_iter().count(), 0, "nothing sent");
+
+    let script = dir.join("nonl.sh");
+    write_script(&script, "printf 'x-api-key: tok-nonl-123456'; sleep 3 & echo $! > \"$1/pid\"; exit 0");
+    let p = Anthropic::new("k", &url, None, false).with_headers_command(timed(&script, &dir, Duration::from_secs(5)));
+    let started = Instant::now();
+    p.complete(&req()).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+    stop(std::fs::read_to_string(dir.join("pid")).unwrap().trim());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // SPEC-0001 AC154: a gateway that echoes the helper's token in its 401 body
 // (whole, or cut short by the error length limit) does not carry it into the
 // error the provider returns.
@@ -466,5 +506,22 @@ fn a_token_echoed_in_an_error_body_is_masked() {
     let e = p.complete(&req()).unwrap_err();
     assert!(!e.message.contains("tok-echo"), "{e}");
     assert!(e.message.contains("<secret-hidden>"), "{e}");
+
+    // SPEC-0001 AC155: echoed URL-encoded, upper-cased, or as its last part.
+    let script = dir.join("slash.sh");
+    write_script(&script, "echo 'Authorization: Bearer tok/slash+0123456789abcdef=='");
+    let encoded = |_: &Seen| {
+        r#"{"error":{"message":"bad tok%2Fslash%2B0123456789abcdef%3D%3D, TOK/SLASH+0123456789ABCDEF==, 0123456789abcdef=="}}"#
+            .to_string()
+    };
+    let (url, _rx) = serve_with(|_| 401, REPLY, encoded);
+    let p = Anthropic::new("k", &url, None, false).with_headers_command(helper(
+        &[&script],
+        "anthropic",
+        Duration::from_secs(3600),
+    ));
+    let e = p.complete(&req()).unwrap_err();
+    assert!(e.message.contains("bad <secret-hidden>, <secret-hidden>, <secret-hidden>"), "{e}");
+    assert!(!e.message.to_ascii_lowercase().contains("slash") && !e.message.contains("0123456789"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

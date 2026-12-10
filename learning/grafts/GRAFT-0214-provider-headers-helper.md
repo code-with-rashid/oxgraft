@@ -147,6 +147,47 @@ Tests: `a_helper_that_leaves_a_background_process_is_not_waited_for`,
 `a_token_echoed_in_an_error_body_is_masked` (`tests/headers_helper.rs`),
 `headers::tests::fetched_values_are_masked_in_errors`.
 
+### Review fixes (iterations 890–891, SPEC-0001 AC155–AC156)
+
+- Error masking matched only a token's first 8 characters and masked the
+  shared prefix, so encoded echoes leaked most of it (JSON `\/`, `%2F`,
+  case changes, a suffix, base64, all but the last word of a spaced
+  value). `mask` now searches the text as given, JSON-unescaped and
+  percent-decoded (masking the original span), ignoring ASCII case. Every
+  word of 8+ characters and the standard and URL-safe base64 of each value
+  and word (at all three offsets, so `user:token` inside a `Basic`
+  credential is found) are tokens; any 8 characters of one in a row are
+  masked as far as the text keeps matching and then to the end of the run
+  of token characters (`[A-Za-z0-9-._~+/=]`). One pass with a window index,
+  linear in the text. Tool-output masking in core matches exactly and is
+  unchanged; the CLI now gives it `headers::secret_forms()` (each value,
+  its words, base64, JSON-escaped and percent-encoded forms) instead of
+  the raw values, so case changes and partial echoes in tool output are
+  still not caught there.
+- A helper that exits non-zero, or prints more than 64 KiB, now has its
+  process group killed (the latter at once, not at its timeout). The
+  group id was the helper's pid, already reaped; a process left in the
+  group keeps the id from being reused, and with none left the kill finds
+  nothing.
+- The reader thread leaked for as long as a process left behind by a
+  successful helper held stdout (TTL 0: one thread per request; 40 runs
+  grew 3 → 43 threads). On Unix stdout is now one end of a
+  `UnixStream::pair` read with a timeout by the calling thread: no thread
+  at all. Windows keeps the pipe reader thread (std has no timed pipe
+  read); it still lives as long as the pipe is held.
+- After exit 0 the output is taken at end of file, as soon as it ends in a
+  newline with nothing more waiting (Unix: everything the helper wrote
+  before exiting is already readable), or after the 250 ms grace. A
+  loaded machine can no longer cut output the helper printed, and a
+  helper that leaves a process behind returns in about 10 ms, not 250.
+
+Tests: `headers::tests::encoded_and_partial_echoes_are_masked`,
+`a_failed_helper_is_stopped_with_its_children`, the URL-encoded and
+case-changed case in `a_token_echoed_in_an_error_body_is_masked`
+(`tests/headers_helper.rs`), `tests/headers_helper_threads.rs` (Linux,
+`/proc/self/task`), and the base64 line in e2e
+`a_headers_command_supplies_the_gateway_credential`.
+
 ## Evaluation
 
 | Profile | Tasks | Pass rate | Tokens | Wall time | Notes |

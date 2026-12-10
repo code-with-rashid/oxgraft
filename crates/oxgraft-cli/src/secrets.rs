@@ -49,8 +49,9 @@ pub fn source(servers: &BTreeMap<String, ServerConfig>) -> Secrets {
         found.extend(oxgraft_providers::vertex::fetched_tokens());
         // AWS keys read from the shared credentials and config files (GRAFT-0186).
         found.extend(oxgraft_providers::bedrock::file_secrets());
-        // Header values a `[provider] headers_command` printed (GRAFT-0214).
-        found.extend(oxgraft_providers::headers::fetched_values());
+        // Header values a `[provider] headers_command` printed, with their
+        // words and encoded forms (GRAFT-0214, SPEC-0001 AC155).
+        found.extend(oxgraft_providers::headers::secret_forms());
         found
     })
 }

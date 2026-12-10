@@ -4212,7 +4212,7 @@ fn git_rails_profile_refuses_force_pushes_and_hook_skips_under_yes() {
     assert_eq!(ws.read("fine.txt").trim(), "ok");
 }
 
-// GRAFT-0214, SPEC-0001 AC144, AC150, AC151: a user-config
+// GRAFT-0214, SPEC-0001 AC144, AC150, AC151, AC155: a user-config
 // `[provider] headers_command` supplies the credential of an OpenAI-compatible
 // gateway (no OPENAI_API_KEY set); its value never appears in Oxgraft's
 // output, and a tool result that contains it is masked before it reaches the
@@ -4263,7 +4263,9 @@ fn a_headers_command_supplies_the_gateway_credential() {
         }
     });
     let ws = Ws::new("headers-command");
-    std::fs::write(ws.0.join("token.txt"), format!("the token is {TOKEN}\n")).unwrap();
+    // SPEC-0001 AC155: its base64 is masked in the tool result too.
+    const TOKEN_B64: &str = "dG9rLWUyZS1tYXNrZWQtMDEyMzQ1Njc4OQ";
+    std::fs::write(ws.0.join("token.txt"), format!("the token is {TOKEN}\nencoded {TOKEN_B64}==\n")).unwrap();
     // The helper lives outside the workspace; a child `sh` writes it (ETXTBSY).
     let helper_dir = ws.0.with_extension("helper");
     std::fs::create_dir_all(&helper_dir).unwrap();
@@ -4310,6 +4312,8 @@ fn a_headers_command_supplies_the_gateway_credential() {
     assert_eq!(requests.len(), 2, "both requests carried the helper's token");
     assert!(requests[1].1.contains("the token is"), "the tool result was sent: {}", requests[1].1);
     assert!(!requests[1].1.contains(TOKEN), "the tool result was masked");
+    assert!(requests[1].1.contains("encoded"), "{}", requests[1].1);
+    assert!(!requests[1].1.contains(TOKEN_B64), "the encoded token was masked");
     assert!(!stdout.contains(TOKEN) && !stderr.contains(TOKEN));
     let _ = std::fs::remove_dir_all(&helper_dir);
 }
