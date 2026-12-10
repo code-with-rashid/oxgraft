@@ -606,3 +606,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 02:07: 842–844 integrated (refusal order, front matter aliases and prose).
 - 2026-12-10 02:12: 838–841 integrated (git rails: push config, mirror, unknown aliases, depth cap, send-pack, --no-verify prefixes). Scratchpad was partly cleared; helper scripts and the PR body were restored (PR body from GitHub).
 - 2026-12-10 02:18: 830–837 integrated; all review-regress9 findings fixed.
+- 2026-12-10 02:22: tick: no new upstream releases; review-regress10 running; started consolidating maintainer questions into one STATUS.md section.
