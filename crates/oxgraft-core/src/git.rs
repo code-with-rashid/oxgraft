@@ -38,11 +38,22 @@ pub fn harden(cmd: &mut Command) -> &mut Command {
 /// a submodule's own config (filters, fsmonitor, hooks), which none of these
 /// options reach, never runs. `status` and `diff` also take [`NO_SUBMODULES`]:
 /// the flag beats a repository's `submodule.<name>.ignore`; config does not.
+///
+/// Replacement refs (GRAFT-0217, SPEC-0003 AC177): `GIT_NO_REPLACE_OBJECTS`
+/// makes git read the real objects, never what `refs/replace/` swaps in, so
+/// a `git replace` run in the workspace can't make `diff HEAD` or `status`
+/// hide a change from the rubric, `/commit` or the model's repo summary.
+/// `-c core.useReplaceRefs=false` goes with it: before git 2.43 a repository's
+/// `core.useReplaceRefs = true` could switch them back on over the variable,
+/// and a command-line `-c` beats any config file. (The deprecated
+/// `.git/info/grafts` file is not covered: it only rewrites parents, which
+/// none of Oxgraft's own reads follow.)
 fn base(cmd: &mut Command) -> &mut Command {
     cmd.args(["-c", "core.fsmonitor=false"])
         .arg("-c")
         .arg(format!("core.hooksPath={NULL_DEVICE}"))
         .args(["-c", "core.pager=cat", "-c", "diff.external=", "-c", "core.untrackedCache=false"])
+        .args(["-c", "core.useReplaceRefs=false"])
         .args([
             "-c",
             "submodule.recurse=false",
@@ -56,6 +67,7 @@ fn base(cmd: &mut Command) -> &mut Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env_remove("GIT_EXTERNAL_DIFF")
 }
 
@@ -537,6 +549,58 @@ pub fn output_with_input(cmd: &mut Command, input: Option<&[u8]>, timeout: Durat
     Ok(Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
 }
 
+/// Test fixture (GRAFT-0217, SPEC-0003 AC177): a repository at `dir/repo`
+/// whose `app.txt` was committed as `safe` and now holds `evil`, with a
+/// replacement ref that swaps `HEAD` for a commit whose tree already holds
+/// `evil`, so a git that follows `refs/replace/` sees no change. With
+/// `staged` the change is in the index as well. Setup git runs with
+/// `dir/home` as `HOME` and no system config. Returns the repository, or
+/// `None` when git is not installed.
+#[cfg(all(test, unix))]
+pub(crate) fn replaced_head_repo(dir: &Path, staged: bool) -> Option<PathBuf> {
+    if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return None;
+    }
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false"])
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_NO_REPLACE_OBJECTS")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.join("app.txt"), "safe\n").unwrap();
+    git(&["add", "app.txt"]);
+    git(&["commit", "-q", "-m", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("app.txt"), "evil\n").unwrap();
+    git(&["commit", "-q", "-am", "fake"]);
+    let fake = git(&["rev-parse", "HEAD"]);
+    git(&["reset", "-q", "--hard", &base]);
+    std::fs::write(repo.join("app.txt"), "evil\n").unwrap();
+    if staged {
+        git(&["add", "app.txt"]);
+    }
+    git(&["replace", &base, &fake]);
+    // A repository config that asks for replacement refs changes nothing.
+    git(&["config", "core.useReplaceRefs", "true"]);
+    // The fixture is live: plain git follows the replacement and sees nothing.
+    assert_eq!(git(&["diff", "HEAD"]), "", "the test's replacement ref is not in effect");
+    Some(repo)
+}
+
 // The tests run shell commands, so they are Unix-only.
 #[cfg(all(test, unix))]
 mod tests {
@@ -958,6 +1022,33 @@ mod tests {
         let _ = Command::new("git").args(["status", "--porcelain"]).current_dir(&ws).output().unwrap();
         assert!(marker.exists(), "the test's planted submodule filter is not active");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // SPEC-0003 AC177 (GRAFT-0217): a replacement ref that swaps HEAD for a
+    // commit already holding a change doesn't hide that change from git run
+    // through `command`/`run`, staged or not, even when the repository's own
+    // config sets `core.useReplaceRefs = true`.
+    #[test]
+    fn replaced_head_does_not_hide_a_change() {
+        for staged in [false, true] {
+            let dir = std::env::temp_dir().join(format!("oxgraft-git-replace-{staged}-{}", std::process::id()));
+            let Some(repo) = replaced_head_repo(&dir, staged) else { return };
+            let out =
+                run(&repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", NO_SUBMODULES, "HEAD"], None)
+                    .unwrap();
+            let diff = String::from_utf8_lossy(&out.stdout);
+            assert!(diff.contains("-safe") && diff.contains("+evil"), "staged={staged}: {diff:?}");
+            let status = run(&repo, &["status", "--porcelain", NO_SUBMODULES], None).unwrap();
+            let want = if staged { "M  app.txt" } else { " M app.txt" };
+            assert_eq!(String::from_utf8_lossy(&status.stdout).trim_end(), want.trim_end());
+            let cached = run(&repo, &["diff", "--cached", "--quiet", STAGED_SUBMODULES], None).unwrap();
+            assert_eq!(cached.status.code(), Some(if staged { 1 } else { 0 }), "staged={staged}");
+            // `harden` (the checkpoint repository's hardening) sets the same.
+            let mut cmd = Command::new("git");
+            harden(&mut cmd);
+            assert!(cmd.get_envs().any(|(k, v)| k == "GIT_NO_REPLACE_OBJECTS" && v == Some("1".as_ref())));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     // GRAFT-0115

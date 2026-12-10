@@ -324,6 +324,20 @@ mod tests {
     use oxgraft_seams::{Completion, ErrorKind, ProviderError};
     use std::sync::Mutex;
 
+    // SPEC-0003 AC177 (GRAFT-0217): the fallback diff the judge grades (no
+    // checkpoints) shows a change a replacement ref for HEAD would hide.
+    #[cfg(unix)]
+    #[test]
+    fn fallback_diff_ignores_a_replaced_head() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-rubric-replace-{}", std::process::id()));
+        let Some(repo) = crate::git::replaced_head_repo(&dir, false) else { return };
+        let session = Session::new("m", "p", &repo);
+        let diff = run_diff(&repo, &session, None);
+        assert!(diff.contains("-safe") && diff.contains("+evil"), "{diff}");
+        assert!(!diff.contains("no changes to tracked files"), "{diff}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn rubric(n: usize) -> Rubric {
         Rubric { criteria: (1..=n).map(|i| format!("criterion {i}")).collect() }
     }

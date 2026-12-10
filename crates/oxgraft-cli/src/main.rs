@@ -4274,6 +4274,82 @@ mod commit_bound_tests {
         assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    /// A provider that keeps the diff `/commit` sends and answers "fix: app".
+    struct Recorder(std::sync::Mutex<String>);
+
+    impl oxgraft_seams::Provider for Recorder {
+        fn id(&self) -> &str {
+            "recorder"
+        }
+
+        fn complete(
+            &self,
+            request: &oxgraft_seams::CompletionRequest,
+        ) -> Result<oxgraft_seams::Completion, oxgraft_seams::ProviderError> {
+            *self.0.lock().unwrap() = request.messages.iter().map(|m| m.text()).collect();
+            Ok(oxgraft_seams::Completion {
+                content: vec![oxgraft_seams::Block::text("fix: app")],
+                stop: oxgraft_seams::StopReason::EndTurn,
+                usage: oxgraft_seams::Usage::default(),
+            })
+        }
+    }
+
+    // SPEC-0003 AC177 (GRAFT-0217): with a replacement ref that swaps HEAD for
+    // a commit already holding the change, `/commit` still stages the changed
+    // file, writes the message from the real diff and commits the change.
+    #[test]
+    fn commit_ignores_a_replaced_head() {
+        if !Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("oxgraft-commit-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, ws) = (dir.join("home"), dir.join("ws"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&ws)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_CONFIG_GLOBAL")
+                .env_remove("GIT_NO_REPLACE_OBJECTS")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        // `/commit` takes its identity from the repository here, not from the
+        // global config of whoever runs the tests.
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "commit.gpgSign", "false"]);
+        std::fs::write(ws.join("app.txt"), "safe\n").unwrap();
+        git(&["add", "app.txt"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        std::fs::write(ws.join("app.txt"), "evil\n").unwrap();
+        git(&["commit", "-q", "-am", "fake"]);
+        let fake = git(&["rev-parse", "HEAD"]);
+        git(&["reset", "-q", "--hard", &base]);
+        std::fs::write(ws.join("app.txt"), "evil\n").unwrap();
+        git(&["replace", &base, &fake]);
+        assert_eq!(git(&["diff", "HEAD"]), "", "the test's replacement ref is not in effect");
+        let provider = Recorder(std::sync::Mutex::new(String::new()));
+        let summary = super::commit_with_message(&ws, &provider, "m", &[], Duration::from_secs(60)).unwrap();
+        assert!(summary.starts_with("committed app.txt:"), "{summary}");
+        let sent = provider.0.lock().unwrap().clone();
+        assert!(sent.contains("-safe") && sent.contains("+evil"), "{sent}");
+        assert_eq!(git(&["--no-replace-objects", "show", "HEAD:app.txt"]), "evil");
+        assert_eq!(git(&["--no-replace-objects", "rev-parse", "HEAD~1"]), base);
+        assert_eq!(git(&["--no-replace-objects", "status", "--porcelain"]), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

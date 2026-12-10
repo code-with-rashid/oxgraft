@@ -515,6 +515,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // SPEC-0003 AC177 (GRAFT-0217): the git status given to the model at the
+    // start shows a staged change that a replacement ref for HEAD would hide.
+    #[cfg(unix)]
+    #[test]
+    fn git_summary_ignores_a_replaced_head() {
+        let dir = std::env::temp_dir().join(format!("oxgraft-prompt-replace-{}", std::process::id()));
+        let Some(repo) = crate::git::replaced_head_repo(&dir, true) else { return };
+        let summary = git_summary(&repo).unwrap();
+        assert!(summary.contains("M  app.txt"), "{summary}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // GRAFT-0125: repo-controlled git config can't run programs when Oxgraft reads repo state.
     #[cfg(unix)]
     #[test]

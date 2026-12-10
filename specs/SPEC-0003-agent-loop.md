@@ -701,3 +701,14 @@ trips. Every step is an event on the protocol stream.
   made with `-U3`, so a `diff.context` in the user's git config (`0` makes
   hunks `git apply` refuses without `--unidiff-zero`, and fewer lines let a
   hunk land in more places) doesn't change them.
+- **AC177** (GRAFT-0217, iterations 894-895) Every git command Oxgraft runs
+  for itself (the shared hardening in `git.rs`, so the user's repository and
+  the checkpoint repository alike) reads the real objects, never what a
+  replacement ref (`refs/replace/`, `git replace`) swaps in: it runs with
+  `GIT_NO_REPLACE_OBJECTS=1` and `-c core.useReplaceRefs=false`, so a
+  repository config that asks for replacement refs changes nothing. With
+  `HEAD` replaced by a commit whose tree already holds a change, that change
+  still shows in the rubric's fallback diff, in the git status given to the
+  model at session start (staged, too), and in `/commit`, which stages the
+  changed file, writes the message from the real diff and commits the
+  change. Commands the model runs through the bash tool are not affected.

@@ -2,7 +2,7 @@
 id: GRAFT-0217
 title: Git commands Oxgraft runs for itself ignore replacement refs
 kind: avoid
-status: proposed
+status: trial
 seam: session
 donor: codex
 donor_version: "rust-v0.177.0-alpha.4"
@@ -82,11 +82,53 @@ grafted shallow history) makes Oxgraft's own diffs wrong in a way users report.
 
 ## Implementation
 
-Not started. One environment variable in `base()` (`crates/oxgraft-core/src/git.rs`)
-plus a unit test that builds the replaced-`HEAD` repository and asserts the
-diff; no seam change. Consider whether `git_history_rails` should treat
-`git replace` (and `update-ref refs/replace/…`) as a history rewrite; that is
-a separate question for the rails' owner.
+Trial (iterations 894-895), in `oxgraft-core` only (no seam change, so
+`strategy` stays empty and there is no profile: it is a fix to the core's
+own git use, on for everyone). Clean-room: from the codex commit message and
+git's documentation only.
+
+**Reproduced first.** All four new tests failed with the fix taken out: the
+rubric fallback diff said "no changes to tracked files"; the session-start
+git status left out a staged change; `git::run` gave an empty `diff HEAD`;
+and `/commit` (change unstaged) wrote its message from a *reversed* diff
+(`-evil +safe`, the replacement's tree against the index).
+
+What changed:
+
+- `crates/oxgraft-core/src/git.rs` `base()` (shared by `harden`,
+  `harden_in`, `command`, `run`, `run_with_timeout`, so by the rubric
+  fallback, `git_summary`, `/commit`, worktree reviews and the checkpoint
+  repository's own git) sets `GIT_NO_REPLACE_OBJECTS=1` and passes
+  `-c core.useReplaceRefs=false`. The `-c` is belt and braces: before git
+  2.43 a repository's `core.useReplaceRefs = true` was read after the
+  environment variable and could switch replacement refs back on, and
+  command-line config beats every config file. (Reasoned from git's
+  documented precedence; only git 2.43 was run here.)
+- Every production `Command::new("git")` in core, cli and tools was checked
+  (grep): all go through `base()` except the config/version probes
+  (`signing_overrides`, `repo_overrides`, `config_env_supported`) and the
+  sandbox's trusted-git config reads in `oxgraft-tools/src/sandbox.rs`
+  (`GIT_DIR=/dev/null`), none of which read objects. The bash tool's git
+  (the model's commands) is untouched.
+- Tests (real git in temp dirs, fixture with its own `HOME` and
+  `GIT_CONFIG_NOSYSTEM`, and a repository config setting
+  `core.useReplaceRefs = true`): `git::tests::replaced_head_does_not_hide_a_change`
+  (diff, status and `diff --cached`, staged and unstaged; `harden` sets the
+  variable), `rubric::tests::fallback_diff_ignores_a_replaced_head`,
+  `prompt::tests::git_summary_ignores_a_replaced_head`,
+  `commit_bound_tests::commit_ignores_a_replaced_head` (staged file, the
+  diff sent for the message, the committed content and parent). SPEC-0003
+  AC177.
+
+Not changed, noted: the deprecated `.git/info/grafts` file (and
+`GIT_GRAFT_FILE`) is still honoured with `GIT_NO_REPLACE_OBJECTS` set
+(checked with git 2.43: `log` follows a planted graft either way). It only
+rewrites parents, and no read Oxgraft makes for itself walks history
+(`diff HEAD`, `diff --cached`, `status`, `rev-parse`, checkpoint diffs
+between named commits), so it can't hide a change from them; git prints a
+deprecation hint and plans to drop it. Whether `git_history_rails` should
+treat `git replace` (and `update-ref refs/replace/…`) as a history rewrite
+is still a question for the rails' owner.
 
 ## Evaluation
 
