@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-10: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–917 (779–789, 807–809, 825–829, 845–849, 412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-10: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–918 (779–789, 807–809, 825–829, 845–849, 412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -18,7 +18,7 @@ of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 the maintainer's real-model test is still the next step.
 
 **Autopilot ended 2026-12-10 ~07:00 UTC.** The last night's work (iterations
-774–917): fifteen independent regression reviews with their fixes (strict
+774–918): fifteen independent regression reviews with their fixes (strict
 hook scanning, the GRAFT-0215 git-rails trial), GRAFT-0214 gateway-token
 helper (trial setting), GRAFT-0216 (`run` survives a closed or nonblocking
 stdout), GRAFT-0217 (own git ignores replace refs), GRAFT-0218 (staged MCP
@@ -27,8 +27,17 @@ rounds (GRAFT-0219, 0220 proposed). Every merge passed the full check and CI
 on Linux, macOS and Windows. Start with "Decisions waiting for a
 maintainer" below: ~70 open questions, grouped. Nothing was decided on the
 maintainer's behalf; no default changed; no graft adopted. Last review
-(review-regress15, of 898–913) was fixed in 914–917 but those fixes have
-not had an independent review of their own.
+(review-regress15, of 898–913) was fixed in 914–917; a quick review of
+those found one serious gap (a nameref, `declare -n R='A[@]'`, split a
+quoted `"feature/$R"` into a force push), fixed in 918 with two small items.
+Known open issues from that review, not yet fixed: (1) a nameref declared
+inside a function body that the line calls is not detected there
+(git-rails trial, AC434); (2) a non-ASCII `Basic` password is not masked
+in decoded form; (3) look-alike fence tags (`</ untrusted>`, `&lt;/untrusted&gt;`,
+full-width `＜/untrusted＞`) are not defused; (4) question: fail-closed header
+masking (AC159) also hides common gateway routing values such as `X-Env:
+production` or `X-Region: us-east-1` in tool output. Should common routing
+headers join the non-secret allowlist, or stay masked?
 
 ## Decisions waiting for a maintainer
 

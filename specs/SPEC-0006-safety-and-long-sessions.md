@@ -2990,3 +2990,12 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   with `protected_push` on: `git push origin "feature/$X:feature/x"`, `git
   push origin feature/x`. With `protected_push` off none of these ask
   (`git push origin "feature/$NAME"` stays unasked, AC431).
+- **AC434** (GRAFT-0215, review fix, iteration 918; amends AC432) When the
+  line may declare a nameref (a `declare`, `typeset` or `local` with a
+  short option holding `n`, such as `-n`, `-gn`, `-rn`), every quoted
+  expansion in a push refspec may split: `A=(y +keep); declare -n R='A[@]';
+  git push origin "feature/$R"` asks (`RUNTIME_VALUE`). Measured with bash
+  5.2 and git: it force-pushed `keep`. `declare -a` and `local x=1` declare
+  none, and `git push origin "feature/$NAME"` stays unasked beside them.
+  Known gap: a nameref declared inside a function body that the line calls
+  is not yet detected there.

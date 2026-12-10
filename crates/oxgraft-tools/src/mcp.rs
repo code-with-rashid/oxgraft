@@ -187,21 +187,11 @@ impl std::fmt::Display for RequestError {
 }
 
 /// Turn `<untrusted` / `</untrusted` (any case) into `<untrusted_` /
-/// `</untrusted_`, as the fence does with its body (`util::untrusted`).
+/// `</untrusted_`, as the fence does with its body: the same
+/// [`crate::util::defuse_tags`], so the two can't drift (review fix,
+/// iteration 918).
 fn defuse_fence_tags(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let mut out = String::with_capacity(text.len() + 8);
-    let mut at = 0;
-    while let Some(pos) = lower[at..].find("untrusted").map(|p| at + p) {
-        let end = pos + "untrusted".len();
-        out.push_str(&text[at..end]);
-        if lower[..pos].ends_with('<') || lower[..pos].ends_with("</") {
-            out.push('_');
-        }
-        at = end;
-    }
-    out.push_str(&text[at..]);
-    out
+    crate::util::defuse_tags(text)
 }
 
 /// The text of a JSON-RPC `error` object: its `message`, then its `data`

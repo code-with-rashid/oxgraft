@@ -168,11 +168,20 @@ fn remember(headers: &[(String, String)]) {
         };
         let mut found = vec![value.clone(), token.to_string()];
         // `Basic dXNlcjpwYXNz` → also `user:pass` and its parts of 8 or
-        // more characters, which a server may echo decoded (AC159).
+        // more characters, which a server may echo decoded (AC159). Only the
+        // first colon separates them (RFC 7617): `svc:abcd:efgh1` is user
+        // `svc` and password `abcd:efgh1` (review fix, iteration 918).
         if scheme.eq_ignore_ascii_case("basic")
             && let Some(plain) = base64_decoded(token)
         {
-            found.extend(plain.split(':').filter(|p| p.len() >= MIN_MASKED_LEN).map(str::to_string));
+            found.extend(
+                plain
+                    .split_once(':')
+                    .into_iter()
+                    .flat_map(|(user, pass)| [user, pass])
+                    .filter(|p| p.len() >= MIN_MASKED_LEN)
+                    .map(str::to_string),
+            );
             found.push(plain);
         }
         for v in found {
@@ -1210,7 +1219,9 @@ mod tests {
         ];
         let request_id = "123e4567-e89b-12d3-a456-426614174999";
         let basic_user = "svc-gateway-user";
-        let basic_pass = "Tr0ub4dor-3xyz-pw";
+        // A colon inside the password: only the first one separates them
+        // (review fix, iteration 918).
+        let basic_pass = "Tr0ub:4dor-3xyz-pw";
         let basic = base64(format!("{basic_user}:{basic_pass}").as_bytes(), false);
         let mut headers: Vec<(String, String)> =
             neutral.iter().chain(allowed.iter()).map(|(n, v)| (n.to_string(), v.to_string())).collect();

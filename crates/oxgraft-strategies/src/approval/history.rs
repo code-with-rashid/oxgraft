@@ -3687,9 +3687,21 @@ mod tests {
                 "git push origin \"x${@:2}\"",
                 "git push origin \"feature/${X:-$@}\"",
                 "git send-pack r \"x$@\"",
+                // A nameref turns a plain `$R` into a list (review fix,
+                // iteration 918; measured with bash 5.2 and git: `keep` was
+                // force-pushed).
+                "A=(y +keep); declare -n R='A[@]'; git push origin \"feature/$R\"",
+                "typeset -gn R=A; git push origin \"feature/${R}\"",
+                "builtin declare -rn R='A[@]' && git push origin \"feature/$R\"",
             ],
             RUNTIME_VALUE,
         );
+        // `declare -a` or `local x` declares no nameref.
+        for cmd in
+            ["declare -a A=(y); git push origin \"feature/$NAME\"", "local x=1; git push origin \"feature/$NAME\""]
+        {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
         // Positional parameters the line sets are read as their words.
         assert_rail_only_under_rails(&["set -- y +keep; git push origin \"x$@\""], REWRITES);
         // Asked already, for the uninspectable element assignment.

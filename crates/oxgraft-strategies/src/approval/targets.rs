@@ -229,8 +229,24 @@ pub(super) fn target_risk_with(command: &str, roots: &[String], git: Option<GitR
     let git_reorders = git.is_some()
         && reorders(command, !vars.functions.is_empty())
         && command.split(|c: char| c.is_whitespace() || ";&|(){}`$'\"".contains(c)).any(|w| program(w) == "git");
-    let mut cx = Cx { roots, budget: Some(&budget), deletes, git, git_aliases, git_reorders, ..Cx::default() };
+    // `declare -n R='A[@]'; git push origin "feature/$R"`: a nameref makes
+    // a plain quoted `$R` a list (review fix, iteration 918).
+    let git_nameref = git.is_some() && declares_nameref(command);
+    let mut cx =
+        Cx { roots, budget: Some(&budget), deletes, git, git_aliases, git_reorders, git_nameref, ..Cx::default() };
     walk(command, &mut cx, &mut vars, 0)
+}
+
+/// Whether `command` may declare a nameref (`declare -n`, `typeset -gn`,
+/// `local -n`, `builtin declare -rn`): any `declare`, `typeset` or `local`
+/// with a short option word holding `n` in the same command (review fix,
+/// iteration 918). Over-matches rather than misses.
+fn declares_nameref(command: &str) -> bool {
+    command.split(|c: char| ";&|(){}\n`".contains(c)).any(|part| {
+        let mut words = part.split(|c: char| c.is_whitespace() || "'\"".contains(c)).filter(|w| !w.is_empty());
+        words.any(|w| matches!(program(w).as_str(), "declare" | "typeset" | "local"))
+            && words.any(|w| w.starts_with(['-', '+']) && !w.starts_with("--") && w[1..].contains('n'))
+    })
 }
 
 /// Whether `command` has, anywhere in its text (quoted or not), an array
@@ -3106,6 +3122,10 @@ struct Cx<'a> {
     /// expansion ([`super::wrappers::split_values`]): review fix, iteration
     /// 900; with `git` only.
     git_split: &'a [String],
+    /// The line may declare a nameref ([`declares_nameref`]): every quoted
+    /// expansion of a judged git command may split (review fix, iteration
+    /// 918; with `git` only).
+    git_nameref: bool,
 }
 
 impl Cx<'_> {
@@ -3644,7 +3664,7 @@ fn step(
         }
         None => &args,
     };
-    let split = if cx.git.is_some() { super::wrappers::split_values(part) } else { Vec::new() };
+    let split = if cx.git.is_some() { super::wrappers::split_values(part, cx.git_nameref) } else { Vec::new() };
     if let Some(why) = judge(judged, Cx { git_split: &split, ..*cx }) {
         return Some(why);
     }

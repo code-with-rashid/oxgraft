@@ -263,7 +263,7 @@ const INJECTION_HINTS: &[&str] = &[
 ];
 
 /// Make every `<untrusted` / `</untrusted` (any case) inert by inserting `_`.
-fn defuse_tags(body: &str) -> String {
+pub(crate) fn defuse_tags(body: &str) -> String {
     let lower = body.to_ascii_lowercase();
     let mut out = String::with_capacity(body.len() + 8);
     let mut at = 0;

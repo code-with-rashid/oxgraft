@@ -2189,8 +2189,16 @@ pub(super) fn path_words(part: &str) -> Vec<String> {
 /// The values of the words of `part` holding an expansion outside double
 /// quotes (`feature/$X`, `$(git branch --show-current)`), which the shell
 /// may split into more words (GRAFT-0215, review fix, iteration 900).
-pub(super) fn split_values(part: &str) -> Vec<String> {
-    tokens(part).unwrap_or_default().into_iter().filter(|t| t.split).map(|t| t.value).collect()
+/// With `nameref` (the line may declare one), every word holding an
+/// expansion counts: `"$R"` is a list when `R` names `A[@]` (review fix,
+/// iteration 918).
+pub(super) fn split_values(part: &str, nameref: bool) -> Vec<String> {
+    tokens(part)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.split || (nameref && t.dynamic()))
+        .map(|t| t.value)
+        .collect()
 }
 
 /// The words of the simple command `part` from its command word on, quotes
