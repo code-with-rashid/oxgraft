@@ -36,5 +36,9 @@ signal-hook = { version = "0.3", default-features = false, features = ["iterator
 # without `unsafe`; already in the tree through oxgraft-core and oxgraft-tools.
 rustix = { version = "1", default-features = false, features = ["std", "termios"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The nonblocking-stdout e2e test (GRAFT-0216) sets `O_NONBLOCK` without `unsafe`.
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+
 [lints]
 workspace = true

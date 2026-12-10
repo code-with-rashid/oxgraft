@@ -167,10 +167,11 @@ impl Human {
     }
 
     fn print(&mut self, event: &Event) {
-        use std::io::Write;
+        // Through `stdout` (GRAFT-0216): a full or closed pipe never panics.
+        use crate::stdout;
         if self.streaming && !matches!(event, Event::TextDelta { .. }) {
             // End the streamed line before anything else is printed.
-            println!();
+            stdout::print("\n");
             self.streaming = false;
             if matches!(event, Event::Message { .. }) {
                 return; // already shown as it streamed
@@ -179,13 +180,12 @@ impl Human {
         match event {
             Event::TextDelta { text } => {
                 if !self.streaming {
-                    println!();
+                    stdout::print("\n");
                     self.streaming = true;
                 }
-                print!("{}", plain(text));
-                let _ = std::io::stdout().flush();
+                stdout::print(&plain(text));
             }
-            Event::Message { text, .. } => println!("\n{}", plain(text.trim())),
+            Event::Message { text, .. } => stdout::line(&format!("\n{}", plain(text.trim()))),
             Event::ToolCall { id, tool, input } => {
                 let arg = ["path", "command", "pattern"]
                     .iter()

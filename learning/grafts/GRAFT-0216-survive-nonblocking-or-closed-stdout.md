@@ -2,13 +2,13 @@
 id: GRAFT-0216
 title: Headless output survives a nonblocking or closed stdout instead of panicking
 kind: avoid
-status: proposed
+status: trial
 seam: cli
 donor: codex
 donor_version: "rust-v0.176.0-alpha.36"
 license: Apache-2.0
 origin: clean-room
-strategy: ""
+strategy: ""  # none: CLI output writer (crates/oxgraft-cli/src/stdout.rs), always on; no seam, no flag
 opened: 2026-12-10
 decided: ""
 ---
@@ -75,11 +75,65 @@ wall time on the e2e suite) or if any line is duplicated or reordered.
 
 ## Implementation
 
-Not started. A CLI-only change (no seam, no core change): an output sink in
-`oxgraft-cli` used by every stdout/stderr write in headless paths, plus an e2e
-test per row of the table above (`crates/oxgraft-cli/tests/e2e.rs`, Unix
-only for the nonblocking case). Check the human-readable streaming path
-(`render.rs`) too: it also uses `print!`.
+Trial, iterations 892-893 (SPEC-0004 AC86-AC89). CLI only, no seam and no
+strategy: `crates/oxgraft-cli/src/stdout.rs`, used by every stdout write of
+`run` (the `--json` event sink, the `-q` answer) and by the human view's
+streamed text in `render.rs` (so `chat` too). Clean-room: only the codex
+commit message was read.
+
+- **One writer.** Off a terminal it writes to a duplicate of the stdout
+  descriptor (`as_fd().try_clone_to_owned()`, `as_handle()` on Windows;
+  safe, no `unsafe`), unbuffered, so std's line buffer can't keep half a
+  line after an error. On a terminal (Windows consoles need std's
+  conversion) it goes through `std::io::stdout()` with the same loop. A
+  mutex covers each write, so lines from different threads never mix.
+- **`WouldBlock`**: wait 1 ms, doubling up to 20 ms, and resume at the first
+  unwritten byte. No time limit: a nonblocking pipe behaves like a blocking
+  one, which also waits for as long as the reader takes. The inherited
+  `O_NONBLOCK` is not touched (clearing it would change the parent's pipe
+  too, since the flag lives on the shared description). Polling for
+  writability (`rustix::event::poll`) was possible but sleeping keeps the
+  module std-only and portable; the pause only happens while the pipe is
+  full, so ordinary runs make the same syscalls as before. SIGTERM/SIGHUP
+  and a second Ctrl-C exit from their own threads and are not blocked by a
+  waiting write (checked by hand: exit 143 at once).
+- **Any other error** (`BrokenPipe`, `ENOSPC`, …) is kept and stops all
+  later output; nothing panics. The run goes on to its end (the model may
+  keep working: the session must hold the answer that was paid for) and is
+  saved as usual; `--last-message` is still written. Then one stderr line
+  ("oxgraft: stdout closed; output stopped and the run went on to its end
+  (session <id>)"), written without panicking if stderr is gone too.
+- **Exit code**: 141 (128 + SIGPIPE) for a closed reader of a run that ended
+  done; 1 for another write error; a stopped (3) or failed (1) run keeps its
+  code. The record proposed "the code of an interrupted run", but an
+  interrupted run exits 3 (stopped) or 130 (second Ctrl-C), both of which
+  say the run did not finish, while here it did; 141 is what a shell
+  already reports for `yes | head -1`, so `set -o pipefail` scripts see the
+  usual value. Open question for a maintainer (below).
+
+**On by default, no flag, no profile (why).** AGENTS.md lets defaults
+change only with evidence, and that rule is about strategies and
+`profiles/default.toml`. This touches neither: it replaces a panic (exit
+101, a cut line, a lost answer) with correct behaviour, and there is no
+alternative behaviour to put behind a profile and compare.
+
+Not covered: other commands that print to stdout (`sessions`, `export`,
+`diff`, `profile --json`, `doctor`, …) still use `println!` and still panic
+on a closed pipe (exit 101), but they lose nothing; stderr writes
+(`eprintln!`, `render::warn`) still panic if stderr is closed.
+
+Tests: `closed_stdout_still_saves_the_answer` (e2e, all platforms),
+`nonblocking_stdout_gets_every_line_whole` (e2e, Linux: `O_NONBLOCK` set on
+the pipe with rustix, 300 kB answer, read after 1.5 s),
+`partial_and_would_block_writes_resume_at_the_unwritten_byte`,
+`other_errors_are_returned_not_retried` (unit). The record's Python harness
+after the change:
+
+| stdout | exit | what the reader got | saved session |
+|---|---|---|---|
+| ordinary pipe, read after 2 s | 0 | all 9 lines (600 660 bytes) | complete |
+| same pipe with `O_NONBLOCK` set | 0 | all 9 lines (600 660 bytes) | complete |
+| reader closed before the run | 141 | nothing; one stderr line naming the session | complete |
 
 ## Evaluation
 
@@ -95,4 +149,8 @@ mock:<script> hi` with that end as stdout, sleeps 2 s, then reads.
 
 ## Decision
 
-Open.
+Open. Questions for a maintainer: is 141 the right exit code for a closed
+reader (the alternative is 0, as the run itself succeeded, or the
+interrupt-like 130)? Should the run instead stop at the next turn once
+nobody reads its output, rather than going on to its end? Should the other
+stdout commands (`sessions`, `export`, `diff`, …) move to the same writer?

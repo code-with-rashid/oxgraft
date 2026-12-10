@@ -4317,3 +4317,72 @@ fn a_headers_command_supplies_the_gateway_credential() {
     assert!(!stdout.contains(TOKEN) && !stderr.contains(TOKEN));
     let _ = std::fs::remove_dir_all(&helper_dir);
 }
+
+/// Start `oxgraft run --json … hi` with the given stdout (stderr piped).
+fn run_json_with_stdout(ws: &Ws, model: &str, stdout: std::process::Stdio) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["run", "--json", "--model", model, "hi"])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("OXGRAFT_MODEL")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+// SPEC-0004 AC87, AC88 (GRAFT-0216): a reader that went away stops the output,
+// not the run: no panic, the answer is saved, one line on stderr, exit 141.
+#[test]
+fn closed_stdout_still_saves_the_answer() {
+    let ws = Ws::new("stdoutclosed");
+    let answer = "the answer ".repeat(20_000);
+    let model = ws.script(json!([{ "text": answer }]));
+    let mut child = run_json_with_stdout(&ws, &model, std::process::Stdio::piped());
+    drop(child.stdout.take()); // the reader is gone before anything is written
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(141), "{err}");
+    assert!(!err.contains("panicked") && !err.contains("failed printing"), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains("stdout closed") && err.contains("went on to its end"), "{err}");
+    let saved = only_session(&ws);
+    let messages = saved["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "the user message and the answer: {saved}");
+    assert!(messages[1].to_string().contains(answer.trim()), "the answer is saved");
+}
+
+// SPEC-0004 AC86 (GRAFT-0216): a stdout pipe the parent made nonblocking, filled
+// past its capacity before it is read, gets every line whole and exactly once.
+#[cfg(target_os = "linux")]
+#[test]
+fn nonblocking_stdout_gets_every_line_whole() {
+    use std::io::Read as _;
+    let ws = Ws::new("stdoutnonblock");
+    let answer = "x".repeat(300_000);
+    let model = ws.script(json!([{ "text": answer }]));
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let flags = rustix::fs::fcntl_getfl(&writer).unwrap();
+    rustix::fs::fcntl_setfl(&writer, flags | rustix::fs::OFlags::NONBLOCK).unwrap();
+    let child = run_json_with_stdout(&ws, &model, writer.into());
+    // Let the run fill the pipe (64 KiB) and meet `EAGAIN` before reading.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let mut stdout = Vec::new();
+    reader.read_to_end(&mut stdout).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.is_empty(), "{err}");
+    let out = Output { stdout, ..out };
+    let events = events(&out);
+    let messages: Vec<_> = events.iter().filter(|e| matches!(e, Event::Message { .. })).collect();
+    assert_eq!(messages.len(), 1, "the answer exactly once");
+    assert!(matches!(messages[0], Event::Message { text, .. } if *text == answer));
+    assert!(matches!(events.last(), Some(Event::SessionFinished { .. })));
+    assert_eq!(only_session(&ws)["messages"].as_array().unwrap().len(), 2);
+}

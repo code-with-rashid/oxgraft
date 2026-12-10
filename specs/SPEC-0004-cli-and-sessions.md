@@ -528,3 +528,27 @@ otherwise an error explaining how to choose one.
   terminal, unread input is discarded when it is shown, and a line read
   less than 750 ms after it was never becomes the command; a notice names
   it and the line is asked again. End of input declines the call.
+- **AC86** (iterations 892-893; GRAFT-0216, avoids a limitation codex
+  fixed in rust-v0.176.0-alpha.36) `run`'s stdout may be a pipe its parent
+  made nonblocking (the flag is inherited and left as it is). A full pipe
+  never fails a write: Oxgraft waits briefly (1-20 ms) and resumes at the
+  first unwritten byte, so every `--json` line arrives whole, exactly once
+  and in order, and the run exits as it would on a blocking pipe. A write
+  that waits can still be ended by SIGTERM/SIGHUP or a second Ctrl-C.
+- **AC87** (iterations 892-893; GRAFT-0216) Any other error writing `run`'s
+  stdout (the reader closed it, as in `oxgraft run --json … | head -1`; a
+  full disk) never panics. Output stops there (nothing more is written to
+  stdout), the run goes on to its end and is saved with the model's answer
+  (`--resume` continues it; `--last-message` is still written), and one line
+  on stderr says so: "oxgraft: stdout closed; output stopped and the run
+  went on to its end (session <id>)", or "cannot write to stdout (<error>)"
+  for another error.
+- **AC88** (iterations 892-893; GRAFT-0216; extends AC2) A run that ended
+  done but whose stdout reader went away exits **141** (128 + SIGPIPE, what
+  a shell reports for a writer stopped by a closed pipe); another stdout
+  write error exits 1. A run that stopped (3) or failed (1) keeps its code.
+  Exit 101 (a panic) is never the result of a stdout write.
+- **AC89** (iteration 893; GRAFT-0216) AC86-AC88 hold for all of `run`'s
+  stdout: `--json` events, the `-q` answer and the streamed text of the
+  human view (also used by `chat`, which carries on without stdout). One
+  write holds one lock, so a line is never split between writers.

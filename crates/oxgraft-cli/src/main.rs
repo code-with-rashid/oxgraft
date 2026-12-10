@@ -8,6 +8,7 @@ mod profiles;
 mod render;
 mod restrict;
 mod secrets;
+mod stdout;
 mod suggest;
 mod trust;
 
@@ -266,6 +267,9 @@ const LOCAL_CONTEXT_WINDOW: u64 = 32_768;
 const EXIT_ERROR: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 const EXIT_STOPPED: u8 = 3;
+/// A run whose stdout reader went away (GRAFT-0216, SPEC-0004 AC88): 128 + SIGPIPE,
+/// the status a shell reports for a writer killed by a closed pipe.
+const EXIT_STDOUT_CLOSED: u8 = 141;
 
 fn available() -> Available {
     available_with(Vec::new(), &[], None, false)
@@ -1818,8 +1822,8 @@ fn run(
     let before = session.checkpoints.len();
     let mut out = |e: &Event| {
         if json {
-            println!("{}", e.to_jsonl());
-            let _ = std::io::stdout().flush();
+            // One whole line per event, whatever the pipe does (GRAFT-0216).
+            stdout::line(&e.to_jsonl());
         } else if output.quiet {
             if let Event::Warning { message } = e {
                 render::warn(message);
@@ -1841,9 +1845,9 @@ fn run(
         // the answer is written as the model gave it (SPEC-0004 AC79).
         if !answer.is_empty() {
             if std::io::stdout().is_terminal() {
-                println!("{}", render::plain(&answer));
+                stdout::line(&render::plain(&answer));
             } else {
-                println!("{answer}");
+                stdout::line(&answer);
             }
         }
         if let Status::Stopped(reason) | Status::Failed(reason) = &outcome.status {
@@ -1864,7 +1868,23 @@ fn run(
     if let Some(path) = &output.last_message {
         std::fs::write(path, &answer).map_err(|e| (EXIT_ERROR, format!("{}: {e}", path.display())))?;
     }
-    Ok(status_code(&outcome.status))
+    let code = status_code(&outcome.status);
+    // Output stopped (GRAFT-0216, SPEC-0004 AC88): the run still went on to
+    // its end and was saved; say so once, on stderr (never panicking there
+    // either). A run that stopped or failed keeps its own code.
+    if let Some((broken_pipe, message)) = stdout::failure() {
+        let why = if broken_pipe { "stdout closed".to_string() } else { format!("cannot write to stdout ({message})") };
+        let id = render::escape_for_display(&session.id);
+        let session_note = if session.ephemeral { "ephemeral, not saved".to_string() } else { format!("session {id}") };
+        let _ = writeln!(
+            std::io::stderr(),
+            "oxgraft: {why}; output stopped and the run went on to its end ({session_note})"
+        );
+        if code == 0 {
+            return Ok(if broken_pipe { EXIT_STDOUT_CLOSED } else { EXIT_ERROR });
+        }
+    }
+    Ok(code)
 }
 
 /// Read a free-text approval answer (GRAFT-0078, review fix): yes/always phrasings
