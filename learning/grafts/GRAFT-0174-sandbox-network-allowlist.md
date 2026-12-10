@@ -144,7 +144,10 @@ tests `refusals_go_to_the_session_that_caused_them`,
 `/tmp/oxgraft-net-<pid>-<n>/proxy.sock` directories were never removed. The
 Linux forwarder now gets its channel to the proxy as stdin and passes each
 connection with `SCM_RIGHTS`, so there is no socket file at all. SPEC-0006
-AC107; checked in `sandboxed_curl_reaches_only_listed_hosts`.
+AC107; checked in `sandboxed_curl_reaches_only_listed_hosts`. Since
+iteration 906 that check compares the temp directory before and after the
+test's runs, so a directory left by a pre-291 build whose pid the test
+process gets again is not taken for a leak.
 
 ## Review fix (iteration 292)
 

@@ -82,11 +82,24 @@ fn run(ws: &Path, proxy: &Arc<sandbox_net::Proxy>, cmd: &str) -> (String, String
     (String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string(), denied)
 }
 
+/// The temp directory's entries named as the proxy's socket directories were
+/// before review fix 291 (`oxgraft-net-<pid>-<n>`), with when each last changed.
+fn socket_dirs() -> Vec<(std::ffi::OsString, Option<std::time::SystemTime>)> {
+    let ours = format!("oxgraft-net-{}-", std::process::id());
+    std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&ours))
+        .map(|e| (e.file_name(), e.metadata().and_then(|m| m.modified()).ok()))
+        .collect()
+}
+
 #[test]
 fn sandboxed_curl_reaches_only_listed_hosts() {
     let Some(ws) = workspace("e2e") else { return };
     let (up, _) = fake_upstream();
     let proxy = proxy_to(up);
+    let before = socket_dirs();
 
     // Plain HTTP through the proxy variables the forwarder set.
     let (out, err, _) =
@@ -114,14 +127,12 @@ fn sandboxed_curl_reaches_only_listed_hosts() {
     // Bypassing the proxy finds no network at all.
     let (out, err, _) = run(&ws, &proxy, "curl -sS --max-time 5 --noproxy '*' http://1.1.1.1/ && echo REACHED");
     assert!(!out.contains("REACHED"), "{out}\n{err}");
-    // SPEC-0006 AC107 (review fix 291): no socket directory was made for it.
-    let ours = format!("oxgraft-net-{}-", std::process::id());
-    let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&ours))
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    // SPEC-0006 AC107 (review fix 291): no socket directory was made for it,
+    // nor written into. Compared with what was there before: builds from
+    // before the fix left such directories behind, and one whose pid is ours
+    // again isn't this run's (iteration 906).
+    let made: Vec<_> = socket_dirs().into_iter().filter(|d| !before.contains(d)).collect();
+    assert!(made.is_empty(), "{made:?}");
     let _ = std::fs::remove_dir_all(&ws);
 }
 
