@@ -305,6 +305,11 @@ delete it here and record the decision in the iteration log.
 
 ### 9. Grafts, evals and upstream
 
+0. **Watch mode and pre-releases (880–884).** `--git` reported nothing
+   stale though codex shipped 355 commits of 0.177 alphas, because
+   `tag_pattern` matches stable tags only. Report pre-release drift too
+   (codex, gemini-cli, qwen-code)? Should `git replace`/`update-ref
+   refs/replace/` be git-rails history rewrites?
 1. **Real-model smoke tests** (Anthropic, OpenAI-compatible, Ollama;
    streaming on and off) need your keys. Every graft is still `trial`, and no
    graft is proposed for `adopted` or for `profiles/default.toml`. (Next up;

@@ -228,6 +228,10 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Independent regression review of 874–879: report review-regress13: 4 serious (NEW), 3 correctness, 2 minor
   - [ ] (885–889) git rails: newline/`#` inside an everyday-ssh value, exec values and refspecs known only at runtime (`$(…)`, backticks), exec lines a line-given sequence editor writes into `rebase -i`, `HOME` set by `for`/`read`/`printf -v`/`+=`/`declare -n`, `HOME=` prefix on a non-git command wrongly sticky
   - [ ] (890–891) headers helper: mask JSON-/URL-escaped, case-changed and partial echoes of fetched values; reader thread and leftovers after a non-zero exit
+- [x] (880–884) Upstream watch round: codex/gemini-cli pre-releases, warp, roo-code first review, continue; GRAFT-0216–0218 proposed
+  - [ ] (892–893) GRAFT-0216: headless `--json` output survives a nonblocking or closed stdout (verified panic, exit 101, session loses the answer)
+  - [ ] (894–895) GRAFT-0217: Oxgraft's own git commands ignore `refs/replace/` (`GIT_NO_REPLACE_OBJECTS=1`)
+  - [ ] (896–897) GRAFT-0218: stdio MCP servers stopped in steps (close stdin, SIGTERM group, SIGKILL)
   - [x] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
   - [x] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
@@ -632,3 +636,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 04:11: merged 877–879 (headers helper: no wait on background children, process-group kill on timeout, fetched values masked in provider errors); full check (check-139) passes.
 - 2026-12-10 04:18: merged 874–876 (git rails: line-given commands judged as command lines, HOME/XDG_CONFIG_HOME on git lines, ext::/GIT_SSH/proxy/exec-path far-side programs); full check (check-140) passes. Next: review-regress13 of 874–879.
 - 2026-12-10 04:25: review-regress13 of 874–879: 4 serious NEW rails gaps (newline in everyday-ssh value, `$(…)` exec values, sequence-editor todo lines, HOME via for/read/printf -v), masking misses escaped echoes; queued 885–891, 2 fix agents started (R148–R149).
+- 2026-12-10 04:33: watch round 880–884 merged (5 harnesses; GRAFT-0216 headless stdout panic, 0217 replace refs, 0218 graceful MCP shutdown proposed; 0216 and 0217 bugs reproduced). Started 3 implementation agents (892–897, R150–R152).
