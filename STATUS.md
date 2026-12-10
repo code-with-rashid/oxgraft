@@ -214,6 +214,10 @@ delete it here and record the decision in the iteration log.
    Make `HOME`/`XDG_CONFIG_HOME` a rail on every profile like
    `GIT_CONFIG_GLOBAL`? Keep the everyday-ssh allowlist for `GIT_SSH_COMMAND`
    or ask on every one? Narrow `--exec-path` to fetching/pushing subcommands?
+   Review-regress13 asks: should a push refspec known only at runtime
+   (`git push o $(…)`) ask even without force (in flight, 885–889)? Is
+   `PATH=./bin:$PATH git push` (agent-written `ssh`/`git-remote-*`) and
+   `git -C ../remote.git branch -D` on a local bare remote in scope?
 1. **Should a plain push to `main` ask?** Today only with
    `git_rails_protected_push = true`. (804–806)
 2. **Unnamed `--force-with-lease`.** Today it fails closed (asks). Keep? (804–806)
