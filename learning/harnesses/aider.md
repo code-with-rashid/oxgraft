@@ -48,6 +48,7 @@ Claims without "Verified" are what the docs say.
 - Unsupported scripting API; resumed sessions that don't restore the conversation by default.
 - (v0.86.2) Name-based reflection over a dependency (`dir(litellm)` entries ending in `Error`) broke at runtime when the dependency added a non-exception class with that suffix ([08165c5](https://github.com/Aider-AI/aider/commit/08165c57a21636d0f995abf55de33fd9bbbcee94)). **Verified**
 - (v0.86.2) Two patch releases in ~a year with only model metadata, dependency bumps and Docker base-image changes: no harness-level change to edit formats, approvals or tools; low development velocity.
+- (main, 0.86.3.dev) `safe_abs_path()` failed on a symlink loop until [b2bec25](https://github.com/Aider-AI/aider/commit/b2bec25c2c785989d6456cb03321a61f539bcc86); path resolution must treat a loop as an error, not crash. Oxgraft resolves with `std::fs::canonicalize`, which returns `ELOOP` as an error (not checked end to end)
 
 ## Change log of our reviews
 
@@ -55,3 +56,4 @@ Claims without "Verified" are what the docs say.
 |---|---|---|---|
 | 2026-11-25 | first review at v0.86.0 | research agent for the Oxgraft build session | repo map, lint-fix loop, per-model edit formats; dead fuzzy fallback, no sandbox |
 | 2026-12-08 | v0.86.0 → v0.86.2 | autopilot review agent | model metadata (GPT-5.x, Claude 4.5/4.6, Gemini 3), error classification fixes, repo-map languages; no harness-level changes, no new grafts |
+| 2026-12-10 | v0.86.2 → main@5dc9490 (no new tag; 54 commits Feb–May 2026, version 0.86.3.dev) | watch round agent (iterations 907–911) | Model metadata (GPT-5.3–5.5, Opus 4.7, Sonnet 4.6, temperature off for Claude 4), "overeager" prompt flag, `/ok` alias, bash repo-map tags, `PermissionDeniedError` classified, symlink-loop fix, read-only/out-of-repo files with git off, no staging with `--no-auto-commits`. No harness-level change worth a graft; last commit 2026-05-22, so activity has slowed further. `last_reviewed` stays `v0.86.2` |
