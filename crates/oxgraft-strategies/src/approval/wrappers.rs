@@ -2243,16 +2243,245 @@ pub(super) fn assignment_words(part: &str) -> Option<Vec<String>> {
     (!toks.is_empty() && toks.iter().all(assigns)).then(|| toks.into_iter().map(|t| t.value).collect())
 }
 
-/// The words of `part` that read as assignments once quotes are removed (a
-/// prefix, an `export`, `declare` or `env` word, or any argument), each as
-/// `(value, raw)`: its text with quotes removed and as written (GRAFT-0215,
-/// review fix, iteration 875).
-pub(super) fn assignment_texts(part: &str) -> Vec<(String, String)> {
+/// The value [`assignment_texts`] gives a variable set by a form other than
+/// an assignment word (`read HOME`, `printf -v HOME`, `for HOME in …`): only
+/// known when it runs.
+pub(super) const SET_AT_RUNTIME: &str = "${OXGRAFT_SET}";
+
+/// The name [`assignment_texts`] gives a variable whose name is only known
+/// when it runs (`read "$v"`, `printf -v "$n"`, a nameref with no target
+/// yet, `declare -n r; r=HOME`): it may be any variable.
+pub(super) const ANY_NAME: &str = "${OXGRAFT_NAME}";
+
+/// One variable `part` sets, as [`assignment_texts`] reads it.
+pub(super) struct AssignmentText {
+    /// `NAME=VALUE` with quotes removed (`VALUE` [`SET_AT_RUNTIME`] when it
+    /// is only known when it runs, `NAME` [`ANY_NAME`] when the name is).
+    pub value: String,
+    /// The word as written (the whole part for a form other than an
+    /// assignment word).
+    pub raw: String,
+    /// It applies only to the command it prefixes, and goes with it: a
+    /// prefix (`HOME=/x cargo test`) of a command word written out that is
+    /// not a special builtin or declaration (whose prefixes persist in
+    /// `sh`), or an `env` word (`env HOME=/x cargo test`). Every other form
+    /// (a lone assignment, `export`, `declare`, `read`, an argument) persists
+    /// for the rest of the line.
+    pub scoped: bool,
+}
+
+/// Command words whose prefix assignments persist in the shell (POSIX
+/// special builtins, which `sh` keeps them for, and the declaration
+/// builtins), or that run in it.
+const PERSISTING: &[&str] = &[
+    ":", ".", "source", "break", "continue", "eval", "exec", "exit", "export", "readonly", "return", "set", "shift",
+    "times", "trap", "unset", "local", "declare", "typeset", "builtin", "command",
+];
+
+/// The variables `part` sets (GRAFT-0215, review fixes, iterations 875 and
+/// 888): every word that reads as an assignment once quotes are removed (a
+/// prefix, an `export`, `declare` or `env` word, or any argument), also an
+/// append (`HOME+=/x`) or an array element (`HOME[0]=/x`, which sets the
+/// scalar), each `(value, raw)` its text with quotes removed and as written;
+/// and the forms that set one without an assignment word, with a value
+/// [`SET_AT_RUNTIME`]: `read [-a] NAME…`, `printf -v NAME`, `mapfile` and
+/// `readarray NAME`, `getopts OPTS NAME`, `for`/`select NAME in …`, a
+/// nameref (`declare`/`local`/`typeset -n r=NAME`, which a later `r=…`
+/// sets), `${NAME:=v}`/`${NAME=v}`, also behind `builtin`, `command` and
+/// `eval`. A name only known when it runs is [`ANY_NAME`].
+pub(super) fn assignment_texts(part: &str) -> Vec<AssignmentText> {
     let Some(toks) = tokens(part) else { return Vec::new() };
-    toks.into_iter()
-        .filter(|t| is_assignment(&t.value))
-        .map(|t| (t.value.clone(), part.get(t.start..t.end).unwrap_or_default().to_string()))
-        .collect()
+    // `do HOME=/x cargo test`, `if HOME=/x make; then`: a prefix after a
+    // reserved word.
+    let reserved = toks
+        .iter()
+        .take_while(|t| {
+            matches!(t.value.as_str(), "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "time")
+        })
+        .count();
+    let c = reserved + command_word(part, &toks[reserved..]);
+    let word = toks.get(c).filter(|t| !t.dynamic()).map(|t| t.value.as_str());
+    let prefix_scoped = word.is_some_and(|w| !PERSISTING.contains(&w));
+    // `env -i HOME=/x cmd`: env's assignments, up to its command.
+    let env_end = (word == Some("env")).then(|| {
+        let mut k = c + 1;
+        while toks.get(k).is_some_and(|t| t.value.starts_with('-') || assigned(&t.value).is_some()) {
+            k += 1;
+        }
+        k
+    });
+    let mut out = Vec::new();
+    for (k, t) in toks.iter().enumerate() {
+        let Some((name, value)) = assigned(&t.value) else { continue };
+        let scoped = (k >= reserved && k < c && prefix_scoped) || env_end.is_some_and(|end| k > c && k < end);
+        let raw = part.get(t.start..t.end).unwrap_or_default();
+        let raw = match raw.split_once('=') {
+            Some((_, r)) => format!("{name}={r}"),
+            None => raw.to_string(),
+        };
+        out.push(AssignmentText { value: format!("{name}={value}"), raw, scoped });
+    }
+    let runtime =
+        |name: &str| AssignmentText { value: format!("{name}={SET_AT_RUNTIME}"), raw: part.to_string(), scoped: false };
+    for name in set_names(&toks[c.min(toks.len())..], 0) {
+        out.push(runtime(&name));
+    }
+    // `: ${XDG_CONFIG_HOME:=/x}`: assigns when unset or empty.
+    let mut rest = part;
+    while let Some(at) = rest.find("${") {
+        rest = &rest[at + 2..];
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+        if end > 0 && (rest[end..].starts_with(":=") || rest[end..].starts_with('=')) {
+            out.push(runtime(&rest[..end]));
+        }
+    }
+    out
+}
+
+/// The name and value of an assignment word, an append (`NAME+=v`) or an
+/// array element (`NAME[i]=v`, `NAME[i]+=v`), the element's index dropped.
+fn assigned(word: &str) -> Option<(&str, &str)> {
+    let (left, value) = word.split_once('=')?;
+    let left = left.strip_suffix('+').unwrap_or(left);
+    let name = match left.split_once('[') {
+        Some((name, index)) if index.ends_with(']') => name,
+        Some(_) => return None,
+        None => left,
+    };
+    is_assignment(&format!("{name}=")).then_some((name, value))
+}
+
+/// The variables the command `toks` (from its command word) sets without
+/// an assignment word: see [`assignment_texts`]. `depth`: `eval`s followed.
+fn set_names(toks: &[Token], depth: usize) -> Vec<String> {
+    let mut k = 0;
+    while toks.get(k).is_some_and(|t| matches!(t.value.as_str(), "builtin" | "command" | "-p" | "--")) {
+        k += 1;
+    }
+    let Some(word) = toks.get(k) else { return Vec::new() };
+    let args = &toks[k + 1..];
+    let name = |t: &Token| -> Option<String> {
+        if t.dynamic() {
+            return Some(ANY_NAME.to_string());
+        }
+        let n = t.value.split_once('[').map_or(t.value.as_str(), |(n, _)| n);
+        is_assignment(&format!("{n}=")).then(|| n.to_string())
+    };
+    // Options as `read`, `mapfile` and `printf` take them: `valued` letters
+    // take a value (attached or the next word), and those in `targets` name
+    // a variable; every operand is a target when `operands`.
+    let read_like = |valued: &str, targets: &str, operands: bool| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut j = 0;
+        let mut options = true;
+        while let Some(t) = args.get(j) {
+            j += 1;
+            let v = t.value.as_str();
+            if options && v == "--" {
+                options = false;
+            } else if options && v.len() > 1 && v.starts_with('-') && !t.dynamic() {
+                for (at, letter) in v.char_indices().skip(1) {
+                    if !valued.contains(letter) {
+                        continue;
+                    }
+                    let attached = &v[at + letter.len_utf8()..];
+                    let value = if attached.is_empty() {
+                        j += 1;
+                        args.get(j - 1).and_then(name_of(targets.contains(letter)))
+                    } else if targets.contains(letter) {
+                        name_of(true)(&Token {
+                            value: attached.to_string(),
+                            pattern: attached.to_string(),
+                            ..t.clone()
+                        })
+                    } else {
+                        None
+                    };
+                    out.extend(value);
+                    break;
+                }
+            } else {
+                options = false;
+                if operands {
+                    out.extend(name(t));
+                }
+            }
+        }
+        out
+    };
+    // `((HOME++))`, `$((HOME-=1))` (read as a command word `HOME++`), `let
+    // HOME++`: arithmetic.
+    if let Some(target) = arithmetic_target(&word.value) {
+        return vec![target.to_string()];
+    }
+    match word.value.as_str() {
+        "let" => args.iter().filter_map(|t| arithmetic_target(&t.value)).map(str::to_string).collect(),
+        "read" => read_like("adinNptu", "a", true),
+        "printf" => read_like("v", "v", false),
+        "mapfile" | "readarray" => read_like("dnOsuCc", "", true),
+        "getopts" => args.get(1).and_then(name).into_iter().collect(),
+        "for" | "select" => args.first().filter(|t| !t.value.starts_with('(')).and_then(name).into_iter().collect(),
+        "declare" | "typeset" | "local" => {
+            let nameref = args.iter().take_while(|t| t.value.starts_with('-')).any(|t| t.value.contains('n'));
+            if !nameref {
+                return Vec::new();
+            }
+            args.iter()
+                .filter(|t| !t.value.starts_with('-'))
+                .filter_map(|t| match t.value.split_once('=') {
+                    // `declare -n r=HOME`: `r=…` sets HOME.
+                    Some((_, target)) => {
+                        name(&Token { value: target.to_string(), pattern: t.pattern.clone(), ..t.clone() })
+                    }
+                    // `declare -n r; r=HOME; r=/x`: any variable.
+                    None => Some(ANY_NAME.to_string()),
+                })
+                .collect()
+        }
+        "eval" if depth < 4 => {
+            let text = args.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" ");
+            let Some(inner) = tokens(&text) else { return vec![ANY_NAME.to_string()] };
+            // `eval "export HOME=/x"`: its assignment words count too.
+            let mut out: Vec<String> =
+                inner.iter().filter_map(|t| assigned(&t.value)).map(|(n, _)| n.to_string()).collect();
+            let c = command_word(&text, &inner);
+            out.extend(set_names(&inner[c.min(inner.len())..], depth + 1));
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The variable an arithmetic word changes other than with a plain
+/// assignment (which [`assigned`] reads): `NAME++`, `--NAME`, `NAME-=1`,
+/// `NAME<<=2` …
+fn arithmetic_target(word: &str) -> Option<&str> {
+    let (stepped, body) = match word.strip_prefix("++").or_else(|| word.strip_prefix("--")) {
+        Some(body) => (true, body),
+        None => (false, word),
+    };
+    let end = body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(body.len());
+    let (name, rest) = body.split_at(end);
+    let op = rest.trim_start();
+    let changes = stepped
+        || op.starts_with("++")
+        || op.starts_with("--")
+        || ["-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].iter().any(|o| op.starts_with(o));
+    (changes && is_assignment(&format!("{name}="))).then_some(name)
+}
+
+/// Reads an option's value as a variable name when `target`.
+fn name_of(target: bool) -> impl Fn(&Token) -> Option<String> {
+    move |t: &Token| {
+        if !target {
+            return None;
+        }
+        if t.dynamic() {
+            return Some(ANY_NAME.to_string());
+        }
+        let n = t.value.split_once('[').map_or(t.value.as_str(), |(n, _)| n);
+        is_assignment(&format!("{n}=")).then(|| n.to_string())
+    }
 }
 
 /// The values of the words of `part` that were quoted or are assignments

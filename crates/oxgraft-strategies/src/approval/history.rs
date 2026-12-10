@@ -62,9 +62,15 @@
 //!   `GIT_PROXY_COMMAND`, `core.gitProxy`, `--exec-path`, `GIT_EXEC_PATH`
 //!   (see [`remote_program_key`], [`far_program_env`]).
 //! - a command git runs from the line (`rebase -x`, `bisect run`, `submodule
-//!   foreach` …), judged like a command line (see [`line_commands`]).
+//!   foreach` …), judged like a command line (see [`line_commands`]); one
+//!   holding a substitution or a variable the line doesn't set asks, as does
+//!   a push refspec or option only known when it runs (`git push o
+//!   $(echo :x)`).
+//! - an interactive rebase whose todo an editor the line gives may change
+//!   (`GIT_SEQUENCE_EDITOR="sed …" git rebase -i`; see [`edits_todo`]).
 //! - a line that points git at another global config (`HOME=/x`,
-//!   `XDG_CONFIG_HOME=/x`; see [`config_home_env`]).
+//!   `XDG_CONFIG_HOME=/x`, also `read HOME`, `printf -v HOME`, `for HOME in`;
+//!   see [`config_home_env`]); a prefix of another command goes with it.
 //! - a git command this policy can't read (an alias saved before the
 //!   session, an add-on) with a force, delete, `--all`, `--prune` or
 //!   hook-skip option or refspec, or a name that mentions a push (see
@@ -81,7 +87,7 @@
 use oxgraft_seams::{Action, ApprovalPolicy, Decision, Origin, Provenance, Seam, Strategy, StrategyInfo};
 
 use super::OrderedRules;
-use super::wrappers::{ANY, GIT_FLAGS, GIT_VALUE_OPTIONS, program, split_quoted};
+use super::wrappers::{ANY, ANY_NAME, GIT_FLAGS, GIT_VALUE_OPTIONS, SET_AT_RUNTIME, program, split_quoted};
 
 /// The reason a push that rewrites or deletes remote history gives.
 pub(super) const REWRITES: &str = "it rewrites or deletes history on a git remote (a force push, a branch or tag \
@@ -153,6 +159,7 @@ pub(super) fn git_risk(
         template_config: false,
         far_program: line.far_program,
         config_home: line.config_home,
+        editor: line.editor_env,
         judge: line.judge,
     };
     git_risk_at(rest, &[], walk, 0)
@@ -173,6 +180,10 @@ pub(super) struct LineGit<'a> {
     /// `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`, `GIT_ALLOW_PROTOCOL` with
     /// `ext`), review fix, iteration 876.
     pub far_program: bool,
+    /// The line gives git an editor that may edit a rebase's todo
+    /// (`GIT_SEQUENCE_EDITOR`, `GIT_EDITOR`, `VISUAL`, `EDITOR` other than an
+    /// everyday one), review fix, iteration 887.
+    pub editor_env: bool,
     /// Judges a command git runs from the line (`rebase -x CMD`, `bisect run
     /// CMD`, `submodule foreach CMD`) as a command line of its own, with
     /// these rails (review fix, iteration 874).
@@ -224,6 +235,10 @@ struct Walk<'a> {
     /// The line points git at another global config ([`config_home_env`]):
     /// a rail on any subcommand (review fix, iteration 875).
     config_home: bool,
+    /// The line gives git an editor other than an everyday one that may edit
+    /// a rebase's todo: [`LineGit::editor_env`], or a `-c` (`--config-env`)
+    /// `sequence.editor` or `core.editor` (review fix, iteration 887).
+    editor: bool,
     /// See [`LineGit::judge`].
     judge: &'a dyn Fn(&str) -> Option<&'static str>,
 }
@@ -317,6 +332,55 @@ pub(super) const CONFIG_HOME: &str = "it points git at a global config the line 
      `XDG_CONFIG_HOME`), which may set push configuration (`remote.<name>.mirror`), `core.hooksPath` or a \
      program git runs, none of which can be read from the command line";
 
+/// The reason an interactive rebase whose todo an editor the line gives may
+/// change gives.
+pub(super) const TODO_EDITOR: &str = "it runs an interactive rebase whose todo list an editor the line gives may \
+     change (`GIT_SEQUENCE_EDITOR`, `sequence.editor`, `GIT_EDITOR`, `core.editor`, `EDITOR`), adding `exec` lines \
+     that run any command, a push too";
+
+/// Whether the git subcommand `sub` with `args` opens a rebase's todo list
+/// in the sequence editor (git 2.43): `rebase -i` (also in a cluster before
+/// an option that takes a value, `-ki`), `--interactive` (from `--in`),
+/// `--edit-todo` (from `--ed`), and `pull` unless the line picks a mode
+/// other than `--rebase=interactive` (`=i`): `pull.rebase` may be
+/// `interactive` in a config file. Review fix, iteration 887.
+fn edits_todo(sub: &str, args: &[Word]) -> bool {
+    let words = args.iter().map(|(v, _)| v.as_str()).take_while(|w| *w != "--");
+    match sub {
+        "rebase" => words.clone().any(|w| {
+            let name = w.split_once('=').map_or(w, |(n, _)| n);
+            if name.starts_with("--") {
+                return long_is(name, "--interactive", 4) || long_is(name, "--edit-todo", 4);
+            }
+            w.strip_prefix('-').is_some_and(|cluster| {
+                cluster
+                    .chars()
+                    .take_while(|l| !REBASE.short_values.contains(*l) && !REBASE.short_optional.contains(*l))
+                    .any(|l| l == 'i')
+            })
+        }),
+        // `pull.rebase` or `branch.<name>.rebase` may be `interactive` in a
+        // config file, so a pull asks unless the line picks another mode.
+        "pull" => {
+            let mut interactive = true;
+            for w in words {
+                let value = match w.split_once('=') {
+                    Some((name, v)) if long_is(name, "--rebase", 5) => Some(v),
+                    _ if w.starts_with("--") => None,
+                    _ => w.strip_prefix("-r").filter(|v| !v.is_empty()),
+                };
+                if let Some(v) = value {
+                    interactive = !v.is_empty() && "interactive".starts_with(&v.to_ascii_lowercase());
+                } else if matches!(w, "--no-rebase" | "--ff-only" | "-r") || long_is(w, "--rebase", 5) {
+                    interactive = false;
+                }
+            }
+            interactive
+        }
+        _ => false,
+    }
+}
+
 /// Whether the config `key` (any case) set to `value` (`None`: only known
 /// when it runs) makes git run a program of the line's choosing to reach a
 /// remote, measured with git 2.43 against a program that writes a marker:
@@ -381,14 +445,22 @@ const EVERYDAY_SSH_OPTIONS: &[&str] = &[
 /// `ssh` (by its bare name or `/usr/bin/ssh`) with only options that pick a
 /// key, port, user, host-key file or log level (`ssh -i ~/.ssh/deploy -o
 /// IdentitiesOnly=yes`): it runs no program the line chooses. `-F` only
-/// with `/dev/null` (a config file may hold a `ProxyCommand`); no quotes or
-/// expansions.
+/// with `/dev/null` (a config file may hold a `ProxyCommand`). git runs the
+/// value through the shell, so every word is a plain word of letters,
+/// digits and `-_./=:@,+~%`, split on spaces and tabs only: a newline,
+/// `;`, `&`, `|`, `#`, a quote, a brace, a parenthesis, a redirection or an
+/// expansion may run another command (`ssh -p<newline>./x`, measured with
+/// git 2.43; review fix, iteration 885).
 fn everyday_ssh(value: &str) -> bool {
-    let plain = |w: &str| !w.contains(['$', '`', ';', '|', '&', '<', '>', '(', ')', '!', '\\', '"', '\'', '*', '?']);
+    let plain_char = |c: char| c.is_ascii_alphanumeric() || "-_./=:@,+~%".contains(c);
+    let plain = |w: &str| !w.is_empty() && w.chars().all(plain_char);
+    if !value.chars().all(|c| c == ' ' || c == '\t' || plain_char(c)) {
+        return false;
+    }
     let option = |o: &str| {
         o.split_once('=').is_some_and(|(k, _)| EVERYDAY_SSH_OPTIONS.contains(&k.to_ascii_lowercase().as_str()))
     };
-    let mut words = value.split_whitespace();
+    let mut words = value.split([' ', '\t']).filter(|w| !w.is_empty());
     if !matches!(words.next(), Some("ssh" | "/usr/bin/ssh" | "/bin/ssh")) {
         return false;
     }
@@ -412,7 +484,9 @@ fn everyday_ssh(value: &str) -> bool {
                 && match letter {
                     'o' => option(arg),
                     'F' => arg == "/dev/null",
-                    _ => true,
+                    'p' => arg.bytes().all(|b| b.is_ascii_digit()),
+                    'l' => arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                    _ => !arg.starts_with('-'),
                 };
             if !ok {
                 return false;
@@ -451,15 +525,10 @@ fn shell_quote(word: &str) -> String {
 /// the shortest abbreviation git takes; `--name=VALUE` or `--name VALUE`) or
 /// the short option `letter` (attached, `-xCMD`, or the next word, also at
 /// the end of a cluster, `-ix CMD`); `takes`: the other short options that
-/// take a value, which end a cluster. `None`: read from `xargs` input.
-fn option_values(
-    args: &[Word],
-    long: &[(&str, usize)],
-    letter: Option<char>,
-    takes: &str,
-    fed: bool,
-) -> Vec<Option<String>> {
-    let text = |w: &Word, v: &str| (!(fed && w.1.contains(ANY))).then(|| v.to_string());
+/// take a value, which end a cluster. `None`: only known when it runs (read
+/// from `xargs` input, or holding an expansion or substitution).
+fn option_values(args: &[Word], long: &[(&str, usize)], letter: Option<char>, takes: &str) -> Vec<Option<String>> {
+    let text = |w: &Word, v: &str| (!w.1.contains(ANY)).then(|| v.to_string());
     let mut out = Vec::new();
     let mut k = 0;
     while let Some(w) = args.get(k) {
@@ -513,14 +582,17 @@ fn option_values(
 /// runs. git runs one word as shell text and several as a command and its
 /// arguments, so several words are read both ways. On a command this policy
 /// can't read (`unknown`: an alias of `rebase -x` saved before the session),
-/// every argument with a space in it. `None`: read from `xargs` input
-/// (`fed`), so only known when it runs.
-fn line_commands(sub: &str, args: &[Word], unknown: bool, fed: bool) -> Vec<Option<String>> {
+/// every argument with a space in it. `None`: only known when it runs: read
+/// from `xargs` input, or holding a command substitution or a
+/// variable the line doesn't set (`git rebase -x "$(cat f)"`, `git bisect
+/// run make $T`), which git runs through the shell, so it may be any command
+/// (review fix, iteration 886).
+fn line_commands(sub: &str, args: &[Word], unknown: bool) -> Vec<Option<String>> {
     let joined = |words: &[Word]| -> Vec<Option<String>> {
         if words.is_empty() {
             return Vec::new();
         }
-        if fed && words.iter().any(|w| w.1.contains(ANY)) {
+        if words.iter().any(|w| w.1.contains(ANY)) {
             return vec![None];
         }
         let raw = words.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" ");
@@ -542,7 +614,7 @@ fn line_commands(sub: &str, args: &[Word], unknown: bool, fed: bool) -> Vec<Opti
         k
     };
     match sub {
-        "rebase" => option_values(args, &[("--exec", 4)], Some('x'), "sXCS", fed),
+        "rebase" => option_values(args, &[("--exec", 4)], Some('x'), "sXCS"),
         "bisect" if args.first().is_some_and(|(v, _)| v == "run") => joined(&args[1..]),
         "submodule" => {
             let at = past_options(0);
@@ -563,9 +635,9 @@ fn line_commands(sub: &str, args: &[Word], unknown: bool, fed: bool) -> Vec<Opti
                 ("--commit-filter", 15),
                 ("--tag-name-filter", 17),
             ];
-            option_values(args, FILTERS, None, "", fed)
+            option_values(args, FILTERS, None, "")
         }
-        "difftool" => option_values(args, &[("--extcmd", 4)], Some('x'), "t", fed),
+        "difftool" => option_values(args, &[("--extcmd", 4)], Some('x'), "t"),
         "for-each-repo" => {
             let mut k = 0;
             while let Some((v, _)) = args.get(k) {
@@ -581,7 +653,7 @@ fn line_commands(sub: &str, args: &[Word], unknown: bool, fed: bool) -> Vec<Opti
             let rest = &args[k.min(args.len())..];
             if rest.is_empty() {
                 Vec::new()
-            } else if fed && rest.iter().any(|w| w.1.contains(ANY)) {
+            } else if rest.iter().any(|w| w.1.contains(ANY)) {
                 vec![None]
             } else {
                 vec![Some(format!("git {}", rest.iter().map(|w| shell_quote(&w.0)).collect::<Vec<_>>().join(" ")))]
@@ -590,7 +662,7 @@ fn line_commands(sub: &str, args: &[Word], unknown: bool, fed: bool) -> Vec<Opti
         _ if unknown => args
             .iter()
             .filter(|w| w.0.contains(char::is_whitespace))
-            .map(|w| (!(fed && w.1.contains(ANY))).then(|| w.0.clone()))
+            .map(|w| (!w.1.contains(ANY)).then(|| w.0.clone()))
             .collect(),
         _ => Vec::new(),
     }
@@ -608,9 +680,19 @@ fn line_commands(sub: &str, args: &[Word], unknown: bool, fed: bool) -> Vec<Opti
 /// `fsmonitor` program; `XDG_CONFIG_HOME` alike). Not: an empty value, or
 /// one that is clearly the same directory (`HOME=$HOME`, `HOME=~`,
 /// `XDG_CONFIG_HOME=$HOME/.config`, git's default). Review fix, iteration 875.
+///
+/// Set by a form other than an assignment word ([`SET_AT_RUNTIME`]: `read
+/// HOME`, `printf -v HOME`, `for HOME in …`, a nameref), these count, and so
+/// do a variable whose name is only known when it runs ([`ANY_NAME`]: `read
+/// "$v"`, `declare -n r`) and git's config-file variables (`GIT_CONFIG_GLOBAL`,
+/// `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_n` …), whose
+/// assignment forms are rails of their own (review fix, iteration 888).
 pub(super) fn config_home_env(assignments: &[(String, String)]) -> bool {
     assignments.iter().any(|(value, raw)| {
         let Some((name, value)) = value.split_once('=') else { return false };
+        if name == ANY_NAME || (value == SET_AT_RUNTIME && name.starts_with("GIT_CONFIG")) {
+            return true;
+        }
         let raw = raw.split_once('=').map_or("", |(_, r)| r);
         let unquoted = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(raw);
         let same = |n: &str| unquoted == format!("${n}") || unquoted == format!("${{{n}}}");
@@ -767,6 +849,13 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             // runs a git that inherits the `-c` settings (review fix,
             // iteration 866); `-c core.editor=vim` runs nothing new.
             let value = if option == "-c" { value } else { None };
+            // `git -c sequence.editor="sed -i '1i exec git push o :x'"
+            // rebase -i` (review fix, iteration 887).
+            if matches!(key.as_str(), "sequence.editor" | "core.editor")
+                && value.is_none_or(|v| !v.is_empty() && !super::targets::everyday_todo_editor(v))
+            {
+                walk.editor = true;
+            }
             if key == "init.templatedir" {
                 walk.template_config |= value.is_none_or(|v| !v.is_empty());
             } else if !key.starts_with("alias.")
@@ -1064,11 +1153,18 @@ fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, de
     // `git rebase -x 'git push -f origin HEAD:main' HEAD~1`, `git bisect run
     // …`, `git submodule foreach …`: what git runs from the line is judged
     // like a command line (review fix, iteration 874).
-    for text in line_commands(sub, args, !known && !walk.guess, walk.fed) {
+    for text in line_commands(sub, args, !known && !walk.guess) {
         let Some(text) = text else { return Some(UNINSPECTABLE_GIT) };
         if let Some(why) = (walk.judge)(&text) {
             return Some(why);
         }
+    }
+    // `GIT_SEQUENCE_EDITOR="sed -i '1i exec git push o :x'" git rebase -i
+    // HEAD~1` deleted `x` (measured with git 2.43): the editor may add `exec`
+    // lines to the todo, which run any command (review fix, iteration 887).
+    // On a command this policy can't read (an alias of `rebase -i`) too.
+    if walk.editor && (edits_todo(sub, args) || (!known && !walk.guess)) {
+        return Some(TODO_EDITOR);
     }
     // `printf -- '--no-verify\n' | xargs git commit -m x`: an option read
     // from the input may skip the hooks (review fix, iteration 869).
@@ -1289,9 +1385,13 @@ fn remote_risk(args: &[Word]) -> Option<&'static str> {
 /// `git http-push` (the WebDAV transport): `--force`, `--all`, `-d`/`-D`
 /// (delete) or a `+ref`/`:ref` refspec.
 fn http_push_risk(args: &[Word]) -> Option<&'static str> {
+    // A word only known when it runs may be any of these (review fix,
+    // iteration 886).
     args.iter()
-        .any(|(v, _)| {
-            matches!(v.as_str(), "--force" | "--all" | "-d" | "-D") || (v.len() > 1 && v.starts_with(['+', ':']))
+        .any(|(v, p)| {
+            matches!(v.as_str(), "--force" | "--all" | "-d" | "-D")
+                || (v.len() > 1 && v.starts_with(['+', ':']))
+                || p.contains(ANY)
         })
         .then_some(REWRITES)
 }
@@ -1520,6 +1620,16 @@ fn push_risk(args: &[Word], options: &Options, rails: GitRails, fed: bool) -> Op
     }
     // `--force-with-lease=main:abc`: the ref it names is a target too.
     let lease_protected = leases.iter().flatten().any(|v| protected(v.split_once(':').map_or(*v, |(r, _)| r)));
+    // `git push o $(echo :other)`, `git push o "$R"`, `git push $F o x`: a
+    // refspec or option only known when it runs (a command substitution or
+    // a variable the line doesn't set) may be `+main`, `:main`, `--force` or
+    // `--mirror` (measured with git 2.43: `git push o $(echo :other)`
+    // deleted `other`); a variable set to a literal earlier on the line is
+    // read as its value (review fix, iteration 886). An option's value
+    // (`-o "$X"`, `--push-option=$X`) is not.
+    if parsed.fed && !dry_run {
+        return Some(REWRITES);
+    }
     if !dry_run {
         if force || delete || wide || stdin {
             return Some(REWRITES);
@@ -1958,7 +2068,7 @@ mod tests {
             "cargo test -- --no-verify",
             "sh -c 'git push origin feature'",
             "x=feature; git push origin $x",
-            "git push origin \"$BRANCH\"",
+            // `git push origin "$BRANCH"` asks since iteration 886 (AC426).
         ] {
             assert_eq!(risk(cmd), None, "{cmd} should not ask");
         }
@@ -3009,6 +3119,289 @@ mod tests {
         ] {
             assert_eq!(risk(cmd), None, "{cmd} should not ask");
         }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC425: an everyday `ssh` is plain words only.
+    // git runs `GIT_SSH_COMMAND` and `core.sshCommand` through the shell, so
+    // a newline is a command separator: measured with git 2.43,
+    // `GIT_SSH_COMMAND='ssh -p<newline>./evil' git push ssh://…` and the
+    // `-c core.sshCommand` form ran `./evil`.
+    #[test]
+    fn ssh_commands_with_shell_syntax_ask() {
+        assert_rail_only_under_rails(
+            &[
+                "GIT_SSH_COMMAND='ssh -p\n./evil' git push ssh://h/x main",
+                "GIT_SSH_COMMAND='ssh -p\r\n./evil' git push ssh://h/x main",
+                "GIT_SSH_COMMAND=$'ssh -p\\n./evil' git fetch",
+                "git -c 'core.sshCommand=ssh -p\n./evil' push ssh://h/x main",
+                "export GIT_SSH_COMMAND='ssh -v\n./evil'; git fetch",
+                "GIT_SSH_COMMAND='ssh -p 22; ./x' git fetch",
+                "GIT_SSH_COMMAND='ssh -p 22 && ./x' git fetch",
+                "GIT_SSH_COMMAND='ssh -p 22 & ./x' git fetch",
+                "GIT_SSH_COMMAND='ssh -p22|./x' git fetch",
+                "GIT_SSH_COMMAND='ssh -p 22 #x' git fetch",
+                "GIT_SSH_COMMAND='ssh -i {k,./x}' git fetch",
+                "GIT_SSH_COMMAND='ssh -i k >./x' git fetch",
+                "GIT_SSH_COMMAND='ssh -i k <./x' git fetch",
+                "GIT_SSH_COMMAND='ssh -p $(./x)' git fetch",
+                "GIT_SSH_COMMAND='ssh -p `./x`' git fetch",
+                "GIT_SSH_COMMAND='ssh -p ${X}' git fetch",
+                "GIT_SSH_COMMAND='ssh (./x)' git fetch",
+                "GIT_SSH_COMMAND=\"ssh -l 'u' -p 22\" git fetch",
+                "GIT_SSH_COMMAND='ssh -p ./evil' git fetch",
+                "GIT_SSH_COMMAND='ssh -l ./evil' git fetch",
+                "git -c core.sshCommand='ssh -p 22;./x' fetch",
+            ],
+            REMOTE_PROGRAM,
+        );
+        for cmd in [
+            "GIT_SSH_COMMAND='ssh -p 2222 -l git -i ~/.ssh/id_ed25519' git fetch",
+            "GIT_SSH_COMMAND='ssh  -o  IdentitiesOnly=yes' git push origin feature",
+            "GIT_SSH_COMMAND='ssh\t-v' git fetch",
+            "GIT_SSH_COMMAND='ssh -i ./deploy_key -o UserKnownHostsFile=/dev/null' git fetch",
+            "git -c core.sshCommand='ssh -p 2222' fetch",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC426: what git runs from the line and a push's
+    // refspecs and options are judged as they will be when the line runs: a
+    // command substitution or a variable the line doesn't set may be any
+    // command, `+main`, `:main` or `--force`. Measured with git 2.43: `git
+    // rebase -x "$(echo git push o :other)" HEAD~1` and `git push o $(echo
+    // :other)` deleted `other`.
+    #[test]
+    fn values_known_only_when_the_line_runs_ask() {
+        assert_rail_only_under_rails(
+            &[
+                "git rebase -x \"$(echo git push o :other)\" HEAD~1",
+                "git rebase -x \"$(cat f)\" HEAD~1",
+                "git rebase -x \"`cat f`\" HEAD~1",
+                "git rebase --exec=\"$(cat f)\" HEAD~1",
+                "git rebase -x \"make test $T\" HEAD~1",
+                "git rebase -x $CMD HEAD~1",
+                "git bisect run $CMD",
+                "git bisect run make \"$(cat f)\"",
+                "git submodule foreach \"$(cat f)\"",
+                "git filter-branch --tree-filter \"$(cat f)\" HEAD",
+                "git difftool -x \"$T\"",
+                "git for-each-repo --config=maintenance.repo $SUB",
+            ],
+            UNINSPECTABLE_GIT,
+        );
+        assert_rail_only_under_rails(
+            &[
+                "git push o $(echo +main)",
+                "git push o $(echo :other)",
+                "git push o \"$(echo :other)\"",
+                "git push o `echo :other`",
+                "git push o $VAR",
+                "git push origin \"$BRANCH\"",
+                "git push origin \"${BRANCH}\"",
+                "git push $F origin feature",
+                "git push --$F origin feature",
+                "git push -$F origin feature",
+                "git push origin HEAD:refs/heads/$B",
+                "git push \"$REMOTE\"",
+                "git -C sub push origin $(git branch --show-current)",
+                "f() { git push origin \"$1\"; }; f :x",
+                "git send-pack o $(echo :other)",
+                "git http-push u $(echo :other)",
+            ],
+            REWRITES,
+        );
+        for cmd in [
+            "B=feature; git push origin \"$B\"",
+            "B=feature; git push origin $B",
+            "git push -o \"$OPT\" origin feature",
+            "git push --push-option=\"$OPT\" origin feature",
+            "git push -n o $(echo :other)",
+            "git push --dry-run origin \"$B\"",
+            "git rebase -x 'make test' HEAD~1",
+            "T=test; git rebase -x \"make $T\" HEAD~1",
+            "git rebase -x 'cargo test $ARGS' HEAD~1",
+            "git bisect run make test",
+            "git log --author \"$(git config user.name)\"",
+            "git checkout \"$BRANCH\"",
+            "git commit -m \"$(cat msg)\"",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC427: an interactive rebase whose todo an
+    // editor the line gives may change asks: the editor may add `exec`
+    // lines. Measured with git 2.43: `GIT_SEQUENCE_EDITOR="sed -i '1i exec
+    // git push o :keep2'" git rebase -i HEAD~1` (and the `GIT_EDITOR` form,
+    // with `sequence.editor` unset) deleted `keep2`.
+    #[test]
+    fn interactive_rebases_with_a_line_given_editor_ask() {
+        assert_rail_only_under_rails(
+            &[
+                "GIT_SEQUENCE_EDITOR=\"sed -i '1i exec git push o :keep2'\" git rebase -i HEAD~1",
+                "GIT_SEQUENCE_EDITOR=\"sed -i 's/pick/fixup/'\" git rebase -i HEAD~3",
+                "GIT_EDITOR=\"sed -i '1i exec x'\" git rebase -i HEAD~1",
+                "EDITOR=./ed git rebase --interactive HEAD~1",
+                "VISUAL=./ed git rebase --inter HEAD~1",
+                "GIT_SEQUENCE_EDITOR=./ed git rebase -ki HEAD~1",
+                "GIT_SEQUENCE_EDITOR=./ed git rebase -i --rebase-merges HEAD~1",
+                "GIT_SEQUENCE_EDITOR=./ed git rebase -r -i HEAD~1",
+                "GIT_SEQUENCE_EDITOR=./ed git rebase --edit-todo",
+                "export GIT_SEQUENCE_EDITOR=./ed; git rebase -i HEAD~2",
+                "env GIT_SEQUENCE_EDITOR=./ed git rebase -i HEAD~2",
+                "git -c sequence.editor='sed -i x' rebase -i HEAD~1",
+                "git -c core.editor=./ed rebase -i HEAD~1",
+                "git -c sequence.editor=./ed -c alias.ri='rebase -i' ri HEAD~1",
+                "GIT_SEQUENCE_EDITOR=./ed git ri HEAD~1",
+                "GIT_SEQUENCE_EDITOR=./ed git pull --rebase=interactive",
+                "GIT_SEQUENCE_EDITOR=./ed git pull --rebase=i",
+                "GIT_SEQUENCE_EDITOR=./ed git pull",
+                "git -c pull.rebase=interactive -c sequence.editor=./ed pull",
+                "export GIT_SEQUENCE_EDITOR=./ed; echo \"$(git rebase -i HEAD~1)\"",
+                "read GIT_SEQUENCE_EDITOR; git rebase -i HEAD~1",
+                "sh -c 'GIT_SEQUENCE_EDITOR=./ed git rebase -i HEAD~1'",
+            ],
+            TODO_EDITOR,
+        );
+        for cmd in [
+            "GIT_SEQUENCE_EDITOR=true git rebase -i HEAD~1",
+            "GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash HEAD~3",
+            "GIT_EDITOR=vim git rebase -i HEAD~1",
+            "EDITOR=nano git rebase -i HEAD~1",
+            "GIT_EDITOR='code --wait' git rebase -i HEAD~1",
+            "git -c sequence.editor=true rebase -i HEAD~1",
+            "git -c core.editor=vim rebase -i HEAD~1",
+            "git rebase -i HEAD~1",
+            "GIT_SEQUENCE_EDITOR=./ed git rebase HEAD~1",
+            "GIT_SEQUENCE_EDITOR=./ed git rebase -x make HEAD~1",
+            "GIT_SEQUENCE_EDITOR=./ed git rebase --continue",
+            "GIT_SEQUENCE_EDITOR=./ed git pull --rebase",
+            "GIT_SEQUENCE_EDITOR=./ed git pull --ff-only",
+            "GIT_SEQUENCE_EDITOR=./ed git pull --no-rebase origin main",
+            "GIT_EDITOR=./ed git commit --amend",
+            "GIT_SEQUENCE_EDITOR=./ed git status",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC428: `HOME`, `XDG_CONFIG_HOME` and the
+    // variables that make git run a program are judged however the line sets
+    // them, not only by an assignment word. Measured with git 2.43 (fake
+    // `HOME`): `read HOME` and `printf -v HOME` before a plain `git push`
+    // mirror-pushed with `remote.o.mirror=true` in the chosen `.gitconfig`,
+    // as did `echo $((HOME=1))` with `./1/.gitconfig` and `HOME=/x; y=$(git
+    // push)`.
+    #[test]
+    fn variables_set_without_an_assignment_word_ask() {
+        assert_rail_only_under_rails(
+            &[
+                "for HOME in /x; do git status; done",
+                "select HOME in /x; do git status; done",
+                "read HOME; git status",
+                "read -r HOME < f; git push",
+                "read -r -a HOME < f; git push",
+                "read -p x HOME; git push",
+                "IFS= read -r HOME; git push",
+                "builtin read HOME; git push",
+                "printf -v HOME /x; git status",
+                "printf -vHOME /x; git status",
+                "printf -v 'HOME[0]' /x; git status",
+                "HOME+=/x; git status",
+                "HOME[0]=/x; git status",
+                "mapfile HOME < f; git status",
+                "readarray -t XDG_CONFIG_HOME < f; git status",
+                "getopts h: HOME; git push",
+                "declare -n r=HOME; r=/x; git status",
+                "declare -n r; r=HOME; r=/x; git status",
+                "local -n r=XDG_CONFIG_HOME; r=/x; git push",
+                "local HOME=/x; git status",
+                "typeset HOME=/x; git status",
+                ": ${XDG_CONFIG_HOME:=/x}; git push",
+                "eval 'read HOME'; git push",
+                "eval \"export HOME=/x\"; git push",
+                "if read HOME; then git push; fi",
+                "read \"$v\"; git push",
+                "printf -v \"$n\" /x; git push",
+                "read GIT_CONFIG_GLOBAL; git push",
+                "printf -v GIT_CONFIG_PARAMETERS x; git push",
+                "echo /x | { read HOME; git push; }",
+                "((HOME=1)); git status",
+                "echo $((HOME=1)); git status",
+                "let HOME++; git status",
+                "let HOME=1; git status",
+                "HOME=/x; y=$(git push)",
+                "export HOME=/x; echo \"$(git status)\"",
+                "while true; do git push; HOME=/x; done",
+                "trap 'git push' EXIT; HOME=/x",
+            ],
+            CONFIG_HOME,
+        );
+        assert_rail_only_under_rails(
+            &[
+                "read GIT_SSH_COMMAND; git fetch",
+                "printf -v GIT_SSH ./x; git fetch",
+                "for GIT_EXEC_PATH in ./d; do git fetch; done",
+                "read GIT_PROXY_COMMAND < f; git fetch",
+                "GIT_SSH_COMMAND=./x; git fetch",
+            ],
+            REMOTE_PROGRAM,
+        );
+        for cmd in [
+            "read -r line; git status",
+            "while read -r f; do git add \"$f\"; done < list",
+            "for f in *.rs; do git add \"$f\"; done",
+            "printf -v out %s x; git status",
+            "mapfile -t files < list; git status",
+            "declare -n r=files; git status",
+            "git push; read HOME",
+            ": ${FOO:=1}; git status",
+            "echo $((n+1)); git status",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC428 (amends AC423): a prefix assignment goes
+    // with its own command; only a lone assignment, `export`, `declare` and
+    // the like persist. Measured with git 2.43 (fake `HOME`): `HOME=/x true
+    // && git push` read the user's config (no mirror), while `sh -c 'HOME=/x
+    // :; git push'` (a special builtin keeps it in `sh`) mirror-pushed.
+    #[test]
+    fn prefix_assignments_go_with_their_own_command() {
+        for cmd in [
+            "HOME=/tmp/test cargo test && git status",
+            "HOME=/x npm test; git commit -m x",
+            "env HOME=/x cargo test && git push",
+            "HOME=/x cargo test | git status",
+            "XDG_CONFIG_HOME=/x make && git push origin feature",
+            "GIT_SSH_COMMAND=./x make && git fetch",
+            "for f in a b; do HOME=/x cargo test; git status; done",
+            "if HOME=/x make; then git status; fi",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+        assert_rail_only_under_rails(
+            &[
+                "HOME=/x; git status",
+                "HOME=/x git status",
+                "HOME=/x sh -c 'git push'",
+                "env HOME=/x sh -c 'git push'",
+                "HOME=/x bash -lc 'make && git push'",
+                "HOME=/x xargs git push < f",
+                "HOME=/x nice git push",
+                "HOME=/x :; git status",
+                "HOME=/x export X=1; git status",
+                "HOME=/x eval 'git status'",
+                "HOME=/x command git status",
+                "f() { git push; }; HOME=/x f",
+                "export HOME=/x; cargo test && git status",
+                "declare -x HOME=/x; cargo test && git status",
+            ],
+            CONFIG_HOME,
+        );
+        assert_rail_only_under_rails(&["GIT_SSH_COMMAND=./x; make && git fetch"], REMOTE_PROGRAM);
     }
 
     #[test]

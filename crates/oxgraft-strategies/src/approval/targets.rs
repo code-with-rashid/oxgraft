@@ -55,9 +55,9 @@ use std::rc::Rc;
 use super::history::{self, GitRails};
 use super::signals;
 use super::wrappers::{
-    ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_texts, assignment_words, command_args, git_call,
-    git_key_runs_programs, here_strings, prefix_assignments, program, shell_script_args, shell_sets, source_words,
-    split_quoted, text_words, unwrap,
+    ANY, ANY_NAME, PRINTERS, SET_AT_RUNTIME, SHELLS, Sets, Unwrapped, assignment_texts, assignment_words, command_args,
+    git_call, git_key_runs_programs, here_strings, prefix_assignments, program, shell_script_args, shell_sets,
+    source_words, split_quoted, text_words, unwrap,
 };
 
 const DELETES: &str =
@@ -222,7 +222,14 @@ pub(super) fn target_risk_with(command: &str, roots: &[String], git: Option<GitR
     let deletes = reorders(command, !vars.functions.is_empty()) && line_deletes(command);
     let saved = std::cell::RefCell::default();
     let git_aliases = git.map(|_| &saved);
-    walk(command, &mut Cx { roots, budget: Some(&budget), deletes, git, git_aliases, ..Cx::default() }, &mut vars, 0)
+    // A loop, a function, a `trap` or the background may run a git command
+    // written earlier on the line after a later `HOME=/x` (GRAFT-0215, review
+    // fix, iteration 888: `f() { git push; }; HOME=/x f`).
+    let git_reorders = git.is_some()
+        && reorders(command, !vars.functions.is_empty())
+        && command.split(|c: char| c.is_whitespace() || ";&|(){}`$'\"".contains(c)).any(|w| program(w) == "git");
+    let mut cx = Cx { roots, budget: Some(&budget), deletes, git, git_aliases, git_reorders, ..Cx::default() };
+    walk(command, &mut cx, &mut vars, 0)
 }
 
 /// Whether `command` has, anywhere in its text (quoted or not), an array
@@ -1386,6 +1393,30 @@ fn sets_program_env(part: &str) -> bool {
         };
         !everyday_git_setting(key, value)
     })
+}
+
+/// Whether `part` gives git an editor through a variable it reads one from
+/// for a rebase's todo (`GIT_SEQUENCE_EDITOR`, then `GIT_EDITOR`, `VISUAL`
+/// and `EDITOR` when `sequence.editor` is unset), as an assignment, an
+/// `export` or an `env` word, other than an everyday one
+/// ([`everyday_todo_editor`]): GRAFT-0215, review fix, iteration 887.
+fn sets_editor_env(part: &str) -> bool {
+    text_words(part).iter().any(|w| {
+        let Some((name, value)) = w.split_once('=') else { return false };
+        matches!(name, "GIT_SEQUENCE_EDITOR" | "GIT_EDITOR" | "VISUAL" | "EDITOR")
+            && !value.is_empty()
+            && !everyday_todo_editor(value)
+    })
+}
+
+/// Whether `value`, an editor git runs on a rebase's todo, is an everyday
+/// one that adds no line by itself: an editor from [`VIEWERS`] by its bare
+/// name and listed options (`vim`, `nano`, `code --wait`; a person edits
+/// the todo), or `true` or `:`, which keep it as it is (GRAFT-0215, review
+/// fix, iteration 887).
+pub(super) fn everyday_todo_editor(value: &str) -> bool {
+    matches!(value.trim(), "true" | ":" | "/bin/true" | "/usr/bin/true")
+        || (!value.trim().is_empty() && everyday_git_setting("sequence.editor", value))
 }
 
 /// Pagers and editors an everyday `core.pager`, `core.editor`,
@@ -2992,6 +3023,15 @@ struct Cx<'a> {
     /// remote ([`history::far_program_env`]: `GIT_SSH`, `GIT_EXEC_PATH` …):
     /// review fix, iteration 876; with `git` only.
     git_far_program: bool,
+    /// The line so far gives git an editor that may edit a rebase's todo
+    /// ([`sets_editor_env`]: `GIT_SEQUENCE_EDITOR`, `GIT_EDITOR`, `EDITOR`,
+    /// `VISUAL` other than an everyday one): review fix, iteration 887; with
+    /// `git` only.
+    git_editor_env: bool,
+    /// The line runs git and may run a part written earlier after a later
+    /// one ([`reorders`]): a variable that changes git's config or programs
+    /// asks wherever it is set (review fix, iteration 888; with `git` only).
+    git_reorders: bool,
 }
 
 impl Cx<'_> {
@@ -3058,11 +3098,33 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
     // (review fix 373: flattening them left `rm -r $(echo ~)` the target `$`).
     // They run in a subshell, so what they learn stays there.
     let (outer, inner) = lift_substitutions(command, *cx);
+    // Under the git rails a substitution is judged with what the line sets
+    // anywhere for git, as it is walked before the parts around it
+    // (`HOME=/x; y=$(git push)`, `export GIT_SEQUENCE_EDITOR=./e; echo
+    // "$(git rebase -i HEAD~1)"`): review fix, iteration 888.
+    let mut inner_cx = *cx;
+    if cx.git.is_some() && !inner.is_empty() {
+        for part in split_quoted(&flatten_groups(&outer)) {
+            let persistent: Vec<(String, String)> =
+                assignment_texts(part).into_iter().filter(|a| !a.scoped).map(|a| (a.value, a.raw)).collect();
+            inner_cx.git_config_home |= history::config_home_env(&persistent);
+            inner_cx.git_far_program |= history::far_program_env(&persistent);
+            inner_cx.git_program_env |= sets_program_env(part);
+            inner_cx.git_editor_env |= sets_editor_env(part);
+        }
+    }
     for inner in &inner {
         // `$((…))` is lifted as `$(` around `(…)`; bash never runs it.
         let arithmetic = inner.starts_with('(') && inner.ends_with(')');
-        if let Some(why) = walk(inner, &mut Cx { arithmetic, ..*cx }, &mut vars.clone(), depth + 1) {
+        let mut nested = Cx { arithmetic, ..inner_cx };
+        if let Some(why) = walk(inner, &mut nested, &mut vars.clone(), depth + 1) {
             return Some(why);
+        }
+        // `echo $((HOME=1)); git status`: arithmetic runs in this shell, so
+        // what it sets for git stays (review fix, iteration 888).
+        if arithmetic {
+            cx.git_config_home |= nested.git_config_home;
+            cx.git_far_program |= nested.git_far_program;
         }
     }
     // Subshells and groups: `(cd / && rm -r etc)`, `{ cd ~; rm -r x; }`.
@@ -3105,7 +3167,13 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
     let aligned = stand_ins(&flat) == inner.len();
     let line_printed = std::cell::OnceCell::new();
     let mut seen = 0;
+    // What the git rails knew before a prefix (`HOME=/x cargo test`) that
+    // goes with its own command (review fix, iteration 889).
+    let mut scoped_env: Option<(bool, bool)> = None;
     for (k, part) in parts.iter().enumerate() {
+        if let Some((home, far)) = scoped_env.take() {
+            (cx.git_config_home, cx.git_far_program) = (home, far);
+        }
         let count = if aligned { stand_ins(part) } else { 0 };
         let own = if aligned { inner.get(seen..seen + count) } else { None };
         seen += count;
@@ -3174,13 +3242,53 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         if cx.git.is_some() && sets_program_env(part) {
             cx.git_program_env = true;
         }
+        // `GIT_SEQUENCE_EDITOR="sed -i '1i exec …'" git rebase -i`: an
+        // editor that may add `exec` lines to a rebase's todo (review fix,
+        // iteration 887).
+        if cx.git.is_some() && sets_editor_env(part) {
+            cx.git_editor_env = true;
+        }
         // `HOME=/x git push`, `export XDG_CONFIG_HOME=/x`, `env GIT_SSH=./x
-        // git fetch`: sticky for the rest of the line, as an export may
-        // reach a later git (review fixes, iterations 875 and 876).
+        // git fetch`, `read HOME`, `printf -v HOME …`: sticky for the rest
+        // of the line, as an export may reach a later git (review fixes,
+        // iterations 875, 876 and 888), except a prefix or `env` word of a
+        // command other than a special builtin or a function the line
+        // defines, which goes with that command (`HOME=/tmp/t cargo test &&
+        // git status`; review fix, iteration 889).
         if cx.git.is_some() {
-            let assignments = assignment_texts(part);
-            cx.git_config_home |= history::config_home_env(&assignments);
-            cx.git_far_program |= history::far_program_env(&assignments);
+            let texts = assignment_texts(part);
+            let pairs = |scoped: bool| -> Vec<(String, String)> {
+                texts
+                    .iter()
+                    .filter(|a| (a.scoped && vars.functions.is_empty()) == scoped)
+                    .map(|a| (a.value.clone(), a.raw.clone()))
+                    .collect()
+            };
+            let (persistent, scoped) = (pairs(false), pairs(true));
+            let (home, far) = (history::config_home_env(&persistent), history::far_program_env(&persistent));
+            if cx.git_reorders && (home || far) {
+                return Some(if home { history::CONFIG_HOME } else { history::REMOTE_PROGRAM });
+            }
+            cx.git_config_home |= home;
+            cx.git_far_program |= far;
+            let kept = (cx.git_config_home, cx.git_far_program);
+            cx.git_config_home |= history::config_home_env(&scoped);
+            cx.git_far_program |= history::far_program_env(&scoped);
+            if (cx.git_config_home, cx.git_far_program) != kept {
+                scoped_env = Some(kept);
+            }
+            // `read GIT_EDITOR`, `printf -v GIT_SEQUENCE_EDITOR …`: a
+            // program only known when it runs.
+            for (name, _) in
+                persistent.iter().filter_map(|(v, _)| v.split_once('=')).filter(|(_, v)| *v == SET_AT_RUNTIME)
+            {
+                if name == ANY_NAME || names_a_command(name) {
+                    cx.git_program_env = true;
+                }
+                if name == ANY_NAME || name.contains("EDITOR") || name == "VISUAL" {
+                    cx.git_editor_env = true;
+                }
+            }
         }
         for word in text_words(part) {
             if let Some((name, value)) = word.split_once('=')
@@ -3338,6 +3446,9 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 vars.merge(&v);
             }
         }
+    }
+    if let Some((home, far)) = scoped_env {
+        (cx.git_config_home, cx.git_far_program) = (home, far);
     }
     cx.deletes = outer_deletes;
     None
@@ -3627,6 +3738,13 @@ fn step(
                 cx.cdpath = cx.cdpath || nested.cdpath;
                 cx.depth = nested.depth;
                 *vars = nested_vars;
+                // `eval 'export HOME=/x'; git push`, `if read HOME; then git
+                // push; fi`: what it sets stays for the line (GRAFT-0215,
+                // review fix, iteration 888).
+                cx.git_program_env |= nested.git_program_env;
+                cx.git_editor_env |= nested.git_editor_env;
+                cx.git_config_home |= nested.git_config_home;
+                cx.git_far_program |= nested.git_far_program;
             }
         }
         Unwrapped::Opaque => {
@@ -5251,6 +5369,7 @@ fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
                     program_env: cx.git_program_env,
                     config_home: cx.git_config_home,
                     far_program: cx.git_far_program,
+                    editor_env: cx.git_editor_env,
                     judge: &|text| git_line_command(text, cx, rails),
                 };
                 history::git_risk(rest, rails, cx.fed, cx.git_aliases, line)

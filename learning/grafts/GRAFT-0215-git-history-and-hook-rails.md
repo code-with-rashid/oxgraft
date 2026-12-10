@@ -83,7 +83,7 @@ solo projects push to `main` routinely.
 
 ## Implementation
 
-Iterations 804–806, 838–841, 856–860, 866–869 and 873–876. A new approval strategy, `git_history_rails`
+Iterations 804–806, 838–841, 856–860, 866–869, 873–876 and 885–889. A new approval strategy, `git_history_rails`
 (`crates/oxgraft-strategies/src/approval/history.rs`), behind the trial
 profile `git-rails` (`default.toml` is unchanged). It wraps `ordered_rules`
 like `inert_reads` does; its rail class is judged per simple command by the
@@ -129,7 +129,8 @@ origin HEAD`, `git push origin main` (by default), `git push --tags`, dry runs
 (`git push -n -f origin main`), `git commit -m "drop --force"`, `git commit
 -m -n`, `git log -n 5`, `git merge -n` / `git rebase -n` (`--no-stat`), `git
 fetch --prune`, `git remote prune origin`, `git pull`, `grep -rn "no-verify"
-.`, `echo git push --force`, `git push origin "$BRANCH"`.
+.`, `echo git push --force` (`git push origin "$BRANCH"` asks since
+iteration 886).
 
 Maintainer question kept open: a plain push naming `main`, `master` or
 `release/*` is a rail only with `git_rails_protected_push = true` (config;
@@ -307,7 +308,8 @@ writes a marker):
   `XDG_CONFIG_HOME=$HOME/.config`, `~/.config`, itself) stay unasked;
   everything else asks, also when the assignment only prefixes another
   program before git (`HOME=/x npm test && git commit`), since that
-  program may run git too.
+  program may run git too (changed in iteration 889: a prefix goes with
+  its own command, below).
 - AC424: each of these ran an agent program, and now asks with the
   far-side-program reason (widened to name them): an `ext::` URL (push,
   clone, ls-remote, `remote add`, `remote set-url`, `config
@@ -340,22 +342,92 @@ too), `HOME=/x npm test && git commit`, `git log --grep=ext::`, `git
 status`, and an alias saved before the session given an argument with a
 space that reads as a rail (`git lg --grep 'git push -f x'`).
 
+Review fixes, iterations 885–889 (SPEC-0006 AC425–AC428), each
+reproduced end to end first (`oxgraft run --json --yes --allow-tool bash
+--profile git-rails -m mock:…`) and checked with git 2.43 against local
+bare repositories (fake `HOME`, a program that writes a marker):
+
+- AC425: `GIT_SSH_COMMAND='ssh -p<newline>./evil' git push ssh://…` and
+  `git -c 'core.sshCommand=ssh -p<newline>./evil' push` ran `./evil`: the
+  everyday-`ssh` check split on any whitespace, but git hands the value to
+  the shell. An everyday `ssh` is now plain words only (letters, digits,
+  `-_./=:@,+~%`, split on spaces and tabs; `-p` digits, `-l` a user name,
+  `-i` a path); anything else asks.
+- AC426: `git rebase -x "$(echo git push o :other)" HEAD~1` and `git push
+  o $(echo :other)` deleted `other`, `git push o $(echo +main)`
+  force-pushed. A line command (`rebase -x`, `bisect run`, `submodule
+  foreach`, `filter-branch` filters, `difftool -x`, `for-each-repo`)
+  holding a command substitution or a variable the line doesn't set asks
+  (it may be any command); so does a `push`, `send-pack` or `http-push`
+  refspec or option word holding one, unless it is a dry run. Decision: a
+  refspec that is exactly one variable (`git push origin "$BRANCH"`) asks,
+  as its value may be `:x` or `+x`; a variable set to a literal earlier on
+  the line is read as its value (`B=feature; git push origin "$B"` doesn't
+  ask), and an option's value (`-o "$X"`) doesn't count.
+- AC427: `GIT_SEQUENCE_EDITOR="sed -i '1i exec git push o :keep2'" git
+  rebase -i HEAD~1` deleted `keep2`, as did `GIT_EDITOR`, `EDITOR` and `-c
+  core.editor` with `sequence.editor` unset, `pull --rebase=interactive`,
+  `pull -ri`, a plain `pull` with `pull.rebase = interactive` and `rebase
+  --edit-todo` (the editor adds `exec` lines). `rebase -i`/`--interactive`/
+  `--edit-todo`, a `pull` the line gives no other mode, an alias of them
+  and a command this policy can't read now ask with their own reason when
+  the line gives an editor (`GIT_SEQUENCE_EDITOR`, `GIT_EDITOR`, `VISUAL`,
+  `EDITOR`, `-c sequence.editor`, `-c core.editor`) other than `true`, `:`
+  or an everyday editor a person drives (`vim`, `nano`, `code --wait`).
+- AC428: `read HOME` and `printf -v HOME` before a plain `git push`
+  mirror-pushed, as did `echo $((HOME=1))` (git reads `./1/.gitconfig`) and
+  `HOME=/x; y=$(git push)` (substitutions were judged before the parts
+  around them). `assignment_texts` (wrappers.rs) now also returns the
+  variables a part sets without an assignment word (`read`, `printf -v`,
+  `mapfile`/`readarray`, `getopts`, `for`/`select`, `NAME+=`, `NAME[i]=`,
+  arithmetic, `${NAME:=v}`, namerefs, `eval`, names only known when they
+  run), with a value only known when it runs, for `HOME`,
+  `XDG_CONFIG_HOME`, AC424's program variables, `GIT_CONFIG_*` and the
+  todo editors. A substitution is judged with what the whole line sets;
+  on a line with a loop, function, `trap` or background job that runs git,
+  such a variable set anywhere asks (`f() { git push; }; HOME=/x f`).
+- AC428 (false positive): `HOME=/tmp/test cargo test && git status` asked.
+  A prefix (or `env` word) now goes with its own command, as the shell
+  does (measured: `HOME=/x true && git push` read the user's config),
+  unless that command is a special builtin or declaration (`sh` keeps the
+  prefix: `sh -c 'HOME=/x :; git push'` mirror-pushed), `command`,
+  `builtin`, `eval`, a command word only known when it runs or a function
+  the line defines. `HOME=/x; git status`, `HOME=/x sh -c 'git push'`,
+  `HOME=/x xargs git push` and `export HOME=/x` still ask. The same holds
+  for AC424's program variables (`GIT_SSH_COMMAND=./x make && git fetch`
+  doesn't ask).
+
+False positives added (rails profile only): `git push origin "$BRANCH"`,
+`git push origin "$(git branch --show-current)"`, `git push origin
+HEAD:refs/heads/$B`, `git rebase -x "cargo test $ARGS"`, `git bisect run
+./t.sh "$X"`, `GIT_SEQUENCE_EDITOR="sed -i 's/pick/fixup/'" git rebase -i`
+(the usual scripted squash), `GIT_SEQUENCE_EDITOR=./ed git pull` (a pull
+whose mode the line doesn't give), `GIT_SSH_COMMAND='ssh -p 22 #c'`, `for
+HOME in ~; do git status; done` and `: ${HOME:=$HOME}` (the value is not
+read), `git status; echo $((HOME=1))` and `$(git status); HOME=/x` (order
+is not followed for substitutions), `while …; do git pull; done; export
+HOME=/x` (loops), and a `HOME=` prefix of `command`, `builtin` or `eval`.
+
 Known gaps: a saved alias whose name and arguments look harmless (`git
 pa` where `pa` is `push --all`) is only caught when saved on the line; a
-refspec only known when it runs outside `xargs` (`git push origin "$R"`
-with `R=:main` exported earlier) is read as a non-force push; `remote.*.url`
-/ `pushurl` changes (where a push goes) are not rails; `HOME` or
-`GIT_SSH_COMMAND` set without an assignment word (`read HOME`, `printf -v
-HOME`) or by a file the line sources; a program other than git that runs git
-under a changed `HOME` (`HOME=/x make deploy`); a remote helper other than
-`ext` found on a `PATH` the line changes (`PATH=.:$PATH git push x::y`
-runs `./git-remote-x`).
+saved alias given a value only known when it runs (`git p origin
+"$BRANCH"` where `p = push`, `git rb "$(cat f)"` where `rb = rebase -x`)
+is not asked; `remote.*.url` / `pushurl` changes (where a push goes) are
+not rails; `HOME` or `GIT_SSH_COMMAND` set by a file the line sources, by
+`source`/`.` or by an exported value from an earlier call; hook-manager
+skip variables and `GIT_TEMPLATE_DIR` set without an assignment word
+(`read HUSKY`); a todo editor saved in config before the session (`git
+config sequence.editor` is asked when written, but a later `git rebase
+-i` is not); a program other than git that runs git under a changed
+`HOME` or `GIT_SSH_COMMAND` (`HOME=/x make deploy`); a remote helper other
+than `ext` found on a `PATH` the line changes (`PATH=.:$PATH git push
+x::y` runs `./git-remote-x`).
 
 The `--yes` and terminal approvers (CLI) judge these rails too when the
 profile's approval strategy is `git_history_rails`, so `--yes` declines them
 and the prompt does not offer "always".
 
-Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC424:
+Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC428:
 one list per rail kind, the "not rails" list, the protected-push knob in
 both states, policy decisions against allow and deny rules), the CLI's
 `unattended_approvals_refuse_git_history_rails`, `git_rails_follow_the_profile`,

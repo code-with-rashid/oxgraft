@@ -2809,3 +2809,87 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `protocol.ext.allow=never`, `protocol.file.allow=always`,
   `GIT_ALLOW_PROTOCOL=file:https`, an empty `core.gitProxy`, a plain `url.`
   rewrite, a bare `git --exec-path`, `git commit -m 'support ext:: urls'`.
+- **AC425** (GRAFT-0215, review fix, iteration 885; amends AC424) An
+  everyday `ssh` (AC424) is plain words only: git runs `GIT_SSH_COMMAND`
+  and `core.sshCommand` through the shell, so every character is a letter,
+  digit or one of `-_./=:@,+~%`, words are split on spaces and tabs only,
+  `-p` takes digits, `-l` a user name and `-i` a path. Measured with git
+  2.43: `GIT_SSH_COMMAND='ssh -p<newline>./evil' git push ssh://…` and
+  `git -c 'core.sshCommand=ssh -p<newline>./evil' push ssh://…` ran
+  `./evil`; both are now risk rails with AC416's reason, as is a value with
+  a carriage return, `;`, `&`, `|`, `#`, a quote, a brace, a parenthesis,
+  `<`, `>`, `$` or a backtick. Not rails: `ssh -p 2222 -l git -i
+  ~/.ssh/id_ed25519`, `ssh -o IdentitiesOnly=yes` with extra spaces or a
+  tab.
+- **AC426** (GRAFT-0215, review fix, iteration 886; amends AC397 and
+  AC422) Under `git_history_rails`, a value only known when the line runs
+  (a command substitution, `$(…)` or `` `…` ``, or a variable the line
+  doesn't set to a literal) is judged as anything: a command git runs from
+  the line (AC422: `rebase -x`, `bisect run`, `submodule foreach`, the
+  `filter-branch` filters, `difftool -x`, `for-each-repo`) holding one is a
+  risk rail, and so is a refspec or option word of `git push`, `send-pack`
+  or `http-push` holding one (it may be `+main`, `:main`, `--force` or
+  `--mirror`), unless the push is a dry run. Measured with git 2.43: `git
+  rebase -x "$(echo git push o :other)" HEAD~1` and `git push o $(echo
+  :other)` deleted `other`, `git push o $(echo +main)` force-pushed. A
+  variable set to a literal earlier on the line is read as its value
+  (`B=feature; git push origin "$B"`, `T=test; git rebase -x "make $T"`).
+  False positives accepted for the trial: `git push origin "$BRANCH"`,
+  `git push origin "$(git branch --show-current)"`, `git rebase -x "cargo
+  test $ARGS"`. Not rails: an option's value (`git push -o "$X"`), a dry
+  run, other subcommands (`git checkout "$BRANCH"`, `git commit -m "$(cat
+  msg)"`), single-quoted text git's shell expands later (`git rebase -x
+  'cargo test $ARGS'`).
+- **AC427** (GRAFT-0215, review fix, iteration 887) Under
+  `git_history_rails`, an interactive rebase whose todo list an editor the
+  line gives may change is a risk rail: `rebase -i` (also in a cluster,
+  `-ki`), `--interactive` (from `--in`), `--edit-todo` (from `--ed`), and
+  `pull` unless the line picks a mode other than `--rebase=interactive`
+  (`pull.rebase` may be `interactive` in a config file), with
+  `GIT_SEQUENCE_EDITOR`, `GIT_EDITOR`, `VISUAL` or `EDITOR` (prefix,
+  `export`, `env`, or set as in AC428) or `-c sequence.editor`/`-c
+  core.editor` other than an everyday editor; also an alias of it, and a
+  command this policy can't read with such an editor. The editor may add
+  `exec` lines, which run any command: measured with git 2.43,
+  `GIT_SEQUENCE_EDITOR="sed -i '1i exec git push o :keep2'" git rebase -i
+  HEAD~1` deleted `keep2`, as did the `GIT_EDITOR`, `EDITOR` and `-c
+  core.editor` forms with `sequence.editor` unset, `pull
+  --rebase=interactive`, `pull -ri`, a plain `pull` with `pull.rebase =
+  interactive` and `rebase --edit-todo`. An everyday editor is `true`, `:`
+  or an editor a person drives (`vim`, `nano`, `code --wait`, AC417's
+  list). Not rails: `GIT_SEQUENCE_EDITOR=true git rebase -i`, `GIT_EDITOR=vim
+  git rebase -i`, `git rebase -i` with no line editor, a non-interactive
+  `rebase`, `rebase -x`, `rebase --continue`, `pull --rebase`, `pull
+  --ff-only`. False positive accepted for the trial:
+  `GIT_SEQUENCE_EDITOR="sed -i 's/pick/fixup/'" git rebase -i` asks.
+- **AC428** (GRAFT-0215, review fix, iterations 888 and 889; amends AC423
+  and AC424) Under `git_history_rails`, `HOME`, `XDG_CONFIG_HOME` (and
+  AC423's Windows variables), AC424's program variables (`GIT_SSH`,
+  `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`,
+  `GIT_ALLOW_PROTOCOL`) and git's config-file variables (`GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_n` …) changed without an
+  assignment word count like an assignment, with a value only known when it
+  runs: `read [-r] [-a] NAME`, `printf -v NAME`, `mapfile`/`readarray
+  NAME`, `getopts OPTS NAME`, `for`/`select NAME in …`, an append
+  (`HOME+=/x`), an array element (`HOME[0]=/x`), arithmetic (`((HOME=1))`,
+  `$((HOME=1))`, `let HOME++`), `${NAME:=v}`, a nameref (`declare`, `local`
+  or `typeset -n r=HOME; r=/x`, or `-n r` with no target, which may then
+  name any variable), `local`/`typeset NAME=v`, also behind `builtin`,
+  `command`, `eval` and `if`, and a name only known when it runs (`read
+  "$v"`). Measured with git 2.43 (fake `HOME`): `read HOME`, `printf -v
+  HOME` and `echo $((HOME=1))` before a plain `git push` mirror-pushed with
+  `remote.o.mirror=true` in the chosen `.gitconfig`. A command substitution
+  is judged with what the line sets anywhere (`HOME=/x; y=$(git push)`
+  mirror-pushed), and on a line with a loop, a function, a `trap` or a
+  background job that runs git such a variable set anywhere asks (`f() {
+  git push; }; HOME=/x f`). A prefix assignment (or `env` word) goes with
+  its own command: `HOME=/tmp/t cargo test && git status` is not a rail
+  (measured: `HOME=/x true && git push` read the user's config), while a
+  prefix of git itself, of a command that runs a payload (`HOME=/x sh -c
+  'git push'`, `xargs`, `nice`), of a special builtin or declaration (`sh`
+  keeps it: `sh -c 'HOME=/x :; git push'` mirror-pushed), of `command`,
+  `builtin` or `eval`, or of a function the line defines still is, and a
+  lone assignment, `export` or `declare` persists as before. Not rails:
+  `read -r line`, `for f in *.rs`, `printf -v out`, `declare -n r=files`,
+  `: ${FOO:=1}`, `HOME=/x npm test; git commit -m x`, `env HOME=/x cargo
+  test && git push`, `GIT_SSH_COMMAND=./x make && git fetch`.
