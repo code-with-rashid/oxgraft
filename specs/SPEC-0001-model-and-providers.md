@@ -634,3 +634,10 @@ provider-neutral conversation model and a small `Provider` trait.
   that made this call was a refusal.") right after the reply, before the
   session is saved, so the history never ends in an unanswered call and a
   resumed session sends a valid request.
+- **AC143** (review fix, iteration 842; amends AC142) A streamed reply's
+  saved text is exactly what was shown. Text and refusal each stay whole,
+  in the order they began (a refusal that begins before any text comes
+  first, then a blank line and the text): the part that begins first
+  streams live, and the other is held and shown when the stream finishes,
+  so chunks a server interleaves are never shown in one order and saved
+  in another. A non-streamed reply with both keeps text first (AC142).

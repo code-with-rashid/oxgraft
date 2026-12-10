@@ -382,6 +382,10 @@ pub struct StreamState {
     text: String,
     /// Streamed `delta.refusal` pieces (SPEC-0001 AC141).
     refusal: String,
+    /// Whether the refusal began before any text: the part that begins
+    /// first streams live and comes first in the reply; the other is held
+    /// and shown when the stream finishes (SPEC-0001 AC143).
+    refusal_first: bool,
     calls: Vec<Value>,
     /// The call each server `index` currently continues (a new `id` at a
     /// known index starts a new call, SPEC-0001 AC130).
@@ -410,22 +414,24 @@ impl StreamState {
         if let Some(t) = delta.get("content").and_then(Value::as_str)
             && !t.is_empty()
         {
-            // A blank line goes between text and refusal on screen, whichever
-            // comes first, as in the reply's text (SPEC-0001 AC142).
-            if self.text.is_empty() && !self.refusal.is_empty() {
-                on_text(REFUSAL_SEPARATOR);
-            }
+            // Text and refusal are each kept whole, in the order they began;
+            // the later one is held so the screen shows what is saved, even
+            // when a server interleaves them (SPEC-0001 AC143).
             self.text.push_str(t);
-            on_text(t);
+            if !self.refusal_first {
+                on_text(t);
+            }
         }
         if let Some(t) = delta.get("refusal").and_then(Value::as_str)
             && !t.is_empty()
         {
-            if self.refusal.is_empty() && !self.text.is_empty() {
-                on_text(REFUSAL_SEPARATOR);
+            if self.refusal.is_empty() && self.text.is_empty() {
+                self.refusal_first = true;
             }
             self.refusal.push_str(t);
-            on_text(t);
+            if self.refusal_first {
+                on_text(t);
+            }
         }
         for call in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
             // A chunk carrying a new `id` starts a new call, with or without
@@ -483,10 +489,24 @@ impl StreamState {
         Ok(())
     }
 
-    pub fn finish(self, provider: &str) -> Result<Completion, ProviderError> {
+    /// The completion, after showing the held part of the reply's text
+    /// (the refusal after text, or text after a refusal) with `on_text`.
+    pub fn finish(self, provider: &str, on_text: &mut dyn FnMut(&str)) -> Result<Completion, ProviderError> {
         // Some servers close the stream without `[DONE]`; a finish reason is enough.
         if !self.done && self.finish_reason.is_null() {
             return Err(ProviderError::new(provider, ErrorKind::Transient, "stream ended before the reply finished"));
+        }
+        // The reply's text is what was shown: the part that began first,
+        // then a blank line and the held part (SPEC-0001 AC142, AC143).
+        let (first, held) = if self.refusal_first { (&self.refusal, &self.text) } else { (&self.text, &self.refusal) };
+        let mut shown = first.clone();
+        if !held.is_empty() {
+            if !first.is_empty() {
+                on_text(REFUSAL_SEPARATOR);
+                shown.push_str(REFUSAL_SEPARATOR);
+            }
+            on_text(held);
+            shown.push_str(held);
         }
         let mut message = json!({"role": "assistant", "content": self.text});
         if !self.refusal.is_empty() {
@@ -499,7 +519,11 @@ impl StreamState {
         if self.usage.is_object() {
             response["usage"] = self.usage;
         }
-        parse_response(provider, &response)
+        let mut completion = parse_response(provider, &response)?;
+        if let Some(Block::Text { text }) = completion.content.first_mut() {
+            *text = shown;
+        }
+        Ok(completion)
     }
 }
 
@@ -565,7 +589,7 @@ impl Provider for OpenAiCompatible {
                 Ok(completion)
             }
             Err(e) => Err(e),
-            Ok(()) => state.finish(self.preset.id),
+            Ok(()) => state.finish(self.preset.id, on_text),
         }
     }
 }
@@ -742,7 +766,7 @@ mod tests {
             state.apply("openai", c, &mut |t| text.push_str(t)).unwrap();
         }
         assert_eq!(text, "Hi there");
-        let c = state.finish("openai").unwrap();
+        let c = state.finish("openai", &mut |_| {}).unwrap();
         assert_eq!(c.stop, StopReason::ToolUse);
         assert_eq!(c.usage, Usage { input_tokens: 7, output_tokens: 5, cached_input_tokens: 0 });
         assert_eq!(c.content[0], Block::Text { text: "Hi there".into() });
@@ -750,7 +774,7 @@ mod tests {
 
         let mut state = StreamState::default();
         state.apply("x", r#"{"choices":[{"delta":{"content":"cut"}}]}"#, &mut |_| {}).unwrap();
-        assert_eq!(state.finish("x").unwrap_err().kind, ErrorKind::Transient);
+        assert_eq!(state.finish("x", &mut |_| {}).unwrap_err().kind, ErrorKind::Transient);
         let mut state = StreamState::default();
         assert!(state.apply("x", r#"{"error":{"message":"overloaded"}}"#, &mut |_| {}).is_err());
 
@@ -763,7 +787,7 @@ mod tests {
         ] {
             state.apply("x", c, &mut |_| {}).unwrap();
         }
-        let c = state.finish("x").unwrap();
+        let c = state.finish("x", &mut |_| {}).unwrap();
         assert_eq!(c.content.len(), 2, "{:?}", c.content);
         assert_eq!(c.content[1], Block::ToolUse { id: "b".into(), name: "read".into(), input: json!({"path": "x"}) });
     }
@@ -785,7 +809,7 @@ mod tests {
         ] {
             state.apply("gemini", d, &mut |_| {}).unwrap();
         }
-        let c = state.finish("gemini").unwrap();
+        let c = state.finish("gemini", &mut |_| {}).unwrap();
         assert_eq!(
             c.content,
             vec![
@@ -839,7 +863,7 @@ mod tests {
         ] {
             state.apply("p", c, &mut |_| {}).unwrap();
         }
-        assert_eq!(state.finish("p").unwrap().stop, StopReason::MaxTokens);
+        assert_eq!(state.finish("p", &mut |_| {}).unwrap().stop, StopReason::MaxTokens);
     }
 
     // SPEC-0001 AC141 (iteration 776; after OpenCode v2.5.1): a structured
@@ -865,7 +889,7 @@ mod tests {
         ] {
             state.apply("p", c, &mut |t| shown.push_str(t)).unwrap();
         }
-        let c = state.finish("p").unwrap();
+        let c = state.finish("p", &mut |_| {}).unwrap();
         assert_eq!(c.stop, StopReason::Refusal);
         assert_eq!(shown, "No, sorry.");
         assert!(matches!(&c.content[..], [Block::Text { text }] if text == "No, sorry."));
@@ -895,7 +919,8 @@ mod tests {
             for c in chunks {
                 state.apply("p", c, &mut |t| shown.push_str(t)).unwrap();
             }
-            (state.finish("p").unwrap(), shown)
+            let c = state.finish("p", &mut |t| shown.push_str(t)).unwrap();
+            (c, shown)
         };
         let (c, shown) = streamed(&[
             r#"{"choices":[{"delta":{"content":"Let me look."}}]}"#,
@@ -913,6 +938,48 @@ mod tests {
             r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
         ]);
         assert_eq!(shown, "No.\n\nSorry.");
+    }
+
+    // SPEC-0001 AC143 (review fix, iteration 842; amends AC142): what is
+    // shown while a reply streams is what is saved. Text and refusal each
+    // stay whole, in the order they began: the part that begins first
+    // streams live, the other is shown when the stream finishes, after a
+    // blank line, even when a server interleaves their chunks.
+    #[test]
+    fn a_streamed_refusal_is_saved_as_it_was_shown() {
+        let streamed = |chunks: &[&str]| {
+            let mut state = StreamState::default();
+            let mut live = String::new();
+            for c in chunks {
+                state.apply("p", c, &mut |t| live.push_str(t)).unwrap();
+            }
+            let mut shown = live.clone();
+            let c = state.finish("p", &mut |t| shown.push_str(t)).unwrap();
+            assert_eq!(c.stop, StopReason::Refusal);
+            let [Block::Text { text }] = &c.content[..] else { panic!("{:?}", c.content) };
+            assert_eq!(&shown, text, "shown and saved differ");
+            (live, shown)
+        };
+        let refusal = |t: &str| format!(r#"{{"choices":[{{"delta":{{"refusal":"{t}"}}}}]}}"#);
+        let content = |t: &str| format!(r#"{{"choices":[{{"delta":{{"content":"{t}"}}}}]}}"#);
+        let end = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#.to_string();
+        let run = |chunks: Vec<String>| streamed(&chunks.iter().map(String::as_str).collect::<Vec<_>>());
+        // Refusal first: saved refusal first, as shown.
+        let (live, shown) = run(vec![refusal("No."), content("Sorry."), end.clone()]);
+        assert_eq!((live.as_str(), shown.as_str()), ("No.", "No.\n\nSorry."));
+        // Text first: the refusal is held until the end.
+        let (live, shown) = run(vec![content("Sorry."), refusal("No."), end.clone()]);
+        assert_eq!((live.as_str(), shown.as_str()), ("Sorry.", "Sorry.\n\nNo."));
+        // Interleaved: each part whole, in the order it began.
+        let (live, shown) =
+            run(vec![refusal("I can"), content("Let "), refusal("'t."), content("me see."), end.clone()]);
+        assert_eq!((live.as_str(), shown.as_str()), ("I can't.", "I can't.\n\nLet me see."));
+        let (live, shown) =
+            run(vec![content("Let "), refusal("I can"), content("me see."), refusal("'t."), end.clone()]);
+        assert_eq!((live.as_str(), shown.as_str()), ("Let me see.", "Let me see.\n\nI can't."));
+        // A refusal alone streams live, with nothing held.
+        let (live, shown) = run(vec![refusal("No."), end]);
+        assert_eq!((live.as_str(), shown.as_str()), ("No.", "No."));
     }
 
     // SPEC-0001 AC134 (review fix, iteration 615): an error chunk is
@@ -949,7 +1016,7 @@ mod tests {
         ] {
             state.apply("ollama", c, &mut |_| {}).unwrap();
         }
-        let c = state.finish("ollama").unwrap();
+        let c = state.finish("ollama", &mut |_| {}).unwrap();
         assert_eq!(
             c.content,
             vec![Block::ToolUse { id: "a".into(), name: "read".into(), input: json!({"path": "x"}) }]
