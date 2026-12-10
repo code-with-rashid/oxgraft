@@ -92,6 +92,16 @@ fn fence(line: &str) -> bool {
     line.trim_end_matches([' ', '\t', '\r']) == "---"
 }
 
+/// A YAML document end marker a reader would stop at: `...` alone, or with
+/// only a comment after it, or with anything naming `tool` after it (AC394).
+/// An ellipsis that starts a line of prose (`...and more`, `... then`) is
+/// not one (review fix, SPEC-0006 AC405).
+fn document_end(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("...") else { return false };
+    let rest = rest.trim();
+    rest.is_empty() || rest.starts_with('#') || rest.to_ascii_lowercase().contains("tool")
+}
+
 /// The front matter and body of a command or agent file (after a leading
 /// BOM, AC393). `Ok(None)`: the file doesn't start with `---`, so it has no
 /// front matter. `Err(why)`: it starts with `---` but the front matter
@@ -115,7 +125,7 @@ pub(crate) fn front_matter(text: &str) -> Result<Option<(&str, &str)>, String> {
             let body = rest[at + line.len()..].trim_start_matches(['\r', '\n']);
             return Ok(Some((&rest[..at], body)));
         }
-        if bare.starts_with("---") || bare.starts_with("...") {
+        if bare.starts_with("---") || document_end(bare) {
             return Err(format!("its front matter has a line `{}` that is not a `---` fence", bare.trim_end()));
         }
         at += line.len();

@@ -75,21 +75,13 @@ fn listed_tools(text: &str) -> Listed {
     };
     // A top-level key written in a form not read here (explicit `? key`,
     // escapes in a double-quoted key, a tag, anchor, alias or merge key, a
-    // flow collection) could be `tools`: no tools (AC394).
-    if let Some(line) = fm.lines().find(|l| !l.starts_with([' ', '\t', '#']) && unreadable_key(l)) {
+    // flow collection) could be `tools`: no tools (AC394). A prose line
+    // continuing a value (a markdown bullet or quote) is not one, unless it
+    // could make or change `tools` (AC405).
+    if let Some(line) = unreadable_line(fm) {
         return Listed::Invalid(format!("its front matter has a key Oxgraft can't read exactly (`{}`)", line.trim()));
     }
-    // A top-level key: no indentation (review fix, iteration 728); quoted
-    // or not (`"tools":`, `'tools':`; review fix, SPEC-0005 AC146).
-    let key = |l: &str| -> Option<String> {
-        if l.starts_with([' ', '\t']) {
-            return None;
-        }
-        let (k, v) = l.split_once(':')?;
-        let k = k.trim();
-        let unquoted = ['"', '\''].iter().find_map(|q| k.strip_prefix(*q).and_then(|k| k.strip_suffix(*q)));
-        (unquoted.unwrap_or(k) == "tools").then(|| v.trim().to_string())
-    };
+    let key = tools_key;
     if fm.lines().filter(|l| key(l).is_some()).count() > 1 {
         return Listed::Invalid("`tools` is set more than once".into());
     }
@@ -157,16 +149,89 @@ fn listed_tools(text: &str) -> Listed {
     )
 }
 
-/// Whether a top-level front-matter line starts its key in a form [`listed_tools`]
-/// doesn't read (SPEC-0006 AC394): an explicit key (`? tools`), a
-/// double-quoted key with escapes (`"tool\x73"`), a tag, anchor or alias
-/// (`!!str tools`, `&a tools`, `*a`), a merge key (`<<`) or a flow
-/// collection, any of which may stand for `tools`.
-fn unreadable_key(line: &str) -> bool {
-    if line.starts_with(['?', '!', '&', '*', '{', '[', '|', '>', '%', '@', '`']) || line.starts_with("<<") {
-        return true;
+/// The value of a top-level `tools` key on this line: no indentation (review
+/// fix, iteration 728); quoted or not (`"tools":`, `'tools':`; review fix,
+/// SPEC-0005 AC146).
+fn tools_key(l: &str) -> Option<String> {
+    if l.starts_with([' ', '\t']) {
+        return None;
     }
-    line.strip_prefix('"').is_some_and(|rest| rest.split('"').next().is_some_and(|k| k.contains('\\')))
+    let (k, v) = l.split_once(':')?;
+    let k = k.trim();
+    let unquoted = ['"', '\''].iter().find_map(|q| k.strip_prefix(*q).and_then(|k| k.strip_suffix(*q)));
+    (unquoted.unwrap_or(k) == "tools").then(|| v.trim().to_string())
+}
+
+/// The first top-level front-matter line [`listed_tools`] can't read exactly
+/// in a way that matters for `tools`, if any.
+///
+/// Always refused (SPEC-0006 AC394): a line that starts a key in a form not
+/// read here, any of which may stand for `tools`: an explicit key (`? tools`),
+/// a double-quoted key with escapes (`"tool\x73"`), an anchor (`&a tools`), a
+/// tag (`!!str tools`, `!!binary …`), a merge key (`<<`), a flow mapping or a
+/// directive (`%`).
+///
+/// A line YAML can't start a key with at all (a markdown bullet `* x` or
+/// `**bold**`, a quote `> x`, `| x`, a link `[x](y)`, an image `![x](y)`,
+/// `` `code` ``, `@name`) is read the way lenient readers read it: as more of
+/// the value above it, for instance a long `description` (AC405). It is
+/// refused only when it could make or change `tools`: it continues the
+/// `tools` value, names `tool…` anywhere, holds an escape (`\`), or is an
+/// alias (`*a`) of an anchor this front matter defines. Any other line with
+/// no `:` (and no `- ` list item) right after the `tools` key's own lines is
+/// refused the same way.
+fn unreadable_line(fm: &str) -> Option<&str> {
+    let anchors = names_after(fm, '&');
+    let mut in_tools = false;
+    for line in fm.lines() {
+        if line.starts_with([' ', '\t', '#']) || line.trim().is_empty() {
+            continue;
+        }
+        let tag = line.strip_prefix("!!").or_else(|| line.strip_prefix('!'));
+        if line.starts_with(['?', '&', '{', '%'])
+            || line.starts_with("<<")
+            || tag.is_some_and(|t| t.starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '<' | '%')))
+            || line.strip_prefix('"').is_some_and(|rest| rest.split('"').next().is_some_and(|k| k.contains('\\')))
+        {
+            return Some(line);
+        }
+        if line.starts_with(['*', '!', '[', '|', '>', '`', '@']) {
+            let could_be_tools = in_tools
+                || line.to_ascii_lowercase().contains("tool")
+                || line.contains('\\')
+                || names_after(line, '*').iter().any(|a| anchors.contains(a));
+            if could_be_tools {
+                return Some(line);
+            }
+            continue;
+        }
+        if in_tools && !line.starts_with('-') && !line.contains(':') {
+            // Prose right below `tools`: a reader could fold it into the value.
+            return Some(line);
+        }
+        in_tools = tools_key(line).is_some();
+    }
+    None
+}
+
+/// Anchor (`&`) or alias (`*`) names in `text`: the marker at the start of
+/// a line or after a space or flow indicator, followed by a name.
+fn names_after(text: &str, marker: char) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut prev = None;
+    for (i, c) in text.char_indices() {
+        if c == marker && prev.is_none_or(|p: char| p.is_whitespace() || matches!(p, '[' | '{' | ',')) {
+            let rest = &text[i + c.len_utf8()..];
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '{' | '}'))
+                .unwrap_or(rest.len());
+            if end > 0 {
+                names.push(&rest[..end]);
+            }
+        }
+        prev = Some(c);
+    }
+    names
 }
 
 /// A name or value without the spaces, brackets and quotes around it.
@@ -639,6 +704,11 @@ mod tests {
             listed_tools("---\ndescription: |\n  --- a rule\ntools: [Grep]\n---\n"),
             Listed::List(vec!["Grep".into()])
         );
+        // An ellipsis that starts a line of prose is not a document end (AC405).
+        assert_eq!(
+            listed_tools("---\ndescription: d\n...and more\ntools: [Read]\n---\n"),
+            Listed::List(vec!["Read".into()])
+        );
         let ws = std::env::temp_dir().join(format!("oxgraft-agents-badfm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(ws.join(".agents/agents")).unwrap();
@@ -656,5 +726,76 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Community Claude Code agents whose `description` goes on over
+    /// unindented lines (examples, markdown bullets, quotes, tables, links).
+    const COMMUNITY: &[(&str, &str)] = &[
+        ("code-reviewer", include_str!("../tests/fixtures/agents/code-reviewer.md")),
+        ("test-runner", include_str!("../tests/fixtures/agents/test-runner.md")),
+        ("docs-writer", include_str!("../tests/fixtures/agents/docs-writer.md")),
+        ("security-auditor", include_str!("../tests/fixtures/agents/security-auditor.md")),
+        ("release-notes", include_str!("../tests/fixtures/agents/release-notes.md")),
+    ];
+
+    // SPEC-0006 AC405 (review fix, iteration 824; amends AC394): prose lines
+    // that continue a value (bullets, quotes, tables, links, images, code,
+    // `@name`, a leading ellipsis) don't take an agent's tools away; a line
+    // of that kind that could make or change `tools` still does.
+    #[test]
+    fn community_agents_with_prose_descriptions_keep_their_tools() {
+        let list = |names: &[&str]| Listed::List(names.iter().map(|n| n.to_string()).collect());
+        let expected = [
+            list(&["Read", "Grep", "Glob"]),
+            list(&["Bash", "Read", "Edit"]),
+            Listed::All,
+            list(&["Read", "Grep"]),
+            list(&["Read", "Grep", "Bash"]),
+        ];
+        for ((name, text), want) in COMMUNITY.iter().zip(expected) {
+            assert_eq!(listed_tools(text), want, "{name}");
+        }
+        let ws = std::env::temp_dir().join(format!("oxgraft-agents-community-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".claude/agents")).unwrap();
+        for (name, text) in COMMUNITY {
+            std::fs::write(ws.join(format!(".claude/agents/{name}.md")), text).unwrap();
+        }
+        let ws = ws.canonicalize().unwrap();
+        let (found, notes) = discover_noting(&ws, true);
+        assert!(notes.is_empty(), "{notes:?}");
+        let tools = |name: &str| found.iter().find(|a| a.name == name).unwrap().tools.clone();
+        assert_eq!(tools("code-reviewer"), Some(vec!["read".into(), "grep".into(), "glob".into()]));
+        assert_eq!(tools("test-runner"), Some(vec!["bash".into(), "read".into(), "edit".into()]));
+        assert_eq!(tools("docs-writer"), None);
+        let reviewer = found.iter().find(|a| a.name == "code-reviewer").unwrap();
+        assert!(reviewer.description.starts_with("Use this agent right after"), "{}", reviewer.description);
+        assert!(reviewer.instructions.starts_with("You are a senior code reviewer."));
+        let _ = std::fs::remove_dir_all(&ws);
+
+        // Still refused: such a line that could make or change `tools`.
+        let bad = [
+            ("bullet-key", "---\ndescription: d\n* tools: [Bash]\n---\n"),
+            ("quote-names-tools", "---\ndescription: d\n> Tools: Bash\ntools: [Read]\n---\n"),
+            ("continues-tools", "---\ntools: Read\n> , Bash\n---\n"),
+            ("continues-block", "---\ntools:\n  - Read\n| Bash\n---\n"),
+            ("prose-after-tools", "---\ntools: Read\nand Bash\n---\n"),
+            ("escape", "---\ndescription: d\n`to\\u006fls`: [Bash]\n---\n"),
+            ("alias", "---\nname: &k tools\n*k : [Bash]\n---\n"),
+            ("local-tag", "---\n!t x: [Bash]\n---\n"),
+            ("binary-tag", "---\n!!binary dG9vbHM=: [Bash]\n---\n"),
+            ("doc-end-comment", "---\ndescription: d\n... # end\ntools: [Read]\n---\n"),
+            ("doc-end-tools", "---\ndescription: d\n... tools: [Bash]\n---\n"),
+        ];
+        for (name, text) in bad {
+            assert!(matches!(listed_tools(text), Listed::Invalid(_)), "{name}: {:?}", listed_tools(text));
+        }
+        // An alias with no matching anchor is prose (`**bold**`), and the
+        // body of a command keeps a leading-ellipsis line in its front matter.
+        assert_eq!(
+            listed_tools("---\ndescription: d\n**Note:** be brief\n*k fine\ntools: [Read]\n---\n"),
+            list(&["Read"])
+        );
+        assert_eq!(body("---\ndescription: d\n...more\n---\nBody.\n"), "Body.\n");
     }
 }

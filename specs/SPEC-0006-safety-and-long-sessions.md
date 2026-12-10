@@ -2529,3 +2529,18 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   refuses an AC396–AC401 rail without running anything on its line and
   `--yes-risky` approves it; the terminal prompt shows the reason and does
   not offer "always". Under other profiles `--yes` behaves as before.
+- **AC405** (review fix, iteration 824; amends AC394) A top-level
+  front-matter line that YAML can't start a key with, written as prose
+  continuing the value above it (a long `description` with `* bullets`,
+  `**bold**`, `> quotes`, `| table |` rows, `[links](…)`, `![images](…)`,
+  `` `code` ``, `@name`), is read as part of that value, as lenient readers
+  do, so a community Claude Code agent written that way keeps its `tools`.
+  Such a line still gives the agent no tools, with a warning, when it
+  could make or change `tools`: it follows the `tools` key's own lines,
+  names `tool` anywhere (any case), holds a `\` escape, or is an alias
+  (`*a`) of an anchor the front matter defines; so does a line with no
+  `:` (other than a `- ` item) right after `tools`. Still always refused,
+  whatever follows: `?`, `&`, `{`, `%` and `<<` at the start of a line, a
+  tag (`!x`, `!!x`, `!<…>`), and a double-quoted key with escapes. A line
+  starting with `...` is a document end, as before, only when nothing but
+  a comment (or anything naming `tool`) follows it; `...and more` is prose.
