@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–906 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–911 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -330,6 +330,10 @@ delete it here and record the decision in the iteration log.
    `tag_pattern` matches stable tags only. Report pre-release drift too
    (codex, gemini-cli, qwen-code)? Should `git replace`/`update-ref
    refs/replace/` be git-rails history rewrites?
+   Watch round 907–911 proposed GRAFT-0219 (cap every tool result in the
+   loop; core can't call the tools crate's save-to-file helper: plain cut in
+   core, or a seam hook?) and GRAFT-0220 (hashed session-affinity header:
+   every HTTP provider, or only gateways? Bedrock signs headers).
    GRAFT-0217 (894–895) is a core correctness fix with no profile, recorded
    as `trial`: Oxgraft's own git reads ignore replacement refs. Right status,
    or keep core fixes `proposed` until decided? Also neutralise the
