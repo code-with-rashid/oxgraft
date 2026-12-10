@@ -597,3 +597,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 01:08: 810–814 (git holes) and 822–824 (OpenAI refusals, MCP reap order, front matter prose) integrated; linear-assignments timing test now compares 1/4 vs full size (flaked again under load). 815–821 still running.
 - 2026-12-10 01:13: Windows CI fix: AC165 test's PATH-directory assertions are Unix-shaped (`:` separators, `/` roots); gated to Unix.
 - 2026-12-10 01:21: 815–821 integrated (branch-local state, HOME/XDG, runner options, panics, `.` dirs, hook outputs, caps); all review-regress8 findings fixed. Merge fix: git's PATH check now handles the new branch-dependent PATH.
+- 2026-12-10 01:22: tick: no new upstream releases; GRAFT-0215 evaluation blocked (no API key), noted in its record; review-regress9 running; CI runs on e6474f8 were cancelled by newer pushes (Linux/macOS passed).

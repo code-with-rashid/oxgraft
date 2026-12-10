@@ -162,6 +162,9 @@ Every earlier rail test is unchanged; under other profiles nothing changes.
 | default (before) | | | | | |
 | with this graft | | | | | |
 
+Blocked (2026-12-10): no model API key in the autopilot environment, so no
+real-model runs; mock runs are not evidence. Needs `run-evals` with a key.
+
 ## Decision
 
 Pending maintainer review.
