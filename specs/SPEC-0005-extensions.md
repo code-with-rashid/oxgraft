@@ -1010,3 +1010,9 @@ scripts) without letting a cloned repository run code unasked.
   such tool gets a warning naming it and the parameter (at most 80
   characters, escaped); `oxgraft doctor` reports it as a failure. The
   server's other tools are added as before.
+- **AC174** (review fix, iteration 823; amends AC160) On Unix the exit
+  watcher sees a stdio MCP server's exit without reaping it (`waitid`
+  with `WNOWAIT`), stops what is left in its process group, and only
+  then reaps it. While the exited server is unreaped its pid, and so its
+  group id, stays taken, so the signal reaches only processes the server
+  started, never an unrelated process given a reused id.

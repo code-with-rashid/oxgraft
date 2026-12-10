@@ -114,6 +114,29 @@ pub fn relative_path_arg<'a>(config: &'a ServerConfig, workspace: &std::path::Pa
         .find(|a| relative(a) || (a.starts_with('-') && a.split_once('=').is_some_and(|(_, v)| relative(v))))
 }
 
+/// Whether `server` has exited, without reaping it (`waitid` with `WNOWAIT`):
+/// its pid, and so its process group id, stays taken (SPEC-0005 AC174).
+#[cfg(unix)]
+fn exited_unreaped(server: &Child) -> std::io::Result<bool> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    Ok(waitid(WaitId::Pid(Pid::from_child(server)), options)?.is_some())
+}
+
+/// Once the server (leader of group `pid`) has exited: stop what is left in
+/// its group, then reap it, in that order, so the signal can never reach a
+/// process that was given a reused id (SPEC-0005 AC174). `Ok(true)` once done.
+#[cfg(unix)]
+fn stop_if_exited(server: &mut Child, pid: u32) -> std::io::Result<bool> {
+    if !exited_unreaped(server)? {
+        return Ok(false);
+    }
+    crate::background::signal_pgid(pid, "KILL");
+    crate::background::track_foreground(pid, false);
+    server.wait()?;
+    Ok(true)
+}
+
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>;
 
 enum Transport {
@@ -383,10 +406,13 @@ impl Client {
     /// Helpers a server started must not outlive it when it exits on its own
     /// (SPEC-0005 AC160, after Pi v1.9.0); a helper that keeps the server's
     /// stdout open also keeps the reader from ever seeing EOF. Every half
-    /// second, while the client lives, the server is checked; once it has
-    /// exited, its group is stopped right after it is reaped. The group id
-    /// can't be reused while a helper is left in the group, and with none
-    /// left there is nothing to stop.
+    /// second, while the client lives, the server is checked without being
+    /// reaped (`waitid` with `WNOWAIT`); once it has exited, its group is
+    /// stopped and only then is it reaped (SPEC-0005 AC174). An exited but
+    /// unreaped leader keeps its pid, and so the group id, taken: the signal
+    /// can only reach the server's own helpers, never an unrelated process
+    /// that was given a reused id. The child's lock is held throughout, so
+    /// `Drop` can't reap it in between either.
     #[cfg(unix)]
     fn watch_exit(weak: std::sync::Weak<Self>, pid: u32) {
         std::thread::spawn(move || {
@@ -395,15 +421,14 @@ impl Client {
                 let Some(client) = weak.upgrade() else { return };
                 let Transport::Stdio { child, .. } = &client.transport else { return };
                 let Ok(mut slot) = child.lock() else { return };
-                match slot.as_mut().map(Child::try_wait) {
-                    None | Some(Err(_)) => return,
-                    Some(Ok(None)) => {}
-                    Some(Ok(Some(_))) => {
-                        crate::background::signal_pgid(pid, "KILL");
-                        crate::background::track_foreground(pid, false);
+                let Some(server) = slot.as_mut() else { return };
+                match stop_if_exited(server, pid) {
+                    Ok(false) => {}
+                    Ok(true) => {
                         *slot = None;
                         return;
                     }
+                    Err(_) => return,
                 }
             }
         });
@@ -1375,5 +1400,37 @@ for line in sys.stdin.buffer:
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    // SPEC-0005 AC174 (review fix, iteration 823): the exit watcher sees the
+    // server's exit without reaping it, so its pid (the group id) is still
+    // taken when the group is stopped; only then is the server reaped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exited_server_is_reaped_only_after_its_group_is_stopped() {
+        use std::os::unix::process::CommandExt;
+        let mut server = Command::new("sh")
+            .args(["-c", "sleep 300 & echo $!; exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = server.id();
+        let mut line = String::new();
+        BufReader::new(server.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let helper: u32 = line.trim().parse().unwrap();
+        let start = std::time::Instant::now();
+        while !exited_unreaped(&server).unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(5), "the server did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Seen to exit, yet not reaped: its pid is still a zombie's.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        assert!(stat.rsplit_once(") ").unwrap().1.starts_with('Z'), "{stat}");
+        assert!(running(helper), "the helper is still in the group");
+        assert!(stop_if_exited(&mut server, pid).unwrap());
+        assert!(stops(helper), "the helper outlived the server");
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "the server was reaped");
     }
 }
