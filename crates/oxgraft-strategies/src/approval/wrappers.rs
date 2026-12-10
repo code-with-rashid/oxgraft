@@ -36,6 +36,9 @@ struct Token {
     /// (`$X`, `${X}`, `$@`), substitution, unquoted glob (`*`, `?`, `[…]`) and
     /// brace list (`{a,b}`, `{1..3}`) is [`ANY`] (review fix 265).
     pattern: String,
+    /// It holds an expansion outside double quotes, which the shell may
+    /// split into more words (GRAFT-0215, review fix, iteration 900).
+    split: bool,
 }
 
 impl Token {
@@ -212,6 +215,7 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
         let mut value = String::new();
         let mut segs = Vec::new();
         let mut quoted = false;
+        let mut split = false;
         // A word that starts with a redirection operator (`>out`, `2>&1`,
         // `<<<x`, `>|f`) keeps the operator whole.
         for _ in 0..redirection_op(&s[start..]) {
@@ -280,10 +284,13 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
                 }
                 '$' => {
                     value.push('$');
-                    segs.push(if expansion(&mut chars, &mut value) { Seg::Dynamic } else { Seg::Bare('$') });
+                    let dynamic = expansion(&mut chars, &mut value);
+                    split |= dynamic;
+                    segs.push(if dynamic { Seg::Dynamic } else { Seg::Bare('$') });
                 }
                 '`' => {
                     value.push('`');
+                    split = true;
                     segs.push(Seg::Dynamic);
                 }
                 _ => {
@@ -298,7 +305,7 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
             }
         }
         let end = chars.peek().map_or(s.len(), |&(at, _)| at);
-        out.push(Token { start, end, value, quoted, pattern: pattern(&segs) });
+        out.push(Token { start, end, value, quoted, pattern: pattern(&segs), split });
     }
     Some(out)
 }
@@ -2159,6 +2166,13 @@ pub(super) fn path_words(part: &str) -> Vec<String> {
     out
 }
 
+/// The values of the words of `part` holding an expansion outside double
+/// quotes (`feature/$X`, `$(git branch --show-current)`), which the shell
+/// may split into more words (GRAFT-0215, review fix, iteration 900).
+pub(super) fn split_values(part: &str) -> Vec<String> {
+    tokens(part).unwrap_or_default().into_iter().filter(|t| t.split).map(|t| t.value).collect()
+}
+
 /// The words of the simple command `part` from its command word on, quotes
 /// removed, each with its [`Token::pattern`] ([`ANY`] for an expansion, glob or
 /// brace list); redirections and their targets are left out (GRAFT-0190).
@@ -2326,6 +2340,18 @@ pub(super) fn assignment_texts(part: &str) -> Vec<AssignmentText> {
     for name in set_names(&toks[c.min(toks.len())..], 0) {
         out.push(runtime(&name));
     }
+    // `exec {HOME}>f`, `: {HOME}<f`: bash puts the fd it opens in `HOME`
+    // (review fix, iteration 899).
+    for t in &toks {
+        let raw = part.get(t.start..t.end).unwrap_or_default();
+        if raw.starts_with('{')
+            && redirection_op(raw) > 0
+            && let Some((name, _)) = raw[1..].split_once('}')
+            && is_assignment(&format!("{name}="))
+        {
+            out.push(runtime(name));
+        }
+    }
     // `: ${XDG_CONFIG_HOME:=/x}`: assigns when unset or empty.
     let mut rest = part;
     while let Some(at) = rest.find("${") {
@@ -2418,6 +2444,26 @@ fn set_names(toks: &[Token], depth: usize) -> Vec<String> {
         "let" => args.iter().filter_map(|t| arithmetic_target(&t.value)).map(str::to_string).collect(),
         "read" => read_like("adinNptu", "a", true),
         "printf" => read_like("v", "v", false),
+        // `wait -p HOME` (bash 5.1): the id of the job that ended (review
+        // fix, iteration 899).
+        "wait" => read_like("p", "p", false),
+        // `coproc HOME { …; }`: the array `HOME` (and `HOME_PID`) holds the
+        // pipe's fds, `$HOME` the first (review fix, iteration 899). A name
+        // the group split off (`coproc HOME`) counts too.
+        "coproc" => match (args.first(), args.get(1)) {
+            (Some(n), next)
+                if !n.value.starts_with(['{', '('])
+                    && !KEYWORDS.contains(&n.value.as_str())
+                    && next.is_none_or(|t| {
+                        KEYWORDS.contains(&t.value.as_str())
+                            || t.value.starts_with(['{', '('])
+                            || matches!(t.value.as_str(), "for" | "case" | "select" | "[[")
+                    }) =>
+            {
+                name(n).into_iter().collect()
+            }
+            _ => Vec::new(),
+        },
         "mapfile" | "readarray" => read_like("dnOsuCc", "", true),
         "getopts" => args.get(1).and_then(name).into_iter().collect(),
         "for" | "select" => args.first().filter(|t| !t.value.starts_with('(')).and_then(name).into_iter().collect(),

@@ -408,6 +408,70 @@ read), `git status; echo $((HOME=1))` and `$(git status); HOME=/x` (order
 is not followed for substitutions), `while …; do git pull; done; export
 HOME=/x` (loops), and a `HOME=` prefix of `command`, `builtin` or `eval`.
 
+Review fixes, iterations 898–900 (SPEC-0006 AC429–AC431), reproduced end
+to end first (`oxgraft run --json --yes --allow-tool bash --profile
+git-rails -m mock:…`) and checked with git 2.43 and bash 5.2 against
+local bare repositories (fake `HOME`):
+
+- AC429: `git clone -q --bare $R m && git --git-dir=m branch -D keep &&
+  printf '[remote "origin"]\n\tmirror = true\n' >> m/config && git
+  --git-dir=m push -q origin` deleted the remote's `keep`, as did the `-C
+  m`, `GIT_DIR=m` and `cd m` forms (a bare repository's config is
+  `<dir>/config`, not `.git/config`). Now, on a line that runs git and
+  points it at another repository (`--git-dir`, `--work-tree`, `-C` other
+  than `.`, `GIT_DIR`, `GIT_WORK_TREE`, `cd`/`pushd`/`chdir`), a write of a
+  file named `config` or `config.worktree` asks; and a push from a git
+  directory other than a `.git` (`--git-dir=m`, `GIT_DIR=m`) asks whatever
+  wrote its config, which also closes the two-call form (`printf … >>
+  m/config` in one call, `git --git-dir=m push` in the next; measured).
+  Decision on `-C`/`cd`: a push there is not asked on its own. A work
+  tree's config is `<dir>/.git/config`, whose writes are already rails on
+  every profile in any call, so only a bare repository reached with `-C`
+  or `cd` after an earlier call wrote its `config` is missed; asking on
+  every `git -C X push` or `cd X && git push` would ask on most
+  multi-repository pushes (the usual `cd /abs/repo && git push`
+  included), while `--git-dir` pointing at a non-`.git` directory is rare
+  in agent work and almost always a bare repository.
+- AC430: `wait -p NAME` (bash 5.1), `coproc NAME { …; }` and a
+  `{NAME}>file` redirection set a variable by name: `exec {HOME}>/dev/null;
+  git push` mirror-pushed with `remote.origin.mirror=true` in
+  `./10/.gitconfig` (bash 5.2, `HOME=10`). `assignment_texts` reads them.
+  Audited and already covered: `read [-a]`, `printf -v`,
+  `mapfile`/`readarray`, `getopts`, `select`, `declare -g`/`local`/
+  `typeset` words, namerefs; `unset -n` and `export -n` set nothing. (The
+  bash tool runs `sh`, dash on Debian, which has none of these; they
+  matter in `bash -c` payloads and on systems whose `sh` is bash.)
+- AC431 (false positives): `git push origin "feature/$NAME"` asked. A
+  refspec whose literal start is not `+` or `:` and whose expansions are
+  quoted can't force, delete or be an option; an expansion may add `:dst`,
+  a plain push to a branch only known when it runs (an unnamed target for
+  leases), which is not a rail. An unquoted one may split (`git push
+  origin feature/$(echo x +keep)` pushes `+keep`), so it still asks. The
+  pushes still asked only for a runtime value (`git push --set-upstream
+  origin $(git rev-parse --abbrev-ref HEAD)`, `"$BRANCH"`) now give their
+  own reason (`RUNTIME_VALUE`: "the value can only be known when the line
+  runs") instead of "rewrites or deletes history". `GIT_SSH_COMMAND="ssh
+  -i $HOME/.ssh/deploy -o IdentitiesOnly=yes"` no longer asks: `$HOME/`
+  and `${HOME}/` read as `~/` in an everyday `ssh` (git's shell gets the
+  harness's `HOME`, a fresh `sh -c` per call, unless the line sets it,
+  which is AC423's rail).
+
+False positives added (rails profile only): a write of any file named
+`config` on a line that also `cd`s and runs git (`cd build && ./configure
+> config && git status`), an expanded write target on such a line that
+pushes (`cd w && git push > "$LOG"`), `GIT_DIR=x git log; git push`
+(a `GIT_DIR` set anywhere on the line counts for every later push),
+`git --git-dir=/srv/x.git push` (a bare repository named `*.git`: only a
+directory named exactly `.git` is exempt), and `coproc cat` read as a
+coprocess named `cat` (harmless unless the name is one AC428 judges).
+
+Maintainer questions: should `git push origin "$(git branch
+--show-current)"` and `git push -u origin "$BRANCH"` stop asking (the
+current branch is a plain push unless its name starts with `+` or `:`,
+which git refuses as a branch name; a variable from the environment may be
+anything)? Should `git -C X push` ask when `X` is not a work tree (a bare
+repository) — the policy reads text only and can't tell?
+
 Known gaps: a saved alias whose name and arguments look harmless (`git
 pa` where `pa` is `push --all`) is only caught when saved on the line; a
 saved alias given a value only known when it runs (`git p origin
@@ -421,13 +485,17 @@ config sequence.editor` is asked when written, but a later `git rebase
 -i` is not); a program other than git that runs git under a changed
 `HOME` or `GIT_SSH_COMMAND` (`HOME=/x make deploy`); a remote helper other
 than `ext` found on a `PATH` the line changes (`PATH=.:$PATH git push
-x::y` runs `./git-remote-x`).
+x::y` runs `./git-remote-x`); a bare repository's `config` written in an
+earlier call, then `git -C m push` or `cd m && git push` (AC429), and its
+config written by an interpreter (`python3 -c 'open("m/config","a")…'`) or
+a program on the same line; another repository's `hooks/` (a hook the
+agent writes runs only what the agent could run itself).
 
 The `--yes` and terminal approvers (CLI) judge these rails too when the
 profile's approval strategy is `git_history_rails`, so `--yes` declines them
 and the prompt does not offer "always".
 
-Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC428:
+Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC431:
 one list per rail kind, the "not rails" list, the protected-push knob in
 both states, policy decisions against allow and deny rules), the CLI's
 `unattended_approvals_refuse_git_history_rails`, `git_rails_follow_the_profile`,

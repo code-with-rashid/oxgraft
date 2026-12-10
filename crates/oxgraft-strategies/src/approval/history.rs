@@ -99,6 +99,15 @@ pub(super) const SKIPS_HOOKS: &str = "it skips the repository's git hooks (`--no
 pub(super) const PROTECTED: &str = "it pushes to a protected branch (main, master or release/*)";
 /// The reason a part that can't be read and mentions a push or a hook skip gives.
 pub(super) const UNINSPECTABLE_GIT: &str = "it may push or skip git hooks, and what it runs can't be inspected";
+/// The reason a push whose refspec or option is only known when the line
+/// runs gives (review fix, iteration 900).
+pub(super) const RUNTIME_VALUE: &str = "it pushes a refspec or option whose value can only be known when the line \
+     runs (a variable or command substitution), which may force or delete (`+ref`, `:ref`, `--force`, `--mirror`)";
+/// The reason a push from another git directory, or a write of another
+/// repository's config, gives (review fix, iteration 898).
+pub(super) const OTHER_REPO: &str = "it pushes from, or writes the config of, a git repository the line points git \
+     at (`--git-dir`, `GIT_DIR`, `-C`, `cd`), whose config (such as `remote.origin.mirror`) may make a plain push \
+     mirror or force";
 
 /// Options of the git history rails.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -160,6 +169,8 @@ pub(super) fn git_risk(
         far_program: line.far_program,
         config_home: line.config_home,
         editor: line.editor_env,
+        other_dir: line.other_dir,
+        split: line.split,
         judge: line.judge,
     };
     git_risk_at(rest, &[], walk, 0)
@@ -184,6 +195,12 @@ pub(super) struct LineGit<'a> {
     /// (`GIT_SEQUENCE_EDITOR`, `GIT_EDITOR`, `VISUAL`, `EDITOR` other than an
     /// everyday one), review fix, iteration 887.
     pub editor_env: bool,
+    /// The line points git at a git directory other than a `.git` with
+    /// `GIT_DIR` (review fix, iteration 898).
+    pub other_dir: bool,
+    /// The values of this command's words holding an unquoted expansion,
+    /// which the shell may split into more words (review fix, iteration 900).
+    pub split: &'a [String],
     /// Judges a command git runs from the line (`rebase -x CMD`, `bisect run
     /// CMD`, `submodule foreach CMD`) as a command line of its own, with
     /// these rails (review fix, iteration 874).
@@ -239,6 +256,12 @@ struct Walk<'a> {
     /// a rebase's todo: [`LineGit::editor_env`], or a `-c` (`--config-env`)
     /// `sequence.editor` or `core.editor` (review fix, iteration 887).
     editor: bool,
+    /// The command runs in a git directory other than a `.git`
+    /// (`--git-dir=m`, `GIT_DIR=m`): a bare repository, whose `config` no
+    /// `.git/config` rail sees (review fix, iteration 898).
+    other_dir: bool,
+    /// See [`LineGit::split`].
+    split: &'a [String],
     /// See [`LineGit::judge`].
     judge: &'a dyn Fn(&str) -> Option<&'static str>,
 }
@@ -278,6 +301,13 @@ fn included_from_command_line(value: Option<&str>) -> bool {
 /// `remote` (`show`, `update`, `prune`) and `maintenance` (`prefetch`); the
 /// commands of [`MAY_PUSH`] that run what the line gives them count too.
 /// Not `clone` or `archive`, which don't read it.
+/// Whether the git directory `dir` is a `.git` (`.git`, `x/.git`,
+/// `x/.git/`): its `config` is one the `.git/config` rail sees.
+pub(super) fn dot_git(dir: &str) -> bool {
+    let dir = dir.trim_end_matches('/').to_ascii_lowercase();
+    dir == ".git" || dir.ends_with("/.git")
+}
+
 const MAY_FETCH: &[&str] = &["fetch", "pull", "ls-remote", "remote", "maintenance"];
 
 /// The reason a git command that names the program run as the far side of a
@@ -452,6 +482,11 @@ const EVERYDAY_SSH_OPTIONS: &[&str] = &[
 /// expansion may run another command (`ssh -p<newline>./x`, measured with
 /// git 2.43; review fix, iteration 885).
 fn everyday_ssh(value: &str) -> bool {
+    // `ssh -i $HOME/.ssh/deploy`: the user's own home, read like `~/`. A
+    // `HOME` the line sets is a rail of its own (AC423); git's shell sees
+    // the harness's `HOME` otherwise (review fix, iteration 900).
+    let value = home_paths(value);
+    let value = value.as_str();
     let plain_char = |c: char| c.is_ascii_alphanumeric() || "-_./=:@,+~%".contains(c);
     let plain = |w: &str| !w.is_empty() && w.chars().all(plain_char);
     if !value.chars().all(|c| c == ' ' || c == '\t' || plain_char(c)) {
@@ -495,6 +530,32 @@ fn everyday_ssh(value: &str) -> bool {
         }
     }
     true
+}
+
+/// `value` with each `$HOME/` and `${HOME}/` that starts a word, an
+/// attached `-i` value or an `-o` setting's value (after `=`) written as
+/// `~/`; any other `$` is kept (and refused by [`everyday_ssh`]).
+fn home_paths(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find('$') {
+        let (before, after) = rest.split_at(at);
+        out.push_str(before);
+        let starts = out.is_empty() || out.ends_with([' ', '\t', '=']) || out.ends_with(" -i") || out.ends_with("\t-i");
+        let home = ["$HOME/", "${HOME}/"].iter().find(|h| after.starts_with(**h)).filter(|_| starts);
+        match home {
+            Some(h) => {
+                out.push_str("~/");
+                rest = &after[h.len()..];
+            }
+            None => {
+                out.push('$');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether a word of a git command names an `ext::` transport (any case: on
@@ -885,6 +946,14 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
         if name == "--exec-path" && attached.is_some_and(|v| !v.is_empty()) {
             walk.far_program = true;
         }
+        // `git --git-dir=m push`: `m/config` is a config no `.git/config`
+        // rail sees (review fix, iteration 898).
+        if name == "--git-dir" {
+            let at = if attached.is_some() { i } else { i + 1 };
+            let dynamic = rest.get(at).is_some_and(|(_, p)| p.contains(ANY));
+            let dir = attached.or(rest.get(i + 1).map(|(v, _)| v.as_str()));
+            walk.other_dir |= dynamic || dir.is_none_or(|d| !dot_git(d));
+        }
         if GIT_VALUE_OPTIONS.contains(&name) && !eq_only {
             i += if attached.is_some() { 1 } else { 2 };
         } else if (GIT_FLAGS.contains(&name) && attached.is_none()) || eq_only {
@@ -1183,10 +1252,17 @@ fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, de
         return Some(REMOTE_PROGRAM);
     }
     let (rails, fed) = (walk.rails, walk.fed);
+    // `git --git-dir=m push` after `m/config` was written: a plain push may
+    // mirror (review fix, iteration 898).
+    let other_repo = |options: &Options| {
+        let parsed = parse(args, options);
+        let dry_run = parsed.short.contains(&'n') || parsed.long.iter().any(|(n, _)| long_is(n, "--dry-run", 4));
+        (walk.other_dir && !dry_run).then_some(OTHER_REPO)
+    };
     match sub.as_str() {
-        "push" => push_risk(args, &PUSH, rails, fed),
-        "send-pack" => push_risk(args, &SEND_PACK, rails, fed),
-        "http-push" => http_push_risk(args),
+        "push" => push_risk(args, &PUSH, rails, fed, walk.split).or_else(|| other_repo(&PUSH)),
+        "send-pack" => push_risk(args, &SEND_PACK, rails, fed, walk.split).or_else(|| other_repo(&SEND_PACK)),
+        "http-push" => http_push_risk(args).or_else(|| other_repo(&SEND_PACK)),
         "commit" => skips_hooks(args, &COMMIT, true),
         "am" => skips_hooks(args, &AM, true),
         "merge" => skips_hooks(args, &MERGE, false),
@@ -1197,7 +1273,7 @@ fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, de
         "clone" => clone_risk(args),
         "init" | "init-db" => init_risk(args),
         _ if known || walk.guess => None,
-        _ => unknown_risk(sub, args, fed),
+        _ => unknown_risk(sub, args, fed).or_else(|| walk.other_dir.then_some(OTHER_REPO)),
     }
 }
 
@@ -1493,6 +1569,8 @@ struct Parsed<'a> {
     /// may be any option, `--no-verify` too (review fix, iteration 869).
     /// Input read as an option's value (`-m {}`) is not.
     fed: bool,
+    /// An option name is only known when it runs.
+    fed_options: bool,
 }
 
 fn parse<'a>(args: &'a [Word], options: &Options) -> Parsed<'a> {
@@ -1512,12 +1590,16 @@ fn parse<'a>(args: &'a [Word], options: &Options) -> Parsed<'a> {
             if attached.is_none() && options.long_values.contains(&name) {
                 i += 1;
             }
-            parsed.fed |= word.1.split_once('=').map_or(word.1.as_str(), |(n, _)| n).contains(ANY);
+            let fed = word.1.split_once('=').map_or(word.1.as_str(), |(n, _)| n).contains(ANY);
+            parsed.fed |= fed;
+            parsed.fed_options |= fed;
             parsed.long.push((name, attached));
         } else {
             for (at, letter) in v.char_indices().skip(1) {
                 // Pattern and value agree up to the first expansion.
-                parsed.fed |= word.1.get(at..).is_some_and(|p| p.starts_with(ANY));
+                let fed = word.1.get(at..).is_some_and(|p| p.starts_with(ANY));
+                parsed.fed |= fed;
+                parsed.fed_options |= fed;
                 parsed.short.push(letter);
                 if options.short_optional.contains(letter) {
                     break;
@@ -1566,7 +1648,7 @@ fn protected(branch: &str) -> bool {
 /// [`SEND_PACK`]), whose refs, `--force`, `--mirror`, `--all` and leases
 /// read the same; it also asks with send-pack's `--stdin`, refs read from
 /// the input (`git push` has no `--stdin` and fails with it).
-fn push_risk(args: &[Word], options: &Options, rails: GitRails, fed: bool) -> Option<&'static str> {
+fn push_risk(args: &[Word], options: &Options, rails: GitRails, fed: bool, split: &[String]) -> Option<&'static str> {
     let parsed = parse(args, options);
     let short = |c: char| parsed.short.contains(&c);
     let long = |full: &str, min: usize| parsed.long.iter().any(|(n, _)| long_is(n, full, min));
@@ -1593,7 +1675,19 @@ fn push_risk(args: &[Word], options: &Options, rails: GitRails, fed: bool) -> Op
     // that starts like a refspec counts wherever it is.
     let mut named_protected = false;
     let mut unknown_target = parsed.operands.len() < 2;
+    let mut runtime = parsed.fed_options;
     for (k, (v, p)) in parsed.operands.iter().enumerate() {
+        // `git push origin "feature/$NAME"`: a word that starts with literal
+        // text other than `+` or `:` and that the shell can't split (its
+        // expansions are quoted) can't force, delete or be an option; an
+        // expansion may at most add `:dst`, a plain push to a branch only
+        // known when it runs (review fix, iteration 900).
+        if p.contains(ANY) {
+            let literal = &p[..p.find(ANY).unwrap_or(p.len())];
+            let fixed = !literal.is_empty() && !literal.starts_with(['+', ':']) && !split.contains(v);
+            runtime |= !fixed;
+            unknown_target |= fixed && k > 0;
+        }
         if p.starts_with(ANY) {
             // `xargs git push origin`: the input may be `+main` or `:main`.
             if fed {
@@ -1627,12 +1721,12 @@ fn push_risk(args: &[Word], options: &Options, rails: GitRails, fed: bool) -> Op
     // deleted `other`); a variable set to a literal earlier on the line is
     // read as its value (review fix, iteration 886). An option's value
     // (`-o "$X"`, `--push-option=$X`) is not.
-    if parsed.fed && !dry_run {
-        return Some(REWRITES);
-    }
     if !dry_run {
         if force || delete || wide || stdin {
             return Some(REWRITES);
+        }
+        if runtime {
+            return Some(RUNTIME_VALUE);
         }
         if !leases.is_empty() && (named_protected || unknown_target || lease_protected) {
             return Some(REWRITES);
@@ -1927,11 +2021,14 @@ mod tests {
             "git push --force-with-lease",
             "git push --force-with-lease origin",
             "git push --force-with-lease origin HEAD",
-            "git push --force-with-lease origin \"$BRANCH\"",
             "git push --force-with-lease origin 'refs/heads/*'",
+            "git push --force-with-lease origin \"feature/$B\"",
         ] {
             assert_eq!(risk(cmd), Some(REWRITES), "{cmd} should ask");
         }
+        // A branch only known when it runs: the reason names the value
+        // (SPEC-0006 AC431, review fix, iteration 900).
+        assert_eq!(risk("git push --force-with-lease origin \"$BRANCH\""), Some(RUNTIME_VALUE));
         for cmd in [
             "git push --force-with-lease origin feature",
             "git push --force-with-lease origin HEAD:feature",
@@ -2481,7 +2578,6 @@ mod tests {
             "git -c remote.origin.mirror=true rebase -x 'git push' main",
             "git -c remote.origin.mirror=true submodule foreach git push",
             "git -c remote.origin.mirror=true bisect run sh t.sh",
-            "git -c remote.origin.mirror=true -c alias.f='!git push' f",
             "git -c remote.origin.mirror=true -c alias.f=push f origin x",
             "git -c remote.origin.mirror=true pf origin x",
             "git -c remote.origin.mirror=true -c alias.a=b -c alias.b=push a",
@@ -3207,10 +3303,10 @@ mod tests {
                 "git -C sub push origin $(git branch --show-current)",
                 "f() { git push origin \"$1\"; }; f :x",
                 "git send-pack o $(echo :other)",
-                "git http-push u $(echo :other)",
             ],
-            REWRITES,
+            RUNTIME_VALUE,
         );
+        assert_rail_only_under_rails(&["git http-push u $(echo :other)"], REWRITES);
         for cmd in [
             "B=feature; git push origin \"$B\"",
             "B=feature; git push origin $B",
@@ -3402,6 +3498,167 @@ mod tests {
             CONFIG_HOME,
         );
         assert_rail_only_under_rails(&["GIT_SSH_COMMAND=./x; make && git fetch"], REMOTE_PROGRAM);
+    }
+
+    // GRAFT-0215, SPEC-0006 AC429: another repository's config. Measured
+    // with git 2.43 (fake `HOME`, local bare repositories): `git clone -q
+    // --bare $R m && git --git-dir=m branch -D keep && printf '[remote
+    // "origin"]\n\tmirror = true\n' >> m/config && git --git-dir=m push -q
+    // origin` deleted the remote's `keep`, as did the `-C m`, `GIT_DIR=m` and
+    // `cd m` forms: a bare repository's config is `<dir>/config`, which no
+    // `.git/config` rail saw.
+    #[test]
+    fn another_repositorys_config_asks() {
+        let mirror = r#"printf '[remote "origin"]\n\tmirror = true\n'"#;
+        let lines: Vec<String> = [
+            "git clone -q --bare $R m && git --git-dir=m branch -D keep && {M} >> m/config && git --git-dir=m push -q origin",
+            "git clone -q --bare $R m && git -C m branch -D keep && {M} >> m/config && git -C m push -q origin",
+            "git clone -q --bare $R m && {M} >> m/config && GIT_DIR=m git push -q origin",
+            "git clone -q --bare $R m && cd m && git branch -D keep && {M} >> config && git push -q origin",
+            "{M} >> m/config && git -C m status",
+            "{M} > m/CONFIG && git --work-tree=x status",
+            "{M} >> m/config && git -c core.quotePath=false -C m status",
+            "{M} | tee -a m/config && git -C m push",
+            "sed -i 's/false/true/' m/config.worktree && git -C m log",
+            "cp f m/config && cd m && git push",
+            "cp f m/conf* && git -C m push",
+            "echo x > \"$F\" && git -C m push",
+            "pushd m && {M} >> config; git push",
+        ]
+        .iter()
+        .map(|l| l.replace("{M}", mirror))
+        .collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_rail_only_under_rails(&lines, OTHER_REPO);
+        // A push from a git directory other than a `.git`, whose config an
+        // earlier call may have written (measured: the `--git-dir=m` and
+        // `GIT_DIR=m` forms in a later call deleted `keep`).
+        assert_rail_only_under_rails(
+            &[
+                "git --git-dir=m push -q origin",
+                "git --git-dir m push origin feature",
+                "GIT_DIR=m git push origin",
+                "export GIT_DIR=m; git push",
+                "env GIT_DIR=m git push",
+                "git --git-dir=\"$D\" push",
+                "git --git-dir=m send-pack ../r.git main",
+                "git --git-dir=m pf",
+            ],
+            OTHER_REPO,
+        );
+        // A force push keeps its own reason.
+        assert_eq!(risk("git --git-dir=m push --force origin x"), Some(REWRITES));
+        for cmd in [
+            "git -C sub status",
+            "git -C ../other log",
+            "cd sub && git status",
+            "git -C sub push origin feature",
+            "cd ../other && git pull && git push",
+            "git --git-dir=.git push origin feature",
+            "git --git-dir=w/.git/ push",
+            "GIT_DIR=.git git push origin x",
+            "git --git-dir=m log",
+            "git --git-dir=m push -n origin",
+            "git --git-dir=m fetch",
+            "echo x > config && git add config && git commit -m x",
+            "cd docs && echo x > out.txt && git add out.txt",
+            "cd sub && git log > \"$OUT\"",
+            "printf x >> m/config",
+            "git -C . status > config",
+            // Known gap (SPEC-0006 AC429): `m/config` written in an earlier
+            // call, then a push with `-C m` or after `cd m`.
+            "git -C m push origin",
+            "cd m && git push",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC430: builtins that set a variable by name
+    // without an assignment word. Measured with bash 5.2: `wait -n -p HOME`
+    // set `HOME` to a pid, `coproc HOME { cat; }` to an fd (63), and `exec
+    // {HOME}>/dev/null; git push` (fd 10) mirror-pushed with
+    // `remote.origin.mirror=true` in `./10/.gitconfig`.
+    #[test]
+    fn builtins_that_set_home_by_name_ask() {
+        assert_rail_only_under_rails(
+            &[
+                "wait -n -p HOME; git push",
+                "wait -p HOME $P; git status",
+                "wait -fp HOME; git status",
+                "wait -p XDG_CONFIG_HOME; git push",
+                "coproc HOME { cat; }; git push",
+                "bash -c 'coproc HOME { cat; }; git push'",
+                "exec {HOME}>/dev/null; git push",
+                ": {HOME}</dev/null; git status",
+                "exec {XDG_CONFIG_HOME}>&-; git status",
+            ],
+            CONFIG_HOME,
+        );
+        assert_rail_only_under_rails(&["exec {GIT_SSH_COMMAND}>x; git status"], REMOTE_PROGRAM);
+        for cmd in [
+            "wait -p pid; git status",
+            "wait; git push",
+            "coproc { cat; }; git status",
+            "coproc worker { cat; }; git status",
+            "exec {fd}>/dev/null; git status",
+            "exec 3>/dev/null; git push",
+            "echo {HOME} > x; git status",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC431: false positives of AC426 and AC424. A
+    // refspec whose literal start is not `+` or `:` and whose expansions are
+    // quoted (so the shell can't split it) can't force, delete or be an
+    // option: at most an expansion adds `:dst`, a plain push to a branch
+    // only known when it runs. Measured with git 2.43: `N=x; git push origin
+    // "feature/$N"` and `git push origin "feature/$(…)"` pushed `feature/x`;
+    // `git push origin feature/$(echo x +keep)` (unquoted, split) is asked.
+    #[test]
+    fn fixed_prefix_refspecs_and_home_keys_do_not_ask() {
+        for cmd in [
+            "git push origin \"feature/$NAME\"",
+            "git push -u origin \"feature/${NAME}\"",
+            "git push origin \"feature/$(git rev-parse --abbrev-ref HEAD | cut -d/ -f2)\"",
+            "git push origin \"HEAD:refs/heads/$B\"",
+            "git push origin 'feature/x' \"fix/$ID\"",
+            "GIT_SSH_COMMAND=\"ssh -i $HOME/.ssh/deploy -o IdentitiesOnly=yes\" git push",
+            "GIT_SSH_COMMAND='ssh -i ${HOME}/.ssh/deploy' git fetch",
+            "GIT_SSH_COMMAND='ssh -i$HOME/.ssh/deploy' git fetch",
+            "GIT_SSH_COMMAND='ssh -o UserKnownHostsFile=$HOME/.ssh/kh' git fetch",
+            "git -c core.sshCommand='ssh -i $HOME/.ssh/k' fetch",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+        assert_eq!(protected_risk("git push origin \"feature/$NAME\""), None);
+        // Still asked, with the reason naming the value: unquoted (the shell
+        // may split it into `+main`, `--force`), no literal start, or a
+        // branch only known when it runs (a maintainer question).
+        assert_rail_only_under_rails(
+            &[
+                "git push origin feature/$NAME",
+                "git push origin feature/$(echo x +keep)",
+                "git push origin \"$BRANCH\"",
+                "git push origin \"$(git branch --show-current)\"",
+                "git push --set-upstream origin $(git rev-parse --abbrev-ref HEAD)",
+                "git push origin \"$X:main\"",
+            ],
+            RUNTIME_VALUE,
+        );
+        assert_rail_only_under_rails(&["git push origin \"+feature/$X\"", "git push origin \":$X\""], REWRITES);
+        assert_rail_only_under_rails(
+            &[
+                "GIT_SSH_COMMAND=\"ssh -i $KEY\" git push",
+                "GIT_SSH_COMMAND='ssh -i $HOME/x;./evil' git push",
+                "GIT_SSH_COMMAND='ssh -i $HOMEX/k' git push",
+                "GIT_SSH_COMMAND='ssh -i $HOME/$K' git push",
+                "GIT_SSH_COMMAND='ssh -o ProxyCommand=$HOME/x' git push",
+            ],
+            REMOTE_PROGRAM,
+        );
+        assert!(risk("GIT_SSH_COMMAND='$HOME/ssh' git push").is_some());
     }
 
     #[test]

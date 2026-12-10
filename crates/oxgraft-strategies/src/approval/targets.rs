@@ -175,6 +175,7 @@ pub(super) fn target_risk_with(command: &str, roots: &[String], git: Option<GitR
         pid_reads: only_pid_reads(command),
         mentions_git: mentions_git_dir(command),
         git_links: Rc::new(git_links(command)),
+        git_elsewhere: git.is_some() && points_git_elsewhere(command),
         ifs_line: ifs_persists(command) || (quoted && ifs_persists(&plain)),
         ifs_unknown: builds_names(&plain),
         functions: Rc::new(
@@ -591,6 +592,11 @@ struct Vars {
     /// Where the line may make a link to a git path (see [`git_links`]):
     /// review fix S4, iteration 546.
     git_links: Rc<Vec<String>>,
+    /// Under the git history rails, the line points git at a repository
+    /// other than the current one (see [`points_git_elsewhere`]): a write of
+    /// a file named `config` may be that repository's (review fix, iteration
+    /// 898).
+    git_elsewhere: bool,
 }
 
 /// How many names a copy of [`Names`] keeps apart from the shared ones
@@ -1754,6 +1760,67 @@ fn git_work_tree(args: &[Word], part: &str, vars: &Vars) -> Option<Word> {
         },
     };
     command_args(&format!("x --work-tree={raw}"))?.into_iter().nth(1)
+}
+
+/// Whether `command` runs git and points it at another repository than the
+/// one it runs in: a git command with `--git-dir`, `--work-tree` or `-C`
+/// (other than `-C .`), `GIT_DIR`/`GIT_WORK_TREE` anywhere, or a `cd`,
+/// `pushd` or `chdir` (GRAFT-0215, review fix, iteration 898). Read from the
+/// text alone, fail closed.
+fn points_git_elsewhere(command: &str) -> bool {
+    let words: Vec<&str> =
+        command.split(|c: char| c.is_whitespace() || ";&|(){}`'\"".contains(c)).filter(|w| !w.is_empty()).collect();
+    if !words.iter().any(|w| program(w) == "git") {
+        return false;
+    }
+    if command.contains("GIT_DIR") || command.contains("GIT_WORK_TREE") {
+        return true;
+    }
+    words.iter().enumerate().any(|(k, w)| {
+        if matches!(program(w).as_str(), "cd" | "pushd" | "chdir") {
+            return true;
+        }
+        if program(w) != "git" {
+            return false;
+        }
+        // git's global options, past the values of those that take one.
+        let mut j = k + 1;
+        while let Some(o) = words.get(j).filter(|o| o.starts_with('-')) {
+            let elsewhere = o.starts_with("--git-dir")
+                || o.starts_with("--work-tree")
+                || (o.starts_with("-C") && !(*o == "-C" && words.get(j + 1) == Some(&".")));
+            if elsewhere {
+                return true;
+            }
+            j += if super::wrappers::GIT_VALUE_OPTIONS.contains(o) { 2 } else { 1 };
+        }
+        false
+    })
+}
+
+/// Whether the simple command `args` (as written in `part`) writes a file
+/// named `config` or `config.worktree` (any case, or a glob that matches
+/// one), as [`write_destinations`] lists the places it writes, or, on a line
+/// that `pushes` ([`history::mentions`]), a path whose last name is only
+/// known when it runs: on a line that points git at another repository
+/// ([`points_git_elsewhere`]) it may be that repository's config (review
+/// fix, iteration 898).
+fn writes_repo_config(args: &[Word], part: &str, pushes: bool) -> bool {
+    write_destinations(args, part).iter().any(|(value, pattern)| {
+        let last = value.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+        let last_pattern = pattern.rsplit('/').next().unwrap_or_default();
+        let names = ["config", "config.worktree"];
+        if names.contains(&last.as_str()) {
+            return true;
+        }
+        if !last_pattern.contains(ANY) {
+            return false;
+        }
+        if last.contains(['$', '`']) {
+            return pushes;
+        }
+        names.iter().any(|n| glob_matches(last.as_bytes(), n.as_bytes()))
+    })
 }
 
 /// Whether `command` names `.git` as a path component (not `.gitignore`,
@@ -3032,6 +3099,13 @@ struct Cx<'a> {
     /// one ([`reorders`]): a variable that changes git's config or programs
     /// asks wherever it is set (review fix, iteration 888; with `git` only).
     git_reorders: bool,
+    /// The line so far points git at a git directory other than a `.git`
+    /// with `GIT_DIR` (review fix, iteration 898; with `git` only).
+    git_other_dir: bool,
+    /// The values of the judged command's words holding an unquoted
+    /// expansion ([`super::wrappers::split_values`]): review fix, iteration
+    /// 900; with `git` only.
+    git_split: &'a [String],
 }
 
 impl Cx<'_> {
@@ -3271,6 +3345,11 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             }
             cx.git_config_home |= home;
             cx.git_far_program |= far;
+            // `GIT_DIR=m git push`, `export GIT_DIR=m` (review fix,
+            // iteration 898); sticky, whatever command it prefixes.
+            cx.git_other_dir |= texts
+                .iter()
+                .any(|a| a.value.split_once('=').is_some_and(|(n, v)| n == "GIT_DIR" && !history::dot_git(v)));
             let kept = (cx.git_config_home, cx.git_far_program);
             cx.git_config_home |= history::config_home_env(&scoped);
             cx.git_far_program |= history::far_program_env(&scoped);
@@ -3565,13 +3644,20 @@ fn step(
         }
         None => &args,
     };
-    if let Some(why) = judge(judged, *cx) {
+    let split = if cx.git.is_some() { super::wrappers::split_values(part) } else { Vec::new() };
+    if let Some(why) = judge(judged, Cx { git_split: &split, ..*cx }) {
         return Some(why);
     }
     // `cp x .git/hooks/p`, `printf '[alias]…' >> .git/config` (review fixes
     // C3, iteration 529, and C2/C4, iteration 538).
     if writes_git_config(&args, part, *cx, vars.mentions_git, &vars.git_links) {
         return Some(GIT_CONFIG);
+    }
+    // `printf '[remote "origin"]\n\tmirror = true\n' >> m/config && git
+    // --git-dir=m push` mirror-pushed (git 2.43): a bare repository's config
+    // is `<dir>/config` (review fix, iteration 898).
+    if vars.git_elsewhere && writes_repo_config(&args, part, vars.git_mentions) {
+        return Some(history::OTHER_REPO);
     }
     // Processes signalled beyond the command's own (GRAFT-0195); a loop or
     // `read` variable on a line that keeps a finder's output holds pids
@@ -5370,6 +5456,8 @@ fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
                     config_home: cx.git_config_home,
                     far_program: cx.git_far_program,
                     editor_env: cx.git_editor_env,
+                    other_dir: cx.git_other_dir,
+                    split: cx.git_split,
                     judge: &|text| git_line_command(text, cx, rails),
                 };
                 history::git_risk(rest, rails, cx.fed, cx.git_aliases, line)

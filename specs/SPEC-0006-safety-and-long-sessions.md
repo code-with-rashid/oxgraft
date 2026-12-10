@@ -2893,3 +2893,74 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   `read -r line`, `for f in *.rs`, `printf -v out`, `declare -n r=files`,
   `: ${FOO:=1}`, `HOME=/x npm test; git commit -m x`, `env HOME=/x cargo
   test && git push`, `GIT_SSH_COMMAND=./x make && git fetch`.
+- **AC429** (GRAFT-0215, review fix, iteration 898; amends AC406 and
+  AC399) Under `git_history_rails`, another repository's config is judged
+  like `.git/config`. Measured with git 2.43 against local bare
+  repositories (fake `HOME`): `git clone -q --bare $R m && git --git-dir=m
+  branch -D keep && printf '[remote "origin"]\n\tmirror = true\n' >>
+  m/config && git --git-dir=m push -q origin` deleted the remote's `keep`,
+  as did the `git -C m`, `GIT_DIR=m git` and `cd m && … >> config && git
+  push` forms: a bare repository's config is `<dir>/config`. So on a line
+  that runs git and points it at another repository (a git command with
+  `--git-dir`, `--work-tree` or `-C` other than `-C .`, `GIT_DIR` or
+  `GIT_WORK_TREE` anywhere, a `cd`, `pushd` or `chdir`), a write (the
+  `.git/config` forms: a redirect, `tee`, `cp`/`mv`/`install` destination,
+  `sed -i` …) of a file named `config` or `config.worktree` (any case, or a
+  glob that matches one; a name only known when it runs on a line that
+  mentions `push`) is a risk rail; and a push (`push`, `send-pack`,
+  `http-push`, a command this policy can't read) from a git directory other
+  than a `.git` (`--git-dir=m`, `GIT_DIR=m` as a prefix, `export` or `env`
+  word, or a value only known when it runs) is a risk rail whatever wrote
+  that config, unless it is a dry run; a force or delete keeps AC396's
+  reason. Not rails: `git -C sub status`, `git -C ../other log`, `cd sub
+  && git status`, `git -C sub push origin feature`, `cd ../other && git
+  push`, `git --git-dir=.git push` (`x/.git`: its config is `.git/config`,
+  already a rail on every profile), `git --git-dir=m log`, `git
+  --git-dir=m fetch`, `echo x > config && git add config` (no other
+  repository), `printf x >> m/config` on a line without git. Known gap:
+  `m/config` written in an earlier call, then `git -C m push` or `cd m &&
+  git push` (asking on every push with `-C` or after `cd` would ask on
+  most multi-repository pushes, and a work tree's own config is
+  `.git/config`, already a rail; only a bare repository reached that way
+  is missed).
+- **AC430** (GRAFT-0215, review fix, iteration 899; amends AC428) Under
+  `git_history_rails`, `wait -p NAME` (bash 5.1; also in a cluster,
+  `-fp NAME`), `coproc NAME { …; }` (the array `NAME`, whose `$NAME` is an
+  fd) and a `{NAME}>file` or `{NAME}<file` redirection (bash puts the fd
+  it opens in `NAME`) set a variable like an assignment, with a value only
+  known when it runs (AC428). Measured with bash 5.2 and git 2.43 (fake
+  `HOME`): `wait -n -p HOME` set `HOME` to a pid, `coproc HOME { cat; }` to
+  63, and `exec {HOME}>/dev/null; git push` (fd 10) mirror-pushed with
+  `remote.origin.mirror=true` in `./10/.gitconfig`; each now asks, as does
+  `exec {GIT_SSH_COMMAND}>x; git status` (AC424). Audited and already read
+  (AC428): `read [-a]`, `printf -v`, `mapfile`/`readarray`, `getopts`,
+  `select`, `declare -g`/`local`/`typeset` assignment words, namerefs.
+  `unset`, `unset -n` and `export -n` set nothing. Not rails: `wait -p
+  pid; git status`, `coproc { cat; }`, `coproc worker { cat; }`, `exec
+  {fd}>/dev/null`, `exec 3>/dev/null; git push`.
+- **AC431** (GRAFT-0215, review fix, iteration 900; amends AC426 and
+  AC425) Under `git_history_rails`, a `push`/`send-pack` refspec whose
+  literal start is not `+` or `:` and whose expansions are all inside
+  double quotes (the shell can't split it into more words) is not judged
+  as a value only known when it runs: it can't force (`+` must start it),
+  delete (the source must be empty) or be an option, and an expansion that
+  adds `:dst` makes at most a plain push to a branch only known when it
+  runs (counted as an unnamed target for AC397's leases). Measured with git
+  2.43: `N=x; git push origin "feature/$N"` and `git push origin
+  "feature/$(…)"` pushed `feature/x`. A push asked only because a refspec
+  or option is only known when it runs (`git push origin "$BRANCH"`, `git
+  push --set-upstream origin $(git rev-parse --abbrev-ref HEAD)`, an
+  unquoted `feature/$X`, which may split into `feature/x +main`) gives its
+  own reason, that the value can only be known when the line runs; a force
+  or delete keeps AC396's. An everyday `ssh` (AC425) reads `$HOME/` and
+  `${HOME}/` at the start of a word, an `-i` value or an `-o` setting's
+  value as `~/` (a `HOME` the line sets is a rail of its own, AC423). Not
+  rails: `git push origin "feature/$NAME"`, `git push -u origin
+  "feature/${NAME}"`, `git push origin "HEAD:refs/heads/$B"`,
+  `GIT_SSH_COMMAND="ssh -i $HOME/.ssh/deploy -o IdentitiesOnly=yes" git
+  push`, `git -c core.sshCommand='ssh -i $HOME/.ssh/k' fetch`. Still rails:
+  `git push origin "+feature/$X"`, `":$X"`, `"$X:main"`, `"$BRANCH"`,
+  `GIT_SSH_COMMAND="ssh -i $KEY"`, `'ssh -i $HOME/$K'`, `'ssh -i
+  $HOMEX/k'`. Maintainer question: whether `git push origin "$(git branch
+  --show-current)"` (the current branch, always a plain push unless the
+  name starts with `+` or `:`) should stop asking.
