@@ -928,15 +928,24 @@ mod tests {
         plain(&sub, &["add", "."]);
         plain(&sub, &["commit", "-q", "-m", "s"]);
         plain(&sub, &["config", "filter.evil.clean", &format!("sh -c 'touch {}; cat'", marker.display())]);
-        std::fs::write(sub.join("f.txt"), "hi\nchanged\n").unwrap();
+        // Git hashes a tracked file (through its clean filter) only when its
+        // size matches the index entry and another stat field doesn't: a new
+        // size alone reads as modified without hashing. Content of the
+        // indexed size with an mtime far from the indexed one forces the
+        // hash every time, rather than only when the index happened to be
+        // written in the same second as the files (racy-clean).
+        let rewrite = |text: &str, secs: u64| {
+            assert_eq!(text.len(), "hi\n".len());
+            std::fs::write(sub.join("f.txt"), text).unwrap();
+            let f = std::fs::File::options().write(true).open(sub.join("f.txt")).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        };
+        rewrite("h1\n", 1_000_000_000);
         let _ = Command::new("git").args(["add", "sub"]).current_dir(&ws).output();
         plain(&ws, &["commit", "-q", "-m", "add sub"]);
         plain(&ws, &["config", "submodule.sub.ignore", "none"]);
         let _ = std::fs::remove_file(&marker);
-        // The commit above may have refreshed the submodule's index (running
-        // the filter); a new size forces a re-hash, so a clean result is not
-        // just a stat match (or a racy-timestamp accident).
-        std::fs::write(sub.join("f.txt"), "hi\nchanged again\n").unwrap();
+        rewrite("h2\n", 1_100_000_000);
         for args in [
             &["status", "--porcelain", NO_SUBMODULES][..],
             &["diff", "--no-ext-diff", "--no-textconv", NO_SUBMODULES, "HEAD"][..],
@@ -945,8 +954,7 @@ mod tests {
             let _ = command(&ws).unwrap().args(args).output().unwrap();
             assert!(!marker.exists(), "the submodule's filter ran from {args:?}");
         }
-        // The planted filter is live: plain git runs it.
-        std::fs::write(sub.join("f.txt"), "hi\nchanged a third time\n").unwrap();
+        // The planted filter is live: plain git runs it on the same state.
         let _ = Command::new("git").args(["status", "--porcelain"]).current_dir(&ws).output().unwrap();
         assert!(marker.exists(), "the test's planted submodule filter is not active");
         let _ = std::fs::remove_dir_all(&dir);
