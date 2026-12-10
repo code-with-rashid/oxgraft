@@ -571,3 +571,17 @@ tools beat many overlapping ones) that is safe by default.
   result carries no `error_kind`, as before. Where the same error becomes
   a plain message (connection warnings, `Client::request`), the server's
   text is cut at 300 characters.
+- **AC138** (review fix, iteration 916; extends AC137) The same holds when a
+  tool call over HTTP finds its session expired and reconnecting fails:
+  the server's text from the new `initialize` (an HTTP error body or a
+  JSON-RPC error) or from the `notifications/initialized` post (an HTTP
+  error body) reaches the model fenced, bounded and saved as in AC137,
+  with Oxgraft's framing (``MCP server `x`: session expired and
+  reconnecting failed: MCP server `x`: HTTP 500: the server returned an
+  error:``) outside the fence. No tool result embeds server text in
+  Oxgraft's own error string. Server text containing `</untrusted>` (any
+  case) cannot close the fence: inside it `<untrusted`/`</untrusted` gain a
+  `_`. Where a request error becomes a plain message (connection warnings
+  at startup, `Client::request`), the server's text is still cut at 300
+  characters and its `<untrusted`/`</untrusted` are defused the same way,
+  so it cannot pose as a fence tag.
