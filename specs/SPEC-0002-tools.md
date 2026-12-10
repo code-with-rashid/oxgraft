@@ -540,3 +540,20 @@ tools beat many overlapping ones) that is safe by default.
   still sends `SIGKILL` to every server group at once (`kill_all`).
   Language servers are unchanged (still `SIGKILL` at once): LSP has its own
   `shutdown`/`exit` handshake, left to a separate graft.
+- **AC135** (review fix, iteration 903; GRAFT-0218; amends AC132) On
+  Windows the server's process tree is always ended with `taskkill /T /F`
+  after the up-to-1 s wait, also when the server exited on stdin EOF, so
+  helpers it started (`npx` → `node`) do not outlive it (before GRAFT-0218
+  the tree was always ended). Its pid can't have been reused meanwhile: the
+  client keeps the process handle open (unreaped) until after `taskkill`.
+  `taskkill` on a server already gone fails harmlessly.
+- **AC136** (review fix, iteration 904; GRAFT-0218; amends AC133-AC134)
+  Stopping never waits for a call writing to the server's stdin: a call
+  stuck on a full pipe (the server stopped reading) holds stdin, so the stop
+  closes stdin only once it is free and otherwise goes on to `SIGTERM` and
+  `SIGKILL` the group, which makes the stuck write fail. Dropping a client
+  and `mcp::stop_servers` return at once / within the AC133 bound (about
+  2 s), never hang; calls fail at once once the stop has begun.
+  `mcp::stop_servers` also waits for a client dropped while it runs (a stop
+  being set up is counted before the server is taken out of its client),
+  looping until no stop is left or being set up.

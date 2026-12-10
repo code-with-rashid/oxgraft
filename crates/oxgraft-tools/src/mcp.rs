@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -139,6 +139,10 @@ fn stop_if_exited(server: &mut Child, pid: u32) -> std::io::Result<bool> {
 
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>;
 
+/// A stdio server's stdin, shared by the calls that write to it and the
+/// thread that stops the server.
+type StdinSlot = Arc<Mutex<Option<ChildStdin>>>;
+
 enum Transport {
     /// `closed` is set by the reader thread when it stops (EOF or a read error):
     /// nothing will answer after that (SPEC-0005 AC71).
@@ -146,9 +150,12 @@ enum Transport {
     /// reaped (SPEC-0005 AC160).
     Stdio {
         child: Mutex<Option<Child>>,
-        /// `None` once the server is being stopped: closing it is the first
-        /// step of a graceful stop (GRAFT-0218).
-        stdin: Mutex<Option<ChildStdin>>,
+        /// `None` once the stop closed it: closing it is the first step of a
+        /// graceful stop (GRAFT-0218). Shared with the stop's thread, which
+        /// takes it only when no call is writing (SPEC-0002 AC136).
+        stdin: StdinSlot,
+        /// Set when the stop begins: calls fail at once from then on.
+        stopping: AtomicBool,
         pending: Pending,
         closed: Arc<AtomicBool>,
     },
@@ -206,10 +213,33 @@ impl Drop for Client {
 /// (GRAFT-0218, SPEC-0002 AC132): at most about two seconds in all.
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
 
+type Stops = Mutex<Vec<std::thread::JoinHandle<()>>>;
+
 /// Stops begun and not yet waited for (GRAFT-0218).
-fn stopping() -> &'static Mutex<Vec<std::thread::JoinHandle<()>>> {
-    static S: std::sync::OnceLock<Mutex<Vec<std::thread::JoinHandle<()>>>> = std::sync::OnceLock::new();
-    S.get_or_init(|| Mutex::new(Vec::new()))
+fn stopping() -> &'static Stops {
+    static S: Stops = Mutex::new(Vec::new());
+    &S
+}
+
+/// Stops being set up (counted before the server is taken out of its
+/// client, until the stop's thread is in [`stopping`]), so [`stop_servers`]
+/// also waits for a client dropped while it runs (SPEC-0002 AC136).
+static STARTING: AtomicUsize = AtomicUsize::new(0);
+
+/// One stop being set up, for [`STARTING`].
+struct Starting<'a>(&'a AtomicUsize);
+
+impl<'a> Starting<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Starting(count)
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Every stdio client started, so [`stop_servers`] can stop the ones still
@@ -235,9 +265,30 @@ pub fn stop_servers() {
         client.begin_stop();
     }
     drop(clients);
-    let handles = std::mem::take(&mut *stopping().lock().unwrap_or_else(|e| e.into_inner()));
-    for handle in handles {
-        let _ = handle.join();
+    join_stops(stopping(), &STARTING);
+}
+
+/// Wait for every stop in `stops`, again and again until none is left or
+/// being set up (`starting`): a client dropped on another thread while this
+/// runs is waited for too (SPEC-0002 AC136). A stop being set up only takes
+/// the server out of its client and starts a thread, so the wait for it is
+/// short; it is still bounded by [`STOP_GRACE`].
+fn join_stops(stops: &Stops, starting: &AtomicUsize) {
+    let mut idle_since: Option<std::time::Instant> = None;
+    loop {
+        let handles = std::mem::take(&mut *stops.lock().unwrap_or_else(|e| e.into_inner()));
+        if handles.is_empty() {
+            let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+            if starting.load(Ordering::SeqCst) == 0 || since.elapsed() >= STOP_GRACE {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        idle_since = None;
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -248,10 +299,30 @@ pub fn stop_servers() {
 /// [`STOP_GRACE`]; then `SIGKILL` the group. A server that exits on stdin
 /// EOF with nothing left in its group gets no signal. The server stays
 /// unreaped until the last signal, so its pid (the group id) can't be reused
-/// meanwhile (SPEC-0005 AC174). Windows: close stdin, wait, then end the
-/// tree with `taskkill /T /F` as before.
-fn stop_gracefully(mut child: Child, stdin: Option<ChildStdin>) {
-    drop(stdin);
+/// meanwhile (SPEC-0005 AC174). Windows: close stdin, wait up to
+/// [`STOP_GRACE`], then always end the tree with `taskkill /T /F` (SPEC-0002
+/// AC135).
+///
+/// Never waits for a call that is writing to stdin (SPEC-0002 AC136): stdin
+/// is closed as soon as its lock is free, polled during the first grace. A
+/// call stuck writing to a server that stopped reading holds the lock until
+/// the signals end the server; its write then fails and the stop goes on
+/// regardless, so it stays bounded.
+fn stop_gracefully(mut child: Child, stdin: StdinSlot) {
+    let mut stdin_open = true;
+    let mut close_stdin = || {
+        if stdin_open {
+            let slot = match stdin.try_lock() {
+                Ok(slot) => Some(slot),
+                Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(mut slot) = slot {
+                drop(slot.take());
+                stdin_open = false;
+            }
+        }
+    };
     let until = |grace: Duration, done: &mut dyn FnMut() -> bool| {
         let deadline = std::time::Instant::now() + grace;
         loop {
@@ -270,6 +341,7 @@ fn stop_gracefully(mut child: Child, stdin: Option<ChildStdin>) {
         // Unknown membership (no `/proc`, no `ps`) counts as not empty, so
         // the group is signalled: fail closed.
         let mut gone = || {
+            close_stdin();
             exited_unreaped(&child).unwrap_or(true)
                 && crate::background::group_members(pid).is_some_and(|m| m.is_empty())
         };
@@ -283,12 +355,25 @@ fn stop_gracefully(mut child: Child, stdin: Option<ChildStdin>) {
     }
     #[cfg(windows)]
     {
-        let mut exited = || !matches!(child.try_wait(), Ok(None));
-        if until(STOP_GRACE, &mut exited) {
-            crate::background::track_foreground(child.id(), false);
-        } else {
-            crate::lsp::kill_tree(&mut child);
-        }
+        let mut exited = || {
+            close_stdin();
+            !matches!(child.try_wait(), Ok(None))
+        };
+        until(STOP_GRACE, &mut exited);
+        // Always, even when the server exited on EOF: helpers it started
+        // (`npx` → `node`) must not outlive it (SPEC-0002 AC135). Its pid
+        // can't have been reused: `child` still holds the process handle
+        // (`try_wait` does not close it), and Windows keeps a pid taken while
+        // a handle to the process is open. A server already gone makes
+        // `taskkill` fail harmlessly.
+        let pid = child.id();
+        crate::background::track_foreground(pid, false);
+        let _ = Command::new(crate::background::taskkill_program())
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
         let _ = child.wait();
     }
 }
@@ -435,7 +520,8 @@ impl Client {
             name: name.into(),
             transport: Transport::Stdio {
                 child: Mutex::new(Some(child)),
-                stdin: Mutex::new(Some(stdin)),
+                stdin: Arc::new(Mutex::new(Some(stdin))),
+                stopping: AtomicBool::new(false),
                 pending: pending.clone(),
                 closed: closed.clone(),
             },
@@ -499,12 +585,14 @@ impl Client {
         Ok(client)
     }
 
-    /// The server process and its stdin, taken out of the client: after
-    /// this, calls fail at once and nothing else stops or reaps it.
-    fn take_stdio(&self) -> Option<(Child, Option<ChildStdin>)> {
-        let Transport::Stdio { child, stdin, .. } = &self.transport else { return None };
+    /// The server process, taken out of the client, and its stdin for the
+    /// stop to close: after this, calls fail at once and nothing else stops
+    /// or reaps it. Never waits for a call writing to stdin (SPEC-0002 AC136).
+    fn take_stdio(&self) -> Option<(Child, StdinSlot)> {
+        let Transport::Stdio { child, stdin, stopping, .. } = &self.transport else { return None };
+        stopping.store(true, Ordering::SeqCst);
         let child = child.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-        Some((child, stdin.lock().unwrap_or_else(|e| e.into_inner()).take()))
+        Some((child, stdin.clone()))
     }
 
     /// Start stopping this stdio server on its own thread (GRAFT-0218): many
@@ -512,6 +600,8 @@ impl Client {
     /// made after this fail at once. Nothing for an HTTP server or one
     /// already stopped.
     fn begin_stop(&self) {
+        // Counted until the thread is registered (SPEC-0002 AC136).
+        let _starting = Starting::enter(&STARTING);
         let Some((child, stdin)) = self.take_stdio() else { return };
         let slot = Arc::new(Mutex::new(Some((child, stdin))));
         let theirs = slot.clone();
@@ -600,7 +690,10 @@ impl Client {
 
     fn send(&self, msg: &Value) -> Result<(), String> {
         match &self.transport {
-            Transport::Stdio { stdin, .. } => {
+            Transport::Stdio { stdin, stopping, .. } => {
+                if stopping.load(Ordering::SeqCst) {
+                    return Err(format!("MCP server `{}`: {STOPPED}", self.name));
+                }
                 let mut stdin = stdin.lock().map_err(|_| "stdin poisoned")?;
                 let stdin = stdin.as_mut().ok_or_else(|| format!("MCP server `{}`: {STOPPED}", self.name))?;
                 writeln!(stdin, "{msg}")
@@ -1649,6 +1742,88 @@ for line in sys.stdin.buffer:
         assert!(helper.is_ok_and(|h| h.parse::<u32>().is_ok()), "the helper started");
         assert!(took >= STOP_GRACE * 2 && took < STOP_GRACE * 2 + Duration::from_secs(1), "{took:?}");
         assert!(crate::background::group_members(pid).is_some_and(|m| m.is_empty()), "the group outlived the stop");
+    }
+
+    // SPEC-0002 AC136: a call stuck writing to a server that stopped reading
+    // (its stdin pipe full) holds stdin; the stop never waits for it: it
+    // begins at once, and the group is killed within the bound, which ends
+    // the stuck write with an error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_call_stuck_writing_never_blocks_the_stop() {
+        let dir = python_server(
+            "stuck",
+            "    import signal\n    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n    mark = os.path.join(os.path.dirname(os.path.abspath(__file__)), \"pid\")\n    open(mark, \"w\").write(str(os.getpid()))\n    time.sleep(300)",
+        );
+        let client = python_client("stuck", &dir);
+        let pid: u32 = {
+            let Transport::Stdio { child, .. } = &client.transport else { unreachable!() };
+            child.lock().unwrap().as_ref().unwrap().id()
+        };
+        // The first call makes the server stop reading (it sleeps, ignoring SIGTERM).
+        let first = {
+            let client = client.clone();
+            std::thread::spawn(move || client.request("tools/call", json!({"name": "t"}), Duration::from_secs(60)))
+        };
+        let started = std::time::Instant::now();
+        while !dir.join("pid").exists() {
+            assert!(started.elapsed() < Duration::from_secs(10), "the server never took the call");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The second fills the pipe and blocks in the write, holding stdin.
+        let big = "x".repeat(4 << 20);
+        let second = {
+            let client = client.clone();
+            std::thread::spawn(move || {
+                client.request("tools/call", json!({"name": "t", "arguments": {"big": big}}), Duration::from_secs(60))
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!second.is_finished(), "the write should be stuck on the full pipe");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stopper = client.clone();
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            stopper.begin_stop();
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_ok(), "begin_stop waited for the stuck write");
+        let r = client.request("tools/list", json!({}), Duration::from_secs(5));
+        assert!(r.is_err_and(|e| e.contains("stopped answering")), "calls fail at once once the stop began");
+        // SIGTERM is ignored and stdin was never closed: SIGKILL ends it about 2 s in.
+        while !second.is_finished() {
+            assert!(started.elapsed() < STOP_GRACE * 2 + Duration::from_secs(1), "the stop was not bounded");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(second.join().unwrap().is_err(), "the stuck write failed");
+        assert!(first.join().unwrap().is_err());
+        assert!(stops(pid), "the server was killed");
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // SPEC-0002 AC136: waiting for the stops also waits for one being set up
+    // when the wait began, and for stops registered while it waits.
+    #[test]
+    fn joining_stops_waits_for_one_being_set_up() {
+        let stops: &'static Stops = Box::leak(Box::new(Mutex::new(Vec::new())));
+        let starting: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        let done = Arc::new(AtomicBool::new(false));
+        let entered = Starting::enter(starting);
+        let flag = done.clone();
+        let setup = std::thread::spawn(move || {
+            let _entered = entered;
+            std::thread::sleep(Duration::from_millis(200));
+            let stop = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::SeqCst);
+            });
+            stops.lock().unwrap().push(stop);
+        });
+        join_stops(stops, starting);
+        assert!(done.load(Ordering::SeqCst), "returned before the late stop ended");
+        setup.join().unwrap();
+        assert_eq!(starting.load(Ordering::SeqCst), 0);
     }
 
     // SPEC-0002 AC134: dropped clients stop in parallel, on their own

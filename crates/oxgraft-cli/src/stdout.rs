@@ -33,9 +33,11 @@ struct State {
     sink: Option<Sink>,
     /// The first error that stopped output.
     failed: Option<std::io::Error>,
+    /// [`take_failure`] has handed the error out (it is reported once).
+    reported: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { sink: None, failed: None });
+static STATE: Mutex<State> = Mutex::new(State { sink: None, failed: None, reported: false });
 
 fn open() -> Sink {
     let out = std::io::stdout();
@@ -118,10 +120,21 @@ pub fn line(text: &str) {
     print(&s);
 }
 
-/// Why output stopped, if it did: `(broken_pipe, message)`.
-pub fn failure() -> Option<(bool, String)> {
-    let state = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    state.failed.as_ref().map(|e| (e.kind() == ErrorKind::BrokenPipe, e.to_string()))
+/// Why output stopped, if it did: `(broken_pipe, message)`. Handed out once
+/// (SPEC-0004 AC90): later calls return `None`, so whichever path ends the
+/// command (`run`, `chat` or an error) reports it on stderr exactly once.
+pub fn take_failure() -> Option<(bool, String)> {
+    let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    take(&mut state)
+}
+
+fn take(state: &mut State) -> Option<(bool, String)> {
+    if state.reported {
+        return None;
+    }
+    let failure = state.failed.as_ref().map(|e| (e.kind() == ErrorKind::BrokenPipe, e.to_string()))?;
+    state.reported = true;
+    Some(failure)
 }
 
 #[cfg(test)]
@@ -169,5 +182,15 @@ mod tests {
         let mut w = Choppy { got: Vec::new(), chunk: 7, block: false, fail: Some(ErrorKind::BrokenPipe) };
         let e = write_all_retrying(&mut w, b"x\n").unwrap_err();
         assert_eq!(e.kind(), ErrorKind::BrokenPipe);
+    }
+
+    // SPEC-0004 AC90
+    #[test]
+    fn a_failure_is_handed_out_once() {
+        let mut state = State { sink: None, failed: None, reported: false };
+        assert_eq!(take(&mut state), None, "nothing failed");
+        state.failed = Some(ErrorKind::BrokenPipe.into());
+        assert!(matches!(take(&mut state), Some((true, _))));
+        assert_eq!(take(&mut state), None, "reported once");
     }
 }

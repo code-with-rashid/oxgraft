@@ -4386,3 +4386,71 @@ fn nonblocking_stdout_gets_every_line_whole() {
     assert!(matches!(events.last(), Some(Event::SessionFinished { .. })));
     assert_eq!(only_session(&ws)["messages"].as_array().unwrap().len(), 2);
 }
+
+// SPEC-0004 AC90 (GRAFT-0216): `chat` whose stdout reader went away carries on
+// without stdout, says so once on stderr when it ends, and exits 141 like `run`.
+#[test]
+fn chat_with_closed_stdout_reports_it_once_and_exits_141() {
+    use std::io::Write as _;
+    let ws = Ws::new("chatstdoutclosed");
+    let model = ws.script(json!([{ "text": "first answer" }, { "text": "second answer" }]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["chat", "--model", &model])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("OXGRAFT_MODEL")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // the reader is gone before anything is written
+    child.stdin.take().unwrap().write_all(b"one\ntwo\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(141), "{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    assert_eq!(err.matches("output stopped").count(), 1, "said once: {err}");
+    assert!(err.contains("oxgraft: stdout closed; output stopped and the chat went on (session "), "{err}");
+    let saved = only_session(&ws);
+    assert_eq!(saved["messages"].as_array().unwrap().len(), 4, "both turns ran: {saved}");
+}
+
+// SPEC-0004 AC90 (GRAFT-0216): a `run` that fails after its output stopped
+// names both, once, and keeps the failure's code (1).
+#[cfg(unix)]
+#[test]
+fn failed_run_with_closed_stdout_still_says_output_stopped() {
+    let ws = Ws::new("stdoutclosedfail");
+    let file = ws.0.join("answer.txt");
+    // The run turns the answer file into a directory, so writing it at the end fails.
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "rm answer.txt && mkdir answer.txt"}}]},
+        {"text": "done"}
+    ]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["run", "--json", "--yes", "--output-last-message", file.to_str().unwrap(), "--model", &model, "x"])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("OXGRAFT_MODEL")
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(file.is_dir(), "the command ran: {err}");
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("answer.txt"), "the failure is named: {err}");
+    assert_eq!(err.matches("oxgraft: stdout closed; output stopped").count(), 1, "{err}");
+}

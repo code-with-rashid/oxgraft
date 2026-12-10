@@ -117,6 +117,18 @@ change only with evidence, and that rule is about strategies and
 101, a cut line, a lost answer) with correct behaviour, and there is no
 alternative behaviour to put behind a profile and compare.
 
+Review fix (iteration 905, SPEC-0004 AC90): the failure is handed out once
+(`stdout::take_failure`) and reported on stderr whichever way the command
+ends. `chat` now says so when it ends ("… output stopped and the chat went on
+(session <id>)") and exits 141/1 like `run` when it would have exited 0;
+before, it dropped its output silently and exited 0. A `run` or `chat` that
+fails after its output stopped prints "oxgraft: stdout closed; output
+stopped" after its error and keeps the failure's code. Windows has no
+SIGPIPE; 141 is used there too, for one value on every platform. Tests:
+`chat_with_closed_stdout_reports_it_once_and_exits_141`,
+`failed_run_with_closed_stdout_still_says_output_stopped` (e2e),
+`a_failure_is_handed_out_once` (unit).
+
 Not covered: other commands that print to stdout (`sessions`, `export`,
 `diff`, `profile --json`, `doctor`, …) still use `println!` and still panic
 on a closed pipe (exit 101), but they lose nothing; stderr writes

@@ -647,7 +647,9 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err((code, message)) => {
             eprintln!("oxgraft: {}", render::escape_lines(&message));
-            ExitCode::from(code)
+            // A command that failed after its output stopped says that too,
+            // once (SPEC-0004 AC90); the failure keeps its code.
+            ExitCode::from(stdout_stopped(code, ""))
         }
     }
 }
@@ -1868,23 +1870,30 @@ fn run(
     if let Some(path) = &output.last_message {
         std::fs::write(path, &answer).map_err(|e| (EXIT_ERROR, format!("{}: {e}", path.display())))?;
     }
-    let code = status_code(&outcome.status);
     // Output stopped (GRAFT-0216, SPEC-0004 AC88): the run still went on to
-    // its end and was saved; say so once, on stderr (never panicking there
-    // either). A run that stopped or failed keeps its own code.
-    if let Some((broken_pipe, message)) = stdout::failure() {
-        let why = if broken_pipe { "stdout closed".to_string() } else { format!("cannot write to stdout ({message})") };
-        let id = render::escape_for_display(&session.id);
-        let session_note = if session.ephemeral { "ephemeral, not saved".to_string() } else { format!("session {id}") };
-        let _ = writeln!(
-            std::io::stderr(),
-            "oxgraft: {why}; output stopped and the run went on to its end ({session_note})"
-        );
-        if code == 0 {
-            return Ok(if broken_pipe { EXIT_STDOUT_CLOSED } else { EXIT_ERROR });
-        }
+    // its end and was saved.
+    let id = render::escape_for_display(&session.id);
+    let session_note = if session.ephemeral { "ephemeral, not saved".to_string() } else { format!("session {id}") };
+    Ok(stdout_stopped(status_code(&outcome.status), &format!(" and the run went on to its end ({session_note})")))
+}
+
+/// If stdout output stopped (GRAFT-0216), say so once on stderr (never
+/// panicking there either; SPEC-0004 AC87, AC90) as "oxgraft: <why>; output
+/// stopped<rest>", and turn a clean end into 141 (the reader went away) or 1
+/// (another write error). A command that stopped or failed keeps its code
+/// (AC88). Windows has no SIGPIPE; the code is 141 there too, for scripts
+/// that check it on every platform.
+fn stdout_stopped(code: u8, rest: &str) -> u8 {
+    let Some((broken_pipe, message)) = stdout::take_failure() else {
+        return code;
+    };
+    let why = if broken_pipe { "stdout closed".to_string() } else { format!("cannot write to stdout ({message})") };
+    let _ = writeln!(std::io::stderr(), "oxgraft: {why}; output stopped{rest}");
+    match code {
+        0 if broken_pipe => EXIT_STDOUT_CLOSED,
+        0 => EXIT_ERROR,
+        code => code,
     }
-    Ok(code)
 }
 
 /// Read a free-text approval answer (GRAFT-0078, review fix): yes/always phrasings
@@ -3126,8 +3135,11 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
     // before `kill_all` sends what is left `SIGKILL`.
     oxgraft_tools::mcp::stop_servers();
     oxgraft_tools::background::kill_all();
-    eprintln!("session {} saved", render::escape_for_display(&session.id));
-    Ok(last)
+    let id = render::escape_for_display(&session.id);
+    eprintln!("session {id} saved");
+    // Output stopped mid-chat (SPEC-0004 AC90): the chat carried on without
+    // stdout; said once here, with `run`'s exit codes.
+    Ok(stdout_stopped(last, &format!(" and the chat went on (session {id})")))
 }
 
 /// Turn plan mode (GRAFT-0070) on or off for the following messages.

@@ -552,3 +552,13 @@ otherwise an error explaining how to choose one.
   stdout: `--json` events, the `-q` answer and the streamed text of the
   human view (also used by `chat`, which carries on without stdout). One
   write holds one lock, so a line is never split between writers.
+- **AC90** (review fix, iteration 905; GRAFT-0216; extends AC87-AC89) The
+  stdout failure is reported exactly once, on stderr, whichever way the
+  command ends. `chat` whose output stopped carries on without stdout and,
+  when it ends, says "oxgraft: stdout closed; output stopped and the chat
+  went on (session <id>)" (or "cannot write to stdout (<error>)") and exits
+  as `run` does: 141 for a closed reader, 1 for another error, when it would
+  have exited 0; otherwise its own code. A `run` or `chat` that fails after
+  its output stopped prints its error and then "oxgraft: stdout closed;
+  output stopped", keeping the failure's code. Windows has no SIGPIPE; the
+  code is 141 there too, so scripts see the same value on every platform.

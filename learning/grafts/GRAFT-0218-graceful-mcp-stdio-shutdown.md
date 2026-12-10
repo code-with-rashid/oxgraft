@@ -101,6 +101,22 @@ no seam or core change.
   `SIGTERM`, `SIGHUP`) is unchanged: the groups stay tracked until reaped, so
   it still sends `SIGKILL` at once.
 
+Review fixes (iterations 903-904, SPEC-0002 AC135-AC136):
+
+- **Windows**: the tree is now always ended with `taskkill /T /F` after the
+  wait, also when the server exited on EOF, so its helpers don't outlive it
+  (the first version skipped `kill_tree` then, a regression from always
+  killing). The `Child` keeps its process handle open until after
+  `taskkill`, which keeps the pid from being reused. Not run on Windows.
+- **Never blocks**: the stdin `Mutex` is now shared (`Arc`) with the stop's
+  thread, which takes and closes stdin only with `try_lock`, polled during
+  the first grace; a call stuck writing to a server that stopped reading
+  keeps the lock until `SIGTERM`/`SIGKILL` end the group and its write fails
+  with `EPIPE`. Calls fail at once from a `stopping` flag set when the stop
+  begins. `stop_servers` loops until no stop is left and none is being set
+  up (a counter entered before the server is taken out of its client), so
+  a client dropped while it runs is waited for too.
+
 Grace: 1 s + 1 s (about 2 s worst case per session, not per server), rather
 than the proposal's 500 ms total, to give servers that flush state on EOF a
 realistic chance; a server that exits on EOF costs only its own exit time.
@@ -136,6 +152,13 @@ servers):
   dropped; `drop` returns at once and all three get `SIGTERM` within one
   grace period; calls after the stop began fail at once.
 
+- `a_call_stuck_writing_never_blocks_the_stop` (AC136, Linux): a server
+  that stops reading and ignores `SIGTERM`, a 4 MiB call stuck on the full
+  pipe; `begin_stop` returns at once, the stuck call fails and the server is
+  gone within 3 s;
+- `joining_stops_waits_for_one_being_set_up` (AC136): the join waits for a
+  stop registered 200 ms after it began.
+
 Existing AC160/AC174 tests (helpers don't outlive a server; group stopped
 before reaping) still pass. No eval run: no model-visible change.
 
@@ -147,4 +170,8 @@ before reaping) still pass. No eval run: no model-visible change.
 
 ## Decision
 
-Open.
+Open. Question for a maintainer (AC135): does `taskkill /T` find the
+children of a process that has already exited (its handle still open)?
+If Windows drops an exited process from the snapshot `taskkill` walks, the
+orphaned helpers still escape; a Job Object per server would close that gap
+but needs a Windows API crate.
