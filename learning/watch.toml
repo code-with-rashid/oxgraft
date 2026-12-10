@@ -367,6 +367,30 @@ tag_pattern = '^v?\d+\.\d+\.\d+$'  # releases tagged 0.1.1 … v0.1.8; skips the
 focus = ["model_routing", "multi_window", "command_classifier"]
 notes = "Closed source; the repo holds docs, installers, CHANGELOG and the issue tracker. Tool names, hook events and remote control closely mirror Claude Code (watched)."
 
+[[harness]]
+id = "mistral-vibe"
+name = "Mistral Vibe"
+repo = "mistralai/mistral-vibe"
+license = "Apache-2.0"
+language = "Python"  # Python CLI and app server; a Rust CLI and harness core in the same repo
+policy = "adapt"
+last_reviewed = "v3.2.2"
+tag_pattern = '^v\d+\.\d+\.\d+$'
+focus = ["smart_approve", "git_rails", "headless_outcomes", "worktrees"]
+notes = "Pull requests are not accepted upstream; read the CHANGELOG (very detailed) and docs/ first, code only where needed."
+
+[[harness]]
+id = "copilot-cli"
+name = "GitHub Copilot CLI"
+repo = "github/copilot-cli"
+license = "proprietary"  # LICENSE.md: "GitHub Copilot CLI License", run and redistribute unmodified copies only
+language = "TypeScript"
+policy = "reference"
+last_reviewed = "v1.0.124"
+tag_pattern = '^v\d+\.\d+\.\d+$'  # skips prerelease tags such as v1.0.125-0
+focus = ["assisted_permissions", "os_sandbox", "shell_output_condensing", "autopilot"]
+notes = "Closed source; the repo holds README, changelog.md, install script, a container image and the issue tracker. A release tag can point at the commit before its changelog entry: read changelog.md on the default branch. Docs: docs.github.com/copilot (Copilot CLI)."
+
 [discover]
 active_days = 60
 queries = [
@@ -462,4 +486,9 @@ ignore = [
   "amElnagdy/delegate-skills",         # skills that delegate a task to another agent CLI
   "CoderLuii/HolyClaude",              # container workstation bundling Claude Code and other CLIs
   "NeuralNomadsAI/CodeNomad",          # desktop/web/mobile client for opencode (watched)
+  # Triaged 2026-12-10 (fourth discovery pass; Mistral Vibe and Copilot CLI added above):
+  "esengine/DeepSeek-Reasonix",        # MIT harness, unmaintained since 2026-11-12 (final v2.61.0); revisit an active fork
+  "superagent-ai/grok-cli",            # MIT harness for the Grok API; inactive since 2026-05-15 (grok-dev@1.1.7)
+  "jackwener/OpenCLI",                 # browser-automation CLI and site adapters for other agents, not a harness
+  "iOfficeAI/AionUi",                  # desktop "cowork" GUI over Claude Code, Codex and other CLIs via ACP; engine lives in iOfficeAI/aionrs
 ]
