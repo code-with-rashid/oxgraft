@@ -455,8 +455,14 @@ the hook, even when it looks harmless. Oxgraft models these constructs:
 - Quotes and literal paths.
 - Variables Oxgraft can follow, including when they are word-split and
   globbed unquoted. Changing `IFS` makes a variable unknown.
-- `cd`, wrappers (`timeout`, `env`, `nice`, `xargs` …), and interpreters
-  given a script file.
+- `cd`, wrappers (`timeout`, `env`, `nice`, `xargs` …, each looked up on
+  `PATH` like any program), and interpreters given a script file.
+- `time` and `time -p` before a command, which bash reads as a reserved
+  word: the command after it is read as if `time` were not there (`time
+  make lint`, `time { …; }`). A quoted `"time"`, `\time` or `command time`
+  is the `time` program, a wrapper.
+- `coproc` with a simple command, `{ …; }` or `( … )`, read as a subshell:
+  what it sets and where it changes to stay inside it.
 - Known formatters, linters and runners (`npx`, `pnpm`, `uv run`, `bunx` …).
   For a runner, only the first plain word after it and its options is
   treated as the program.
@@ -486,7 +492,12 @@ These constructs are refused:
   runners that only collect tests from it (`pytest tests/`, `go test
   ./...`, `jest`, `vitest`, `mocha`) are fine, but not a runner's own
   options before them (`npx -p ./pkg jest`, `uv run --directory ./x
-  pytest`). Package and spec names are not paths: `pnpm --filter web`,
+  pytest`). Go analyzers given packages are fine too (`golangci-lint run
+  ./...`, `staticcheck ./...`, `govulncheck ./...`), though
+  `golangci-lint` reads its configuration from the workspace and a custom
+  linter plugin it names is not pinned; `go run ./...` and `go generate
+  ./...` are refused, and so is `make -C sub lint` (the `Makefile` then
+  comes from `sub`). Package and spec names are not paths: `pnpm --filter web`,
   `pnpm -F web`, `turbo --filter web`, `npm -w web`, `cargo test -p api`
   and `cypress run --spec e2e` run. Options that move where scripts come
   from (`npm --prefix web`, `yarn --cwd web`, `pnpm --dir web`) are refused
@@ -494,6 +505,25 @@ These constructs are refused:
 - `HOME`, `XDG_CONFIG_HOME` or another `XDG_*` variable set by the hook
   to anything but the value it inherits: git, Python and others read
   their configuration and start-up code there.
+- An assignment or an option other than `-p` after `time` (`time HOME=.
+  git status`, `time -f %e make`): bash makes the assignment in the shell
+  and runs the command, while dash runs a `time` program that reads them
+  as a program's name or its own options.
+- A bare program after `.` or `source`, which may have changed `PATH`:
+  `. .venv/bin/activate && pytest` is refused, since a virtualenv's
+  `activate` puts its `bin`, which the agent can write, first. Call the
+  program by its path (`.venv/bin/pytest` still runs agent-writable code,
+  so prefer a script file or a trusted workspace), or set `PATH` again
+  after the `.`.
+- Variables that make an interpreter load code from a directory or a
+  module they name, set to anything but empty, `.` included:
+  `PYTHONPATH`, `PYTHONUSERBASE` (Python imports `usercustomize.py` below
+  it), `PYTHONPLATLIBDIR`, `PYTHONBREAKPOINT`, `NODE_OPTIONS`,
+  `NODE_PATH`, `PERL5OPT`, `PERL5LIB`, `PERL5DB`, `RUBYOPT`, `RUBYLIB`,
+  `GEM_PATH`, `GEM_HOME`, `LUA_PATH`, `LUA_CPATH`, `LUA_INIT` (and their
+  versioned names), `CLASSPATH`, `R_PROFILE_USER`, `R_LIBS`, `PHPRC`,
+  `JULIA_LOAD_PATH`, `ERL_LIBS`, `GIT_EXEC_PATH` and the like.
+- `coproc` with another compound command (`coproc while …`).
 - `xargs -I {}` (or `-i`, `--replace`) where `{}` names the program, a
   script or code, or is given to a program Oxgraft doesn't know.
 - `git` subcommands outside the common built-in ones (`git lfs`,
@@ -505,11 +535,13 @@ These constructs are refused:
   hook, and `git` run below the top of the workspace (`git -C sub`, `cd sub
   && git …`), where a `.git` the agent makes would be used. git takes any
   unique prefix of a long option (`--upload=./x`, `--conf=…`) and short
-  options in a cluster (`clone -qnu./x`), so these count too. `git config`
+  options in a cluster (`clone -qnu./x`), so these count too, a prefix of
+  `--strategy` included (`merge --strat=x`). `git config`
   that sets a key is refused (an option after the key is its value:
   `git config core.fsmonitor ./x --get` sets it). Only the `-c` keys that
   change output or identity are allowed (`color.*`, `user.*`,
-  `core.quotepath`, `core.autocrlf`, `core.pager=cat`, …).
+  `core.quotepath`, `core.autocrlf`, `core.pager=cat`,
+  `safe.directory`, even as an unquoted `safe.directory=*`, …).
 - `git` given its subcommand or options from `xargs` input (`xargs git <
   ./args`), and `git fetch`, `push`, `remote`, `config` and the other
   subcommands that take options that run a program, given any words from
@@ -530,8 +562,8 @@ These constructs are refused:
 - `jobs -x`, `complete`, and a builtin named by a quoted or expanded word
   (`"eval"`, `\cd`).
 - Expansions nested more than 32 deep, a `cd` that may lead to more than
-  16 directories, a value longer than 64 KiB, and loops whose state
-  changes more than Oxgraft follows.
+  16 directories, a value longer than 64 KiB, more than 1024 variables,
+  and loops whose state changes more than Oxgraft follows.
 
 git itself still runs what the repository's protected configuration and
 hooks name, and that configuration can name files the agent can edit:
@@ -543,9 +575,14 @@ workspace code the agent may have changed.
 
 A bare word given to a program Oxgraft doesn't know (`mytool hook`) that
 names a workspace file is refused; one that names nothing yet, or a
-directory, runs, and the hook is refused later if a file appears there,
-unless the hook made that file itself while it ran (`go build -o app`,
-`make tags`): its output is then checked to hold what the hook left.
+directory, runs, and the hook is refused later if a file appears there.
+A word the command declares as what the program writes, the value of an
+output option (`go build -o app`, `--output=app`, `-O`) or a `make` target
+(`make tags`), may become a file while the hook runs: that file is taken as
+the hook's output and checked, on later runs, to hold what the hook left.
+Any other word that becomes a file while the hook runs is reported when
+the hook ends, as the agent may have put it there for the program to run,
+and the hook is refused while the file is there.
 Option values glued on (`-s./x.sh`) and response files (`@./list`) count
 as paths. After `unset PATH` a bare program is looked up in the current
 directory, as the shell does, and pinned there.
@@ -569,6 +606,13 @@ On Windows, a program named by path (`./tools/lint`) also has its `.exe`,
 
 In a trusted workspace without a sandbox, all of these hooks still run.
 Those that can't be read run with the warning.
+
+Strict mode pins the files the hook's own shell runs, not what the
+programs it starts run in turn. A known gap: a program that starts
+another program through a `PATH` entry the agent can write, such as
+`PATH="$OXGRAFT_WORKSPACE/node_modules/.bin:$PATH" make lint` (make runs
+`eslint` from `node_modules/.bin`), runs that file unpinned. Only `git` is
+checked for this (a writable `PATH` makes a `git` hook unreadable).
 
 The check and the shell opening the file are two steps, so a sandboxed
 background command racing the hook could still swap the file in between.

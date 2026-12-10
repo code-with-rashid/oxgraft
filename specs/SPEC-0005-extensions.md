@@ -1133,3 +1133,75 @@ scripts) without letting a cloned repository run code unasked.
   then reaps it. While the exited server is unreaped its pid, and so its
   group id, stays taken, so the signal reaches only processes the server
   started, never an unrelated process given a reused id.
+- **AC175** (review, iteration 830; amends AC131 and AC136) An unquoted
+  `time` where a command starts, optionally followed by `-p` and `--`, is
+  read as bash's reserved word, like `!`: what follows is a whole command
+  (`time { …; }`, `time ( … )`, `time if …`), and its assignments are made
+  in the shell (`x=./a.sh; time x=./b.sh; sh $x` runs `b.sh`). dash has no
+  such word and runs a `time` program from `PATH` that takes the words
+  after it as a command, so an assignment (`time HOME=. git status`, `time
+  PATH=./bin:$PATH git status`, `time BASH_ENV=./a.sh bash -c true`) or an
+  option other than `-p` (`time -f %e make`) after it is not modelled. A
+  quoted or escaped `time` (`"time"`, `\time`), or one after a wrapper or
+  an assignment (`command time`, `x=1 time`), is the `time` program, read
+  as a wrapper. Every wrapper that is not a builtin (`env`, `nohup`,
+  `time`, `timeout`, …) is looked up on `PATH` as any program is, so one
+  the agent put on a `PATH` it can write is pinned.
+- **AC176** (review, iteration 831; amends AC158 and AC168) A file run
+  with `.` or `source` may set any `PATH` (a virtualenv's `activate` puts
+  its `bin`, which the agent can write, first): a program looked up on
+  `PATH` after it is not modelled (`. .venv/bin/activate && pytest`,
+  `source .venv/bin/activate && pytest -q`, `. ./env.sh; faketool`), nor is
+  `git`'s `PATH` (AC165). A program named by path, a builtin, a `PATH` set
+  again after it, and a `.` in a subshell are read as before. `for PATH in
+  …` leaves `PATH` unknown.
+- **AC177** (review, iteration 832; amends AC128) A coprocess runs in a
+  subshell: in `coproc CMD`, `coproc [NAME] { …; }` and `coproc [NAME] ( …
+  )` what it assigns, exports and the directory it changes to are put back
+  when it ends (`x=./a.sh; coproc { x=./b.sh; }; sh $x` runs `a.sh`).
+  `NAME` (or `COPROC`) and `NAME_PID` can't be read. `coproc` with another
+  compound command (`coproc while …`) is not modelled.
+- **AC178** (review, iteration 833; amends AC130) More variables make a
+  program load code from places the scan can't name, and are unreadable
+  unless empty, a `.` or a bare directory name included:
+  `PYTHONUSERBASE` (`PYTHONUSERBASE=. python3 ./x.py` imports
+  `./lib/python3.N/site-packages/usercustomize.py`), `PYTHONPLATLIBDIR`,
+  `PYTHONBREAKPOINT`, `PERL5DB`, `LUA_PATH`, `LUA_CPATH`, `LUA_INIT` and
+  their versioned names (`LUA_PATH_5_4`), `TCLLIBPATH`, `CLASSPATH`,
+  `R_PROFILE`, `R_PROFILE_USER`, `R_LIBS`, `R_LIBS_USER`, `R_ENVIRON`,
+  `R_ENVIRON_USER`, `PHPRC`, `PHP_INI_SCAN_DIR`, `JULIA_LOAD_PATH`,
+  `JULIA_DEPOT_PATH`, `ERL_LIBS`, `GEM_HOME`, `GEM_PATH` and
+  `GIT_EXEC_PATH`. `PYTHONPATH`, `PYTHONHOME`, `NODE_OPTIONS`, `NODE_PATH`,
+  `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `RUBYOPT` and `RUBYLIB` already were,
+  with no exception for `.`; `PYTHONSTARTUP` names a file, which is pinned.
+- **AC179** (review, iteration 834; amends AC171) `golangci-lint run`,
+  `staticcheck` and `govulncheck` collect Go packages: a directory or a
+  `./...` pattern given to them is data, as for `go vet ./...`. `go run
+  ./...` and `go generate ./...` are still refused, and so is `make -C sub
+  lint`, since `-C` changes where the `Makefile` comes from. The
+  configuration `golangci-lint` reads from the workspace may name a custom
+  linter plugin, which is not pinned.
+- **AC180** (review, iteration 835; amends AC173) Reading a hook takes time
+  proportional to it: the files, names and reasons found are deduplicated
+  with a set (4000 programs in nested loops), and past 1024 variables none
+  is followed, so a join after a branch compares at most that many (16000
+  `v{k}=1; if c; then v{k}=2; fi;`); such a hook is not modelled.
+- **AC181** (review, iteration 836; amends AC163 and AC166) A unique
+  prefix of `--strategy` for `merge`, `pull`, `rebase`, `cherry-pick` and
+  `revert` (`--strat=x`) names the merge strategy, as `--strategy` does; a
+  prefix git finds ambiguous it refuses itself. `-c safe.directory=*` with
+  the glob unquoted is modelled: whatever the glob finds is a
+  `safe.directory` key, which runs nothing.
+- **AC182** (review, iteration 837; amends AC172) Only a name the command
+  declares as what its program writes is taken as the hook's output when
+  it becomes a file while the hook runs: the value of an output option
+  (`-o`, `-O`, `--output`, `--out`, `--outfile`, `--out-file`,
+  `--output-file`; `go build -o myapp ./cmd/app`, `--output=app`) or a
+  `make` target (`make tags`). Any other name pinned as not a file that
+  becomes a file while the hook runs (the agent may have written it for
+  the program to run) is reported when the hook ends, as a file changed
+  during the run is (AC123), and the hook is refused while the file is
+  there. Programs that other programs start through a `PATH` entry the
+  agent can write (`PATH="$OXGRAFT_WORKSPACE/node_modules/.bin:$PATH" make
+  lint`, where make runs `eslint`) are a known gap: strict mode pins what
+  the hook's shell runs, and checks only `git` for this (AC165).

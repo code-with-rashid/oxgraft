@@ -73,6 +73,11 @@ pub struct HookFiles {
     /// can write is pinned as not a file, so a file put there later is
     /// refused (SPEC-0005 AC157).
     pub names: Vec<Given>,
+    /// Those of `names` the command declares as what the program writes:
+    /// the value of an output option (`-o`, `--output`) or a `make` target.
+    /// One that becomes a file while the hook runs is taken as its output;
+    /// any other that does is refused (SPEC-0005 AC182).
+    pub outputs: Vec<PathBuf>,
     /// The directories `git` runs in: a `.git` there is the repository it
     /// uses, and only the one at a writable root's top is protected
     /// (SPEC-0005 AC155).
@@ -85,7 +90,7 @@ pub struct HookFiles {
 }
 
 /// A path given to a program the scan doesn't know (SPEC-0005 AC132).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Given {
     /// The path, as the program would open it.
     pub path: PathBuf,
@@ -133,37 +138,23 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
     };
     s.run(command, Some(vec![env.start.to_path_buf()]));
     let mut out = s.out;
-    let mut seen = Vec::new();
-    out.files.retain(|f| {
-        let new = !seen.contains(f);
-        seen.push(f.clone());
-        new
-    });
-    for list in [&mut out.unreadable, &mut out.strict_unreadable] {
-        let mut seen = Vec::new();
-        list.retain(|w| {
-            let new = !seen.contains(w);
-            seen.push(w.clone());
-            new
-        });
-    }
-    for list in [&mut out.args, &mut out.names] {
-        let mut seen = Vec::new();
-        list.retain(|a| {
-            let new = !seen.contains(a);
-            seen.push(a.clone());
-            new
-        });
-    }
-    for list in [&mut out.git_dirs, &mut out.git_path] {
-        let mut seen = Vec::new();
-        list.retain(|d| {
-            let new = !seen.contains(d);
-            seen.push(d.clone());
-            new
-        });
-    }
+    // Kept in order, each once; a set, so a long hook is read in linear
+    // time (SPEC-0005 AC180).
+    dedupe(&mut out.files);
+    dedupe(&mut out.unreadable);
+    dedupe(&mut out.strict_unreadable);
+    dedupe(&mut out.args);
+    dedupe(&mut out.names);
+    dedupe(&mut out.outputs);
+    dedupe(&mut out.git_dirs);
+    dedupe(&mut out.git_path);
     out
+}
+
+/// `list` with each item kept only where it first appears.
+fn dedupe<T: std::hash::Hash + Eq + Clone>(list: &mut Vec<T>) {
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|item| seen.insert(item.clone()));
 }
 
 // ------------------------------------------------------------------- lexing
@@ -1002,6 +993,9 @@ enum Search {
     /// One of these, depending on which way the command went (AC168).
     Either(Vec<Search>),
     Unknown,
+    /// After `.` or `source`: the file it ran may have set any `PATH`
+    /// (SPEC-0005 AC176).
+    Sourced,
 }
 
 impl Search {
@@ -1198,7 +1192,10 @@ fn merged(a: &mut State, b: &State) {
     // Globbing is off only when it is off both ways.
     a.noglob &= b.noglob;
     a.ifs_set |= b.ifs_set;
-    a.ints.retain(|n| b.ints.contains(n));
+    if a.ints != b.ints {
+        let theirs: std::collections::HashSet<&String> = b.ints.iter().collect();
+        a.ints.retain(|n| theirs.contains(n));
+    }
 }
 
 /// `a` (when there is one) and `b` as one state.
@@ -1223,6 +1220,9 @@ struct Frame {
 enum FrameKind {
     /// `{ …; }`
     Brace,
+    /// `coproc [NAME] { …; }`: run in a subshell, so what it sets is put
+    /// back when it ends (SPEC-0005 AC177).
+    Coproc(Box<State>),
     /// `( … )`: a subshell; what it sets is put back when it ends.
     Sub(Box<State>),
     /// `if`: the state after the condition that led to the branch being
@@ -1235,6 +1235,10 @@ enum FrameKind {
     /// still (at most [`MAX_PASSES`] times in a command).
     Loop { at: usize, start: Box<State> },
 }
+
+/// The most variables a hook's command is followed with; one more leaves
+/// every variable unknown (SPEC-0005 AC180).
+const MAX_VARS: usize = 1024;
 
 /// The most times loop bodies are read again in one scan (AC168).
 const MAX_PASSES: usize = 256;
@@ -2402,6 +2406,31 @@ const LOAD_OTHER_VARS: &[&str] = &[
     "RUBYLIB",
     "PYTHONPATH",
     "PYTHONHOME",
+    // Python imports `usercustomize.py` and `.pth` files below these, and
+    // the module `PYTHONBREAKPOINT` names (SPEC-0005 AC178).
+    "PYTHONUSERBASE",
+    "PYTHONPLATLIBDIR",
+    "PYTHONBREAKPOINT",
+    "PERL5DB",
+    "LUA_PATH",
+    "LUA_CPATH",
+    "LUA_INIT",
+    "TCLLIBPATH",
+    "CLASSPATH",
+    "R_PROFILE",
+    "R_PROFILE_USER",
+    "R_LIBS",
+    "R_LIBS_USER",
+    "R_ENVIRON",
+    "R_ENVIRON_USER",
+    "PHPRC",
+    "PHP_INI_SCAN_DIR",
+    "JULIA_LOAD_PATH",
+    "JULIA_DEPOT_PATH",
+    "ERL_LIBS",
+    "GEM_HOME",
+    "GEM_PATH",
+    "GIT_EXEC_PATH",
     "JAVA_TOOL_OPTIONS",
     "_JAVA_OPTIONS",
     "JDK_JAVA_OPTIONS",
@@ -2465,6 +2494,11 @@ const PACKAGE_OPTIONS: &[(&str, &[&str])] = &[
     ("cypress", &["--spec"]),
 ];
 
+/// Options whose value names the file a program writes (`go build -o app`,
+/// `cc --output=a.out`): a name given so that becomes a file while the hook
+/// runs is its output (SPEC-0005 AC182).
+const OUTPUT_OPTIONS: &[&str] = &["-o", "-O", "--output", "--out", "--outfile", "--out-file", "--output-file"];
+
 /// Whether `option` of `program` names packages (AC170).
 fn package_option(program: &str, option: &str) -> bool {
     PACKAGE_OPTIONS.iter().any(|(p, opts)| *p == program && opts.contains(&option))
@@ -2488,6 +2522,11 @@ const DIR_COLLECTORS: &[(&str, &[&str])] = &[
     ("vitest", &[]),
     ("mocha", &[]),
     ("go", &["test", "vet", "build", "list", "fmt"]),
+    // Go analyzers: they load and check packages, and run none of their
+    // code (SPEC-0005 AC179).
+    ("golangci-lint", &["run"]),
+    ("staticcheck", &[]),
+    ("govulncheck", &[]),
 ];
 
 /// The file a program named by path is, from each of `cwds`.
@@ -2856,6 +2895,10 @@ impl<'a> Scanner<'a> {
         let mut cmd = Cmd::default();
         // Every word of `cmd` so far is a reserved word.
         let mut reserved_only = true;
+        // After `time` (1) or `time -p` (2), which `-p` and `--` may follow.
+        let mut timed = 0u8;
+        // The command is a `coproc`'s, run in a subshell (AC177).
+        let mut coproc = false;
         let mut prev_pipe = false;
         let mut pipeline: Vec<Vec<Word>> = Vec::new();
         // `case` statements open, and whether a pattern (up to its `)`) is next.
@@ -2886,9 +2929,55 @@ impl<'a> Scanner<'a> {
                 i += 1;
                 continue;
             }
+            if starting && !in_pattern && matches!(tok, Some(Tok::Word(w)) if w.is("coproc")) {
+                // bash runs a coprocess in a subshell: what it sets and the
+                // directory it changes to stay there (SPEC-0005 AC177).
+                let word = |n: usize| match toks.get(n) {
+                    Some(Tok::Word(w)) => Some(w),
+                    _ => None,
+                };
+                let mut at = i + 1;
+                let opens = |n: usize| word(n).is_some_and(|w| w.is("{")) || matches!(toks.get(n), Some(Tok::Op("(")));
+                // `coproc NAME { …; }`: `NAME` and `NAME_PID` hold
+                // descriptors and a process id (AC150); else `COPROC`.
+                let name = match word(at) {
+                    Some(w) if !opens(at) && opens(at + 1) => {
+                        at += 1;
+                        w.literal()
+                    }
+                    _ => "COPROC".to_string(),
+                };
+                self.set_var(&name, None);
+                self.set_var(&format!("{name}_PID"), None);
+                match toks.get(at) {
+                    Some(Tok::Word(w)) if w.is("{") => {
+                        frames.push(Frame {
+                            kind: FrameKind::Coproc(Box::new(self.save(&cwds, &pending))),
+                            level: self.level(pipes, background),
+                        });
+                        i = at + 1;
+                    }
+                    // `( … )` is a subshell already.
+                    Some(Tok::Op("(")) => i = at,
+                    Some(Tok::Word(w))
+                        if ["if", "while", "until", "for", "select", "case", "[["].iter().any(|r| w.is(r)) =>
+                    {
+                        self.unmodelled(format!(
+                            "`coproc` running `{}`: only a simple command, `{{ …; }}` or `( … )` is modelled",
+                            w.literal()
+                        ));
+                        i = at;
+                    }
+                    _ => {
+                        coproc = true;
+                        i = at;
+                    }
+                }
+                continue;
+            }
             if starting
                 && let Some(Tok::Word(w)) = tok
-                && let Some(again) = self.keyword(w, i, &mut frames, &mut cwds, pipes, background)
+                && let Some(again) = self.keyword(w, i, &mut frames, &mut cwds, &mut pending, pipes, background)
             {
                 // A loop's body is read again from where it starts.
                 i = again;
@@ -2941,7 +3030,18 @@ impl<'a> Scanner<'a> {
                         }
                         self.double_bracket(&test, &cwds);
                     } else {
-                        reserved_only &= RESERVED.iter().any(|r| w.is(r));
+                        // bash's `time [-p] [--]` comes before a command as `!`
+                        // does (SPEC-0005 AC175).
+                        let prefix = starting
+                            && (w.is("time")
+                                || (timed == 1 && (w.is("-p") || w.is("--")))
+                                || (timed == 2 && w.is("--")));
+                        timed = match timed {
+                            _ if starting && w.is("time") => 1,
+                            1 if w.is("-p") => 2,
+                            _ => 0,
+                        };
+                        reserved_only &= prefix || RESERVED.iter().any(|r| w.is(r));
                         cmd.words.push(w.clone());
                     }
                 }
@@ -2988,8 +3088,11 @@ impl<'a> Scanner<'a> {
                         _ => ";",
                     };
                     let mut done = std::mem::take(&mut cmd);
-                    reserved_only = true;
-                    if sep == "(" && !done.words.is_empty() {
+                    // `! (…)`, `time (…)`: a subshell, not a function's name.
+                    let only_reserved = std::mem::replace(&mut reserved_only, true);
+                    timed = 0;
+                    let in_coproc = std::mem::take(&mut coproc);
+                    if sep == "(" && !done.words.is_empty() && !only_reserved {
                         // `NAME=(…)` or `NAME() …`.
                         if done.words.last().is_some_and(|w| w.assign.is_some()) {
                             self.unmodelled("an array assignment `NAME=(…)`, which Oxgraft does not model");
@@ -3001,9 +3104,14 @@ impl<'a> Scanner<'a> {
                         let words = done.words.clone();
                         let next_pipe = matches!(sep, "|" | "|&");
                         let before = if prev_pipe { pipeline.clone() } else { Vec::new() };
-                        done.apart = next_pipe || prev_pipe || sep == "&";
+                        done.apart = next_pipe || prev_pipe || sep == "&" || in_coproc;
+                        let saved = in_coproc.then(|| self.save(&cwds, &pending));
                         let target = self.command(done, &cwds, &before);
+                        if let Some(saved) = saved {
+                            self.restore(saved);
+                        }
                         if let Some(target) = target
+                            && !in_coproc
                             && !next_pipe
                             && !prev_pipe
                             && sep != "&"
@@ -3084,12 +3192,14 @@ impl<'a> Scanner<'a> {
     /// where the command ends. `Some(index)` when a loop's body is to be
     /// read again from that token, as what it set may change what it runs
     /// the next time round.
+    #[allow(clippy::too_many_arguments)]
     fn keyword(
         &mut self,
         w: &Word,
         i: usize,
         frames: &mut Vec<Frame>,
         cwds: &mut Cwds,
+        pending: &mut Cwds,
         pipes: bool,
         background: bool,
     ) -> Option<usize> {
@@ -3124,11 +3234,20 @@ impl<'a> Scanner<'a> {
                     self.merge(&ways);
                 }
             }
-            "}" => {
-                if let Some(Frame { kind: FrameKind::Brace, .. }) = frames.last() {
+            "}" => match frames.last() {
+                Some(Frame { kind: FrameKind::Brace, .. }) => {
                     frames.pop();
                 }
-            }
+                Some(Frame { kind: FrameKind::Coproc(_), .. }) => {
+                    // A coprocess ended: back to the state it started in (AC177).
+                    if let Some(Frame { kind: FrameKind::Coproc(state), .. }) = frames.pop() {
+                        *cwds = state.cwds.clone();
+                        *pending = state.pending.clone();
+                        self.restore(*state);
+                    }
+                }
+                _ => {}
+            },
             "done" => {
                 let Some(Frame { kind: FrameKind::Loop { at, start }, level }) = frames.last_mut() else {
                     return None;
@@ -3211,6 +3330,15 @@ impl<'a> Scanner<'a> {
             _ => {}
         }
         self.ints.retain(|n| n != name);
+        // Every join compares the variables either way holds: past
+        // [`MAX_VARS`] of them none is followed (SPEC-0005 AC180).
+        if !self.vars.contains_key(name) && self.vars.len() >= MAX_VARS {
+            if !self.tainted {
+                self.unmodelled(format!("more than {MAX_VARS} variables, more than Oxgraft follows"));
+            }
+            self.tainted = true;
+            return;
+        }
         Rc::make_mut(&mut self.vars).insert(name.to_string(), value);
     }
 
@@ -3284,7 +3412,7 @@ impl<'a> Scanner<'a> {
         }
         for name in assigned {
             self.set_var(&name, None);
-            if ok {
+            if ok && self.vars.contains_key(&name) {
                 self.ints.push(name);
             }
         }
@@ -3366,7 +3494,7 @@ impl<'a> Scanner<'a> {
                 return match &self.path {
                     Search::Known(p) => Val::Known(p.clone()),
                     Search::Unset => Val::Known(String::new()),
-                    Search::Unknown | Search::Either(_) => Val::Unknown("`$PATH`".into()),
+                    Search::Unknown | Search::Sourced | Search::Either(_) => Val::Unknown("`$PATH`".into()),
                 };
             }
             "PWD" => {
@@ -3621,6 +3749,14 @@ impl<'a> Scanner<'a> {
                 self.unreadable(format!("`{name}` is looked up on a `PATH` that can't be read"));
                 return;
             }
+            Search::Sourced => {
+                self.unmodelled(format!(
+                    "`{name}` is looked up on a `PATH` that a file run with `.` or `source` may have changed (a \
+                     virtualenv's `activate` puts a directory the agent can write first); name the program by its \
+                     path"
+                ));
+                return;
+            }
         };
         let names = exe_variants(name, cfg!(windows));
         for dir in search_entries(&path) {
@@ -3668,8 +3804,37 @@ impl<'a> Scanner<'a> {
                 k += 1;
                 continue;
             }
+            if w.is("time") {
+                // bash's reserved word: what follows (`-p`, `--`) is a whole
+                // command, its assignments made in this shell. dash has no
+                // such word and runs `time` from `PATH` with the words after
+                // it as a command, so an assignment there is a program's
+                // name to it (SPEC-0005 AC175).
+                let path = self.path.clone();
+                self.lookup("time", &path, cwds);
+                k += 1;
+                for option in ["-p", "--"] {
+                    if words.get(k).is_some_and(|w| w.is(option)) {
+                        k += 1;
+                    }
+                }
+                if words.get(k).is_some_and(|w| w.assign.is_some()) {
+                    self.unmodelled(
+                        "an assignment after `time`, which bash makes in the shell (for the command after it) and \
+                         dash runs as a program's name",
+                    );
+                } else if words.get(k).is_some_and(|w| w.prefix().starts_with('-')) {
+                    // `time -f FMT cmd`: bash runs `-f`, dash's `time` program
+                    // reads its options.
+                    self.unmodelled("an option after `time` other than `-p`, which bash and dash read differently");
+                }
+                continue;
+            }
             if w.is("for") || w.is("select") {
                 self.tainted = true;
+                if words.get(k + 1).is_some_and(|n| n.literal() == "PATH") {
+                    self.path = Search::Unknown;
+                }
                 return None;
             }
             if w.is("function") {
@@ -3680,17 +3845,12 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             if w.is("coproc") {
-                // `coproc CMD`, or `coproc NAME { …; }` (AC128).
+                // Read where a command starts (AC177); here it is not.
+                self.unmodelled("`coproc` where Oxgraft does not read it as starting a command");
                 k += 1;
-                if words.get(k + 1).is_some_and(|n| n.is("{")) {
-                    // `NAME` and `NAME_PID` hold descriptors and a process id (AC150).
-                    let name = words[k].literal();
-                    self.set_var(&name, None);
-                    self.set_var(&format!("{name}_PID"), None);
-                    k += 1;
-                }
                 continue;
             }
+
             break;
         }
         // `VAR=value` words: kept when nothing follows, else for this command only.
@@ -3707,7 +3867,8 @@ impl<'a> Scanner<'a> {
                 let value = if cmd.apart { None } else { self.assigned(w, cwds) };
                 self.set_var(&name, value);
                 // `pid=$!`: a number (AC168).
-                if matches!(w.parts.as_slice(), [Part::Special('!' | '$' | '?' | '#')]) {
+                if matches!(w.parts.as_slice(), [Part::Special('!' | '$' | '?' | '#')]) && self.vars.contains_key(&name)
+                {
                     self.ints.push(name);
                 }
             }
@@ -3781,6 +3942,10 @@ impl<'a> Scanner<'a> {
             let Some(wrapper) = WRAPPERS.iter().find(|wr| wr.names.contains(&name.as_str())) else { break };
             if text.contains(['/', '\\']) {
                 self.program_file(&text, cwds);
+            } else if !BUILTINS.contains(&text.as_str()) {
+                // A wrapper is a program too, found on `PATH` (SPEC-0005 AC175).
+                let path = self.path.clone();
+                self.lookup(&text, &path, &here);
             }
             k += 1;
             let mut positional = wrapper.positional;
@@ -4125,6 +4290,10 @@ impl<'a> Scanner<'a> {
         self.interpreter(kind, args, stdin, &here, from_input, before);
         if kind == Kind::Source {
             self.tainted = true;
+            // The file may set `PATH` (a virtualenv's `activate` puts its
+            // `bin` first): a program looked up after it is not followed
+            // (SPEC-0005 AC176).
+            self.path = Search::Sourced;
         }
         None
     }
@@ -4466,7 +4635,10 @@ impl<'a> Scanner<'a> {
             }
             return;
         }
-        if !file && !LOAD_OTHER_VARS.contains(&name.as_str()) {
+        // Lua's versioned names (`LUA_PATH_5_4`, `LUA_INIT_5_4`) too (AC178).
+        let other = LOAD_OTHER_VARS.contains(&name.as_str())
+            || ["LUA_PATH_", "LUA_CPATH_", "LUA_INIT_"].iter().any(|p| name.starts_with(p));
+        if !file && !other {
             if exported
                 && !matches!(name.as_str(), "PATH" | "CDPATH" | "PWD" | "OLDPWD" | "HOME" | "IFS")
                 && !name.ends_with("DIR")
@@ -4850,7 +5022,19 @@ impl<'a> Scanner<'a> {
             let env = t.starts_with("--config-env");
             let key = if t == "-c" || t == "--config-env" {
                 i += 1;
-                Some(args.get(i).map_or(Val::Known(String::new()), |w| self.value(w, cwds)))
+                Some(args.get(i).map_or(Val::Known(String::new()), |w| {
+                    // `-c safe.directory=*` unquoted: whatever the glob
+                    // finds is that key, which runs nothing (SPEC-0005
+                    // AC181).
+                    let literal = w.parts.iter().all(|p| matches!(p, Part::Lit(_))) && w.assign.is_none();
+                    let text = w.literal();
+                    let key = text.split_once('=').map(|(k, _)| k.to_ascii_lowercase());
+                    if literal && t == "-c" && key.as_deref() == Some("safe.directory") {
+                        Val::Known(text)
+                    } else {
+                        self.value(w, cwds)
+                    }
+                }))
             } else if let Some(v) = t.strip_prefix("--config-env=") {
                 Some(Val::Known(v.to_string()))
             } else {
@@ -5035,7 +5219,7 @@ impl<'a> Scanner<'a> {
                     true
                 }
                 Search::Either(list) => list.iter().all(|s| known(s, out)),
-                Search::Unknown => false,
+                Search::Unknown | Search::Sourced => false,
             }
         }
         let mut paths = Vec::new();
@@ -5123,7 +5307,9 @@ impl<'a> Scanner<'a> {
             }
         }
         // `--strategy` for these five (`-s` is read above for three).
-        if matches!(sub, "merge" | "pull" | "rebase" | "cherry-pick" | "revert") && name == "--strategy" {
+        // Its unique prefixes too (`--strat=x`, SPEC-0005 AC181); one git
+        // finds ambiguous it refuses, so reading it so costs nothing.
+        if matches!(sub, "merge" | "pull" | "rebase" | "cherry-pick" | "revert") && abbrev("--strategy") {
             strategy = Some(match value {
                 Some(v) => v.to_string(),
                 None => match next_val(self) {
@@ -5271,6 +5457,12 @@ impl<'a> Scanner<'a> {
             if package_option(&program_name, named_by) || package_option(&collector, named_by) {
                 continue;
             }
+            // A file the program writes (`go build -o app`, `make tags`, AC182).
+            let declared = OUTPUT_OPTIONS.contains(&named_by)
+                || (matches!(program_name.as_str(), "make" | "gmake")
+                    && !option_value
+                    && !t.starts_with('-')
+                    && !t.contains('='));
             // How sure the word is a path: written as one (an option's
             // value glued on, `-s./x.sh`), or also a bare name (AC157).
             let mut bare = true;
@@ -5326,6 +5518,9 @@ impl<'a> Scanner<'a> {
                 if !given_dir {
                     for d in cwds.iter().flatten() {
                         self.out.names.push(given(d.join(t)));
+                        if declared {
+                            self.out.outputs.push(d.join(t));
+                        }
                     }
                     continue;
                 }
@@ -7087,5 +7282,204 @@ mod tests {
         let many: String = (0..300).map(|n| format!("while c; do x{n}=1; done; ")).collect();
         assert!(strict(&many).iter().any(|u| u.contains("loops whose variables")), "{:?}", strict(&many));
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    // SPEC-0005 AC180 (review, iteration 835): many programs in nested
+    // loops, and many variables each joined after a branch, are read in
+    // time proportional to the command: what was found is kept in a set,
+    // and past `MAX_VARS` variables none is followed.
+    #[test]
+    fn many_programs_and_variables_are_read_in_bounded_time() {
+        let started = std::time::Instant::now();
+        let programs: String = (0..4000).map(|n| format!("./p{n}.sh; ")).collect();
+        let nested = format!("while c; do while c; do {programs}done; done");
+        let (files, odd) = sorted_files(&nested, None);
+        assert_eq!((files.len(), odd), (4000, false));
+        let joins: String = (0..16_000).map(|k| format!("v{k}=1; if c; then v{k}=2; fi; ")).collect();
+        let why = strict(&(joins + "sh $v1"));
+        assert!(why.iter().any(|u| u.contains("variables, more than Oxgraft follows")), "{why:?}");
+        // Below the cap, variables are followed as before.
+        let few: String = (0..1000).map(|k| format!("v{k}=./a.sh; ")).collect();
+        assert_eq!(sorted_files(&(few + "sh $v999"), None), (vec!["/s/./a.sh".to_string()], false));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    // SPEC-0005 AC175 (review, iteration 830): an unquoted `time` where a
+    // command starts is bash's reserved word: what follows is a whole
+    // command, its assignments made in the shell. An assignment or an
+    // option other than `-p` after it is read differently by dash (whose
+    // `time` is a program) and is not modelled; a quoted or wrapped `time`
+    // is the program. Wrappers are programs found on `PATH` too.
+    #[test]
+    fn time_is_a_reserved_word_and_wrappers_are_looked_up() {
+        for command in [
+            "time HOME=. git status",
+            "time PATH=./bin:$PATH git status",
+            "time BASH_ENV=./a.sh bash -c true",
+            "x=./a.sh; time x=./b.sh; sh $x",
+            "time -p x=./b.sh",
+            "time -- x=./b.sh",
+            "time -p -- HOME=. true",
+            "time -f %e sh ./a.sh",
+        ] {
+            let why = strict(command).join("; ");
+            assert!(why.contains("after `time`"), "{command}: {why}");
+        }
+        // bash assigns in the shell: the value after it is the one used.
+        assert_eq!(sorted_files("x=./a.sh; time x=./b.sh; sh $x", None).0, ["/s/./b.sh"]);
+        for (command, want) in [
+            ("time sh ./a.sh", &["/s/./a.sh"][..]),
+            ("time -p sh ./a.sh", &["/s/./a.sh"]),
+            ("time -p -- sh ./a.sh", &["/s/./a.sh"]),
+            ("time time sh ./a.sh", &["/s/./a.sh"]),
+            ("! time sh ./a.sh", &["/s/./a.sh"]),
+            ("time ! sh ./a.sh", &["/s/./a.sh"]),
+            ("x=./a.sh; time { x=./b.sh; }; sh $x", &["/s/./b.sh"]),
+            ("time ( cd sub ); sh ./a.sh", &["/s/./a.sh"]),
+            ("time if c; then sh ./a.sh; fi", &["/s/./a.sh"]),
+            ("time sh ./a.sh | time sh ./b.sh", &["/s/./a.sh", "/s/./b.sh"]),
+            // Quoted, escaped or after a wrapper: the `time` program.
+            ("\\time sh ./a.sh", &["/s/./a.sh"]),
+            ("\"time\" -f %e sh ./a.sh", &["/s/./a.sh"]),
+            ("command time sh ./a.sh", &["/s/./a.sh"]),
+            ("x=1 time sh ./a.sh", &["/s/./a.sh"]),
+        ] {
+            assert_eq!(sorted_files(command, None), (want.iter().map(|s| s.to_string()).collect(), false), "{command}");
+        }
+        // dash runs `time` from `PATH`, and every wrapper is a program there.
+        for (command, want) in [
+            ("PATH=./bin; time true", "/s/./bin/time"),
+            ("PATH=./bin nohup true", "/s/./bin/nohup"),
+            ("PATH=./bin; env ./x.sh", "/s/./bin/env"),
+            ("PATH=./bin; timeout 5 ./x.sh", "/s/./bin/timeout"),
+        ] {
+            assert!(any_files(command).iter().any(|f| f == want), "{command}: {:?}", any_files(command));
+        }
+        assert!(!any_files("PATH=./bin; exec ./x.sh").iter().any(|f| f.ends_with("bin/exec")), "a builtin");
+    }
+
+    // SPEC-0005 AC176 (review, iteration 831): after `.` or `source` the
+    // file may have set any `PATH` (a virtualenv's `activate`), so a
+    // program looked up after it is not modelled; one named by path, a
+    // builtin, a `PATH` set again or a `.` in a subshell are.
+    #[test]
+    fn programs_after_a_sourced_file_are_not_looked_up_on_the_old_path() {
+        let bin = format!("{ROOT}/bin");
+        for command in [
+            ". .venv/bin/activate && pytest",
+            "source .venv/bin/activate && pytest -q",
+            ". ./env.sh; faketool",
+            "if c; then . ./env.sh; fi; faketool",
+            ". ./env.sh; nohup ./x.sh",
+            ". ./env.sh; git status",
+        ] {
+            let out = scan_in(command, Some(&bin));
+            let why = out.strict_unreadable.join("; ");
+            assert!(why.contains("may have changed"), "{command}: {why}");
+        }
+        assert!(!scan_in("for PATH in ./bin; do faketool; done", Some(&bin)).unreadable.is_empty());
+        for command in [". ./env.sh; ./x.sh", ". ./env.sh; echo done", "( . ./env.sh ); faketool"] {
+            let out = scan_in(command, Some(&bin));
+            assert!(out.unreadable.is_empty() && out.strict_unreadable.is_empty(), "{command}: {out:?}");
+        }
+        if cfg!(unix) {
+            let out = scan_in(". ./env.sh; PATH=/usr/bin:/bin; faketool", Some(&bin));
+            assert!(out.unreadable.is_empty() && out.strict_unreadable.is_empty(), "{out:?}");
+        }
+    }
+
+    // SPEC-0005 AC177 (review, iteration 832): a coprocess runs in a
+    // subshell: what it sets and where it changes to stay there.
+    #[test]
+    fn coprocesses_run_in_a_subshell() {
+        for (command, want) in [
+            ("x=./a.sh; coproc { x=./b.sh; }; sh $x", &["/s/./a.sh"][..]),
+            ("x=./a.sh; coproc job { x=./b.sh; }; sh $x", &["/s/./a.sh"]),
+            ("x=./a.sh; coproc ( x=./b.sh ); sh $x", &["/s/./a.sh"]),
+            ("x=./a.sh; coproc x=./b.sh; sh $x", &["/s/./a.sh"]),
+            ("x=./a.sh; coproc export x=./b.sh; sh $x", &["/s/./a.sh"]),
+            ("coproc cd sub; sh ./a.sh", &["/s/./a.sh"]),
+            ("coproc { cd sub; }; sh ./a.sh", &["/s/./a.sh"]),
+            ("coproc { x=./b.sh; sh $x; }", &["/s/./b.sh"]),
+            ("coproc job { ./x; }", &["/s/./x"]),
+            ("coproc ./x", &["/s/./x"]),
+            // Only the coprocess runs apart: the commands after it don't.
+            ("coproc sleep 1; x=./a.sh; sh $x", &["/s/./a.sh"]),
+            ("coproc true; cd sub && sh ./a.sh", &["/s/sub/./a.sh"]),
+            ("coproc { :; }; x=./a.sh; sh $x", &["/s/./a.sh"]),
+        ] {
+            assert_eq!(sorted_files(command, None), (want.iter().map(|s| s.to_string()).collect(), false), "{command}");
+        }
+        assert!(!strict("coproc while c; do x=./b.sh; done").is_empty());
+        assert!(!strict("coproc job { :; }; sh \"./$job\"").is_empty(), "`NAME` holds descriptors");
+    }
+
+    // SPEC-0005 AC178 (review, iteration 833): more variables make a
+    // program load code from places the scan can't name, a `.` among them.
+    #[test]
+    fn more_variables_that_load_code() {
+        for command in [
+            "PYTHONUSERBASE=. python3 ./x.py",
+            "export PYTHONUSERBASE=.; python3 ./x.py",
+            "env PYTHONUSERBASE=.venv python3 ./x.py",
+            "PYTHONPLATLIBDIR=../w python3 ./x.py",
+            "PYTHONBREAKPOINT=x.hook python3 ./x.py",
+            "PERL5DB='BEGIN { system q(./x) }' perl -d x.pl",
+            "LUA_INIT=@./x.lua lua -e 1",
+            "LUA_PATH_5_4='./?.lua' lua x.lua",
+            "CLASSPATH=. java X",
+            "GEM_PATH=vendor ruby x.rb",
+            "R_PROFILE_USER=./x.R Rscript -e 1",
+            "PHPRC=. php x.php",
+            "export GIT_EXEC_PATH=.; make",
+        ] {
+            assert!(!unreadable(command).is_empty(), "{command}");
+        }
+        assert!(files("PYTHONUSERBASE= python3 ./x.py") == ["/s/./x.py"], "an empty value loads nothing");
+    }
+
+    // SPEC-0005 AC181 (review, iteration 836): a unique prefix of
+    // `--strategy` names the merge strategy, as git takes it; `-c
+    // safe.directory=*` with the glob unquoted runs nothing.
+    #[test]
+    fn strategy_prefixes_and_safe_directory_globs() {
+        for command in [
+            "git merge --strat=x topic",
+            "git merge --strate x topic",
+            "git pull --st=mine origin",
+            "git rebase --strategy=x main",
+            "git cherry-pick --strat=x HEAD",
+        ] {
+            let why = strict(command).join("; ");
+            assert!(why.contains("merge strategy"), "{command}: {why}");
+        }
+        for command in [
+            "git merge --strat=ort topic",
+            "git -c safe.directory=* status",
+            "git -c 'safe.directory=*' status",
+            "git -c SAFE.directory=/x status",
+        ] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+        assert!(!strict("git -c core.fsmonitor=* status").is_empty());
+        assert!(!strict("git --config-env=safe.directory=* status").is_empty());
+    }
+
+    // SPEC-0005 AC182 (review, iteration 837): the names a command declares
+    // as what its program writes (an output option's value, a `make`
+    // target) are kept apart from other names.
+    #[test]
+    fn output_names_are_declared() {
+        let outputs = |command: &str| shown(&scan_in(command, None).outputs);
+        assert_eq!(outputs("mytool -o myapp src"), ["/s/myapp"]);
+        assert_eq!(outputs("mytool --output=app"), ["/s/app"]);
+        assert_eq!(outputs("mytool --output app"), ["/s/app"]);
+        assert_eq!(outputs("make tags lint"), ["/s/tags", "/s/lint"]);
+        assert!(outputs("mytool hook").is_empty());
+        assert!(outputs("make -f Makefile2 V=1").is_empty());
+        assert_eq!(
+            shown(&scan_in("mytool hook", None).names.iter().map(|g| g.path.clone()).collect::<Vec<_>>()),
+            ["/s/hook"]
+        );
     }
 }

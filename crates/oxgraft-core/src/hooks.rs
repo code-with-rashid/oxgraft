@@ -365,6 +365,10 @@ pub struct Pins {
     /// (command, file, digest). A later run checks they still hold it
     /// (SPEC-0005 AC172).
     made: std::sync::Mutex<Vec<(String, std::path::PathBuf, String)>>,
+    /// Names pinned as not a file that the command declares as what its
+    /// program writes: (command, path). Only these are taken as the hook's
+    /// output (SPEC-0005 AC182).
+    outputs: Vec<(String, std::path::PathBuf)>,
     /// Hooks not run at all: (command, why).
     refused: Vec<(String, String)>,
     warnings: Vec<String>,
@@ -381,6 +385,7 @@ impl Clone for Pins {
         Self {
             pins: self.pins.clone(),
             made: std::sync::Mutex::new(made),
+            outputs: self.outputs.clone(),
             refused: self.refused.clone(),
             warnings: self.warnings.clone(),
             unpinned: self.unpinned.clone(),
@@ -389,10 +394,22 @@ impl Clone for Pins {
 }
 
 /// What the files a hook runs were like just before it started: compared
-/// again when it ends ([`Pins::recheck`]). The flag marks a name pinned as
-/// not a file (SPEC-0005 AC157, AC172).
+/// again when it ends ([`Pins::recheck`]), with how each is pinned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PinStamps(Vec<(std::path::PathBuf, Stamp, bool)>);
+pub struct PinStamps(Vec<(std::path::PathBuf, Stamp, Pinned)>);
+
+/// How a path in [`PinStamps`] is pinned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pinned {
+    /// A file the hook runs.
+    File,
+    /// A name pinned as not a file (SPEC-0005 AC157).
+    NotAFile,
+    /// One the command declares as what its program writes (`-o app`, a
+    /// `make` target): a file made there while the hook runs is its output
+    /// (SPEC-0005 AC172, AC182).
+    Output,
+}
 
 /// [`stamp`]'s view of a path.
 type Stamp = Vec<Option<[i64; 7]>>;
@@ -494,6 +511,10 @@ impl Pins {
                     let entry = (hook.command.clone(), name.path.clone(), NOT_A_FILE.to_string());
                     if !out.pins.contains(&entry) {
                         out.pins.push(entry);
+                    }
+                    let output = (hook.command.clone(), name.path.clone());
+                    if found.outputs.contains(&name.path) && !out.outputs.contains(&output) {
+                        out.outputs.push(output);
                     }
                 }
                 // Only the `.git` at a writable root's top is protected; one
@@ -633,7 +654,8 @@ impl Pins {
                     }
                     _ => {}
                 }
-                stamps.push((path.clone(), stamp(path), true));
+                let output = self.outputs.iter().any(|(c, p)| c == command && p == path);
+                stamps.push((path.clone(), stamp(path), if output { Pinned::Output } else { Pinned::NotAFile }));
                 continue;
             }
             let before = stamp(path);
@@ -645,7 +667,7 @@ impl Pins {
                     path.display()
                 ));
             }
-            stamps.push((path.clone(), before, false));
+            stamps.push((path.clone(), before, Pinned::File));
         }
         Ok(PinStamps(stamps))
     }
@@ -660,11 +682,12 @@ impl Pins {
     /// renamed, even back to what it held) between [`Self::check`] and now:
     /// the hook may have run a file the agent swapped in (SPEC-0005 AC123).
     pub fn recheck(&self, hook: &Hook, before: &PinStamps) -> Result<(), String> {
-        for (path, stamps, not_a_file) in &before.0 {
-            if *not_a_file {
-                // A name pinned as not a file that became one while the hook
-                // ran is the hook's output (`go build -o app`): what it holds
-                // now is what a later run checks (AC172).
+        for (path, stamps, pinned) in &before.0 {
+            if *pinned == Pinned::Output {
+                // A name the command declares as its program's output that
+                // became a file while the hook ran is the hook's output (`go
+                // build -o app`): what it holds now is what a later run
+                // checks (AC172, AC182).
                 if stamp(path) != *stamps {
                     let mut made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     made.retain(|(c, p, _)| !(*c == hook.command && p == path));
@@ -674,6 +697,24 @@ impl Pins {
                 }
                 continue;
             }
+            if *pinned == Pinned::NotAFile {
+                // Any other name that became a file while the hook ran may
+                // be one the agent put there for the program to run: it is
+                // not taken as output, and the next run is refused (AC182).
+                if stamp(path) != *stamps && path.is_file() {
+                    return Err(format!(
+                        "hook `{}`: it gives a program Oxgraft doesn't know the word {}, which named no file when \
+                         the hook started and names one now; the command does not declare it as an output (`-o`, \
+                         `--output`, a `make` target), so the program may have run a file the agent put there \
+                         outside the sandbox. Check the file and what the hook did; the hook is refused while the \
+                         file is there",
+                        hook.command,
+                        path.display()
+                    ));
+                }
+                continue;
+            }
+
             if stamp(path) != *stamps {
                 return Err(format!(
                     "hook `{}`: the file it runs, {}, changed while the hook ran, so the hook may have run a \
@@ -2143,6 +2184,15 @@ mod tests {
             "sleep 0 & pid=$!; wait $pid",
             "if [ -f tsconfig.json ]; then npx tsc -p tsconfig.json; else echo skip; fi",
             "x=./hook.sh; [ -n \"$CI\" ] && echo ci; sh $x",
+            // SPEC-0005 AC175-AC181 (iterations 830-836).
+            "golangci-lint run ./...",
+            "golangci-lint run --fix ./...",
+            "staticcheck ./...",
+            "govulncheck ./...",
+            "time make lint",
+            "time -p npm test",
+            "git -c safe.directory=* status",
+            "coproc { sh ./hook.sh; }",
         ];
         let pins = take(&common, true);
         assert!(pins.refused.is_empty(), "{:?}", pins.refused);
@@ -2173,6 +2223,18 @@ mod tests {
             "sh \"\"",
             "complete -C ./x.sh x",
             "\"eval\" ./x.sh",
+            // AC175-AC181 (iterations 830-836). A virtualenv's `activate`
+            // puts a directory the agent can write first on `PATH`, so the
+            // program after it is not modelled (AC176).
+            "time HOME=. git status",
+            "time PATH=./src:$PATH git status",
+            "time BASH_ENV=./x.sh bash -c true",
+            ". .venv/bin/activate && pytest",
+            "source .venv/bin/activate && pytest -q",
+            "PYTHONUSERBASE=. python3 ./hook.sh",
+            "go run ./...",
+            "go generate ./...",
+            "make -C sub lint",
         ];
         for command in not_modelled {
             assert!(take(&[command], true).refused.iter().any(|(c, _)| c == command), "{command}");
@@ -2359,10 +2421,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // SPEC-0005 AC172 (review, iteration 820): a name pinned as not a file
-    // that the hook itself makes while it runs (`go build -o app`, `make
-    // tags`) is its output: the next run is not refused, and what the hook
-    // left is what a later run checks.
+    // SPEC-0005 AC172 (review, iteration 820), amended by AC182 (review,
+    // iteration 837): a name the command declares as its program's output
+    // (`go build -o app`, `make tags`) that the hook makes while it runs is
+    // its output: the next run is not refused, and what the hook left is
+    // what a later run checks. Any other name that becomes a file while the
+    // hook runs (the agent may have put it there) is reported and refused.
     #[cfg(unix)]
     #[test]
     fn files_a_hook_makes_are_checked_on_the_next_run() {
@@ -2373,27 +2437,48 @@ mod tests {
         }
         let base = base.canonicalize().unwrap();
         let ws = base.join("ws");
-        // A program Oxgraft doesn't know, outside the workspace, that writes
-        // the file it is given (different content each time).
-        crate::test_util::write_script(&base.join("bin/mkout"), "echo \"built $$\" > \"$1\"");
-        let h = Hook { command: format!("{} myapp", base.join("bin/mkout").display()), ..hook("") };
+        // Programs Oxgraft doesn't know, outside the workspace, that write
+        // the file their last word names (different content each time).
+        let body = "for a; do out=${a#--output=}; done; echo \"built $$\" > \"$out\"";
+        crate::test_util::write_script(&base.join("bin/mkout"), body);
+        crate::test_util::write_script(&base.join("bin/make"), body);
+        let mkout = base.join("bin/mkout").display().to_string();
+        let make = base.join("bin/make").display().to_string();
+        let run = |h: &Hook, pins: &Pins| {
+            let env = HookEnv { pins: Some(pins), ..HookEnv::default() };
+            h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER)
+        };
+        for (command, made) in [
+            (format!("{mkout} -o myapp"), "myapp"),
+            (format!("{mkout} --output=app2"), "app2"),
+            (format!("{make} tags"), "tags"),
+        ] {
+            let h = Hook { command, ..hook("") };
+            let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], true, ShellSyntax::Sh);
+            assert!(pins.refused.is_empty(), "{:?}", pins.refused);
+            assert!(pins.pins.iter().any(|(_, p, d)| p == &ws.join(made) && d == NOT_A_FILE));
+            assert_eq!(run(&h, &pins), HookResult::Ok, "{}", h.command);
+            assert!(ws.join(made).is_file());
+            // Made by the hook: the next runs are not refused.
+            assert_eq!(run(&h, &pins), HookResult::Ok);
+            assert_eq!(run(&h, &pins), HookResult::Ok);
+            // Changed by someone else between runs: refused.
+            std::fs::write(ws.join(made), "planted\n").unwrap();
+            let HookResult::Failed(why) = run(&h, &pins) else { panic!("a changed output ran") };
+            assert!(why.contains("made when it last ran"), "{why}");
+        }
+        // A name not declared as an output that becomes a file while the
+        // hook runs (here the program writes it, standing in for the agent
+        // racing the hook) is reported, and the next run is refused.
+        let h = Hook { command: format!("{mkout} plain"), ..hook("") };
         let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], true, ShellSyntax::Sh);
         assert!(pins.refused.is_empty(), "{:?}", pins.refused);
-        assert!(pins.pins.iter().any(|(_, p, d)| p == &ws.join("myapp") && d == NOT_A_FILE));
-        let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
-        let run = || h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
-        assert_eq!(run(), HookResult::Ok);
-        assert!(ws.join("myapp").is_file());
-        // Made by the hook: the next runs are not refused.
-        assert_eq!(run(), HookResult::Ok);
-        assert_eq!(run(), HookResult::Ok);
-        // Changed by someone else between runs: refused.
-        std::fs::write(ws.join("myapp"), "planted\n").unwrap();
-        let HookResult::Failed(why) = run() else { panic!("a changed output ran") };
-        assert!(why.contains("made when it last ran"), "{why}");
+        let HookResult::Failed(why) = run(&h, &pins) else { panic!("an undeclared file was taken as output") };
+        assert!(why.contains("does not declare it as an output"), "{why}");
+        let HookResult::Failed(why) = run(&h, &pins) else { panic!("an undeclared file was trusted") };
+        assert!(why.contains("named no file when Oxgraft started"), "{why}");
         // A file there before the hook ever made one is refused, as before.
-        std::fs::write(ws.join("other"), "planted\n").unwrap();
-        let h2 = Hook { command: format!("{} other2", base.join("bin/mkout").display()), ..hook("") };
+        let h2 = Hook { command: format!("{mkout} -o other2"), ..hook("") };
         let pins = Pins::take(std::slice::from_ref(&h2), &ws, &[], true, ShellSyntax::Sh);
         std::fs::write(ws.join("other2"), "planted\n").unwrap();
         let why = pins.check(&h2).unwrap_err();
