@@ -594,3 +594,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 00:57: GRAFT-0215 in trial (804–806): `git_history_rails` behind profile `git-rails`; force pushes, remote deletes, hook skips ask even under allow rules and `--yes`.
 - 2026-12-10 01:02: macOS CI timing flake in checkpoint stat-cache test (0.44 s vs 0.43 s bound): best of three snapshots, ratio bound 2x+0.15 s (re-reading every byte is ~5x).
 - 2026-12-10 01:08: 810–814 (git holes) and 822–824 (OpenAI refusals, MCP reap order, front matter prose) integrated; linear-assignments timing test now compares 1/4 vs full size (flaked again under load). 815–821 still running.
+- 2026-12-10 01:13: Windows CI fix: AC165 test's PATH-directory assertions are Unix-shaped (`:` separators, `/` roots); gated to Unix.

@@ -6438,18 +6438,24 @@ mod tests {
         }
         // AC165: the `PATH` git looks programs up on is kept; a relative
         // entry from where it runs.
-        let dirs = |command: &str, path: &str| plain(&scan_in(command, Some(path)).git_path);
-        assert_eq!(dirs("git status", "/usr/bin:/bin"), ["/usr/bin", "/bin"]);
-        assert_eq!(
-            dirs("PATH=./bin:$PATH git -c commit.gpgsign=true commit -m x", "/usr/bin"),
-            ["/s/./bin", "/usr/bin"]
-        );
-        assert_eq!(dirs("git -C sub status", "bin"), ["/s/bin", "/s/sub/bin"]);
-        assert_eq!(dirs("git status", ""), ["/s/"]);
+        // Unix only: the `:`-separated, `/`-rooted PATH values below aren't
+        // absolute paths or separators on Windows.
+        if cfg!(unix) {
+            let dirs = |command: &str, path: &str| plain(&scan_in(command, Some(path)).git_path);
+            assert_eq!(dirs("git status", "/usr/bin:/bin"), ["/usr/bin", "/bin"]);
+            assert_eq!(
+                dirs("PATH=./bin:$PATH git -c commit.gpgsign=true commit -m x", "/usr/bin"),
+                ["/s/./bin", "/usr/bin"]
+            );
+            assert_eq!(dirs("git -C sub status", "bin"), ["/s/bin", "/s/sub/bin"]);
+            assert_eq!(dirs("git status", ""), ["/s/"]);
+        }
         assert!(scan_in("git status", None).git_path.is_empty(), "the shell's default");
         assert!(!strict("PATH=\"$(cat p)\" git status").is_empty());
         // `remote` reaches a remote: `ssh` is looked up, a helper refused.
-        assert!(shown(&scan_in("git remote update", Some("/nope")).files).contains(&"/nope/ssh".to_string()));
+        if cfg!(unix) {
+            assert!(shown(&scan_in("git remote update", Some("/nope")).files).contains(&"/nope/ssh".to_string()));
+        }
         assert!(!strict("git remote add x ext::sh").is_empty());
     }
 }
