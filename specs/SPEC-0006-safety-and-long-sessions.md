@@ -2544,3 +2544,24 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   tag (`!x`, `!!x`, `!<…>`), and a double-quoted key with escapes. A line
   starting with `...` is a document end, as before, only when nothing but
   a comment (or anything naming `tool`) follows it; `...and more` is prose.
+- **AC410** (review fix, iteration 843; amends AC405) An alias line
+  matches an anchor the front matter defines however a reader ends the
+  names: the whole name up to a space or flow indicator (YAML 1.2), the
+  part before its first `:` (an alias used as a key), or its leading
+  letters, digits, `-` and `_` (PyYAML, libyaml). `name: &k tools` then
+  `*k: [Read]` (PyYAML: `{name: tools, tools: [Read]}`), or `&k-` with
+  `*k-:`, gives the agent no tools with a warning, never every tool.
+- **AC411** (review fix, iteration 844; amends AC405) A prose line that
+  starts like markdown (`*`, `>`, `|`, `` ` ``, `[`, `!`, `@`) is refused
+  only when it could make or change `tools`: it follows the `tools` key's
+  own lines, its key with the markdown around it taken off is exactly
+  `tools` (`* tools: x`, `**tools:** x`, `` `tools`: x ``, `[tools]: x`),
+  it holds a `\` escape, or it is an alias of a defined anchor (AC410).
+  Merely naming tools is prose: `* Uses the Read tool…`, `> … tools are
+  read-only`, `**Tools:** Read only` and `| Tool | Use |` keep the agent's
+  `tools` (strict YAML rejects all of these lines, `**Tools:**` as an alias
+  with no valid name, and YAML keys are case-sensitive, so no reader takes
+  `**Tools` as `tools`). A bare tag line (`<example>`, `</example>`, not
+  naming a tool) may follow a non-empty, non-null `tools` value: folded
+  into it, it adds no tool. Any other line with no `:` right after `tools`
+  is still refused.

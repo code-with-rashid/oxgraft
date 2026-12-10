@@ -174,17 +174,33 @@ fn tools_key(l: &str) -> Option<String> {
 /// A line YAML can't start a key with at all (a markdown bullet `* x` or
 /// `**bold**`, a quote `> x`, `| x`, a link `[x](y)`, an image `![x](y)`,
 /// `` `code` ``, `@name`) is read the way lenient readers read it: as more of
-/// the value above it, for instance a long `description` (AC405). It is
-/// refused only when it could make or change `tools`: it continues the
-/// `tools` value, names `tool…` anywhere, holds an escape (`\`), or is an
-/// alias (`*a`) of an anchor this front matter defines. Any other line with
-/// no `:` (and no `- ` list item) right after the `tools` key's own lines is
-/// refused the same way.
+/// the value above it, for instance a long `description` (AC405). Strict YAML
+/// rejects every such line, so only a lenient reader matters, and it is
+/// refused only when it could make or change `tools` (AC411): it continues
+/// the `tools` key's own lines, its key with the markdown around it taken off
+/// is `tools` (`* tools: x`, `` `tools`: x ``, `[tools]: x`), it holds an
+/// escape (`\`), or it is an alias (`*a`) of an anchor this front matter
+/// defines, under any reader's idea of where the name ends (AC410). Merely
+/// naming tools in prose (`**Tools:** Read only`, `| Tool | Use |`) is not
+/// one: YAML keys are case-sensitive, and `**Tools` is no name a reader
+/// takes as `tools`. Any other line with no `:` (and no `- ` list item)
+/// right after the `tools` key's own lines is refused the same way, except
+/// a bare tag line such as `<example>` after a non-empty value: folding it
+/// into the value adds no tool name.
 fn unreadable_line(fm: &str) -> Option<&str> {
-    let anchors = names_after(fm, '&');
-    let mut in_tools = false;
+    let anchors: Vec<&str> = names_after(fm, '&').into_iter().flat_map(name_readings).collect();
+    // Within the `tools` key's own lines: `Some(true)` once it has a value.
+    let mut tools: Option<bool> = None;
     for line in fm.lines() {
-        if line.starts_with([' ', '\t', '#']) || line.trim().is_empty() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            if let Some(has_value) = tools.as_mut()
+                && !line.trim_start().starts_with('#')
+            {
+                *has_value = true;
+            }
             continue;
         }
         let tag = line.strip_prefix("!!").or_else(|| line.strip_prefix('!'));
@@ -196,26 +212,57 @@ fn unreadable_line(fm: &str) -> Option<&str> {
             return Some(line);
         }
         if line.starts_with(['*', '!', '[', '|', '>', '`', '@']) {
-            let could_be_tools = in_tools
-                || line.to_ascii_lowercase().contains("tool")
+            let markup_key = line.split_once(':').map(|(k, _)| k.trim_matches(MARKUP));
+            let could_be_tools = tools.is_some()
+                || markup_key == Some("tools")
                 || line.contains('\\')
-                || names_after(line, '*').iter().any(|a| anchors.contains(a));
+                || names_after(line, '*').into_iter().flat_map(name_readings).any(|a| anchors.contains(&a));
             if could_be_tools {
                 return Some(line);
             }
             continue;
         }
-        if in_tools && !line.starts_with('-') && !line.contains(':') {
-            // Prose right below `tools`: a reader could fold it into the value.
-            return Some(line);
+        if let Some(has_value) = tools {
+            if line.starts_with('-') {
+                tools = Some(true);
+                continue;
+            }
+            if !line.contains(':') {
+                // Prose right below `tools`: a reader could fold it into the value.
+                if has_value && bare_tag(line) {
+                    continue;
+                }
+                return Some(line);
+            }
         }
-        in_tools = tools_key(line).is_some();
+        tools = tools_key(line).map(|v| {
+            let v = uncomment(&v);
+            !v.is_empty() && !matches!(v.as_str(), "null" | "Null" | "NULL" | "~")
+        });
     }
     None
 }
 
+/// Markdown around a prose line's would-be key (`* `, `**`, `> `, `` ` ``,
+/// `[…]`, quotes), taken off to see whether a lenient reader could take the
+/// key as `tools` (SPEC-0006 AC411).
+const MARKUP: &[char] = &['*', '>', '|', '`', '!', '@', '[', ']', '(', ')', '_', '~', '"', '\'', ' ', '\t'];
+
+/// A line that is one XML-like tag and nothing else (`<example>`,
+/// `</commentary>`), whose name is no tool's (SPEC-0006 AC411).
+fn bare_tag(line: &str) -> bool {
+    let line = line.trim_end();
+    let Some(name) = line.strip_prefix('<').and_then(|l| l.strip_suffix('>')) else { return false };
+    let name = name.strip_prefix('/').unwrap_or(name).to_ascii_lowercase();
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && !name.contains("tool")
+        && !TOOL_NAMES.iter().any(|(n, _)| *n == name)
+}
+
 /// Anchor (`&`) or alias (`*`) names in `text`: the marker at the start of
-/// a line or after a space or flow indicator, followed by a name.
+/// a line or after a space or flow indicator, followed by a name up to a
+/// space or flow indicator (YAML 1.2's reading; see [`name_readings`]).
 fn names_after(text: &str, marker: char) -> Vec<&str> {
     let mut names = Vec::new();
     let mut prev = None;
@@ -232,6 +279,18 @@ fn names_after(text: &str, marker: char) -> Vec<&str> {
         prev = Some(c);
     }
     names
+}
+
+/// Every name a YAML reader could take an anchor or alias token for: all of
+/// it (YAML 1.2, where `:` may be part of a name), the part before its
+/// first `:` (an alias used as a key, `*k: x`), and the leading letters,
+/// digits, `-` and `_` (PyYAML and libyaml, which end a name there; `*k-:`
+/// is `k-`). An alias that matches an anchor under any of them could stand
+/// for that anchor's value, `tools` included (review fix, SPEC-0006 AC410).
+fn name_readings(token: &str) -> impl Iterator<Item = &str> {
+    let before_colon = token.split(':').next().unwrap_or(token);
+    let plain = token.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))).unwrap_or(token.len());
+    [token, before_colon, &token[..plain]].into_iter().filter(|n| !n.is_empty())
 }
 
 /// A name or value without the spaces, brackets and quotes around it.
@@ -736,6 +795,8 @@ mod tests {
         ("docs-writer", include_str!("../tests/fixtures/agents/docs-writer.md")),
         ("security-auditor", include_str!("../tests/fixtures/agents/security-auditor.md")),
         ("release-notes", include_str!("../tests/fixtures/agents/release-notes.md")),
+        ("repo-explorer", include_str!("../tests/fixtures/agents/repo-explorer.md")),
+        ("planner", include_str!("../tests/fixtures/agents/planner.md")),
     ];
 
     // SPEC-0006 AC405 (review fix, iteration 824; amends AC394): prose lines
@@ -751,6 +812,8 @@ mod tests {
             Listed::All,
             list(&["Read", "Grep"]),
             list(&["Read", "Grep", "Bash"]),
+            list(&["Read", "Grep", "Glob"]),
+            list(&["Read", "Grep"]),
         ];
         for ((name, text), want) in COMMUNITY.iter().zip(expected) {
             assert_eq!(listed_tools(text), want, "{name}");
@@ -776,7 +839,7 @@ mod tests {
         // Still refused: such a line that could make or change `tools`.
         let bad = [
             ("bullet-key", "---\ndescription: d\n* tools: [Bash]\n---\n"),
-            ("quote-names-tools", "---\ndescription: d\n> Tools: Bash\ntools: [Read]\n---\n"),
+            ("quote-key", "---\ndescription: d\n> tools: Bash\ntools: [Read]\n---\n"),
             ("continues-tools", "---\ntools: Read\n> , Bash\n---\n"),
             ("continues-block", "---\ntools:\n  - Read\n| Bash\n---\n"),
             ("prose-after-tools", "---\ntools: Read\nand Bash\n---\n"),
@@ -797,5 +860,71 @@ mod tests {
             list(&["Read"])
         );
         assert_eq!(body("---\ndescription: d\n...more\n---\nBody.\n"), "Body.\n");
+    }
+
+    // SPEC-0006 AC410 (review fix, iteration 843; amends AC405): an alias
+    // matches an anchor however a reader ends its name: PyYAML reads
+    // `name: &k tools` then `*k: [Read]` as `{name: tools, tools: [Read]}`,
+    // so such a file gives no tools, never every tool.
+    #[test]
+    fn an_alias_key_of_a_defined_anchor_fails_closed() {
+        let bad = [
+            ("colon", "---\nname: &k tools\n*k: [Read]\n---\n"),
+            ("dash-colon", "---\nname: &k- tools\n*k-: [Read]\n---\n"),
+            ("space", "---\nname: &k tools\n*k : [Read]\n---\n"),
+            ("dotted", "---\nname: &k.x tools\n*k.x: [Read]\n---\n"),
+            ("flow-anchor", "---\nnames: [&k tools]\n*k: [Read]\n---\n"),
+            ("indented-anchor", "---\nmeta:\n  name: &k tools\n*k: [Read]\n---\n"),
+        ];
+        for (name, text) in bad {
+            assert!(matches!(listed_tools(text), Listed::Invalid(_)), "{name}: {:?}", listed_tools(text));
+        }
+        // No anchor of that name under any reading: an alias YAML rejects,
+        // which lenient readers read as prose.
+        assert_eq!(
+            listed_tools("---\nname: &k tools\n*kx: note\ntools: [Grep]\n---\n"),
+            Listed::List(vec!["Grep".into()])
+        );
+    }
+
+    // SPEC-0006 AC411 (review fix, iteration 844; amends AC405): prose that
+    // merely mentions tools (bullets, quotes, bold, table rows) continues
+    // the value above it, and a bare tag line such as `<example>` may follow
+    // a `tools` value; lines that could make or change `tools` are still
+    // refused.
+    #[test]
+    fn prose_that_mentions_tools_keeps_an_agents_tools() {
+        let read = || Listed::List(vec!["Read".into()]);
+        let fm = |line: &str| format!("---\ndescription: An agent.\n{line}\ntools: [Read]\n---\n");
+        for line in [
+            "* Uses the Read tool to look around.",
+            "> Its tools are read-only.",
+            "**Tools:** Read only",
+            "> Tools: Bash",
+            "| Tool | Use |",
+            "`Tools` are listed below.",
+            "[the tools page](docs/tools.md)",
+            "*Tools:** Read",
+        ] {
+            assert_eq!(listed_tools(&fm(line)), read(), "{line}");
+        }
+        assert_eq!(listed_tools("---\ntools: Read\n<example>\nuser: hi\n</example>\n---\n"), read());
+        assert_eq!(listed_tools("---\ntools:\n  - Read\n<example>\nContext: x\n</example>\n---\n"), read());
+        let bad = [
+            ("bullet-key", fm("* tools: [Bash]")),
+            ("bold-key", fm("**tools:** Bash")),
+            ("code-key", fm("`tools`: [Bash]")),
+            ("link-key", fm("[tools]: [Bash]")),
+            // Right after `tools`, a reader could fold the line into it.
+            ("after-tools", "---\ntools: Read\n> and the Bash tool\n---\n".into()),
+            ("tag-after-empty", "---\ntools:\n<example>\n---\n".into()),
+            ("tag-after-null", "---\ntools: ~\n<example>\n---\n".into()),
+            ("tool-tag", "---\ntools: Read\n<bash>\n---\n".into()),
+            ("tag-then-prose", "---\ntools: Read\n<example>\nand Bash\n---\n".into()),
+            ("tag-with-text", "---\ntools: Read\n<b>Bash</b>\n---\n".into()),
+        ];
+        for (name, text) in &bad {
+            assert!(matches!(listed_tools(text), Listed::Invalid(_)), "{name}: {:?}", listed_tools(text));
+        }
     }
 }
