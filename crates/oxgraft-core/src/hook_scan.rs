@@ -5026,15 +5026,30 @@ impl<'a> Scanner<'a> {
     /// (SPEC-0005 AC165). Relative entries are taken from where the shell
     /// runs git and where git runs (`-C`).
     fn git_path(&mut self, cwds: &Cwds, here: &Cwds) {
-        let path = match &self.path {
-            Search::Unset => return,
-            Search::Known(p) => p.clone(),
-            Search::Unknown => {
-                self.unmodelled("`git` looks programs up on a `PATH` that can't be read");
-                return;
+        // Every `PATH` the command may run with (AC168): each is searched.
+        fn known(search: &Search, out: &mut Vec<String>) -> bool {
+            match search {
+                Search::Unset => true,
+                Search::Known(p) => {
+                    out.push(p.clone());
+                    true
+                }
+                Search::Either(list) => list.iter().all(|s| known(s, out)),
+                Search::Unknown => false,
             }
-        };
-        for entry in search_entries(&path) {
+        }
+        let mut paths = Vec::new();
+        if !known(&self.path.clone(), &mut paths) {
+            self.unmodelled("`git` looks programs up on a `PATH` that can't be read");
+            return;
+        }
+        for path in paths {
+            self.git_path_entries(&path, cwds, here);
+        }
+    }
+
+    fn git_path_entries(&mut self, path: &str, cwds: &Cwds, here: &Cwds) {
+        for entry in search_entries(path) {
             match place(entry, cfg!(windows)) {
                 Place::Absolute(d) => self.out.git_path.push(d),
                 Place::Relative => {
@@ -6927,6 +6942,9 @@ mod tests {
             );
             assert_eq!(dirs("git -C sub status", "bin"), ["/s/bin", "/s/sub/bin"]);
             assert_eq!(dirs("git status", ""), ["/s/"]);
+            // A `PATH` set on one branch only (AC168): both are searched.
+            let either = dirs("[ -d bin ] && PATH=./bin:$PATH; git status", "/usr/bin");
+            assert!(either.contains(&"/s/./bin".to_string()) && either.contains(&"/usr/bin".to_string()), "{either:?}");
         }
         assert!(scan_in("git status", None).git_path.is_empty(), "the shell's default");
         assert!(!strict("PATH=\"$(cat p)\" git status").is_empty());
