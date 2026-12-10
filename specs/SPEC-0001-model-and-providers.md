@@ -746,3 +746,25 @@ provider-neutral conversation model and a small `Provider` trait.
   file, as soon as it ends in a newline with nothing more waiting (Unix), or
   after the 250 ms grace, so a loaded machine can't cut what it printed
   before exiting.
+- **AC157** (iteration 901; GRAFT-0214) Only credential headers are
+  remembered for masking, in provider errors (AC154, AC155) and in tool
+  output (AC150): `Authorization`, `Proxy-Authorization`, `Cookie`, and any
+  name containing `key`, `token`, `secret`, `auth`, `session`, `signature`,
+  `credential` or `password` (without case); for a value that starts with
+  a scheme word (`Bearer`, `Basic`, `Token`, `Negotiate`, …), the
+  credential after it as well as the whole value (the scheme word itself
+  is never masked). Failing closed, a header under any other name whose
+  value looks like a secret is remembered too: a run of 20 or more base64
+  or hex characters (letters, digits, `+/=-_`) with a part between `-` or
+  `_` that mixes letters and digits over 8 or more characters, or mixes
+  cases (at least a quarter upper case) over 16 or more (random tokens, hex
+  digests, UUIDs, JWTs). Other headers (`X-Org: platform-engineering`,
+  `anthropic-version: 2023-06-01`, `anthropic-beta:
+  prompt-caching-2024-07-31`) are sent but not masked, so their words,
+  dates and URLs containing them stay readable in errors and tool output.
+- **AC158** (iteration 902; GRAFT-0214) Masking (AC155) takes time linear
+  in the length of the text, also when one run of token characters repeats
+  a token many times: where each run ends is computed once per searched
+  form, and a match that starts inside a part already masked through its
+  run's end is skipped. 380 KB of one repeated token is masked in well
+  under a second (it took 47 s).

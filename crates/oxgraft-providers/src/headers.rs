@@ -1,6 +1,6 @@
 //! Extra request headers from a user-configured helper command
 //! (GRAFT-0214, after Claude Code's `customHeadersHelper`; clean room from
-//! its changelog). SPEC-0001 AC144–AC156.
+//! its changelog). SPEC-0001 AC144–AC158.
 //!
 //! The helper prints `Name: value` lines (a gateway's short-lived token, for
 //! example). Its headers are cached for a time to live, fetched again once
@@ -9,10 +9,11 @@
 //! program and its arguments. Anything that goes wrong (it can't start, fails,
 //! hangs past its timeout, prints nothing or a malformed line) fails the
 //! request with an error that never quotes its output: a request is never
-//! sent without the headers. Values are kept for masking tool output
-//! (GRAFT-0145, with their words and encoded forms) and never appear in
-//! errors (a server's error text that echoes one, even encoded, cut short or
-//! case-changed, is masked), events or `Debug` output. The helper runs in its
+//! sent without the headers. Credential values (by header name, or a value
+//! that looks like a secret) are kept for masking tool output (GRAFT-0145,
+//! with their words and encoded forms) and never appear in errors (a
+//! server's error text that echoes one, even encoded, cut short or
+//! case-changed, is masked); no value appears in events or `Debug` output. The helper runs in its
 //! own process group, killed whole on timeout or failure; a process it leaves
 //! running after exiting 0 is neither waited for nor killed, and costs no
 //! thread here (Unix).
@@ -55,18 +56,87 @@ pub fn supported(provider: &str) -> bool {
     provider == crate::anthropic::ID || crate::openai::PRESETS.iter().any(|p| p.id == provider)
 }
 
-/// Every value a helper printed in this process (and the token after a
-/// `Bearer `-style scheme word), for masking tool output (GRAFT-0145).
+/// Every credential a helper printed in this process (see [`credential`]),
+/// and the token after a `Bearer`-style scheme word, for masking tool output
+/// (GRAFT-0145) and provider errors.
 pub fn fetched_values() -> Vec<String> {
     FETCHED.lock().map(|v| v.clone()).unwrap_or_default()
 }
 
 static FETCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Parts of a header name that mark its value as a credential (compared
+/// without case).
+const CREDENTIAL_NAME_PARTS: &[&str] =
+    &["key", "token", "secret", "auth", "session", "signature", "credential", "password", "cookie"];
+
+/// Authentication scheme words: not secret themselves, the credential follows.
+const SCHEMES: &[&str] = &[
+    "bearer",
+    "basic",
+    "token",
+    "digest",
+    "negotiate",
+    "ntlm",
+    "apikey",
+    "api-key",
+    "key",
+    "bot",
+    "ssws",
+    "splunk",
+    "geniekey",
+    "dpop",
+    "mac",
+    "oauth",
+    "hoba",
+    "mutual",
+    "aws4-hmac-sha256",
+];
+
+fn scheme_word(w: &str) -> bool {
+    SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(w))
+}
+
+/// Whether a header is a credential and so masked (SPEC-0001 AC157): its
+/// name says so (`Authorization`, `Proxy-Authorization`, `Cookie`, or a name
+/// containing `key`, `token`, `secret`, `auth`, `session`, `signature`,
+/// `credential` or `password`), or, failing closed for a name that says
+/// nothing, its value looks like a secret ([`looks_secret`]). Ordinary
+/// headers (`X-Org: platform-engineering`, `anthropic-version: 2023-06-01`)
+/// are not, so their words are never masked in ordinary text.
+fn credential(name: &str, value: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    CREDENTIAL_NAME_PARTS.iter().any(|p| n.contains(p)) || looks_secret(value)
+}
+
+/// Whether `value` holds a long high-entropy run: 20 or more base64 or hex
+/// characters (`A-Za-z0-9+/=-_`) with a part between `-`/`_` separators
+/// that either mixes letters and digits over 8 or more characters, or mixes
+/// cases (a quarter or more upper case) over 16 or more. Dates, versions and
+/// hyphenated words (`prompt-caching-2024-07-31`, `platform-engineering`)
+/// do not; random tokens, hex digests and UUIDs do.
+fn looks_secret(value: &str) -> bool {
+    let b64 = |c: char| c.is_ascii_alphanumeric() || "+/=-_".contains(c);
+    value.split(|c: char| !b64(c)).filter(|run| run.len() >= 20).any(|run| {
+        run.split(['-', '_']).any(|part| {
+            let letters = part.chars().filter(char::is_ascii_alphabetic).count();
+            let digits = part.chars().filter(char::is_ascii_digit).count();
+            let upper = part.chars().filter(char::is_ascii_uppercase).count();
+            (part.len() >= 8 && letters > 0 && digits > 0)
+                || (part.len() >= 16 && upper * 4 >= letters && upper < letters)
+        })
+    })
+}
+
 fn remember(headers: &[(String, String)]) {
     let Ok(mut all) = FETCHED.lock() else { return };
-    for (_, value) in headers {
-        let token = value.split_whitespace().last().unwrap_or(value);
+    for (_, value) in headers.iter().filter(|(n, v)| credential(n, v)) {
+        // `Bearer abc…` → also `abc…`: the scheme word itself is not secret.
+        let mut parts = value.splitn(2, char::is_whitespace);
+        let token = match (parts.next(), parts.next()) {
+            (Some(scheme), Some(rest)) if scheme_word(scheme) && !rest.trim().is_empty() => rest.trim(),
+            _ => value.split_whitespace().last().unwrap_or(value),
+        };
         for v in [value.as_str(), token] {
             if !all.iter().any(|s| s == v) {
                 all.push(v.to_string());
@@ -570,8 +640,9 @@ pub fn secret_forms() -> Vec<String> {
 }
 
 /// The words of `value` long enough to be masked on their own.
+/// A scheme word (`Negotiate`) is not one.
 fn words(value: &str) -> impl Iterator<Item = &str> {
-    value.split_whitespace().filter(|w| w.len() >= MIN_MASKED_LEN)
+    value.split_whitespace().filter(|w| w.len() >= MIN_MASKED_LEN && !scheme_word(w))
 }
 
 /// `s` percent-encoded: every byte but an unreserved one as `%XX`.
@@ -746,11 +817,26 @@ fn mask(text: &str) -> String {
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for form in &forms {
         let lower: Vec<u8> = form.iter().map(|(b, _, _)| b.to_ascii_lowercase()).collect();
+        // Where the run of token characters at each position ends, computed
+        // once: extending a match to it is a lookup, so a text that repeats
+        // a token many times in one run is masked in linear time (AC158).
+        let mut run_end = vec![lower.len(); lower.len() + 1];
+        for k in (0..lower.len()).rev() {
+            run_end[k] = if run_char(lower[k]) { run_end[k + 1] } else { k };
+        }
+        // How far this form is masked already: a match that ends no further
+        // adds nothing.
+        let mut covered = 0;
         let mut mark = |from: usize, to: usize| spans.push((form[from].1, form[to - 1].2));
         for i in 0..lower.len().saturating_sub(MIN_MASKED_LEN - 1) {
             let Some(hits) = windows.get(&lower[i..i + MIN_MASKED_LEN]) else { continue };
             for &(t, q) in hits {
                 let tok = &tokens[t];
+                // Masked through its end already (a run that repeats the
+                // token): nothing to look at.
+                if i + (tok.len() - q) <= covered {
+                    continue;
+                }
                 // Only from where the match starts: a later window of the
                 // same match adds nothing.
                 if i > 0 && q > 0 && lower[i - 1] == tok[q - 1] {
@@ -760,10 +846,11 @@ fn mask(text: &str) -> String {
                 while end < lower.len() && q + (end - i) < tok.len() && lower[end] == tok[q + (end - i)] {
                     end += 1;
                 }
-                while end < lower.len() && run_char(lower[end]) {
-                    end += 1;
+                end = run_end[end];
+                if end > covered {
+                    covered = end;
+                    mark(i, end);
                 }
-                mark(i, end);
             }
         }
         for w in &whole {
@@ -938,8 +1025,8 @@ mod tests {
         let odd = "zz?>?>?>tok-9876543210";
         remember(&[
             ("X-Tok".into(), tok.into()),
-            ("X-Odd".into(), odd.into()),
-            ("X-Multi".into(), "k1=aaaaBBBB1111; k2=ccccDDDD2222".into()),
+            ("X-Odd-Token".into(), odd.into()),
+            ("X-Multi-Session".into(), "k1=aaaaBBBB1111; k2=ccccDDDD2222".into()),
         ]);
         let cases = [
             // JSON-escaped, URL-encoded (both cases of hex), case-changed.
@@ -983,6 +1070,104 @@ mod tests {
             assert!(forms.iter().any(|v| v == f), "{f} missing");
         }
         assert!(forms.iter().any(|v| "dXNlcjp6ej8+Pz4/PnRvay05ODc2NTQzMjEw".contains(v.as_str()) && v.len() > 20));
+    }
+
+    // SPEC-0001 AC157: only credential headers are remembered for masking,
+    // so ordinary words, dates and URLs in error text stay; credential
+    // names and a high-entropy value under any name are still masked in
+    // every AC155 form.
+    #[test]
+    fn only_credential_headers_are_masked() {
+        let bearer = "tok/ac157+Bearer0123456789";
+        let api_key = "sk-ac157/apikey-abcdefgh12345";
+        let opaque = "Zq8xR2mK9vT4/wL7pN3sB5";
+        remember(&[
+            ("X-Org".into(), "platform-engineering".into()),
+            ("anthropic-version".into(), "2023-06-01".into()),
+            ("anthropic-beta".into(), "prompt-caching-2024-07-31".into()),
+            ("X-Team-Name".into(), "PlatformEngineeringTeam".into()),
+            ("Authorization".into(), format!("Negotiate {bearer}")),
+            ("X-Api-Key".into(), api_key.into()),
+            ("X-Request-Tag".into(), opaque.into()),
+        ]);
+        let plain = "GET https://gw.example/platform-engineering/v1 on 2023-06-01 failed: \
+                     prompt-caching-2024-07-31 unsupported for PlatformEngineeringTeam (negotiate failed)";
+        assert_eq!(mask(plain), plain);
+        let values = fetched_values();
+        let forms = secret_forms();
+        for ordinary in ["platform-engineering", "2023-06-01", "prompt-caching-2024-07-31", "PlatformEngineeringTeam"] {
+            assert!(!values.iter().any(|v| v.contains(ordinary)), "{ordinary} remembered");
+            assert!(!forms.iter().any(|v| v.contains(ordinary)), "{ordinary} offered to tool-output masking");
+        }
+        assert!(!forms.iter().any(|v| v == "Negotiate"), "the scheme word is not a secret");
+        for secret in [bearer, api_key, opaque] {
+            assert!(forms.iter().any(|v| v == secret), "{secret} missing from tool-output forms");
+            for form in [
+                secret.to_string(),
+                secret.replace('/', "\\/"),
+                percent_encoded(secret, false),
+                secret.to_ascii_uppercase(),
+                secret[5..].to_string(),
+                base64(secret.as_bytes(), false),
+                base64(secret.as_bytes(), true),
+            ] {
+                assert_eq!(mask(&format!("got {form} here")), "got <secret-hidden> here", "{secret} as {form}");
+            }
+        }
+        assert_eq!(mask(&format!("bad `Negotiate {bearer}`")), "bad `<secret-hidden>`");
+    }
+
+    // SPEC-0001 AC157: what looks like a secret under a name that says nothing.
+    #[test]
+    fn high_entropy_values_look_secret() {
+        for secret in [
+            "Zq8xR2mK9vT4wL7pN3sB",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "d41d8cd98f00b204e9800998ecf8427e",
+            "ZqXrMkVtWlNsBpQyRtUvAb",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl",
+        ] {
+            assert!(looks_secret(secret), "{secret}");
+        }
+        for ordinary in [
+            "platform-engineering",
+            "2023-06-01",
+            "prompt-caching-2024-07-31",
+            "claude-3-5-sonnet-20241022",
+            "PlatformEngineeringTeam",
+            "infra",
+            "application/json; charset=utf-8",
+        ] {
+            assert!(!looks_secret(ordinary), "{ordinary}");
+        }
+    }
+
+    // SPEC-0001 AC158: a run that repeats a token is masked in time linear in
+    // its length (380 KB took 47 s when each match was extended through the
+    // whole run).
+    #[test]
+    fn a_repeated_token_is_masked_in_linear_time() {
+        let tok = "tok-perf-ac158-0123456789abcdefXYZ";
+        remember(&[("Authorization".into(), format!("Bearer {tok}"))]);
+        let text = |n: usize| format!("echo: {} end", tok.repeat(n));
+        let timed = |t: &str| {
+            let start = Instant::now();
+            let out = mask(t);
+            (out, start.elapsed())
+        };
+        // Judged by growth (best of three each, so one sample slowed by other
+        // tests running in parallel doesn't skew it): linear is about 4x,
+        // quadratic about 16x.
+        let best = |t: &str| {
+            let runs = [timed(t), timed(t), timed(t)];
+            (runs[0].0.clone(), runs.iter().map(|r| r.1).min().unwrap())
+        };
+        let n = 380_000 / tok.len();
+        let (_, small) = best(&text(n / 4));
+        let (out, took) = best(&text(n));
+        assert_eq!(out, "echo: <secret-hidden> end");
+        assert!(took < small * 8 + Duration::from_millis(300), "took {took:?} vs {small:?}");
+        assert!(took < Duration::from_secs(8), "took {took:?}");
     }
 
     // SPEC-0001 AC145: where the program may come from.
