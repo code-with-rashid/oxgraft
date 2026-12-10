@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–897 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–897 and 903–905 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -330,6 +330,10 @@ delete it here and record the decision in the iteration log.
    conformance: stdio servers get stdin EOF, then TERM, then KILL to the
    group, about 2 s worst case per session. Right grace? Follow-up graft for
    the LSP `shutdown`/`exit` handshake?
+   903–905: on Windows the stop now always ends the server's tree after the
+   grace (untested on Windows; does `taskkill /T` find children of an exited
+   server whose handle is open, or is a Job Object needed?). Is exit 141 right
+   on Windows, where there is no SIGPIPE?
    GRAFT-0216 (892–893): `run` output no longer panics on a nonblocking or
    closed stdout; a finished run whose reader went away exits 141 and is
    saved. Is 141 right (alternative 0)? Move `sessions`, `export`, `diff`,
