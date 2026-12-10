@@ -136,7 +136,9 @@ impl HeadersCommand {
         }
         let mut untrusted: Vec<PathBuf> = workspace.map(Path::to_path_buf).into_iter().collect();
         untrusted.extend(std::env::current_dir().ok());
-        let untrusted = untrusted.iter().map(|r| r.canonicalize().unwrap_or_else(|_| r.clone())).collect();
+        // Keep each root both as given and resolved.
+        let untrusted =
+            untrusted.iter().flat_map(|r| [r.clone(), r.canonicalize().unwrap_or_else(|_| r.clone())]).collect();
         Ok(Self { argv, providers, ttl, timeout: DEFAULT_TIMEOUT, untrusted, cache: Mutex::new(None) })
     }
 
@@ -189,9 +191,28 @@ impl HeadersCommand {
             Some(rest) => home.ok_or_else(|| refuse("the home directory is not set"))?.join(rest),
             None => PathBuf::from(name),
         };
+        // Compare the path as given and resolved; when the file itself does
+        // not exist (yet), resolve its nearest existing ancestor, so a
+        // symlinked prefix such as macOS `/var` -> `/private/var` can't hide
+        // that it is inside the workspace.
         let inside = |p: &Path| {
-            let real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-            self.untrusted.iter().any(|r| real.starts_with(r))
+            let mut forms = vec![p.to_path_buf()];
+            let mut base = p.to_path_buf();
+            let mut rest = PathBuf::new();
+            loop {
+                if let Ok(real) = base.canonicalize() {
+                    forms.push(real.join(&rest));
+                    break;
+                }
+                match (base.parent(), base.file_name()) {
+                    (Some(parent), Some(file)) => {
+                        rest = Path::new(file).join(&rest);
+                        base = parent.to_path_buf();
+                    }
+                    _ => break,
+                }
+            }
+            forms.iter().any(|f| self.untrusted.iter().any(|r| f.starts_with(r)))
         };
         if given.components().count() > 1 || given.is_absolute() {
             if !given.is_absolute() {
@@ -486,6 +507,17 @@ mod tests {
         let inside = ws.join("helper");
         let e = make(&inside.display().to_string()).program("anthropic").unwrap_err();
         assert!(e.message.contains("inside the workspace"), "{e}");
+        // A missing file under a symlinked prefix of the workspace is still
+        // inside it (macOS temp dirs live under `/var` -> `/private/var`).
+        #[cfg(unix)]
+        {
+            let link = std::env::temp_dir().join(format!("oxgraft-headers-link-{}", std::process::id()));
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(ws.canonicalize().unwrap(), &link).unwrap();
+            let e = make(&link.join("not-yet").join("helper").display().to_string()).program("anthropic").unwrap_err();
+            assert!(e.message.contains("inside the workspace"), "{e}");
+            let _ = std::fs::remove_file(&link);
+        }
         let e = make("oxgraft-no-such-helper-xyz").program("anthropic").unwrap_err();
         assert!(e.message.contains("not found"), "{e}");
         let _ = std::fs::remove_dir_all(&ws);
