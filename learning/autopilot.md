@@ -221,7 +221,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Independent regression review of 850–859: report review-regress11: 5 serious (2 NEW), 3 correctness, 1 minor
   - [x] (861–865) scanner: `time !` before a state builtin, `BASH_ENV`/`ENV` values that bash expands (`$(…)`, backticks), `select` missing from the bash-only list, `ENV`/`BASH_ENV` false positives (only `-i` shells read `ENV`, only bash reads `BASH_ENV`), globs that match a declared output
   - [x] (866–869) git rails: program-valued config keys (`core.editor`, `core.pager`, `sequence.editor`, `diff.external`, `core.fsmonitor`, `grep -O`) carry `-c` into a nested `git push`, clone templates (`--template`, `init.templateDir`, `GIT_TEMPLATE_DIR`), `--no-verify` read from xargs input
-  - [ ] (873, in flight) git rails: `-c include.path=FILE` / `includeIf` can pull in push configuration (found in 866–869)
+  - [x] (873) git rails: `-c include.path=FILE` / `includeIf` can pull in push configuration (found in 866–869)
+- [ ] Independent regression review of 860–873 (review-regress12)
   - [x] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
   - [x] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
@@ -620,3 +621,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 03:14: merged 860 (git rails ask before far-side programs: receive-pack/upload-pack/exec, remote.X.uploadpack); full check (check-133) passes. review-regress11 of 850–859: 5 serious (`time !` state builtins and `-c` carried through `core.editor` into a mirror push are NEW), queued 861–869; 2 fix agents started (R140–R141).
 - 2026-12-10 03:32: merged 866–869 (git rails: push config with line-given programs, program values judged as command lines, clone/init templates, xargs-fed commit/merge); full check (check-134) passes. Started 870–872 (GRAFT-0214 helper trial) and 873 (include.path).
 - 2026-12-10 03:45: merged 870–872 (GRAFT-0214 trial: opt-in `[provider] headers_command`) and 861–865 (scanner: `time !`, expanded BASH_ENV/ENV, `select`, narrower inherited BASH_ENV/ENV, globs vs outputs, linear pin taking); full check (check-136) passes.
+- 2026-12-10 03:48: merged 873 (git rails: `-c include.path`/`includeIf` from the line asks); full check (check-137) passes. Next: independent regression review of 860–873.
