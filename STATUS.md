@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 842–844 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 838–844 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -284,6 +284,15 @@ strict mode? (2) `pnpm --filter ./sub` is now allowed; intended? (3) should
 cloned `Pins` share hook-made stamps across subagents? (4) `waitid` WNOWAIT is
 untested on macOS and unavailable on OpenBSD; acceptable? (5) `xargs git diff`
 with `--output=/abs` from input writes outside the sandbox; in scope?
+Review-regress9 fixes 838–841 (git rails trial): push config via `-c`,
+`--config-env`, `GIT_CONFIG_*` and `git config` writes (`remote.*.push`,
+`remote.*.mirror`, `receivepack`, `push.default=matching`), `remote add
+--mirror`, unknown subcommands/aliases carrying force/delete/no-verify flags or
+`+`/`:` refspecs (or named like push/force/verify), alias depth limit,
+`send-pack`/`http-push`, and per-subcommand `--no-verify` abbreviations now ask.
+Questions: drop `-n`/`-d` from the unknown-alias check (log/branch aliases
+ask)? keep the name check? make `set-url --push`/`pushurl`/`pushDefault`
+rails? any `push.default` change asks?
 Review-regress9 fixes 842–844: a streamed OpenAI refusal is saved exactly as
 shown (the part that starts first streams; the other is shown at the end);
 front-matter alias names are compared as every YAML reader would read them
