@@ -17,7 +17,7 @@ of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 `profiles/default.toml`. None of it has been tried against a real model yet;
 the maintainer's real-model test is still the next step.
 
-**Autopilot ended 2026-12-10 ~07:00 UTC.** The last night's work (iterations
+**Autopilot ended 2026-12-10 07:22 UTC (hourly scheduled task disabled).** The last night's work (iterations
 774–918): fifteen independent regression reviews with their fixes (strict
 hook scanning, the GRAFT-0215 git-rails trial), GRAFT-0214 gateway-token
 helper (trial setting), GRAFT-0216 (`run` survives a closed or nonblocking
