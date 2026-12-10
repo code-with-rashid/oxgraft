@@ -76,6 +76,11 @@ pub struct HookFiles {
     /// uses, and only the one at a writable root's top is protected
     /// (SPEC-0005 AC155).
     pub git_dirs: Vec<PathBuf>,
+    /// The `PATH` directories `git` looks programs up in (`gpg`, `ssh`, a
+    /// credential helper, what its configuration names): where hooks are
+    /// strict, one the agent can write makes the hook unreadable
+    /// (SPEC-0005 AC165).
+    pub git_path: Vec<PathBuf>,
 }
 
 /// A path given to a program the scan doesn't know (SPEC-0005 AC132).
@@ -148,12 +153,14 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
             new
         });
     }
-    let mut seen = Vec::new();
-    out.git_dirs.retain(|d| {
-        let new = !seen.contains(d);
-        seen.push(d.clone());
-        new
-    });
+    for list in [&mut out.git_dirs, &mut out.git_path] {
+        let mut seen = Vec::new();
+        list.retain(|d| {
+            let new = !seen.contains(d);
+            seen.push(d.clone());
+            new
+        });
+    }
     out
 }
 
@@ -1717,8 +1724,11 @@ const SAFE_GIT_KEYS: &[&str] = &[
     "fetch.prune",
     "diff.noprefix",
     "diff.renames",
+    "diff.mnemonicprefix",
     "column.ui",
     "i18n.*",
+    "core.quotepath",
+    "core.autocrlf",
 ];
 
 /// `GIT_*` variables that change only identity, dates or output: any other
@@ -1859,16 +1869,18 @@ const GIT_SUBCOMMANDS: &[&str] = &[
     "write-tree",
 ];
 
-/// Options of `git` subcommands whose value is a command or program it
-/// runs, or a template of hooks (SPEC-0005 AC155). Two-letter ones may
-/// have their value glued on (`-u./x`), long ones after `=`. After these
+/// Long options of `git` subcommands whose value is a command or program it
+/// runs, or a template of hooks (SPEC-0005 AC155). git takes any unique
+/// prefix of a long option (`--upload=./x`), so a prefix of one counts as
+/// it (AC163); the value may follow `=` or be the next word. Short ones
+/// are read from a cluster of letters by [`GIT_SHORT`]. After these
 /// subcommands a word that can't be read is not modelled either.
 const GIT_RUNS: &[(&str, &[&str])] = &[
     ("grep", &["--open-files-in-pager"]),
-    ("ls-remote", &["--upload-pack", "-u"]),
-    ("fetch", &["--upload-pack", "-u"]),
-    ("pull", &["--upload-pack", "-u"]),
-    ("clone", &["--upload-pack", "-u", "--template"]),
+    ("ls-remote", &["--upload-pack"]),
+    ("fetch", &["--upload-pack"]),
+    ("pull", &["--upload-pack"]),
+    ("clone", &["--upload-pack", "--template"]),
     ("init", &["--template"]),
     ("push", &["--receive-pack", "--exec"]),
     ("archive", &["--exec", "--remote"]),
@@ -1878,8 +1890,23 @@ const GIT_RUNS: &[(&str, &[&str])] = &[
     ("revert", &[]),
 ];
 
+/// Short options of `git` subcommands, read in a cluster (`-qnu./x`,
+/// SPEC-0005 AC163): the letters that take a value (the rest of the word,
+/// or the next word when nothing follows), and those of them that run a
+/// program, set a key (`clone -c`) or name a merge strategy (`-s`). `grep
+/// -O` takes its value only glued on. `fetch -u` is `--update-head-ok`, a
+/// flag, and `pull` and `ls-remote` have no `-u`.
+const GIT_SHORT: &[(&str, &str, &str)] = &[
+    ("clone", "obucj", "uc"),
+    ("grep", "efABCmO", "O"),
+    ("rebase", "CsXxS", "sx"),
+    ("merge", "mFsXS", "s"),
+    ("pull", "sXSoj", "s"),
+];
+
 /// `git` subcommands that reach a remote: a URL may name a remote helper.
-const GIT_REMOTE: &[&str] = &["ls-remote", "fetch", "pull", "clone", "push", "archive"];
+/// `remote` fetches (`update`, `add -f`) and asks a remote (`show`) (AC165).
+const GIT_REMOTE: &[&str] = &["ls-remote", "fetch", "pull", "clone", "push", "archive", "remote"];
 
 /// URL schemes git handles without a remote helper from `PATH`.
 const GIT_SCHEMES: &[&str] = &["http", "https", "ftp", "ftps", "ssh", "git", "file", "git+ssh", "ssh+git"];
@@ -4341,8 +4368,9 @@ impl<'a> Scanner<'a> {
     /// (`difftool`, `bisect`, `submodule`, or `git-<name>` from `PATH`), the
     /// options of [`GIT_RUNS`], a remote helper (`x::url`, an unknown
     /// `scheme://`), a merge strategy git doesn't have, and `GIT_*`,
-    /// `EDITOR`, `VISUAL` or `PAGER` set by the hook. The directories it
-    /// runs in are kept ([`HookFiles::git_dirs`]): only the `.git` at a
+    /// `EDITOR`, `VISUAL` or `PAGER` set by the hook. The `PATH` directories it
+    /// looks programs up on are kept ([`HookFiles::git_path`], AC165), as
+    /// are the directories it runs in ([`HookFiles::git_dirs`]): only the `.git` at a
     /// writable root's top is protected. Not covered, as AC113 says: what
     /// git loads by itself from there (`.git/config`, its hooks).
     fn git(&mut self, args: &[Word], cwds: &Cwds, from_input: bool) {
@@ -4398,6 +4426,7 @@ impl<'a> Scanner<'a> {
                 i += 1;
                 continue;
             }
+            let env = t.starts_with("--config-env");
             let key = if t == "-c" || t == "--config-env" {
                 i += 1;
                 Some(args.get(i).map_or(Val::Known(String::new()), |w| self.value(w, cwds)))
@@ -4407,7 +4436,7 @@ impl<'a> Scanner<'a> {
                 t.strip_prefix("-c").filter(|v| !v.is_empty()).map(|v| Val::Known(v.to_string()))
             };
             if let Some(key) = key {
-                self.git_key(&key);
+                self.git_key(&key, env);
                 i += 1;
                 continue;
             }
@@ -4450,11 +4479,7 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             if t == "config" {
-                let read = args[i + 1..].iter().any(|w| {
-                    matches!(self.value(w, cwds), Val::Known(o)
-                        if o.starts_with("--get") || matches!(o.as_str(), "--list" | "-l" | "get" | "list"))
-                });
-                if !read {
+                if from_input || !self.git_config_reads(&args[i + 1..], cwds) {
                     self.unmodelled("`git config` sets a key that may name a command a later `git` runs");
                     return;
                 }
@@ -4465,7 +4490,7 @@ impl<'a> Scanner<'a> {
                 ));
                 return;
             }
-            if from_input && GIT_RUNS.iter().any(|(r, _)| *r == t) {
+            if from_input && (GIT_RUNS.iter().any(|(r, _)| *r == t) || GIT_REMOTE.contains(&t.as_str())) {
                 self.unmodelled(format!(
                     "`git {t}` is given words from `xargs` input, which may be options that run code"
                 ));
@@ -4479,6 +4504,16 @@ impl<'a> Scanner<'a> {
             sub = Some(t);
             i += 1;
         }
+        // Words from `xargs` input come after the command's own: with no
+        // subcommand written, they may be git's options or any subcommand
+        // (SPEC-0005 AC162).
+        if from_input && sub.is_none() {
+            self.unmodelled(
+                "`git` is given its subcommand or options from `xargs` input, which may be options that run code",
+            );
+            return;
+        }
+        self.git_path(cwds, &here);
         match here {
             Some(dirs) => self.out.git_dirs.extend(dirs),
             None => {
@@ -4488,14 +4523,19 @@ impl<'a> Scanner<'a> {
     }
 
     /// A `git -c` key: not modelled unless it only changes output (AC139).
-    fn git_key(&mut self, key: &Val) {
+    /// `env`: given by `--config-env`, so what follows `=` names a variable,
+    /// not the value.
+    fn git_key(&mut self, key: &Val, env: bool) {
         let safe = match key {
             Val::Known(k) => {
-                let k = k.split('=').next().unwrap_or("").to_ascii_lowercase();
-                SAFE_GIT_KEYS.iter().any(|s| match s.strip_suffix('*') {
-                    Some(p) => k.starts_with(p),
-                    None => k == *s,
-                })
+                let (name, value) = k.split_once('=').unwrap_or((k, ""));
+                let name = name.to_ascii_lowercase();
+                // `cat` is no pager to git: it runs none (SPEC-0005 AC166).
+                (name == "core.pager" && value == "cat" && !env)
+                    || SAFE_GIT_KEYS.iter().any(|s| match s.strip_suffix('*') {
+                        Some(p) => name.starts_with(p),
+                        None => name == *s,
+                    })
             }
             _ => false,
         };
@@ -4511,6 +4551,85 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    /// Whether `git config` given `args` only reads (SPEC-0005 AC164): an
+    /// option that reads (`--get…`, `--list`, `-l`) before the first word
+    /// that is not an option (after it, git takes an option as a value:
+    /// `git config core.fsmonitor ./x --get` sets the key), the subcommands
+    /// `get` and `list`, or a single name with no value (`git config
+    /// user.email`). A word that can't be read is not modelled.
+    fn git_config_reads(&self, args: &[Word], cwds: &Cwds) -> bool {
+        let mut words = Vec::new();
+        for w in args {
+            match self.value(w, cwds) {
+                Val::Known(t) => words.push(t),
+                _ => return false,
+            }
+        }
+        const VALUES: &[&str] = &["-f", "--file", "--blob", "--type", "--default", "--comment", "--value"];
+        const WRITES: &[&str] = &[
+            "--add",
+            "--replace-all",
+            "--unset",
+            "--unset-all",
+            "--rename-section",
+            "--remove-section",
+            "-e",
+            "--edit",
+        ];
+        let mut read = false;
+        let mut i = 0;
+        while let Some(t) = words.get(i) {
+            if t == "--" {
+                i += 1;
+                break;
+            }
+            if !t.starts_with('-') || t == "-" {
+                break;
+            }
+            if WRITES.contains(&t.as_str()) {
+                return false;
+            }
+            read |= t.starts_with("--get") || matches!(t.as_str(), "--list" | "-l");
+            i += if VALUES.contains(&t.as_str()) { 2 } else { 1 };
+        }
+        let rest = &words[i.min(words.len())..];
+        // A name has a section (`user.email`); a lone `edit` opens an editor.
+        read || matches!(rest.first().map(String::as_str), Some("get" | "list"))
+            || (rest.len() == 1 && rest[0].contains('.'))
+    }
+
+    /// Record the directories of the `PATH` git looks programs up on: those
+    /// its protected configuration names (`git-lfs`, a credential helper,
+    /// an editor), `gpg` and `ssh-keygen` for signing, `ssh`. Where hooks
+    /// are strict, one the agent can write makes the hook unreadable
+    /// (SPEC-0005 AC165). Relative entries are taken from where the shell
+    /// runs git and where git runs (`-C`).
+    fn git_path(&mut self, cwds: &Cwds, here: &Cwds) {
+        let path = match &self.path {
+            Search::Unset => return,
+            Search::Known(p) => p.clone(),
+            Search::Unknown => {
+                self.unmodelled("`git` looks programs up on a `PATH` that can't be read");
+                return;
+            }
+        };
+        for entry in search_entries(&path) {
+            match place(entry, cfg!(windows)) {
+                Place::Absolute(d) => self.out.git_path.push(d),
+                Place::Relative => {
+                    for c in cwds.iter().chain(here).flatten() {
+                        self.out.git_path.push(c.join(entry));
+                    }
+                }
+                Place::Unknown(why) => {
+                    self.unmodelled(format!(
+                        "`git` looks programs up in the `PATH` entry `{entry}`, which can't be located: {why}"
+                    ));
+                }
+            }
+        }
+    }
+
     /// Why the word `t` after `git SUB` makes git run a command it names,
     /// if it does (AC139, AC155); `next` is the word after it. `options`:
     /// no `--` came before it.
@@ -4519,59 +4638,68 @@ impl<'a> Scanner<'a> {
             return None;
         }
         let runs = Some(format!("`git {sub} {t}` runs a command it is given"));
-        if let Some((_, opts)) = GIT_RUNS.iter().find(|(s, _)| *s == sub) {
-            for o in opts.iter() {
-                let glued = o.len() == 2 && t.starts_with(o);
-                let long = o.len() > 2 && (t == *o || t.starts_with(&format!("{o}=")));
-                if glued || long {
-                    return runs;
-                }
-            }
-        }
         let next_val = |s: &Self| next.map_or(Val::Known(String::new()), |w| s.value(w, cwds));
-        match sub {
-            "grep" if t.starts_with('-') && !t.starts_with("--") => {
-                // `-O[pager]` may come after other letters; `efABCm` take the rest as their value.
-                for c in t[1..].chars() {
-                    if c == 'O' {
-                        return runs;
-                    }
-                    if "efABCm".contains(c) {
-                        break;
+        // A long option, or a unique prefix of one (`--upload=./x`), as
+        // git's option parser takes it (SPEC-0005 AC163).
+        let (name, value) = match t.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (t, None),
+        };
+        let abbrev = |o: &str| name.len() > 2 && name.starts_with("--") && o.starts_with(name);
+        if let Some((_, opts)) = GIT_RUNS.iter().find(|(s, _)| *s == sub)
+            && opts.iter().any(|o| abbrev(o))
+        {
+            return runs;
+        }
+        if sub == "clone" && abbrev("--config") {
+            let key = match value {
+                Some(k) => Val::Known(k.to_string()),
+                None => next_val(self),
+            };
+            self.git_key(&key, false);
+        }
+        // A cluster of short options: the first letter that takes a value
+        // takes the rest of the word, or the next word.
+        let mut strategy: Option<String> = None;
+        if let Some((_, values, risky)) = GIT_SHORT.iter().find(|(s, _, _)| *s == sub)
+            && t.starts_with('-')
+            && !t.starts_with("--")
+        {
+            for (at, c) in t.char_indices().skip(1) {
+                if !values.contains(c) {
+                    continue;
+                }
+                if risky.contains(c) {
+                    let rest = &t[at + c.len_utf8()..];
+                    let value = if rest.is_empty() && c != 'O' { next_val(self) } else { Val::Known(rest.to_string()) };
+                    match c {
+                        'c' => self.git_key(&value, false),
+                        's' => {
+                            strategy = Some(match value {
+                                Val::Known(v) => v,
+                                _ => String::new(),
+                            })
+                        }
+                        _ => return runs,
                     }
                 }
+                break;
             }
-            "rebase" if t.starts_with('-') && !t.starts_with("--") && t.contains('x') => return runs,
-            "clone" if t == "--config" || t.starts_with("--config=") => {
-                let key = match t.strip_prefix("--config=") {
-                    Some(k) => Val::Known(k.to_string()),
-                    None => next_val(self),
-                };
-                self.git_key(&key);
-            }
-            "clone" if t.starts_with("-c") => {
-                let key = match &t[2..] {
-                    "" => next_val(self),
-                    k => Val::Known(k.to_string()),
-                };
-                self.git_key(&key);
-            }
-            _ => {}
         }
-        // `-s` is the strategy for these three; `--signoff` elsewhere.
-        let short = matches!(sub, "merge" | "pull" | "rebase").then(|| t.strip_prefix("-s")).flatten();
-        let long = matches!(sub, "merge" | "pull" | "rebase" | "cherry-pick" | "revert")
-            .then(|| if t == "--strategy" { Some("") } else { t.strip_prefix("--strategy=") })
-            .flatten();
-        if let Some(s) = short.or(long) {
-            let s = match (s, next_val(self)) {
-                ("", Val::Known(v)) => v,
-                ("", _) => String::new(),
-                (s, _) => s.to_string(),
-            };
-            if !GIT_STRATEGIES.contains(&s.as_str()) {
-                return Some(format!("`git {sub}` with the merge strategy `{s}` runs `git-merge-{s}` from `PATH`"));
-            }
+        // `--strategy` for these five (`-s` is read above for three).
+        if matches!(sub, "merge" | "pull" | "rebase" | "cherry-pick" | "revert") && name == "--strategy" {
+            strategy = Some(match value {
+                Some(v) => v.to_string(),
+                None => match next_val(self) {
+                    Val::Known(v) => v,
+                    _ => String::new(),
+                },
+            });
+        }
+        if let Some(s) = strategy
+            && !GIT_STRATEGIES.contains(&s.as_str())
+        {
+            return Some(format!("`git {sub}` with the merge strategy `{s}` runs `git-merge-{s}` from `PATH`"));
         }
         if GIT_REMOTE.contains(&sub) && !t.starts_with('-') {
             let helper = t.contains("::")
@@ -6117,8 +6245,6 @@ mod tests {
             "git grep --open-files-in-pager=./x foo",
             "git grep --open-files-in-pager foo",
             "git ls-remote --upload-pack=./x .",
-            "git ls-remote -u ./x .",
-            "git fetch -u./x origin",
             "git pull --upload-pack ./x origin",
             "git clone --upload-pack ./x a b",
             "git clone --template=./t a b",
@@ -6219,5 +6345,111 @@ mod tests {
         assert!(files("unset -f PATH; faketool").is_empty());
         // The `PATH` the hook starts without is the shell's default.
         assert!(files("faketool").is_empty());
+    }
+
+    // SPEC-0005 AC162-AC166 (review, iterations 810-814): git forms a
+    // review ran a planted program through, and harmless ones it refused.
+    #[test]
+    fn git_input_abbreviations_config_reads_and_path() {
+        let refused = [
+            // AC162: words from `xargs` input before any subcommand.
+            "xargs git < ./args.txt",
+            "cat args.txt | xargs git",
+            "xargs -a args.txt git",
+            "xargs git -p",
+            "xargs git -c color.ui=never",
+            "xargs git config",
+            "xargs git config --get",
+            "xargs git remote",
+            // AC163: unique prefixes and clusters of short options.
+            "git grep --open=./p x",
+            "git grep --open-files-in-p=./p x",
+            "git grep --o=./p x",
+            "git ls-remote --upload=./p .",
+            "git fetch --upload-pa=./p .",
+            "git push --receive=./p . HEAD:x",
+            "git push --ex ./p .",
+            "git clone -q --upload=./p . d",
+            "git clone -q --templ=./t . d",
+            "git rebase --ex=./p",
+            "git rebase --exe=./p",
+            "git archive --rem=. HEAD",
+            "git clone --conf=core.hooksPath=../h . d",
+            "git clone --co core.hooksPath=../h . d",
+            "git clone -qnu./p . d",
+            "git clone -qnu ./p . d",
+            "git clone -nc core.hooksPath=x . d",
+            "git clone -qccore.fsmonitor=./x . d",
+            "git rebase -ix ./p main",
+            "git merge -qs mine topic",
+            "git pull -qsmine",
+            "git grep -iO./p x",
+            // AC164: options after the first name are values.
+            "git config core.fsmonitor ./fsm.sh --get",
+            "git config core.fsmonitor ./fsm.sh -l",
+            "git config --global core.fsmonitor ./fsm.sh",
+            "git config set core.fsmonitor ./fsm.sh",
+            "git config --add core.fsmonitor ./fsm.sh",
+            "git config --unset core.fsmonitor",
+            "git config edit",
+            "git config -e",
+            "git config \"$x\"",
+            // AC166: a pager other than `cat`, or one from a variable.
+            "git -c core.pager=less log",
+            "git -c core.pager=./p log",
+            "git --config-env=core.pager=cat log",
+        ];
+        for command in refused {
+            assert!(!strict(command).is_empty(), "{command}");
+        }
+        let run = [
+            // AC162: a subcommand written before the input's words.
+            "git ls-files -z | xargs -0 git add --",
+            "xargs git add < list",
+            // AC163: what is no option that runs code.
+            "git fetch -u origin",
+            "git fetch -qu origin",
+            "git ls-remote --heads origin",
+            "git merge --strategy-option=theirs topic",
+            "git merge -X theirs topic",
+            "git rebase -Xours main",
+            "git clone -q --config=user.name=x a b",
+            "git clone -qb main a b",
+            "git grep -e x --or -e y",
+            "git push --repo=origin",
+            "git cherry-pick -x abc",
+            // AC164: reads.
+            "git config user.email",
+            "git config core.hooksPath",
+            "git config --global user.email",
+            "git config --get core.hooksPath",
+            "git config -f .gitmodules --get-regexp path",
+            "git config --list",
+            "git config get user.name",
+            "git config list --show-origin",
+            // AC166
+            "git -c core.quotepath=off diff --name-only",
+            "git -c core.autocrlf=false add -A",
+            "git -c diff.mnemonicprefix=true diff",
+            "git -c core.pager=cat log",
+        ];
+        for command in run {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+        // AC165: the `PATH` git looks programs up on is kept; a relative
+        // entry from where it runs.
+        let dirs = |command: &str, path: &str| plain(&scan_in(command, Some(path)).git_path);
+        assert_eq!(dirs("git status", "/usr/bin:/bin"), ["/usr/bin", "/bin"]);
+        assert_eq!(
+            dirs("PATH=./bin:$PATH git -c commit.gpgsign=true commit -m x", "/usr/bin"),
+            ["/s/./bin", "/usr/bin"]
+        );
+        assert_eq!(dirs("git -C sub status", "bin"), ["/s/bin", "/s/sub/bin"]);
+        assert_eq!(dirs("git status", ""), ["/s/"]);
+        assert!(scan_in("git status", None).git_path.is_empty(), "the shell's default");
+        assert!(!strict("PATH=\"$(cat p)\" git status").is_empty());
+        // `remote` reaches a remote: `ssh` is looked up, a helper refused.
+        assert!(shown(&scan_in("git remote update", Some("/nope")).files).contains(&"/nope/ssh".to_string()));
+        assert!(!strict("git remote add x ext::sh").is_empty());
     }
 }

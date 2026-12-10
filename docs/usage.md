@@ -459,7 +459,8 @@ the hook, even when it looks harmless. Oxgraft models these constructs:
   treated as the program.
 - `git` with read-only `-c` keys and its common built-in subcommands
   (`diff`, `status`, `add`, `commit`, `stash`, `rev-parse`, `log`, `fetch`,
-  `push` …), run at the top of the workspace.
+  `push` …), run at the top of the workspace, and `git config` reading a
+  key (`git config user.email`, `git config --get core.hooksPath`).
 - Arithmetic on numbers and numeric variables.
 
 These constructs are refused:
@@ -489,7 +490,21 @@ These constructs are refused:
   `--git-dir`, `--work-tree`, `--bare`, `GIT_*` variables (other than
   author, committer and the like), `EDITOR`, `VISUAL` or `PAGER` set by the
   hook, and `git` run below the top of the workspace (`git -C sub`, `cd sub
-  && git …`), where a `.git` the agent makes would be used.
+  && git …`), where a `.git` the agent makes would be used. git takes any
+  unique prefix of a long option (`--upload=./x`, `--conf=…`) and short
+  options in a cluster (`clone -qnu./x`), so these count too. `git config`
+  that sets a key is refused (an option after the key is its value:
+  `git config core.fsmonitor ./x --get` sets it). Only the `-c` keys that
+  change output or identity are allowed (`color.*`, `user.*`,
+  `core.quotepath`, `core.autocrlf`, `core.pager=cat`, …).
+- `git` given its subcommand or options from `xargs` input (`xargs git <
+  ./args`), and `git fetch`, `push`, `remote`, `config` and the other
+  subcommands that take options that run a program, given any words from
+  it. `ls-files -z | xargs -0 git add --` is fine.
+- `git` with a `PATH` holding a directory the agent can write
+  (`PATH=./bin:$PATH git commit`): git runs `gpg`, `ssh`, credential
+  helpers, editors and what its configuration names (`git-lfs`) from
+  `PATH`.
 - `..` that climbs out of a writable directory (`sh sub/../../x.sh`).
 - A program or script that comes out empty (`sh "$NOPE"`).
 - Quoting that `sh` and bash read differently: `$'…'`, `$"…"`, and a `'`
@@ -500,6 +515,14 @@ These constructs are refused:
 - `jobs -x`, `complete`, and a builtin named by a quoted or expanded word
   (`"eval"`, `\cd`).
 - Expansions nested more than 32 deep.
+
+git itself still runs what the repository's protected configuration and
+hooks name, and that configuration can name files the agent can edit:
+husky v9's `core.hooksPath=.husky/_` runs the agent-editable
+`.husky/pre-commit`, and a `filter.x.clean=./tools/clean.sh` runs that
+script on `git add`. Oxgraft does not pin those files or refuse such hooks,
+so in strict mode a `git` hook in a repository configured like this runs
+workspace code the agent may have changed.
 
 A bare word given to a program Oxgraft doesn't know (`mytool hook`) that
 names a workspace file is refused; one that names nothing yet, or a

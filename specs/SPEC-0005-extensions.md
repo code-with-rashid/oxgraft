@@ -927,14 +927,21 @@ scripts) without letting a cloned repository run code unasked.
   scan doesn't know it is not modelled; a data program may take it
   (`xargs -I{} npx prettier --write {}`). A replace string that can't be
   read is unreadable.
-- **AC155** (review, iteration 796; amends AC139) `git` is modelled only as
-  listed here; anything else is not modelled:
+- **AC155** (review, iteration 796; amends AC139; amended by AC162-AC166)
+  `git` is modelled only as listed here; anything else is not modelled:
   - its own options `-c`/`--config-env` with AC139's keys, `-C <dir>`,
     `--namespace`, `--attr-source` and flags that run nothing (`-p`,
     `--no-pager`, `--literal-pathspecs`, …); `--exec-path`, `--git-dir`,
     `--work-tree`, `--bare` and any other option are not modelled;
   - a list of common built-in subcommands (`add`, `diff`, `status`,
-    `commit`, `stash`, `rev-parse`, `log`, `grep`, `fetch`, `push`, …);
+    `commit`, `stash`, `rev-parse`, `log`, `grep`, `fetch`, `push`, …)
+    that run nothing but what the hook gives them, what the repository's
+    protected configuration and hooks name, and programs looked up on
+    `PATH` (AC165). That configuration may itself name files the agent
+    can write (husky v9's `core.hooksPath=.husky/_` stubs run the
+    workspace's `.husky/pre-commit`; `filter.x.clean=./tools/clean.sh`
+    runs on `git add`): those files are not pinned and such hooks are not
+    refused, so this is a known gap, not a guarantee (AC166);
     any other (`git lfs` and other `git-<name>` programs from `PATH`,
     `difftool`, `submodule`, `bisect`, `receive-pack`) is not modelled;
   - in them, options that run a program are not modelled: `grep -O` (also
@@ -1010,6 +1017,60 @@ scripts) without letting a cloned repository run code unasked.
   such tool gets a warning naming it and the parameter (at most 80
   characters, escaped); `oxgraft doctor` reports it as a failure. The
   server's other tools are added as before.
+- **AC162** (review, iteration 810; amends AC154 and AC155) Words
+  `xargs` reads from its input come after `git`'s own words. Unless a
+  modelled subcommand is written before them, they may be git's options
+  or its subcommand (`xargs git < ./args` with `-c core.fsmonitor=./x
+  status` in `./args`, `cat args | xargs git`, `xargs -a args git`, `xargs
+  git -p`), so that is not modelled. Nor are input words after `config`,
+  `remote` or a subcommand AC155 lists options that run a program for.
+  Input words after another subcommand are allowed (`git ls-files -z |
+  xargs -0 git add --`).
+- **AC163** (review, iteration 811; amends AC155) git takes any unique
+  prefix of a long option and short options in a cluster:
+  - after a subcommand, a long option that is a prefix of one AC155 lists
+    counts as that option (`grep --open=./x`, `ls-remote --upload=./x`,
+    `fetch --upload-pa=./x`, `push --receive=./x`, `clone --templ=./t`,
+    `rebase --ex=./x`). An ambiguous prefix, which git refuses, is not
+    modelled either. `clone --conf`/`--co` is read as `--config`, with
+    AC139's keys;
+  - short options are read as a cluster up to the first letter that
+    takes a value: `clone -u` (`-qnu./x`) runs a program and `clone -c`
+    (`-nc KEY`) sets a key; `rebase -x` runs a program; `-s` names a merge
+    strategy for `merge`, `pull` and `rebase`; `grep -O` opens a pager;
+  - `fetch -u` is `--update-head-ok`, a flag, and `ls-remote` and `pull`
+    have no `-u`: these are no longer refused.
+- **AC164** (review, iteration 812; amends AC155) `git config` is read as
+  git parses it: its options come before the first word that is not an
+  option, and an option after that word is a value or a value pattern
+  (`git config core.fsmonitor ./x --get` sets the key). It is modelled
+  only when it reads: an option that reads (`--get…`, `--list`, `-l`)
+  before that word, the subcommands `get` and `list`, or a single key
+  with a section and no value (`git config user.email`, `git config
+  --global core.hooksPath`). An option that writes (`--add`, `--unset`,
+  `--edit`, …), `edit`, `set`, a word that can't be read, or words from
+  `xargs` input are not modelled.
+- **AC165** (review, iteration 813; amends AC155) git runs programs it
+  looks up on `PATH` that the hook doesn't name: `gpg` or `ssh-keygen` to
+  sign, `ssh`, credential helpers, editors and the programs its protected
+  configuration names (`git-lfs` for a filter). Where hooks are strict, a
+  `git` whose `PATH` holds a directory the agent can write (`PATH=./bin:$PATH
+  git commit`, an empty or relative entry inside a root) makes the hook
+  unreadable; a relative entry is read from where the command runs and
+  where git runs (`-C`). A `PATH` that can't be read is not modelled.
+  `remote` reaches a remote (`update`, `show`, `add -f`): `ssh` is looked
+  up on `PATH` for it and a remote helper URL is not modelled, as for
+  `fetch`.
+- **AC166** (review, iteration 814; amends AC139 and AC155) The `-c` keys
+  `core.quotepath`, `core.autocrlf` and `diff.mnemonicprefix` change only
+  output or line endings and are modelled; so is `core.pager=cat`, which
+  git takes as no pager (any other pager, or one from `--config-env`, is
+  still not modelled). AC155's protected configuration may name files the
+  agent can write: husky v9 sets `core.hooksPath=.husky/_`, whose stubs
+  run the workspace's `.husky/pre-commit`, and a `filter.<name>.clean`
+  such as `./tools/clean.sh` runs on `git add`. Strict mode does not pin
+  those files or refuse such hooks; a `git` hook in a repository
+  configured like this runs workspace code the agent may have changed.
 - **AC174** (review fix, iteration 823; amends AC160) On Unix the exit
   watcher sees a stdio MCP server's exit without reaping it (`waitid`
   with `WNOWAIT`), stops what is left in its process group, and only

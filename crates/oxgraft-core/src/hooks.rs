@@ -486,6 +486,16 @@ impl Pins {
                         ));
                     }
                 }
+                // git looks programs up on `PATH` that no scan sees: what
+                // its configuration names (`git-lfs`, a credential helper,
+                // an editor), `gpg`, `ssh` (AC165).
+                if let Some(dir) = found.git_path.iter().find(|d| roots.reach(&d.join("gpg"))) {
+                    found.unreadable.push(format!(
+                        "`git` looks programs up on a `PATH` holding {}, which the agent can write: a program it \
+                         puts there (`gpg`, `ssh`, a credential helper, one git's configuration names) would run",
+                        dir.display()
+                    ));
+                }
             }
             if found.unreadable.is_empty() {
                 continue;
@@ -2050,6 +2060,15 @@ mod tests {
             "go test ./...",
             "go test ./sub",
             "shellcheck scripts/*.sh",
+            // SPEC-0005 AC163-AC166 (iterations 811-814).
+            "git config user.email",
+            "git config core.hooksPath",
+            "git -c core.quotepath=off diff --name-only",
+            "git -c core.autocrlf=false add -A",
+            "git -c diff.mnemonicprefix=true diff",
+            "git -c core.pager=cat log -1",
+            "git fetch -u origin",
+            "git ls-files -z | xargs -0 git add --",
         ];
         let pins = take(&common, true);
         assert!(pins.refused.is_empty(), "{:?}", pins.refused);
@@ -2137,6 +2156,13 @@ mod tests {
             "GIT_DIR=sub/.git git log",
             "git grep -O./faketool x",
             "git lfs push",
+            // AC162-AC165 (iterations 810-813)
+            "xargs git < ./list",
+            "git clone -qnu./faketool . d",
+            "git grep --open=./faketool x",
+            "git config core.fsmonitor ./faketool --get; git status",
+            "PATH=./sub:$PATH git -c commit.gpgsign=true commit -m x",
+            "PATH=sub:$PATH; git status",
             // AC156
             "run-parts ./sub",
             "run-parts sub",
@@ -2151,6 +2177,12 @@ mod tests {
         ];
         for command in refused {
             assert!(take(&[command]).refused.iter().any(|(c, _)| c == command), "{command}");
+        }
+        for command in ["PATH=./sub:$PATH git -c commit.gpgsign=true commit -m x", "PATH=sub:$PATH; git status"] {
+            let pins = take(&[command]);
+            assert!(
+                !pins.refused.is_empty() && pins.refused.iter().all(|(_, why)| why.contains("on a `PATH` holding"))
+            );
         }
         let hook_of = |c: &str| Hook { command: c.to_string(), ..hook("") };
         // AC157: a bare word that names nothing yet, or a directory, is
