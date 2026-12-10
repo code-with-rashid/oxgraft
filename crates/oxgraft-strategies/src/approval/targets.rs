@@ -215,7 +215,7 @@ pub(super) fn target_risk_with(command: &str, roots: &[String], git: Option<GitR
     // Where a loop or a function may run a delete written earlier on the
     // line again later, it may follow any command (review fix 470).
     let deletes = reorders(command, !vars.functions.is_empty()) && line_deletes(command);
-    let saved = std::cell::RefCell::new(Vec::new());
+    let saved = std::cell::RefCell::default();
     let git_aliases = git.map(|_| &saved);
     walk(command, &mut Cx { roots, budget: Some(&budget), deletes, git, git_aliases, ..Cx::default() }, &mut vars, 0)
 }
@@ -1529,13 +1529,23 @@ fn env_git_config(part: &str) -> bool {
 /// when it runs. As an assignment, an `export` or an `env` word
 /// (GRAFT-0215). `GIT_CONFIG_PARAMETERS` and config files are already
 /// [`env_git_config`].
+///
+/// git reads `GIT_CONFIG_KEY_0` to `GIT_CONFIG_KEY_<COUNT-1>`, naming each
+/// with `%d`, so only a plain decimal index without a leading zero is ever
+/// read: `GIT_CONFIG_KEY_00`, `_01` or `_+1` is not (measured with git
+/// 2.43; review fix, iteration 859). `GIT_CONFIG_COUNT` is not used to
+/// narrow it further: a later `export` or a program the command starts may
+/// set another count (fail closed).
 fn env_push_config(part: &str) -> bool {
     if !part.contains("GIT_CONFIG_KEY_") {
         return false;
     }
+    let read_by_git =
+        |n: &str| n == "0" || (!n.starts_with('0') && !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
     let words = text_words(part);
     let pairs: Vec<(&str, &str)> = words.iter().filter_map(|w| w.split_once('=')).collect();
-    pairs.iter().filter_map(|(name, key)| Some((name.strip_prefix("GIT_CONFIG_KEY_")?, *key))).any(|(n, key)| {
+    let keys = pairs.iter().filter_map(|(name, key)| Some((name.strip_prefix("GIT_CONFIG_KEY_")?, *key)));
+    keys.filter(|(n, _)| read_by_git(n)).any(|(n, key)| {
         let value = pairs
             .iter()
             .filter(|(name, _)| name.strip_prefix("GIT_CONFIG_VALUE_") == Some(n))

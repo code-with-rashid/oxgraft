@@ -83,7 +83,7 @@ solo projects push to `main` routinely.
 
 ## Implementation
 
-Iterations 804–806 and 838–841. A new approval strategy, `git_history_rails`
+Iterations 804–806, 838–841 and 856–859. A new approval strategy, `git_history_rails`
 (`crates/oxgraft-strategies/src/approval/history.rs`), behind the trial
 profile `git-rails` (`default.toml` is unchanged). It wraps `ordered_rules`
 like `inert_reads` does; its rail class is judged per simple command by the
@@ -158,6 +158,45 @@ Review fixes, iterations 838–841 (SPEC-0006 AC406–AC409):
   from git 2.43's shortest abbreviation per subcommand (`am --no-v`;
   `--no-veri` elsewhere, measured in a local repository).
 
+Review fixes, iterations 856–859 (SPEC-0006 AC412–AC415), each checked
+with git 2.43 against local bare repositories:
+
+- an unknown subcommand also asks with `--all`, `--branches`, `--prune`,
+  `--stdin` (from `--al`, `--b`, `--pru`, `--std`, push's and
+  send-pack's shortest unambiguous forms) and `-D`, so `git config
+  alias.pf push` in one call and `git pf --all --prune origin` in a later
+  one asks at the second. Decision: saving `alias.X push` (or
+  `send-pack`, `http-push`, `!git push …`) does not ask by itself; every
+  risky use of such an alias carries an option or refspec this rule
+  reads, while asking at the save would question the common `p = push`.
+  A saved alias whose own value is risky (`push --all`) is asked when
+  saved, as before. Saved aliases are kept by name and looked up in place
+  (6400 saves on one line took 4.3 s; now linear, tested by growth);
+- `git clone --mirror` (`--m` …, through aliases too) and `git clone -c`
+  of push configuration (or `core.hooksPath`) ask;
+- behind `xargs`/`parallel`, the subcommand, a `-c` setting, or a `git
+  config` key, value or option read from the input asks;
+- fewer false positives: `-c`/`--config-env` push configuration asks only
+  where the subcommand may push (`push`, `send-pack`, `http-push`,
+  `subtree`, `lfs`, `rebase`, `bisect`, `submodule`, `filter-branch`,
+  `for-each-repo`, `difftool`, `mergetool`, `hook`, aliases, unknown
+  commands, after an unknown global option), not on `git -c
+  remote.origin.mirror=true fetch`; `GIT_CONFIG_KEY_n` counts only for
+  an index git reads (`%d`, no leading zero: `_00` never is;
+  `GIT_CONFIG_COUNT` is not used to narrow further, since a later export
+  or child may change it); `git lg -n5` (a digit other than 3 after `-n`,
+  which commit, am and push refuse) no longer asks.
+
+False positives kept for the trial (an unknown subcommand can't be told
+from an alias of push, commit or am without the saved alias, so narrowing
+these would open bypasses such as `git p -d x` with `p = push origin`):
+`git lg -n 5`, `git lg --all`, `git lg --branches`, `git f --prune`
+(fetch alias), `git br -d x`, `git br -D x`, `git cl -f`, `git s :path`,
+`git cl --mirror`. Also kept: `GIT_CONFIG_KEY_0=remote.origin.mirror git
+fetch` asks (the environment form is not scoped to the subcommand: an
+exported value reaches every later git), and a hook the repository runs
+under `git -c remote.origin.mirror=true commit` that pushes is not seen.
+
 Known gaps: a saved alias whose name and arguments look harmless (`git
 pa` where `pa` is `push --all`) is only caught when saved on the line; a
 refspec only known when it runs outside `xargs` (`git push origin "$R"`
@@ -168,7 +207,7 @@ The `--yes` and terminal approvers (CLI) judge these rails too when the
 profile's approval strategy is `git_history_rails`, so `--yes` declines them
 and the prompt does not offer "always".
 
-Tests: `approval::history::tests` (SPEC-0006 AC396–AC402 and AC406–AC409:
+Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC415:
 one list per rail kind, the "not rails" list, the protected-push knob in
 both states, policy decisions against allow and deny rules), the CLI's
 `unattended_approvals_refuse_git_history_rails`, `git_rails_follow_the_profile`,

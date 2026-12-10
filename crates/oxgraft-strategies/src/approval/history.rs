@@ -35,11 +35,16 @@
 //!   (`rewriting_push_key`: `remote.*.push`, `remote.*.mirror`,
 //!   `remote.*.receivepack`, `push.default=matching`) given with `-c`,
 //!   `--config-env`, `GIT_CONFIG_KEY_n` or saved with `git config`, and
-//!   `git remote add --mirror[=push]`.
+//!   `git remote add --mirror[=push]`, `git clone --mirror` and `git clone
+//!   -c` of such a key. A `-c` setting counts only where the subcommand
+//!   may push (`MAY_PUSH`, an alias, a command this policy can't read).
 //! - `git send-pack` and `git http-push` read like a push.
 //! - a git command this policy can't read (an alias saved before the
-//!   session, an add-on) with a force, delete or hook-skip option or
-//!   refspec, or a name that mentions a push (see `unknown_risk`).
+//!   session, an add-on) with a force, delete, `--all`, `--prune` or
+//!   hook-skip option or refspec, or a name that mentions a push (see
+//!   `unknown_risk`).
+//! - behind `xargs`/`parallel`, the subcommand, a `-c` setting or a `git
+//!   config` key or value read from the input.
 //! - with `git_rails_protected_push` on (default off): any push that names
 //!   `main`, `master` or `release/*` as a target.
 //!
@@ -87,17 +92,19 @@ const MAX_ALIASES: usize = 8;
 const MAX_GUESSES: usize = 64;
 
 /// Non-`!` aliases saved with `git config alias.NAME VALUE` earlier on the
-/// line, as the walk in [`super::targets`] meets them: later git commands
-/// on the line resolve them like `-c alias.NAME=VALUE`.
-pub(super) type SavedAliases<'a> = Option<&'a std::cell::RefCell<Vec<(String, String)>>>;
+/// line, as the walk in [`super::targets`] meets them, by lowercased name
+/// (git matches alias names case-insensitively; a later save replaces an
+/// earlier one): later git commands on the line resolve them like `-c
+/// alias.NAME=VALUE`. Looked up in place, never copied, so a line of many
+/// saves is judged in linear time (review fix, iteration 856).
+pub(super) type SavedAliases<'a> = Option<&'a std::cell::RefCell<std::collections::HashMap<String, String>>>;
 
 /// Why `git` run with `rest` (the words after the command word) is a rail of
 /// this class, or `None`. `fed`: behind `xargs` or `parallel`, so a word only
 /// known when it runs may be anything the input holds. `saved`: aliases
 /// saved earlier on the line (and where this command saves one).
 pub(super) fn git_risk(rest: &[Word], rails: GitRails, fed: bool, saved: SavedAliases<'_>) -> Option<&'static str> {
-    let defs = saved.map(|s| s.borrow().clone()).unwrap_or_default();
-    git_risk_at(rest, &defs, Walk { rails, fed, saved, guess: false }, 0)
+    git_risk_at(rest, &[], Walk { rails, fed, saved, guess: false, push_config: false }, 0)
 }
 
 /// What every step of one [`git_risk`] judgement shares.
@@ -110,6 +117,43 @@ struct Walk<'a> {
     /// option (most such words are its value), so a name this policy can't
     /// read is no rail by itself.
     guess: bool,
+    /// A `-c` or `--config-env` setting of the command is a
+    /// [`rewriting_push_key`]: a rail where the subcommand may push
+    /// ([`MAY_PUSH`], an alias or a command this policy can't read), not on
+    /// `git -c remote.origin.mirror=true fetch` (review fix, iteration 859).
+    push_config: bool,
+}
+
+/// git's own commands that push, or run a command or program that may push
+/// with the configuration `-c` gives them (git passes it on to every git it
+/// starts): `rebase --exec`, `bisect run`, `submodule foreach`, `subtree
+/// push`, `lfs push`, `filter-branch`, `for-each-repo`, the tools of
+/// `difftool`/`mergetool`, `hook run`.
+const MAY_PUSH: &[&str] = &[
+    "push",
+    "send-pack",
+    "http-push",
+    "subtree",
+    "lfs",
+    "submodule",
+    "rebase",
+    "bisect",
+    "filter-branch",
+    "for-each-repo",
+    "difftool",
+    "mergetool",
+    "hook",
+];
+
+/// The value of the alias `name` defined so far: on the command line (`-c
+/// alias.NAME=VALUE`, the last one winning, before any saved one, as git's
+/// command-line scope does) or saved earlier on the line.
+fn alias_value(name: &str, defs: &[(String, String)], saved: SavedAliases<'_>) -> Option<String> {
+    defs.iter()
+        .rev()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
+        .or_else(|| saved?.borrow().get(&name.to_ascii_lowercase()).cloned())
 }
 
 /// Whether setting the config `key` (lowercase) to `value` (`None`: not
@@ -139,7 +183,8 @@ pub(super) fn rewriting_push_key(key: &str, value: Option<&str>) -> bool {
 
 /// [`git_risk`] with the non-`!` aliases `defs` defined so far, `depth` aliases deep.
 fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: usize) -> Option<&'static str> {
-    let mut defs = defs.to_vec();
+    let mut defs = std::borrow::Cow::Borrowed(defs);
+    let mut walk = walk;
     let mut i = 0;
     while let Some((w, _)) = rest.get(i) {
         if !w.starts_with('-') || w == "-" {
@@ -162,6 +207,12 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             _ => None,
         };
         if let Some((setting, option)) = setting {
+            // `echo remote.origin.mirror=true push | xargs git -c`: a setting
+            // read from the input may be anything (review fix, iteration 858).
+            let value_at = if attached.is_some() || attached_c.is_some() { i } else { i + 1 };
+            if walk.fed && rest.get(value_at).is_some_and(|(_, p)| p.contains(ANY)) {
+                return Some(UNINSPECTABLE_GIT);
+            }
             let setting = setting.unwrap_or("");
             let (key, value) = setting.split_once('=').map_or((setting, None), |(k, v)| (k, Some(v)));
             let key = key.to_ascii_lowercase();
@@ -170,14 +221,13 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             }
             // `git -c remote.origin.push=+HEAD:main push`, `--config-env
             // remote.origin.mirror=M` (the value is only known when it runs).
-            if rewriting_push_key(&key, if option == "-c" { value } else { None }) {
-                return Some(REWRITES);
-            }
+            // Judged where the subcommand may push (`push_config`).
+            walk.push_config |= rewriting_push_key(&key, if option == "-c" { value } else { None });
             if let Some(alias) = key.strip_prefix("alias.")
                 && option == "-c"
                 && let Some(value) = value.filter(|v| !v.starts_with('!'))
             {
-                defs.push((alias.to_string(), value.to_string()));
+                defs.to_mut().push((alias.to_string(), value.to_string()));
             }
             i += if attached.is_some() || attached_c.is_some() { 1 } else { 2 };
             continue;
@@ -189,7 +239,17 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             i += 1;
         } else {
             // An option not known: it may take a value, so any later word may
-            // be the subcommand (fail closed).
+            // be the subcommand (fail closed), and any later word that reads
+            // like push configuration may be a setting of it
+            // (`git --weird -c remote.origin.mirror=true push`).
+            let later_setting = rest[i + 1..].iter().any(|(w, _)| {
+                let s = w.strip_prefix("--config-env=").or_else(|| w.strip_prefix("-c")).unwrap_or(w);
+                let (key, value) = s.split_once('=').map_or((s, None), |(k, v)| (k, Some(v)));
+                rewriting_push_key(key, value)
+            });
+            if walk.push_config || later_setting {
+                return Some(REWRITES);
+            }
             let end = rest.len().min(i + 1 + MAX_GUESSES);
             return (i + 1..end).find_map(|k| subcommand_risk(&rest[k..], &defs, Walk { guess: true, ..walk }, depth));
         }
@@ -380,9 +440,14 @@ const GIT_COMMANDS: &[&str] = &[
 
 /// Why the git subcommand `words[0]` with its arguments is a rail.
 fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: usize) -> Option<&'static str> {
-    let ((sub, _), args) = words.split_first()?;
+    let ((sub, pattern), args) = words.split_first()?;
+    // `echo push --force origin main | xargs git`: the subcommand is read
+    // from the input (review fix, iteration 858).
+    if walk.fed && pattern.contains(ANY) {
+        return Some(UNINSPECTABLE_GIT);
+    }
     // An alias defined on the line (git matches alias names case-insensitively).
-    if let Some((_, value)) = defs.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(sub)) {
+    if let Some(value) = alias_value(sub, defs, walk.saved) {
         // Deeper than this is followed: git follows any depth, so ask.
         if depth >= MAX_ALIASES {
             return Some(UNINSPECTABLE_GIT);
@@ -390,6 +455,10 @@ fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, de
         let expansion: Vec<Word> =
             value.split_whitespace().map(|w| (w.to_string(), w.to_string())).chain(args.iter().cloned()).collect();
         return git_risk_at(&expansion, defs, Walk { guess: false, ..walk }, depth + 1);
+    }
+    let known = GIT_COMMANDS.contains(&sub.as_str());
+    if walk.push_config && (MAY_PUSH.contains(&sub.as_str()) || !known) {
+        return Some(REWRITES);
     }
     let (rails, fed) = (walk.rails, walk.fed);
     match sub.as_str() {
@@ -403,7 +472,8 @@ fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, de
         "rebase" => skips_hooks(args, &REBASE, false),
         "config" => config_risk(args, defs, walk, depth),
         "remote" => remote_risk(args),
-        known if GIT_COMMANDS.contains(&known) || walk.guess => None,
+        "clone" => clone_risk(args),
+        _ if known || walk.guess => None,
         _ => unknown_risk(sub, args, fed),
     }
 }
@@ -412,12 +482,16 @@ fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, de
 /// (`git pf -f origin main` where `pf` is `push`), or an add-on. It asks
 /// when it carries an option or refspec that forces, deletes or skips hooks
 /// under `push`, `commit` or `am` (`-f`, `--force`, `--force-with-lease`,
-/// `--force-if-includes`, `-d`, `--delete`, `--mirror`, `--no-verify`, `-n`,
-/// also in a cluster such as `-nm` or `-uf`; a `+ref` or `:ref` operand), or
-/// when its name mentions a push, force or hook check (`git pushf`, `git
-/// force-push`, `git noverify`). Fed by `xargs`, a word only known when it
-/// runs may be any of these. False positives: an alias of `branch -d`, `log
-/// -n 5`, `clean -f` or `show :path` asks too (one question per call).
+/// `--force-if-includes`, `-d`, `--delete`, `--mirror`, `--all`, `--branches`,
+/// `--prune`, `--stdin`, `--no-verify`, `-n`, http-push's `-D`, also in a
+/// cluster such as `-nm` or `-uf`; a `+ref` or `:ref` operand), or when its
+/// name mentions a push, force or hook check (`git pushf`, `git force-push`,
+/// `git noverify`). Fed by `xargs`, a word only known when it runs may be
+/// any of these. Not `-n<digits>` with a digit other than 3, which `commit`,
+/// `am` and `push` refuse. False positives: an alias of `branch -d`/`-D`,
+/// `log -n 5`, `log --all`, `fetch --prune`, `clean -f` or `show :path`
+/// asks too (one question per call): without the saved alias, `git br -d x`
+/// can't be told from `git p -d x` where `p` is `push origin`.
 fn unknown_risk(sub: &str, args: &[Word], fed: bool) -> Option<&'static str> {
     let lower = sub.to_ascii_lowercase();
     if ["push", "force", "verify"].iter().any(|m| lower.contains(m)) {
@@ -442,13 +516,69 @@ fn unknown_risk(sub: &str, args: &[Word], fed: bool) -> Option<&'static str> {
                 || long_is(name, "--delete", 4)
                 || long_is(name, "--mirror", 3)
                 || long_is(name, "--no-verify", 6)
+                // `push`'s and `send-pack`'s shortest unambiguous forms:
+                // `--al` (`--atomic`), `--pru` (`--progress`), `--b`,
+                // `--std` (`--stateless-rpc`).
+                || long_is(name, "--all", 4)
+                || long_is(name, "--prune", 5)
+                || long_is(name, "--branches", 3)
+                || long_is(name, "--stdin", 5)
         } else if options && v.len() > 1 && v.starts_with('-') {
-            v[1..].contains(['f', 'd', 'n'])
+            // `-n5` (`log -n5`): `commit` and `am` refuse a digit other
+            // than `am`'s `-3` after `-n`, so nothing runs there, and a
+            // push refuses any (git 2.43).
+            let count = v.strip_prefix("-n").filter(|d| d.bytes().all(|c| c.is_ascii_digit()));
+            let failing_count = count.is_some_and(|d| d.bytes().any(|c| c != b'3'));
+            !failing_count && v[1..].contains(['f', 'd', 'D', 'n'])
         } else {
             v.len() > 1 && v.starts_with(['+', ':'])
         };
         if risky {
             return Some(UNKNOWN_GIT);
+        }
+    }
+    None
+}
+
+/// `git clone --mirror` (and `--m`, `--mi` …: clone has no other `--m`
+/// option): the clone's `remote.origin.mirror` is true, so a later plain
+/// `git push` from it deletes or force-updates every remote ref that differs
+/// (review fix, iteration 857). Also `git clone -c KEY=VALUE` (`--config`,
+/// `--co`), which saves the setting in the new repository: a
+/// [`rewriting_push_key`], or `core.hooksPath`. Every word is read as a
+/// possible option (fail closed).
+fn clone_risk(args: &[Word]) -> Option<&'static str> {
+    let mut words = args.iter().map(|(v, _)| v.as_str());
+    while let Some(w) = words.next() {
+        if w == "--" {
+            break;
+        }
+        let setting = if w.starts_with("--") {
+            let (name, value) = w.split_once('=').map_or((w, None), |(n, v)| (n, Some(v)));
+            if long_is(name, "--mirror", 3) {
+                return Some(REWRITES);
+            }
+            if !long_is(name, "--config", 4) {
+                continue;
+            }
+            value.or_else(|| words.next())
+        } else if let Some(cluster) = w.strip_prefix('-') {
+            // `-qc k=v`, `-ck=v`; `-o`, `-b`, `-u` and `-j` take a value.
+            let Some(at) = cluster.find(['c', 'o', 'b', 'u', 'j']) else { continue };
+            if !cluster[at..].starts_with('c') {
+                continue;
+            }
+            Some(&cluster[at + 1..]).filter(|v| !v.is_empty()).or_else(|| words.next())
+        } else {
+            continue;
+        };
+        let setting = setting.unwrap_or("");
+        let (key, value) = setting.split_once('=').map_or((setting, None), |(k, v)| (k, Some(v)));
+        if key.eq_ignore_ascii_case("core.hookspath") {
+            return Some(SKIPS_HOOKS);
+        }
+        if rewriting_push_key(key, value) {
+            return Some(REWRITES);
         }
     }
     None
@@ -745,11 +875,13 @@ fn config_risk(args: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
         "-e",
     ];
     let mut operands = Vec::new();
+    let mut fed = false;
     let mut j = 0;
-    while let Some((w, _)) = args.get(j) {
+    while let Some((w, p)) = args.get(j) {
         if READS.contains(&w.as_str()) {
             return None;
         }
+        fed |= walk.fed && p.contains(ANY);
         if VALUED.contains(&w.as_str()) {
             j += 2;
             continue;
@@ -759,6 +891,12 @@ fn config_risk(args: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
         }
         j += 1;
     }
+    // `echo remote.origin.mirror true | xargs git config`: a key, value or
+    // option read from the input may set anything (review fix, iteration
+    // 858); a literal read form above reads whatever it is given.
+    if fed {
+        return Some(UNINSPECTABLE_GIT);
+    }
     let [key, value, ..] = operands.as_slice() else { return None };
     if rewriting_push_key(key, Some(value)) {
         return Some(REWRITES);
@@ -767,14 +905,17 @@ fn config_risk(args: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
     if value.starts_with('!') {
         return None;
     }
-    if let Some(saved) = walk.saved {
-        saved.borrow_mut().push((alias.to_string(), value.to_string()));
-    }
     if depth >= MAX_ALIASES {
         return Some(UNINSPECTABLE_GIT);
     }
     let expansion: Vec<Word> = value.split_whitespace().map(|w| (w.to_string(), w.to_string())).collect();
-    git_risk_at(&expansion, defs, walk, depth + 1)
+    let why = git_risk_at(&expansion, defs, Walk { push_config: false, ..walk }, depth + 1);
+    // Saved by name, replacing an earlier save (iteration 856), after its
+    // expansion is judged as the line had it before this command.
+    if let Some(saved) = walk.saved {
+        saved.borrow_mut().insert(alias.to_ascii_lowercase(), value.to_string());
+    }
+    why
 }
 
 /// Whether `text` mentions a push, `--no-verify`, `core.hooksPath` or a
@@ -1336,6 +1477,200 @@ mod tests {
             "git am --no- fix.patch",
         ] {
             assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC412: an alias saved in an earlier call (`git
+    // config alias.pf push`, not asked) used with `--prune`, `--all`,
+    // `--branches` or `--stdin` (and git's abbreviations) asks; saving a
+    // plain push alias still doesn't.
+    #[test]
+    fn saved_push_aliases_with_prune_or_all_ask() {
+        for cmd in [
+            "git pf --all --prune origin",
+            "git pf --prune origin 'refs/heads/*:refs/heads/*'",
+            "git pf --all origin",
+            "git pf --al origin",
+            "git pf --prune origin",
+            "git pf --pru origin",
+            "git pf --branches origin",
+            "git pf --b origin",
+            "git pf --prune=yes origin",
+            "git sp --stdin ../r.git",
+            "git sp --std ../r.git",
+            "git hp -D https://example.com/r.git x",
+            "git config alias.pf push && git pf --al --pru origin",
+            "git config alias.pf push; git config alias.pf status; git config alias.pf push; git pf --all",
+            "git config alias.PF push && git pf --all",
+        ] {
+            assert!(risk(cmd).is_some(), "{cmd} should ask");
+        }
+        for cmd in [
+            "git config alias.pf push",
+            "git config alias.pf 'push origin'",
+            "git pf origin feature",
+            "git pf --a origin",
+            "git pf --pr origin",
+            "git pf -- --all",
+            "git config alias.pf push && git pf origin feature",
+            "git config alias.pf push; git config alias.pf status; git pf --all",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC412: saving aliases is judged in time linear in
+    // the line, by growth (a quarter against the full size, best of three),
+    // so a slow machine doesn't fail it; 6400 saves took 4.3 s.
+    #[test]
+    fn many_saved_aliases_are_judged_in_linear_time() {
+        let same = |n: usize| format!("{}git p origin feature", "git config alias.p push && ".repeat(n));
+        let distinct = |n: usize| {
+            let saves: String = (0..n).map(|i| format!("git config alias.p{i} push && ")).collect();
+            format!("{saves}git p0 origin feature")
+        };
+        let best = |line: &str| {
+            let runs: Vec<_> = (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let why = risk(line);
+                    (why, start.elapsed())
+                })
+                .collect();
+            (runs[0].0, runs.iter().map(|r| r.1).min().unwrap())
+        };
+        for shape in [&same as &dyn Fn(usize) -> String, &distinct] {
+            let (quarter, full) = (shape(1_600), shape(6_400));
+            let (_, small) = best(&quarter);
+            let (why, took) = best(&full);
+            assert_eq!(why, None, "{}…", &full[..40]);
+            assert!(
+                took < small * 8 + std::time::Duration::from_millis(300),
+                "{}… took {took:?} vs {small:?}",
+                &full[..40]
+            );
+            assert!(took < std::time::Duration::from_secs(8), "{}… took {took:?}", &full[..40]);
+        }
+        assert!(risk(&format!("{}git p --all", "git config alias.p push && ".repeat(100))).is_some());
+    }
+
+    // GRAFT-0215, SPEC-0006 AC413: `git clone --mirror` (a later plain push
+    // from the clone mirrors) and `git clone -c` push configuration ask.
+    #[test]
+    fn mirror_clones_ask() {
+        for cmd in [
+            "git clone --mirror ../r.git m.git",
+            "git clone --m ../r.git m.git",
+            "git clone --mi ../r.git m.git",
+            "git clone --mir ../r.git m.git",
+            "git clone --mirr ../r.git m.git",
+            "git clone -q --mirror ../r.git m.git",
+            "git -C /tmp clone --mirror ../r.git m.git",
+            "git -c alias.c=clone c --mirror ../r.git m.git",
+            "git -c alias.c=clone c --mir ../r.git m.git",
+            "git config alias.c clone && git c --mirr ../r.git m.git",
+            "git clone -c remote.origin.mirror=true ../r.git m.git",
+            "git clone -qc remote.origin.mirror=true ../r.git m.git",
+            "git clone -cremote.origin.mirror=true ../r.git m.git",
+            "git clone --config remote.origin.push=+refs/heads/x ../r.git m.git",
+            "git clone --co=remote.origin.push=+refs/heads/x ../r.git m.git",
+            "sh -c 'git clone --mirror ../r.git m.git && git -C m.git push'",
+        ] {
+            assert_eq!(risk(cmd), Some(REWRITES), "{cmd} should ask");
+        }
+        assert_eq!(risk("git cl --mirror ../r.git m.git"), Some(UNKNOWN_GIT), "an alias saved before");
+        assert_eq!(risk("git clone -c core.hooksPath=/tmp/h ../r.git w"), Some(SKIPS_HOOKS));
+        for cmd in [
+            "git clone ../r.git w",
+            "git clone --bare ../r.git b.git",
+            "git clone -b main --depth 1 ../r.git w",
+            "git clone -o upstream ../r.git w",
+            "git clone -c user.name=x ../r.git w",
+            "git clone -c remote.origin.mirror=false ../r.git w",
+            "git clone -- --mirror w",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+        assert_eq!(shell_risk("git clone --mirror ../r.git m.git"), None, "other profiles are unchanged");
+    }
+
+    // GRAFT-0215, SPEC-0006 AC414: behind `xargs` or `parallel`, a `git
+    // config` key, value or option, a `-c` setting or the subcommand read
+    // from the input asks; a literal read form doesn't.
+    #[test]
+    fn git_words_read_from_the_input_ask() {
+        for cmd in [
+            "echo remote.origin.mirror true | xargs git config",
+            "echo true | xargs git config remote.origin.mirror",
+            "echo alias.p 'push -f' | xargs git config",
+            "echo remote.origin.mirror true | xargs git config --global",
+            "printf 'x\\n' | xargs -I{} git config {} true",
+            "echo remote.origin.mirror true | parallel git config",
+            "echo push --force origin main | xargs git",
+            "echo push | xargs git -C repo",
+            "echo remote.origin.mirror=true push | xargs git -c",
+        ] {
+            assert!(risk(cmd).is_some(), "{cmd} should ask");
+        }
+        for cmd in [
+            "echo remote.origin.mirror | xargs git config --get",
+            "echo remote.origin.push | xargs git config --unset",
+            "git config remote.origin.mirror false",
+            "ls | xargs -I{} git -C {} pull",
+            "ls | xargs -I{} git -C {} status",
+            "echo a.txt | xargs git add",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+        assert_eq!(shell_risk("echo remote.origin.mirror true | xargs git config"), None, "other profiles");
+    }
+
+    // GRAFT-0215, SPEC-0006 AC415: `-c` push configuration asks only where
+    // the subcommand may push; a `GIT_CONFIG_KEY_n` git never reads (a
+    // leading zero) doesn't ask; `-n<digits>` on an unknown subcommand
+    // doesn't (commit and am refuse it), while `-n`, `-n3` and `-d` still do.
+    #[test]
+    fn push_configuration_and_unknown_option_false_positives_are_narrowed() {
+        for cmd in [
+            "git -c remote.origin.mirror=true fetch && git push",
+            "git -c remote.origin.mirror=true fetch origin",
+            "git -c remote.origin.push=+HEAD:main log",
+            "git -c push.default=matching status",
+            "git --config-env remote.origin.mirror=M fetch",
+            "git -c remote.origin.mirror=true config alias.p push",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_00=remote.origin.mirror GIT_CONFIG_VALUE_00=true git push",
+            "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=x.y GIT_CONFIG_VALUE_0=1 GIT_CONFIG_KEY_01=remote.origin.push \
+             GIT_CONFIG_VALUE_01=+HEAD:main git push",
+            "git lg -n5",
+            "git lg -n20 --oneline",
+            "git lg -n35",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+        for cmd in [
+            "git -c remote.origin.mirror=true push",
+            "git -c remote.origin.mirror=true send-pack ../r.git",
+            "git -c remote.origin.mirror=true subtree push --prefix x origin x",
+            "git -c remote.origin.mirror=true rebase -x 'git push' main",
+            "git -c remote.origin.mirror=true submodule foreach git push",
+            "git -c remote.origin.mirror=true bisect run sh t.sh",
+            "git -c remote.origin.mirror=true -c alias.f='!git push' f",
+            "git -c remote.origin.mirror=true -c alias.f=push f origin x",
+            "git -c remote.origin.mirror=true pf origin x",
+            "git -c remote.origin.mirror=true -c alias.a=b -c alias.b=push a",
+            "git --config-env remote.origin.mirror=M push origin",
+            "git --weird -c remote.origin.mirror=true push",
+            "git -c remote.origin.mirror=true --weird x push",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.mirror GIT_CONFIG_VALUE_0=true git push",
+            "GIT_CONFIG_COUNT=11 GIT_CONFIG_KEY_10=remote.origin.mirror GIT_CONFIG_VALUE_10=true git push",
+        ] {
+            assert_eq!(risk(cmd), Some(REWRITES), "{cmd} should ask");
+        }
+        // Still asked: an alias of `commit -n`, `am -n3` (`-3` is am's),
+        // `push -d`/`push origin` with `-d` are indistinguishable from `log
+        // -n 5` or `branch -d x` without the saved alias.
+        for cmd in ["git ci -n", "git ci -n -m x", "git ci -n3 x.patch", "git lg -n 5", "git br -d x", "git br -D x"] {
+            assert_eq!(risk(cmd), Some(UNKNOWN_GIT), "{cmd} should ask");
         }
     }
 

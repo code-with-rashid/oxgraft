@@ -2607,3 +2607,45 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   naming a tool) may follow a non-empty, non-null `tools` value: folded
   into it, it adds no tool. Any other line with no `:` right after `tools`
   is still refused.
+- **AC412** (GRAFT-0215, review fix, iteration 856; amends AC407) Under
+  `git_history_rails`, a git subcommand that is not one of git's own
+  commands is also a risk rail with `--all`, `--branches`, `--prune` or
+  `--stdin` (from git 2.43's shortest unambiguous push and send-pack
+  forms: `--al`, `--b`, `--pru`, `--std`) or `-D`, so an alias saved in an
+  earlier call (`git config alias.pf push`, which is not asked: every
+  risky use of it is) can't delete remote branches with `git pf --all
+  --prune origin`. Aliases saved on the line are kept by name (any case),
+  a later save replacing an earlier one, and looked up in place: a line of
+  6400 saves is judged in time linear in its length (judged by growth: a
+  quarter of the line against the whole, best of three).
+- **AC413** (GRAFT-0215, review fix, iteration 857; amends AC406) `git
+  clone --mirror` and its abbreviations (`--m`, `--mi`, `--mir` …; clone
+  has no other `--m` option), also through an alias (`git -c
+  alias.c=clone c --mirror`), is a risk rail: a later plain `git push`
+  from the clone mirrors, deleting or force-updating remote refs. So is
+  `git clone -c` (`--config`, `--co`, `-qc`, `-ck=v`) of AC406 push
+  configuration, which the clone keeps; `git clone -c
+  core.hooksPath=…` skips hooks. Not rails: `git clone URL`, `--bare`,
+  `-b`, `-o`, `-c` of other keys.
+- **AC414** (GRAFT-0215, review fix, iteration 858; amends AC407) Behind
+  `xargs` or `parallel`, a git command whose subcommand (`echo push
+  --force origin main | xargs git`), `-c` setting (`… | xargs git -c`)
+  or `git config` key, value or option (`echo remote.origin.mirror true |
+  xargs git config`) is read from the input is a risk rail. Not rails: a
+  literal read form (`xargs git config --get`, `--unset`), input read as
+  an option value (`xargs -I{} git -C {} pull`) or by another subcommand
+  (`xargs git add`).
+- **AC415** (GRAFT-0215, review fix, iteration 859; amends AC406 and
+  AC407) A `git -c` or `--config-env` AC406 setting is a risk rail only
+  when the subcommand may push with it: `push`, `send-pack`, `http-push`,
+  `subtree`, `lfs`, and commands that run what the line gives them
+  (`rebase`, `bisect`, `submodule`, `filter-branch`, `for-each-repo`,
+  `difftool`, `mergetool`, `hook`), an alias (judged by its expansion; a
+  `!` alias always), a command this policy can't read, or any word after
+  an unknown global option; `git -c remote.origin.mirror=true fetch &&
+  git push` is not. A `GIT_CONFIG_KEY_n` counts only when git can read
+  it: `n` plain decimal without a leading zero (git names them with
+  `%d`; `GIT_CONFIG_KEY_00` is never read); `GIT_CONFIG_COUNT` doesn't
+  narrow it further. On an unknown subcommand `-n<digits>` with a digit
+  other than `3` (`git lg -n5`) is not a rail (commit, am and push refuse
+  it); `-n`, `-n3` (am's `-3`), `-n 5`, `-d` and `-D` still are.
