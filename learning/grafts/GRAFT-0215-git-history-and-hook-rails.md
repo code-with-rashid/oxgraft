@@ -2,13 +2,13 @@
 id: GRAFT-0215
 title: Risk rails ask before force-pushes, remote branch deletes, pushes to protected branches and hook-skipping git
 kind: adopt
-status: proposed
+status: trial
 seam: approval
 donor: mistral-vibe
 donor_version: "v3.2.2"
 license: Apache-2.0
 origin: clean-room
-strategy: ""
+strategy: "git_history_rails"
 opened: 2026-12-10
 decided: ""
 ---
@@ -83,10 +83,76 @@ solo projects push to `main` routinely.
 
 ## Implementation
 
-Not implemented. Expected shape: a `git_remote_risk` check in
-`approval/targets.rs` (or a sibling module) called from `shell_risk_in`, with
-its own reason strings; SPEC-0006 acceptance criteria for both lists.
-No seam change.
+Iterations 804–806. A new approval strategy, `git_history_rails`
+(`crates/oxgraft-strategies/src/approval/history.rs`), behind the trial
+profile `git-rails` (`default.toml` is unchanged). It wraps `ordered_rules`
+like `inert_reads` does; its rail class is judged per simple command by the
+GRAFT-0190 target walk (`targets.rs`, turned on by a `Cx` field only this
+strategy sets), so wrappers (`env`, `sudo`, `timeout`, `nohup`, `nice`,
+`command`, `time`, `xargs`), `sh -c`/`bash -lc`/`eval` payloads, groups and
+subshells, unknown runners (`uv run git …`), `!` aliases and variables set on
+the line (`r=+main; git push origin $r`) are seen through. No seam or core
+change. Clean-room: written from the changelog entries alone.
+
+A rail (each approval covers that exact call only; `--yes` declines,
+`--yes-risky` approves; an allow rule, "always" or `full-auto` never skips it):
+
+- `git push` with `-f`/`--force` (also in clusters, `-uf`), a `+refspec`,
+  `-d`/`--delete` or a `:ref` refspec (branches and tags), `--mirror`,
+  `--all`/`--branches`, `--prune` (git's unambiguous long-option
+  abbreviations too, `--del`, `--mir`);
+- `--force-with-lease`/`--force-if-includes` when a target is `main`,
+  `master`, `release/*` (also `HEAD:main`, `refs/heads/main`, a glob, or
+  `--force-with-lease=main`), or not named (no refspec, `HEAD`, a value only
+  known when it runs);
+- `--no-verify` (and `--no-veri`…) on `commit`, `push`, `merge`, `pull`, `am`,
+  `rebase`; `-n` in a cluster before any value option on `commit` and `am`
+  (`-nm x`, `-anm x`, `-3n`; not `-m -n`, where `-n` is the message);
+  a later `--verify` in the same command turns it back off;
+- `git -c core.hooksPath=<anything>` (the environment, `--config-env` and
+  `git config core.hooksPath …` forms were already GIT_CONFIG rails), and a
+  hook manager's skip variable on a line that runs git (`HUSKY=0`,
+  `HUSKY_SKIP_HOOKS`, pre-commit's `SKIP`, `LEFTHOOK=0`, `LEFTHOOK_EXCLUDE`,
+  `OVERCOMMIT_DISABLE`), as a prefix, `env` word or `export`;
+- an alias whose expansion is one of these, defined on the line
+  (`git -c alias.p='push --force' p`) or saved (`git config alias.pf 'push
+  --force'`);
+- behind `xargs`/`parallel`, a refspec read from the input (it may be
+  `+main` or `:main`);
+- a part that can't be inspected (an open quote, an opaque payload, a
+  command word only known when it runs, a shell fed unreadable text) on a
+  line that mentions `push`, `no-verify`, `hooksPath` or a hook manager.
+
+Not rails (tested): `git push`, `git push origin feature`, `git push -u
+origin feature`, `git push --force-with-lease origin feature`, `git push
+origin HEAD`, `git push origin main` (by default), `git push --tags`, dry runs
+(`git push -n -f origin main`), `git commit -m "drop --force"`, `git commit
+-m -n`, `git log -n 5`, `git merge -n` / `git rebase -n` (`--no-stat`), `git
+fetch --prune`, `git remote prune origin`, `git pull`, `grep -rn "no-verify"
+.`, `echo git push --force`, `git push origin "$BRANCH"`.
+
+Maintainer question kept open: a plain push naming `main`, `master` or
+`release/*` is a rail only with `git_rails_protected_push = true` (config;
+default false; any config may turn it on, only the user config or a trusted
+workspace off). The rails judge the command text, so even when on, `git push`
+with no refspec while the current branch is `main` is not caught.
+
+Known gaps: git aliases saved before the session (`git pf` where `pf` is
+`push --force` in an existing config) and `git send-pack`; a refspec only
+known when it runs outside `xargs` (`git push origin "$R"` with `R=:main`
+exported earlier) is read as a non-force push.
+
+The `--yes` and terminal approvers (CLI) judge these rails too when the
+profile's approval strategy is `git_history_rails`, so `--yes` declines them
+and the prompt does not offer "always".
+
+Tests: `approval::history::tests` (SPEC-0006 AC396–AC402: one list per rail
+kind, the "not rails" list, the protected-push knob in both states, policy
+decisions against allow and deny rules), the CLI's
+`unattended_approvals_refuse_git_history_rails`, `git_rails_follow_the_profile`,
+`untrusted_workspaces_may_only_turn_on_protected_push_rails`, and the e2e
+`git_rails_profile_refuses_force_pushes_and_hook_skips_under_yes` (AC403).
+Every earlier rail test is unchanged; under other profiles nothing changes.
 
 ## Evaluation
 

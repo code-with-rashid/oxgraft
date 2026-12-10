@@ -2469,3 +2469,63 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   (`cd sub && git push`) and the relative store moves with it, so no fixed
   set of paths covers it. The refusal names the variable and says why. An
   empty value is still unset.
+- **AC396** (GRAFT-0215, trial strategy `git_history_rails`, profile
+  `git-rails`) A push that rewrites or deletes remote history is a risk
+  rail, whatever branch it names: `git push` with `-f`/`--force` (also in a
+  cluster such as `-uf`), a `+refspec`, `-d`/`--delete` or a `:ref` refspec
+  (a branch or a tag), `--mirror`, `--all`/`--branches` or `--prune`, and
+  git's unambiguous abbreviations of these long options (`--del`, `--mir`);
+  past git's global options (`-C dir`, `-c k=v`, `--no-pager`); after an
+  unknown global option any later word may be the subcommand. A dry run
+  (`-n`, `--dry-run`) is not.
+- **AC397** (GRAFT-0215) `git push --force-with-lease` or
+  `--force-if-includes` is a risk rail when a target is `main`, `master` or
+  `release/*` (also `HEAD:main`, `refs/heads/main`, a glob such as
+  `refs/heads/*`, or the ref of `--force-with-lease=main`) or is not named
+  (no refspec, `HEAD`, a value only known when it runs); to a named
+  other branch (`git push --force-with-lease origin feature`) it is not.
+- **AC398** (GRAFT-0215) A git command that skips the repository's hooks
+  is a risk rail: `--no-verify` (or an unambiguous abbreviation,
+  `--no-veri`) on `commit`, `push`, `merge`, `pull`, `am` and `rebase`
+  unless a later `--verify` turns it off; `-n` in an option cluster before
+  any option that takes a value on `commit` and `am` (`-n`, `-nm x`,
+  `-anm x`, `-3n`), where it means `--no-verify` (on `push` it is a dry
+  run, on `merge`, `pull` and `rebase` `--no-stat`: not rails);
+  `git -c core.hooksPath=<any value>`; and a hook manager's skip variable
+  (`HUSKY=0`, `HUSKY_SKIP_HOOKS`, `SKIP`, `LEFTHOOK=0`, `LEFTHOOK_EXCLUDE`,
+  `OVERCOMMIT_DISABLE`) set as a prefix, an `env` word or an `export` on a
+  line that runs git.
+- **AC399** (GRAFT-0215) The AC396–AC398 rails are judged per simple
+  command like the AC159 rails: behind wrappers (`env`, `sudo`, `timeout`,
+  `nohup`, `nice`, `time`, `command`, `xargs`), in `sh -c`, `bash -lc` and
+  `eval` payloads, groups and subshells, after unknown runners
+  (`uv run git push -f`), through variables set on the line
+  (`r=+main; git push origin $r`) and through aliases whose expansion is a
+  rail, defined on the line (`git -c alias.p='push --force' p`, a `!` alias)
+  or saved (`git config alias.pf 'push --force'`). Behind `xargs` or
+  `parallel` a refspec read from the input is a rail. A part that can't be
+  inspected on a line that mentions `push`, `no-verify`, `hooksPath` or a
+  hook manager is a rail (fail closed).
+- **AC400** (GRAFT-0215) Not rails: `git push`, `git push origin feature`,
+  `git push -u origin feature`, `git push origin HEAD`, `git push --tags`,
+  `git commit -m x`, `git commit -m "drop --force"`, `git commit -m -n`,
+  `git commit -m "HUSKY=0 is gone"`, `git log -n 5`, `git pull`,
+  `git fetch --prune`, `git remote prune origin`, `git branch -D x`, and
+  mentions in arguments (`grep -rn "no-verify" .`, `echo git push --force`,
+  `cargo test -- --no-verify`).
+- **AC401** (GRAFT-0215) A push without force that names `main`, `master`
+  or `release/*` as a target (`git push origin main`, `HEAD:main`,
+  `-u origin master`, `release/2.0`) is a risk rail only with
+  `git_rails_protected_push = true` (default false). Any config may turn it
+  on; an untrusted workspace's `false` is ignored with a warning. Without a
+  named target (`git push`, `git push origin HEAD`) it is not a rail even
+  when on: the rails judge the command, not the checked-out branch.
+- **AC402** (GRAFT-0215) Under `git_history_rails` a rail turns an allow
+  (a rule such as `bash: git push*`, an earlier "always", `full-auto`) into
+  an ask that needs a fresh yes; deny rules still win, other tools and other
+  rails are judged as under `ordered_rules`, and commands that hit no rail
+  are allowed as the rules say. No other strategy changes.
+- **AC403** (GRAFT-0215) With the `git_history_rails` strategy, `--yes`
+  refuses an AC396–AC401 rail without running anything on its line and
+  `--yes-risky` approves it; the terminal prompt shows the reason and does
+  not offer "always". Under other profiles `--yes` behaves as before.

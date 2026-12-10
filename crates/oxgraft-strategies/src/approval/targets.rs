@@ -52,6 +52,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use super::history::{self, GitRails};
 use super::signals;
 use super::wrappers::{
     ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, git_key_runs_programs, here_strings,
@@ -141,6 +142,16 @@ enum Reach {
 /// the command runs: an absolute path under one is judged like the relative
 /// path it names (review fix 376).
 pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static str> {
+    target_risk_with(command, roots, None)
+}
+
+/// [`target_risk`], with the git history and hook rails of GRAFT-0215 when
+/// `git` is set ([`history`]).
+pub(super) fn target_risk_with(command: &str, roots: &[String], git: Option<GitRails>) -> Option<&'static str> {
+    // `HUSKY=0 git commit`, `export SKIP=lint; git commit` (GRAFT-0215).
+    if git.is_some() && history::skip_env(command) {
+        return Some(history::SKIPS_HOOKS);
+    }
     let Settings { volatile, positional_volatile, set, values, bound } = settings(command);
     // The text as the shell joins words split by quotes (review fix 474);
     // only scanned again where it differs.
@@ -154,6 +165,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
         bound: Rc::new(bound),
         mentions: line_mentions_verb(command),
         line_verb: mentions_verb(command),
+        git_mentions: git.is_some() && history::mentions(command),
         finds: captures_pids(command),
         pid_reads: only_pid_reads(command),
         mentions_git: mentions_git_dir(command),
@@ -203,7 +215,7 @@ pub(super) fn target_risk(command: &str, roots: &[String]) -> Option<&'static st
     // Where a loop or a function may run a delete written earlier on the
     // line again later, it may follow any command (review fix 470).
     let deletes = reorders(command, !vars.functions.is_empty()) && line_deletes(command);
-    walk(command, &mut Cx { roots, budget: Some(&budget), deletes, ..Cx::default() }, &mut vars, 0)
+    walk(command, &mut Cx { roots, budget: Some(&budget), deletes, git, ..Cx::default() }, &mut vars, 0)
 }
 
 /// Whether `command` has, anywhere in its text (quoted or not), an array
@@ -508,6 +520,10 @@ struct Vars {
     mentions: bool,
     /// A destructive verb appears anywhere on the line (review fix 388).
     line_verb: bool,
+    /// The git history rails are on and the line mentions a push or a hook
+    /// skip ([`history::mentions`]): a command that can't be inspected may
+    /// be one (GRAFT-0215).
+    git_mentions: bool,
     /// The line keeps the output of a program that finds pids by name (`pgrep`,
     /// `pidof`; see [`captures_pids`]):
     /// `kill` of a substitution or of `xargs` input is a rail (GRAFT-0195).
@@ -785,7 +801,7 @@ fn runtime_command(
         // Read once for the whole line, each text once: `p=$(echo a);
         // $p;`×n read all n at each `$p` (review fix P1, iteration 550).
         let Some(texts) = inner.printed() else {
-            return (vars.reaches || vars.line_verb).then_some(RUNTIME_COMMAND);
+            return (vars.reaches || vars.line_verb || vars.git_mentions).then_some(RUNTIME_COMMAND);
         };
         for text in texts.iter() {
             if text.len() > MAX_PRINTED || !cx.spend(text.len()) {
@@ -2869,6 +2885,8 @@ struct Cx<'a> {
     /// command: a link to, or a move of, a path outside the workspace may be
     /// what it deletes (review fix 470).
     deletes: bool,
+    /// The git history and hook rails, when the policy has them (GRAFT-0215).
+    git: Option<GitRails>,
 }
 
 impl Cx<'_> {
@@ -3201,7 +3219,7 @@ fn step(
         if signals::mentions_signaller(part) {
             return Some(signals::SIGNALS);
         }
-        return None;
+        return (cx.git.is_some() && history::mentions(part)).then_some(history::UNINSPECTABLE_GIT);
     };
     // `/bin/r[m] -r ~`, `/usr/bin/pkil? node`: a glob that may name a judged
     // program is also judged as each such program (review fix 467).
@@ -3242,6 +3260,9 @@ fn step(
         || (args.first().is_some_and(|w| program(&w.0) == "eval") && args[1..].iter().any(dynamic));
     if vars.mentions && unknown_command {
         return Some(UNINSPECTABLE);
+    }
+    if vars.git_mentions && unknown_command {
+        return Some(history::UNINSPECTABLE_GIT);
     }
     if args.first().is_some_and(|w| w.1.contains(ANY))
         && let Some(why) = runtime_command(&args, part, inner, cx, vars, depth)
@@ -3358,6 +3379,9 @@ fn step(
             if vars.line_verb {
                 return Some(UNINSPECTABLE);
             }
+            if vars.git_mentions {
+                return Some(history::UNINSPECTABLE_GIT);
+            }
         } else {
             for text in feeds.iter().flatten() {
                 if let Some(why) = walk(text, &mut { *cx }, &mut vars.clone(), depth + 1) {
@@ -3473,6 +3497,9 @@ fn step(
             }
             if signals::mentions_signaller(part) {
                 return Some(signals::SIGNALS);
+            }
+            if cx.git.is_some() && history::mentions(part) {
+                return Some(history::UNINSPECTABLE_GIT);
             }
         }
     }
@@ -3934,6 +3961,9 @@ fn recall(args: &[Word], cx: Cx<'_>, vars: &Vars, depth: usize) -> Option<&'stat
         let word = &args[at];
         if vars.mentions && !from_environment(word, vars) && glob_programs(word).is_empty() {
             return Some(UNINSPECTABLE);
+        }
+        if vars.git_mentions && !from_environment(word, vars) && glob_programs(word).is_empty() {
+            return Some(history::UNINSPECTABLE_GIT);
         }
         // `… | xargs -I{} uv run {} -9 -1`: the program from the input (review
         // fix 519); `ls /bin/k*; uv run $_ -9 -1` (review fix 520).
@@ -5071,7 +5101,7 @@ fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
             let words: Vec<&Word> = rest.iter().filter(|(v, _)| !v.starts_with('-')).collect();
             (deletes && any(&words, &|r| r != Reach::Inside)).then_some(DELETES)
         }
-        "git" => git_clean(rest, cx),
+        "git" => git_clean(rest, cx).or_else(|| cx.git.and_then(|rails| history::git_risk(rest, rails, cx.fed))),
         "chmod" | "chown" | "chgrp" => {
             let (mut targets, flags) = operands(rest, "", &["reference"]);
             if !has(&flags, &["-R", "--recursive"]) {

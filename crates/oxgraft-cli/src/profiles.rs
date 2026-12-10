@@ -13,6 +13,7 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("summary-fallback", include_str!("../profiles/summary-fallback.toml")),
     ("hashline", include_str!("../profiles/hashline.toml")),
     ("minimal", include_str!("../profiles/minimal.toml")),
+    ("git-rails", include_str!("../profiles/git-rails.toml")),
 ];
 
 /// Resolve a profile by path, by name in `<workspace>/profiles/`, or built-in (SPEC-0004 AC5).

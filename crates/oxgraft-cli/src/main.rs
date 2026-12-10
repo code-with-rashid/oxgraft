@@ -268,7 +268,7 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_STOPPED: u8 = 3;
 
 fn available() -> Available {
-    available_with(Vec::new(), &[], None)
+    available_with(Vec::new(), &[], None, false)
 }
 
 /// A new git worktree for a run (GRAFT-0102, after Claude Code's `--worktree`):
@@ -464,7 +464,8 @@ fn approvals_suggest(common: &Common, min: usize) -> CliResult {
     let profile = Profile::from_toml(&profile_text).map_err(usage)?;
     let mut rules = mode_rules(&cfg.approval_mode).map_err(usage)?;
     rules.extend(cfg.rules.clone());
-    let toolkit = Toolkit::assemble(profile, available_with(rules, &[], Some(&ws))).map_err(usage)?;
+    let toolkit = Toolkit::assemble(profile, available_with(rules, &[], Some(&ws), cfg.git_rails_protected_push))
+        .map_err(usage)?;
     // Session files in an untrusted workspace may have come with the repository,
     // so their "approvals" prove nothing (C6 review fix, as for other workspace files).
     if !cfg.trusted {
@@ -537,11 +538,14 @@ fn scratch_notify(confined: bool) -> oxgraft_core::scratchpad::Notify {
 /// `sandbox_network`: hosts sandboxed commands may reach through the egress
 /// proxy (GRAFT-0174); empty leaves every sandbox as it is. `ws`: the
 /// workspace shell commands run in, so the target rails read an absolute path
-/// into it as inside (review fix 376).
+/// into it as inside (review fix 376). `git_protected_push`: the
+/// `git_history_rails` strategy also asks before pushes to protected
+/// branches (GRAFT-0215, `git_rails_protected_push`).
 fn available_with(
     rules: Vec<oxgraft_strategies::approval::Rule>,
     sandbox_network: &[String],
     ws: Option<&Path>,
+    git_protected_push: bool,
 ) -> Available {
     let ordered = |rules| {
         let policy = oxgraft_strategies::approval::OrderedRules::with_extra(rules);
@@ -555,7 +559,10 @@ fn available_with(
         contexts: oxgraft_strategies::contexts(),
         approvals: vec![
             Box::new(ordered(rules.clone())),
-            Box::new(oxgraft_strategies::approval::InertReads::new(ordered(rules))),
+            Box::new(oxgraft_strategies::approval::InertReads::new(ordered(rules.clone()))),
+            Box::new(
+                oxgraft_strategies::approval::GitHistoryRails::new(ordered(rules)).protected_push(git_protected_push),
+            ),
             Box::new(oxgraft_strategies::approval::AllowAll),
         ],
         sandboxes: oxgraft_strategies::sandboxes()
@@ -1081,6 +1088,8 @@ struct Setup {
     user_rules: Vec<oxgraft_strategies::approval::Rule>,
     /// GRAFT-0174: hosts reachable from the sandbox through the egress proxy.
     sandbox_network: Vec<String>,
+    /// GRAFT-0215: `git_history_rails` also asks before protected pushes.
+    git_rails_protected_push: bool,
     /// GRAFT-0211: `chat` stops foreground commands' leftovers at session end.
     stop_leftovers: bool,
     /// GRAFT-0175: what diagnostics after edits asks; chat points it at the
@@ -1250,8 +1259,11 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     let mut rules = mode_rules(&cfg.approval_mode).map_err(usage)?;
     rules.extend(cfg.rules.clone());
     rules.extend(flag_rules(&common.allow_tool, &common.deny_tool));
-    let toolkit =
-        Toolkit::assemble(profile, available_with(rules.clone(), &cfg.sandbox_network, Some(&ws))).map_err(usage)?;
+    let toolkit = Toolkit::assemble(
+        profile,
+        available_with(rules.clone(), &cfg.sandbox_network, Some(&ws), cfg.git_rails_protected_push),
+    )
+    .map_err(usage)?;
     let mut config = AgentConfig::new(&model_ref.model, ws.clone());
     config.max_turns = cfg.max_turns;
     config.max_tokens = cfg.max_tokens;
@@ -1423,8 +1435,16 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             Some(lsp) => {
                 let profile = Profile::from_toml(&profile_text).map_err(usage)?;
                 let gate = DiagnosticsGate::new(Box::leak(Box::new(
-                    Toolkit::assemble(profile, available_with(gate_rules(rules), &cfg.sandbox_network, Some(&ws)))
-                        .map_err(usage)?,
+                    Toolkit::assemble(
+                        profile,
+                        available_with(
+                            gate_rules(rules),
+                            &cfg.sandbox_network,
+                            Some(&ws),
+                            cfg.git_rails_protected_push,
+                        ),
+                    )
+                    .map_err(usage)?,
                 )));
                 if !gate.allows("") {
                     eprintln!(
@@ -1536,6 +1556,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
             r
         },
         sandbox_network: cfg.sandbox_network.clone(),
+        git_rails_protected_push: cfg.git_rails_protected_push,
         stop_leftovers: cfg.stop_leftovers,
         diagnostics_gate,
         mode: cfg.approval_mode.clone(),
@@ -1756,9 +1777,13 @@ fn run(
     // One process per session (GRAFT-0126); released when `run` returns.
     let _lock = session.lock().map_err(|e| (EXIT_ERROR, e))?;
     let approver: Box<dyn Approver> = if common.yes || json || !std::io::stdin().is_terminal() {
-        if common.yes { Box::new(Unattended::new(common.yes_risky, &s.ws)) } else { Box::new(Fixed(Answer::No)) }
+        if common.yes {
+            Box::new(Unattended::new(common.yes_risky, &s.ws).with_git_rails(s.git_rails()))
+        } else {
+            Box::new(Fixed(Answer::No))
+        }
     } else {
-        Box::new(TerminalApprover::new(&s.ws, true))
+        Box::new(TerminalApprover::new(&s.ws, true).with_git_rails(s.git_rails()))
     };
     if !json
         && !output.quiet
@@ -2060,6 +2085,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "scratchpad", cfg.scratchpad),
         format!("{:<20} {}", "sandbox_hide_credentials", cfg.sandbox_hide_credentials),
         format!("{:<20} {}", "stop_leftovers", cfg.stop_leftovers),
+        format!("{:<20} {}", "git_rails_protected_push", cfg.git_rails_protected_push),
         format!(
             "{:<20} {}",
             "finish_checklist",
@@ -2600,11 +2626,11 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
     // SPEC-0004 AC51: with stdin piped, the next line is the user's next
     // message, never an approval answer: prompts are declined, as in `run`.
     let approver: Box<dyn Approver> = if common.yes {
-        Box::new(Unattended::new(common.yes_risky, &s.ws))
+        Box::new(Unattended::new(common.yes_risky, &s.ws).with_git_rails(s.git_rails()))
     } else if std::io::stdin().is_terminal() || approvals_from_stdin {
         // Only a terminal is guarded against type-ahead (GRAFT-0213): piped
         // answers are read as they come (SPEC-0004 AC84).
-        Box::new(TerminalApprover::new(&s.ws, std::io::stdin().is_terminal()))
+        Box::new(TerminalApprover::new(&s.ws, std::io::stdin().is_terminal()).with_git_rails(s.git_rails()))
     } else {
         eprintln!(
             "oxgraft: notice: stdin is not a terminal: actions that need approval are declined (pass --yes to approve them)"
@@ -2624,7 +2650,11 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                 rules.extend(flag_rules(&[], deny));
                 let rules = if gate { gate_rules(rules) } else { rules };
                 let profile = Profile::from_toml(&s.profile_text).map_err(usage)?;
-                Toolkit::assemble(profile, available_with(rules, &s.sandbox_network, Some(&s.ws))).map_err(usage)
+                Toolkit::assemble(
+                    profile,
+                    available_with(rules, &s.sandbox_network, Some(&s.ws), s.git_rails_protected_push),
+                )
+                .map_err(usage)
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Box::leak(toolkits.into_boxed_slice()))
@@ -3089,11 +3119,45 @@ struct Unattended {
     risky: bool,
     /// The workspace root for the target rails (review fix 376).
     workspace: Vec<String>,
+    /// The git history rails, when the profile's approval strategy has them
+    /// (GRAFT-0215).
+    git: Option<oxgraft_strategies::approval::GitRails>,
 }
 
 impl Unattended {
     fn new(risky: bool, ws: &Path) -> Self {
-        Self { risky, workspace: oxgraft_strategies::approval::workspace_roots(ws) }
+        Self { risky, workspace: oxgraft_strategies::approval::workspace_roots(ws), git: None }
+    }
+
+    /// Judge the git history rails too (GRAFT-0215).
+    fn with_git_rails(mut self, git: Option<oxgraft_strategies::approval::GitRails>) -> Self {
+        self.git = git;
+        self
+    }
+}
+
+/// The risk rail `action` hits, if any: the rails every policy has, and the
+/// git history rails when `git` is set (GRAFT-0215). `action.tool`, not the
+/// tool name: custom tools (GRAFT-0166) are judged as `bash`.
+fn shell_rail(
+    action: &Action,
+    workspace: &[String],
+    git: Option<oxgraft_strategies::approval::GitRails>,
+) -> Option<&'static str> {
+    if action.tool != "bash" {
+        return None;
+    }
+    let roots = scratch_roots().with(workspace);
+    oxgraft_strategies::approval::shell_risk_in(&action.resource, &roots)
+        .or_else(|| git.and_then(|g| oxgraft_strategies::approval::git_history_risk_in(&action.resource, &roots, g)))
+}
+
+impl Setup {
+    /// The git history rails the approvers judge, when the profile's
+    /// approval strategy is `git_history_rails` (GRAFT-0215).
+    fn git_rails(&self) -> Option<oxgraft_strategies::approval::GitRails> {
+        (self.toolkit.approval.info().id == "git_history_rails")
+            .then_some(oxgraft_strategies::approval::GitRails { protected_push: self.git_rails_protected_push })
     }
 }
 
@@ -3107,13 +3171,7 @@ impl Approver for Unattended {
                     .into(),
             );
         }
-        // `action.tool`, not the tool name: custom tools (GRAFT-0166) are judged as `bash`.
-        let risk = if action.tool == "bash" {
-            oxgraft_strategies::approval::shell_risk_in(&action.resource, &scratch_roots().with(&self.workspace))
-        } else {
-            None
-        };
-        match risk {
+        match shell_rail(action, &self.workspace, self.git) {
             Some(why) if !self.risky => Answer::NoWith(format!(
                 "not approved automatically: {why}. --yes does not cover risky commands (the user can rerun \
                  with --yes-risky). Find a safer way, or finish and say what the user should run."
@@ -3131,6 +3189,9 @@ struct TerminalApprover {
     /// were typed before it, and don't answer it (GRAFT-0213). `None` when
     /// answers are piped (SPEC-0004 AC51's `--approvals-from-stdin`).
     type_ahead: Option<std::time::Duration>,
+    /// The git history rails, when the profile's approval strategy has them
+    /// (GRAFT-0215): asked every time, with no "always".
+    git: Option<oxgraft_strategies::approval::GitRails>,
 }
 
 /// GRAFT-0213 (after Codewhale v0.10.5's 750 ms Enter guard; clean-room): a
@@ -3145,7 +3206,14 @@ impl TerminalApprover {
         Self {
             workspace: oxgraft_strategies::approval::workspace_roots(ws),
             type_ahead: terminal.then_some(TYPE_AHEAD_WINDOW),
+            git: None,
         }
+    }
+
+    /// Judge the git history rails too (GRAFT-0215).
+    fn with_git_rails(mut self, git: Option<oxgraft_strategies::approval::GitRails>) -> Self {
+        self.git = git;
+        self
     }
 
     /// Show `prompt` and read one answer into `answer`; 0 at end of input.
@@ -3314,10 +3382,8 @@ impl TerminalApprover {
         // tool name: custom tools (GRAFT-0166) are judged as `bash`.
         let risk = if tool == oxgraft_core::memory::TOOL {
             Some(oxgraft_core::memory::RISK)
-        } else if action.tool == "bash" {
-            oxgraft_strategies::approval::shell_risk_in(&action.resource, &scratch_roots().with(&self.workspace))
         } else {
-            None
+            shell_rail(action, &self.workspace, self.git)
         };
         if let Some(why) = risk {
             eprintln!("  ! risky: {why}. This is asked every time.");
@@ -3786,7 +3852,7 @@ mod diagnostics_gate_tests {
 
     fn toolkit(rules: Vec<Rule>) -> &'static Toolkit {
         let profile = Profile::from_toml(include_str!("../profiles/default.toml")).unwrap();
-        Box::leak(Box::new(Toolkit::assemble(profile, available_with(gate_rules(rules), &[], None)).unwrap()))
+        Box::leak(Box::new(Toolkit::assemble(profile, available_with(gate_rules(rules), &[], None, false)).unwrap()))
     }
 
     // SPEC-0002 AC80: the opt-in allows `diagnostics` where no rule names it;
@@ -3930,6 +3996,50 @@ mod approval_indicator_tests {
             assert_eq!(risky.approve("bash", &action(cmd), &input), Answer::Yes, "{cmd}");
         }
         assert_eq!(yes.approve("bash", &action("sleep 5 & kill $!"), &input), Answer::Yes);
+    }
+
+    // GRAFT-0215, SPEC-0006 AC403: with the `git_history_rails` profile,
+    // `--yes` refuses force pushes, remote deletes and hook skips (behind
+    // wrappers too), `--yes-risky` approves them, and other profiles keep
+    // today's behaviour.
+    #[test]
+    fn unattended_approvals_refuse_git_history_rails() {
+        use oxgraft_strategies::approval::GitRails;
+        let action = |c: &str| Action { tool: "bash".into(), resource: c.into() };
+        let input = serde_json::json!({});
+        let ws = Path::new("/abs/workspace");
+        let rails = Some(GitRails::default());
+        let yes = Unattended::new(false, ws).with_git_rails(rails);
+        let risky = Unattended::new(true, ws).with_git_rails(rails);
+        let other_profile = Unattended::new(false, ws);
+        for cmd in ["git push --force origin main", "git push origin :feature", "sh -c 'git commit -n -m x'"] {
+            assert!(matches!(yes.approve("bash", &action(cmd), &input), Answer::NoWith(_)), "{cmd}");
+            assert_eq!(risky.approve("bash", &action(cmd), &input), Answer::Yes, "{cmd}");
+            assert_eq!(other_profile.approve("bash", &action(cmd), &input), Answer::Yes, "{cmd}");
+        }
+        assert_eq!(yes.approve("bash", &action("git push origin main"), &input), Answer::Yes);
+        let protected = Unattended::new(false, ws).with_git_rails(Some(GitRails { protected_push: true }));
+        assert!(matches!(protected.approve("bash", &action("git push origin main"), &input), Answer::NoWith(_)));
+    }
+
+    // GRAFT-0215: the approvers judge the git history rails only when the
+    // profile's approval strategy is `git_history_rails`.
+    #[test]
+    fn git_rails_follow_the_profile() {
+        let profile = |approval: &str| {
+            Profile::from_toml(&format!(
+                "name = \"t\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \"pinned_then_in_order\"\n\
+                 approval = \"{approval}\"\nsandbox = \"none\"\n"
+            ))
+            .unwrap()
+        };
+        for (approval, on) in [("git_history_rails", true), ("ordered_rules", false), ("inert_reads", false)] {
+            let toolkit = Toolkit::assemble(profile(approval), available_with(Vec::new(), &[], None, true)).unwrap();
+            assert_eq!(toolkit.approval.info().id == "git_history_rails", on, "{approval}");
+        }
+        let graft = Profile::from_toml(include_str!("../profiles/git-rails.toml")).unwrap();
+        let toolkit = Toolkit::assemble(graft, available_with(Vec::new(), &[], None, false)).unwrap();
+        assert_eq!(toolkit.approval.info().id, "git_history_rails");
     }
 
     // SPEC-0004 AC43 (review fix M4, iteration 334): through the terminal

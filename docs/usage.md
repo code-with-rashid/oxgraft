@@ -270,7 +270,7 @@ How the layers combine and what an untrusted workspace may set:
 
 ```toml
 model = "anthropic/claude-opus-5-5"
-profile = "auto"               # auto (by model family), default, baseline, ci, tolerant, codex-like, sandboxed, fewer-prompts, lean-context, trace-compaction, summary-fallback, hashline, minimal, or a path
+profile = "auto"               # auto (by model family), default, baseline, ci, tolerant, codex-like, sandboxed, fewer-prompts, git-rails, lean-context, trace-compaction, summary-fallback, hashline, minimal, or a path
 effort = "high"                # Anthropic effort: low, medium, high, xhigh, max, none
 thinking = true                # adaptive thinking on Anthropic models that support it
 bell = true                    # ring the terminal bell when a task of 30 s or more finishes
@@ -316,6 +316,7 @@ writing_subagents = false      # trial: `task` may start subagents that edit and
 scratchpad = false             # trial (user config or trusted workspace): each session gets a private scratch directory outside the workspace (<data dir>/scratchpad/<session>-<hash>) for throwaway scripts and notes, named in the system prompt, writable by sandboxed bash commands, shared with writing subagents, listed after compaction; removed with the session or after 30 days unused
 sandbox_hide_credentials = false  # trial: sandboxed commands can't read ~/.ssh, ~/.aws, ~/.gnupg and other credential stores, or workspace .env / .env.* files (templates such as .env.example stay readable); any config may turn it on, only yours or a trusted workspace off (see "Hiding credentials" in docs/concepts/safety.md)
 stop_leftovers = false         # trial (user config or trusted workspace; Unix): when `chat` ends, stop what the model's foreground commands left running in their process group (`server &`, `nohup … &`); the result names them; `setsid` and daemons escape; `run` keeps them running
+git_rails_protected_push = false  # trial, with the `git-rails` profile: also ask before any push that names main, master or release/* (force pushes and deletes always ask there); any config may turn it on, only yours or a trusted workspace off
 
 # User config only: workspaces whose own hooks and MCP servers may run.
 trusted_workspaces = ["/home/me/code/my-repo"]
@@ -829,6 +830,7 @@ strategy and the harness it was learned from.
 | `hashline` | hashline | none | trial: edits name line numbers and the snapshot tag `read` shows (`@1a2b`, then `replace 12-14` / `insert after N` / `delete N-M` with `+` lines), so old text is never retyped; an older tag (`stale_file`) or lines never shown in full (`not_read`, the lines are shown) are refused |
 | `sandboxed` | search_replace | workspace_write | unattended runs on Linux/macOS |
 | `fewer-prompts` | search_replace | none | read-only shell commands (`ls`, `cat`, `grep`…) run without asking |
+| `git-rails` | search_replace | none | trial: force pushes, remote branch and tag deletes, `--mirror`/`--all`/`--prune` pushes and hook skips (`--no-verify`, `commit -n`, `core.hooksPath`, `HUSKY=0`) ask every time, even under allow rules or `--yes` |
 | `lean-context` | search_replace | none | older tool output is sent as stubs once a long session nears the context window |
 | `trace-compaction` | search_replace | none | compaction makes no model call: the oldest messages become a trace of files, commands and todos |
 | `summary-fallback` | search_replace | none | when the compaction summary fails, the older messages become such a trace instead |

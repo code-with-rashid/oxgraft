@@ -125,6 +125,11 @@ pub struct FileConfig {
     /// process group (`server &`, `nohup … &`) when the session ends
     /// (GRAFT-0211, trial; default false). User config or trusted workspaces only.
     pub stop_leftovers: Option<bool>,
+    /// With the `git_history_rails` approval strategy (GRAFT-0215, trial):
+    /// also ask before any push that names `main`, `master` or `release/*`,
+    /// even without force (default false). Any config may turn it on; only
+    /// the user config or a trusted workspace may turn it off.
+    pub git_rails_protected_push: Option<bool>,
     /// Before the model finishes a turn that changed files, send it a short
     /// self-review checklist once (GRAFT-0179, trial; default false): `true`
     /// for the built-in list, or the path of a checklist file (at most 4 KiB).
@@ -241,6 +246,8 @@ pub struct Config {
     pub sandbox_hide_credentials: bool,
     /// GRAFT-0211: `chat` stops foreground commands' leftovers at session end.
     pub stop_leftovers: bool,
+    /// GRAFT-0215: `git_history_rails` also asks before pushes to protected branches.
+    pub git_rails_protected_push: bool,
     /// GRAFT-0179: the pre-finish checklist, loaded (`None`: off).
     pub finish_checklist: Option<oxgraft_core::finish_checklist::Checklist>,
     /// Where a checklist file came from, for `oxgraft config`.
@@ -382,6 +389,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         scratchpad: false,
         sandbox_hide_credentials: false,
         stop_leftovers: false,
+        git_rails_protected_push: false,
         finish_checklist: None,
         finish_checklist_file: None,
         wrap_up_on_limit: false,
@@ -616,6 +624,15 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
             c.sandbox_hide_credentials = None;
             cfg.warnings.push(format!(
                 "ignoring `sandbox_hide_credentials = false` in {}: workspace not trusted (set it in the user config)",
+                ws_path.display()
+            ));
+        }
+        // GRAFT-0215: asking before protected pushes only adds questions, so
+        // any workspace may turn it on; turning it off is the user's choice.
+        if !is_trusted && c.git_rails_protected_push == Some(false) {
+            c.git_rails_protected_push = None;
+            cfg.warnings.push(format!(
+                "ignoring `git_rails_protected_push = false` in {}: workspace not trusted (set it in the user config)",
                 ws_path.display()
             ));
         }
@@ -884,6 +901,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.stop_leftovers {
             cfg.stop_leftovers = v;
+            used = true;
+        }
+        if let Some(v) = layer.git_rails_protected_push {
+            cfg.git_rails_protected_push = v;
             used = true;
         }
         if let Some(v) = layer.sandbox_expansion {
@@ -1353,6 +1374,31 @@ mod tests {
         std::fs::write(ws.join(".oxgraft/config.toml"), "sandbox_hide_credentials = false\n").unwrap();
         let cfg = resolve(&ws, &flags).unwrap();
         assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `sandbox_hide_credentials = false`")));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC401 (GRAFT-0215): `git_rails_protected_push` is off by
+    // default; an untrusted workspace may turn it on (it only adds
+    // questions) but not off.
+    #[test]
+    fn untrusted_workspaces_may_only_turn_on_protected_push_rails() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-gitrails-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        assert!(!resolve(&ws, &flags).unwrap().git_rails_protected_push);
+        std::fs::write(ws.join(".oxgraft/config.toml"), "git_rails_protected_push = true\n").unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(!cfg.trusted && cfg.git_rails_protected_push);
+        std::fs::write(ws.join(".oxgraft/config.toml"), "git_rails_protected_push = false\n").unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `git_rails_protected_push = false`")));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

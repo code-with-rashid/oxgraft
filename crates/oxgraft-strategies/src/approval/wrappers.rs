@@ -542,7 +542,7 @@ const GIT_PROGRAM_ENV: &[&str] = &[
 const GIT_OPAQUE_ENV: &[&str] = &["GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_CONFIG_PARAMETERS"];
 
 /// Global options that take a value (`-C dir`, `--git-dir=d`, `--git-dir d`).
-const GIT_VALUE_OPTIONS: &[&str] = &[
+pub(super) const GIT_VALUE_OPTIONS: &[&str] = &[
     "-c",
     "-C",
     "--git-dir",
@@ -555,7 +555,7 @@ const GIT_VALUE_OPTIONS: &[&str] = &[
     "--attr-source",
 ];
 /// Global options that are flags.
-const GIT_FLAGS: &[&str] = &[
+pub(super) const GIT_FLAGS: &[&str] = &[
     "-p",
     "-P",
     "--paginate",

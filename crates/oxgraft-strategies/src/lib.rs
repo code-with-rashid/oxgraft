@@ -38,6 +38,7 @@ pub fn approvals() -> Vec<Box<dyn ApprovalPolicy>> {
     vec![
         Box::new(approval::OrderedRules::default()),
         Box::new(approval::InertReads::default()),
+        Box::new(approval::GitHistoryRails::default()),
         Box::new(approval::AllowAll),
     ]
 }

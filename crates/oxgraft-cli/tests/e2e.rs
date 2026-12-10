@@ -4176,3 +4176,38 @@ fn chat_stops_what_foreground_commands_left_running() {
     let _ = Command::new("kill").args(["-KILL", &pid]).status();
     assert!(alive, "a non-interactive run stopped {pid}");
 }
+
+// GRAFT-0215, SPEC-0006 AC403 via the CLI: with the `git-rails` profile, a
+// force push and a hook skip are refused under `--yes` and an allow rule,
+// before anything on their line runs; other commands still run.
+#[test]
+fn git_rails_profile_refuses_force_pushes_and_hook_skips_under_yes() {
+    let ws = Ws::new("git-rails");
+    let model = ws.script(json!([
+        {"tool_calls": [
+            {"name": "bash", "input": {"command": "git push --force origin main; touch pushed"}},
+            {"name": "bash", "input": {"command": "sh -c 'git commit -n -m wip'; touch committed"}},
+            {"name": "bash", "input": {"command": "echo ok > fine.txt"}}
+        ]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&[
+        "run",
+        "--json",
+        "--yes",
+        "--profile",
+        "git-rails",
+        "--allow-tool",
+        "bash:git *",
+        "--model",
+        &model,
+        "ship it",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let results = tool_results(&out);
+    assert!(!results[0].0 && results[0].1.contains("rewrites or deletes history"), "{results:?}");
+    assert!(!results[1].0 && results[1].1.contains("skips the repository's git hooks"), "{results:?}");
+    assert!(results[2].0, "{results:?}");
+    assert!(!ws.0.join("pushed").exists() && !ws.0.join("committed").exists());
+    assert_eq!(ws.read("fine.txt").trim(), "ok");
+}

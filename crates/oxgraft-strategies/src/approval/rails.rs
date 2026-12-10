@@ -148,6 +148,21 @@ pub fn shell_risk_in(command: &str, roots: &[String]) -> Option<&'static str> {
     None
 }
 
+/// The git history and hook rails of [`super::GitHistoryRails`] (GRAFT-0215)
+/// for a command that runs in the workspace whose root is `roots`: the target
+/// walk of [`shell_risk_in`] with them turned on, so wrappers, scripts and
+/// variables set on the line are seen through. Any other rail the walk finds
+/// on the way is returned too.
+pub fn git_history_risk_in(command: &str, roots: &[String], rails: super::GitRails) -> Option<&'static str> {
+    // As dash reads `&>` too (see [`shell_risk_in`]).
+    if command.contains("&>")
+        && let Some(why) = super::targets::target_risk_with(&command.replace("&>", "& >"), roots, Some(rails))
+    {
+        return Some(why);
+    }
+    super::targets::target_risk_with(command, roots, Some(rails))
+}
+
 /// Whether `text` holds characters that change what it looks like without
 /// showing: controls other than tab/newline/CR, line and paragraph
 /// separators, and every [`INVISIBLE`] character (Default_Ignorable_Code_Point

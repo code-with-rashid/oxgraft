@@ -17,7 +17,7 @@ flowchart LR
     subgraph seams["Seams → strategies"]
         direction TB
         ef["<b>edit_format</b><br/>whole_file · search_replace<br/>search_replace_tolerant · apply_patch · hashline"]
-        ap["<b>approval</b><br/>ordered_rules · inert_reads · allow_all"]
+        ap["<b>approval</b><br/>ordered_rules · inert_reads · git_history_rails · allow_all"]
         sb["<b>sandbox</b><br/>none · workspace_write"]
         cx["<b>context</b><br/>pinned_then_in_order"]
     end
@@ -44,6 +44,7 @@ license and graft record, and `oxgraft strategies` prints them.
 | edit_format | `hashline` | oh-my-pi | GRAFT-0172 |
 | approval | `ordered_rules` | OpenCode | GRAFT-0002 |
 | approval | `inert_reads` | Crush | GRAFT-0047 |
+| approval | `git_history_rails` | Mistral Vibe | GRAFT-0215 |
 | approval | `allow_all` | Oxgraft | |
 | sandbox | `none` | Oxgraft | |
 | sandbox | `workspace_write` | Codex | GRAFT-0025 |
@@ -77,6 +78,7 @@ may reach the listed hosts over HTTP(S) through Oxgraft's proxy (GRAFT-0174).
 | `codex-like` | apply_patch | ordered_rules | none | GPT-5 / Codex-family models |
 | `hashline` | hashline | ordered_rules | none | edits by line number and snapshot tag; never shown lines are refused (trial) |
 | `fewer-prompts` | search_replace | inert_reads | none | `ls`, `cat`, `grep`… run without asking |
+| `git-rails` | search_replace | git_history_rails | none | force pushes, remote deletes and hook skips always ask (trial) |
 | `lean-context` | search_replace | ordered_rules | none | long sessions: old tool output pruned before compaction |
 | `trace-compaction` | search_replace | ordered_rules | none | long sessions: compaction without a model call (trial) |
 | `summary-fallback` | search_replace | ordered_rules | none | a failed compaction summary falls back to a trace (trial) |

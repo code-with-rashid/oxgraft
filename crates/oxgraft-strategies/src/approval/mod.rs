@@ -1,10 +1,12 @@
+mod history;
 mod inert;
 mod rails;
 mod signals;
 mod targets;
 mod wrappers;
+pub use history::{GitHistoryRails, GitRails};
 pub use inert::{InertReads, is_inert};
-pub use rails::{shell_risk, shell_risk_in};
+pub use rails::{git_history_risk_in, shell_risk, shell_risk_in};
 pub use targets::{ExtraRoots, workspace_roots};
 pub use wrappers::{Unwrapped, split_quoted, unwrap};
 
@@ -135,6 +137,12 @@ impl OrderedRules {
     /// [`shell_risk_in`] with this policy's workspace root and extra roots.
     pub fn shell_risk(&self, command: &str) -> Option<&'static str> {
         shell_risk_in(command, &self.extra.with(&self.workspace))
+    }
+
+    /// [`git_history_risk_in`] with this policy's workspace root and extra
+    /// roots (GRAFT-0215).
+    pub fn git_history_risk(&self, command: &str, rails: GitRails) -> Option<&'static str> {
+        git_history_risk_in(command, &self.extra.with(&self.workspace), rails)
     }
 
     fn decide_one(&self, tool: &str, resource: &str) -> (Decision, Option<&Rule>) {
