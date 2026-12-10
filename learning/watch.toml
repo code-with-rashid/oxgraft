@@ -127,7 +127,7 @@ license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
 status = "archived"
-last_reviewed = ""
+last_reviewed = "v3.54.0"
 focus = ["modes"]
 notes = "Archived upstream (checked 2026-11-24). Keep for history; do not expect releases."
 
@@ -139,7 +139,7 @@ repo = "continuedev/continue"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v2.0.0-vscode"
+last_reviewed = "v2.1.0-vscode"
 tag_pattern = "^v\\d+\\.\\d+\\.\\d+-vscode$"
 focus = ["ide", "checks"]
 
@@ -284,7 +284,7 @@ license = "AGPL-3.0-only"
 spdx = "AGPL-3.0"
 language = "Rust"
 policy = "clean-room"
-last_reviewed = "master@fe7a4cc"
+last_reviewed = "master@81190eb"
 status = "manual"  # releases untagged since 2026-06; reviewed at a master commit
 focus = ["approval_ux", "hosting_other_agents"]
 

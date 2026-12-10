@@ -13,6 +13,7 @@ status: reviewed
 
 Reviewed at `v0.73.0` from upstream docs (and source where marked **Verified**, policy permitting).
 Claims without "Verified" are what the docs say.
+The 2026-12-10 round also read `v0.74.0-preview.0` and `main` up to 35ffa2f (nightly `v0.75.0-nightly.20261210`); `last_reviewed` stays at the newest stable tag, which is still `v0.73.0`.
 
 > Note at v0.71.1: the README says the project is for enterprise Gemini Code Assist only (no free tier) and is "not tuned for the Gemini 4 series"; it should not be used for model benchmarks. [README](https://github.com/google-gemini/gemini-cli/blob/v0.71.1/README.md)
 
@@ -43,6 +44,10 @@ Claims without "Verified" are what the docs say.
 - (v0.72.1 only; not in v0.73.0, see Limitations) One deadline per network tool call that covers all retries, and an await that returns at the deadline even if the inner call ignores cancellation. [web-search.ts](https://github.com/google-gemini/gemini-cli/blob/v0.72.1/packages/core/src/tools/web-search.ts), [abortable.ts](https://github.com/google-gemini/gemini-cli/blob/v0.72.1/packages/core/src/utils/abortable.ts)
 - MCP OAuth endpoints must share the issuer's origin; URLs with userinfo are refused; the origin is shown at the prompt. [oauth-utils.ts](https://github.com/google-gemini/gemini-cli/blob/v0.73.0/packages/core/src/mcp/oauth-utils.ts), [#30454](https://github.com/google-gemini/gemini-cli/commit/b2f046fbe32d697a19fd5ea6882e82febcfd24f2)
 
+- (main, after v0.74.0-preview.0) A workspace `.env` can no longer set `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS` or `NODE_TLS_REJECT_UNAUTHORIZED` (only `~/.env` and `~/.gemini/.env` can, compared by real path, case-insensitively on macOS/Windows), so a cloned repository can't route the CLI's API traffic through its own proxy or CA; the Google-credential MCP auth provider now requires `https:` for every configured URL ([#30711](https://github.com/google-gemini/gemini-cli/commit/35ffa2f5c33482848418bda71b8e3585b93d2d6b)). Oxgraft loads no workspace `.env` and sandboxed commands get proxy variables rewritten (`sandbox_net.rs`), so this class does not apply.
+- (v0.74.0-preview.0) The web-search deadline lost in v0.73.0 is back on `main`: one time limit per search over all retries, and retries stop on abort ([#30415](https://github.com/google-gemini/gemini-cli/commit/d2d10b90a3213704c77c31b58cbb5669cfdadecd)).
+- (main) `hooks migrate` warns that a `SessionStart` hook with the `compact` matcher (a Claude Code idiom) never fires, and the docs point to `PreCompress` instead ([#30713](https://github.com/google-gemini/gemini-cli/commit/ca19a375d7845cd426b342c58cfb065783b401c3)): a migration that says what it can't carry over.
+
 ## Limitations to avoid
 
 - Workspace `.gemini/policies` rules have no effect (documented as broken).
@@ -52,11 +57,12 @@ Claims without "Verified" are what the docs say.
 - Cannot use non-Google model providers.
 - Utility calls silently fall back across model tiers.
 - Until v0.72.0-preview.1, policy rules were bypassed by prefix wrappers (`timeout 5 rm …`, `env … git push`) and a DENY rule was only applied after parsing succeeded on some paths. [commit](https://github.com/google-gemini/gemini-cli/commit/0469ffba560b1e429cdb2f5686d7b911672064ca)
-- Until v0.72.1, and again from v0.73.0, a stalled web search (or one retried forever) blocked the agent until the user cancelled. [commit](https://github.com/google-gemini/gemini-cli/commit/7f9f7ea3c2487367497398883d9dc220f39961c5)
+- Until v0.72.1, and again in v0.73.0 (fixed again in v0.74.0-preview.0), a stalled web search (or one retried forever) blocked the agent until the user cancelled. [commit](https://github.com/google-gemini/gemini-cli/commit/7f9f7ea3c2487367497398883d9dc220f39961c5)
 - Until v0.72.0, the local A2A HTTP server accepted unauthenticated requests. [commit](https://github.com/google-gemini/gemini-cli/commit/aafdfdfb50b57fda86165323014477796870d3ea)
 - `extensions install --consent` skips both the prompt and the summary of what the extension adds. [reference.md](https://github.com/google-gemini/gemini-cli/blob/v0.72.1/docs/extensions/reference.md)
 - Fixes shipped only in a patch release can be lost in the next minor: v0.73.0 drops the 60 s web-search deadline and the abort signal in the retry loop that v0.72.1 added (**Verified**, [compare](https://github.com/google-gemini/gemini-cli/compare/v0.72.1...v0.73.0)). A regression test pinned to the fix would have caught it.
 - `docs/changelogs/latest.md` at v0.73.0 still describes v0.71.0 ([latest.md](https://github.com/google-gemini/gemini-cli/blob/v0.73.0/docs/changelogs/latest.md)): release notes can't be relied on; read the commits.
+- Until #30711 (after v0.74.0-preview.0), a project `.env` could set proxy and TLS variables (`HTTPS_PROXY`, `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED=0`) for the CLI itself ([#30711](https://github.com/google-gemini/gemini-cli/commit/35ffa2f5c33482848418bda71b8e3585b93d2d6b)): workspace configuration must not reach the harness's own transport.
 
 ## Change log of our reviews
 
@@ -65,3 +71,4 @@ Claims without "Verified" are what the docs say.
 | 2026-11-25 | first review at v0.71.1 | research agent for the Oxgraft build session | sandbox expansion, JIT GEMINI.md, checkpoints with pending call; sandbox off by default, Google-only |
 | 2026-12-08 | v0.71.1 → v0.72.1 (11 commits incl. 2 large cherry-picks; source read, policy adapt) | autopilot review agent | Wrapper-aware shell policy (prefix utilities, `-c` shells, cmd/pwsh, depth-5 fail-closed), content-hash re-consent on extension updates, resume = last active, 60 s web-search deadline over retries, A2A server bearer auth. **Verified in Oxgraft:** our deny rules are bypassed by `timeout`/`env`/`bash -c` wrappers; trust is by path only; `--resume last` picks the last started session |
 | 2026-12-09 | v0.72.1 → v0.73.0 (11 commits, `git diff v0.72.1 v0.73.0`; source read, policy adapt; GitHub release API blocked in this session) | autopilot review agent | Mostly the `main` landing of the v0.72.x cherry-picks (wrapper-aware policy, content-hash consent, MCP OAuth origin pinning, hook-name sanitising in telemetry) plus ACP `session/close` and `GOOGLE_CLOUD_PROJECT_ID`. **Regression verified:** the v0.72.1 web-search deadline is not in v0.73.0. No new proposal: Oxgraft's MCP HTTP client has no OAuth discovery (only static headers), so origin pinning applies only once it does |
+| 2026-12-10 | v0.73.0 → v0.74.0-preview.0 and `main`@35ffa2f (10 commits; source read for #30711 and #30713, policy adapt) | watch round agent (iterations 880–884) | Quiet week: the v0.72.1 web-search deadline returns (preview), workspace `.env` can't set proxy/TLS variables, Google-credential MCP auth requires HTTPS, `hooks migrate` warns about `SessionStart` `compact`. No new proposal: Oxgraft loads no workspace `.env`. `last_reviewed` stays `v0.73.0` (no newer stable) |

@@ -3,7 +3,7 @@ id: warp
 repo: warpdotdev/warp
 license: AGPL-3.0-only
 policy: clean-room
-last_reviewed: "master@fe7a4cc"
+last_reviewed: "master@81190eb"
 status: partial
 ---
 
@@ -23,6 +23,9 @@ Reviewed at the HEAD of the default branch, **`master`** (`fe7a4cc`, 2026-12-07;
 [FAQ](https://github.com/warpdotdev/warp/blob/fe7a4ccb453e5aa0d0d9d71921c34ed27a70f7db/FAQ.md), product specs
 (`specs/*/PRODUCT.md`) and commit messages only**. No source file was opened (clean-room). Status `partial`: the
 agent's prompts, tools and context handling are server-side and not observable from the repo.
+
+Re-read on 2026-12-10 at `master@81190eb` (18 commits since `fe7a4cc`), again from commit messages only; nothing was
+tagged in between.
 
 ## By seam
 
@@ -61,6 +64,19 @@ agent's prompts, tools and context handling are server-side and not observable f
 - **In-context permission nudges** the first time a permission matters (one-shot "speedbump").
   [QUALITY-512 PRODUCT.md](https://github.com/warpdotdev/warp/blob/fe7a4ccb453e5aa0d0d9d71921c34ed27a70f7db/specs/QUALITY-512-ask-user-question-speedbump/PRODUCT.md)
 
+- **A resumed hosted session gets the prompt of the launch at hand.** Claude Code over ACP stores a session's system
+  prompt when the session is created and reuses it on every later launch, so a prompt sent on `session/resume` or
+  `session/load` was accepted and silently ignored; a resumed run therefore missed new instructions (a session-handoff
+  checklist). Warp now sends the prompt on every request that opens a session with `snapshot: false`, so it is
+  rendered per launch. [commit 3c6010c](https://github.com/warpdotdev/warp/commit/3c6010cd9d0d3808c412832a2039920b9ee49f37). Oxgraft's
+  `pin_system_prompt` already re-pins on a changed base with a warning (GRAFT-0160, SPEC-0003 AC153/AC155).
+- **Adapter notices are not model output.** pi-acp streams its extension notifications (`MCP: 1 servers connected`)
+  as `agent_message_chunk`s tagged `_meta.piAcp.notify`; Warp drops them instead of appending them to the agent's reply.
+  [commit 1121034](https://github.com/warpdotdev/warp/commit/11210342894a06d1d656d9b71e5f7c8ae81f7ab8)
+- **Agent messages and lifecycle events from one ordered inbox**, delivered to a hosted harness in server order as one
+  `[Agent inputs]` block and acknowledged in one batch only after the turn driver accepted them.
+  [commit 81190eb](https://github.com/warpdotdev/warp/commit/81190ebc0986f292994b4324d7935e17501af381)
+
 ## Limitations to avoid
 
 - With auto-approve / fast forward on, denylisted commands run without confirmation by default
@@ -75,9 +91,18 @@ agent's prompts, tools and context handling are server-side and not observable f
   formats pass through.
 - The ACP socket bridge assumes driver, shell and agent share one OS instance; sandboxed, WSL or SSH sessions are out of
   scope ([commit 81e5532](https://github.com/warpdotdev/warp/commit/81e5532274e523554070ec46f568059bde337544)).
+- Restored history inserted after bootstrap was not marked restored, so every follow-up on a prewarmed sandbox
+  re-uploaded the whole conversation as shared scrollback (151 MB, past a 5 s timeout) until
+  [commit 4028eee](https://github.com/warpdotdev/warp/commit/4028eee1adcacd2051e58edaf43edb1d91aca48c): replayed history must stay distinguishable from new
+  output on every resume path.
+- Third-party harnesses in cloud runs get the team's model gateway credentials at startup (BYOE,
+  [commit 73222f5](https://github.com/warpdotdev/warp/commit/73222f58f6ee735c94937ff4202156a3e508209d)) and assignment commands can export new variables
+  into the harness environment ([commit 7c3f1f9](https://github.com/warpdotdev/warp/commit/7c3f1f9e7850e430c13d478f3bd73f0826c24829)); the messages describe
+  reserved-name and credential protections, but whether a hosted agent can read the gateway key is not observable here.
 
 ## Change log of our reviews
 
 | Date | Upstream range | Reviewer | Summary |
 |---|---|---|---|
 | 2026-12-08 | first review at master@fe7a4cc (clean-room: README, FAQ, product specs, commit messages) | autopilot review agent | Client only; agent harness is server-side. Hosts Claude Code/Codex/Gemini/Pi via PTY and ACP harnesses with Warp's permission policy in front; edit-before-approve shell prompts; org+user denylist that beats AgentDecides; unattended needs-input → Blocked without sending Enter. Auto-approve bypasses the denylist by default; no local sandbox |
+| 2026-12-10 | master@fe7a4cc → master@81190eb (18 commits; clean-room: commit messages only) | watch round agent (iterations 880–884) | Cloud-runner plumbing: shared ACP inbox for agent messages and lifecycle events, assignment commands after sandbox assignment, BYOE gateways for hosted harnesses, GitHub-verified commit publication prototype. Hosted Claude Code now gets the launch's system prompt on resume (`snapshot: false`); Pi adapter notices dropped instead of shown as model output; restored history no longer re-shared on every follow-up. No new proposal: Oxgraft already re-pins a changed base prompt on resume (GRAFT-0160) |
