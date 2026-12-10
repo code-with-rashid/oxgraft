@@ -1071,6 +1071,62 @@ scripts) without letting a cloned repository run code unasked.
   such as `./tools/clean.sh` runs on `git add`. Strict mode does not pin
   those files or refuse such hooks; a `git` hook in a repository
   configured like this runs workspace code the agent may have changed.
+- **AC167** (review, iteration 815; amends AC136) Reading a hook never
+  panics: a multi-byte letter after an option's dash (`mytool -é`) and
+  `xargs -I` with no replace string (`xargs -I`, `xargs -I <<EOF…`) are read
+  like any other text, and every prefix of the odd commands the tests hold,
+  with a multi-byte letter put in at any place, reads without a panic.
+- **AC168** (review, iteration 816; amends AC122, AC136 and AC158) A
+  command that may or may not run is read as such. In the branches of `if`
+  and `case`, the body of `while`, `until` and `for`, after `&&` and `||`,
+  in a pipeline (each member may run in a subshell, or the last in the
+  shell with bash's `lastpipe`) and in a list run in the background, what a
+  command sets holds inside that branch; afterwards a variable whose value
+  differs between the ways through can't be read (`x=./a.sh; if false;
+  then x=./b.sh; fi; sh $x`, `false && x=…`, `{ x=…; } | true`), and a
+  `PATH` set or unset on one way only (`true || unset PATH`, `unset PATH |
+  true`, `unset PATH & wait`) is looked up both ways, so each program it
+  may find is pinned. A loop's body is read again from the state it may
+  leave (a variable or the directory it changes is seen the next time
+  round), up to 256 times in a command; beyond that the hook is not
+  modelled. A variable set to `$!` (or `$$`, `$?`, `$#`) holds a number, so
+  `wait $pid` after `pid=$!` is not `wait -p`; `wait` given other text that
+  can't be read is refused saying it may be `-p`.
+- **AC169** (review, iteration 817; amends AC136 and AC155) `HOME`,
+  `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and any other `XDG_*` variable that the
+  hook sets (by assignment, `export`, `env`, `${…:=…}`) to anything other
+  than the value it inherits are not modelled: git reads `.gitconfig` (a
+  `core.fsmonitor` runs a program) and Python `usercustomize.py` below
+  them (`HOME=. git status`, `HOME=. python3 ./x.py`).
+- **AC170** (review, iteration 818; amends AC156 and AC157) The words a
+  test collector may take as directories are only those after its own name:
+  a runner's options before it are the runner's (`npx -p ./pkg jest`, `npx
+  --package ./pkg jest`, `uv run --directory ./x pytest` are not data). The
+  program a runner runs is no option's value (`pnpm -r test` beside a
+  `test/` directory). The values of options known to name packages or test
+  specs are data: `--filter`/`-F` for `pnpm` and `turbo`, `-w`/`--workspace`
+  for `npm`, `-p`/`--package` for `cargo`, `--spec` for `cypress` (also
+  glued, `--filter=web`). Options that change where scripts come from
+  (`npm --prefix`, `yarn --cwd`, `pnpm --dir`, `-C`) still count as giving
+  the directory.
+- **AC171** (review, iteration 819; amends AC156) `.`, `./`, `..`, `../`
+  and Go's `...` patterns (`./...`, `dir/...`) name a directory (the one the
+  pattern starts in): given to a program the scan doesn't know that is not a
+  test collector (AC156) they count as giving it that directory (`run-parts
+  .`, `npx .`, `go run .`, `go generate ./...`); data programs and
+  collectors (`prettier --write .`, `go test ./...`) take them as before.
+- **AC172** (review, iteration 820; amends AC157) A name pinned as not a
+  file that becomes a file while the hook runs is taken as the hook's own
+  output (`go build -o app ./cmd/app`, `make tags`): its next run is not
+  refused, and what the file holds when each run ends is what the next run
+  checks, so a file changed between runs is refused. The check after a run
+  looks at these names too. A file there before the hook made one is
+  refused as before.
+- **AC173** (review, iteration 821) Reading a hook takes bounded time and
+  memory: a command with many open braces is read in linear time, a `cd`
+  that may lead to more than 16 directories (or a list of directories or
+  `PATH` values that grows past 16) leaves them unknown, and a value longer
+  than 64 KiB can't be read.
 - **AC174** (review fix, iteration 823; amends AC160) On Unix the exit
   watcher sees a stdio MCP server's exit without reaping it (`waitid`
   with `WNOWAIT`), stops what is left in its process group, and only

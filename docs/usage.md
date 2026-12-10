@@ -448,7 +448,10 @@ every construct in it. Anything else is refused, with a warning that names
 the hook, even when it looks harmless. Oxgraft models these constructs:
 
 - Plain commands, pipelines, `&&`/`||`/`;`, `if`/`while`/`for`/`case`, and
-  subshells.
+  subshells. A variable assigned in only one branch, a loop body, a
+  pipeline or the background may or may not be set afterwards, so it
+  becomes unknown; a `PATH` changed (or `unset`) that way is looked up both
+  ways.
 - Quotes and literal paths.
 - Variables Oxgraft can follow, including when they are word-split and
   globbed unquoted. Changing `IFS` makes a variable unknown.
@@ -479,8 +482,18 @@ These constructs are refused:
   doesn't know.
 - A directory given to an interpreter as its script, or to a program
   Oxgraft doesn't know (`run-parts ./hooks`, `go run ./cmd`, `npx ./pkg`,
-  `make -C sub`); test runners that only collect tests from it (`pytest
-  tests/`, `go test ./pkg`, `jest`, `vitest`, `mocha`) are fine.
+  `make -C sub`, and `.`, `..` or `./...` too: `go run .`, `npx .`); test
+  runners that only collect tests from it (`pytest tests/`, `go test
+  ./...`, `jest`, `vitest`, `mocha`) are fine, but not a runner's own
+  options before them (`npx -p ./pkg jest`, `uv run --directory ./x
+  pytest`). Package and spec names are not paths: `pnpm --filter web`,
+  `pnpm -F web`, `turbo --filter web`, `npm -w web`, `cargo test -p api`
+  and `cypress run --spec e2e` run. Options that move where scripts come
+  from (`npm --prefix web`, `yarn --cwd web`, `pnpm --dir web`) are refused
+  when they name a workspace directory.
+- `HOME`, `XDG_CONFIG_HOME` or another `XDG_*` variable set by the hook
+  to anything but the value it inherits: git, Python and others read
+  their configuration and start-up code there.
 - `xargs -I {}` (or `-i`, `--replace`) where `{}` names the program, a
   script or code, or is given to a program Oxgraft doesn't know.
 - `git` subcommands outside the common built-in ones (`git lfs`,
@@ -510,11 +523,15 @@ These constructs are refused:
 - Quoting that `sh` and bash read differently: `$'…'`, `$"…"`, and a `'`
   inside a double-quoted `${…}`.
 - Variables the shell sets itself (`$_`, `$OLDPWD`, `$RANDOM`,
-  `$BASH_REMATCH`, `$REPLY`, …), `wait -p`, and bash's `{fd}<file`.
+  `$BASH_REMATCH`, `$REPLY`, …), `wait -p` (or `wait` given text that
+  could be `-p`; `wait $!` and `wait $pid` after `pid=$!` are fine), and
+  bash's `{fd}<file`.
 - A here-document line ending in `\` (unless the delimiter is quoted).
 - `jobs -x`, `complete`, and a builtin named by a quoted or expanded word
   (`"eval"`, `\cd`).
-- Expansions nested more than 32 deep.
+- Expansions nested more than 32 deep, a `cd` that may lead to more than
+  16 directories, a value longer than 64 KiB, and loops whose state
+  changes more than Oxgraft follows.
 
 git itself still runs what the repository's protected configuration and
 hooks name, and that configuration can name files the agent can edit:
@@ -526,7 +543,9 @@ workspace code the agent may have changed.
 
 A bare word given to a program Oxgraft doesn't know (`mytool hook`) that
 names a workspace file is refused; one that names nothing yet, or a
-directory, runs, and the hook is refused later if a file appears there.
+directory, runs, and the hook is refused later if a file appears there,
+unless the hook made that file itself while it ran (`go build -o app`,
+`make tags`): its output is then checked to hold what the hook left.
 Option values glued on (`-s./x.sh`) and response files (`@./list`) count
 as paths. After `unset PATH` a bare program is looked up in the current
 directory, as the shell does, and pinned there.

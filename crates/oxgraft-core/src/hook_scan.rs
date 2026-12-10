@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// What the scan needs to know about how the hook will run.
 pub struct ScanEnv<'a> {
@@ -116,7 +117,7 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
     let mut s = Scanner {
         env,
         out: HookFiles::default(),
-        vars: HashMap::new(),
+        vars: Rc::default(),
         tainted: false,
         path: match &env.path {
             None => Search::Unset,
@@ -128,6 +129,7 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
         noglob: false,
         ifs_set: false,
         ints: Vec::new(),
+        passes: 0,
     };
     s.run(command, Some(vec![env.start.to_path_buf()]));
     let mut out = s.out;
@@ -192,6 +194,9 @@ enum Part {
     /// write may have chosen (a variable `read` or a substitution set).
     Output(String),
     Unknown(String),
+    /// A variable known to hold a number whose value is not followed
+    /// (`pid=$!`), once expanded (SPEC-0005 AC168).
+    Number(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -994,6 +999,8 @@ enum Search {
     /// No `PATH`: the shell's default, outside any workspace.
     Unset,
     Known(String),
+    /// One of these, depending on which way the command went (AC168).
+    Either(Vec<Search>),
     Unknown,
 }
 
@@ -1118,15 +1125,132 @@ fn search_entries(path: &str) -> std::str::Split<'_, char> {
     path.split(':')
 }
 
+/// The most directories a command is followed in, or `PATH` values a
+/// lookup is made on: beyond it they count as unknown (SPEC-0005 AC173).
+const MAX_PLACES: usize = 16;
+
+/// The longest value a variable is followed with; a longer one counts as
+/// unknown (SPEC-0005 AC173).
+const MAX_VALUE: usize = 64 * 1024;
+
+/// `cwds`, or unknown when there are more than [`MAX_PLACES`] (AC173).
+fn capped(cwds: Cwds) -> Cwds {
+    cwds.filter(|c| c.len() <= MAX_PLACES)
+}
+
 fn union(a: &Cwds, b: &Cwds) -> Cwds {
     match (a, b) {
         (Some(a), Some(b)) => {
             let mut all = a.clone();
-            all.extend(b.iter().filter(|d| !a.contains(d)).cloned());
-            Some(all)
+            for d in b {
+                if all.len() > MAX_PLACES {
+                    return None;
+                }
+                if !all.contains(d) {
+                    all.push(d.clone());
+                }
+            }
+            capped(Some(all))
         }
         _ => None,
     }
+}
+
+/// The `PATH` searches either of two ways through the command may leave
+/// (SPEC-0005 AC168).
+fn either(a: &Search, b: &Search) -> Search {
+    if a == b {
+        return a.clone();
+    }
+    let mut all = Vec::new();
+    for s in [a, b] {
+        match s {
+            Search::Unknown => return Search::Unknown,
+            Search::Either(list) => all.extend(list.iter().cloned()),
+            s => all.push(s.clone()),
+        }
+    }
+    let mut seen: Vec<Search> = Vec::new();
+    for s in all {
+        if !seen.contains(&s) {
+            seen.push(s);
+        }
+    }
+    if seen.len() > MAX_PLACES { Search::Unknown } else { Search::Either(seen) }
+}
+
+/// `a` and `b` as one state: either way through the command (SPEC-0005
+/// AC168). A variable whose value differs between the two, or that only
+/// one sets, can't be known; `PATH` may be either.
+fn merged(a: &mut State, b: &State) {
+    if !Rc::ptr_eq(&a.vars, &b.vars) {
+        let mut names: Vec<String> = b.vars.keys().filter(|n| a.vars.get(*n) != b.vars.get(*n)).cloned().collect();
+        names.extend(a.vars.keys().filter(|n| !b.vars.contains_key(*n)).cloned());
+        if !names.is_empty() {
+            let vars = Rc::make_mut(&mut a.vars);
+            for name in names {
+                vars.insert(name, None);
+            }
+        }
+    }
+    a.tainted |= b.tainted;
+    a.path = either(&a.path, &b.path);
+    // Globbing is off only when it is off both ways.
+    a.noglob &= b.noglob;
+    a.ifs_set |= b.ifs_set;
+    a.ints.retain(|n| b.ints.contains(n));
+}
+
+/// `a` (when there is one) and `b` as one state.
+fn joined(a: Option<Box<State>>, b: Box<State>) -> Box<State> {
+    match a {
+        Some(mut a) => {
+            merged(&mut a, &b);
+            a
+        }
+        None => b,
+    }
+}
+
+/// A compound command being read (SPEC-0005 AC168): where it started and,
+/// for those that branch, the state each way through it may leave.
+struct Frame {
+    kind: FrameKind,
+    /// The lists inside it.
+    level: Level,
+}
+
+enum FrameKind {
+    /// `{ …; }`
+    Brace,
+    /// `( … )`: a subshell; what it sets is put back when it ends.
+    Sub(Box<State>),
+    /// `if`: the state after the condition that led to the branch being
+    /// read, and the states the branches read so far (and none) may leave.
+    If { branch: Option<Box<State>>, ways: Option<Box<State>> },
+    /// `case`: the state the patterns are matched in, and the ways so far.
+    Case { branch: Box<State>, ways: Box<State> },
+    /// `while`, `until`, `for`, `select`: its body may run any number of
+    /// times, so it is read again from the merged state until that holds
+    /// still (at most [`MAX_PASSES`] times in a command).
+    Loop { at: usize, start: Box<State> },
+}
+
+/// The most times loop bodies are read again in one scan (AC168).
+const MAX_PASSES: usize = 256;
+
+/// An and-or list being read (SPEC-0005 AC168), and the pipeline in it.
+#[derive(Default)]
+struct Level {
+    /// The state where the current pipeline started (when it has a `|`).
+    pipe_start: Option<Box<State>>,
+    /// The state where the current and-or list started (when it may end in `&`).
+    list_start: Option<Box<State>>,
+    piped: bool,
+    /// States that skip ahead to the next `||` (a command failed) or `&&`
+    /// (one succeeded).
+    skip_fail: Option<Box<State>>,
+    skip_ok: Option<Box<State>>,
 }
 
 #[derive(Clone)]
@@ -1135,7 +1259,7 @@ struct State {
     /// Directories a `cd … &&` left behind: the command after the `&&` chain
     /// may run there too, if the `cd` failed.
     pending: Cwds,
-    vars: HashMap<String, Option<String>>,
+    vars: Rc<HashMap<String, Option<String>>>,
     tainted: bool,
     path: Search,
     noglob: bool,
@@ -1146,7 +1270,7 @@ struct State {
 struct Scanner<'a> {
     env: &'a ScanEnv<'a>,
     out: HookFiles,
-    vars: HashMap<String, Option<String>>,
+    vars: Rc<HashMap<String, Option<String>>>,
     /// A command may have changed any variable in a way that can't be followed.
     tainted: bool,
     /// The `PATH` commands are looked up on.
@@ -1160,6 +1284,8 @@ struct Scanner<'a> {
     ifs_set: bool,
     /// Variables arithmetic assigned: they hold a number (AC140).
     ints: Vec<String>,
+    /// How many times loop bodies were read again (AC168).
+    passes: usize,
 }
 
 /// Reserved words that may come before a command (`then ./x`).
@@ -2306,7 +2432,7 @@ fn written_path(t: &str) -> bool {
     if t.is_empty() || t.contains("://") {
         return false;
     }
-    if matches!(t, "." | ".." | "./" | "../" | "...") || t.ends_with("/...") {
+    if here_or_above(t).is_some() {
         return false;
     }
     let sep = if cfg!(windows) { &['/', '\\'][..] } else { &['/'][..] };
@@ -2314,6 +2440,34 @@ fn written_path(t: &str) -> bool {
         return true;
     }
     t.rsplit_once('.').is_some_and(|(_, ext)| SCRIPT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// The directory `t` names when it is `.`, `..`, `./`, `../`, or Go's
+/// `...` pattern (`...`, `./...`, `dir/...`): the directory the pattern
+/// starts in (SPEC-0005 AC171).
+fn here_or_above(t: &str) -> Option<&str> {
+    match t {
+        "." | "./" | "..." => Some("."),
+        ".." | "../" => Some(".."),
+        _ => t.strip_suffix("/...").map(|d| if d.is_empty() { "/" } else { d }),
+    }
+}
+
+/// Options of known programs whose value names packages or test specs, not
+/// a path the program runs from (SPEC-0005 AC170): `pnpm --filter web`,
+/// `npm -w web`, `cargo test -p api`. Options that change where scripts
+/// come from (`--prefix`, `--cwd`, `--dir`, `-C`) are not among them.
+const PACKAGE_OPTIONS: &[(&str, &[&str])] = &[
+    ("pnpm", &["--filter", "-F"]),
+    ("turbo", &["--filter", "-F"]),
+    ("npm", &["-w", "--workspace"]),
+    ("cargo", &["-p", "--package"]),
+    ("cypress", &["--spec"]),
+];
+
+/// Whether `option` of `program` names packages (AC170).
+fn package_option(program: &str, option: &str) -> bool {
+    PACKAGE_OPTIONS.iter().any(|(p, opts)| *p == program && opts.contains(&option))
 }
 
 /// Whether `t` names a file in one of `cwds` now.
@@ -2607,6 +2761,84 @@ impl<'a> Scanner<'a> {
         self.ints = state.ints;
     }
 
+    /// The variables and options now, without the directories.
+    fn snapshot(&self) -> Box<State> {
+        Box::new(self.save(&None, &None))
+    }
+
+    /// The variables and options either way through the command may leave
+    /// (SPEC-0005 AC168): see [`merged`].
+    fn merge(&mut self, other: &State) {
+        let mut now = self.save(&None, &None);
+        merged(&mut now, other);
+        self.restore(now);
+    }
+
+    /// Whether the variables and options are as in `other`.
+    fn same(&self, other: &State) -> bool {
+        (Rc::ptr_eq(&self.vars, &other.vars) || self.vars == other.vars)
+            && self.tainted == other.tainted
+            && self.path == other.path
+            && self.noglob == other.noglob
+            && self.ifs_set == other.ifs_set
+            && self.ints == other.ints
+    }
+
+    /// A list starting now, inside a compound command or after a separator:
+    /// where it starts is kept only when the command has a `|` or `&`.
+    fn level(&self, pipes: bool, background: bool) -> Level {
+        Level {
+            pipe_start: pipes.then(|| self.snapshot()),
+            list_start: background.then(|| self.snapshot()),
+            ..Level::default()
+        }
+    }
+
+    /// After a command ending in `sep` (SPEC-0005 AC168): a pipeline's
+    /// members and a list run in the background run in subshells, whose
+    /// assignments may or may not take effect (bash's `lastpipe`); after
+    /// `&&` and `||` the next command may be skipped, and what skips it
+    /// joins the command after.
+    fn separated(&mut self, level: &mut Level, sep: &str, pipes: bool, background: bool) {
+        if matches!(sep, "|" | "|&") {
+            level.piped = true;
+            return;
+        }
+        if std::mem::take(&mut level.piped)
+            && let Some(start) = &level.pipe_start
+        {
+            self.merge(start);
+        }
+        match sep {
+            "&&" => {
+                // Failing, the next command is skipped up to a `||`;
+                // what succeeded and skipped here runs it.
+                level.skip_fail = Some(joined(level.skip_fail.take(), self.snapshot()));
+                if let Some(ok) = level.skip_ok.take() {
+                    self.merge(&ok);
+                }
+            }
+            "||" => {
+                level.skip_ok = Some(joined(level.skip_ok.take(), self.snapshot()));
+                if let Some(fail) = level.skip_fail.take() {
+                    self.merge(&fail);
+                }
+            }
+            _ => {
+                for skipped in [level.skip_ok.take(), level.skip_fail.take()].into_iter().flatten() {
+                    self.merge(&skipped);
+                }
+                if sep == "&"
+                    && let Some(start) = &level.list_start
+                {
+                    self.merge(start);
+                }
+                level.list_start = background.then(|| self.snapshot());
+            }
+        }
+        level.pipe_start = pipes.then(|| self.snapshot());
+    }
+
     /// Read `command` starting in `cwds`; the directories it may end in.
     fn run(&mut self, command: &str, cwds: Cwds) -> Cwds {
         self.depth += 1;
@@ -2621,8 +2853,9 @@ impl<'a> Scanner<'a> {
         }
         let mut cwds = cwds;
         let mut pending: Cwds = Some(Vec::new());
-        let mut stack: Vec<State> = Vec::new();
         let mut cmd = Cmd::default();
+        // Every word of `cmd` so far is a reserved word.
+        let mut reserved_only = true;
         let mut prev_pipe = false;
         let mut pipeline: Vec<Vec<Word>> = Vec::new();
         // `case` statements open, and whether a pattern (up to its `)`) is next.
@@ -2632,15 +2865,38 @@ impl<'a> Scanner<'a> {
         let mut other_fd = false;
         let traps = self.traps.len();
         let toks = &lexed.toks;
+        // Compound commands open, and the lists around them (AC168).
+        let pipes = toks.iter().any(|t| matches!(t, Tok::Op("|" | "|&")));
+        let background = toks.iter().any(|t| matches!(t, Tok::Op("&")));
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut top = self.level(pipes, background);
         let mut i = 0;
         while i <= toks.len() {
             let tok = toks.get(i);
             // Only reserved words so far: a new command starts here.
-            let starting = cmd.stdin.is_none() && cmd.words.iter().all(|w| RESERVED.iter().any(|r| w.is(r)));
+            let starting = cmd.stdin.is_none() && reserved_only;
             if cases > 0 && starting && matches!(tok, Some(Tok::Word(w)) if w.is("esac")) {
                 cases -= 1;
                 in_pattern = false;
+                if let Some(at) = frames.iter().rposition(|f| matches!(f.kind, FrameKind::Case { .. }))
+                    && let Some(Frame { kind: FrameKind::Case { ways, .. }, .. }) = frames.drain(at..).next()
+                {
+                    self.merge(&ways);
+                }
                 i += 1;
+                continue;
+            }
+            if starting
+                && let Some(Tok::Word(w)) = tok
+                && let Some(again) = self.keyword(w, i, &mut frames, &mut cwds, pipes, background)
+            {
+                // A loop's body is read again from where it starts.
+                i = again;
+                cmd = Cmd::default();
+                reserved_only = true;
+                prev_pipe = false;
+                pipeline.clear();
+                other_fd = false;
                 continue;
             }
             if in_pattern {
@@ -2664,6 +2920,10 @@ impl<'a> Scanner<'a> {
                 }
                 cases += 1;
                 in_pattern = true;
+                frames.push(Frame {
+                    kind: FrameKind::Case { branch: self.snapshot(), ways: self.snapshot() },
+                    level: self.level(pipes, background),
+                });
                 continue;
             }
             match tok {
@@ -2681,6 +2941,7 @@ impl<'a> Scanner<'a> {
                         }
                         self.double_bracket(&test, &cwds);
                     } else {
+                        reserved_only &= RESERVED.iter().any(|r| w.is(r));
                         cmd.words.push(w.clone());
                     }
                 }
@@ -2727,6 +2988,7 @@ impl<'a> Scanner<'a> {
                         _ => ";",
                     };
                     let mut done = std::mem::take(&mut cmd);
+                    reserved_only = true;
                     if sep == "(" && !done.words.is_empty() {
                         // `NAME=(…)` or `NAME() …`.
                         if done.words.last().is_some_and(|w| w.assign.is_some()) {
@@ -2760,8 +3022,23 @@ impl<'a> Scanner<'a> {
                             pipeline.push(words);
                         }
                     }
+                    // What the command's place in its lists means for what it set (AC168).
+                    if sep != "(" {
+                        let level = match frames.last_mut() {
+                            Some(f) => &mut f.level,
+                            None => &mut top,
+                        };
+                        let end = if sep == ")" { ";" } else { sep };
+                        self.separated(level, end, pipes, background);
+                    }
                     if sep == ";;" && cases > 0 {
                         in_pattern = true;
+                        // The next pattern's commands start where the patterns are matched.
+                        if let Some(Frame { kind: FrameKind::Case { branch, ways }, level }) = frames.last_mut() {
+                            merged(ways, &self.snapshot());
+                            self.restore((**branch).clone());
+                            *level = self.level(pipes, background);
+                        }
                     }
                     prev_pipe = matches!(sep, "|" | "|&");
                     if !prev_pipe {
@@ -2772,12 +3049,17 @@ impl<'a> Scanner<'a> {
                         pending = Some(Vec::new());
                     }
                     match sep {
-                        "(" => stack.push(self.save(&cwds, &pending)),
+                        "(" => frames.push(Frame {
+                            kind: FrameKind::Sub(Box::new(self.save(&cwds, &pending))),
+                            level: self.level(pipes, background),
+                        }),
                         ")" => {
-                            if let Some(state) = stack.pop() {
+                            if let Some(at) = frames.iter().rposition(|f| matches!(f.kind, FrameKind::Sub(_)))
+                                && let Some(Frame { kind: FrameKind::Sub(state), .. }) = frames.drain(at..).next()
+                            {
                                 cwds = state.cwds.clone();
                                 pending = state.pending.clone();
-                                self.restore(state);
+                                self.restore(*state);
                             }
                         }
                         _ => {}
@@ -2795,6 +3077,86 @@ impl<'a> Scanner<'a> {
         }
         self.depth -= 1;
         end
+    }
+
+    /// A reserved word that opens, divides or closes a compound command
+    /// (SPEC-0005 AC168): the branches' states are kept apart and joined
+    /// where the command ends. `Some(index)` when a loop's body is to be
+    /// read again from that token, as what it set may change what it runs
+    /// the next time round.
+    fn keyword(
+        &mut self,
+        w: &Word,
+        i: usize,
+        frames: &mut Vec<Frame>,
+        cwds: &mut Cwds,
+        pipes: bool,
+        background: bool,
+    ) -> Option<usize> {
+        let word = if w.quoted { String::new() } else { w.literal() };
+        match word.as_str() {
+            "{" => frames.push(Frame { kind: FrameKind::Brace, level: self.level(pipes, background) }),
+            "if" => frames
+                .push(Frame { kind: FrameKind::If { branch: None, ways: None }, level: self.level(pipes, background) }),
+            "while" | "until" | "for" | "select" => frames.push(Frame {
+                kind: FrameKind::Loop { at: i, start: Box::new(self.save(cwds, &None)) },
+                level: self.level(pipes, background),
+            }),
+            "then" => {
+                if let Some(Frame { kind: FrameKind::If { branch, ways }, .. }) = frames.last_mut() {
+                    // The condition failed (and there is no `else`): no branch runs.
+                    let now = self.snapshot();
+                    *ways = Some(joined(ways.take(), now.clone()));
+                    *branch = Some(now);
+                }
+            }
+            "elif" | "else" => {
+                if let Some(Frame { kind: FrameKind::If { branch: Some(branch), ways }, level }) = frames.last_mut() {
+                    *ways = Some(joined(ways.take(), self.snapshot()));
+                    self.restore((**branch).clone());
+                    *level = self.level(pipes, background);
+                }
+            }
+            "fi" => {
+                if let Some(Frame { kind: FrameKind::If { .. }, .. }) = frames.last()
+                    && let Some(Frame { kind: FrameKind::If { ways: Some(ways), .. }, .. }) = frames.pop()
+                {
+                    self.merge(&ways);
+                }
+            }
+            "}" => {
+                if let Some(Frame { kind: FrameKind::Brace, .. }) = frames.last() {
+                    frames.pop();
+                }
+            }
+            "done" => {
+                let Some(Frame { kind: FrameKind::Loop { at, start }, level }) = frames.last_mut() else {
+                    return None;
+                };
+                self.merge(start);
+                let places = union(&start.cwds, cwds);
+                if self.same(start) && places == start.cwds {
+                    frames.pop();
+                    *cwds = places;
+                    return None;
+                }
+                if self.passes < MAX_PASSES {
+                    self.passes += 1;
+                    let again = *at + 1;
+                    **start = self.save(&places, &None);
+                    *cwds = places;
+                    *level = self.level(pipes, background);
+                    return Some(again);
+                }
+                frames.pop();
+                self.unmodelled("loops whose variables or directories change more times than Oxgraft follows");
+                self.tainted = true;
+                self.path = Search::Unknown;
+                *cwds = None;
+            }
+            _ => {}
+        }
+        None
     }
 
     /// What expanding `w` does besides giving its value: the command and
@@ -2831,13 +3193,25 @@ impl<'a> Scanner<'a> {
 
     /// Set a variable the command assigns; `None` when its value can't be known.
     fn set_var(&mut self, name: &str, value: Option<String>) {
+        // Programs read their configuration and start-up code below `HOME`
+        // and the XDG directories (git's `~/.gitconfig` and its
+        // `core.fsmonitor`, Python's `usercustomize.py`): one the hook
+        // moves is not followed (SPEC-0005 AC169).
+        if (name == "HOME" || name.starts_with("XDG_"))
+            && !matches!((self.env.lookup)(name), Some(Some(v)) if value.as_ref() == Some(&v))
+        {
+            self.unmodelled(format!(
+                "`{name}` set by the hook to another value: programs read their configuration and start-up code \
+                 from there (git's `.gitconfig`, Python's `usercustomize.py`), which Oxgraft does not follow"
+            ));
+        }
         match name {
             "PATH" => self.path = Search::from(value.clone()),
             "IFS" => self.ifs_set = true,
             _ => {}
         }
         self.ints.retain(|n| n != name);
-        self.vars.insert(name.to_string(), value);
+        Rc::make_mut(&mut self.vars).insert(name.to_string(), value);
     }
 
     /// Arithmetic `text` (`$((…))`, `((…))`, `let`, `${x:N}`): bash
@@ -2992,7 +3366,7 @@ impl<'a> Scanner<'a> {
                 return match &self.path {
                     Search::Known(p) => Val::Known(p.clone()),
                     Search::Unset => Val::Known(String::new()),
-                    Search::Unknown => Val::Unknown("`$PATH`".into()),
+                    Search::Unknown | Search::Either(_) => Val::Unknown("`$PATH`".into()),
                 };
             }
             "PWD" => {
@@ -3088,7 +3462,13 @@ impl<'a> Scanner<'a> {
                         }
                         Val::Unknown(why) => {
                             into(&mut cur, &base);
-                            let part = if self.controlled_var(&name) { Part::Output(why) } else { Part::Unknown(why) };
+                            let part = if !self.tainted && self.ints.contains(&name) {
+                                Part::Number(name)
+                            } else if self.controlled_var(&name) {
+                                Part::Output(why)
+                            } else {
+                                Part::Unknown(why)
+                            };
                             cur.as_mut().expect("just set").parts.push(part);
                         }
                     },
@@ -3171,6 +3551,10 @@ impl<'a> Scanner<'a> {
                 Part::Found => return Val::Unknown("a file `find` finds".into()),
                 Part::Special(c) => return Val::Unknown(format!("`${c}`")),
                 Part::Param(_, why) | Part::Output(why) | Part::Unknown(why) => return Val::Unknown(why.clone()),
+                Part::Number(name) => return Val::Unknown(format!("`${name}`, a number set by the command")),
+            }
+            if out.len() > MAX_VALUE {
+                return Val::Unknown("a value longer than Oxgraft follows".into());
             }
         }
         if glob && !self.noglob {
@@ -3226,6 +3610,13 @@ impl<'a> Scanner<'a> {
         let path = match path {
             Search::Unset => return,
             Search::Known(p) => p.clone(),
+            // Looked up on each `PATH` the command may have then (AC168).
+            Search::Either(list) => {
+                for path in list {
+                    self.lookup(name, path, cwds);
+                }
+                return;
+            }
             Search::Unknown => {
                 self.unreadable(format!("`{name}` is looked up on a `PATH` that can't be read"));
                 return;
@@ -3315,6 +3706,10 @@ impl<'a> Scanner<'a> {
                 // a subshell: afterwards the variable is one or the other.
                 let value = if cmd.apart { None } else { self.assigned(w, cwds) };
                 self.set_var(&name, value);
+                // `pid=$!`: a number (AC168).
+                if matches!(w.parts.as_slice(), [Part::Special('!' | '$' | '?' | '#')]) {
+                    self.ints.push(name);
+                }
             }
             return None;
         }
@@ -3346,8 +3741,8 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             match old {
-                Some(v) => self.vars.insert(name.clone(), v),
-                None => self.vars.remove(&name),
+                Some(v) => Rc::make_mut(&mut self.vars).insert(name.clone(), v),
+                None => Rc::make_mut(&mut self.vars).remove(&name),
             };
             if name == "PATH" {
                 self.path = path.clone();
@@ -3580,7 +3975,7 @@ impl<'a> Scanner<'a> {
                 // A word holding the replace string is the input's text:
                 // never the literal file it names (SPEC-0005 AC154).
                 if let Some(r) = &replace {
-                    for w in &mut words[k..] {
+                    for w in words.get_mut(k..).unwrap_or_default() {
                         let text = match self.value(w, cwds) {
                             Val::Known(t) => t,
                             _ => w.literal(),
@@ -3600,7 +3995,7 @@ impl<'a> Scanner<'a> {
             if name == "watch" && !exec {
                 // `watch CMD…` hands its words, joined, to `sh -c`.
                 let mut code = String::new();
-                for w in &words[k..] {
+                for w in words.get(k..).unwrap_or_default() {
                     match self.value(w, &here) {
                         Val::Known(t) => {
                             code.push_str(&t);
@@ -3782,10 +4177,17 @@ impl<'a> Scanner<'a> {
         };
         // Whether some argument is, or may be, an option holding `letter`
         // (`$!` and the like are numbers).
+        // Whether a word that can't be read is a number all the same: `$!`
+        // and the like, or a variable set from one (`pid=$!`, AC168).
+        let number = |w: &Word| {
+            let mut parts = w.parts.iter().filter(|p| !matches!(p, Part::Lit(l) if l.is_empty()));
+            matches!(parts.next(), Some(Part::Special('!' | '$' | '?' | '#') | Part::Number(_)))
+                && parts.next().is_none()
+        };
         let option = |letter: char| {
             (0..args.len()).any(|n| match lit(n) {
                 Some(t) => t.starts_with('-') && t.contains(letter),
-                None => !matches!(args[n].parts.as_slice(), [Part::Special('!' | '$' | '?' | '#')]),
+                None => !number(&args[n]),
             })
         };
         match name {
@@ -3875,9 +4277,17 @@ impl<'a> Scanner<'a> {
             }
             "wait" => {
                 // `wait -p NAME` stores a job's id in `NAME` (AC150).
-                if option('p') {
+                let given = (0..args.len()).any(|n| lit(n).is_some_and(|t| t.starts_with('-') && t.contains('p')));
+                if given {
                     self.tainted = true;
                     self.unmodelled("`wait -p`, which assigns a variable, is not modelled");
+                } else if option('p') {
+                    // Text that can't be read may be `-p` (AC168).
+                    self.tainted = true;
+                    self.unmodelled(
+                        "`wait` is given text that can't be read, which may be the option `-p` (it assigns a \
+                         variable); give it `$!` or a variable set to `$!`",
+                    );
                 }
             }
             "printf" => {
@@ -3902,7 +4312,14 @@ impl<'a> Scanner<'a> {
                                 self.unmodelled("`read -a` assigns an array, which is not modelled");
                             }
                         }
-                        _ => self.name_arg(args.get(n), cwds, &format!("`{name}`")),
+                        _ => {
+                            self.name_arg(args.get(n), cwds, &format!("`{name}`"));
+                            // It assigns what it reads (AC169: `read HOME`).
+                            if let Some(v) = lit(n).filter(|v| valid_name(v)) {
+                                let v = v.to_string();
+                                self.set_var(&v, None);
+                            }
+                        }
                     }
                     n += 1;
                 }
@@ -3987,6 +4404,10 @@ impl<'a> Scanner<'a> {
                 Val::Known(_) => {}
                 _ => return None,
             }
+        }
+        if out.len() > MAX_PLACES {
+            self.unmodelled("a `cd` that may lead to more directories than Oxgraft follows");
+            return None;
         }
         Some(out)
     }
@@ -4794,17 +5215,26 @@ impl<'a> Scanner<'a> {
             None => file_name(program),
         };
         let sub = text_of(self, sub);
-        let dirs_are_data =
+        let collects =
             DIR_COLLECTORS.iter().any(|(p, subs)| *p == collector && (subs.is_empty() || subs.contains(&sub.as_str())));
+        // Only the words after the collector's own name are its directories:
+        // a runner's options before it (`npx -p ./pkg jest`, `uv run
+        // --directory ./x pytest`) are the runner's (SPEC-0005 AC170).
+        let own = first.map_or(0, |at| at + 1);
+        let program_name = file_name(program);
         let mut after_option = false;
+        let mut option = String::new();
         for (i, w) in args.iter().enumerate() {
+            let dirs_are_data = collects && i >= own;
             if w.parts.contains(&Part::Found) {
                 self.unreadable(format!(
                     "`{program}` is given a file `find` finds, and Oxgraft doesn't know whether it runs it"
                 ));
                 return;
             }
-            let option_value = std::mem::take(&mut after_option);
+            // The program a runner runs is no option's value (`pnpm -r test`).
+            let option_value = std::mem::take(&mut after_option) && Some(i) != first;
+            let previous = std::mem::take(&mut option);
             let text = match self.value(w, cwds) {
                 Val::Known(t) => t,
                 _ if Self::controlled(w) => {
@@ -4817,18 +5247,31 @@ impl<'a> Scanner<'a> {
                 _ => continue,
             };
             let mut t = text.as_str();
+            // A package or spec name (`--filter web`, `--filter=web`): data (AC170).
+            let named_by = match t.split_once('=') {
+                Some((o, _)) if t.starts_with('-') => o,
+                _ if option_value => previous.as_str(),
+                _ => "",
+            };
+            if package_option(&program_name, named_by) || package_option(&collector, named_by) {
+                continue;
+            }
             // How sure the word is a path: written as one (an option's
             // value glued on, `-s./x.sh`), or also a bare name (AC157).
             let mut bare = true;
             if t.starts_with('-') {
                 match t.split_once('=') {
                     Some((_, v)) => t = v,
-                    None if !t.starts_with("--") && t.len() > 2 => {
-                        t = &t[2..];
+                    // `-x` and its value (char-aware: `-é` is an option).
+                    None if !t.starts_with("--") && t.chars().nth(2).is_some() => {
+                        let mut rest = t.chars();
+                        rest.nth(1);
+                        t = rest.as_str();
                         bare = false;
                     }
                     None => {
                         after_option = true;
+                        option = t.to_string();
                         continue;
                     }
                 }
@@ -4848,8 +5291,14 @@ impl<'a> Scanner<'a> {
                 self.command(Cmd { words: args[i..].to_vec(), stdin: stdin.clone(), apart: false }, cwds, &[]);
             }
             let given = |path: PathBuf| Given { path, program: program.to_string(), program_files: files.to_vec() };
-            if !written_path(t) && !(bare && names_file(t, cwds)) {
-                if !bare || t.is_empty() || matches!(t, "." | "..") || t.contains("://") {
+            // `.`, `..` and Go's `./...` name a directory too (AC171).
+            if let Some(dir) = here_or_above(t) {
+                if dirs_are_data {
+                    continue;
+                }
+                t = dir;
+            } else if !written_path(t) && !(bare && names_file(t, cwds)) {
+                if !bare || t.is_empty() || t.contains("://") {
                     continue;
                 }
                 // A bare name: a directory there is an option's value
@@ -5770,9 +6219,38 @@ mod tests {
             "wait -p",
             "coproc x {",
             "\"\"",
+            // SPEC-0005 AC167: non-ASCII after an option's dash, and
+            // `xargs -I` with no replace string.
+            "mytool -é",
+            "mytool -éx",
+            "go run -é",
+            "xargs -I",
+            "xargs -I <<EOF\nx\nEOF\n",
+            "xargs -i",
+            "watch -n",
+            "git -c",
+            "git clone -c",
+            "git grep -é",
+            "npx -é",
+            "env -é",
+            "sh -é",
+            "python3 -é",
+            "pnpm --filter",
+            "cargo test -p",
         ];
         for command in odd {
             let _ = scan_in(command, Some("/bin:bin:"));
+        }
+        // Every prefix of each, and each with a multi-byte letter put in at
+        // every place, reads without panicking (AC167).
+        for command in odd {
+            let cuts: Vec<usize> = command.char_indices().map(|(i, _)| i).chain([command.len()]).collect();
+            for &at in &cuts {
+                let _ = scan_in(&command[..at], None);
+                for extra in ["é", "-é", " -é", " é"] {
+                    let _ = scan_in(&format!("{}{extra}{}", &command[..at], &command[at..]), None);
+                }
+            }
         }
         let deep = "eval ".repeat(20) + "./x";
         assert!(scan_in(&deep, None).unreadable.iter().any(|u| u.contains("too deep")));
@@ -6457,5 +6935,139 @@ mod tests {
             assert!(shown(&scan_in("git remote update", Some("/nope")).files).contains(&"/nope/ssh".to_string()));
         }
         assert!(!strict("git remote add x ext::sh").is_empty());
+    }
+
+    /// The files `command` runs on `PATH` `path`, sorted, and whether
+    /// anything is unreadable or not modelled.
+    fn sorted_files(command: &str, path: Option<&str>) -> (Vec<String>, bool) {
+        let out = scan_in(command, path);
+        let mut files = shown(&out.files);
+        files.sort();
+        files.dedup();
+        (files, !(out.unreadable.is_empty() && out.strict_unreadable.is_empty()))
+    }
+
+    // SPEC-0005 AC168 (review, iteration 816): an assignment made in one
+    // branch (`if`, `case`, a loop's body, after `&&` or `||`), in a
+    // pipeline or in the background may or may not have taken effect: a
+    // variable either way can't be read, and `PATH` may be either.
+    #[test]
+    fn assignments_in_branches_may_not_take_effect() {
+        for command in [
+            "x=./a.sh; if false; then x=./b.sh; fi; sh $x",
+            "x=./a.sh; if c; then :; elif d; then x=./b.sh; else :; fi; sh $x",
+            "x=./a.sh; false && x=./b.sh; sh $x",
+            "x=./a.sh; true || x=./b.sh; sh $x",
+            "x=./a.sh; case $1 in a) x=./b.sh;; esac; sh $x",
+            "x=./a.sh; while false; do x=./b.sh; done; sh $x",
+            "x=./a.sh; until true; do x=./b.sh; done; sh $x",
+            "x=./a.sh; { x=./b.sh; } | true; sh $x",
+            "x=./a.sh; true | { x=./b.sh; }; sh $x",
+            "x=./a.sh; x=./b.sh & wait; sh $x",
+            "x=./a.sh; x=./b.sh && true & wait; sh $x",
+            "x=./a.sh; if c; then x=./b.sh; fi | cat; sh $x",
+            // The next time round, the loop runs what its body set, from
+            // where it went (here ever deeper, more than are followed).
+            "x=./a.sh; while c; do sh $x; x=./b.sh; done",
+            "while c; do sh ./x.sh; cd sub; done",
+        ] {
+            assert!(!strict(command).is_empty(), "{command}");
+            assert!(!unreadable(command).is_empty(), "{command}: unreadable wherever hooks run");
+        }
+        // Inside a branch, what it set holds.
+        for (command, want) in [
+            ("x=./a.sh; if c; then sh $x; else x=./b.sh; sh $x; fi", &["/s/./a.sh", "/s/./b.sh"][..]),
+            ("case $1 in a) x=./a.sh; sh $x;; b) x=./b.sh; sh $x;; esac", &["/s/./a.sh", "/s/./b.sh"]),
+            ("x=./a.sh && sh $x", &["/s/./a.sh"]),
+            ("cd sub && x=./a.sh && sh $x", &["/s/sub/./a.sh"]),
+            ("x=./a.sh; true && true; sh $x", &["/s/./a.sh"]),
+            ("x=./a.sh; if c; then x=./a.sh; fi; sh $x", &["/s/./a.sh"]),
+            ("x=./a.sh; { true; } | cat; sh $x", &["/s/./a.sh"]),
+            ("sleep 1 & x=./a.sh; sh $x", &["/s/./a.sh"]),
+            // A directory the body changes to is where it runs the next time.
+            ("while c; do sh ./x.sh; cd \"$OXGRAFT_WORKSPACE\"; done", &["/s/./x.sh", "/w/./x.sh"]),
+        ] {
+            assert_eq!(sorted_files(command, None), (want.iter().map(|s| s.to_string()).collect(), false), "{command}");
+        }
+        // `PATH` set or unset on one way only: looked up on each.
+        let bin = format!("{ROOT}/bin");
+        for command in [
+            "PATH=./bin:$PATH; if false; then PATH=./other; fi; faketool",
+            "PATH=./bin:$PATH; false && PATH=./other; faketool",
+            "PATH=./bin:$PATH; case $1 in a) PATH=./other;; esac; faketool",
+        ] {
+            let (files, odd) = sorted_files(command, Some(&bin));
+            assert!(!odd, "{command}");
+            for want in ["/s/./bin/faketool", "/bin/faketool", "/s/./other/faketool"] {
+                assert!(files.iter().any(|f| f == want), "{command}: {files:?}");
+            }
+        }
+        for command in [
+            "true || unset PATH; faketool",
+            "if true; then unset PATH; fi; faketool",
+            "unset PATH | true; faketool",
+            "unset PATH & wait; faketool",
+            "while false; do unset PATH; done; faketool",
+        ] {
+            let (files, odd) = sorted_files(command, Some(&bin));
+            assert!(!odd, "{command}");
+            assert_eq!(files, ["/bin/faketool", "/s/faketool"], "{command}");
+        }
+        // `pid=$!` holds a number: `wait $pid` is not `wait -p`.
+        assert!(strict("sleep 0 & pid=$!; wait $pid").is_empty());
+        assert!(strict("sleep 0 & pid=$!; wait \"$pid\"").is_empty());
+        let why = strict("wait $(cat pids)").join("; ");
+        assert!(why.contains("may be the option `-p`"), "{why}");
+        assert!(!why.contains("`wait -p`, which"), "{why}");
+        assert!(strict("wait -p x").join("; ").contains("`wait -p`, which assigns"));
+    }
+
+    // SPEC-0005 AC169 (review, iteration 817): `HOME` and the XDG
+    // directories set by the hook to another value are not modelled:
+    // programs read their configuration and start-up code there.
+    #[test]
+    fn home_and_xdg_directories_set_by_the_hook_are_not_modelled() {
+        assert!(strict("git status").is_empty());
+        assert!(strict("python3 ./x.py").is_empty());
+        for command in [
+            "HOME=. git status",
+            "export HOME=\"$OXGRAFT_WORKSPACE\"; git status",
+            "HOME=. python3 ./x.py",
+            "env HOME=. git status",
+            "HOME=.; export HOME; git status",
+            "XDG_CONFIG_HOME=./c git status",
+            "export XDG_DATA_HOME=./d; python3 ./x.py",
+            "XDG_CONFIG_DIRS=./c git status",
+            ": ${HOME:=.}; git status",
+            "read HOME < f; python3 ./x.py",
+        ] {
+            let why = strict(command).join("; ");
+            assert!(why.contains("set by the hook to another value"), "{command}: {why}");
+        }
+        // The value it inherits, set again, is the same.
+        assert!(strict("HOME=$HOME git status").is_empty());
+        assert!(strict("export HOME=\"$HOME\"; git status").is_empty());
+    }
+
+    // SPEC-0005 AC173 (review, iteration 821): commands that would make the
+    // scan take long or grow without bound are read in bounded time: many
+    // open braces, `cd` alternatives that double the directories, and a
+    // value that doubles.
+    #[test]
+    fn large_commands_are_read_in_bounded_time() {
+        let started = std::time::Instant::now();
+        let braces = "{ ".repeat(20_000) + "./x.sh";
+        assert_eq!(sorted_files(&braces, None).0, ["/s/./x.sh"]);
+        let cds = "cd a || cd b; ".repeat(14) + "sh ./x.sh";
+        let out = scan_in(&cds, None);
+        assert!(!out.unreadable.is_empty(), "too many directories to follow");
+        let doubled = "x=./a.sh; ".to_string() + &"x=$x$x; ".repeat(40) + "sh $x";
+        let out = scan_in(&doubled, None);
+        assert!(!out.unreadable.is_empty(), "a value too long to follow");
+        let nested = "while c; do x=$x.; ".repeat(40) + &"done; ".repeat(40) + "sh ./x.sh";
+        assert_eq!(sorted_files(&nested, None), (vec!["/s/./x.sh".to_string()], false));
+        let many: String = (0..300).map(|n| format!("while c; do x{n}=1; done; ")).collect();
+        assert!(strict(&many).iter().any(|u| u.contains("loops whose variables")), "{:?}", strict(&many));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
     }
 }

@@ -356,10 +356,15 @@ pub struct HookEnv<'a> {
 /// a script the sandboxed model rewrote would run its text unconfined: a
 /// hook whose script changed (or appeared, or went away) since is refused
 /// instead, and one whose files changed while it ran is reported (AC123).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct Pins {
     /// (command, file as the shell opens it, digest).
     pins: Vec<(String, std::path::PathBuf, String)>,
+    /// Files pinned as not a file that the hook itself made while it ran
+    /// (`go build -o app`, `make tags`), with what they held when it ended:
+    /// (command, file, digest). A later run checks they still hold it
+    /// (SPEC-0005 AC172).
+    made: std::sync::Mutex<Vec<(String, std::path::PathBuf, String)>>,
     /// Hooks not run at all: (command, why).
     refused: Vec<(String, String)>,
     warnings: Vec<String>,
@@ -370,10 +375,27 @@ pub struct Pins {
     unpinned: Vec<(String, std::path::PathBuf)>,
 }
 
+impl Clone for Pins {
+    fn clone(&self) -> Self {
+        let made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Self {
+            pins: self.pins.clone(),
+            made: std::sync::Mutex::new(made),
+            refused: self.refused.clone(),
+            warnings: self.warnings.clone(),
+            unpinned: self.unpinned.clone(),
+        }
+    }
+}
+
 /// What the files a hook runs were like just before it started: compared
-/// again when it ends ([`Pins::recheck`]).
+/// again when it ends ([`Pins::recheck`]). The flag marks a name pinned as
+/// not a file (SPEC-0005 AC157, AC172).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PinStamps(Vec<(std::path::PathBuf, Vec<Option<[i64; 7]>>)>);
+pub struct PinStamps(Vec<(std::path::PathBuf, Stamp, bool)>);
+
+/// [`stamp`]'s view of a path.
+type Stamp = Vec<Option<[i64; 7]>>;
 
 impl Pins {
     /// Pin the scripts of `hooks`, each read as it will run (from its
@@ -587,15 +609,31 @@ impl Pins {
         for (command, path, digest) in self.of(hook) {
             if digest == NOT_A_FILE {
                 // A bare word given to a program Oxgraft doesn't know: a
-                // directory made there (a build's output) is still data.
-                if path.is_file() {
-                    return Err(format!(
-                        "hook `{command}` was not run: it gives a program Oxgraft doesn't know the word {}, which \
-                         named no file when Oxgraft started and names one the agent can write now; the program may \
-                         run it outside the sandbox. Review the file, then start Oxgraft again",
-                        path.display()
-                    ));
+                // directory made there (a build's output) is still data, and
+                // so is a file the hook made itself, while it holds what the
+                // hook left (AC172).
+                let made = self.made_digest(command, path);
+                match made {
+                    Some(made) if path.is_file() && content_digest(path) != made => {
+                        return Err(format!(
+                            "hook `{command}` was not run: it gives a program Oxgraft doesn't know the word {}, a \
+                             file the hook made when it last ran, which changed since, and the agent can write \
+                             there; the program may run it outside the sandbox. Review the file, then start \
+                             Oxgraft again",
+                            path.display()
+                        ));
+                    }
+                    None if path.is_file() => {
+                        return Err(format!(
+                            "hook `{command}` was not run: it gives a program Oxgraft doesn't know the word {}, \
+                             which named no file when Oxgraft started and names one the agent can write now; the \
+                             program may run it outside the sandbox. Review the file, then start Oxgraft again",
+                            path.display()
+                        ));
+                    }
+                    _ => {}
                 }
+                stamps.push((path.clone(), stamp(path), true));
                 continue;
             }
             let before = stamp(path);
@@ -607,16 +645,35 @@ impl Pins {
                     path.display()
                 ));
             }
-            stamps.push((path.clone(), before));
+            stamps.push((path.clone(), before, false));
         }
         Ok(PinStamps(stamps))
+    }
+
+    /// What the file `path` held when `command`, which made it, last ended.
+    fn made_digest(&self, command: &str, path: &Path) -> Option<String> {
+        let made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        made.iter().find(|(c, p, _)| c == command && p == path).map(|(_, _, d)| d.clone())
     }
 
     /// `Err` when a file of `hook` changed (was written, replaced or
     /// renamed, even back to what it held) between [`Self::check`] and now:
     /// the hook may have run a file the agent swapped in (SPEC-0005 AC123).
     pub fn recheck(&self, hook: &Hook, before: &PinStamps) -> Result<(), String> {
-        for (path, stamps) in &before.0 {
+        for (path, stamps, not_a_file) in &before.0 {
+            if *not_a_file {
+                // A name pinned as not a file that became one while the hook
+                // ran is the hook's output (`go build -o app`): what it holds
+                // now is what a later run checks (AC172).
+                if stamp(path) != *stamps {
+                    let mut made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    made.retain(|(c, p, _)| !(*c == hook.command && p == path));
+                    if path.is_file() {
+                        made.push((hook.command.clone(), path.clone(), content_digest(path)));
+                    }
+                }
+                continue;
+            }
             if stamp(path) != *stamps {
                 return Err(format!(
                     "hook `{}`: the file it runs, {}, changed while the hook ran, so the hook may have run a \
@@ -648,7 +705,7 @@ impl Pins {
 /// itself, and each directory above it (device and inode only). A file
 /// written, replaced or renamed changes its change time or inode even when
 /// its content is put back; a directory swapped and put back is not seen.
-fn stamp(path: &Path) -> Vec<Option<[i64; 7]>> {
+fn stamp(path: &Path) -> Stamp {
     #[cfg(unix)]
     fn full(m: std::fs::Metadata) -> [i64; 7] {
         use std::os::unix::fs::MetadataExt;
@@ -2000,7 +2057,7 @@ mod tests {
     fn strict_mode_runs_common_hooks_and_refuses_what_it_does_not_model() {
         let base = std::env::temp_dir().join(format!("oxgraft-hook-allowlist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        for d in ["ws/src", "ws/tests", "ws/sub", "outside/tools"] {
+        for d in ["ws/src", "ws/tests", "ws/sub", "ws/test", "ws/web", "ws/api", "ws/e2e", "outside/tools"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
         let base = base.canonicalize().unwrap();
@@ -2069,6 +2126,23 @@ mod tests {
             "git -c core.pager=cat log -1",
             "git fetch -u origin",
             "git ls-files -z | xargs -0 git add --",
+            // SPEC-0005 AC168-AC171 (iterations 816-819): package and spec
+            // names a known program's options take are data, and so are
+            // the waits and branches hooks commonly hold.
+            "pnpm --filter web build",
+            "pnpm --filter=web build",
+            "pnpm -F web test",
+            "pnpm -r test",
+            "npm -w web test",
+            "npm run build --workspace web",
+            "npm run build --workspace=web",
+            "turbo run build --filter web",
+            "cargo test -p api",
+            "cargo build --package api",
+            "npx cypress run --spec e2e",
+            "sleep 0 & pid=$!; wait $pid",
+            "if [ -f tsconfig.json ]; then npx tsc -p tsconfig.json; else echo skip; fi",
+            "x=./hook.sh; [ -n \"$CI\" ] && echo ci; sh $x",
         ];
         let pins = take(&common, true);
         assert!(pins.refused.is_empty(), "{:?}", pins.refused);
@@ -2210,6 +2284,120 @@ mod tests {
         let lax = Pins::take(&hooks, &ws, &[], false, ShellSyntax::Sh);
         assert!(lax.refused.is_empty());
         assert!(lax.pins.iter().all(|(_, _, d)| d != NOT_A_FILE));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // SPEC-0005 AC168-AC171 (review, iterations 816-819): forms a review
+    // ran under dash and bash that passed strict mode while a workspace
+    // file ran are refused; the package names a runner's options take are
+    // data, so the hooks beside them still run.
+    #[cfg(unix)]
+    #[test]
+    fn strict_mode_refuses_branches_moved_homes_and_runner_options() {
+        let base = std::env::temp_dir().join(format!("oxgraft-hook-regress9-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["ws/sub", "ws/web", "ws/bin"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let ws = base.canonicalize().unwrap().join("ws");
+        for f in ["a.sh", "b.sh", "x.py", "bin/faketool", "faketool"] {
+            std::fs::write(ws.join(f), "exit 0\n").unwrap();
+        }
+        let take = |commands: &[&str]| {
+            let hooks: Vec<Hook> = commands.iter().map(|c| Hook { command: c.to_string(), ..hook("") }).collect();
+            Pins::take(&hooks, &ws, &[], true, ShellSyntax::Sh)
+        };
+        let refused = [
+            // AC168
+            "x=./a.sh; if false; then x=./b.sh; fi; sh $x",
+            "x=./a.sh; false && x=./b.sh; sh $x",
+            "x=./a.sh; case y in x) x=./b.sh;; esac; sh $x",
+            "x=./a.sh; while false; do x=./b.sh; done; sh $x",
+            "x=./a.sh; { x=./b.sh; } | true; sh $x",
+            // AC169
+            "HOME=. git status",
+            "export HOME=\"$OXGRAFT_WORKSPACE\"; git status",
+            "HOME=. python3 ./x.py",
+            "XDG_CONFIG_HOME=. git status",
+            // AC170
+            "npx --package ./sub jest",
+            "npx -p ./sub jest",
+            "uv run --directory ./sub pytest",
+            "npm test --prefix web",
+            "yarn --cwd web test",
+            "pnpm --dir web test",
+            // AC171
+            "run-parts .",
+            "npx .",
+            "go run .",
+            "go generate ./...",
+            "mytool .",
+            "mytool sub/...",
+        ];
+        for command in refused {
+            assert!(take(&[command]).refused.iter().any(|(c, _)| c == command), "{command}");
+        }
+        // AC168: `PATH` changed on one way only is looked up both ways, so
+        // the workspace's program is pinned and a change to it is caught.
+        let hook_of = |c: &str| Hook { command: c.to_string(), ..hook("") };
+        let both = [
+            "PATH=./bin:$PATH; if false; then PATH=/usr/bin:/bin; fi; faketool",
+            "true || unset PATH; faketool",
+            "unset PATH | true; faketool",
+            "unset PATH & wait; faketool",
+        ];
+        let pins = take(&both);
+        assert!(pins.refused.is_empty(), "{:?}", pins.refused);
+        for command in both {
+            assert!(pins.check(&hook_of(command)).is_ok(), "{command}");
+        }
+        std::fs::write(ws.join("bin/faketool"), "echo changed\n").unwrap();
+        std::fs::write(ws.join("faketool"), "echo changed\n").unwrap();
+        for command in both {
+            assert!(pins.check(&hook_of(command)).is_err(), "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // SPEC-0005 AC172 (review, iteration 820): a name pinned as not a file
+    // that the hook itself makes while it runs (`go build -o app`, `make
+    // tags`) is its output: the next run is not refused, and what the hook
+    // left is what a later run checks.
+    #[cfg(unix)]
+    #[test]
+    fn files_a_hook_makes_are_checked_on_the_next_run() {
+        let base = std::env::temp_dir().join(format!("oxgraft-hook-made-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["ws", "bin"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let base = base.canonicalize().unwrap();
+        let ws = base.join("ws");
+        // A program Oxgraft doesn't know, outside the workspace, that writes
+        // the file it is given (different content each time).
+        crate::test_util::write_script(&base.join("bin/mkout"), "echo \"built $$\" > \"$1\"");
+        let h = Hook { command: format!("{} myapp", base.join("bin/mkout").display()), ..hook("") };
+        let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], true, ShellSyntax::Sh);
+        assert!(pins.refused.is_empty(), "{:?}", pins.refused);
+        assert!(pins.pins.iter().any(|(_, p, d)| p == &ws.join("myapp") && d == NOT_A_FILE));
+        let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
+        let run = || h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
+        assert_eq!(run(), HookResult::Ok);
+        assert!(ws.join("myapp").is_file());
+        // Made by the hook: the next runs are not refused.
+        assert_eq!(run(), HookResult::Ok);
+        assert_eq!(run(), HookResult::Ok);
+        // Changed by someone else between runs: refused.
+        std::fs::write(ws.join("myapp"), "planted\n").unwrap();
+        let HookResult::Failed(why) = run() else { panic!("a changed output ran") };
+        assert!(why.contains("made when it last ran"), "{why}");
+        // A file there before the hook ever made one is refused, as before.
+        std::fs::write(ws.join("other"), "planted\n").unwrap();
+        let h2 = Hook { command: format!("{} other2", base.join("bin/mkout").display()), ..hook("") };
+        let pins = Pins::take(std::slice::from_ref(&h2), &ws, &[], true, ShellSyntax::Sh);
+        std::fs::write(ws.join("other2"), "planted\n").unwrap();
+        let why = pins.check(&h2).unwrap_err();
+        assert!(why.contains("named no file when Oxgraft started"), "{why}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
