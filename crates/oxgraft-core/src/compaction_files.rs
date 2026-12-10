@@ -281,8 +281,20 @@ mod tests {
             files.merge(&paths(n, "r"), &paths(n, "m"));
             (t.elapsed(), files)
         };
-        let (small, _) = timed(20_000);
-        let (large, files) = timed(40_000);
+        // Best of three for each size, so one sample slowed by other tests
+        // running in parallel doesn't skew the ratio.
+        let best = |n: usize| {
+            let (mut took, mut files) = timed(n);
+            for _ in 0..2 {
+                let (t, f) = timed(n);
+                if t < took {
+                    (took, files) = (t, f);
+                }
+            }
+            (took, files)
+        };
+        let (small, _) = best(20_000);
+        let (large, files) = best(40_000);
         assert!(large < std::time::Duration::from_secs(1), "merge of 40k paths took {large:?}");
         assert!(large < small * 4 + std::time::Duration::from_millis(50), "{small:?} then {large:?}");
         assert_eq!((files.read.len(), files.modified.len()), (MAX_STORED, MAX_STORED));
