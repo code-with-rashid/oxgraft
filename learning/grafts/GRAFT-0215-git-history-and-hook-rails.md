@@ -257,6 +257,27 @@ git commit -m fix` asks (an operand from the input may be `--no-verify`);
 the program isn't matched to the commands that run it); `git -c
 init.templateDir=DIR submodule update` asks.
 
+Review fix, iteration 873 (SPEC-0006 AC421), checked with git 2.43
+against local bare repositories (fake `HOME`): `git -c
+include.path=/abs/mirror.cfg push` (also `includeIf.onbranch:main.path`,
+`includeIf.gitdir:…`, `~/…`) mirror-pushed unasked; `git -c
+include.path=/abs/f.cfg status` mirror-pushed by itself through an
+included `core.fsmonitor` script; an included `core.hooksPath` skipped a
+failing pre-commit hook, an included `receivepack` ran on a push, an
+included `uploadpack` on a fetch, an included `init.templateDir` on a
+clone; `git clone -c include.path=m.cfg` kept the include (relative to
+`.git/`) and a later plain push mirrored. Because every git command reads
+the file (and may run a program it names, whose git inherits the `-c`),
+`-c`/`--config-env` of an include asks on any subcommand, with its own
+reason; so do `clone -c` and a `git config` write of one (also through an
+alias). Not rails: a relative or empty include given on the command line
+(git refuses to start: "relative config includes must come from files"),
+`/dev/null`. Already rails on every profile, unchanged:
+`--config-env=include.path=V`, `GIT_CONFIG_KEY_n=include.path`,
+`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`/`GIT_CONFIG=FILE` (measured:
+`GIT_CONFIG` is read only by `git config`, a kept false positive) and
+`git config include.path …` writes (GRAFT-0042's git-config rail).
+
 Known gaps: a saved alias whose name and arguments look harmless (`git
 pa` where `pa` is `push --all`) is only caught when saved on the line; a
 refspec only known when it runs outside `xargs` (`git push origin "$R"`
@@ -267,7 +288,7 @@ The `--yes` and terminal approvers (CLI) judge these rails too when the
 profile's approval strategy is `git_history_rails`, so `--yes` declines them
 and the prompt does not offer "always".
 
-Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC420:
+Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC421:
 one list per rail kind, the "not rails" list, the protected-push knob in
 both states, policy decisions against allow and deny rules), the CLI's
 `unattended_approvals_refuse_git_history_rails`, `git_rails_follow_the_profile`,

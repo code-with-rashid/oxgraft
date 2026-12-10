@@ -2723,3 +2723,26 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   option's value (`xargs -I{} git commit -m {}`, `xargs git commit -m`),
   as a global option's value (`xargs -I{} git -C {} commit -m x`), or by
   another subcommand (`xargs git add`, `xargs git log`).
+- **AC421** (GRAFT-0215, review fix, iteration 873; amends AC406 and
+  AC415) Under `git_history_rails`, a config file included from the line
+  is a risk rail on any subcommand: `git -c include.path=FILE` or `-c
+  includeIf.<condition>.path=FILE` (any condition, any case, also `-cKEY=`)
+  where git reads the file (an absolute path, `~/…`, a drive path, or a
+  value only known when it runs), and `--config-env` of either. Every git
+  command reads the file, which may set push configuration, `core.hooksPath`
+  or a program git runs, whose git inherits the include (measured with git
+  2.43 against a local bare repository: `git -c include.path=/abs/m.cfg
+  push` mirror-pushed, `git -c include.path=/abs/f.cfg status`
+  mirror-pushed through an included `core.fsmonitor`, an included
+  `core.hooksPath` skipped a failing pre-commit hook, an included
+  `receivepack`, `uploadpack` or `init.templateDir` ran or was used). So is
+  `git clone -c` of an include (the clone keeps it, and a relative path is
+  then read from `.git/`) and a `git config` write of one reached through
+  an alias (`git -c alias.cf=config cf include.path F`). Already rails on
+  every profile and unchanged: `--config-env=include.path=V`,
+  `GIT_CONFIG_KEY_n=include.path`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`
+  and `GIT_CONFIG` naming a file other than `/dev/null`, and `git config
+  include.path …` writes. Not rails: a relative or empty include given
+  with `-c` (git refuses to start: "relative config includes must come
+  from files"), `include.path=/dev/null`, `git config --get include.path`,
+  `--unset`, mentions in arguments, plain `git push` and `git status`.

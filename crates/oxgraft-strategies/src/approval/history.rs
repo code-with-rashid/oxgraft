@@ -46,6 +46,10 @@
 //! - a clone or init from a template directory (`clone`/`init --template`,
 //!   `-c init.templateDir`, `GIT_TEMPLATE_DIR`): its config and hooks are
 //!   copied in.
+//! - a config file included from the line (`-c include.path=/abs/f`,
+//!   `includeIf.<cond>.path`, `clone -c` of one, a written one): it may set
+//!   push configuration, `core.hooksPath` or a program, which every git
+//!   reads (see [`INCLUDES`]).
 //! - `git send-pack` and `git http-push` read like a push.
 //! - a command that names the program git runs as the far side of a push or
 //!   fetch for a local or ssh remote (`push --receive-pack`/`--exec`,
@@ -186,6 +190,30 @@ struct Walk<'a> {
 pub(super) const TEMPLATE: &str = "it creates a git repository from a template directory (`--template`, \
      `init.templateDir`, `GIT_TEMPLATE_DIR`), whose config (such as `remote.origin.mirror`) and hooks are \
      copied into it";
+
+/// The reason a git command that reads a config file the line names gives.
+pub(super) const INCLUDES: &str = "it makes git read a config file the line names (`include.path`, \
+     `includeIf.<condition>.path`), which may set push configuration (`remote.<name>.mirror`, a `+` refspec, \
+     `receivepack`), `core.hooksPath` or a program git runs, none of which can be read from the command line";
+
+/// Whether the config `key` (any case) includes a file: `include.path` or
+/// `includeIf.<condition>.path` (any condition).
+fn include_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "include.path" || super::wildcard("includeif.*.path", &key)
+}
+
+/// Whether git reads the file an include given on the command line (`-c`,
+/// `--config-env`, `GIT_CONFIG_KEY_n`) names, `value` `None` when it is
+/// only known when it runs. Measured with git 2.43: an absolute path, `~/…`
+/// (and so a drive path, `\…` or git's `%(prefix)/`) is read; an empty
+/// value or a relative path makes git refuse to start ("relative config
+/// includes must come from files"), so nothing runs; `/dev/null` is empty.
+fn included_from_command_line(value: Option<&str>) -> bool {
+    let Some(v) = value else { return true };
+    let drive = v.as_bytes().get(1) == Some(&b':') && v.as_bytes()[0].is_ascii_alphabetic();
+    v != "/dev/null" && (v.starts_with(['/', '\\', '~', '%']) || drive || v.contains(['$', '`']))
+}
 
 /// git's own commands that fetch with the `remote.<name>.uploadpack` a `-c`
 /// gives them, measured with git 2.43: `fetch`, `pull`, `ls-remote`,
@@ -334,6 +362,13 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             if key == "core.hookspath" {
                 return Some(SKIPS_HOOKS);
             }
+            // `git -c include.path=/abs/f.cfg push`: the file may set any
+            // push configuration, hooks directory or program, which every
+            // git reads (review fix, iteration 873).
+            let known = option == "-c" && !rest.get(value_at).is_some_and(|(_, p)| p.contains(ANY));
+            if include_key(&key) && included_from_command_line(if known { value } else { None }) {
+                return Some(INCLUDES);
+            }
             // `git -c remote.origin.push=+HEAD:main push`, `--config-env
             // remote.origin.mirror=M` (the value is only known when it runs).
             // Judged where the subcommand may push (`push_config`).
@@ -389,6 +424,9 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             }
             if walk.template_config || later(|key, _| key.eq_ignore_ascii_case("init.templatedir")) {
                 return Some(TEMPLATE);
+            }
+            if later(|key, value| include_key(key) && included_from_command_line(value)) {
+                return Some(INCLUDES);
             }
             let end = rest.len().min(i + 1 + MAX_GUESSES);
             return (i + 1..end).find_map(|k| subcommand_risk(&rest[k..], &defs, Walk { guess: true, ..walk }, depth));
@@ -767,6 +805,12 @@ fn clone_risk(args: &[Word]) -> Option<&'static str> {
         if rewriting_push_key(key, value) {
             return Some(REWRITES);
         }
+        // `git clone -c include.path=m.cfg URL`: written to the clone's
+        // config, where a relative path is read too (from `.git/`), so its
+        // later plain `git push` reads the file (review fix, iteration 873).
+        if include_key(key) && value.is_none_or(|v| !matches!(v, "" | "/dev/null")) {
+            return Some(INCLUDES);
+        }
         // Kept by the clone: its later fetches run the program.
         if upload_pack_key(key) {
             return Some(REMOTE_PROGRAM);
@@ -1128,6 +1172,12 @@ fn config_risk(args: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
     let [key, value, ..] = operands.as_slice() else { return None };
     if rewriting_push_key(key, Some(value)) {
         return Some(REWRITES);
+    }
+    // `git config include.path ../x.cfg` (also through an alias, `git -c
+    // alias.cf=config cf include.path …`): every later git reads the file,
+    // relative to the config file it is written to (review fix, iteration 873).
+    if include_key(key) && !matches!(*value, "" | "/dev/null") {
+        return Some(INCLUDES);
     }
     let alias = key.get(..6).filter(|p| p.eq_ignore_ascii_case("alias.")).map(|_| &key[6..])?;
     if value.starts_with('!') {
@@ -2241,6 +2291,90 @@ mod tests {
             "ls | xargs -I{} git -C {} pull",
             "echo a.txt | xargs git add",
             "echo a | xargs git log",
+            "git commit -m x",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC421: a config file included from the line
+    // (`include.path`, `includeIf.<cond>.path`) may set push configuration,
+    // `core.hooksPath` or a program, which every git reads. Measured with git
+    // 2.43: `git -c include.path=/abs/mirror.cfg push` mirror-pushed, `git -c
+    // include.path=/abs/f.cfg status` mirror-pushed through an included
+    // `core.fsmonitor`, and an included `core.hooksPath` skipped a failing
+    // pre-commit hook.
+    #[test]
+    fn config_files_included_from_the_line_ask() {
+        assert_rail_only_under_rails(
+            &[
+                "git -c include.path=/tmp/m.cfg push",
+                "git -c include.path=/tmp/m.cfg push origin feature",
+                "git -c INCLUDE.PATH=/tmp/m.cfg push",
+                "git -c includeIf.onbranch:main.path=/tmp/m.cfg push",
+                "git -c IncludeIf.gitdir:/a/b.c/.path=/tmp/m.cfg push",
+                "git -c include.path=~/m.cfg status",
+                "git -c include.path=/tmp/h.cfg commit -m x",
+                "git -c include.path=/tmp/u.cfg fetch origin",
+                "git -c include.path=\"$HOME/m.cfg\" log",
+                "git -c include.path=$F merge x",
+                "git -c include.path=C:/m.cfg push",
+                "git -cinclude.path=/tmp/m.cfg push",
+                "git -C w -c include.path=/tmp/m.cfg push",
+                "git -c include.path=/tmp/m.cfg -c alias.p=push p",
+                "git -c alias.p='-c include.path=/tmp/m.cfg push' p",
+                "git --weird -c include.path=/tmp/m.cfg push",
+                "sh -c 'git -c include.path=/tmp/m.cfg push'",
+                "git clone -c include.path=m.cfg ../r.git c",
+                "git clone --config=includeIf.onbranch:main.path=/tmp/m.cfg ../r.git c",
+                "git -c alias.cf=config cf include.path m.cfg",
+            ],
+            INCLUDES,
+        );
+        // Already rails on every profile (GRAFT-0042's git-config rail), and
+        // so under these rails too: an include whose value is only known
+        // when it runs, from the environment, a config file named by the
+        // environment, and a written include.
+        let rails = GitHistoryRails::new(OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]));
+        for cmd in [
+            "V=/tmp/m.cfg git --config-env=include.path=V push",
+            "git --config-env include.path=V push",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0=/tmp/m.cfg git push",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=includeIf.onbranch:main.path GIT_CONFIG_VALUE_0=/tmp/m.cfg git push",
+            "GIT_CONFIG_GLOBAL=/tmp/m.cfg git push",
+            "GIT_CONFIG_SYSTEM=/tmp/m.cfg git push",
+            "env GIT_CONFIG_GLOBAL=/tmp/m.cfg git push",
+            "export GIT_CONFIG_GLOBAL=/tmp/m.cfg; git push",
+            "GIT_CONFIG_GLOBAL=/tmp/h.cfg git commit -m x",
+            "git config include.path ../m.cfg",
+            "git config set include.path ../m.cfg",
+            "git config --add include.path ../m.cfg",
+            "git config --global includeIf.onbranch:main.path ../m.cfg",
+            "git config --file .git/config include.path m.cfg",
+            "git -C w config include.path m.cfg",
+        ] {
+            assert!(risk(cmd).is_some(), "{cmd} should ask");
+            assert!(shell_risk(cmd).is_some(), "{cmd}: a rail on every profile");
+            assert_eq!(rails.decide(&bash(cmd)), Decision::Ask, "{cmd}");
+        }
+        // Not rails: git refuses a relative or empty include given on the
+        // command line and runs nothing, `/dev/null` is empty, reads and
+        // removals, mentions, plain commands.
+        for cmd in [
+            "git -c include.path=./m.cfg push",
+            "git -c include.path=m.cfg push",
+            "git -c include.path= push",
+            "git -c include.path=/dev/null push",
+            "git clone -c include.path= ../r.git c",
+            "git config --get include.path",
+            "git config --unset include.path",
+            "git config --get-regexp include",
+            "git log --grep include.path",
+            "git commit -m 'git -c include.path=/tmp/m.cfg push'",
+            "GIT_CONFIG_GLOBAL=/dev/null git push",
+            "git push",
+            "git push origin feature",
+            "git status",
             "git commit -m x",
         ] {
             assert_eq!(risk(cmd), None, "{cmd} should not ask");
