@@ -245,23 +245,27 @@ fn messages_json(req: &CompletionRequest) -> Vec<Value> {
     out
 }
 
+/// Between a reply's text and its structured refusal, streamed or not
+/// (SPEC-0001 AC142).
+const REFUSAL_SEPARATOR: &str = "\n\n";
+
 pub fn parse_response(provider: &str, v: &Value) -> Result<Completion, ProviderError> {
     let choice = v
         .pointer("/choices/0")
         .ok_or_else(|| ProviderError::new(provider, ErrorKind::Protocol, "response has no choices"))?;
     let message = &choice["message"];
     let mut content = Vec::new();
-    if let Some(text) = message.get("content").and_then(Value::as_str)
-        && !text.is_empty()
-    {
-        content.push(Block::Text { text: text.to_string() });
-    }
+    let text = message.get("content").and_then(Value::as_str).filter(|t| !t.is_empty());
     // A structured refusal (`message.refusal`, content null, finish_reason
     // `stop`) is a refusal, not an empty end of turn: its text is kept and
     // the stop reason says so (SPEC-0001 AC141, after OpenCode v2.5.1).
+    // Text and refusal make one text block with a blank line between them,
+    // as they are shown while streaming (SPEC-0001 AC142).
     let refusal = message.get("refusal").and_then(Value::as_str).filter(|r| !r.trim().is_empty());
-    if let Some(r) = refusal {
-        content.push(Block::Text { text: r.to_string() });
+    match (text, refusal) {
+        (Some(t), Some(r)) => content.push(Block::Text { text: format!("{t}{REFUSAL_SEPARATOR}{r}") }),
+        (Some(t), None) | (None, Some(t)) => content.push(Block::Text { text: t.to_string() }),
+        (None, None) => {}
     }
     let mut has_calls = false;
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
@@ -292,13 +296,15 @@ pub fn parse_response(provider: &str, v: &Value) -> Result<Completion, ProviderE
             "the stream ended with finish_reason \"error\"",
         ));
     }
-    // A cut-off or filtered reply stays one even with tool calls: core must
-    // not run the calls of a reply the output limit cut (SPEC-0001 AC132).
-    // Other reasons with calls (some servers say `stop`) are tool use.
+    // A structured refusal is a refusal whatever the finish reason, `length`
+    // included (SPEC-0001 AC141, AC142). A cut-off or filtered reply stays
+    // one even with tool calls: core must not run the calls of a reply the
+    // output limit cut (SPEC-0001 AC132). Other reasons with calls (some
+    // servers say `stop`) are tool use.
     let stop = match finish {
+        _ if refusal.is_some() => StopReason::Refusal,
         Some("length") => StopReason::MaxTokens,
         Some("content_filter") => StopReason::Refusal,
-        _ if refusal.is_some() => StopReason::Refusal,
         _ if has_calls => StopReason::ToolUse,
         Some("stop") | None => StopReason::EndTurn,
         Some("tool_calls") | Some("function_call") => StopReason::ToolUse,
@@ -404,12 +410,20 @@ impl StreamState {
         if let Some(t) = delta.get("content").and_then(Value::as_str)
             && !t.is_empty()
         {
+            // A blank line goes between text and refusal on screen, whichever
+            // comes first, as in the reply's text (SPEC-0001 AC142).
+            if self.text.is_empty() && !self.refusal.is_empty() {
+                on_text(REFUSAL_SEPARATOR);
+            }
             self.text.push_str(t);
             on_text(t);
         }
         if let Some(t) = delta.get("refusal").and_then(Value::as_str)
             && !t.is_empty()
         {
+            if self.refusal.is_empty() && !self.text.is_empty() {
+                on_text(REFUSAL_SEPARATOR);
+            }
             self.refusal.push_str(t);
             on_text(t);
         }
@@ -855,6 +869,50 @@ mod tests {
         assert_eq!(c.stop, StopReason::Refusal);
         assert_eq!(shown, "No, sorry.");
         assert!(matches!(&c.content[..], [Block::Text { text }] if text == "No, sorry."));
+    }
+
+    // SPEC-0001 AC142 (review fix, iteration 822; amends AC141): a refusal
+    // wins over `length` too; text and refusal are one text block with a
+    // blank line between them, the same on screen while streaming; tool
+    // calls stay in the reply (core answers them, SPEC-0003).
+    #[test]
+    fn a_refusal_wins_over_length_and_is_set_apart_from_text() {
+        let call = json!({"id": "a", "type": "function", "function": {"name": "read", "arguments": "{}"}});
+        for finish in ["length", "stop", "tool_calls", "content_filter"] {
+            let v = json!({"choices": [{"message": {"content": "Let me look.", "refusal": "I can't help.",
+                "tool_calls": [call]}, "finish_reason": finish}]});
+            let c = parse_response("p", &v).unwrap();
+            assert_eq!(c.stop, StopReason::Refusal, "{finish}");
+            assert!(
+                matches!(&c.content[..], [Block::Text { text }, Block::ToolUse { .. }] if text == "Let me look.\n\nI can't help."),
+                "{finish}: {:?}",
+                c.content
+            );
+        }
+        let streamed = |chunks: &[&str]| {
+            let mut state = StreamState::default();
+            let mut shown = String::new();
+            for c in chunks {
+                state.apply("p", c, &mut |t| shown.push_str(t)).unwrap();
+            }
+            (state.finish("p").unwrap(), shown)
+        };
+        let (c, shown) = streamed(&[
+            r#"{"choices":[{"delta":{"content":"Let me look."}}]}"#,
+            r#"{"choices":[{"delta":{"refusal":"I can't "}}]}"#,
+            r#"{"choices":[{"delta":{"refusal":"help."}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+        ]);
+        assert_eq!(c.stop, StopReason::Refusal);
+        assert_eq!(shown, "Let me look.\n\nI can't help.");
+        assert_eq!(c.content, vec![Block::text("Let me look.\n\nI can't help.")]);
+        // Refusal first: still set apart on screen.
+        let (_, shown) = streamed(&[
+            r#"{"choices":[{"delta":{"refusal":"No."}}]}"#,
+            r#"{"choices":[{"delta":{"content":"Sorry."}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ]);
+        assert_eq!(shown, "No.\n\nSorry.");
     }
 
     // SPEC-0001 AC134 (review fix, iteration 615): an error chunk is

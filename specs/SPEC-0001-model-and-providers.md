@@ -624,3 +624,13 @@ provider-neutral conversation model and a small `Provider` trait.
   text (shown as it streams), and the run stops with "the model refused"
   instead of ending as an empty, successful turn. A null or empty
   `refusal` field changes nothing.
+- **AC142** (review fix, iteration 822; amends AC141) A structured refusal
+  wins over every `finish_reason`, `length` included: the step is a
+  refusal, not a cut-off reply to continue. When the reply also has text,
+  the text comes first and the refusal after a blank line, in the reply's
+  one text block and on screen while it streams (whichever streams
+  first). Tool calls in a refused reply (any provider's refusal stop) never
+  run: core answers each with an error result ("Not executed: the reply
+  that made this call was a refusal.") right after the reply, before the
+  session is saved, so the history never ends in an unanswered call and a
+  resumed session sends a valid request.

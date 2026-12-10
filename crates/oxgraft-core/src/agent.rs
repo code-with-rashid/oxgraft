@@ -339,6 +339,8 @@ impl AgentConfig {
 }
 
 const INTERRUPTED: &str = "Not executed: the user interrupted the session.";
+/// The result of each tool call in a refused reply (SPEC-0001 AC142).
+const REFUSED: &str = "Not executed: the reply that made this call was a refusal.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -2282,6 +2284,13 @@ impl<'a> Agent<'a> {
                 })
                 .collect();
             session.messages.push(assistant);
+            // A refused reply's tool calls never run, but every call in the
+            // history gets its result, so the saved session stays valid for
+            // the next request or a resume (SPEC-0001 AC142).
+            if completion.stop == StopReason::Refusal && !calls.is_empty() {
+                let results = calls.iter().map(|(id, _, _)| Block::tool_result(id, REFUSED, true)).collect();
+                session.messages.push(Message { role: Role::User, content: results });
+            }
             sent = session.messages.len();
             self.save(session, emit);
 

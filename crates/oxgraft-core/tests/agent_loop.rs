@@ -544,6 +544,30 @@ fn refusal_stops_the_session() {
     assert_eq!(status, Status::Stopped("the model refused".into()));
 }
 
+// SPEC-0001 AC142 (review fix, iteration 822): a refused reply's tool calls
+// never run, and each gets an error result in the history, so the saved
+// session ends with no unanswered call (a resume sends a valid history).
+#[test]
+fn a_refused_reply_with_tool_calls_leaves_no_unanswered_call() {
+    let ws = Ws::new("refusal_calls");
+    let (status, _, mut session) = run(
+        &ws,
+        "allow_all",
+        Answer::Yes,
+        json!({"turns": [{"text": "no", "tool_calls": [
+            {"name": "write", "input": {"path": "x.txt", "content": "x"}}
+        ], "stop": "refusal"}]}),
+        5,
+    );
+    assert_eq!(status, Status::Stopped("the model refused".into()));
+    assert!(!ws.0.join("x.txt").exists(), "a refused reply's call must not run");
+    let last = session.messages.last().unwrap();
+    assert_eq!(last.role, oxgraft_seams::Role::User);
+    assert!(matches!(&last.content[..], [oxgraft_seams::Block::ToolResult { is_error: true, content, .. }]
+        if content.contains("refusal")));
+    assert_eq!(session.repair(), 0, "nothing is left for a resume to close");
+}
+
 fn run_with(
     ws: &Ws,
     script: serde_json::Value,
