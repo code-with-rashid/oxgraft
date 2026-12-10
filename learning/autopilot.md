@@ -231,7 +231,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] (880–884) Upstream watch round: codex/gemini-cli pre-releases, warp, roo-code first review, continue; GRAFT-0216–0218 proposed
   - [ ] (892–893) GRAFT-0216: headless `--json` output survives a nonblocking or closed stdout (verified panic, exit 101, session loses the answer)
   - [x] (894–895) GRAFT-0217: Oxgraft's own git commands ignore `refs/replace/` (`GIT_NO_REPLACE_OBJECTS=1`)
-  - [ ] (896–897) GRAFT-0218: stdio MCP servers stopped in steps (close stdin, SIGTERM group, SIGKILL)
+  - [x] (896–897) GRAFT-0218: stdio MCP servers stopped in steps (close stdin, SIGTERM group, SIGKILL)
   - [x] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
   - [x] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
