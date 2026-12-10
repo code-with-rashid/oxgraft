@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–884 , 890–891 and 894–897 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–897 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -218,6 +218,10 @@ delete it here and record the decision in the iteration log.
    (`git push o $(…)`) ask even without force (in flight, 885–889)? Is
    `PATH=./bin:$PATH git push` (agent-written `ssh`/`git-remote-*`) and
    `git -C ../remote.git branch -D` on a local bare remote in scope?
+   885–889 decided `git push origin "$BRANCH"` asks under git-rails (the
+   value could be `:x` or `+x`), and a scripted squash
+   (`GIT_SEQUENCE_EDITOR="sed …" git rebase -i`) asks. Keep both, or trust
+   `$(git branch --show-current)` and `sed` todo editors?
 1. **Should a plain push to `main` ask?** Today only with
    `git_rails_protected_push = true`. (804–806)
 2. **Unnamed `--force-with-lease`.** Today it fails closed (asks). Keep? (804–806)
@@ -322,6 +326,10 @@ delete it here and record the decision in the iteration log.
    conformance: stdio servers get stdin EOF, then TERM, then KILL to the
    group, about 2 s worst case per session. Right grace? Follow-up graft for
    the LSP `shutdown`/`exit` handshake?
+   GRAFT-0216 (892–893): `run` output no longer panics on a nonblocking or
+   closed stdout; a finished run whose reader went away exits 141 and is
+   saved. Is 141 right (alternative 0)? Move `sessions`, `export`, `diff`,
+   `doctor` to the same writer?
 1. **Real-model smoke tests** (Anthropic, OpenAI-compatible, Ollama;
    streaming on and off) need your keys. Every graft is still `trial`, and no
    graft is proposed for `adopted` or for `profiles/default.toml`. (Next up;
