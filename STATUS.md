@@ -274,6 +274,16 @@ agent front matter reads prose continuation lines (bullets, quotes, `...`) but
 still refuses anything that could change `tools`. Questions: any prose line
 mentioning "tool" still gives no tools; acceptable? should refused tool calls
 emit `tool_call`/`tool_result` events?
+Review-regress9 (of 803–824): 2 serious, both older than this branch (`time`
+treated as a wrapper so `time HOME=. git status` slips through; PATH not reset
+after `. .venv/bin/activate`), new gaps in the git rails trial (push config via
+`-c remote.origin.push=+HEAD:main`, `remote.*.mirror`, saved aliases with
+`-f`), front matter alias names (`*k: [Read]`); fixes in flight (830–844).
+Questions: (1) cover `node_modules/.bin`/`.venv/bin` shims (npx, uv run) in
+strict mode? (2) `pnpm --filter ./sub` is now allowed; intended? (3) should
+cloned `Pins` share hook-made stamps across subagents? (4) `waitid` WNOWAIT is
+untested on macOS and unavailable on OpenBSD; acceptable? (5) `xargs git diff`
+with `--output=/abs` from input writes outside the sandbox; in scope?
 Upstream triage (776–778, watcher 23:24): OpenAI structured refusals end the
 turn as a refusal (opencode v2.5.1); stdio MCP servers run in their own process
 group and are stopped with their helpers; MCP tools whose parameter names model
