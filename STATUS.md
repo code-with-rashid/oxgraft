@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 838–844 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -284,6 +284,17 @@ strict mode? (2) `pnpm --filter ./sub` is now allowed; intended? (3) should
 cloned `Pins` share hook-made stamps across subagents? (4) `waitid` WNOWAIT is
 untested on macOS and unavailable on OpenBSD; acceptable? (5) `xargs git diff`
 with `--output=/abs` from input writes outside the sandbox; in scope?
+Review-regress9 fixes 830–837 (scanner): `time` is a reserved prefix (an
+assignment after it is refused); wrapper programs (`nohup`, `env`, `timeout`)
+are looked up on PATH; after `.`/`source` a bare program lookup is refused in
+strict mode, so `. .venv/bin/activate && pytest` is now refused; `coproc` is a
+subshell; more load variables (`PYTHONUSERBASE`, `PERL5DB`, `LUA_*`,
+`CLASSPATH`, `GEM_*`, `GIT_EXEC_PATH`, …) refused; golangci-lint/staticcheck/
+govulncheck take `./...`; only declared outputs (`-o`, `--output`, make
+targets) are adopted as hook output; scans stay fast (HashSet dedupe, 1024
+variable cap). Questions: `.golangci.yml` can load linter plugins, same class
+as Makefile/husky; accept? warn after `.` in trusted workspaces too? is the
+load-variable list right (`GEM_HOME`, `CLASSPATH` may refuse real hooks)?
 Review-regress9 fixes 838–841 (git rails trial): push config via `-c`,
 `--config-env`, `GIT_CONFIG_*` and `git config` writes (`remote.*.push`,
 `remote.*.mirror`, `receivepack`, `push.default=matching`), `remote add
