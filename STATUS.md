@@ -228,6 +228,17 @@ to `main` ask too? measure how much tool output is progress noise before a
 shell-output condensing graft (Copilot CLI)? propose Vibe's approval-prompt
 timeout? watch a Reasonix fork if one takes over? (The watcher's `--discover`
 search returns HTTP 401 here; `gh api search/repositories` works.)
+Review-regress8 (of 774–802): 6 serious (`xargs git` reading options from
+input, abbreviated git options such as `--upload=`, branch-local assignments
+taken as always run, hook-set `HOME` pointing git/python at workspace config,
+`git config K V --get`, collector exception covering `npx -p ./evil`), two
+startup panics (`mytool -é`, `xargs -I`); fixes in flight (810–824). Questions:
+(1) do git hooks via `core.hooksPath` (husky, lefthook) and filters in the
+protected config count as "what a known program loads by itself", or should
+strict mode refuse hook-running git subcommands when they point inside a root?
+(2) allow monorepo selector options (`--filter`, `-F`, `-w`, `--workspace`,
+`-p`) as data? (3) should the MCP parameter-name filter apply only to
+Anthropic/Bedrock? (4) are `pytest`/`go test` exemptions acceptable?
 Upstream triage (776–778, watcher 23:24): OpenAI structured refusals end the
 turn as a refusal (opencode v2.5.1); stdio MCP servers run in their own process
 group and are stopped with their helpers; MCP tools whose parameter names model

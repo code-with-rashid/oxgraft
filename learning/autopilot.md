@@ -206,7 +206,10 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (803) Flaky `git::tests::submodule_config_runs_nothing` again under parallel `-p oxgraft-core` (despite the size-change fix)
 - [x] Discovery: triage esengine/DeepSeek-Reasonix, mistralai/mistral-vibe, superagent-ai/grok-cli, jackwener/OpenCLI, github/copilot-cli, iOfficeAI/AionUi (gh search 2026-12-10 00:25; watcher `--discover` got HTTP 401)
 - [ ] Implement GRAFT-0215 (git history and hook-skipping rails: force-push, remote deletes, `--no-verify`) as a trial approval strategy (iterations 804+)
-- [ ] Independent regression review of 774–802 (PowerShell refusal, ETXTBSY helpers, OpenAI refusals, MCP process groups, scanner readings, git allowlist, directory rule, front matter): report review-regress8
+- [x] Independent regression review of 774–802: report review-regress8: 6 serious, 7 correctness, 4 minor
+  - [ ] (810–814) git: `xargs git` input as options, abbreviated long options and short clusters (`--upload=`, `--templ=`, `-qnu./p`), `git config K V --get`, PATH programs git runs (gpg, ssh via `remote`, editors, credential helpers), false refusals (`git config user.email`, `fetch -u`, harmless `-c` keys), AC155 wording on hooksPath/filters
+  - [ ] (815–821) scanner: branch-local assignments and PATH (`if`/`&&`/`case`/pipelines/`&`), hook-set `HOME`/`XDG_*`, collector exception for runner options (`npx -p`, `uv run --directory`), panics (`mytool -é`, `xargs -I`), `.`/`..`/`X/...` as directories, "not a file" pins vs hook outputs, monorepo selector false refusals, quadratic `{`/`cd ||` blowups
+  - [ ] (822–824) OpenAI refusal with `length`/tool_calls, MCP watcher signals after reaping, front matter false refusals on unindented description lines
   - [x] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
   - [x] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
@@ -587,3 +590,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 00:20: flaky submodule test fixed at the root (803): same-size rewrites with a forced mtime make git hash through the filter; the earlier size-change fix stopped git hashing at all. Compaction merge timing test now best of three.
 - 2026-12-10 00:23: tick: no new upstream releases since 23:24; discovery found 6 unwatched candidates (watcher search 401, used gh search); discovery agent started (R126). review-regress8 still running.
 - 2026-12-10 00:36: discovery: Mistral Vibe and Copilot CLI watched, 4 ignored, GRAFT-0215 proposed; its trial implementation started (R127).
+- 2026-12-10 00:49: review-regress8 of 774–802: 6 serious (2 new from 795–799), 2 startup panics, monorepo false refusals; 3 fix agents started (810–824, R128–R130). Four maintainer questions in STATUS.md.
