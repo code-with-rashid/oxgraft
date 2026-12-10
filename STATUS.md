@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–879 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–884 and 890–891 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -275,6 +275,10 @@ delete it here and record the decision in the iteration log.
    Review-regress12 adds: a broken or hung helper falls back to the next
    `[provider] fallback` model (possibly an unlisted provider; nothing leaks).
    Exclude helper failures from fallback?
+   890–891 adds: on Unix the helper's stdout is now a socket pair (no reader
+   thread); is that acceptable? Should core's tool-output masking adopt the
+   fuzzy AC155 matcher (today exact forms only)? Masking any 8 characters of
+   a value can hide ordinary words that occur inside it.
    Allow a helper in `~/bin` when the workspace is the home folder?
 1. **MCP parameter-name filter.** Today MCP tools whose parameter names model
    APIs refuse are left out with a warning for every provider. Apply it only
