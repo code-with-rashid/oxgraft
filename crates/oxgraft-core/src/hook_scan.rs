@@ -135,9 +135,24 @@ pub fn scan(command: &str, env: &ScanEnv<'_>) -> HookFiles {
         ifs_set: false,
         ints: Vec::new(),
         passes: 0,
+        sourced: false,
+        var_cap: false,
+        undeclared: Vec::new(),
     };
     s.run(command, Some(vec![env.start.to_path_buf()]));
     let mut out = s.out;
+    // A name is the hook's output only when every program the hook gives
+    // it to declares it so: `make out; mytool out` or `slow -o out; mytool
+    // out` may run a file the agent put there meanwhile (SPEC-0005 AC187).
+    let elsewhere: std::collections::HashSet<&Path> = s
+        .undeclared
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(out.args.iter().map(|g| g.path.as_path()))
+        .chain(out.files.iter().map(PathBuf::as_path))
+        .collect();
+    let outputs = std::mem::take(&mut out.outputs);
+    out.outputs = outputs.into_iter().filter(|p| !elsewhere.contains(p.as_path())).collect();
     // Kept in order, each once; a set, so a long hook is read in linear
     // time (SPEC-0005 AC180).
     dedupe(&mut out.files);
@@ -1192,6 +1207,7 @@ fn merged(a: &mut State, b: &State) {
     // Globbing is off only when it is off both ways.
     a.noglob &= b.noglob;
     a.ifs_set |= b.ifs_set;
+    a.sourced |= b.sourced;
     if a.ints != b.ints {
         let theirs: std::collections::HashSet<&String> = b.ints.iter().collect();
         a.ints.retain(|n| theirs.contains(n));
@@ -1269,6 +1285,7 @@ struct State {
     noglob: bool,
     ifs_set: bool,
     ints: Vec<String>,
+    sourced: bool,
 }
 
 struct Scanner<'a> {
@@ -1290,6 +1307,16 @@ struct Scanner<'a> {
     ints: Vec<String>,
     /// How many times loop bodies were read again (AC168).
     passes: usize,
+    /// This shell ran a file with `.` or `source` (or a `BASH_ENV`/`ENV`
+    /// file as it started): it may have defined functions, changed
+    /// directory, set traps or exported variables that load code, so no
+    /// command after it is modelled (SPEC-0005 AC185).
+    sourced: bool,
+    /// The variable cap was reached and said so (SPEC-0005 AC188).
+    var_cap: bool,
+    /// Names given to a program that does not declare them as its output
+    /// (SPEC-0005 AC187).
+    undeclared: Vec<PathBuf>,
 }
 
 /// Reserved words that may come before a command (`then ./x`).
@@ -1352,6 +1379,74 @@ const BUILTINS: &[&str] = &[
     "source",
     ".",
     "exec",
+    "command",
+    "builtin",
+];
+
+/// Builtins and reserved words bash has and dash (Debian's `/bin/sh`) does
+/// not (`dash -c 'type pushd'`: not found): dash looks them up on `PATH`
+/// and runs what it finds there, so they are looked up as programs too
+/// (SPEC-0005 AC186). `mapfile`, `readarray` and `coproc` are missing
+/// from bash 3.2 (macOS `/bin/sh`) as well.
+const BASH_ONLY: &[&str] = &[
+    "pushd",
+    "popd",
+    "dirs",
+    "declare",
+    "typeset",
+    "let",
+    "shopt",
+    "enable",
+    "help",
+    "history",
+    "logout",
+    "mapfile",
+    "readarray",
+    "caller",
+    "compgen",
+    "complete",
+    "fc",
+    "source",
+    "builtin",
+    "[[",
+    "coproc",
+];
+
+/// Builtins that change the shell's own state (variables, options,
+/// directory, functions, traps, what a name runs): bash runs them in the
+/// shell after its reserved word `time`, dash runs a `time` program that
+/// changes nothing in the shell, and neither is followed there (SPEC-0005
+/// AC184). `builtin` and `command` are among them, as they may run one.
+const STATE_BUILTINS: &[&str] = &[
+    "export",
+    "readonly",
+    "unset",
+    "set",
+    "cd",
+    "eval",
+    ".",
+    "source",
+    "shift",
+    "hash",
+    "umask",
+    "read",
+    "getopts",
+    "exec",
+    "alias",
+    "unalias",
+    "trap",
+    "local",
+    "declare",
+    "typeset",
+    "pushd",
+    "popd",
+    "shopt",
+    "let",
+    "mapfile",
+    "readarray",
+    "enable",
+    "wait",
+    "ulimit",
     "command",
     "builtin",
 ];
@@ -2494,10 +2589,32 @@ const PACKAGE_OPTIONS: &[(&str, &[&str])] = &[
     ("cypress", &["--spec"]),
 ];
 
-/// Options whose value names the file a program writes (`go build -o app`,
-/// `cc --output=a.out`): a name given so that becomes a file while the hook
-/// runs is its output (SPEC-0005 AC182).
-const OUTPUT_OPTIONS: &[&str] = &["-o", "-O", "--output", "--out", "--outfile", "--out-file", "--output-file"];
+/// Programs known to write the file an option's value names (`go build -o
+/// app`, `cc -o a.out`, `curl --output=x`), with those options: a name
+/// given so that becomes a file while the hook runs is its output
+/// (SPEC-0005 AC182). For any other program `-o` may name a file it reads
+/// or runs, so its value is no output (AC187).
+const OUTPUT_OPTIONS: &[(&str, &[&str])] = &[
+    ("go", &["-o"]),
+    ("cc", &["-o"]),
+    ("c++", &["-o"]),
+    ("gcc", &["-o"]),
+    ("g++", &["-o"]),
+    ("clang", &["-o"]),
+    ("clang++", &["-o"]),
+    ("rustc", &["-o"]),
+    ("swiftc", &["-o"]),
+    ("ld", &["-o"]),
+    ("curl", &["-o", "--output"]),
+    ("wget", &["-O", "--output-document"]),
+    ("esbuild", &["--outfile"]),
+    ("pandoc", &["-o", "--output"]),
+];
+
+/// Whether `option` of `program` names the file it writes (AC187).
+fn output_option(program: &str, option: &str) -> bool {
+    OUTPUT_OPTIONS.iter().any(|(p, opts)| *p == program && opts.contains(&option))
+}
 
 /// Whether `option` of `program` names packages (AC170).
 fn package_option(program: &str, option: &str) -> bool {
@@ -2787,6 +2904,7 @@ impl<'a> Scanner<'a> {
             noglob: self.noglob,
             ifs_set: self.ifs_set,
             ints: self.ints.clone(),
+            sourced: self.sourced,
         }
     }
 
@@ -2798,6 +2916,7 @@ impl<'a> Scanner<'a> {
         self.noglob = state.noglob;
         self.ifs_set = state.ifs_set;
         self.ints = state.ints;
+        self.sourced = state.sourced;
     }
 
     /// The variables and options now, without the directories.
@@ -2820,6 +2939,7 @@ impl<'a> Scanner<'a> {
             && self.path == other.path
             && self.noglob == other.noglob
             && self.ifs_set == other.ifs_set
+            && self.sourced == other.sourced
             && self.ints == other.ints
     }
 
@@ -2949,6 +3069,10 @@ impl<'a> Scanner<'a> {
                 };
                 self.set_var(&name, None);
                 self.set_var(&format!("{name}_PID"), None);
+                // dash (and bash 3.2) has no `coproc` and runs one from
+                // `PATH` (SPEC-0005 AC186).
+                let path = self.path.clone();
+                self.lookup("coproc", &path, &cwds);
                 match toks.get(at) {
                     Some(Tok::Word(w)) if w.is("{") => {
                         frames.push(Frame {
@@ -2957,8 +3081,14 @@ impl<'a> Scanner<'a> {
                         });
                         i = at + 1;
                     }
-                    // `( … )` is a subshell already.
-                    Some(Tok::Op("(")) => i = at,
+                    // `( … )` is a subshell already; `coproc()` defines a
+                    // function in dash (SPEC-0005 AC183).
+                    Some(Tok::Op("(")) => {
+                        if matches!(toks.get(at + 1), Some(Tok::Op(")"))) {
+                            self.unmodelled(FUNCTION);
+                        }
+                        i = at;
+                    }
                     Some(Tok::Word(w))
                         if ["if", "while", "until", "for", "select", "case", "[["].iter().any(|r| w.is(r)) =>
                     {
@@ -3018,6 +3148,9 @@ impl<'a> Scanner<'a> {
             match tok {
                 Some(Tok::Word(w)) => {
                     if starting && w.is("[[") {
+                        // dash has no `[[` and runs one from `PATH` (SPEC-0005 AC186).
+                        let path = self.path.clone();
+                        self.lookup("[[", &path, &cwds);
                         // A test: `<`, `>`, `&&` inside are not the shell's.
                         let mut test = Vec::new();
                         i += 1;
@@ -3099,6 +3232,14 @@ impl<'a> Scanner<'a> {
                         } else {
                             self.unmodelled(FUNCTION);
                         }
+                    } else if sep == "("
+                        && done.words.last().is_some_and(|w| w.is("time"))
+                        && matches!(toks.get(i + 1), Some(Tok::Op(")")))
+                    {
+                        // `time()`, `time ( )`: dash has no reserved word
+                        // `time` and defines a function by that name, which
+                        // a later `time` runs (SPEC-0005 AC183).
+                        self.unmodelled(FUNCTION);
                     }
                     if !done.words.is_empty() || done.stdin.is_some() {
                         let words = done.words.clone();
@@ -3333,7 +3474,10 @@ impl<'a> Scanner<'a> {
         // Every join compares the variables either way holds: past
         // [`MAX_VARS`] of them none is followed (SPEC-0005 AC180).
         if !self.vars.contains_key(name) && self.vars.len() >= MAX_VARS {
-            if !self.tainted {
+            // Said even when a command already tainted the variables, which
+            // alone is no refusal (SPEC-0005 AC188).
+            if !self.var_cap {
+                self.var_cap = true;
                 self.unmodelled(format!("more than {MAX_VARS} variables, more than Oxgraft follows"));
             }
             self.tainted = true;
@@ -3797,6 +3941,17 @@ impl<'a> Scanner<'a> {
             self.subs(w, cwds);
         }
         let words = cmd.words;
+        if self.sourced && words.iter().any(|w| w.assign.is_none() && !RESERVED.iter().any(|r| w.is(r))) {
+            // The file may have defined a function by any name (`sh`,
+            // `echo`), changed directory, set traps or exported variables
+            // that make programs load code (`BASH_ENV`, `PYTHONPATH`), none
+            // of which the scan sees (SPEC-0005 AC185).
+            self.unmodelled(
+                "a command after a file run with `.` or `source` (or named by `BASH_ENV`/`ENV`) in the same shell, \
+                 which may have defined functions, changed directory, set traps or exported variables that load \
+                 code; set what it needs in the hook itself, or run a script that sources it (`sh ./check.sh`)",
+            );
+        }
         let mut k = 0;
         while k < words.len() {
             let w = &words[k];
@@ -3827,6 +3982,18 @@ impl<'a> Scanner<'a> {
                     // `time -f FMT cmd`: bash runs `-f`, dash's `time` program
                     // reads its options.
                     self.unmodelled("an option after `time` other than `-p`, which bash and dash read differently");
+                } else if let Some(next) = words.get(k)
+                    && (STATE_BUILTINS.iter().any(|b| next.is(b))
+                        || (next.is("printf") && words.get(k + 1).is_some_and(|w| w.prefix().starts_with("-v"))))
+                {
+                    // bash runs it in the shell; dash's `time` program runs
+                    // it apart (or finds no such program), so nothing
+                    // changes in the shell (SPEC-0005 AC184).
+                    self.unmodelled(format!(
+                        "`time {}`: bash changes the shell's state with it and dash runs a `time` program, which \
+                         changes nothing in the shell",
+                        next.literal()
+                    ));
                 }
                 continue;
             }
@@ -3942,8 +4109,9 @@ impl<'a> Scanner<'a> {
             let Some(wrapper) = WRAPPERS.iter().find(|wr| wr.names.contains(&name.as_str())) else { break };
             if text.contains(['/', '\\']) {
                 self.program_file(&text, cwds);
-            } else if !BUILTINS.contains(&text.as_str()) {
-                // A wrapper is a program too, found on `PATH` (SPEC-0005 AC175).
+            } else if !BUILTINS.contains(&text.as_str()) || BASH_ONLY.contains(&text.as_str()) {
+                // A wrapper is a program too, found on `PATH` (SPEC-0005
+                // AC175); so is `builtin` in dash (AC186).
                 let path = self.path.clone();
                 self.lookup(&text, &path, &here);
             }
@@ -4096,9 +4264,7 @@ impl<'a> Scanner<'a> {
                     if wrapper.code.contains(&opt.as_str()) {
                         // `flock F -c CMD`, `script -c CMD`: the command is shell code.
                         match value {
-                            Some(Val::Known(code)) => {
-                                self.run(&code, here.clone());
-                            }
+                            Some(Val::Known(code)) => self.child(Kind::Shell, &code, here.clone()),
                             Some(Val::Unknown(why)) => {
                                 self.unreadable(format!("`{name} {opt}` runs text that can't be read: {why}"))
                             }
@@ -4157,6 +4323,17 @@ impl<'a> Scanner<'a> {
                     }
                 }
             }
+            if name == "builtin"
+                && let Some(Val::Known(next)) = words.get(k).map(|w| self.value(w, cwds))
+                && STATE_BUILTINS.contains(&next.as_str())
+            {
+                // dash has no `builtin`: the one it finds on `PATH` runs
+                // apart, and nothing changes in the shell (SPEC-0005 AC186).
+                self.unmodelled(format!(
+                    "`builtin {next}`: bash changes the shell's state with it and dash runs a `builtin` program, \
+                     which changes nothing in the shell"
+                ));
+            }
             if name == "watch" && !exec {
                 // `watch CMD…` hands its words, joined, to `sh -c`.
                 let mut code = String::new();
@@ -4176,7 +4353,7 @@ impl<'a> Scanner<'a> {
                         }
                     }
                 }
-                self.run(&code, here);
+                self.child(Kind::Shell, &code, here);
                 return None;
             }
         }
@@ -4213,6 +4390,11 @@ impl<'a> Scanner<'a> {
         let args = &words[k + 1..];
         let sep = if cfg!(windows) { &['/', '\\'][..] } else { &['/'][..] };
         let kind = interpreter(&text);
+        if BASH_ONLY.contains(&text.as_str()) {
+            // dash has no such builtin and runs one from `PATH` (SPEC-0005 AC186).
+            let path = self.path.clone();
+            self.lookup(&text, &path, &here);
+        }
         if text.contains(sep) {
             self.program_file(&text, &here);
         } else if matches!(text.as_str(), "cd" | "pushd") {
@@ -4226,7 +4408,9 @@ impl<'a> Scanner<'a> {
                 self.unmodelled("`pushd` rotating the directory stack, which Oxgraft does not follow");
                 return Some(None);
             }
-            return Some(self.cd(args, &here));
+            // dash runs a `pushd` program and stays where it is (AC186).
+            let went = self.cd(args, &here);
+            return Some(if text == "pushd" { union(&went, &here) } else { went });
         } else if text == "popd" {
             return Some(None);
         } else if text == "eval" {
@@ -4253,9 +4437,15 @@ impl<'a> Scanner<'a> {
             self.tainted = true;
             return if end == here { None } else { Some(end) };
         } else if matches!(text.as_str(), "export" | "readonly" | "local" | "declare" | "typeset") {
-            self.declare(&text, args, &here, before.is_empty() && stdin.is_none());
+            // dash has no `declare` or `typeset` and assigns nothing: a
+            // variable either assigns is one or the other (AC186).
+            let bash_only = BASH_ONLY.contains(&text.as_str());
+            self.declare(&text, args, &here, before.is_empty() && stdin.is_none() && !bash_only);
             return None;
-        } else if kind != Some(Kind::Source) && !BUILTINS.contains(&text.as_str()) {
+        } else if kind != Some(Kind::Source)
+            && !BUILTINS.contains(&text.as_str())
+            && !BASH_ONLY.contains(&text.as_str())
+        {
             let path = self.path.clone();
             self.lookup(&text, &path, &here);
         }
@@ -4290,6 +4480,7 @@ impl<'a> Scanner<'a> {
         self.interpreter(kind, args, stdin, &here, from_input, before);
         if kind == Kind::Source {
             self.tainted = true;
+            self.sourced = true;
             // The file may set `PATH` (a virtualenv's `activate` puts its
             // `bin` first): a program looked up after it is not followed
             // (SPEC-0005 AC176).
@@ -5458,7 +5649,8 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             // A file the program writes (`go build -o app`, `make tags`, AC182).
-            let declared = OUTPUT_OPTIONS.contains(&named_by)
+            let declared = output_option(&program_name, named_by)
+                || output_option(&collector, named_by)
                 || (matches!(program_name.as_str(), "make" | "gmake")
                     && !option_value
                     && !t.starts_with('-')
@@ -5520,6 +5712,8 @@ impl<'a> Scanner<'a> {
                         self.out.names.push(given(d.join(t)));
                         if declared {
                             self.out.outputs.push(d.join(t));
+                        } else {
+                            self.undeclared.push(d.join(t));
                         }
                     }
                     continue;
@@ -5551,6 +5745,27 @@ impl<'a> Scanner<'a> {
                     .push(format!("`{program}` is given `{t}`, which can't be located: {why}")),
             }
         }
+    }
+
+    /// Code a shell the command starts runs (`sh -c CODE`, `flock -c`,
+    /// `watch`): it runs apart, so what it sets is not kept. bash first
+    /// runs the file `BASH_ENV` names, and an interactive `sh` the one
+    /// `ENV` names: either is pinned (AC130), but what it sets for the code
+    /// after it is not followed, as after `.` (SPEC-0005 AC185).
+    fn child(&mut self, kind: Kind, code: &str, here: Cwds) {
+        let saved = self.save(&None, &None);
+        // Set and not empty, or maybe so (`BASH_ENV` is no variable bash
+        // sets itself, whatever its name).
+        let set = |name: &str| match self.vars.get(name) {
+            Some(v) => v.as_ref().is_none_or(|t| !t.is_empty()),
+            None if self.tainted => true,
+            None => (self.env.lookup)(name).is_none_or(|v| v.is_some_and(|t| !t.is_empty())),
+        };
+        if kind == Kind::Shell && (set("BASH_ENV") || set("ENV")) {
+            self.sourced = true;
+        }
+        self.run(code, here);
+        self.restore(saved);
     }
 
     /// Read an interpreter's options: what it runs.
@@ -5788,16 +6003,12 @@ impl<'a> Scanner<'a> {
                 }
             }
             Script::ShellCode(at) => match self.value(&args[at], &here) {
-                Val::Known(code) => {
-                    self.run(&code, here);
-                }
+                Val::Known(code) => self.child(kind, &code, here),
                 Val::Opaque => {}
                 Val::Unknown(why) => self.unreadable(format!("the command string can't be read: {why}")),
             },
             Script::ShellText(v) => match v {
-                Val::Known(code) => {
-                    self.run(&code, here);
-                }
+                Val::Known(code) => self.child(kind, &code, here),
                 Val::Opaque => {}
                 Val::Unknown(why) => self.unreadable(format!("the command string can't be read: {why}")),
             },
@@ -5829,15 +6040,13 @@ impl<'a> Scanner<'a> {
                         self.file(&v, &here, "the script it reads on stdin");
                     }
                     Some(Stdin::Text(w)) if matches!(kind, Kind::Shell | Kind::Fish) => match self.value(w, &here) {
-                        Val::Known(code) => {
-                            self.run(&code, here);
-                        }
+                        Val::Known(code) => self.child(kind, &code, here),
                         Val::Opaque => {}
                         Val::Unknown(why) => self.unreadable(format!("the script on stdin can't be read: {why}")),
                     },
                     Some(Stdin::Here(body)) if matches!(kind, Kind::Shell | Kind::Fish) => {
                         let body = body.clone();
-                        self.run(&body, here);
+                        self.child(kind, &body, here);
                     }
                     Some(Stdin::Dup) => {
                         self.unreadable("its script comes from another file descriptor (`<&N`)".into());
@@ -7378,13 +7587,12 @@ mod tests {
             assert!(why.contains("may have changed"), "{command}: {why}");
         }
         assert!(!scan_in("for PATH in ./bin; do faketool; done", Some(&bin)).unreadable.is_empty());
-        for command in [". ./env.sh; ./x.sh", ". ./env.sh; echo done", "( . ./env.sh ); faketool"] {
+        // Only a `.` in a subshell leaves the commands after it modelled;
+        // the rest are refused since AC185 (see
+        // `commands_after_a_sourced_file_are_not_modelled`).
+        for command in ["( . ./env.sh ); faketool", ". ./env.sh", "x=1; . ./env.sh"] {
             let out = scan_in(command, Some(&bin));
             assert!(out.unreadable.is_empty() && out.strict_unreadable.is_empty(), "{command}: {out:?}");
-        }
-        if cfg!(unix) {
-            let out = scan_in(". ./env.sh; PATH=/usr/bin:/bin; faketool", Some(&bin));
-            assert!(out.unreadable.is_empty() && out.strict_unreadable.is_empty(), "{out:?}");
         }
     }
 
@@ -7471,9 +7679,11 @@ mod tests {
     #[test]
     fn output_names_are_declared() {
         let outputs = |command: &str| shown(&scan_in(command, None).outputs);
-        assert_eq!(outputs("mytool -o myapp src"), ["/s/myapp"]);
-        assert_eq!(outputs("mytool --output=app"), ["/s/app"]);
-        assert_eq!(outputs("mytool --output app"), ["/s/app"]);
+        // Since AC187 only programs known to write an option's value.
+        assert_eq!(outputs("go build -o myapp ./cmd/app"), ["/s/myapp"]);
+        assert_eq!(outputs("cc -o myapp src.c"), ["/s/myapp"]);
+        assert_eq!(outputs("curl --output=app https://example.com/x"), ["/s/app"]);
+        assert_eq!(outputs("curl --output app https://example.com/x"), ["/s/app"]);
         assert_eq!(outputs("make tags lint"), ["/s/tags", "/s/lint"]);
         assert!(outputs("mytool hook").is_empty());
         assert!(outputs("make -f Makefile2 V=1").is_empty());
@@ -7481,5 +7691,194 @@ mod tests {
             shown(&scan_in("mytool hook", None).names.iter().map(|g| g.path.clone()).collect::<Vec<_>>()),
             ["/s/hook"]
         );
+    }
+
+    // SPEC-0005 AC183 (review, iteration 850): `time()` and `coproc()`
+    // define a function in dash, which a later `time` runs; bash refuses
+    // them. Not modelled, as any function is.
+    #[test]
+    fn time_and_coproc_followed_by_parentheses_define_functions() {
+        for command in [
+            "x=./a.sh; time() { sh $x; }; x=./b.sh; time",
+            "time ( ) { sh ./a.sh; }; time",
+            "coproc() { sh ./a.sh; }; coproc",
+            "coproc ( ) { sh ./a.sh; }",
+            "coproc job() { :; }",
+        ] {
+            let why = strict(command).join("; ");
+            assert!(why.contains("a function"), "{command}: {why}");
+        }
+        for command in ["time ( sh ./a.sh )", "coproc ( sh ./a.sh )", "time sh ./a.sh"] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+    }
+
+    // SPEC-0005 AC184 (review, iteration 851): after `time`, bash runs a
+    // builtin in the shell and dash runs a `time` program, which changes
+    // nothing there; a builtin that changes the shell's state is not
+    // modelled after it, a program is.
+    #[test]
+    fn builtins_that_change_the_shell_after_time_are_not_modelled() {
+        for command in [
+            "time export PATH=/usr/bin:/bin; mytool",
+            "time readonly PATH=/usr/bin:/bin; mytool",
+            "time set -f; sh ./*.sh",
+            "time cd sub; sh ./a.sh",
+            "time -p export X=1",
+            "time -- unset X",
+            "time . ./env.sh",
+            "time eval x=./b.sh",
+            "time read x",
+            "time printf -v x ./b.sh",
+            "time command export X=1",
+            "time builtin export X=1",
+            "time declare X=1",
+            "time pushd sub",
+            "time trap 'sh ./a.sh' EXIT",
+        ] {
+            let why = strict(command).join("; ");
+            assert!(why.contains("`time "), "{command}: {why}");
+        }
+        for command in ["time make lint", "time -p npm test", "time sh ./a.sh", "time printf '%s' x", "time true"] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+    }
+
+    // SPEC-0005 AC185 (review, iteration 852): a file run with `.` or
+    // `source` in the shell (or named by `BASH_ENV`/`ENV` for a shell the
+    // command starts) may define functions, change directory, set traps
+    // or export variables that load code: no command after it there is
+    // modelled. One in a subshell, and assignments, are.
+    #[test]
+    fn commands_after_a_sourced_file_are_not_modelled() {
+        let mut refused = vec![
+            ". ./a.sh; ./x.sh",
+            ". ./env.sh; echo done",
+            "source ./a.sh; export X=1",
+            ". ./a.sh; sh ./h.sh",
+            "if c; then . ./a.sh; fi; ./x.sh",
+            "while c; do . ./a.sh; done",
+            ". ./a.sh; x=$(./x.sh)",
+            ". ./a.sh; ( ./x.sh )",
+            "eval '. ./a.sh'; ./x.sh",
+            "BASH_ENV=./a.sh bash -c 'pytest'",
+            "BASH_ENV=./a.sh bash -c ./x.sh",
+            "ENV=./a.sh sh -i -c pytest",
+            "export BASH_ENV=./a.sh; bash -c ./x.sh",
+            "BASH_ENV=./a.sh bash <<'EOF'\n./x.sh\nEOF\n",
+        ];
+        if cfg!(unix) {
+            refused.extend([
+                ". ./a.sh; PATH=/usr/bin:/bin; bash -c true",
+                ". ./a.sh; /usr/bin/python3 -c 'import m'",
+                ". ./a.sh; /bin/sh ./h.sh",
+            ]);
+        }
+        for command in refused {
+            let why = strict(command).join("; ");
+            assert!(why.contains("after a file run with `.`"), "{command}: {why}");
+        }
+        for command in [
+            "( . ./a.sh ); ./x.sh",
+            "x=$(. ./a.sh); ./x.sh",
+            ". ./a.sh; x=1",
+            "bash -c ./x.sh",
+            "BASH_ENV= bash -c ./x.sh",
+            "sh ./x.sh; . ./a.sh",
+        ] {
+            assert!(strict(command).is_empty(), "{command}: {:?}", strict(command));
+        }
+        // The `BASH_ENV` file itself is pinned (AC130).
+        assert!(any_files("BASH_ENV=./a.sh bash -c true").iter().any(|f| f == "/s/./a.sh"));
+        // What a shell the command starts sets stays there.
+        for (command, want) in [
+            ("x=./a.sh; sh -c 'x=./b.sh'; sh $x", &["/s/./a.sh"][..]),
+            ("x=./a.sh; flock /tmp/l -c 'x=./b.sh'; sh $x", &["/s/./a.sh"]),
+            ("x=./a.sh; bash -c 'x=./b.sh; sh $x'", &["/s/./b.sh"]),
+        ] {
+            assert_eq!(sorted_files(command, None), (want.iter().map(|s| s.to_string()).collect(), false), "{command}");
+        }
+        assert!(strict("sh -c '. ./a.sh'; ./x.sh").is_empty(), "the `.` ran in the child shell");
+    }
+
+    // SPEC-0005 AC186 (review, iteration 853): dash has no `pushd`,
+    // `declare`, `source`, `[[`, `coproc`, … and runs them from `PATH`:
+    // they are looked up there too, and what bash alone does with them
+    // (change directory, assign) may not happen.
+    #[test]
+    fn bash_only_builtins_are_looked_up_on_path() {
+        if cfg!(unix) {
+            for (command, name) in [
+                ("pushd .", "pushd"),
+                ("popd", "popd"),
+                ("dirs", "dirs"),
+                ("declare x=1", "declare"),
+                ("typeset x=1", "typeset"),
+                ("let x=1", "let"),
+                ("shopt -s nullglob", "shopt"),
+                ("source ./a.sh", "source"),
+                ("builtin echo hi", "builtin"),
+                ("[[ -f x ]] && echo y", "[["),
+                ("coproc ./x", "coproc"),
+                ("coproc { :; }", "coproc"),
+                ("help", "help"),
+            ] {
+                let files = shown(&scan_in(command, Some("/w/bin")).files);
+                assert!(files.iter().any(|f| *f == format!("/w/bin/{name}")), "{command}: {files:?}");
+            }
+            for command in ["cd .", "local x=1", "echo hi", "export X=1", "printf x", "[ -f x ]", "command -v x"] {
+                let files = shown(&scan_in(command, Some("/w/bin")).files);
+                assert!(files.iter().all(|f| !f.starts_with("/w/bin/")), "{command}: {files:?}");
+            }
+        }
+        // dash stays where it is after `pushd`, and assigns nothing with `declare`.
+        assert_eq!(sorted_files("pushd sub; sh ./a.sh", None).0, ["/s/./a.sh", "/s/sub/./a.sh"]);
+        assert!(sorted_files("x=./a.sh; declare x=./b.sh; sh $x", None).1);
+        assert!(sorted_files("x=./a.sh; typeset x=./b.sh; sh $x", None).1);
+        let why = strict("builtin cd sub; sh ./a.sh").join("; ");
+        assert!(why.contains("`builtin cd`"), "{why}");
+    }
+
+    // SPEC-0005 AC187 (review, iteration 854): a name is the hook's output
+    // only when every program it is given to declares it so, and `-o`,
+    // `-O` and `--output` declare it only for programs known to write
+    // their value.
+    #[test]
+    fn outputs_are_declared_by_programs_that_write_them() {
+        let outputs = |command: &str| shown(&scan_in(command, None).outputs);
+        for command in [
+            "mytool -o out",
+            "mytool --output=out",
+            "mytool -O out",
+            "curl -O out",
+            "make out; mytool out",
+            "go build -o out; mytool out",
+            "cc -o out x.c; mytool ./out",
+            "cc -o out x.c; ./out",
+            "cc -o out x.c; sh out",
+            "cc -o out out",
+            "make out & mytool out",
+        ] {
+            assert!(outputs(command).is_empty(), "{command}: {:?}", outputs(command));
+        }
+        for (command, want) in [
+            ("wget -O out https://example.com/x", "/s/out"),
+            ("make out; make out", "/s/out"),
+            ("cc -o app x.c && cc -o app y.c", "/s/app"),
+            ("npx esbuild --outfile=out x.ts", "/s/out"),
+        ] {
+            assert_eq!(outputs(command), [want], "{command}");
+        }
+    }
+
+    // SPEC-0005 AC188 (review, iteration 855): past the variable cap the
+    // hook is not modelled even when a command already tainted them.
+    #[test]
+    fn the_variable_cap_is_named_after_a_taint() {
+        let many: String = (0..=MAX_VARS).map(|k| format!("v{k}=1; ")).collect();
+        for command in [format!("read x; {many}"), format!("eval true; {many}"), many.clone()] {
+            let why = strict(&command).join("; ");
+            assert!(why.contains("variables, more than Oxgraft follows"), "{why}");
+        }
     }
 }

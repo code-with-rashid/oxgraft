@@ -704,9 +704,9 @@ impl Pins {
                 if stamp(path) != *stamps && path.is_file() {
                     return Err(format!(
                         "hook `{}`: it gives a program Oxgraft doesn't know the word {}, which named no file when \
-                         the hook started and names one now; the command does not declare it as an output (`-o`, \
-                         `--output`, a `make` target), so the program may have run a file the agent put there \
-                         outside the sandbox. Check the file and what the hook did; the hook is refused while the \
+                         the hook started and names one now; the command does not declare it as an output (`go build \
+                         -o`, `cc -o`, `curl --output`, a `make` target) or also gives it to another program, so a \
+                         program may have run a file the agent put there outside the sandbox. Check the file and what the hook did; the hook is refused while the \
                          file is there",
                         hook.command,
                         path.display()
@@ -2235,6 +2235,16 @@ mod tests {
             "go run ./...",
             "go generate ./...",
             "make -C sub lint",
+            // AC183-AC188 (iterations 850-855): dash defines a function
+            // `time`; after `time` dash's program changes nothing in the
+            // shell; nothing after a sourced file is modelled.
+            "time() { ./x.sh; }; time",
+            "time export PATH=./src:$PATH; mytool",
+            "time set -f; sh ./*.sh",
+            ". ./x.sh; ./hook.sh",
+            ". ./x.sh; echo done",
+            "BASH_ENV=./x.sh bash -c 'npm test'",
+            "builtin cd sub; sh ./hook.sh",
         ];
         for command in not_modelled {
             assert!(take(&[command], true).refused.iter().any(|(c, _)| c == command), "{command}");
@@ -2440,17 +2450,20 @@ mod tests {
         // Programs Oxgraft doesn't know, outside the workspace, that write
         // the file their last word names (different content each time).
         let body = "for a; do out=${a#--output=}; done; echo \"built $$\" > \"$out\"";
-        crate::test_util::write_script(&base.join("bin/mkout"), body);
-        crate::test_util::write_script(&base.join("bin/make"), body);
+        for name in ["mkout", "make", "cc", "curl"] {
+            crate::test_util::write_script(&base.join("bin").join(name), body);
+        }
         let mkout = base.join("bin/mkout").display().to_string();
         let make = base.join("bin/make").display().to_string();
+        let cc = base.join("bin/cc").display().to_string();
+        let curl = base.join("bin/curl").display().to_string();
         let run = |h: &Hook, pins: &Pins| {
             let env = HookEnv { pins: Some(pins), ..HookEnv::default() };
             h.run_in(&env, &Shell::default(), &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER)
         };
         for (command, made) in [
-            (format!("{mkout} -o myapp"), "myapp"),
-            (format!("{mkout} --output=app2"), "app2"),
+            (format!("{cc} -o myapp"), "myapp"),
+            (format!("{curl} --output=app2"), "app2"),
             (format!("{make} tags"), "tags"),
         ] {
             let h = Hook { command, ..hook("") };
@@ -2477,6 +2490,21 @@ mod tests {
         assert!(why.contains("does not declare it as an output"), "{why}");
         let HookResult::Failed(why) = run(&h, &pins) else { panic!("an undeclared file was trusted") };
         assert!(why.contains("named no file when Oxgraft started"), "{why}");
+        // SPEC-0005 AC187: `-o` of a program not known to write its value
+        // declares nothing, and a name another program is also given is
+        // no output either (the agent may write it between the two).
+        for (command, made) in [
+            (format!("{mkout} -o other3"), "other3"),
+            (format!("{make} out4; {mkout} out4"), "out4"),
+            (format!("{cc} -o out5; {mkout} out5"), "out5"),
+        ] {
+            let h = Hook { command, ..hook("") };
+            let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], true, ShellSyntax::Sh);
+            assert!(pins.refused.is_empty(), "{:?}", pins.refused);
+            let HookResult::Failed(why) = run(&h, &pins) else { panic!("{}: taken as output", h.command) };
+            assert!(why.contains("does not declare it as an output"), "{why}");
+            assert!(ws.join(made).is_file());
+        }
         // A file there before the hook ever made one is refused, as before.
         let h2 = Hook { command: format!("{mkout} -o other2"), ..hook("") };
         let pins = Pins::take(std::slice::from_ref(&h2), &ws, &[], true, ShellSyntax::Sh);

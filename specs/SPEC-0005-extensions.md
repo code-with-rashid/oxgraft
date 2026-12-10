@@ -1205,3 +1205,63 @@ scripts) without letting a cloned repository run code unasked.
   agent can write (`PATH="$OXGRAFT_WORKSPACE/node_modules/.bin:$PATH" make
   lint`, where make runs `eslint`) are a known gap: strict mode pins what
   the hook's shell runs, and checks only `git` for this (AC165).
+- **AC183** (review, iteration 850; amends AC175) `time` or `coproc`
+  followed by `(` and `)` (`time()`, `time ( )`, `coproc()`) defines a
+  function in dash, which a later `time` or `coproc` runs (`x=./a.sh;
+  time() { sh $x; }; x=./b.sh; time` runs `b.sh`); bash refuses it. It is
+  not modelled, as any function is (AC136). `time ( … )` with a command
+  inside is a subshell, as before.
+- **AC184** (review, iteration 851; amends AC175) After an unquoted `time`
+  bash runs a builtin in the shell, while dash (and `bash --posix` given
+  `time -p`) runs a `time` program, so nothing changes in the shell
+  (`PATH="$OXGRAFT_WORKSPACE/bin:$PATH"; time export PATH=/usr/bin:/bin;
+  mytool` runs the workspace's `mytool` under dash). A builtin that changes
+  the shell's state after `time` (`export`, `readonly`, `unset`, `set`,
+  `cd`, `eval`, `.`, `source`, `shift`, `hash`, `umask`, `read`,
+  `getopts`, `exec`, `alias`, `unalias`, `trap`, `local`, `declare`,
+  `typeset`, `pushd`, `popd`, `shopt`, `let`, `mapfile`, `readarray`,
+  `enable`, `wait`, `ulimit`, `command`, `builtin`, `printf -v`) is not
+  modelled; `time` before a program or pipeline (`time make lint`, `time -p
+  npm test`) is read as before.
+- **AC185** (review, iteration 852; amends AC176) A file run with `.` or
+  `source` in the hook's shell may define a function by any name (`sh`,
+  `echo`), change directory, set traps or export variables that make
+  programs load code (`BASH_ENV`, `PYTHONPATH`), none of which the scan
+  sees: no command after it in that shell is modelled, whether it names a
+  program by path or is a builtin (`. ./a.sh; /bin/sh ./h.sh` with `a.sh`
+  doing `cd sub`; `. ./a.sh; PATH=/usr/bin:/bin; bash -c true` with
+  `a.sh` exporting `BASH_ENV`). A `.` in a subshell (`( . ./a.sh )`, `$(…)`)
+  and assignments after it are read as before. A shell the command starts
+  (`sh -c CODE`, a here-document or `<<<` text fed to `sh`, `flock -c`,
+  `watch`) runs apart: what its code sets is not kept (`x=./a.sh; sh -c
+  'x=./b.sh'; sh $x` runs `a.sh`); and when `BASH_ENV` or `ENV` may be set
+  and not empty for it (`BASH_ENV=./a.sh bash -c pytest`, `ENV=./a.sh sh -i
+  -c pytest`), the file it names is pinned (AC130) and its code is read as
+  after `.`.
+- **AC186** (review, iteration 853; amends AC152 and AC175) Builtins and
+  reserved words bash has and dash does not (`pushd`, `popd`, `dirs`,
+  `declare`, `typeset`, `let`, `shopt`, `enable`, `help`, `history`,
+  `logout`, `mapfile`, `readarray`, `caller`, `compgen`, `complete`, `fc`,
+  `source`, `builtin`, `[[`, `coproc`; `dash -c 'type NAME'`: not found)
+  are looked up on `PATH` as programs too, since dash runs what it finds
+  there (`PATH="$OXGRAFT_WORKSPACE/bin:$PATH"; pushd .` runs the
+  workspace's `pushd`): one the agent puts there later is refused. What
+  bash alone does with them may not happen: after `pushd DIR` the next
+  command may run in either directory, a variable `declare` or `typeset`
+  assigns can't be read, and `builtin` before a builtin that changes the
+  shell's state (`builtin cd sub`) is not modelled. dash's own builtins
+  (`cd`, `local`, `echo`, `export`, `[`, …) are not looked up.
+- **AC187** (review, iteration 854; amends AC182) A name is taken as the
+  hook's output only when every program the hook gives it to declares it
+  as what it writes: `make out; mytool out`, `slow -o out; mytool out`
+  (the agent may write `out` between the two) and `cc -o out x.c; ./out`
+  adopt nothing. `-o`, `-O` and `--output` declare an output only for
+  programs known to write their value (`go`, `cc`, `c++`, `gcc`, `g++`,
+  `clang`, `clang++`, `rustc`, `swiftc` and `ld` with `-o`; `curl` with
+  `-o`/`--output`; `wget` with `-O`/`--output-document`; `esbuild` with
+  `--outfile`; `pandoc` with `-o`/`--output`); for any other program the
+  value may be a file it reads or runs. `make` targets are outputs as
+  before.
+- **AC188** (review, iteration 855; amends AC180) Past 1024 variables the
+  hook is not modelled, and says so, also when a command (`read`, `eval`)
+  already left every variable unknown.
