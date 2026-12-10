@@ -242,7 +242,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Independent regression review of 898–913: report review-regress15: 1 serious (NEW), 3 correctness (NEW), 1 minor
   - [ ] (914–915) git rails: quoted `"$@"`, `"${A[@]}"`, `"${!A}"` split into several refspecs (AC431 premise false; force push confirmed); `protected_push` ignores unknown targets
   - [ ] (916) MCP: server text from a failed re-`initialize` after session expiry leaks unfenced
-  - [ ] (917) headers helper: fail closed: mask every value of 8+ chars except an allowlist of known non-secret headers
+  - [x] (917) headers helper: fail closed: mask every value of 8+ chars except an allowlist of known non-secret headers
   - [x] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
   - [x] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
