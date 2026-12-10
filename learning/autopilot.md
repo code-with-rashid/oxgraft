@@ -203,7 +203,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Triage upstream releases: opencode v2.5.1, claude-code v2.1.341, pi v1.9.0, qwen-code v0.29.8 (watcher --git 2026-12-09 23:24)
 - [x] Independent regression review of 758–772 (allowlist scanner, Seatbelt temp-dir pins, store coverage, agent `tools:` parsing): report review-regress7: 8 serious, 5 correctness, 3 minor
   - [x] (790–794) scanner readings: `${x:-'}` in double quotes, `$'…'`/`$"…"` under dash, here-doc `\`-newline delimiter, shell-set variables (`OLDPWD`, `_`, `LINENO`, `BASH_REMATCH`, …), `{fd}<` redirections, `jobs -x`, empty script word, nesting depth cap, `complete`/quoted builtins
-  - [ ] Flaky `git::tests::submodule_config_runs_nothing` again under parallel `-p oxgraft-core` (despite the size-change fix)
+  - [x] (803) Flaky `git::tests::submodule_config_runs_nothing` again under parallel `-p oxgraft-core` (despite the size-change fix)
 - [ ] Independent regression review of 774–802 (PowerShell refusal, ETXTBSY helpers, OpenAI refusals, MCP process groups, scanner readings, git allowlist, directory rule, front matter): report review-regress8
   - [x] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
   - [x] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
@@ -582,3 +582,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-09 23:49: 776–778 upstream triage (OpenAI refusals, MCP process groups, unsendable MCP tools, GRAFT-0214 proposed) and 800–802 (front matter BOM/fail-closed, relative XDG_CONFIG_HOME refuses) integrated.
 - 2026-12-09 23:52: 790–794 integrated: strict mode refuses constructs dash and bash read differently, shell-set variables, `{fd}<`, `jobs -x`, empty scripts, quoted builtins, deep nesting. Program-level fixes (795–799) still running.
 - 2026-12-09 23:59: 795–799 integrated (xargs -I, git allowlist, directories to unknown runners, glued/@file/later-created paths, unset PATH); all review-regress7 findings fixed. Linear-time approval test now takes best of three (flaked under parallel load).
+- 2026-12-10 00:20: flaky submodule test fixed at the root (803): same-size rewrites with a forced mtime make git hash through the filter; the earlier size-change fix stopped git hashing at all. Compaction merge timing test now best of three.
