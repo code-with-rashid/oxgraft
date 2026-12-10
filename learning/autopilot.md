@@ -224,7 +224,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (873) git rails: `-c include.path=FILE` / `includeIf` can pull in push configuration (found in 866–869)
 - [x] Independent regression review of 860–873: report review-regress12: 2 serious (PRE), 1 correctness (NEW), 3 minor; strict hooks held
   - [ ] (874–876) git rails: commands git runs from the line (`rebase -x`, `bisect run`, `submodule foreach`) judged as command lines; `HOME`/`XDG_CONFIG_HOME` on a git line like `GIT_CONFIG_GLOBAL`; far-side programs via `ext::` URLs, `protocol.ext.allow`, `GIT_ALLOW_PROTOCOL`, `GIT_SSH`, `GIT_PROXY_COMMAND`, `core.gitProxy`, `core.sshCommand`
-  - [ ] (877–879) headers helper: accept complete output when stdout ends though a background child lives; own process group, killed whole on timeout; mask fetched values in provider error bodies
+  - [x] (877–879) headers helper: accept complete output when stdout ends though a background child lives; own process group, killed whole on timeout; mask fetched values in provider error bodies
   - [x] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
   - [x] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
@@ -626,3 +626,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 03:48: merged 873 (git rails: `-c include.path`/`includeIf` from the line asks); full check (check-137) passes. Next: independent regression review of 860–873.
 - 2026-12-10 03:56: fixed macOS CI: `headers_command` workspace check missed a missing file under a symlinked prefix (`/var` -> `/private/var`); now resolves the nearest existing ancestor and keeps roots in both forms; full check (check-138) passes.
 - 2026-12-10 03:58: review-regress12 of 860–873: strict hooks held (~110 cases); 2 serious PRE rails bypasses (`rebase -x 'git push -f …'`, `HOME=` pointing at an agent-written .gitconfig), `ext::` far-side programs, helper background-child wait; queued 874–879, 2 fix agents started (R145–R146).
+- 2026-12-10 04:11: merged 877–879 (headers helper: no wait on background children, process-group kill on timeout, fetched values masked in provider errors); full check (check-139) passes.
