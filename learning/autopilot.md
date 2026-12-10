@@ -204,7 +204,8 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] Independent regression review of 758–772 (allowlist scanner, Seatbelt temp-dir pins, store coverage, agent `tools:` parsing): report review-regress7: 8 serious, 5 correctness, 3 minor
   - [x] (790–794) scanner readings: `${x:-'}` in double quotes, `$'…'`/`$"…"` under dash, here-doc `\`-newline delimiter, shell-set variables (`OLDPWD`, `_`, `LINENO`, `BASH_REMATCH`, …), `{fd}<` redirections, `jobs -x`, empty script word, nesting depth cap, `complete`/quoted builtins
   - [x] (803) Flaky `git::tests::submodule_config_runs_nothing` again under parallel `-p oxgraft-core` (despite the size-change fix)
-- [ ] Discovery: triage esengine/DeepSeek-Reasonix, mistralai/mistral-vibe, superagent-ai/grok-cli, jackwener/OpenCLI, github/copilot-cli, iOfficeAI/AionUi (gh search 2026-12-10 00:25; watcher `--discover` got HTTP 401)
+- [x] Discovery: triage esengine/DeepSeek-Reasonix, mistralai/mistral-vibe, superagent-ai/grok-cli, jackwener/OpenCLI, github/copilot-cli, iOfficeAI/AionUi (gh search 2026-12-10 00:25; watcher `--discover` got HTTP 401)
+- [ ] Implement GRAFT-0215 (git history and hook-skipping rails: force-push, remote deletes, `--no-verify`) as a trial approval strategy (iterations 804+)
 - [ ] Independent regression review of 774–802 (PowerShell refusal, ETXTBSY helpers, OpenAI refusals, MCP process groups, scanner readings, git allowlist, directory rule, front matter): report review-regress8
   - [x] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
   - [x] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
@@ -585,3 +586,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-09 23:59: 795–799 integrated (xargs -I, git allowlist, directories to unknown runners, glued/@file/later-created paths, unset PATH); all review-regress7 findings fixed. Linear-time approval test now takes best of three (flaked under parallel load).
 - 2026-12-10 00:20: flaky submodule test fixed at the root (803): same-size rewrites with a forced mtime make git hash through the filter; the earlier size-change fix stopped git hashing at all. Compaction merge timing test now best of three.
 - 2026-12-10 00:23: tick: no new upstream releases since 23:24; discovery found 6 unwatched candidates (watcher search 401, used gh search); discovery agent started (R126). review-regress8 still running.
+- 2026-12-10 00:36: discovery: Mistral Vibe and Copilot CLI watched, 4 ignored, GRAFT-0215 proposed; its trial implementation started (R127).

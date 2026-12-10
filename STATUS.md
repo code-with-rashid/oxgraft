@@ -218,6 +218,16 @@ excepted); glued `-s./x`, `@file` and bare words that later become files are
 pinned; `unset PATH` searches the cwd. Questions: allow `git lfs` by pinning
 `git-lfs` on PATH? is the directory-collector list right? are inherited
 `GIT_*` variables trusted (today yes)?
+Discovery (2026-12-10): Mistral Vibe (Apache-2.0, adapt) and GitHub Copilot
+CLI (closed, reference) are now watched (34 harnesses); DeepSeek-Reasonix
+(unmaintained), grok-cli (inactive), OpenCLI and AionUi (not harnesses) ignored.
+GRAFT-0215 proposed: always ask before force-pushes, remote branch deletes and
+`--no-verify` (today a `git push*` allow rule lets `git push --force origin
+main` through); trial implementation in flight. Questions: should a plain push
+to `main` ask too? measure how much tool output is progress noise before a
+shell-output condensing graft (Copilot CLI)? propose Vibe's approval-prompt
+timeout? watch a Reasonix fork if one takes over? (The watcher's `--discover`
+search returns HTTP 401 here; `gh api search/repositories` works.)
 Upstream triage (776–778, watcher 23:24): OpenAI structured refusals end the
 turn as a refusal (opencode v2.5.1); stdio MCP servers run in their own process
 group and are stopped with their helpers; MCP tools whose parameter names model
