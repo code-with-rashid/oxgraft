@@ -2544,6 +2544,48 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   tag (`!x`, `!!x`, `!<…>`), and a double-quoted key with escapes. A line
   starting with `...` is a document end, as before, only when nothing but
   a comment (or anything naming `tool`) follows it; `...and more` is prose.
+- **AC406** (GRAFT-0215, review fix, iteration 838; amends AC396) Under
+  `git_history_rails`, push configuration that makes a plain `git push`
+  force, delete or mirror is a risk rail: `remote.<name>.push` (any
+  value), `remote.<name>.mirror` (unless false), `remote.<name>.receivepack`
+  and `push.default` set to `matching` or a value only known when it runs,
+  given with `git -c`, `--config-env`, `GIT_CONFIG_KEY_n` (with its
+  `GIT_CONFIG_VALUE_n` when the part sets it) or written with `git config`
+  (`set`, `--add`, `--replace-all`, `--file`, `--global` …), and
+  `git remote add --mirror` or `--mirror=push` (and git's abbreviations,
+  `--mir=push`). Not rails: reads and removals (`git config --get`,
+  `--unset`), `remote.<name>.mirror false`, other `push.default` values and
+  other `push.*` keys (`followTags`, `autoSetupRemote`), `git remote add
+  origin URL`, `git remote add --mirror=fetch`, `git remote set-url --push`.
+- **AC407** (GRAFT-0215, review fix, iteration 839; amends AC399) Under
+  `git_history_rails`, a git subcommand that is not one of git's own
+  commands (or a common add-on such as `lfs`), so possibly an alias saved
+  before the session, is a risk rail when it carries `-f`, `--force`,
+  `--force-with-lease`, `--force-if-includes`, `-d`, `--delete`,
+  `--mirror`, `--no-verify` (from `--no-v`) or `-n` (also in a cluster
+  such as `-nm`, `-uf`), or an operand starting with `+` or `:` (before
+  `--` for options); when its name contains `push`, `force` or `verify`
+  (`git pushf`); and behind `xargs` with a word read from the input. An
+  alias saved earlier on the line with `git config alias.NAME VALUE` is
+  resolved by later git commands on the line like `-c alias.NAME=VALUE`
+  (`git config alias.p push && git p --all`). After an unknown global
+  option the guessed subcommand words are not judged this way. Not rails:
+  such a command without those (`git st`, `git co main`, `git lg
+  --oneline`, `git s HEAD:file`), git's own commands (`git branch -d x`,
+  `git checkout -f`), `git lfs push`.
+- **AC408** (GRAFT-0215, review fix, iteration 840; amends AC399) An alias
+  chain the rails don't follow to its end (more than eight aliases deep,
+  or a loop) is a risk rail: git follows any depth.
+- **AC409** (GRAFT-0215, review fix, iteration 841; amends AC396 and
+  AC398) `git send-pack` is read like `git push`: `-f`/`--force`, a
+  `+ref` or `:ref`, `--mirror`, `--all`, `--stdin`, and
+  `--force-with-lease` to `main`/`master`/`release/*` or no named ref are
+  rails (a dry run is not); `git http-push` with `--force`, `--all`,
+  `-d`/`-D` or a `+ref`/`:ref` is too. `--no-verify` counts in every
+  abbreviation git 2.43 takes for the subcommand: from `--no-v` on `am`
+  (nothing competes), from `--no-veri` on `commit`, `push`, `rebase`,
+  `merge` and `pull` (`--no-ver` is ambiguous with `--no-verbose` there,
+  so git refuses it and runs nothing).
 - **AC410** (review fix, iteration 843; amends AC405) An alias line
   matches an anchor the front matter defines however a reader ends the
   names: the whole name up to a space or flow indicator (YAML 1.2), the

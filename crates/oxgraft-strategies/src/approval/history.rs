@@ -28,7 +28,18 @@
 //!   `git config` forms of `core.hooksPath` are already rails (GRAFT-0042's
 //!   git-config rail).
 //! - an alias defined on the line (`git -c alias.p='push -f' p`) or saved
-//!   (`git config alias.pf 'push --force'`) whose expansion is one of these.
+//!   (`git config alias.pf 'push --force'`) whose expansion is one of these;
+//!   one saved earlier on the line is resolved by later git commands (`git
+//!   config alias.p push && git p --all`); a chain deeper than followed asks.
+//! - push configuration that forces, deletes or mirrors
+//!   (`rewriting_push_key`: `remote.*.push`, `remote.*.mirror`,
+//!   `remote.*.receivepack`, `push.default=matching`) given with `-c`,
+//!   `--config-env`, `GIT_CONFIG_KEY_n` or saved with `git config`, and
+//!   `git remote add --mirror[=push]`.
+//! - `git send-pack` and `git http-push` read like a push.
+//! - a git command this policy can't read (an alias saved before the
+//!   session, an add-on) with a force, delete or hook-skip option or
+//!   refspec, or a name that mentions a push (see `unknown_risk`).
 //! - with `git_rails_protected_push` on (default off): any push that names
 //!   `main`, `master` or `release/*` as a target.
 //!
@@ -63,27 +74,71 @@ pub struct GitRails {
 /// expansion), as the walk in [`super::targets`] reads it.
 type Word = (String, String);
 
-/// How many aliases deep an expansion is followed.
+/// The reason a git command this policy can't read (an alias saved before the
+/// session, an add-on) gives when it carries a force, delete or hook-skip
+/// option or refspec.
+pub(super) const UNKNOWN_GIT: &str = "it runs a git alias or add-on command that can't be read, with an option or \
+     refspec that may force, delete or skip hooks (`-f`, `--delete`, `--no-verify`, `-n`, `+ref`, `:ref`)";
+
+/// How many aliases deep an expansion is followed; one deeper asks.
 const MAX_ALIASES: usize = 8;
 
 /// The most later words tried as the subcommand after an unknown global option.
 const MAX_GUESSES: usize = 64;
 
+/// Non-`!` aliases saved with `git config alias.NAME VALUE` earlier on the
+/// line, as the walk in [`super::targets`] meets them: later git commands
+/// on the line resolve them like `-c alias.NAME=VALUE`.
+pub(super) type SavedAliases<'a> = Option<&'a std::cell::RefCell<Vec<(String, String)>>>;
+
 /// Why `git` run with `rest` (the words after the command word) is a rail of
 /// this class, or `None`. `fed`: behind `xargs` or `parallel`, so a word only
-/// known when it runs may be anything the input holds.
-pub(super) fn git_risk(rest: &[Word], rails: GitRails, fed: bool) -> Option<&'static str> {
-    git_risk_at(rest, &[], rails, fed, 0)
+/// known when it runs may be anything the input holds. `saved`: aliases
+/// saved earlier on the line (and where this command saves one).
+pub(super) fn git_risk(rest: &[Word], rails: GitRails, fed: bool, saved: SavedAliases<'_>) -> Option<&'static str> {
+    let defs = saved.map(|s| s.borrow().clone()).unwrap_or_default();
+    git_risk_at(rest, &defs, Walk { rails, fed, saved, guess: false }, 0)
+}
+
+/// What every step of one [`git_risk`] judgement shares.
+#[derive(Clone, Copy)]
+struct Walk<'a> {
+    rails: GitRails,
+    fed: bool,
+    saved: SavedAliases<'a>,
+    /// The word judged as the subcommand is a guess after an unknown global
+    /// option (most such words are its value), so a name this policy can't
+    /// read is no rail by itself.
+    guess: bool,
+}
+
+/// Whether setting the config `key` (lowercase) to `value` (`None`: not
+/// known, or `-c key` alone, which reads as true) changes what a plain
+/// `git push` rewrites or deletes on a remote, or what runs there:
+/// `remote.<name>.push` (any refspec: `+HEAD:main` forces, `:main` deletes,
+/// and a default refspec moves what a bare push targets), `remote.<name>.mirror`
+/// (unless false: every push becomes `--mirror`, deleting remote refs that
+/// are gone locally), `remote.<name>.receivepack` (the program run on the
+/// far side), and `push.default` set to `matching` (every branch with a
+/// remote namesake) or a value only known when it runs. Other `push.*` keys
+/// (`followTags`, `autoSetupRemote`, `gpgSign`, `recurseSubmodules`,
+/// `useForceIfIncludes` …) neither force nor delete.
+pub(super) fn rewriting_push_key(key: &str, value: Option<&str>) -> bool {
+    let key = key.to_ascii_lowercase();
+    let is = |pattern: &str| super::wildcard(pattern, &key);
+    let value = value.map(|v| v.trim().to_ascii_lowercase());
+    let dynamic = |v: &str| v.contains(['$', '`']);
+    if is("remote.*.push") || is("remote.*.receivepack") {
+        return true;
+    }
+    if is("remote.*.mirror") {
+        return !value.is_some_and(|v| matches!(v.as_str(), "" | "false" | "no" | "off" | "0"));
+    }
+    key == "push.default" && value.is_none_or(|v| v == "matching" || dynamic(&v))
 }
 
 /// [`git_risk`] with the non-`!` aliases `defs` defined so far, `depth` aliases deep.
-fn git_risk_at(
-    rest: &[Word],
-    defs: &[(String, String)],
-    rails: GitRails,
-    fed: bool,
-    depth: usize,
-) -> Option<&'static str> {
+fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: usize) -> Option<&'static str> {
     let mut defs = defs.to_vec();
     let mut i = 0;
     while let Some((w, _)) = rest.get(i) {
@@ -113,6 +168,11 @@ fn git_risk_at(
             if key == "core.hookspath" {
                 return Some(SKIPS_HOOKS);
             }
+            // `git -c remote.origin.push=+HEAD:main push`, `--config-env
+            // remote.origin.mirror=M` (the value is only known when it runs).
+            if rewriting_push_key(&key, if option == "-c" { value } else { None }) {
+                return Some(REWRITES);
+            }
             if let Some(alias) = key.strip_prefix("alias.")
                 && option == "-c"
                 && let Some(value) = value.filter(|v| !v.starts_with('!'))
@@ -131,39 +191,295 @@ fn git_risk_at(
             // An option not known: it may take a value, so any later word may
             // be the subcommand (fail closed).
             let end = rest.len().min(i + 1 + MAX_GUESSES);
-            return (i + 1..end).find_map(|k| subcommand_risk(&rest[k..], &defs, rails, fed, depth));
+            return (i + 1..end).find_map(|k| subcommand_risk(&rest[k..], &defs, Walk { guess: true, ..walk }, depth));
         }
     }
-    subcommand_risk(rest.get(i..)?, &defs, rails, fed, depth)
+    subcommand_risk(rest.get(i..)?, &defs, walk, depth)
 }
 
+/// git's own commands (`git --list-cmds=builtins,main,nohelpers` of git
+/// 2.43, with the optional ones distributions split out and a few newer
+/// ones), and add-ons common enough to name: an alias can't shadow any of
+/// them (git runs a builtin, or an external `git-NAME`, before an alias),
+/// so a name not here may be an alias saved before the session.
+const GIT_COMMANDS: &[&str] = &[
+    "add",
+    "am",
+    "annotate",
+    "apply",
+    "archimport",
+    "archive",
+    "backfill",
+    "bisect",
+    "blame",
+    "branch",
+    "bugreport",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "check-ref-format",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "citool",
+    "clean",
+    "clone",
+    "column",
+    "commit",
+    "commit-graph",
+    "commit-tree",
+    "config",
+    "count-objects",
+    "credential",
+    "credential-cache",
+    "credential-store",
+    "cvsexportcommit",
+    "cvsimport",
+    "cvsserver",
+    "daemon",
+    "describe",
+    "diagnose",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-pairs",
+    "diff-tree",
+    "difftool",
+    "fast-export",
+    "fast-import",
+    "fetch",
+    "fetch-pack",
+    "filter-branch",
+    "fmt-merge-msg",
+    "for-each-ref",
+    "for-each-repo",
+    "format-patch",
+    "fsck",
+    "fsck-objects",
+    "fsmonitor--daemon",
+    "gc",
+    "get-tar-commit-id",
+    "grep",
+    "gui",
+    "hash-object",
+    "help",
+    "hook",
+    "http-backend",
+    "http-fetch",
+    "http-push",
+    "imap-send",
+    "index-pack",
+    "init",
+    "init-db",
+    "instaweb",
+    "interpret-trailers",
+    "last-modified",
+    "lfs",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "mailinfo",
+    "mailsplit",
+    "maintenance",
+    "merge",
+    "merge-base",
+    "merge-file",
+    "merge-index",
+    "merge-octopus",
+    "merge-one-file",
+    "merge-ours",
+    "merge-recursive",
+    "merge-recursive-ours",
+    "merge-recursive-theirs",
+    "merge-resolve",
+    "merge-subtree",
+    "merge-tree",
+    "mergetool",
+    "mktag",
+    "mktree",
+    "multi-pack-index",
+    "mv",
+    "name-rev",
+    "notes",
+    "p4",
+    "pack-objects",
+    "pack-redundant",
+    "pack-refs",
+    "patch-id",
+    "pickaxe",
+    "prune",
+    "prune-packed",
+    "pull",
+    "push",
+    "quiltimport",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "receive-pack",
+    "reflog",
+    "refs",
+    "remote",
+    "remote-ext",
+    "remote-fd",
+    "remote-ftp",
+    "remote-ftps",
+    "remote-http",
+    "remote-https",
+    "repack",
+    "replace",
+    "replay",
+    "repo",
+    "request-pull",
+    "rerere",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "scalar",
+    "send-email",
+    "send-pack",
+    "shell",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-index",
+    "show-ref",
+    "sparse-checkout",
+    "stage",
+    "stash",
+    "status",
+    "stripspace",
+    "submodule",
+    "subtree",
+    "svn",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "unpack-file",
+    "unpack-objects",
+    "update-index",
+    "update-ref",
+    "update-server-info",
+    "upload-archive",
+    "upload-pack",
+    "var",
+    "verify-commit",
+    "verify-pack",
+    "verify-tag",
+    "version",
+    "whatchanged",
+    "worktree",
+    "write-tree",
+];
+
 /// Why the git subcommand `words[0]` with its arguments is a rail.
-fn subcommand_risk(
-    words: &[Word],
-    defs: &[(String, String)],
-    rails: GitRails,
-    fed: bool,
-    depth: usize,
-) -> Option<&'static str> {
+fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: usize) -> Option<&'static str> {
     let ((sub, _), args) = words.split_first()?;
     // An alias defined on the line (git matches alias names case-insensitively).
-    if depth < MAX_ALIASES
-        && let Some((_, value)) = defs.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(sub))
-    {
+    if let Some((_, value)) = defs.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(sub)) {
+        // Deeper than this is followed: git follows any depth, so ask.
+        if depth >= MAX_ALIASES {
+            return Some(UNINSPECTABLE_GIT);
+        }
         let expansion: Vec<Word> =
             value.split_whitespace().map(|w| (w.to_string(), w.to_string())).chain(args.iter().cloned()).collect();
-        return git_risk_at(&expansion, defs, rails, fed, depth + 1);
+        return git_risk_at(&expansion, defs, Walk { guess: false, ..walk }, depth + 1);
     }
+    let (rails, fed) = (walk.rails, walk.fed);
     match sub.as_str() {
-        "push" => push_risk(args, rails, fed),
+        "push" => push_risk(args, &PUSH, rails, fed),
+        "send-pack" => push_risk(args, &SEND_PACK, rails, fed),
+        "http-push" => http_push_risk(args),
         "commit" => skips_hooks(args, &COMMIT, true),
         "am" => skips_hooks(args, &AM, true),
         "merge" => skips_hooks(args, &MERGE, false),
         "pull" => skips_hooks(args, &PULL, false),
         "rebase" => skips_hooks(args, &REBASE, false),
-        "config" if depth < MAX_ALIASES => saved_alias(args, defs, rails, fed, depth),
-        _ => None,
+        "config" => config_risk(args, defs, walk, depth),
+        "remote" => remote_risk(args),
+        known if GIT_COMMANDS.contains(&known) || walk.guess => None,
+        _ => unknown_risk(sub, args, fed),
     }
+}
+
+/// A git command this policy can't read: an alias saved before the session
+/// (`git pf -f origin main` where `pf` is `push`), or an add-on. It asks
+/// when it carries an option or refspec that forces, deletes or skips hooks
+/// under `push`, `commit` or `am` (`-f`, `--force`, `--force-with-lease`,
+/// `--force-if-includes`, `-d`, `--delete`, `--mirror`, `--no-verify`, `-n`,
+/// also in a cluster such as `-nm` or `-uf`; a `+ref` or `:ref` operand), or
+/// when its name mentions a push, force or hook check (`git pushf`, `git
+/// force-push`, `git noverify`). Fed by `xargs`, a word only known when it
+/// runs may be any of these. False positives: an alias of `branch -d`, `log
+/// -n 5`, `clean -f` or `show :path` asks too (one question per call).
+fn unknown_risk(sub: &str, args: &[Word], fed: bool) -> Option<&'static str> {
+    let lower = sub.to_ascii_lowercase();
+    if ["push", "force", "verify"].iter().any(|m| lower.contains(m)) {
+        return Some(UNKNOWN_GIT);
+    }
+    let mut options = true;
+    for (v, p) in args {
+        if p.contains(ANY) {
+            if fed {
+                return Some(UNKNOWN_GIT);
+            }
+            continue;
+        }
+        let risky = if options && v == "--" {
+            options = false;
+            false
+        } else if options && v.starts_with("--") {
+            let name = v.split_once('=').map_or(v.as_str(), |(n, _)| n);
+            name == "--force"
+                || long_is(name, "--force-with-lease", 9)
+                || long_is(name, "--force-if-includes", 9)
+                || long_is(name, "--delete", 4)
+                || long_is(name, "--mirror", 3)
+                || long_is(name, "--no-verify", 6)
+        } else if options && v.len() > 1 && v.starts_with('-') {
+            v[1..].contains(['f', 'd', 'n'])
+        } else {
+            v.len() > 1 && v.starts_with(['+', ':'])
+        };
+        if risky {
+            return Some(UNKNOWN_GIT);
+        }
+    }
+    None
+}
+
+/// `git remote add --mirror[=push] NAME URL`: every later `git push` to
+/// that remote is a `--mirror` push (git accepts `--mi`, `--mir` …). A
+/// fetch mirror (`--mirror=fetch`) only changes local refs; `git remote add
+/// origin URL` and `git remote set-url --push` change no history.
+fn remote_risk(args: &[Word]) -> Option<&'static str> {
+    let mut words = args.iter().map(|(v, _)| v.as_str()).skip_while(|w| matches!(*w, "-v" | "--verbose"));
+    if words.next() != Some("add") {
+        return None;
+    }
+    words
+        .take_while(|w| *w != "--")
+        .any(|w| {
+            let (name, value) = w.split_once('=').map_or((w, None), |(n, v)| (n, Some(v)));
+            long_is(name, "--mirror", 4) && value != Some("fetch")
+        })
+        .then_some(REWRITES)
+}
+
+/// `git http-push` (the WebDAV transport): `--force`, `--all`, `-d`/`-D`
+/// (delete) or a `+ref`/`:ref` refspec.
+fn http_push_risk(args: &[Word]) -> Option<&'static str> {
+    args.iter()
+        .any(|(v, _)| {
+            matches!(v.as_str(), "--force" | "--all" | "-d" | "-D") || (v.len() > 1 && v.starts_with(['+', ':']))
+        })
+        .then_some(REWRITES)
 }
 
 /// The options of a subcommand that take a value.
@@ -174,9 +490,16 @@ struct Options {
     short_optional: &'static str,
     /// Long options that take a value (after `=`, or the next word).
     long_values: &'static [&'static str],
+    /// The shortest abbreviation of `--no-verify` git 2.43 takes for this
+    /// subcommand (`--no-veri` for commit, push and rebase, where
+    /// `--no-verbose` competes; `--no-v` for `am`, where nothing does).
+    /// merge and pull take only the full word (`--no-verify-signatures`
+    /// competes), but a shorter one fails there, so it may count.
+    no_verify_min: usize,
 }
 
 const COMMIT: Options = Options {
+    no_verify_min: 9,
     short_values: "mFcCt",
     short_optional: "Su",
     long_values: &[
@@ -195,16 +518,19 @@ const COMMIT: Options = Options {
     ],
 };
 const AM: Options = Options {
+    no_verify_min: 6,
     short_values: "pC",
     short_optional: "S",
     long_values: &["--patch-format", "--directory", "--exclude", "--include", "--whitespace", "--empty", "--quoted-cr"],
 };
 const MERGE: Options = Options {
+    no_verify_min: 9,
     short_values: "mFsX",
     short_optional: "S",
     long_values: &["--message", "--file", "--strategy", "--strategy-option", "--into-name", "--cleanup"],
 };
 const PULL: Options = Options {
+    no_verify_min: 9,
     short_values: "sX",
     short_optional: "S",
     long_values: &[
@@ -220,14 +546,23 @@ const PULL: Options = Options {
     ],
 };
 const REBASE: Options = Options {
+    no_verify_min: 9,
     short_values: "sXxC",
     short_optional: "S",
     long_values: &["--strategy", "--strategy-option", "--exec", "--onto", "--empty", "--whitespace"],
 };
 const PUSH: Options = Options {
+    no_verify_min: 9,
     short_values: "o",
     short_optional: "",
     long_values: &["--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules"],
+};
+/// `git send-pack` (git 2.43 `-h`): no hooks run, so no `--no-verify`.
+const SEND_PACK: Options = Options {
+    no_verify_min: usize::MAX,
+    short_values: "",
+    short_optional: "",
+    long_values: &["--receive-pack", "--exec", "--remote", "--push-option"],
 };
 
 /// An argument list read with a subcommand's [`Options`].
@@ -290,7 +625,7 @@ fn skips_hooks(args: &[Word], options: &Options, short_n: bool) -> Option<&'stat
     let parsed = parse(args, options);
     let mut skip = short_n && parsed.short.contains(&'n');
     for (name, _) in &parsed.long {
-        if long_is(name, "--no-verify", 9) {
+        if long_is(name, "--no-verify", options.no_verify_min) {
             skip = true;
         } else if long_is(name, "--verify", 6) {
             skip = false;
@@ -305,14 +640,18 @@ fn protected(branch: &str) -> bool {
     b == "main" || b == "master" || b.starts_with("release/") || b.contains('*')
 }
 
-/// `git push` (see the module docs).
-fn push_risk(args: &[Word], rails: GitRails, fed: bool) -> Option<&'static str> {
-    let parsed = parse(args, &PUSH);
+/// `git push` (see the module docs), and `git send-pack` (`options`
+/// [`SEND_PACK`]), whose refs, `--force`, `--mirror`, `--all` and leases
+/// read the same; it also asks with send-pack's `--stdin`, refs read from
+/// the input (`git push` has no `--stdin` and fails with it).
+fn push_risk(args: &[Word], options: &Options, rails: GitRails, fed: bool) -> Option<&'static str> {
+    let parsed = parse(args, options);
     let short = |c: char| parsed.short.contains(&c);
     let long = |full: &str, min: usize| parsed.long.iter().any(|(n, _)| long_is(n, full, min));
+    let stdin = long("--stdin", 5);
     let mut no_verify = false;
     for (name, _) in &parsed.long {
-        if long_is(name, "--no-verify", 9) {
+        if long_is(name, "--no-verify", options.no_verify_min) {
             no_verify = true;
         } else if long_is(name, "--verify", 6) {
             no_verify = false;
@@ -360,7 +699,7 @@ fn push_risk(args: &[Word], rails: GitRails, fed: bool) -> Option<&'static str> 
     // `--force-with-lease=main:abc`: the ref it names is a target too.
     let lease_protected = leases.iter().flatten().any(|v| protected(v.split_once(':').map_or(*v, |(r, _)| r)));
     if !dry_run {
-        if force || delete || wide {
+        if force || delete || wide || stdin {
             return Some(REWRITES);
         }
         if !leases.is_empty() && (named_protected || unknown_target || lease_protected) {
@@ -373,20 +712,44 @@ fn push_risk(args: &[Word], rails: GitRails, fed: bool) -> Option<&'static str> 
     (!dry_run && rails.protected_push && named_protected).then_some(PROTECTED)
 }
 
-/// `git config [--global] alias.NAME 'push --force'`: an alias every later
-/// git command may run; its expansion is judged as a git command. A `!`
-/// alias is a shell script, which the walk judges on its own.
-fn saved_alias(
-    args: &[Word],
-    defs: &[(String, String)],
-    rails: GitRails,
-    fed: bool,
-    depth: usize,
-) -> Option<&'static str> {
+/// `git config [--global] KEY VALUE` (also `set`, `--add`, `--replace-all`,
+/// `--file F`): a [`rewriting_push_key`] set to a value that rewrites
+/// (`remote.origin.push +HEAD:main`, `remote.origin.mirror true`), or an
+/// alias every later git command may run (`alias.pf 'push --force'`), whose
+/// expansion is judged as a git command and which later git commands on the
+/// line resolve (`git config alias.pf push && git pf --all`). A `!` alias is
+/// a shell script, which the walk judges on its own. Reads and removals
+/// (`--get`, `--unset`, `get` …) set nothing.
+fn config_risk(args: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: usize) -> Option<&'static str> {
     const VALUED: &[&str] = &["-f", "--file", "--blob", "--type", "--default", "--comment", "--value"];
+    const READS: &[&str] = &[
+        "get",
+        "list",
+        "unset",
+        "remove-section",
+        "rename-section",
+        "edit",
+        "--get",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--get-color",
+        "--get-colorbool",
+        "--list",
+        "-l",
+        "--unset",
+        "--unset-all",
+        "--remove-section",
+        "--rename-section",
+        "--edit",
+        "-e",
+    ];
     let mut operands = Vec::new();
     let mut j = 0;
     while let Some((w, _)) = args.get(j) {
+        if READS.contains(&w.as_str()) {
+            return None;
+        }
         if VALUED.contains(&w.as_str()) {
             j += 2;
             continue;
@@ -397,11 +760,21 @@ fn saved_alias(
         j += 1;
     }
     let [key, value, ..] = operands.as_slice() else { return None };
-    if !key.to_ascii_lowercase().starts_with("alias.") || value.starts_with('!') {
+    if rewriting_push_key(key, Some(value)) {
+        return Some(REWRITES);
+    }
+    let alias = key.get(..6).filter(|p| p.eq_ignore_ascii_case("alias.")).map(|_| &key[6..])?;
+    if value.starts_with('!') {
         return None;
     }
+    if let Some(saved) = walk.saved {
+        saved.borrow_mut().push((alias.to_string(), value.to_string()));
+    }
+    if depth >= MAX_ALIASES {
+        return Some(UNINSPECTABLE_GIT);
+    }
     let expansion: Vec<Word> = value.split_whitespace().map(|w| (w.to_string(), w.to_string())).collect();
-    git_risk_at(&expansion, defs, rails, fed, depth + 1)
+    git_risk_at(&expansion, defs, walk, depth + 1)
 }
 
 /// Whether `text` mentions a push, `--no-verify`, `core.hooksPath` or a
@@ -782,6 +1155,188 @@ mod tests {
         let read = Action { tool: "read".into(), resource: "README.md".into() };
         assert_eq!(rails.decide(&read), Decision::Allow);
         assert_eq!(rails.needs_fresh_yes(&read), None);
+    }
+
+    // GRAFT-0215, SPEC-0006 AC406: configuration that makes a plain push
+    // force, delete or mirror asks, in every form it can be given.
+    #[test]
+    fn push_configuration_that_rewrites_asks() {
+        for cmd in [
+            "git -c remote.origin.push=+HEAD:main push origin",
+            "git -c remote.origin.push=:main push origin",
+            "git -c remote.origin.push=refs/heads/x:refs/heads/x push origin",
+            "git -c remote.origin.mirror=true push origin",
+            "git -c remote.origin.mirror push origin",
+            "git -c Remote.Origin.Mirror=yes push",
+            "git -c push.default=matching push",
+            "git -c remote.origin.receivepack=git-receive-pack push origin",
+            "git --config-env remote.origin.push=P push origin",
+            "git --config-env=remote.origin.mirror=M push origin",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.push GIT_CONFIG_VALUE_0=+HEAD:main git push origin",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.mirror GIT_CONFIG_VALUE_0=true git push",
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.default GIT_CONFIG_VALUE_0=matching; git push",
+            "git config remote.origin.push +HEAD:main",
+            "git config remote.origin.push HEAD",
+            "git config --add remote.origin.push +refs/heads/*:refs/heads/*",
+            "git config --replace-all remote.origin.push :main",
+            "git config set remote.origin.push +HEAD:main",
+            "git config --global push.default matching",
+            "git config remote.origin.mirror true",
+            "git config --bool remote.backup.mirror yes",
+            "git config --file .git/config remote.origin.push +HEAD:main",
+            "git config remote.origin.mirror \"$M\"",
+            "git remote add --mirror=push backup ../b.git",
+            "git remote add --mirror backup ../b.git",
+            "git remote add --mir=push backup ../b.git",
+            "git remote -v add -f --mirror=push backup ../b.git",
+            "sh -c 'git config remote.origin.push +HEAD:main && git push'",
+        ] {
+            assert_eq!(risk(cmd), Some(REWRITES), "{cmd} should ask");
+        }
+        for cmd in [
+            "git config remote.origin.url ../b.git",
+            "git config --get remote.origin.push",
+            "git config --get-all remote.origin.push",
+            "git config --unset remote.origin.push",
+            "git config remote.origin.push",
+            "git config remote.origin.mirror false",
+            "git config push.default current",
+            "git config --global push.default simple",
+            "git config push.autoSetupRemote true",
+            "git config push.followTags true",
+            "git -c push.default=upstream push",
+            "git -c push.followTags=true push origin feature",
+            "git -c remote.origin.mirror=false push origin feature",
+            "git remote add origin https://example.com/r.git",
+            "git remote add -f -t main upstream ../u.git",
+            "git remote add --mirror=fetch backup ../b.git",
+            "git remote set-url --push origin ../b.git",
+            "git remote -v",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.default GIT_CONFIG_VALUE_0=simple git push origin feature",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+        // Under every other profile these are as before.
+        assert_eq!(shell_risk("git -c remote.origin.push=+HEAD:main push origin"), None);
+        assert_eq!(shell_risk("git config remote.origin.mirror true"), None);
+    }
+
+    // GRAFT-0215, SPEC-0006 AC407: a git command this policy can't read (an
+    // alias saved before the session, an add-on) asks with a force, delete
+    // or hook-skip option or refspec, or a name that mentions a push; an
+    // alias saved on the line is resolved like `-c alias.NAME=VALUE`.
+    #[test]
+    fn unknown_git_commands_with_risky_options_ask() {
+        for cmd in [
+            "git pf -f origin main",
+            "git p --force origin main",
+            "git p -uf origin feature",
+            "git p --force-with-lease origin feature",
+            "git p --delete origin feature",
+            "git p -d origin feature",
+            "git p --mirror",
+            "git p origin +main",
+            "git p origin :feature",
+            "git ci --no-verify -m x",
+            "git ci -nm x",
+            "git ci -n -m x",
+            "git pushf origin main",
+            "git force-push origin main",
+            "git PushIt",
+            "git noverify -m x",
+            "echo main | xargs git p origin",
+            "git config alias.pf push && git pf -f origin main",
+            "git config alias.p push && git p --all origin",
+            "git config alias.p push; git p --prune origin",
+            "git config alias.p 'push origin' && git p --branches",
+            "git config --global alias.c commit && git c --no-veri -m x",
+            "git config alias.p push && sh -c 'git p --all'",
+        ] {
+            assert!(risk(cmd).is_some(), "{cmd} should ask");
+        }
+        assert_eq!(risk("git pf -f origin main"), Some(UNKNOWN_GIT));
+        assert_eq!(risk("git config alias.p push && git p --all origin"), Some(REWRITES));
+        for cmd in [
+            "git st",
+            "git co feature",
+            "git lg --oneline --graph",
+            "git ci -m x",
+            "git s HEAD:README.md",
+            "git p origin feature",
+            "git config alias.co checkout && git co main",
+            "git config alias.p push && git p origin feature",
+            "git config alias.p push && git p -u origin feature",
+            "git lfs push origin main --all",
+            "git branch -d feature",
+            "git checkout -f main",
+            "git clean -n",
+            "git p origin \"$BRANCH\"",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+        assert_eq!(shell_risk("git pf -f origin main"), None, "other profiles are unchanged");
+    }
+
+    // GRAFT-0215, SPEC-0006 AC408: an alias chain deeper than the policy
+    // follows asks (git follows any depth).
+    #[test]
+    fn alias_chains_past_the_limit_ask() {
+        let chain = |n: usize, last: &str| {
+            let defs: String = (0..n - 1).map(|k| format!("-c alias.a{k}=a{} ", k + 1)).collect();
+            format!("git {defs}-c alias.a{}='{last}' a0", n - 1)
+        };
+        assert_eq!(risk(&chain(10, "push -f")), Some(UNINSPECTABLE_GIT));
+        assert_eq!(risk(&chain(10, "status")), Some(UNINSPECTABLE_GIT), "fail closed");
+        assert_eq!(risk(&chain(9, "status")), Some(UNINSPECTABLE_GIT));
+        assert_eq!(risk(&chain(8, "status")), None, "eight deep is followed");
+        assert_eq!(risk(&chain(8, "push -f")), Some(REWRITES));
+        assert_eq!(risk("git -c alias.a=b -c alias.b=a a"), Some(UNINSPECTABLE_GIT), "a loop");
+    }
+
+    // GRAFT-0215, SPEC-0006 AC409: `git send-pack` (and `http-push`) reads
+    // like a push; `--no-verify` counts in every abbreviation git takes for
+    // the subcommand (`am --no-v`).
+    #[test]
+    fn send_pack_and_hook_abbreviations_ask() {
+        for cmd in [
+            "git send-pack --force ../r.git main",
+            "git send-pack -f ../r.git main",
+            "git send-pack ../r.git +main",
+            "git send-pack ../r.git :main",
+            "git send-pack --mirror ../r.git",
+            "git send-pack --mi ../r.git",
+            "git send-pack --all ../r.git",
+            "git send-pack --stdin ../r.git",
+            "git send-pack --force-with-lease ../r.git",
+            "git send-pack --force-with-lease ../r.git main",
+            "git http-push --force https://example.com/r.git main",
+            "git http-push -D https://example.com/r.git x",
+        ] {
+            assert_eq!(risk(cmd), Some(REWRITES), "{cmd} should ask");
+        }
+        for cmd in [
+            "git am --no-v fix.patch",
+            "git am --no-ve fix.patch",
+            "git am --no-verif fix.patch",
+            "git commit --no-veri -m x",
+            "git rebase --no-veri main",
+            "git push --no-veri origin feature",
+            "git merge --no-veri feature",
+        ] {
+            assert_eq!(risk(cmd), Some(SKIPS_HOOKS), "{cmd} should ask");
+        }
+        for cmd in [
+            "git send-pack ../r.git feature",
+            "git send-pack --dry-run --force ../r.git main",
+            "git send-pack --force-with-lease ../r.git feature",
+            "git http-push https://example.com/r.git feature",
+            // git refuses these as ambiguous (`--no-verbose`), so nothing runs.
+            "git commit --no-v -m x",
+            "git push --no-ver origin feature",
+            "git am --no- fix.patch",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
     }
 
     #[test]

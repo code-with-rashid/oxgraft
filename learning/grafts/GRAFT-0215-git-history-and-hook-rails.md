@@ -83,7 +83,7 @@ solo projects push to `main` routinely.
 
 ## Implementation
 
-Iterations 804–806. A new approval strategy, `git_history_rails`
+Iterations 804–806 and 838–841. A new approval strategy, `git_history_rails`
 (`crates/oxgraft-strategies/src/approval/history.rs`), behind the trial
 profile `git-rails` (`default.toml` is unchanged). It wraps `ordered_rules`
 like `inert_reads` does; its rail class is judged per simple command by the
@@ -137,18 +137,40 @@ default false; any config may turn it on, only the user config or a trusted
 workspace off). The rails judge the command text, so even when on, `git push`
 with no refspec while the current branch is `main` is not caught.
 
-Known gaps: git aliases saved before the session (`git pf` where `pf` is
-`push --force` in an existing config) and `git send-pack`; a refspec only
-known when it runs outside `xargs` (`git push origin "$R"` with `R=:main`
-exported earlier) is read as a non-force push.
+Review fixes, iterations 838–841 (SPEC-0006 AC406–AC409):
+
+- push configuration that forces, deletes or mirrors is a rail in every
+  form (`-c`, `--config-env`, `GIT_CONFIG_KEY_n`, `git config` writes):
+  `remote.*.push` (any value), `remote.*.mirror` (unless false),
+  `remote.*.receivepack`, `push.default=matching`; also `git remote add
+  --mirror[=push]`. Not: `--mirror=fetch`, `git remote set-url --push`,
+  `push.followTags` and other `push.*` keys, `git remote add origin URL`;
+- a subcommand that isn't one of git's own (an alias saved before the
+  session, an add-on) asks with `-f`, `--force*`, `-d`, `--delete`,
+  `--mirror`, `--no-verify`, `-n`, a `+ref`/`:ref` operand, or a name
+  containing `push`/`force`/`verify` (`git pushf`); an alias saved earlier
+  on the line (`git config alias.pf push && git pf --all`) is resolved like
+  `-c alias.pf=push`. False positives accepted for the trial: aliases of
+  `branch -d`, `log -n 5`, `clean -f` or `show :path` ask too;
+- an alias chain past the eight followed (or a loop) asks;
+- `git send-pack` (`--force`, `+`/`:` refs, `--mirror`, `--all`,
+  `--stdin`) and `git http-push` read like a push; `--no-verify` counts
+  from git 2.43's shortest abbreviation per subcommand (`am --no-v`;
+  `--no-veri` elsewhere, measured in a local repository).
+
+Known gaps: a saved alias whose name and arguments look harmless (`git
+pa` where `pa` is `push --all`) is only caught when saved on the line; a
+refspec only known when it runs outside `xargs` (`git push origin "$R"`
+with `R=:main` exported earlier) is read as a non-force push; `remote.*.url`
+/ `pushurl` changes (where a push goes) are not rails.
 
 The `--yes` and terminal approvers (CLI) judge these rails too when the
 profile's approval strategy is `git_history_rails`, so `--yes` declines them
 and the prompt does not offer "always".
 
-Tests: `approval::history::tests` (SPEC-0006 AC396–AC402: one list per rail
-kind, the "not rails" list, the protected-push knob in both states, policy
-decisions against allow and deny rules), the CLI's
+Tests: `approval::history::tests` (SPEC-0006 AC396–AC402 and AC406–AC409:
+one list per rail kind, the "not rails" list, the protected-push knob in
+both states, policy decisions against allow and deny rules), the CLI's
 `unattended_approvals_refuse_git_history_rails`, `git_rails_follow_the_profile`,
 `untrusted_workspaces_may_only_turn_on_protected_push_rails`, and the e2e
 `git_rails_profile_refuses_force_pushes_and_hook_skips_under_yes` (AC403).

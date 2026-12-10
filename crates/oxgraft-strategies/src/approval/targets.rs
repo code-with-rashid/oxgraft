@@ -215,7 +215,9 @@ pub(super) fn target_risk_with(command: &str, roots: &[String], git: Option<GitR
     // Where a loop or a function may run a delete written earlier on the
     // line again later, it may follow any command (review fix 470).
     let deletes = reorders(command, !vars.functions.is_empty()) && line_deletes(command);
-    walk(command, &mut Cx { roots, budget: Some(&budget), deletes, git, ..Cx::default() }, &mut vars, 0)
+    let saved = std::cell::RefCell::new(Vec::new());
+    let git_aliases = git.map(|_| &saved);
+    walk(command, &mut Cx { roots, budget: Some(&budget), deletes, git, git_aliases, ..Cx::default() }, &mut vars, 0)
 }
 
 /// Whether `command` has, anywhere in its text (quoted or not), an array
@@ -1518,6 +1520,29 @@ fn env_git_config(part: &str) -> bool {
         })
     });
     assigned || config_env
+}
+
+/// Whether `part` gives git, through the environment, push configuration
+/// that rewrites or deletes remote history ([`history::rewriting_push_key`]):
+/// a `GIT_CONFIG_KEY_n` naming such a key, with its `GIT_CONFIG_VALUE_n`
+/// when the part sets it (else the value is not known), or a key only known
+/// when it runs. As an assignment, an `export` or an `env` word
+/// (GRAFT-0215). `GIT_CONFIG_PARAMETERS` and config files are already
+/// [`env_git_config`].
+fn env_push_config(part: &str) -> bool {
+    if !part.contains("GIT_CONFIG_KEY_") {
+        return false;
+    }
+    let words = text_words(part);
+    let pairs: Vec<(&str, &str)> = words.iter().filter_map(|w| w.split_once('=')).collect();
+    pairs.iter().filter_map(|(name, key)| Some((name.strip_prefix("GIT_CONFIG_KEY_")?, *key))).any(|(n, key)| {
+        let value = pairs
+            .iter()
+            .filter(|(name, _)| name.strip_prefix("GIT_CONFIG_VALUE_") == Some(n))
+            .map(|(_, v)| *v)
+            .next_back();
+        key.contains(['$', '`']) || history::rewriting_push_key(key, value)
+    })
 }
 
 /// Whether `part` is `git config` setting a key that names a program git
@@ -2887,6 +2912,9 @@ struct Cx<'a> {
     deletes: bool,
     /// The git history and hook rails, when the policy has them (GRAFT-0215).
     git: Option<GitRails>,
+    /// Aliases `git config alias.NAME VALUE` saved earlier on the line, which
+    /// later git commands resolve (GRAFT-0215; with `git` only).
+    git_aliases: history::SavedAliases<'a>,
 }
 
 impl Cx<'_> {
@@ -3103,6 +3131,11 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         // (review fix S3, iteration 524).
         if env_git_config(part) {
             return Some(GIT_CONFIG);
+        }
+        // `GIT_CONFIG_KEY_0=remote.origin.push GIT_CONFIG_VALUE_0=+HEAD:main
+        // git push` (GRAFT-0215).
+        if cx.git.is_some() && env_push_config(part) {
+            return Some(history::REWRITES);
         }
         // `git config core.fsmonitor 'kill -9 -1'`, `printf '[alias]…' >>
         // .git/config`: configuration every later git command reads
@@ -5101,7 +5134,8 @@ fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
             let words: Vec<&Word> = rest.iter().filter(|(v, _)| !v.starts_with('-')).collect();
             (deletes && any(&words, &|r| r != Reach::Inside)).then_some(DELETES)
         }
-        "git" => git_clean(rest, cx).or_else(|| cx.git.and_then(|rails| history::git_risk(rest, rails, cx.fed))),
+        "git" => git_clean(rest, cx)
+            .or_else(|| cx.git.and_then(|rails| history::git_risk(rest, rails, cx.fed, cx.git_aliases))),
         "chmod" | "chown" | "chgrp" => {
             let (mut targets, flags) = operands(rest, "", &["reference"]);
             if !has(&flags, &["-R", "--recursive"]) {
