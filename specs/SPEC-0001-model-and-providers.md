@@ -702,3 +702,20 @@ provider-neutral conversation model and a small `Provider` trait.
   `headers_ttl_secs`: they are ignored with a warning naming the file (the
   helper runs before any request and prints a secret). Its other
   `[provider]` keys are treated as before.
+- **AC152** (iteration 877; GRAFT-0214) A helper that exits 0 is not waited
+  on for processes it left running: its output is taken at end of file or
+  at most 250 ms after it exited, whichever comes first, and parsed as in
+  AC146 (still at most 64 KiB). A helper that prints its headers, starts a
+  background process holding its output open and exits 0 succeeds at once;
+  headers only that process prints later are not waited for, and the
+  request fails closed (AC150).
+- **AC153** (iteration 878; GRAFT-0214) The helper runs in its own process
+  group (Windows: a new process group, ended as a process tree). When it
+  does not finish in time (AC150), the whole group is killed before the
+  helper is reaped, so nothing it started survives the timeout.
+- **AC154** (iteration 879; GRAFT-0214) A provider error from a request
+  sent with helper headers never carries a value the helper printed: a
+  server that echoes the token (a gateway quoting it in a 401 body) gets it
+  masked as `<secret-hidden>` in the error message, as in tool output
+  (AC150), also when the error text was cut to its length limit in the
+  middle of a token (at least 8 of its characters shown are masked).

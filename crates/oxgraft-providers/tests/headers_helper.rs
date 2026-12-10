@@ -28,6 +28,17 @@ type Seen = Vec<(String, String)>;
 /// A server for many requests: `answer` picks the status for each request's
 /// headers (200 gets `ok_body`). Returns the base URL and every request's headers.
 fn serve(answer: impl Fn(&Seen) -> u16 + Send + 'static, ok_body: &'static str) -> (String, mpsc::Receiver<Seen>) {
+    serve_with(answer, ok_body, |_| {
+        r#"{"type":"error","error":{"type":"authentication_error","message":"token expired"}}"#.to_string()
+    })
+}
+
+/// [`serve`] with the error body made from each request's headers.
+fn serve_with(
+    answer: impl Fn(&Seen) -> u16 + Send + 'static,
+    ok_body: &'static str,
+    error_body: impl Fn(&Seen) -> String + Send + 'static,
+) -> (String, mpsc::Receiver<Seen>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -59,14 +70,12 @@ fn serve(answer: impl Fn(&Seen) -> u16 + Send + 'static, ok_body: &'static str) 
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body).unwrap();
             let status = answer(&seen);
+            let error = error_body(&seen);
             let _ = tx.send(seen);
             let (body, kind) = if status == 200 {
                 (ok_body, if ok_body.starts_with("event:") { "text/event-stream" } else { "application/json" })
             } else {
-                (
-                    r#"{"type":"error","error":{"type":"authentication_error","message":"token expired"}}"#,
-                    "application/json",
-                )
+                (error.as_str(), "application/json")
             };
             let resp = format!(
                 "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -335,5 +344,127 @@ fn only_the_named_providers_get_the_headers() {
         assert!(oxgraft_providers::build(&model, &options).is_err());
     }
     assert_eq!(runs(&dir), 0, "building runs nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whether `pid` is gone (or a zombie waiting to be reaped).
+fn gone(pid: &str) -> bool {
+    let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    stat.trim().is_empty() || stat.trim().starts_with('Z')
+}
+
+/// Stop a process a test helper left behind, if it is still there.
+fn stop(pid: &str) {
+    let _ = std::process::Command::new("kill").args(["-s", "KILL", pid]).status();
+}
+
+/// A helper running `script dir` with `timeout`, for anthropic, no caching.
+fn timed(script: &Path, dir: &Path, timeout: Duration) -> Arc<HeadersCommand> {
+    Arc::new(
+        HeadersCommand::new(
+            vec![script.display().to_string(), dir.display().to_string()],
+            vec!["anthropic".into()],
+            Duration::ZERO,
+            None,
+        )
+        .unwrap()
+        .with_timeout(timeout),
+    )
+}
+
+// SPEC-0001 AC152: a helper that prints its headers, leaves a background
+// process holding its output open and exits 0 is accepted at once, not after
+// the timeout; output only that process prints later is not waited for, and
+// the request fails closed.
+#[test]
+fn a_helper_that_leaves_a_background_process_is_not_waited_for() {
+    let dir = scratch("background");
+    let (url, rx) = serve(|s| if get(s, "x-api-key") == Some("tok-bg-123456") { 200 } else { 401 }, REPLY);
+    let script = dir.join("bg.sh");
+    write_script(&script, "echo 'x-api-key: tok-bg-123456'; sleep 4 & echo $! > \"$1/pid\"; exit 0");
+    let p = Anthropic::new("k", &url, None, false).with_headers_command(timed(&script, &dir, Duration::from_secs(3)));
+    let started = Instant::now();
+    p.complete(&req()).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+    assert_eq!(rx.try_iter().count(), 1);
+    stop(std::fs::read_to_string(dir.join("pid")).unwrap().trim());
+
+    // Headers printed only by the process left behind, after the helper exited 0.
+    let late = dir.join("late.sh");
+    write_script(&late, "(sleep 2; echo 'x-api-key: tok-late-123456') & echo $! > \"$1/pid\"; exit 0");
+    let p = Anthropic::new("k", &url, None, false).with_headers_command(timed(&late, &dir, Duration::from_secs(3)));
+    let started = Instant::now();
+    let e = p.complete(&req()).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(2), "waited {:?}", started.elapsed());
+    assert!(e.message.contains("printed no headers"), "{e}");
+    assert_eq!(rx.try_iter().count(), 0, "nothing sent");
+    stop(std::fs::read_to_string(dir.join("pid")).unwrap().trim());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// SPEC-0001 AC153: a helper that times out is stopped with everything it
+// started (its process group), so no grandchild survives it.
+#[test]
+fn a_timed_out_helper_is_stopped_with_its_children() {
+    let dir = scratch("group");
+    let (url, rx) = serve(|_| 200, REPLY);
+    let script = dir.join("hang.sh");
+    write_script(&script, "sleep 30 & echo $! > \"$1/pid\"; echo 'x-api-key: tok-hang-123456'; sleep 30");
+    let p =
+        Anthropic::new("k", &url, None, false).with_headers_command(timed(&script, &dir, Duration::from_millis(800)));
+    let e = p.complete(&req()).unwrap_err();
+    assert!(e.message.contains("did not finish"), "{e}");
+    assert_eq!(rx.try_iter().count(), 0);
+    let pid = std::fs::read_to_string(dir.join("pid")).unwrap().trim().to_string();
+    let until = Instant::now() + Duration::from_secs(3);
+    while !gone(&pid) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let survived = !gone(&pid);
+    stop(&pid);
+    assert!(!survived, "the helper's background child survived the timeout");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// SPEC-0001 AC154: a gateway that echoes the helper's token in its 401 body
+// (whole, or cut short by the error length limit) does not carry it into the
+// error the provider returns.
+#[test]
+fn a_token_echoed_in_an_error_body_is_masked() {
+    let dir = scratch("echo");
+    let script = dir.join("h.sh");
+    write_script(&script, "echo 'Authorization: Bearer tok-echo-0123456789abcdef0123456789'");
+    let echo = |s: &Seen| {
+        let auth = get(s, "authorization").unwrap_or("").to_string();
+        serde_json::json!({"error": {"message": format!("invalid credential `{auth}`")}}).to_string()
+    };
+    let (url, _rx) = serve_with(|_| 401, REPLY, echo);
+    let preset = *PRESETS.iter().find(|p| p.id == "openrouter").unwrap();
+    let p = OpenAiCompatible::new(preset, &url, None).with_headers_command(helper(
+        &[&script],
+        "openrouter",
+        Duration::from_secs(3600),
+    ));
+    let e = p.complete(&req()).unwrap_err();
+    assert_eq!(e.status, Some(401));
+    assert!(e.message.contains("<secret-hidden>"), "{e}");
+    assert!(!e.message.contains("tok-echo"), "{e}");
+    assert!(!format!("{e:?}").contains("tok-echo"));
+
+    // The body is cut to 500 characters in the middle of the token.
+    let cut = |s: &Seen| {
+        let auth = get(s, "authorization").unwrap_or("").to_string();
+        serde_json::json!({"error": {"message": format!("{} {auth}", "x".repeat(480))}}).to_string()
+    };
+    let (url, _rx) = serve_with(|_| 401, REPLY, cut);
+    let p = Anthropic::new("k", &url, None, false).with_headers_command(helper(
+        &[&script],
+        "anthropic",
+        Duration::from_secs(3600),
+    ));
+    let e = p.complete(&req()).unwrap_err();
+    assert!(!e.message.contains("tok-echo"), "{e}");
+    assert!(e.message.contains("<secret-hidden>"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

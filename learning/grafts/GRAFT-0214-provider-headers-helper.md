@@ -115,6 +115,38 @@ scoping), `config::tests::headers_command_settings_are_checked`,
 `a_headers_command_supplies_the_gateway_credential` (credential from the
 helper, value masked in a tool result sent to the model, absent from output).
 
+### Review fixes (iterations 877–879, SPEC-0001 AC152–AC154)
+
+- A helper that exits 0 is no longer waited on for processes it left
+  running (an SSO CLI that forks a background agent holding stdout used to
+  wait out the whole timeout and fail). Output is read as it arrives and
+  taken at end of file or 250 ms after the helper exited; the 64 KiB limit
+  and strict parsing are unchanged, so headers only the leftover process
+  prints later fail closed.
+- The helper runs in its own process group (Unix `process_group(0)`,
+  Windows `CREATE_NEW_PROCESS_GROUP`); a timeout kills the whole group
+  (`/bin/kill -s KILL -- -pgid`, Windows `taskkill /T /F`) before reaping
+  the helper. Same pattern as `oxgraft-tools`' `kill_tree`, duplicated
+  because providers may depend on seams only. A process left behind by a
+  helper that exited 0 is not killed (its group leader is reaped, and an
+  SSO agent may be meant to outlive it).
+- `headers::send` masks every provider error from a request sent with
+  helper headers with the fetched values (`<secret-hidden>`, the
+  placeholder core uses for tool output), so a gateway that echoes the
+  token in its 401 body does not carry it into errors, events or stderr. A
+  token cut short by the 500-character error limit is masked from its
+  first 8 characters.
+- Unchanged, open for a maintainer: whether a fallback provider (AC109)
+  should be tried after a helper failure or a refused helper credential.
+  Today the helper's `Auth` error is handled like any other auth error by
+  the fallback chain: the chain moves on and rests that provider for 6 h,
+  even when the helper only timed out waiting for a login.
+
+Tests: `a_helper_that_leaves_a_background_process_is_not_waited_for`,
+`a_timed_out_helper_is_stopped_with_its_children`,
+`a_token_echoed_in_an_error_body_is_masked` (`tests/headers_helper.rs`),
+`headers::tests::fetched_values_are_masked_in_errors`.
+
 ## Evaluation
 
 | Profile | Tasks | Pass rate | Tokens | Wall time | Notes |

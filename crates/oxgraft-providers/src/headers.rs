@@ -1,6 +1,6 @@
 //! Extra request headers from a user-configured helper command
 //! (GRAFT-0214, after Claude Code's `customHeadersHelper`; clean room from
-//! its changelog). SPEC-0001 AC144–AC151.
+//! its changelog). SPEC-0001 AC144–AC154.
 //!
 //! The helper prints `Name: value` lines (a gateway's short-lived token, for
 //! example). Its headers are cached for a time to live, fetched again once
@@ -10,7 +10,10 @@
 //! hangs past its timeout, prints nothing or a malformed line) fails the
 //! request with an error that never quotes its output: a request is never
 //! sent without the headers. Values are kept for masking tool output
-//! (GRAFT-0145) and never appear in errors, events or `Debug` output.
+//! (GRAFT-0145) and never appear in errors (a server's error text that
+//! echoes one is masked), events or `Debug` output. The helper runs in its
+//! own process group, killed whole on timeout; a process it leaves running
+//! after exiting 0 is not waited for.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -248,30 +251,54 @@ impl HeadersCommand {
             .map(PathBuf::from)
             .filter(|h| h.is_absolute() && h.is_dir())
             .unwrap_or_else(std::env::temp_dir);
-        let mut child = Command::new(&program)
-            .args(&self.argv[1..])
+        let mut cmd = Command::new(&program);
+        cmd.args(&self.argv[1..])
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             // Its messages may hold secrets too: they are neither shown nor kept.
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        // Its own process group, so a timeout stops what it started too (AC153).
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| auth_error(provider, format!("`[provider] headers_command` `{name}` could not start: {e}")))?;
-        let mut stdout = child.stdout.take();
-        let reader = std::thread::spawn(move || {
-            let mut out = Vec::new();
-            if let Some(pipe) = stdout.as_mut() {
-                let _ = std::io::Read::read_to_end(&mut std::io::Read::take(pipe, MAX_OUTPUT as u64 + 1), &mut out);
+        // The reader passes output on as it arrives, so it can be taken once
+        // the helper exits even while a process it left behind holds the pipe.
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let stdout = child.stdout.take();
+        std::thread::spawn(move || {
+            let Some(mut pipe) = stdout else { return };
+            let mut total = 0usize;
+            let mut chunk = [0u8; 8192];
+            while total <= MAX_OUTPUT {
+                match std::io::Read::read(&mut pipe, &mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total += n;
+                        if tx.send(chunk[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
             }
-            out
         });
         let deadline = Instant::now() + self.timeout;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_group(&mut child);
                     return Err(auth_error(
                         provider,
                         format!(
@@ -283,6 +310,7 @@ impl HeadersCommand {
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 Err(e) => {
+                    kill_group(&mut child);
                     return Err(auth_error(provider, format!("`[provider] headers_command` `{name}` failed: {e}")));
                 }
             }
@@ -296,31 +324,63 @@ impl HeadersCommand {
                 ),
             ));
         }
-        // The helper has exited; a child it left holding the pipe could keep
-        // the reader waiting, so it gets the rest of the timeout at most.
-        let out = join_until(reader, deadline + Duration::from_secs(1)).ok_or_else(|| {
-            auth_error(
-                provider,
-                format!(
-                    "`[provider] headers_command` `{name}` exited but its output did not end; the request was not sent"
-                ),
-            )
-        })?;
+        // The helper has exited, so what it wrote is in the pipe. A process it
+        // left running may hold the pipe open: the output is taken at end of
+        // file or after a short grace, whichever comes first (AC152).
+        let out = collect_until(&rx, Instant::now() + OUTPUT_GRACE);
         parse(&out).map_err(|why| {
             auth_error(provider, format!("`[provider] headers_command` `{name}` {why}; the request was not sent"))
         })
     }
 }
 
-/// The thread's result if it finishes by `deadline`.
-fn join_until<T>(handle: std::thread::JoinHandle<T>, deadline: Instant) -> Option<T> {
-    while !handle.is_finished() {
-        if Instant::now() >= deadline {
-            return None;
+/// How long output is still read after the helper exited 0, for what is left
+/// in the pipe while a process it started keeps the pipe open.
+const OUTPUT_GRACE: Duration = Duration::from_millis(250);
+
+/// The chunks received until the sender is gone or `deadline` passes.
+fn collect_until(rx: &std::sync::mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(_) => return out,
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
-    handle.join().ok()
+}
+
+/// Stop a helper that is still running and everything it started: on Unix
+/// its process group (it leads it and is not reaped yet, so the group id
+/// can't have been reused), on Windows its process tree. Same pattern as the
+/// tools crate's `kill_tree`, which this crate may not depend on.
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // A fixed system path, so a `kill` earlier on PATH can't stand in.
+        let kill = ["/bin/kill", "/usr/bin/kill"].into_iter().find(|p| Path::new(p).is_file()).unwrap_or("kill");
+        let _ = Command::new(kill)
+            .args(["-s", "KILL", "--", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let taskkill = std::env::var_os("SystemRoot")
+            .map(|root| Path::new(&root).join("System32").join("taskkill.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| "taskkill".into());
+        let _ = Command::new(taskkill)
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn token_char(b: u8) -> bool {
@@ -384,6 +444,66 @@ fn merge<'a>(base: &'a [(&'static str, String)], extra: &'a [(String, String)]) 
     out
 }
 
+/// What a masked value is replaced with: the same text core's tool-output
+/// masking uses (GRAFT-0145).
+const PLACEHOLDER: &str = "<secret-hidden>";
+/// Shorter values are not masked, as in core: short strings occur in
+/// ordinary text.
+const MIN_MASKED_LEN: usize = 8;
+
+/// `text` with every value a helper printed (see [`fetched_values`]) replaced
+/// by [`PLACEHOLDER`]. Overlapping or touching occurrences are masked as one.
+/// A value without spaces (a token) is also masked where only its first
+/// [`MIN_MASKED_LEN`] or more characters appear: error text is cut to a
+/// length (`http::cut_message`), which can cut a token short.
+fn mask(text: &str) -> String {
+    let values: Vec<String> = fetched_values().into_iter().filter(|v| v.chars().count() >= MIN_MASKED_LEN).collect();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for v in &values {
+        // Helper values are ASCII (`parse`), so byte offsets are characters.
+        let token = !v.contains([' ', '\t']);
+        let needle = if token { &v[..MIN_MASKED_LEN] } else { v.as_str() };
+        let mut from = 0;
+        while let Some(i) = text[from..].find(needle) {
+            let start = from + i;
+            let matched = text[start..].bytes().zip(v.bytes()).take_while(|(a, b)| a == b).count();
+            spans.push((start, start + matched));
+            from = start + 1;
+        }
+    }
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let (mut at, mut run): (usize, Option<(usize, usize)>) = (0, None);
+    for (s, e) in spans {
+        match run.as_mut() {
+            Some(r) if s <= r.1 => r.1 = r.1.max(e),
+            _ => {
+                if let Some((rs, re)) = run.take() {
+                    out.push_str(&text[at..rs]);
+                    out.push_str(PLACEHOLDER);
+                    at = re;
+                }
+                run = Some((s, e));
+            }
+        }
+    }
+    if let Some((rs, re)) = run {
+        out.push_str(&text[at..rs]);
+        out.push_str(PLACEHOLDER);
+        at = re;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn mask_error(mut e: ProviderError) -> ProviderError {
+    e.message = mask(&e.message);
+    e
+}
+
 /// The headers one request is sent with.
 type Headers<'a> = &'a [(&'a str, String)];
 
@@ -401,6 +521,9 @@ pub(crate) fn send<T>(
         let headers: Vec<(&str, String)> = base.iter().map(|(k, v)| (*k, v.clone())).collect();
         return call(&headers);
     };
+    // A server may echo a header back in its error (a gateway quoting the
+    // token in a 401 body): no fetched value leaves the provider (AC154).
+    let mut call = |headers: Headers<'_>| call(headers).map_err(mask_error);
     let refused = |e: &ProviderError| matches!(e.status, Some(401 | 403));
     let extra = helper.current(provider)?;
     match call(&merge(base, &extra)) {
@@ -493,6 +616,23 @@ mod tests {
             Some(Fetched { at: Instant::now(), headers: vec![("A".into(), "tok-cached-999".into())] });
         let shown = format!("{h:?}");
         assert!(shown.contains("helper") && !shown.contains("tok-cached") && !shown.contains("secret-arg"), "{shown}");
+    }
+
+    // SPEC-0001 AC154: fetched values are masked in provider errors, whole,
+    // overlapping, or (a token) cut short at the end of a shortened message;
+    // a scheme word alone and short values are left alone.
+    #[test]
+    fn fetched_values_are_masked_in_errors() {
+        remember(&[("Authorization".into(), "Bearer tok-mask-0123456789".into()), ("X-Team".into(), "infra".into())]);
+        let e = mask_error(ProviderError::new(
+            "anthropic",
+            ErrorKind::Auth,
+            "HTTP 401: bad Bearer token `Bearer tok-mask-0123456789` for infra; got tok-mask-0123",
+        ));
+        assert_eq!(e.message, "HTTP 401: bad Bearer token `<secret-hidden>` for infra; got <secret-hidden>");
+        assert_eq!(mask("tok-mask"), "<secret-hidden>");
+        assert_eq!(mask("tok-mas"), "tok-mas");
+        assert_eq!(mask("nothing here"), "nothing here");
     }
 
     // SPEC-0001 AC145: where the program may come from.
