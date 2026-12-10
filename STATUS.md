@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–859 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -56,6 +56,11 @@ delete it here and record the decision in the iteration log.
    Options: say plainly that strict mode only protects the hook's own text and
    stop review rounds on it; or run hooks inside the sandbox (fail closed).
    Also: model macOS `sh` (bash 3.2 posix mode) explicitly? (850–855)
+0. **Inherited `BASH_ENV`/`ENV` refuses `sh -c` hooks (AC185).** A non-empty
+   `BASH_ENV`/`ENV` in the user's own environment now makes every child-shell
+   hook refused in strict mode. Fail closed, or trust the user's environment?
+   Also: is the AC187 output allowlist (go/cc/rustc/curl -o/wget -O/esbuild/
+   pandoc) the right size: add `tsc --outFile`, `javac -d`, `zig`? (852, 854)
 1. **Run hooks from the hashed bytes, and/or sandbox the hooks themselves?**
    Today hook scripts are pinned by SHA-256 at start and stamped before and
    after each run, so a swap during the run is detected and fails the hook, but
@@ -171,6 +176,10 @@ delete it here and record the decision in the iteration log.
    deleted remote branches unasked (fix in flight asks on those flags for
    unknown aliases, more false positives such as `git lg -n 5`). Reading
    config would close the gap without guessing. (856–859)
+0. **Remaining rails false positives**: unknown aliases with `--all`,
+   `--prune`, `-d`/`-D` still ask (`git lg --all`, `git f --prune`, `git br -d`)
+   because they can't be told from a push alias. Acceptable for the trial?
+   Scope `GIT_CONFIG_KEY_n` prefixes to pushing subcommands like `-c`? (859)
 1. **Should a plain push to `main` ask?** Today only with
    `git_rails_protected_push = true`. (804–806)
 2. **Unnamed `--force-with-lease`.** Today it fails closed (asks). Keep? (804–806)
