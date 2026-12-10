@@ -1,6 +1,6 @@
 //! Extra request headers from a user-configured helper command
 //! (GRAFT-0214, after Claude Code's `customHeadersHelper`; clean room from
-//! its changelog). SPEC-0001 AC144–AC158.
+//! its changelog). SPEC-0001 AC144–AC159.
 //!
 //! The helper prints `Name: value` lines (a gateway's short-lived token, for
 //! example). Its headers are cached for a time to live, fetched again once
@@ -9,8 +9,9 @@
 //! program and its arguments. Anything that goes wrong (it can't start, fails,
 //! hangs past its timeout, prints nothing or a malformed line) fails the
 //! request with an error that never quotes its output: a request is never
-//! sent without the headers. Credential values (by header name, or a value
-//! that looks like a secret) are kept for masking tool output (GRAFT-0145,
+//! sent without the headers. Values of 8 or more characters (all but those of
+//! a few known non-secret headers such as `anthropic-version`, unless they
+//! look like a secret) are kept for masking tool output (GRAFT-0145,
 //! with their words and encoded forms) and never appear in errors (a
 //! server's error text that echoes one, even encoded, cut short or
 //! case-changed, is masked); no value appears in events or `Debug` output. The helper runs in its
@@ -97,16 +98,44 @@ fn scheme_word(w: &str) -> bool {
     SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(w))
 }
 
-/// Whether a header is a credential and so masked (SPEC-0001 AC157): its
-/// name says so (`Authorization`, `Proxy-Authorization`, `Cookie`, or a name
-/// containing `key`, `token`, `secret`, `auth`, `session`, `signature`,
-/// `credential` or `password`), or, failing closed for a name that says
-/// nothing, its value looks like a secret ([`looks_secret`]). Ordinary
-/// headers (`X-Org: platform-engineering`, `anthropic-version: 2023-06-01`)
-/// are not, so their words are never masked in ordinary text.
+/// Header names known to carry no secret (compared without case): their
+/// values are left readable in errors and tool output unless they look like
+/// a secret anyway (SPEC-0001 AC159). Any name ending in `-version` is one
+/// too.
+const NON_SECRET_NAMES: &[&str] = &[
+    "anthropic-version",
+    "anthropic-beta",
+    "openai-beta",
+    "user-agent",
+    "accept",
+    "content-type",
+    "x-org",
+    "x-organization",
+    "openai-organization",
+    "openai-project",
+    "x-request-id",
+    "x-client-request-id",
+];
+
+fn non_secret_name(lower: &str) -> bool {
+    NON_SECRET_NAMES.contains(&lower) || lower.ends_with("-version")
+}
+
+/// Whether a header is remembered for masking (SPEC-0001 AC157, AC159).
+/// Failing closed, every value of 8 or more characters is, whatever its
+/// name says (`X-Pwd`, `X-Passphrase`, `X-Access-Code` hold credentials as
+/// well as `Authorization`), except under a known non-secret name
+/// ([`NON_SECRET_NAMES`], `*-version`); a credential name
+/// (`Authorization`, `Cookie`, a name containing `key`, `token`, `secret`,
+/// `auth`, `session`, `signature`, `credential` or `password`) or a value
+/// that looks like a secret ([`looks_secret`]) is remembered under any name.
+/// So `X-Org: platform-engineering` and `anthropic-version: 2023-06-01`
+/// stay readable.
 fn credential(name: &str, value: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    CREDENTIAL_NAME_PARTS.iter().any(|p| n.contains(p)) || looks_secret(value)
+    CREDENTIAL_NAME_PARTS.iter().any(|p| n.contains(p))
+        || looks_secret(value)
+        || (!non_secret_name(&n) && value.trim().len() >= MIN_MASKED_LEN)
 }
 
 /// Whether `value` holds a long high-entropy run: 20 or more base64 or hex
@@ -133,19 +162,56 @@ fn remember(headers: &[(String, String)]) {
     for (_, value) in headers.iter().filter(|(n, v)| credential(n, v)) {
         // `Bearer abc…` → also `abc…`: the scheme word itself is not secret.
         let mut parts = value.splitn(2, char::is_whitespace);
-        let token = match (parts.next(), parts.next()) {
-            (Some(scheme), Some(rest)) if scheme_word(scheme) && !rest.trim().is_empty() => rest.trim(),
-            _ => value.split_whitespace().last().unwrap_or(value),
+        let (scheme, token) = match (parts.next(), parts.next()) {
+            (Some(scheme), Some(rest)) if scheme_word(scheme) && !rest.trim().is_empty() => (scheme, rest.trim()),
+            _ => ("", value.split_whitespace().last().unwrap_or(value)),
         };
-        for v in [value.as_str(), token] {
-            if !all.iter().any(|s| s == v) {
-                all.push(v.to_string());
+        let mut found = vec![value.clone(), token.to_string()];
+        // `Basic dXNlcjpwYXNz` → also `user:pass` and its parts of 8 or
+        // more characters, which a server may echo decoded (AC159).
+        if scheme.eq_ignore_ascii_case("basic")
+            && let Some(plain) = base64_decoded(token)
+        {
+            found.extend(plain.split(':').filter(|p| p.len() >= MIN_MASKED_LEN).map(str::to_string));
+            found.push(plain);
+        }
+        for v in found {
+            if !all.contains(&v) {
+                all.push(v);
             }
         }
     }
     // Keep the most recent ones: a long session refreshes many times.
     let excess = all.len().saturating_sub(64);
     all.drain(..excess);
+}
+
+/// `text` decoded from standard or URL-safe base64 (padding optional), if
+/// it is that and decodes to printable ASCII.
+fn base64_decoded(text: &str) -> Option<String> {
+    let digits = text.trim_end_matches('=');
+    let mut bits = 0u32;
+    let mut n = 0;
+    let mut out = Vec::with_capacity(digits.len() * 3 / 4);
+    for b in digits.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(v);
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+            bits &= (1 << n) - 1;
+        }
+    }
+    let plain = String::from_utf8(out).ok()?;
+    (!plain.is_empty() && plain.bytes().all(|b| b == b' ' || b.is_ascii_graphic())).then_some(plain)
 }
 
 struct Fetched {
@@ -1072,8 +1138,8 @@ mod tests {
         assert!(forms.iter().any(|v| "dXNlcjp6ej8+Pz4/PnRvay05ODc2NTQzMjEw".contains(v.as_str()) && v.len() > 20));
     }
 
-    // SPEC-0001 AC157: only credential headers are remembered for masking,
-    // so ordinary words, dates and URLs in error text stay; credential
+    // SPEC-0001 AC157, AC159: known non-secret headers are not remembered
+    // for masking, so ordinary words, dates and URLs in error text stay; credential
     // names and a high-entropy value under any name are still masked in
     // every AC155 form.
     #[test]
@@ -1085,17 +1151,16 @@ mod tests {
             ("X-Org".into(), "platform-engineering".into()),
             ("anthropic-version".into(), "2023-06-01".into()),
             ("anthropic-beta".into(), "prompt-caching-2024-07-31".into()),
-            ("X-Team-Name".into(), "PlatformEngineeringTeam".into()),
             ("Authorization".into(), format!("Negotiate {bearer}")),
             ("X-Api-Key".into(), api_key.into()),
             ("X-Request-Tag".into(), opaque.into()),
         ]);
         let plain = "GET https://gw.example/platform-engineering/v1 on 2023-06-01 failed: \
-                     prompt-caching-2024-07-31 unsupported for PlatformEngineeringTeam (negotiate failed)";
+                     prompt-caching-2024-07-31 unsupported (negotiate failed)";
         assert_eq!(mask(plain), plain);
         let values = fetched_values();
         let forms = secret_forms();
-        for ordinary in ["platform-engineering", "2023-06-01", "prompt-caching-2024-07-31", "PlatformEngineeringTeam"] {
+        for ordinary in ["platform-engineering", "2023-06-01", "prompt-caching-2024-07-31"] {
             assert!(!values.iter().any(|v| v.contains(ordinary)), "{ordinary} remembered");
             assert!(!forms.iter().any(|v| v.contains(ordinary)), "{ordinary} offered to tool-output masking");
         }
@@ -1115,6 +1180,73 @@ mod tests {
             }
         }
         assert_eq!(mask(&format!("bad `Negotiate {bearer}`")), "bad `<secret-hidden>`");
+    }
+
+    // SPEC-0001 AC159: failing closed, a credential under a neutral name is
+    // masked whatever its characters; only known non-secret names are left
+    // readable, and even they not when the value looks like a secret. A
+    // `Basic` credential is masked decoded too.
+    #[test]
+    fn neutral_names_are_masked_unless_known_non_secret() {
+        let neutral = [
+            ("X-Pwd", "hunter2hunter2"),
+            ("X-Gateway-Pass", "CorrectHorseBatteryStaple"),
+            ("X-Passphrase", "zebra-violin-orbit-carpet"),
+            ("X-Access-Code", "7Hq2pLx9Wz"),
+            ("X-Team-Name", "QuasarNebulaGroup"),
+            ("X-Gw-Lower", "qwertyuiopasdfghjk"),
+            ("X-Gw-Digits", "86753091122334455"),
+            ("X-Gw-Upper", "ZXCVBNMLKJHGFDSAQ"),
+        ];
+        let allowed = [
+            ("User-Agent", "oxgraft-gateway/1.2.3 (linux)"),
+            ("Accept", "application/json"),
+            ("openai-organization", "org-platformteam"),
+            ("OpenAI-Project", "proj_research"),
+            ("X-Organization", "researchgroup"),
+            ("X-Client-Request-Id", "client-request-alpha"),
+            ("X-Gateway-Version", "2024-10-01-preview"),
+            ("openai-beta", "assistants=v2"),
+        ];
+        let request_id = "123e4567-e89b-12d3-a456-426614174999";
+        let basic_user = "svc-gateway-user";
+        let basic_pass = "Tr0ub4dor-3xyz-pw";
+        let basic = base64(format!("{basic_user}:{basic_pass}").as_bytes(), false);
+        let mut headers: Vec<(String, String)> =
+            neutral.iter().chain(allowed.iter()).map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        headers.push(("x-request-id".into(), request_id.into()));
+        headers.push(("Proxy-Authorization".into(), format!("Basic {basic}")));
+        headers.push(("X-Short".into(), "abc1234".into()));
+        remember(&headers);
+        let forms = secret_forms();
+        for (name, secret) in neutral.iter().copied().chain([
+            ("x-request-id", request_id),
+            ("Basic user", basic_user),
+            ("Basic password", basic_pass),
+        ]) {
+            assert!(forms.iter().any(|v| v == secret), "{name}: {secret} missing from tool-output forms");
+            for form in [
+                secret.to_string(),
+                secret.to_ascii_uppercase(),
+                percent_encoded(secret, false),
+                base64(secret.as_bytes(), true),
+            ] {
+                assert_eq!(mask(&format!("got {form} here")), "got <secret-hidden> here", "{name} as {form}");
+            }
+        }
+        let pair = format!("{basic_user}:{basic_pass}");
+        assert_eq!(mask(&format!("login {pair} denied")), "login <secret-hidden> denied");
+        let values = fetched_values();
+        for (name, ordinary) in allowed {
+            assert!(!values.iter().any(|v| v.contains(ordinary)), "{name}: {ordinary} remembered");
+            assert!(!forms.iter().any(|v| v.contains(ordinary)), "{name}: {ordinary} offered to tool-output masking");
+        }
+        assert!(!values.iter().any(|v| v == "abc1234"), "a value under 8 characters is not remembered");
+        assert!(credential("X-Pwd", "hunter2hunter2") && !credential("X-Pwd", "short"));
+        assert!(!credential("anthropic-version", "2023-06-01") && !credential("x-org", "platform-engineering"));
+        assert!(credential("X-Org", "Zq8xR2mK9vT4wL7pN3sB"), "a non-secret name with a secret-looking value");
+        assert_eq!(base64_decoded(&basic).as_deref(), Some(pair.as_str()));
+        assert_eq!(base64_decoded("not base64!"), None);
     }
 
     // SPEC-0001 AC157: what looks like a secret under a name that says nothing.

@@ -768,3 +768,21 @@ provider-neutral conversation model and a small `Provider` trait.
   form, and a match that starts inside a part already masked through its
   run's end is skipped. 380 KB of one repeated token is masked in well
   under a second (it took 47 s).
+- **AC159** (iteration 917; GRAFT-0214) Masking fails closed: every helper
+  header value of 8 or more characters is remembered for masking (AC154,
+  AC155, AC150), whatever its name, so a credential under a neutral name
+  (`X-Pwd: hunter2hunter2`, `X-Gateway-Pass: CorrectHorseBatteryStaple`,
+  `X-Passphrase: zebra-violin-orbit-carpet`, `X-Access-Code: 7Hq2pLx9Wz`,
+  or a long value of only lower case, only upper case or only digits) is
+  masked. Only headers with a known non-secret name are left readable:
+  `anthropic-version`, `anthropic-beta`, `openai-beta`, any name ending in
+  `-version`, `user-agent`, `accept`, `content-type`, `x-org`,
+  `x-organization`, `openai-organization`, `openai-project`, `x-request-id`
+  and `x-client-request-id` (without case); even these are masked when
+  their value looks like a secret (AC157), and a credential name (AC157)
+  is masked under any value. This replaces AC157's rule that a header
+  under another name is masked only when its value looks like a secret.
+  Within a value, the scheme word is still never masked and words under 8
+  characters are not masked on their own. A `Basic` credential is also
+  remembered decoded: `user:pass` and each of its parts of 8 or more
+  characters.

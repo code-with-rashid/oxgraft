@@ -219,6 +219,31 @@ case-changed case in `a_token_echoed_in_an_error_body_is_masked`
 Tests: `headers::tests::only_credential_headers_are_masked`,
 `high_entropy_values_look_secret`, `a_repeated_token_is_masked_in_linear_time`.
 
+Iteration 917 (review, SPEC-0001 AC159), answering the open question above:
+- Narrowing masking to credential names plus the entropy heuristic stopped
+  masking real credentials under neutral names: `X-Pwd: hunter2hunter2`,
+  `X-Gateway-Pass: CorrectHorseBatteryStaple`, `X-Passphrase:
+  zebra-violin-orbit-carpet`, `X-Access-Code: 7Hq2pLx9Wz`, and long values
+  of a single case or only digits. Masking now fails closed
+  (`headers::credential`): every value of 8 or more characters is
+  remembered except under a small allowlist of known non-secret names
+  (`headers::NON_SECRET_NAMES`: `anthropic-version`, `anthropic-beta`,
+  `openai-beta`, `user-agent`, `accept`, `content-type`, `x-org`,
+  `x-organization`, `openai-organization`, `openai-project`,
+  `x-request-id`, `x-client-request-id`, and any `*-version`); even those
+  are masked when `looks_secret` says so, and credential names always are.
+  The AC157 cases (`X-Org: platform-engineering`, `anthropic-version`,
+  `anthropic-beta` dates) stay readable. The cost: an ordinary value under
+  a name not on the list (`X-Team-Name: PlatformEngineeringTeam`) is now
+  masked, so its 8-character pieces are hidden in errors; the list can
+  grow as such headers turn up.
+- A `Basic` credential is also remembered decoded (`user:pass`, and each
+  part of 8 or more characters), so a server echoing the decoded user or
+  password has it masked (`headers::base64_decoded`).
+
+Tests: `headers::tests::neutral_names_are_masked_unless_known_non_secret`
+(and the AC157 tests, whose non-secret expectations still hold).
+
 ## Evaluation
 
 | Profile | Tasks | Pass rate | Tokens | Wall time | Notes |
