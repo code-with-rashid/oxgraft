@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–859 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–860 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -61,6 +61,11 @@ delete it here and record the decision in the iteration log.
    hook refused in strict mode. Fail closed, or trust the user's environment?
    Also: is the AC187 output allowlist (go/cc/rustc/curl -o/wget -O/esbuild/
    pandoc) the right size: add `tsc --outFile`, `javac -d`, `zig`? (852, 854)
+0. **Sourced files outside the workspace (review-regress11).** AC185 refuses
+   `source .venv/bin/activate && pytest`, `. "$HOME/.cargo/env"; cargo test`
+   and `. ~/.nvm/nvm.sh && npm test`. Exempt sourced files outside every
+   writable root, or accept the cost? Also cover `pytest --junitxml`,
+   `terraform -out` as declared outputs? (861–865)
 1. **Run hooks from the hashed bytes, and/or sandbox the hooks themselves?**
    Today hook scripts are pinned by SHA-256 at start and stamped before and
    after each run, so a swap during the run is detected and fails the hook, but
@@ -180,6 +185,11 @@ delete it here and record the decision in the iteration log.
    `--prune`, `-d`/`-D` still ask (`git lg --all`, `git f --prune`, `git br -d`)
    because they can't be told from a push alias. Acceptable for the trial?
    Scope `GIT_CONFIG_KEY_n` prefixes to pushing subcommands like `-c`? (859)
+0. **Programs git runs on the far side (860).** `push --receive-pack`/`--exec`,
+   `fetch --upload-pack`, `clone -u`, `archive --exec`, `fetch-pack` and the
+   `remote.X.uploadpack` key now ask afresh under git-rails. Keep `archive`
+   and `fetch-pack` in this rail? Make `core.sshCommand`, `GIT_SSH_COMMAND`
+   and `ext::` URLs fresh-yes rails too (today ordinary asks)?
 1. **Should a plain push to `main` ask?** Today only with
    `git_rails_protected_push = true`. (804–806)
 2. **Unnamed `--force-with-lease`.** Today it fails closed (asks). Keep? (804–806)
