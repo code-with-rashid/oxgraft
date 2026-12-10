@@ -222,6 +222,10 @@ delete it here and record the decision in the iteration log.
    value could be `:x` or `+x`), and a scripted squash
    (`GIT_SEQUENCE_EDITOR="sed …" git rebase -i`) asks. Keep both, or trust
    `$(git branch --show-current)` and `sed` todo editors?
+   Review-regress14: should the `git push -u origin "$(git branch
+   --show-current)"` false positive count against promoting git-rails? It is
+   probably the most common agent push form. The rails stay line-only: a
+   second repository's config was a full bypass (fix in flight, 898–900).
 1. **Should a plain push to `main` ask?** Today only with
    `git_rails_protected_push = true`. (804–806)
 2. **Unnamed `--force-with-lease`.** Today it fails closed (asks). Keep? (804–806)

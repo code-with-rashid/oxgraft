@@ -232,6 +232,10 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (892–893) GRAFT-0216: headless `--json` output survives a nonblocking or closed stdout (verified panic, exit 101, session loses the answer)
   - [x] (894–895) GRAFT-0217: Oxgraft's own git commands ignore `refs/replace/` (`GIT_NO_REPLACE_OBJECTS=1`)
   - [x] (896–897) GRAFT-0218: stdio MCP servers stopped in steps (close stdin, SIGTERM group, SIGKILL)
+- [x] Independent regression review of 885–897: report review-regress14: 1 serious (PRE), 2 correctness, 5 minor
+  - [ ] (898–900) git rails: second repository's config (`--git-dir`, `GIT_DIR`, `-C`, `cd` plus writes to `<dir>/config`), `wait -p HOME`, prefixed runtime refspecs (`"feature/$NAME"`) not asked, a reason that says the value is unknown
+  - [ ] (901–902) headers helper: mask only credential-like headers (not `X-Org`, versions), linear masking
+  - [ ] (903–905) MCP stop and stdout: Windows tree kill after EOF, stop never blocks on a stuck stdin write, late Drop joined; `chat` reports a stdout failure, `run` error path prints the note
   - [x] (795–799) programs: `xargs -I` replace-strings, git options/env that run programs (`grep -O`, `--upload-pack`, `--exec`, `GIT_DIR`, `GIT_EXEC_PATH`, `-C`), directories given to unknown runners, glued short options / `@file` / bare words created later, `unset PATH`
   - [x] (800–802) agent front matter with a UTF-8 BOM or unreadable after `---` fails closed; relative `XDG_CONFIG_HOME` resolved per command, not ignored
 - [x] (740–741) Windows hook pins: map Git Bash paths (`/c/x` → `C:\x`; other driveless roots through `cygpath -w` or reported unreadable) so a hook path like `sh /c/ws/hook.sh` is pinned as the real file (SPEC-0005 AC120)
@@ -639,3 +643,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 04:33: watch round 880–884 merged (5 harnesses; GRAFT-0216 headless stdout panic, 0217 replace refs, 0218 graceful MCP shutdown proposed; 0216 and 0217 bugs reproduced). Started 3 implementation agents (892–897, R150–R152).
 - 2026-12-10 04:43: merged 890–891 (headers helper: encoded/partial echoes masked, failed helper groups killed, no reader thread on Unix); full check (check-141) passed except two timing tests under parallel agent load, both pass alone.
 - 2026-12-10 04:54: merged 885–889 (git rails: plain-word ssh values, runtime values ask, todo editors, variables set without assignment words, prefix assignments scoped to their command), 892–893 (GRAFT-0216 stdout writer), 894–897 (GRAFT-0217 replace refs, GRAFT-0218 staged MCP shutdown); full check (check-144) passes.
+- 2026-12-10 05:04: review-regress14 of 885–897: 1 serious PRE rails bypass (second repository's config via `--git-dir`), header masking hides ordinary words, MCP stop can block on a stuck write; queued 898–905, 3 fix agents started (R154–R156).
