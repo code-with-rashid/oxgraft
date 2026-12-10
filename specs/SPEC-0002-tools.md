@@ -515,3 +515,28 @@ tools beat many overlapping ones) that is safe by default.
   moved to the background buffer's hold-back for that pipe, which nothing
   flushed once the pipe had closed, so they were lost. Only streams still
   open hand their cut character to the background output.
+- **AC132** (GRAFT-0218) A stdio MCP server is stopped in the MCP
+  specification's order (lifecycle, Shutdown): its stdin is closed and it
+  gets 1 s (`mcp::STOP_GRACE`) to exit; only if it, or anything else in its
+  process group, is still running then does the group get `SIGTERM` and
+  another 1 s; then `SIGKILL`. A server that exits on stdin EOF with
+  nothing left in its group receives no signal. The server stays unreaped
+  until the last signal, so the group id can't be reused meanwhile
+  (SPEC-0005 AC174). On Windows: stdin closed, up to 1 s, then
+  `taskkill /T /F` as before. Applies when a client is dropped, including
+  after a failed `initialize` or `tools/list`; calls made once the stop has
+  begun fail at once.
+- **AC133** (GRAFT-0218) Shutdown stays bounded and fails closed: a server
+  that ignores both stdin EOF and `SIGTERM` is killed with its process
+  group (its children included) about 2 s after the stop began, never
+  later than 2 s plus the time to send `SIGKILL` and reap. A server that
+  leaves the group (`setsid`) escapes, as before (AC130).
+- **AC134** (GRAFT-0218) Servers stop in parallel: each dropped client
+  stops its server on its own thread, so ending a session with several
+  slow servers takes about 2 s, not 2 s per server. When a `run` or `chat`
+  ends, and before the `oxgraft` process exits, every server still running
+  or stopping is stopped and waited for (`mcp::stop_servers`), so none
+  outlives Oxgraft. A second Ctrl-C, `SIGTERM` or `SIGHUP` to Oxgraft
+  still sends `SIGKILL` to every server group at once (`kill_all`).
+  Language servers are unchanged (still `SIGKILL` at once): LSP has its own
+  `shutdown`/`exit` handshake, left to a separate graft.

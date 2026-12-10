@@ -635,7 +635,11 @@ fn main() -> ExitCode {
     let cli = parse_cli(args).unwrap_or_else(|e| e.exit());
     #[cfg(unix)]
     stop_on_termination();
-    match dispatch(cli) {
+    let result = dispatch(cli);
+    // Stdio MCP servers still stopping (GRAFT-0218) are waited for, bounded,
+    // so none outlives Oxgraft (SPEC-0002 AC134).
+    oxgraft_tools::mcp::stop_servers();
+    match result {
         Ok(code) => ExitCode::from(code),
         Err((code, message)) => {
             eprintln!("oxgraft: {}", render::escape_lines(&message));
@@ -3098,6 +3102,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
         ring_if_long(started, bell);
         last = status_code(&outcome.status);
     }
+    // Stdio MCP servers get stdin EOF, then TERM, then KILL (GRAFT-0218)
+    // before `kill_all` sends what is left `SIGKILL`.
+    oxgraft_tools::mcp::stop_servers();
     oxgraft_tools::background::kill_all();
     eprintln!("session {} saved", render::escape_for_display(&session.id));
     Ok(last)

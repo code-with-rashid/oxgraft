@@ -146,7 +146,9 @@ enum Transport {
     /// reaped (SPEC-0005 AC160).
     Stdio {
         child: Mutex<Option<Child>>,
-        stdin: Mutex<ChildStdin>,
+        /// `None` once the server is being stopped: closing it is the first
+        /// step of a graceful stop (GRAFT-0218).
+        stdin: Mutex<Option<ChildStdin>>,
         pending: Pending,
         closed: Arc<AtomicBool>,
     },
@@ -192,13 +194,102 @@ impl std::fmt::Debug for Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Transport::Stdio { child, .. } = &self.transport
-            && let Some(mut child) = child.lock().ok().and_then(|mut c| c.take())
-        {
-            // Its whole process group (or tree), so a wrapper's helpers
-            // (`npx` → `node`) stop with it (SPEC-0005 AC160).
+        // Its whole process group (or tree), so a wrapper's helpers
+        // (`npx` → `node`) stop with it (SPEC-0005 AC160), in the MCP
+        // specification's order (GRAFT-0218): see [`stop_gracefully`].
+        self.begin_stop();
+    }
+}
+
+/// How long a stopping stdio server gets to exit after its stdin is closed,
+/// and again after `SIGTERM`, before its process group gets `SIGKILL`
+/// (GRAFT-0218, SPEC-0002 AC132): at most about two seconds in all.
+pub const STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// Stops begun and not yet waited for (GRAFT-0218).
+fn stopping() -> &'static Mutex<Vec<std::thread::JoinHandle<()>>> {
+    static S: std::sync::OnceLock<Mutex<Vec<std::thread::JoinHandle<()>>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Every stdio client started, so [`stop_servers`] can stop the ones still
+/// alive when a session ends.
+fn live() -> &'static Mutex<Vec<std::sync::Weak<Client>>> {
+    static L: std::sync::OnceLock<Mutex<Vec<std::sync::Weak<Client>>>> = std::sync::OnceLock::new();
+    L.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Stop every stdio MCP server still running, all at once, and wait until
+/// each is stopped (GRAFT-0218, SPEC-0002 AC134): servers whose client is
+/// still alive are stopped now; servers whose client was dropped are already
+/// stopping. Bounded by about [`STOP_GRACE`] twice, however many servers
+/// there are. Called when a run or chat ends and before Oxgraft exits.
+/// `background::kill_all` (a second Ctrl-C, `SIGTERM`, `SIGHUP`) still sends
+/// `SIGKILL` at once.
+pub fn stop_servers() {
+    let clients: Vec<Arc<Client>> = std::mem::take(&mut *live().lock().unwrap_or_else(|e| e.into_inner()))
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    for client in &clients {
+        client.begin_stop();
+    }
+    drop(clients);
+    let handles = std::mem::take(&mut *stopping().lock().unwrap_or_else(|e| e.into_inner()));
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
+/// Stop a stdio server as the MCP specification describes for stdio
+/// (lifecycle, Shutdown; GRAFT-0218, SPEC-0002 AC132): close its stdin and
+/// give it [`STOP_GRACE`] to exit; if it (or anything left in its process
+/// group) is still running, `SIGTERM` the group and give it another
+/// [`STOP_GRACE`]; then `SIGKILL` the group. A server that exits on stdin
+/// EOF with nothing left in its group gets no signal. The server stays
+/// unreaped until the last signal, so its pid (the group id) can't be reused
+/// meanwhile (SPEC-0005 AC174). Windows: close stdin, wait, then end the
+/// tree with `taskkill /T /F` as before.
+fn stop_gracefully(mut child: Child, stdin: Option<ChildStdin>) {
+    drop(stdin);
+    let until = |grace: Duration, done: &mut dyn FnMut() -> bool| {
+        let deadline = std::time::Instant::now() + grace;
+        loop {
+            if done() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        // Unknown membership (no `/proc`, no `ps`) counts as not empty, so
+        // the group is signalled: fail closed.
+        let mut gone = || {
+            exited_unreaped(&child).unwrap_or(true)
+                && crate::background::group_members(pid).is_some_and(|m| m.is_empty())
+        };
+        if !until(STOP_GRACE, &mut gone) {
+            crate::background::signal_pgid(pid, "TERM");
+            until(STOP_GRACE, &mut gone);
+            crate::background::signal_pgid(pid, "KILL");
+        }
+        crate::background::track_foreground(pid, false);
+        let _ = child.wait();
+    }
+    #[cfg(windows)]
+    {
+        let mut exited = || !matches!(child.try_wait(), Ok(None));
+        if until(STOP_GRACE, &mut exited) {
+            crate::background::track_foreground(child.id(), false);
+        } else {
             crate::lsp::kill_tree(&mut child);
         }
+        let _ = child.wait();
     }
 }
 
@@ -344,13 +435,18 @@ impl Client {
             name: name.into(),
             transport: Transport::Stdio {
                 child: Mutex::new(Some(child)),
-                stdin: Mutex::new(stdin),
+                stdin: Mutex::new(Some(stdin)),
                 pending: pending.clone(),
                 closed: closed.clone(),
             },
             next_id: Mutex::new(1),
         });
 
+        {
+            let mut live = live().lock().unwrap_or_else(|e| e.into_inner());
+            live.retain(|c| c.strong_count() > 0);
+            live.push(Arc::downgrade(&client));
+        }
         let weak = Arc::downgrade(&client);
         std::thread::spawn(move || {
             // Raw lines, not `lines()`: one line that isn't UTF-8 (a stray Latin-1
@@ -401,6 +497,38 @@ impl Client {
 
         client.initialize()?;
         Ok(client)
+    }
+
+    /// The server process and its stdin, taken out of the client: after
+    /// this, calls fail at once and nothing else stops or reaps it.
+    fn take_stdio(&self) -> Option<(Child, Option<ChildStdin>)> {
+        let Transport::Stdio { child, stdin, .. } = &self.transport else { return None };
+        let child = child.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        Some((child, stdin.lock().unwrap_or_else(|e| e.into_inner()).take()))
+    }
+
+    /// Start stopping this stdio server on its own thread (GRAFT-0218): many
+    /// servers stop in parallel, and [`stop_servers`] waits for them. Calls
+    /// made after this fail at once. Nothing for an HTTP server or one
+    /// already stopped.
+    fn begin_stop(&self) {
+        let Some((child, stdin)) = self.take_stdio() else { return };
+        let slot = Arc::new(Mutex::new(Some((child, stdin))));
+        let theirs = slot.clone();
+        let spawned = std::thread::Builder::new().name("mcp-stop".into()).spawn(move || {
+            if let Some((child, stdin)) = theirs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                stop_gracefully(child, stdin);
+            }
+        });
+        match spawned {
+            Ok(handle) => stopping().lock().unwrap_or_else(|e| e.into_inner()).push(handle),
+            // No thread: stop it here, so it is never left running.
+            Err(_) => {
+                if let Some((child, stdin)) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    stop_gracefully(child, stdin);
+                }
+            }
+        }
     }
 
     /// Helpers a server started must not outlive it when it exits on its own
@@ -474,6 +602,7 @@ impl Client {
         match &self.transport {
             Transport::Stdio { stdin, .. } => {
                 let mut stdin = stdin.lock().map_err(|_| "stdin poisoned")?;
+                let stdin = stdin.as_mut().ok_or_else(|| format!("MCP server `{}`: {STOPPED}", self.name))?;
                 writeln!(stdin, "{msg}")
                     .and_then(|_| stdin.flush())
                     .map_err(|e| format!("MCP server `{}`: {e}", self.name))
@@ -1432,5 +1561,120 @@ for line in sys.stdin.buffer:
         assert!(stop_if_exited(&mut server, pid).unwrap());
         assert!(stops(helper), "the helper outlived the server");
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "the server was reaped");
+    }
+
+    /// A stdio server (Python) that answers `initialize`, then on stdin EOF
+    /// runs `on_eof`; `on_term` handles SIGTERM. Both may write `marker`.
+    #[cfg(unix)]
+    fn stopping_server(name: &str, on_eof: &str, on_term: &str) -> (std::path::PathBuf, Arc<Client>) {
+        let dir = std::env::temp_dir().join(format!("oxgraft-mcp-stop-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = format!(
+            r#"
+import sys, json, os, signal, time, subprocess
+marker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "marker")
+def mark(text):
+    with open(marker, "w") as f: f.write(text)
+def on_term(signum, frame):
+{on_term}
+signal.signal(signal.SIGTERM, on_term)
+out = sys.stdout.buffer
+for line in sys.stdin.buffer:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        out.write((json.dumps({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"protocolVersion": "2025-06-18", "capabilities": {{}}}}}}) + "\n").encode())
+        out.flush()
+{on_eof}
+"#
+        );
+        std::fs::write(dir.join("srv.py"), script).unwrap();
+        let cfg = ServerConfig {
+            command: "python3".into(),
+            args: vec![dir.join("srv.py").to_string_lossy().into()],
+            ..Default::default()
+        };
+        let client = Client::spawn(name, &cfg, &dir).unwrap();
+        (dir, client)
+    }
+
+    /// Stop `client`'s server here, as `Drop` does on its own thread; the
+    /// server's pid and how long the stop took.
+    #[cfg(unix)]
+    fn stop_now(client: &Client) -> (u32, Duration) {
+        let (child, stdin) = client.take_stdio().unwrap();
+        let pid = child.id();
+        let started = std::time::Instant::now();
+        stop_gracefully(child, stdin);
+        (pid, started.elapsed())
+    }
+
+    // SPEC-0002 AC132: a server that exits on stdin EOF is stopped by closing
+    // its stdin alone: it runs its own shutdown and gets no signal.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_exits_on_eof_gets_no_signal() {
+        let (dir, client) = stopping_server("eof", "mark(\"eof\")\nsys.exit(0)", "    mark(\"term\")\n    os._exit(1)");
+        let (_, took) = stop_now(&client);
+        let marker = std::fs::read_to_string(dir.join("marker"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(marker.ok().as_deref(), Some("eof"));
+        assert!(took < STOP_GRACE, "waited for a signal stage: {took:?}");
+    }
+
+    // SPEC-0002 AC132: a server that ignores stdin EOF gets SIGTERM to its
+    // group after the grace period and can clean up.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_ignores_eof_gets_sigterm_and_cleans_up() {
+        let (dir, client) = stopping_server("term", "time.sleep(300)", "    mark(\"term\")\n    os._exit(0)");
+        let (pid, took) = stop_now(&client);
+        let marker = std::fs::read_to_string(dir.join("marker"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(marker.ok().as_deref(), Some("term"));
+        assert!(took >= STOP_GRACE && took < STOP_GRACE * 2, "{took:?}");
+        assert!(crate::background::group_members(pid).is_some_and(|m| m.is_empty()));
+    }
+
+    // SPEC-0002 AC133: a server that ignores EOF and SIGTERM is killed with
+    // its child, within the bound.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_ignores_eof_and_sigterm_is_killed_with_its_child() {
+        let eof = "h = subprocess.Popen([\"sleep\", \"300\"])\nmark(str(h.pid))\ntime.sleep(300)";
+        let (dir, client) = stopping_server("kill", eof, "    pass");
+        let (pid, took) = stop_now(&client);
+        let helper = std::fs::read_to_string(dir.join("marker"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(helper.is_ok_and(|h| h.parse::<u32>().is_ok()), "the helper started");
+        assert!(took >= STOP_GRACE * 2 && took < STOP_GRACE * 2 + Duration::from_secs(1), "{took:?}");
+        assert!(crate::background::group_members(pid).is_some_and(|m| m.is_empty()), "the group outlived the stop");
+    }
+
+    // SPEC-0002 AC134: dropped clients stop in parallel, on their own
+    // threads; calls after the stop began fail at once.
+    #[cfg(unix)]
+    #[test]
+    fn dropped_servers_stop_in_parallel() {
+        let servers: Vec<_> = (0..3)
+            .map(|i| stopping_server(&format!("par{i}"), "time.sleep(300)", "    mark(\"term\")\n    os._exit(0)"))
+            .collect();
+        let started = std::time::Instant::now();
+        let mut dirs = Vec::new();
+        for (dir, client) in servers {
+            client.begin_stop();
+            let r = client.request("tools/list", json!({}), Duration::from_secs(5));
+            assert!(r.is_err_and(|e| e.contains("stopped answering")));
+            drop(client);
+            dirs.push(dir);
+        }
+        assert!(started.elapsed() < Duration::from_millis(500), "drop waited for the stop");
+        while !dirs.iter().all(|d| d.join("marker").exists()) {
+            assert!(started.elapsed() < STOP_GRACE * 2 + Duration::from_millis(500), "stopped one after another");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

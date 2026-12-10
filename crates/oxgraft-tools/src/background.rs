@@ -611,13 +611,17 @@ pub fn stop_leftovers_now() {
     }
 }
 
-/// Stops every background process when dropped, so early returns and panics
+/// Stops stdio MCP servers (gracefully, [`crate::mcp::stop_servers`]) and
+/// every background process when dropped, so early returns and panics
 /// in a run or chat don't leave them running.
 #[derive(Debug)]
 pub struct StopOnDrop;
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
+        // Stdio MCP servers first, gracefully and in parallel (GRAFT-0218):
+        // `kill_all` would send their groups `SIGKILL` at once.
+        crate::mcp::stop_servers();
         kill_all();
     }
 }

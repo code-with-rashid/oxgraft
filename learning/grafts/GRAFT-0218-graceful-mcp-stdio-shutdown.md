@@ -2,7 +2,7 @@
 id: GRAFT-0218
 title: Stop stdio MCP servers gracefully, closing stdin and sending TERM before KILL to the group
 kind: adopt
-status: proposed
+status: trial
 seam: extension
 donor: codex
 donor_version: "rust-v0.177.0-alpha.5"
@@ -74,17 +74,74 @@ parallel) or if any test server survives Oxgraft's exit.
 
 ## Implementation
 
-Not started. Tools crate only (no seam or core change): a staged stop in
-`mcp.rs` used by `Drop` and by startup failures, stopping all servers in
-parallel; consider the same for language servers (`lsp`). Keep the launcher
-unreaped until the final signal, as now, so the group id can't be reused.
-Windows: close stdin, wait, then the current `taskkill /T /F`.
+Iterations 896–897, SPEC-0002 AC132–AC134. Clean-room: built from the MCP
+specification's stdio shutdown order and the Codex commit messages above; no
+Codex source was read. Tools crate (plus three lines of wiring in the CLI);
+no seam or core change.
+
+- `mcp::stop_gracefully` (`crates/oxgraft-tools/src/mcp.rs`): close stdin;
+  poll every 25 ms for up to `STOP_GRACE` (1 s) until the server has exited
+  (`waitid` with `WNOWAIT`, so it stays unreaped) and its process group is
+  empty (`background::group_members`; unknown membership counts as not
+  empty, so the group is signalled: fail closed); otherwise `SIGTERM` the
+  group (`/bin/kill -s TERM -- -pgid`, no `unsafe`), up to another 1 s, then
+  `SIGKILL` the group; only then untrack and reap. A server that exits on
+  EOF with nothing left in its group gets no signal. Windows: close stdin,
+  up to 1 s, then the existing `lsp::kill_tree` (`taskkill /T /F`).
+- `Drop for Client` no longer kills inline: it takes the child and stdin out
+  of the client and runs the stop on its own thread (`begin_stop`), so
+  several servers stop in parallel and a failed `initialize`/`tools/list`
+  (which drops the client) gets the same order. Calls after that fail at
+  once (stdin is `Option` now).
+- `mcp::stop_servers` stops clients still alive (a registry of `Weak`s) and
+  joins every stop begun. Called from `background::StopOnDrop` (end of `run`
+  and `chat`, before `kill_all`), at the end of `chat` before its explicit
+  `kill_all`, and at the end of `main`, so a dropped client's stop is always
+  waited for and no server outlives Oxgraft. `kill_all` (second Ctrl-C,
+  `SIGTERM`, `SIGHUP`) is unchanged: the groups stay tracked until reaped, so
+  it still sends `SIGKILL` at once.
+
+Grace: 1 s + 1 s (about 2 s worst case per session, not per server), rather
+than the proposal's 500 ms total, to give servers that flush state on EOF a
+realistic chance; a server that exits on EOF costs only its own exit time.
+
+**No strategy or profile.** This is the MCP client following the MCP
+specification's lifecycle, not a behaviour choice that needs to be
+benchmarked against the old one: the old `SIGKILL` skipped the spec's first
+two steps. It changes no model-visible behaviour, prompt, tool or event, and
+the fail-closed guarantee (the group is always `SIGKILL`ed at the end) is
+kept. The only cost is bounded extra exit time for servers that ignore EOF.
+So it is applied unconditionally in the tools crate, like GRAFT-0135 and
+GRAFT-0136; `profiles/default.toml` is untouched.
+
+Language servers (`lsp::kill_tree`) and background commands are unchanged.
+The helper would apply mechanically to language servers, but LSP defines its
+own `shutdown` request and `exit` notification, which should come before
+stdin EOF; that is a separate graft. Background commands already get TERM
+then KILL (500 ms).
 
 ## Evaluation
 
+Unit tests in `crates/oxgraft-tools/src/mcp.rs` (Unix, fake Python stdio
+servers):
+
+- `a_server_that_exits_on_eof_gets_no_signal` (AC132): marker `eof`, stop
+  under 1 s, so no signal stage was reached;
+- `a_server_that_ignores_eof_gets_sigterm_and_cleans_up` (AC132): marker
+  `term`, stop between 1 s and 2 s, group empty;
+- `a_server_that_ignores_eof_and_sigterm_is_killed_with_its_child` (AC133):
+  `SIGTERM` ignored, a `sleep 300` child; stop between 2 s and 3 s, group
+  (child included) empty;
+- `dropped_servers_stop_in_parallel` (AC134): three EOF-ignoring servers
+  dropped; `drop` returns at once and all three get `SIGTERM` within one
+  grace period; calls after the stop began fail at once.
+
+Existing AC160/AC174 tests (helpers don't outlive a server; group stopped
+before reaping) still pass. No eval run: no model-visible change.
+
 | Profile | Tasks | Pass rate | Tokens | Wall time | Notes |
 |---|---|---|---|---|---|
-| baseline | | | | | |
+| baseline | | | | | not applicable: no model-visible change |
 | default (before) | | | | | |
 | with this graft | | | | | |
 
