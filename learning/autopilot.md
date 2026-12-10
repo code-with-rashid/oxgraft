@@ -592,3 +592,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 00:36: discovery: Mistral Vibe and Copilot CLI watched, 4 ignored, GRAFT-0215 proposed; its trial implementation started (R127).
 - 2026-12-10 00:49: review-regress8 of 774–802: 6 serious (2 new from 795–799), 2 startup panics, monorepo false refusals; 3 fix agents started (810–824, R128–R130). Four maintainer questions in STATUS.md.
 - 2026-12-10 00:57: GRAFT-0215 in trial (804–806): `git_history_rails` behind profile `git-rails`; force pushes, remote deletes, hook skips ask even under allow rules and `--yes`.
+- 2026-12-10 01:02: macOS CI timing flake in checkpoint stat-cache test (0.44 s vs 0.43 s bound): best of three snapshots, ratio bound 2x+0.15 s (re-reading every byte is ~5x).

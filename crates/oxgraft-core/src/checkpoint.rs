@@ -1822,11 +1822,14 @@ mod tests {
         }
         let cp = Checkpoints::open_at(&ws, &git_dir).unwrap();
         let first = cp.snapshot("start").unwrap();
-        let t = std::time::Instant::now();
+        // The fastest of three, so one snapshot slowed by other tests
+        // running in parallel doesn't skew the comparison.
+        let mut secs = f64::MAX;
         for i in 0..3 {
+            let t = std::time::Instant::now();
             assert_eq!(cp.snapshot(&format!("turn {i}")).unwrap(), first, "unchanged");
+            secs = secs.min(t.elapsed().as_secs_f64());
         }
-        let secs = t.elapsed().as_secs_f64() / 3.0;
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&git_dir);
         secs
@@ -1848,7 +1851,9 @@ mod tests {
         // Generous bounds for loaded CI machines (here: plain 16n 0.06 s;
         // nested 16n 0.12 s with the cache, 0.6 s re-reading every byte).
         assert!(big < plain * 2.0 + 0.15, "nested 16n {big:.3} s vs plain 16n {plain:.3} s");
-        assert!(big < small * 1.5 + 0.1, "nested n {small:.3} s, 16n {big:.3} s");
+        // Re-reading every byte costs about 5x small here; macOS CI once took
+        // 0.22 s at n and 0.44 s at 16n with the cache.
+        assert!(big < small * 2.0 + 0.15, "nested n {small:.3} s, 16n {big:.3} s");
     }
 
     // SPEC-0004 AC65 (review fix, iteration 614): the stat cache skips only
