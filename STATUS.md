@@ -48,6 +48,14 @@ delete it here and record the decision in the iteration log.
 
 ### 2. Strict hook scanning scope (hooks in untrusted or sandboxed workspaces)
 
+0. **Is strict mode defence in depth only? (review-regress10, 2026-12-10)**
+   Ten review rounds keep finding narrower holes, and by design (AC113) test
+   runners and other programs still run agent-written code (`pytest` loads
+   `conftest.py`, `.venv/bin/python` loads site-packages). The `. .venv/bin/
+   activate` refusal (AC176) blocks a common hook while protecting little.
+   Options: say plainly that strict mode only protects the hook's own text and
+   stop review rounds on it; or run hooks inside the sandbox (fail closed).
+   Also: model macOS `sh` (bash 3.2 posix mode) explicitly? (850–855)
 1. **Run hooks from the hashed bytes, and/or sandbox the hooks themselves?**
    Today hook scripts are pinned by SHA-256 at start and stamped before and
    after each run, so a swap during the run is detected and fails the hook, but
@@ -158,6 +166,11 @@ delete it here and record the decision in the iteration log.
 
 ### 4. Git rails trial (GRAFT-0215, profile `git-rails`)
 
+0. **Read aliases already saved in `.git/config` and global config at
+   approval time?** Today a pre-saved `pf=push` alias with `--all --prune`
+   deleted remote branches unasked (fix in flight asks on those flags for
+   unknown aliases, more false positives such as `git lg -n 5`). Reading
+   config would close the gap without guessing. (856–859)
 1. **Should a plain push to `main` ask?** Today only with
    `git_rails_protected_push = true`. (804–806)
 2. **Unnamed `--force-with-lease`.** Today it fails closed (asks). Keep? (804–806)
