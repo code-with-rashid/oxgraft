@@ -206,6 +206,9 @@ delete it here and record the decision in the iteration log.
    or `log`, because an included `core.fsmonitor` was measured pushing from
    `git status`. Keep it that broad? Narrow GRAFT-0042's `GIT_CONFIG=FILE`
    rail to `git config` only?
+0. **Is the far-side program rail (AC416) meaningful?** The agent can also
+   write a local bare remote's hooks directly. Cover `ext::`, `GIT_SSH`,
+   `core.sshCommand` (in flight, 874–876) or document the rail as best-effort?
 1. **Should a plain push to `main` ask?** Today only with
    `git_rails_protected_push = true`. (804–806)
 2. **Unnamed `--force-with-lease`.** Today it fails closed (asks). Keep? (804–806)
@@ -260,6 +263,9 @@ delete it here and record the decision in the iteration log.
    `headers_providers` right? Does it replace `api_key_command` (§7.4)? Show
    a stderr excerpt when the helper fails? Should a failing helper count as
    an `Auth` error (a fallback chain then rests the model for 6 hours)?
+   Review-regress12 adds: a broken or hung helper falls back to the next
+   `[provider] fallback` model (possibly an unlisted provider; nothing leaks).
+   Exclude helper failures from fallback?
    Allow a helper in `~/bin` when the workspace is the home folder?
 1. **MCP parameter-name filter.** Today MCP tools whose parameter names model
    APIs refuse are left out with a warning for every provider. Apply it only
