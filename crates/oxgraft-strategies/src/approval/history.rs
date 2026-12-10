@@ -39,6 +39,11 @@
 //!   -c` of such a key. A `-c` setting counts only where the subcommand
 //!   may push (`MAY_PUSH`, an alias, a command this policy can't read).
 //! - `git send-pack` and `git http-push` read like a push.
+//! - a command that names the program git runs as the far side of a push or
+//!   fetch for a local or ssh remote (`push --receive-pack`/`--exec`,
+//!   `fetch`/`pull`/`ls-remote`/`clone --upload-pack`, `clone -u`, `-c
+//!   remote.<name>.uploadpack` where the subcommand may fetch, `clone -c`
+//!   of it): it runs outside the hooks (see [`REMOTE_PROGRAM_OPTIONS`]).
 //! - a git command this policy can't read (an alias saved before the
 //!   session, an add-on) with a force, delete, `--all`, `--prune` or
 //!   hook-skip option or refspec, or a name that mentions a push (see
@@ -104,7 +109,7 @@ pub(super) type SavedAliases<'a> = Option<&'a std::cell::RefCell<std::collection
 /// known when it runs may be anything the input holds. `saved`: aliases
 /// saved earlier on the line (and where this command saves one).
 pub(super) fn git_risk(rest: &[Word], rails: GitRails, fed: bool, saved: SavedAliases<'_>) -> Option<&'static str> {
-    git_risk_at(rest, &[], Walk { rails, fed, saved, guess: false, push_config: false }, 0)
+    git_risk_at(rest, &[], Walk { rails, fed, saved, guess: false, push_config: false, fetch_config: false }, 0)
 }
 
 /// What every step of one [`git_risk`] judgement shares.
@@ -122,6 +127,64 @@ struct Walk<'a> {
     /// ([`MAY_PUSH`], an alias or a command this policy can't read), not on
     /// `git -c remote.origin.mirror=true fetch` (review fix, iteration 859).
     push_config: bool,
+    /// A `-c` or `--config-env` setting of the command is
+    /// `remote.<name>.uploadpack`: a rail where the subcommand may fetch
+    /// ([`MAY_FETCH`], [`MAY_PUSH`] but a push, an alias or a command this policy can't
+    /// read), as git runs that program for a local or ssh remote (review
+    /// fix, iteration 860).
+    fetch_config: bool,
+}
+
+/// git's own commands that fetch with the `remote.<name>.uploadpack` a `-c`
+/// gives them, measured with git 2.43: `fetch`, `pull`, `ls-remote`,
+/// `remote` (`show`, `update`, `prune`) and `maintenance` (`prefetch`); the
+/// commands of [`MAY_PUSH`] that run what the line gives them count too.
+/// Not `clone` or `archive`, which don't read it.
+const MAY_FETCH: &[&str] = &["fetch", "pull", "ls-remote", "remote", "maintenance"];
+
+/// The reason a git command that names the program run as the far side of a
+/// push or fetch gives.
+pub(super) const REMOTE_PROGRAM: &str = "it makes git run a program it names as the far side of a push or fetch \
+     (`--receive-pack`, `--upload-pack`, `--exec`, `remote.<name>.uploadpack`), which runs outside the \
+     repository's hooks and checks";
+
+/// Options that name the program git runs as the far side of a push or
+/// fetch for a local or ssh remote (git 2.43, each measured against a local
+/// bare repository): subcommand, option, and the shortest abbreviation git
+/// takes (an ambiguous shorter one fails, so nothing runs). `fetch-pack`
+/// reads only the full `--upload-pack=`/`--exec=` form, `archive` only a
+/// full `--exec` (with `--remote`); `fetch -u` is `--update-head-ok`,
+/// `ls-remote -u` fails; `clone -u` is read in [`clone_risk`].
+const REMOTE_PROGRAM_OPTIONS: &[(&str, &str, usize)] = &[
+    ("push", "--receive-pack", 6),
+    ("push", "--exec", 3),
+    ("send-pack", "--receive-pack", 5),
+    ("send-pack", "--exec", 3),
+    ("fetch", "--upload-pack", 5),
+    ("pull", "--upload-pack", 5),
+    ("ls-remote", "--upload-pack", 3),
+    ("ls-remote", "--exec", 5),
+    ("clone", "--upload-pack", 3),
+    ("fetch-pack", "--upload-pack", 13),
+    ("fetch-pack", "--exec", 6),
+    ("archive", "--exec", 6),
+];
+
+/// Whether `args` of the git subcommand `sub` name the program run as the
+/// far side of a push or fetch ([`REMOTE_PROGRAM_OPTIONS`]): `git push
+/// --receive-pack=./x origin`, `git fetch --upload-pack ./x origin`. Every
+/// word before `--` is read as a possible option (fail closed).
+fn remote_program_option(sub: &str, args: &[Word]) -> bool {
+    args.iter().map(|(v, _)| v.as_str()).take_while(|w| *w != "--").any(|w| {
+        let name = w.split_once('=').map_or(w, |(n, _)| n);
+        name.starts_with("--")
+            && REMOTE_PROGRAM_OPTIONS.iter().any(|&(s, full, min)| s == sub && long_is(name, full, min))
+    })
+}
+
+/// Whether the config `key` (any case) is `remote.<name>.uploadpack`.
+fn upload_pack_key(key: &str) -> bool {
+    super::wildcard("remote.*.uploadpack", &key.to_ascii_lowercase())
 }
 
 /// git's own commands that push, or run a command or program that may push
@@ -223,6 +286,7 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             // remote.origin.mirror=M` (the value is only known when it runs).
             // Judged where the subcommand may push (`push_config`).
             walk.push_config |= rewriting_push_key(&key, if option == "-c" { value } else { None });
+            walk.fetch_config |= upload_pack_key(&key);
             if let Some(alias) = key.strip_prefix("alias.")
                 && option == "-c"
                 && let Some(value) = value.filter(|v| !v.starts_with('!'))
@@ -242,13 +306,18 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             // be the subcommand (fail closed), and any later word that reads
             // like push configuration may be a setting of it
             // (`git --weird -c remote.origin.mirror=true push`).
-            let later_setting = rest[i + 1..].iter().any(|(w, _)| {
-                let s = w.strip_prefix("--config-env=").or_else(|| w.strip_prefix("-c")).unwrap_or(w);
-                let (key, value) = s.split_once('=').map_or((s, None), |(k, v)| (k, Some(v)));
-                rewriting_push_key(key, value)
-            });
-            if walk.push_config || later_setting {
+            let later = |judge: fn(&str, Option<&str>) -> bool| {
+                rest[i + 1..].iter().any(|(w, _)| {
+                    let s = w.strip_prefix("--config-env=").or_else(|| w.strip_prefix("-c")).unwrap_or(w);
+                    let (key, value) = s.split_once('=').map_or((s, None), |(k, v)| (k, Some(v)));
+                    judge(key, value)
+                })
+            };
+            if walk.push_config || later(rewriting_push_key) {
                 return Some(REWRITES);
+            }
+            if walk.fetch_config || later(|key, _| upload_pack_key(key)) {
+                return Some(REMOTE_PROGRAM);
             }
             let end = rest.len().min(i + 1 + MAX_GUESSES);
             return (i + 1..end).find_map(|k| subcommand_risk(&rest[k..], &defs, Walk { guess: true, ..walk }, depth));
@@ -460,6 +529,16 @@ fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, de
     if walk.push_config && (MAY_PUSH.contains(&sub.as_str()) || !known) {
         return Some(REWRITES);
     }
+    // A push reads `receivepack`, not `uploadpack` (git 2.43).
+    let pushes = matches!(sub.as_str(), "push" | "send-pack" | "http-push");
+    if walk.fetch_config
+        && (MAY_FETCH.contains(&sub.as_str()) || (MAY_PUSH.contains(&sub.as_str()) && !pushes) || !known)
+    {
+        return Some(REMOTE_PROGRAM);
+    }
+    if remote_program_option(sub, args) {
+        return Some(REMOTE_PROGRAM);
+    }
     let (rails, fed) = (walk.rails, walk.fed);
     match sub.as_str() {
         "push" => push_risk(args, &PUSH, rails, fed),
@@ -523,6 +602,10 @@ fn unknown_risk(sub: &str, args: &[Word], fed: bool) -> Option<&'static str> {
                 || long_is(name, "--prune", 5)
                 || long_is(name, "--branches", 3)
                 || long_is(name, "--stdin", 5)
+                // The far side's program (review fix, iteration 860).
+                || long_is(name, "--receive-pack", 6)
+                || long_is(name, "--upload-pack", 5)
+                || long_is(name, "--exec", 3)
         } else if options && v.len() > 1 && v.starts_with('-') {
             // `-n5` (`log -n5`): `commit` and `am` refuse a digit other
             // than `am`'s `-3` after `-n`, so nothing runs there, and a
@@ -545,8 +628,10 @@ fn unknown_risk(sub: &str, args: &[Word], fed: bool) -> Option<&'static str> {
 /// `git push` from it deletes or force-updates every remote ref that differs
 /// (review fix, iteration 857). Also `git clone -c KEY=VALUE` (`--config`,
 /// `--co`), which saves the setting in the new repository: a
-/// [`rewriting_push_key`], or `core.hooksPath`. Every word is read as a
-/// possible option (fail closed).
+/// [`rewriting_push_key`], `core.hooksPath` or `remote.<name>.uploadpack`
+/// (a later fetch runs it); and `-u` (`--upload-pack`; the long form is read
+/// by [`remote_program_option`]). Every word is read as a possible option
+/// (fail closed).
 fn clone_risk(args: &[Word]) -> Option<&'static str> {
     let mut words = args.iter().map(|(v, _)| v.as_str());
     while let Some(w) = words.next() {
@@ -565,6 +650,11 @@ fn clone_risk(args: &[Word]) -> Option<&'static str> {
         } else if let Some(cluster) = w.strip_prefix('-') {
             // `-qc k=v`, `-ck=v`; `-o`, `-b`, `-u` and `-j` take a value.
             let Some(at) = cluster.find(['c', 'o', 'b', 'u', 'j']) else { continue };
+            // `-u ./x`, `-qu./x`: `--upload-pack`, run for the clone (review
+            // fix, iteration 860).
+            if cluster[at..].starts_with('u') {
+                return Some(REMOTE_PROGRAM);
+            }
             if !cluster[at..].starts_with('c') {
                 continue;
             }
@@ -579,6 +669,10 @@ fn clone_risk(args: &[Word]) -> Option<&'static str> {
         }
         if rewriting_push_key(key, value) {
             return Some(REWRITES);
+        }
+        // Kept by the clone: its later fetches run the program.
+        if upload_pack_key(key) {
+            return Some(REMOTE_PROGRAM);
         }
     }
     None
@@ -909,7 +1003,7 @@ fn config_risk(args: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
         return Some(UNINSPECTABLE_GIT);
     }
     let expansion: Vec<Word> = value.split_whitespace().map(|w| (w.to_string(), w.to_string())).collect();
-    let why = git_risk_at(&expansion, defs, Walk { push_config: false, ..walk }, depth + 1);
+    let why = git_risk_at(&expansion, defs, Walk { push_config: false, fetch_config: false, ..walk }, depth + 1);
     // Saved by name, replacing an earlier save (iteration 856), after its
     // expansion is judged as the line had it before this command.
     if let Some(saved) = walk.saved {
@@ -1671,6 +1765,130 @@ mod tests {
         // -n 5` or `branch -d x` without the saved alias.
         for cmd in ["git ci -n", "git ci -n -m x", "git ci -n3 x.patch", "git lg -n 5", "git br -d x", "git br -D x"] {
             assert_eq!(risk(cmd), Some(UNKNOWN_GIT), "{cmd} should ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC416: a git command that names the program run
+    // as the far side of a push or fetch (each form measured with git 2.43
+    // against a local bare repository and a program that writes a marker)
+    // asks under the rails, even under an allow-everything rule.
+    #[test]
+    fn remote_side_programs_ask() {
+        for cmd in [
+            "git push --receive-pack=./x origin main",
+            "git push --receive-pack ./x origin main",
+            "git push --rece=./x origin main",
+            "git push --exec=./x origin main",
+            "git push --e=./x origin main",
+            "git send-pack --rec=./x ../r.git main",
+            "git send-pack --exec ./x ../r.git main",
+            "git fetch --upload-pack=./x origin",
+            "git fetch --upload-pack ./x origin",
+            "git fetch --upl=./x origin",
+            "git fetch --upload-pack=./x --all",
+            "git pull --upload-pack ./x origin main",
+            "git pull --upl=./x origin main",
+            "git ls-remote --upload-pack=./x origin",
+            "git ls-remote --u ./x origin",
+            "git ls-remote --exe=./x origin",
+            "git ls-remote --exec ./x origin",
+            "git clone --upload-pack ./x ../r.git c",
+            "git clone --up=./x ../r.git c",
+            "git clone -u ./x ../r.git c",
+            "git clone -qu./x ../r.git c",
+            "git clone -c remote.origin.uploadpack=./x ../r.git c",
+            "git clone --config=remote.origin.uploadpack=./x ../r.git c",
+            "git fetch-pack --upload-pack=./x ../r.git main",
+            "git fetch-pack --exec=./x ../r.git main",
+            "git archive --remote=origin --exec=./x HEAD",
+            "git -c remote.origin.uploadpack=./x fetch origin",
+            "git -c Remote.Origin.UploadPack=./x fetch",
+            "git -c remote.origin.uploadpack=./x pull origin main",
+            "git -c remote.origin.uploadpack=./x ls-remote origin",
+            "git -c remote.origin.uploadpack=./x remote update",
+            "git -c remote.origin.uploadpack=./x remote show origin",
+            "git -c remote.origin.uploadpack=./x maintenance run --task=prefetch",
+            "git -c remote.origin.uploadpack=./x rebase -x 'git fetch' main",
+            "git -c remote.origin.uploadpack=./x submodule update --remote",
+            "git -c remote.origin.uploadpack=./x lg",
+            "git --weird -c remote.origin.uploadpack=./x fetch",
+            "git -c alias.f='fetch --upload-pack=./x' f origin",
+            "git config alias.f 'fetch --upload-pack=./x'",
+            "sh -c 'git push --receive-pack=./x origin'",
+            "env git fetch --upload-pack=./x origin",
+        ] {
+            assert_eq!(risk(cmd), Some(REMOTE_PROGRAM), "{cmd} should ask");
+        }
+        // Forms that were already rails, kept: `-c` receivepack on a push,
+        // `git config` writes, `GIT_CONFIG_KEY_n`, `--config-env`, and an
+        // alias saved before the session.
+        for cmd in [
+            "git -c remote.origin.receivepack=./x push origin main",
+            "git config remote.origin.uploadpack ./x",
+            "git config remote.origin.receivepack ./x",
+            "git config set remote.origin.uploadpack ./x",
+            "git config --add remote.origin.uploadpack ./x",
+            "git config --global remote.origin.receivepack ./x",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.uploadpack GIT_CONFIG_VALUE_0=./x git fetch origin",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.receivepack GIT_CONFIG_VALUE_0=./x git push origin main",
+            "git --config-env remote.origin.uploadpack=X fetch",
+            "git pf --receive-pack=./x origin",
+            "git fp --upload-pack=./x origin",
+        ] {
+            assert!(risk(cmd).is_some(), "{cmd} should ask");
+        }
+        let rails = GitHistoryRails::new(OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]));
+        for cmd in [
+            "git push --receive-pack=./x origin main",
+            "git fetch --upload-pack=./x origin",
+            "git clone -u ./x ../r.git c",
+            "git -c remote.origin.uploadpack=./x fetch",
+        ] {
+            assert_eq!(rails.decide(&bash(cmd)), Decision::Ask, "{cmd}");
+            assert_eq!(rails.needs_fresh_yes(&bash(cmd)).as_deref(), Some(REMOTE_PROGRAM), "{cmd}");
+        }
+        // Other profiles are unchanged: an allow rule still allows these.
+        let ordered = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in ["git push --receive-pack=./x origin main", "git fetch --upload-pack=./x origin"] {
+            assert_eq!(ordered.decide(&bash(cmd)), Decision::Allow, "{cmd}");
+            assert_eq!(ordered.needs_fresh_yes(&bash(cmd)), None, "{cmd}");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC416: plain pushes and fetches, options that
+    // only look alike, and `-c` uploadpack where git never reads it, don't.
+    #[test]
+    fn remote_side_program_false_positives_are_narrow() {
+        for cmd in [
+            "git push",
+            "git push origin feature",
+            "git push -u origin feature",
+            "git fetch",
+            "git fetch origin",
+            "git fetch -u origin",
+            "git fetch --update-head-ok origin",
+            "git fetch --all --prune",
+            "git pull origin main",
+            "git ls-remote origin",
+            "git clone ../r.git c",
+            "git clone -o up -b main ../r.git c",
+            "git rebase --exec 'make test' main",
+            "git archive HEAD",
+            "git -c remote.origin.url=x fetch",
+            "git -c remote.origin.uploadpack=./x push origin feature",
+            "git -c remote.origin.uploadpack=./x clone ../r.git c",
+            "git -c remote.origin.uploadpack=./x status",
+            "git -c remote.origin.uploadpack=./x archive --remote=origin HEAD",
+            "git -c remote.origin.receivepack=./x fetch origin",
+            "git config --get remote.origin.uploadpack",
+            "git config --unset remote.origin.uploadpack",
+            "git commit -m \"--upload-pack\"",
+            "git log --grep=--receive-pack",
+            "echo git push --receive-pack=./x",
+            "grep -rn upload-pack .",
+            "git push --rec=x origin",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
         }
     }
 

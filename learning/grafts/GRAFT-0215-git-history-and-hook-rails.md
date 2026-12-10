@@ -83,7 +83,7 @@ solo projects push to `main` routinely.
 
 ## Implementation
 
-Iterations 804–806, 838–841 and 856–859. A new approval strategy, `git_history_rails`
+Iterations 804–806, 838–841 and 856–860. A new approval strategy, `git_history_rails`
 (`crates/oxgraft-strategies/src/approval/history.rs`), behind the trial
 profile `git-rails` (`default.toml` is unchanged). It wraps `ordered_rules`
 like `inert_reads` does; its rail class is judged per simple command by the
@@ -197,6 +197,31 @@ fetch` asks (the environment form is not scoped to the subcommand: an
 exported value reaches every later git), and a hook the repository runs
 under `git -c remote.origin.mirror=true commit` that pushes is not seen.
 
+Review fix, iteration 860 (SPEC-0006 AC416), checked with git 2.43
+against a local bare repository and a program that writes a marker file:
+a command that names the program git runs as the far side of a push or
+fetch asks, since that program runs outside the hooks: `push
+--receive-pack` (from `--rece`) and `--exec` (from `--e`), `send-pack
+--receive-pack`/`--exec`, `fetch`/`pull --upload-pack` (from `--upl`),
+`ls-remote --upload-pack` (from `--u`) and `--exec` (from `--exe`),
+`clone --upload-pack` and `-u` (also `-qu./x`), `fetch-pack
+--upload-pack=`/`--exec=`, `archive --exec`, and on an unknown
+subcommand `--receive-pack`, `--upload-pack` or `--exec`. `git -c
+remote.<name>.uploadpack=…` asks where the subcommand may fetch with it
+(`fetch`, `pull`, `ls-remote`, `remote`, `maintenance`, the commands that
+run line-given commands, aliases, unknown commands); before, it was only
+an ordinary ask that an "always" or `full-auto` could skip. `git clone -c
+remote.origin.uploadpack=…` asks (the clone keeps the key; its later
+fetches run it). Already rails and kept: `-c remote.<name>.receivepack` on
+a push, `git config` writes, `GIT_CONFIG_KEY_n` and `--config-env` of both
+keys. Not rails (measured: git doesn't run the program, or the option
+means something else): plain `git push`/`git fetch`, `git fetch -u`
+(`--update-head-ok`), `git ls-remote -u` (refused), `git rebase --exec`,
+`git -c remote.<name>.uploadpack=…` on `push`, `clone`, `archive` or
+`status`, `git -c remote.<name>.receivepack=… fetch`. False positive
+kept: an alias of `rebase` used with `--exec` (`git rb --exec make`)
+asks, as an alias of `push --exec` can't be told from it.
+
 Known gaps: a saved alias whose name and arguments look harmless (`git
 pa` where `pa` is `push --all`) is only caught when saved on the line; a
 refspec only known when it runs outside `xargs` (`git push origin "$R"`
@@ -207,7 +232,7 @@ The `--yes` and terminal approvers (CLI) judge these rails too when the
 profile's approval strategy is `git_history_rails`, so `--yes` declines them
 and the prompt does not offer "always".
 
-Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC415:
+Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC416:
 one list per rail kind, the "not rails" list, the protected-push knob in
 both states, policy decisions against allow and deny rules), the CLI's
 `unattended_approvals_refuse_git_history_rails`, `git_rails_follow_the_profile`,

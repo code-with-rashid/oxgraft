@@ -2649,3 +2649,25 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   narrow it further. On an unknown subcommand `-n<digits>` with a digit
   other than `3` (`git lg -n5`) is not a rail (commit, am and push refuse
   it); `-n`, `-n3` (am's `-3`), `-n 5`, `-d` and `-D` still are.
+- **AC416** (GRAFT-0215, review fix, iteration 860; amends AC398) Under
+  `git_history_rails`, a git command that names the program git runs as
+  the far side of a push or fetch for a local or ssh remote is a risk
+  rail: that program runs outside the repository's hooks. Measured with
+  git 2.43 against a local bare repository: `push --receive-pack`
+  (from `--rece`) and `--exec` (from `--e`), `send-pack --receive-pack`
+  (from `--rec`) and `--exec`, `fetch` and `pull --upload-pack` (from
+  `--upl`), `ls-remote --upload-pack` (from `--u`) and `--exec` (from
+  `--exe`), `clone --upload-pack` (from `--u`) and `-u` (also in a
+  cluster, `-qu./x`), `fetch-pack --upload-pack=`/`--exec=`, `archive
+  --exec`; `git -c remote.<name>.uploadpack=…` where the subcommand may
+  fetch with it (`fetch`, `pull`, `ls-remote`, `remote`, `maintenance`,
+  the AC415 commands that run what the line gives them, an alias, a
+  command this policy can't read, after an unknown global option); `git
+  clone -c` of it (the clone keeps it); and on an unknown subcommand
+  `--receive-pack`, `--upload-pack` or `--exec`. The `-c
+  remote.<name>.receivepack` (AC406), `git config`, `GIT_CONFIG_KEY_n` and
+  `--config-env` forms of both keys stay rails. Not rails: `git push`,
+  `git fetch`, `git fetch -u` (`--update-head-ok`), `git pull`, `git
+  ls-remote origin`, `git clone URL`, `git rebase --exec`, `git -c
+  remote.<name>.uploadpack=…` on `push`, `clone`, `archive` or `status`
+  (git doesn't read it there), `git -c remote.<name>.receivepack=… fetch`.
