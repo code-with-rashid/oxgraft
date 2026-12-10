@@ -79,6 +79,14 @@ on every `ToolResult` (core cannot call `oxgraft-tools`' `spill`; either a
 plain head-and-tail cut in core or a seam hook, decide in the spec). Spec:
 SPEC-0002 (tools) acceptance criterion to add.
 
+Related fix (iterations 912-913, SPEC-0002 AC137; this graft's status is
+unchanged): part (1) is done as a review fix of the bug verified in 909.
+MCP JSON-RPC error text (`error.message` and `error.data`) and HTTP error
+bodies on a tool call are fenced, bounded and saved in full like `isError`
+results, on both transports (`mcp::RequestError` keeps the server's text
+apart from Oxgraft's framing). Part (2), the cap in the agent loop for
+every tool result, is not started and still needs a maintainer decision.
+
 ## Evaluation
 
 | Profile | Tasks | Pass rate | Tokens | Wall time | Notes |

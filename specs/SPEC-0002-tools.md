@@ -557,3 +557,17 @@ tools beat many overlapping ones) that is safe by default.
   `mcp::stop_servers` also waits for a client dropped while it runs (a stop
   being set up is counted before the server is taken out of its client),
   looping until no stop is left or being set up.
+- **AC137** (review fix, iterations 912-913; related to GRAFT-0219; extends
+  AC60) Error text an MCP server supplies when a tool call fails, over
+  either transport (a JSON-RPC `error.message`, followed by `error.data`
+  when present, or the body of an HTTP error status), reaches the model the
+  way an `isError` result does: fenced as `<untrusted source="MCP tool …">`,
+  bounded by `max_output_chars`, and, when longer, saved in full (fenced)
+  under `.oxgraft/outputs/` with the usual note. Oxgraft's own framing
+  (``MCP server `x`: tools/call: the server returned an error:``, or
+  `… HTTP 500: …`) stays outside the fence; an error with no message or
+  data says so without a fence; errors Oxgraft writes itself (timeouts,
+  a stopped server, a malformed reply) are unchanged and unfenced; the
+  result carries no `error_kind`, as before. Where the same error becomes
+  a plain message (connection warnings, `Client::request`), the server's
+  text is cut at 300 characters.
