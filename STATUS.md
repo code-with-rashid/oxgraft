@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–803 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -223,7 +223,12 @@ CLI (closed, reference) are now watched (34 harnesses); DeepSeek-Reasonix
 (unmaintained), grok-cli (inactive), OpenCLI and AionUi (not harnesses) ignored.
 GRAFT-0215 proposed: always ask before force-pushes, remote branch deletes and
 `--no-verify` (today a `git push*` allow rule lets `git push --force origin
-main` through); trial implementation in flight. Questions: should a plain push
+main` through); now a trial strategy `git_history_rails`, profile `git-rails`
+(804–806; `--yes` refuses these, `--yes-risky` approves). A plain push to
+main asks only with `git_rails_protected_push = true`. More questions: keep
+failing closed on an unnamed `--force-with-lease`? keep the `SKIP`/`HUSKY`/
+`LEFTHOOK` variable list? should `approvals suggest` honour these rails? Next:
+evaluate on eval transcripts (bar: fires on no listed routine command). Questions: should a plain push
 to `main` ask too? measure how much tool output is progress noise before a
 shell-output condensing graft (Copilot CLI)? propose Vibe's approval-prompt
 timeout? watch a Reasonix fork if one takes over? (The watcher's `--discover`

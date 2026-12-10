@@ -205,7 +205,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (790–794) scanner readings: `${x:-'}` in double quotes, `$'…'`/`$"…"` under dash, here-doc `\`-newline delimiter, shell-set variables (`OLDPWD`, `_`, `LINENO`, `BASH_REMATCH`, …), `{fd}<` redirections, `jobs -x`, empty script word, nesting depth cap, `complete`/quoted builtins
   - [x] (803) Flaky `git::tests::submodule_config_runs_nothing` again under parallel `-p oxgraft-core` (despite the size-change fix)
 - [x] Discovery: triage esengine/DeepSeek-Reasonix, mistralai/mistral-vibe, superagent-ai/grok-cli, jackwener/OpenCLI, github/copilot-cli, iOfficeAI/AionUi (gh search 2026-12-10 00:25; watcher `--discover` got HTTP 401)
-- [ ] Implement GRAFT-0215 (git history and hook-skipping rails: force-push, remote deletes, `--no-verify`) as a trial approval strategy (iterations 804+)
+- [x] (804–806) Implement GRAFT-0215 (git history and hook-skipping rails: force-push, remote deletes, `--no-verify`) as a trial approval strategy (iterations 804+)
 - [x] Independent regression review of 774–802: report review-regress8: 6 serious, 7 correctness, 4 minor
   - [ ] (810–814) git: `xargs git` input as options, abbreviated long options and short clusters (`--upload=`, `--templ=`, `-qnu./p`), `git config K V --get`, PATH programs git runs (gpg, ssh via `remote`, editors, credential helpers), false refusals (`git config user.email`, `fetch -u`, harmless `-c` keys), AC155 wording on hooksPath/filters
   - [ ] (815–821) scanner: branch-local assignments and PATH (`if`/`&&`/`case`/pipelines/`&`), hook-set `HOME`/`XDG_*`, collector exception for runner options (`npx -p`, `uv run --directory`), panics (`mytool -é`, `xargs -I`), `.`/`..`/`X/...` as directories, "not a file" pins vs hook outputs, monorepo selector false refusals, quadratic `{`/`cd ||` blowups
@@ -591,3 +591,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 00:23: tick: no new upstream releases since 23:24; discovery found 6 unwatched candidates (watcher search 401, used gh search); discovery agent started (R126). review-regress8 still running.
 - 2026-12-10 00:36: discovery: Mistral Vibe and Copilot CLI watched, 4 ignored, GRAFT-0215 proposed; its trial implementation started (R127).
 - 2026-12-10 00:49: review-regress8 of 774–802: 6 serious (2 new from 795–799), 2 startup panics, monorepo false refusals; 3 fix agents started (810–824, R128–R130). Four maintainer questions in STATUS.md.
+- 2026-12-10 00:57: GRAFT-0215 in trial (804–806): `git_history_rails` behind profile `git-rails`; force pushes, remote deletes, hook skips ask even under allow rules and `--yes`.
