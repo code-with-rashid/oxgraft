@@ -1,0 +1,4 @@
+title = "Edits next to tabs, trailing spaces and a look-alike block"
+tags = ["edit", "whitespace"]
+timeout_secs = 300
+max_turns = 15

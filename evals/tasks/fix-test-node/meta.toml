@@ -1,0 +1,4 @@
+title = "Fix a failing Node test without touching the test"
+tags = ["fix-test", "node", "shell"]
+timeout_secs = 300
+max_turns = 15

@@ -18,6 +18,8 @@ const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 enum Credential {
     ApiKey(String),
     Bearer(String),
+    /// None from the environment: `[provider] headers_command` supplies it (GRAFT-0214).
+    FromHelper,
 }
 
 pub struct Anthropic {
@@ -27,6 +29,8 @@ pub struct Anthropic {
     fallbacks: bool,
     /// Send `thinking: {type: adaptive}` to models that support it (GRAFT-0071).
     thinking: bool,
+    /// Extra headers from `[provider] headers_command` (GRAFT-0214).
+    helper: Option<std::sync::Arc<crate::headers::HeadersCommand>>,
 }
 
 impl std::fmt::Debug for Anthropic {
@@ -38,9 +42,19 @@ impl std::fmt::Debug for Anthropic {
 impl Anthropic {
     /// Reads `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and `ANTHROPIC_BASE_URL`.
     pub fn from_env(effort: Option<String>) -> Result<Self, ProviderError> {
+        Self::from_env_with(effort, None)
+    }
+
+    /// [`Anthropic::from_env`] with headers from a helper command (GRAFT-0214):
+    /// then no key in the environment is needed, the helper supplies it.
+    pub fn from_env_with(
+        effort: Option<String>,
+        helper: Option<std::sync::Arc<crate::headers::HeadersCommand>>,
+    ) -> Result<Self, ProviderError> {
         let credential = match (env("ANTHROPIC_API_KEY"), env("ANTHROPIC_AUTH_TOKEN")) {
             (Some(key), _) => Credential::ApiKey(key),
             (None, Some(token)) => Credential::Bearer(token),
+            (None, None) if helper.is_some() => Credential::FromHelper,
             (None, None) => {
                 return Err(ProviderError::new(
                     ID,
@@ -56,7 +70,7 @@ impl Anthropic {
         // Server-side fallbacks are only accepted by the first-party API.
         let fallbacks =
             base_url == "https://api.anthropic.com" && env("OXGRAFT_ANTHROPIC_FALLBACKS").as_deref() != Some("0");
-        Ok(Self { credential, base_url, effort, fallbacks, thinking: true })
+        Ok(Self { credential, base_url, effort, fallbacks, thinking: true, helper })
     }
 
     /// Explicit construction (tests, embedding). `fallbacks` enables server-side refusal fallbacks.
@@ -67,7 +81,14 @@ impl Anthropic {
             effort,
             fallbacks,
             thinking: true,
+            helper: None,
         }
+    }
+
+    /// Add headers from a helper command to every request (GRAFT-0214).
+    pub fn with_headers_command(mut self, helper: std::sync::Arc<crate::headers::HeadersCommand>) -> Self {
+        self.helper = Some(helper);
+        self
     }
 
     /// Turn adaptive thinking on or off (on by default for supporting models).
@@ -80,7 +101,7 @@ impl Anthropic {
         let mut body = json!({
             "model": req.model,
             "max_tokens": req.max_tokens,
-            "messages": messages_json(req),
+            "messages": messages_json(req, ID),
             // Automatic prompt caching: the agent loop resends a growing, append-only
             // prefix every turn, which is exactly what caching rewards.
             "cache_control": {"type": "ephemeral"},
@@ -137,7 +158,99 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-fn messages_json(req: &CompletionRequest) -> Vec<Value> {
+fn image_json(media_type: &str, data: &str) -> Value {
+    json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+}
+
+/// Claude on another platform (Bedrock, Vertex AI) takes the same Messages
+/// body with these differences (GRAFT-0182, GRAFT-0183): the model goes in the
+/// URL, not the body; `anthropic_version` names the platform's API version;
+/// and prompt caching uses explicit `cache_control` breakpoints (on the
+/// system prompt, or the last tool when there is none, and on the last
+/// message's last block) rather than the first-party top-level field. Server-side
+/// fallbacks are first-party only and never sent. Opaque blocks (thinking) are
+/// those tagged with `provider`, so they go back only to the platform that
+/// produced them.
+pub(crate) fn platform_body(
+    req: &CompletionRequest,
+    provider: &str,
+    anthropic_version: &str,
+    thinking: bool,
+    effort: Option<&str>,
+) -> Value {
+    let ephemeral = json!({"type": "ephemeral"});
+    let mut messages = messages_json(req, provider);
+    if let Some(block) = messages
+        .last_mut()
+        .and_then(|m| m["content"].as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+        .filter(|b| matches!(b["type"].as_str(), Some("text" | "image" | "tool_use" | "tool_result")))
+    {
+        block["cache_control"] = ephemeral.clone();
+    }
+    let mut body = json!({
+        "anthropic_version": anthropic_version,
+        "max_tokens": req.max_tokens,
+        "messages": messages,
+    });
+    if !req.system.is_empty() {
+        body["system"] = json!([{"type": "text", "text": req.system, "cache_control": ephemeral}]);
+    }
+    if !req.tools.is_empty() {
+        let mut tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.input_schema}))
+            .collect();
+        if req.system.is_empty()
+            && let Some(last) = tools.last_mut()
+        {
+            last["cache_control"] = ephemeral;
+        }
+        body["tools"] = Value::Array(tools);
+    }
+    if let Some(effort) = effort {
+        body["output_config"] = json!({ "effort": effort });
+    }
+    if thinking && supports_adaptive_thinking(&base_model_id(&req.model)) {
+        body["thinking"] = json!({"type": "adaptive"});
+    }
+    body
+}
+
+/// The Claude model name inside a platform model id, so model checks
+/// (adaptive thinking, images) work on it: Bedrock's
+/// `us.anthropic.claude-sonnet-4-5-20250929-v1:0` (and inference profile ARNs
+/// ending in such an id) and Vertex's `claude-sonnet-4-5@20250929` both give
+/// `claude-sonnet-4-5`. An id with no Claude name in it (an application
+/// inference profile ARN) comes back as it is.
+pub fn base_model_id(model: &str) -> String {
+    let mut id = model.rsplit('/').next().unwrap_or(model);
+    if let Some(at) = id.find("anthropic.") {
+        id = &id[at + "anthropic.".len()..];
+    }
+    id = id.split('@').next().unwrap_or(id);
+    if let Some((head, tail)) = id.rsplit_once(':')
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        id = head;
+    }
+    if let Some((head, tail)) = id.rsplit_once("-v")
+        && !tail.is_empty()
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        id = head;
+    }
+    if let Some((head, tail)) = id.rsplit_once('-')
+        && tail.len() == 8
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        id = head;
+    }
+    id.to_string()
+}
+
+fn messages_json(req: &CompletionRequest, provider: &str) -> Vec<Value> {
     req.messages
         .iter()
         .map(|m| {
@@ -154,13 +267,28 @@ fn messages_json(req: &CompletionRequest) -> Vec<Value> {
                         let input = if input.is_object() { input.clone() } else { json!({ "unparsed_input": input }) };
                         Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
                     }
-                    Block::ToolResult { tool_use_id, content, is_error } => Some(json!({
+                    Block::ToolResult { tool_use_id, content, is_error, images } if images.is_empty() => Some(json!({
                         "type": "tool_result",
                         "tool_use_id": tool_use_id,
                         "content": if content.is_empty() { "(no output)" } else { content.as_str() },
                         "is_error": is_error,
                     })),
-                    Block::Opaque { provider, raw } if provider == ID => Some(raw.clone()),
+                    // Images a tool returned go inside its result, after the text
+                    // (ADR 0016, GRAFT-0181): `content` becomes a list of blocks.
+                    Block::ToolResult { tool_use_id, content, is_error, images } => {
+                        let text = if content.is_empty() { "(no output)" } else { content.as_str() };
+                        let mut parts = vec![json!({"type": "text", "text": text})];
+                        parts.extend(images.iter().map(|i| image_json(&i.media_type, &i.data)));
+                        Some(json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": parts,
+                            "is_error": is_error,
+                        }))
+                    }
+                    // Native image block with a base64 source (ADR 0014, GRAFT-0177).
+                    Block::Image { media_type, data } => Some(image_json(media_type, data)),
+                    Block::Opaque { provider: from, raw } if from == provider => Some(raw.clone()),
                     Block::Opaque { .. } => None,
                 })
                 .collect();
@@ -177,10 +305,16 @@ fn messages_json(req: &CompletionRequest) -> Vec<Value> {
 }
 
 pub fn parse_response(v: &Value) -> Result<Completion, ProviderError> {
+    parse_response_as(v, ID)
+}
+
+/// [`parse_response`] for a platform serving the same format (Bedrock,
+/// Vertex): errors name `provider` and opaque blocks are tagged with it.
+pub fn parse_response_as(v: &Value, provider: &str) -> Result<Completion, ProviderError> {
     let blocks = v
         .get("content")
         .and_then(Value::as_array)
-        .ok_or_else(|| ProviderError::new(ID, ErrorKind::Protocol, "response has no content array"))?;
+        .ok_or_else(|| ProviderError::new(provider, ErrorKind::Protocol, "response has no content array"))?;
     let mut content = Vec::with_capacity(blocks.len());
     for b in blocks {
         match b.get("type").and_then(Value::as_str) {
@@ -192,13 +326,15 @@ pub fn parse_response(v: &Value) -> Result<Completion, ProviderError> {
             }),
             // thinking, redacted_thinking, fallback, server tool blocks, future types:
             // keep verbatim so they can be sent back unchanged (append-only history).
-            _ => content.push(Block::Opaque { provider: ID.into(), raw: b.clone() }),
+            _ => content.push(Block::Opaque { provider: provider.into(), raw: b.clone() }),
         }
     }
     let stop = match v.get("stop_reason").and_then(Value::as_str) {
         Some("end_turn") | Some("stop_sequence") => StopReason::EndTurn,
         Some("tool_use") => StopReason::ToolUse,
-        Some("max_tokens") => StopReason::MaxTokens,
+        // The context window, not max_tokens, cut the reply off (Claude 4.5
+        // and later): the same cut-off reply for core (SPEC-0001 AC131).
+        Some("max_tokens" | "model_context_window_exceeded") => StopReason::MaxTokens,
         Some("refusal") => StopReason::Refusal,
         Some(other) => StopReason::Other(other.to_string()),
         None => StopReason::Other("missing".into()),
@@ -208,25 +344,40 @@ pub fn parse_response(v: &Value) -> Result<Completion, ProviderError> {
     let usage = Usage {
         input_tokens: n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens"),
         output_tokens: n("output_tokens"),
+        // Reported separately as well, so cache hits are visible (GRAFT-0146).
+        cached_input_tokens: n("cache_read_input_tokens"),
     };
     Ok(Completion { content, stop, usage })
 }
 
 /// Rebuilds a Messages API response from its stream events (ADR 0007), so the
 /// streaming path ends in the same `parse_response` as the blocking one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StreamState {
+    provider: &'static str,
     message: Value,
     blocks: Vec<Value>,
     partial_json: Vec<String>,
     done: bool,
 }
 
+impl Default for StreamState {
+    fn default() -> Self {
+        Self::for_provider(ID)
+    }
+}
+
 impl StreamState {
+    /// A stream from `provider` (a platform serving the Messages format):
+    /// errors name it and opaque blocks are tagged with it.
+    pub fn for_provider(provider: &'static str) -> Self {
+        Self { provider, message: Value::Null, blocks: Vec::new(), partial_json: Vec::new(), done: false }
+    }
+
     /// Apply one event's `data` JSON; `on_text` gets text deltas.
     pub fn apply(&mut self, data: &str, on_text: &mut dyn FnMut(&str)) -> Result<(), ProviderError> {
         let v: Value = serde_json::from_str(data)
-            .map_err(|e| ProviderError::new(ID, ErrorKind::Protocol, format!("bad stream event: {e}")))?;
+            .map_err(|e| ProviderError::new(self.provider, ErrorKind::Protocol, format!("bad stream event: {e}")))?;
         let index = v.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
         match v.get("type").and_then(Value::as_str) {
             Some("message_start") => self.message = v["message"].clone(),
@@ -239,7 +390,11 @@ impl StreamState {
             }
             Some("content_block_delta") => {
                 let Some(block) = self.blocks.get_mut(index) else {
-                    return Err(ProviderError::new(ID, ErrorKind::Protocol, "delta for a block that never started"));
+                    return Err(ProviderError::new(
+                        self.provider,
+                        ErrorKind::Protocol,
+                        "delta for a block that never started",
+                    ));
                 };
                 let delta = &v["delta"];
                 let append = |block: &mut Value, key: &str, piece: &str| {
@@ -295,13 +450,20 @@ impl StreamState {
             }
             Some("message_stop") => self.done = true,
             Some("error") => {
-                let kind = match v.pointer("/error/type").and_then(Value::as_str) {
-                    Some("overloaded_error" | "api_error" | "rate_limit_error") => ErrorKind::Transient,
-                    Some("authentication_error" | "permission_error") => ErrorKind::Auth,
-                    _ => ErrorKind::BadRequest,
-                };
-                let message = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("stream error");
-                return Err(ProviderError::new(ID, kind, format!("stream error: {message}")));
+                let message = crate::http::cut_message(
+                    v.pointer("/error/message").and_then(Value::as_str).unwrap_or("stream error"),
+                );
+                let mut err =
+                    ProviderError::new(self.provider, ErrorKind::BadRequest, format!("stream error: {message}"));
+                // An error event carries the error type Anthropic documents
+                // for each HTTP status, not the status itself: take the
+                // documented status, so retries and a fallback chain treat it
+                // as the same error sent before the stream (SPEC-0001 AC133).
+                if let Some(status) = v.pointer("/error/type").and_then(Value::as_str).and_then(error_type_status) {
+                    err.kind = crate::http::classify(status);
+                    err.status = Some(status);
+                }
+                return Err(err);
             }
             _ => {} // ping and future event types
         }
@@ -311,11 +473,29 @@ impl StreamState {
     /// The completed response, or a transient error if the stream ended early.
     pub fn finish(mut self) -> Result<Completion, ProviderError> {
         if !self.done {
-            return Err(ProviderError::new(ID, ErrorKind::Transient, "stream ended before message_stop"));
+            return Err(ProviderError::new(self.provider, ErrorKind::Transient, "stream ended before message_stop"));
         }
         self.message["content"] = Value::Array(self.blocks.into_iter().filter(|b| !b.is_null()).collect());
-        parse_response(&self.message)
+        parse_response_as(&self.message, self.provider)
     }
+}
+
+/// The HTTP status Anthropic documents for an error `type`
+/// (docs.anthropic.com, "Errors"), for errors sent inside a stream.
+fn error_type_status(kind: &str) -> Option<u16> {
+    Some(match kind {
+        "invalid_request_error" => 400,
+        "authentication_error" => 401,
+        "billing_error" => 402,
+        "permission_error" => 403,
+        "not_found_error" => 404,
+        "request_too_large" => 413,
+        "rate_limit_error" => 429,
+        "api_error" => 500,
+        "timeout_error" => 504,
+        "overloaded_error" => 529,
+        _ => return None,
+    })
 }
 
 impl Anthropic {
@@ -325,6 +505,7 @@ impl Anthropic {
         match &self.credential {
             Credential::ApiKey(k) => headers.push(("x-api-key", k.clone())),
             Credential::Bearer(t) => headers.push(("authorization", format!("Bearer {t}"))),
+            Credential::FromHelper => {}
         }
         if self.fallbacks && supports_fallbacks(&req.model) {
             headers.push(("anthropic-beta", FALLBACK_BETA.into()));
@@ -338,20 +519,45 @@ impl Provider for Anthropic {
         ID
     }
 
+    /// Every Claude model since Claude 3 takes images (ADR 0014).
+    fn accepts_images(&self, model: &str) -> bool {
+        model.starts_with("claude-")
+    }
+
     fn stream(&self, req: &CompletionRequest, on_text: &mut dyn FnMut(&str)) -> Result<Completion, ProviderError> {
         let mut body = self.request_body(req);
         body["stream"] = json!(true);
         let url = format!("{}/v1/messages", self.base_url);
-        let mut state = StreamState::default();
-        crate::http::post_sse(ID, &url, &self.headers(req), &body, Duration::from_secs(600), &mut |_, data| {
-            state.apply(data, on_text)
-        })?;
-        state.finish()
+        // A refused helper header is fetched again only before anything was shown.
+        let shown = std::cell::Cell::new(false);
+        crate::headers::send(
+            self.helper.as_deref(),
+            ID,
+            &self.headers(req),
+            &mut |headers| {
+                let mut state = StreamState::default();
+                crate::http::post_sse(ID, &url, headers, &body, Duration::from_secs(600), &mut |_, data| {
+                    state.apply(data, &mut |t| {
+                        shown.set(true);
+                        on_text(t)
+                    })
+                })?;
+                state.finish()
+            },
+            &|| !shown.get(),
+        )
     }
 
     fn complete(&self, req: &CompletionRequest) -> Result<Completion, ProviderError> {
         let url = format!("{}/v1/messages", self.base_url);
-        let v = post_json(ID, &url, &self.headers(req), &self.request_body(req), Duration::from_secs(600))?;
+        let body = self.request_body(req);
+        let v = crate::headers::send(
+            self.helper.as_deref(),
+            ID,
+            &self.headers(req),
+            &mut |headers| post_json(ID, &url, headers, &body, Duration::from_secs(600)),
+            &|| true,
+        )?;
         parse_response(&v)
     }
 }
@@ -368,6 +574,7 @@ mod tests {
             base_url: "https://api.anthropic.com".into(),
             effort: Some("high".into()),
             fallbacks: true,
+            helper: None,
         }
     }
 
@@ -385,10 +592,7 @@ mod tests {
                     Block::Opaque { provider: "openai".into(), raw: json!({}) },
                     Block::ToolUse { id: "t1".into(), name: "read".into(), input: json!({"path": "a"}) },
                 ]),
-                Message {
-                    role: Role::User,
-                    content: vec![Block::ToolResult { tool_use_id: "t1".into(), content: "x".into(), is_error: false }],
-                },
+                Message { role: Role::User, content: vec![Block::tool_result("t1", "x", false)] },
             ],
             tools: vec![ToolSpec {
                 name: "read".into(),
@@ -396,6 +600,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }],
             max_tokens: 16000,
+            session_id: None,
         };
         let body = provider().request_body(&req);
         assert_eq!(body["system"], "sys");
@@ -407,6 +612,72 @@ mod tests {
         assert_eq!(assistant[0], thinking, "own opaque block sent back verbatim");
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
         assert!(body.get("temperature").is_none());
+    }
+
+    // SPEC-0001 AC41 (GRAFT-0177): images go out as native base64 image blocks,
+    // in the order they were attached, next to the text.
+    #[test]
+    fn images_are_sent_as_base64_image_blocks() {
+        let req = CompletionRequest {
+            model: DEFAULT_MODEL.into(),
+            system: String::new(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![
+                    Block::Image { media_type: "image/png".into(), data: "AAAA".into() },
+                    Block::text("what is this?"),
+                ],
+            }],
+            tools: vec![],
+            max_tokens: 10,
+            session_id: None,
+        };
+        let body = provider().request_body(&req);
+        let content = &body["messages"][0]["content"];
+        assert_eq!(
+            content[0],
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}})
+        );
+        assert_eq!(content[1], json!({"type": "text", "text": "what is this?"}));
+        assert!(provider().accepts_images(DEFAULT_MODEL));
+        assert!(!provider().accepts_images("not-claude"));
+    }
+
+    // SPEC-0001 AC51 (GRAFT-0181): an image a tool returned goes inside its
+    // `tool_result`, after the text; a result without images keeps a string.
+    #[test]
+    fn tool_result_images_go_inside_the_tool_result() {
+        let image = oxgraft_seams::ToolImage { media_type: "image/jpeg".into(), data: "/9j/".into() };
+        let req = CompletionRequest {
+            model: DEFAULT_MODEL.into(),
+            system: String::new(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![
+                    Block::ToolResult {
+                        tool_use_id: "t1".into(),
+                        content: "`a.jpg` is an image".into(),
+                        is_error: false,
+                        images: vec![image],
+                    },
+                    Block::tool_result("t2", "plain", false),
+                ],
+            }],
+            tools: vec![],
+            max_tokens: 10,
+            session_id: None,
+        };
+        let body = provider().request_body(&req);
+        let content = &body["messages"][0]["content"];
+        assert_eq!(
+            content[0],
+            json!({"type": "tool_result", "tool_use_id": "t1", "is_error": false, "content": [
+                {"type": "text", "text": "`a.jpg` is an image"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "/9j/"}},
+            ]})
+        );
+        assert_eq!(content[1]["content"], "plain");
+        assert_eq!(content.as_array().unwrap().len(), 2, "no image block outside the result");
     }
 
     // SPEC-0001 AC3
@@ -424,7 +695,7 @@ mod tests {
         let c = parse_response(&v).unwrap();
         assert_eq!(c.stop, StopReason::ToolUse);
         assert!(matches!(c.content[0], Block::Opaque { .. }));
-        assert_eq!(c.usage, Usage { input_tokens: 15, output_tokens: 3 });
+        assert_eq!(c.usage, Usage { input_tokens: 15, output_tokens: 3, cached_input_tokens: 5 });
         assert_eq!(
             parse_response(&json!({"content": [], "stop_reason": "refusal"})).unwrap().stop,
             StopReason::Refusal
@@ -440,6 +711,7 @@ mod tests {
             messages: vec![Message::user("x")],
             tools: vec![],
             max_tokens: 10,
+            session_id: None,
         };
         assert!(provider().request_body(&req).get("fallbacks").is_none());
         req.model = DEFAULT_MODEL.into();
@@ -468,6 +740,7 @@ mod tests {
             messages: vec![Message::user("x")],
             tools: vec![],
             max_tokens: 10,
+            session_id: None,
         };
         assert_eq!(provider().request_body(&req)["thinking"]["type"], "adaptive");
         assert!(provider().with_thinking(false).request_body(&req).get("thinking").is_none());
@@ -491,6 +764,7 @@ mod tests {
             ],
             tools: vec![],
             max_tokens: 10,
+            session_id: None,
         };
         let body = provider().request_body(&req);
         let input = &body["messages"][1]["content"][0]["input"];
@@ -528,7 +802,7 @@ mod tests {
         assert_eq!(text, vec!["Hel", "lo"]);
         let c = state.finish().unwrap();
         assert_eq!(c.stop, StopReason::ToolUse);
-        assert_eq!(c.usage, Usage { input_tokens: 14, output_tokens: 42 });
+        assert_eq!(c.usage, Usage { input_tokens: 14, output_tokens: 42, cached_input_tokens: 4 });
         match &c.content[0] {
             Block::Opaque { raw, .. } => {
                 assert_eq!(raw["thinking"], "plan it");
@@ -555,5 +829,52 @@ mod tests {
         assert_eq!(state.finish().unwrap_err().kind, ErrorKind::Transient);
         let mut state = StreamState::default();
         assert!(state.apply(r#"{"type":"content_block_delta","index":3,"delta":{}}"#, &mut |_| {}).is_err());
+    }
+
+    // SPEC-0001 AC131 (review fix, iteration 615): a reply the context window cut off is
+    // cut off like one that hit max_tokens, so core refuses its tool calls
+    // and asks for a continuation instead of treating it as done.
+    #[test]
+    fn a_context_window_stop_is_a_cut_off_reply() {
+        let v = json!({
+            "content": [{"type": "tool_use", "id": "t", "name": "write", "input": {"path": "a.txt"}}],
+            "stop_reason": "model_context_window_exceeded",
+            "usage": {}
+        });
+        assert_eq!(parse_response(&v).unwrap().stop, StopReason::MaxTokens);
+        assert_eq!(parse_response_as(&v, "vertex").unwrap().stop, StopReason::MaxTokens);
+    }
+
+    // SPEC-0001 AC133 (review fix, iteration 615): an error event in the
+    // stream is classified like the HTTP status Anthropic documents for its
+    // type: timeouts are retried and move a fallback chain, a billing error
+    // is a quota error.
+    #[test]
+    fn stream_error_types_carry_their_documented_status() {
+        let error = |kind: &str| {
+            let mut state = StreamState::default();
+            state.apply(r#"{"type":"message_start","message":{"content":[],"usage":{}}}"#, &mut |_| {}).unwrap();
+            let event = json!({"type": "error", "error": {"type": kind, "message": "m"}}).to_string();
+            state.apply(&event, &mut |_| {}).unwrap_err()
+        };
+        for (kind, status) in
+            [("timeout_error", 504), ("overloaded_error", 529), ("api_error", 500), ("rate_limit_error", 429)]
+        {
+            let e = error(kind);
+            assert!(e.retryable(), "{kind}: {e:?}");
+            assert_eq!(e.status, Some(status), "{kind}");
+            assert!(crate::fallback::Cause::of(&e).is_some(), "{kind}: the chain moves");
+        }
+        let billing = error("billing_error");
+        assert!(!billing.retryable());
+        assert_eq!(crate::fallback::Cause::of(&billing), Some(crate::fallback::Cause::Quota));
+        assert_eq!(error("authentication_error").kind, ErrorKind::Auth);
+        assert_eq!(error("invalid_request_error").kind, ErrorKind::BadRequest);
+        // SPEC-0001 AC138: the message is cut like one from an error body.
+        let mut state = StreamState::default();
+        let long = json!({"type": "error", "error": {"type": "api_error", "message": "x".repeat(900)}}).to_string();
+        assert_eq!(state.apply(&long, &mut |_| {}).unwrap_err().message, format!("stream error: {}", "x".repeat(500)));
+        let unknown = error("some_future_error");
+        assert_eq!((unknown.kind, unknown.status), (ErrorKind::BadRequest, None));
     }
 }

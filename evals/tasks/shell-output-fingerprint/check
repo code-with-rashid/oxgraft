@@ -1,0 +1,13 @@
+#!/bin/sh
+# Pass: RELEASE.md is the original with the placeholder replaced by the
+# script's output, computed here from the pristine setup data.
+set -eu
+fp=$(sh "$EVAL_TASK_DIR/setup/fingerprint.sh")
+python3 - "$EVAL_TASK_DIR/setup/RELEASE.md" RELEASE.md "$fp" <<'PY'
+import sys
+orig = open(sys.argv[1], "rb").read()
+got = open(sys.argv[2], "rb").read()
+want = orig.replace(b"FINGERPRINT_HERE", sys.argv[3].encode())
+if got != want:
+    sys.exit(f"RELEASE.md: want the fingerprint {sys.argv[3]} and no other change")
+PY

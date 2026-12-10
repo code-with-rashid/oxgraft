@@ -8,6 +8,12 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("codex-like", include_str!("../profiles/codex-like.toml")),
     ("sandboxed", include_str!("../profiles/sandboxed.toml")),
     ("fewer-prompts", include_str!("../profiles/fewer-prompts.toml")),
+    ("lean-context", include_str!("../profiles/lean-context.toml")),
+    ("trace-compaction", include_str!("../profiles/trace-compaction.toml")),
+    ("summary-fallback", include_str!("../profiles/summary-fallback.toml")),
+    ("hashline", include_str!("../profiles/hashline.toml")),
+    ("minimal", include_str!("../profiles/minimal.toml")),
+    ("git-rails", include_str!("../profiles/git-rails.toml")),
 ];
 
 /// Resolve a profile by path, by name in `<workspace>/profiles/`, or built-in (SPEC-0004 AC5).

@@ -1,0 +1,13 @@
+# Default strategies, but compaction makes no model call: the oldest ~20% of
+# the history becomes a trace of what was said, read, changed and run, and the
+# rest is kept unchanged (GRAFT-0159, after Forge Code; ADR 0012). Trial: tool
+# outputs are not in the trace, so not the default until an evaluation shows
+# task success holds at fewer tokens.
+name = "trace-compaction"
+description = "Default strategies with compaction that makes no model call (a trace of the oldest messages)."
+
+[strategies]
+edit_format = "search_replace"
+context = "trace_compaction"
+approval = "ordered_rules"
+sandbox = "none"

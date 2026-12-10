@@ -16,10 +16,10 @@ pub mod model;
 pub mod tool;
 
 pub use model::{
-    Block, Completion, CompletionRequest, ErrorKind, Message, Provider, ProviderError, Role, StopReason, ToolSpec,
-    Usage,
+    Block, Completion, CompletionRequest, ErrorKind, Message, Provider, ProviderError, Role, StopReason, ToolImage,
+    ToolSpec, Usage,
 };
-pub use tool::{FileSnapshot, Tool, ToolContext, ToolOutput};
+pub use tool::{FileSnapshot, SandboxDenial, Tool, ToolContext, ToolErrorKind, ToolOutput};
 
 /// A capability axis on which harnesses differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -129,10 +129,41 @@ pub struct ContextItem {
     pub pinned: bool,
 }
 
+/// A compaction made without a model call (ADR 0012, GRAFT-0159).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelFreeCompaction {
+    /// Replaces `messages[..keep_from]`.
+    pub summary: String,
+    /// Index of the first message kept unchanged: `messages.len()` (keep none)
+    /// or an assistant message, so a tool call never loses its result.
+    pub keep_from: usize,
+}
+
 /// What goes into the model's context window.
 pub trait ContextStrategy: Strategy {
     /// Return the ids to include, in order, within `budget` tokens where possible.
     fn select(&self, items: &[ContextItem], budget: usize) -> Vec<String>;
+
+    /// Which tool results to send in full once a request nears the context
+    /// window (ADR 0008). `items` come newest first; pinned ones must be kept.
+    /// The rest are sent as short stubs; the stored history is never changed.
+    /// `None` (the default) means this strategy does not prune tool output.
+    fn keep_tool_outputs(&self, _items: &[ContextItem], _budget: usize) -> Option<Vec<String>> {
+        None
+    }
+
+    /// A summary of the oldest messages made without a model call (ADR 0012).
+    /// Core replaces `messages[..keep_from]` with it and keeps the rest
+    /// unchanged. `None` (the default) means this strategy offers none.
+    fn compact_without_model(&self, _messages: &[Message]) -> Option<ModelFreeCompaction> {
+        None
+    }
+
+    /// Whether core uses [`ContextStrategy::compact_without_model`] instead of
+    /// the model's summary (`true`) or only when that summary fails (`false`).
+    fn prefers_model_free_compaction(&self) -> bool {
+        false
+    }
 }
 
 // ------------------------------------------------------------------- approval
@@ -184,7 +215,12 @@ pub enum Confinement {
     /// Runs with the user's full authority.
     None,
     /// Restricted to these writable paths, with or without network.
-    Restricted { writable: Vec<String>, network: bool },
+    ///
+    /// `allowed_hosts` (ADR 0013, GRAFT-0174) only matters when `network` is
+    /// false: shell commands may then reach these hosts (exact names, or
+    /// `*.example.com` for any subdomain) through an HTTP proxy the harness
+    /// runs, and nothing else. Empty means no network at all.
+    Restricted { writable: Vec<String>, network: bool, allowed_hosts: Vec<String> },
 }
 
 /// How shell commands are confined.

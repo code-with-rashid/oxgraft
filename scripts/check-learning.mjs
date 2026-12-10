@@ -3,6 +3,7 @@
 // record has valid frontmatter, and graft origins respect license policy.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { parse } from "smol-toml";
+import { frontmatter } from "./graft-results.mjs";
 
 const errors = [];
 const watch = parse(readFileSync("learning/watch.toml", "utf8"));
@@ -62,13 +63,3 @@ if (errors.length) {
 }
 console.log(`check-learning: ${harnesses.size} harnesses, ${ids.size} grafts ok`);
 
-function frontmatter(text) {
-  const m = text.replace(/\r\n/g, "\n").match(/^---\n([\s\S]*?)\n---/);
-  if (!m) return {};
-  const out = {};
-  for (const line of m[1].split("\n")) {
-    const kv = line.match(/^([a-z_]+):\s*(.*?)\s*(#.*)?$/);
-    if (kv) out[kv[1]] = kv[2].replace(/^"(.*)"$/, "$1");
-  }
-  return out;
-}

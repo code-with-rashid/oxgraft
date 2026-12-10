@@ -1,0 +1,6 @@
+{"turns": [
+  {"text": "Reading the file.", "tool_calls": [{"name": "read", "input": {"path": "services.yaml"}}]},
+  {"tool_calls": [{"name": "edit", "input": {"path": "services.yaml",
+    "edit": "@7ee1\nreplace 14-15\n+  image: registry.local/app:1.5\n+  replicas: 5"}}]},
+  {"text": "billing now runs 5 replicas of app:1.5."}
+]}

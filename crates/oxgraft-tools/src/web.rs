@@ -8,7 +8,7 @@ use std::time::Duration;
 use oxgraft_seams::{Action, EditFormat, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
-use crate::util::{str_field, truncate};
+use crate::util::str_field;
 
 const MAX_BYTES: u64 = 3 * 1024 * 1024;
 
@@ -70,10 +70,22 @@ impl Tool for WebFetch {
             };
             match (r.status(), r.header("location")) {
                 (300..=399, Some(location)) if hops < 5 => {
-                    current = match current.join(location) {
+                    let next = match current.join(location) {
                         Ok(next) => next,
                         Err(e) => return ToolOutput::error(format!("bad redirect from {current}: {e}")),
                     };
+                    // Approval covers the origin it was asked for, so only
+                    // same-origin redirects are followed (SPEC-0006 AC340).
+                    if !same_origin(&current, &next) {
+                        if let Err(e) = check_destination(next.as_str()) {
+                            return ToolOutput::error(e);
+                        }
+                        return ToolOutput::ok(format!(
+                            "{current} redirects to {next}, a different scheme, host or port. It was not \
+                             followed: call web_fetch with that URL to fetch it (it needs its own approval)."
+                        ));
+                    }
+                    current = next;
                     hops += 1;
                 }
                 (300..=399, _) => return ToolOutput::error(format!("too many redirects fetching {url}")),
@@ -95,22 +107,46 @@ impl Tool for WebFetch {
         }
         let body = String::from_utf8_lossy(&bytes);
         let text = if content_type.contains("html") { html_to_text(&body) } else { body.into_owned() };
-        ToolOutput::ok(crate::util::untrusted(url, &truncate(text.trim(), ctx.max_output_chars)))
+        ToolOutput::ok(crate::util::untrusted_output(ctx, "web_fetch", url, text.trim()))
     }
+}
+
+/// Whether a redirect from `from` to `to` stays on the same scheme, host and
+/// port (the origin the call was approved for).
+fn same_origin(from: &url::Url, to: &url::Url) -> bool {
+    from.scheme() == to.scheme()
+        && from.host() == to.host()
+        && from.port_or_known_default() == to.port_or_known_default()
 }
 
 /// Addresses `web_fetch` never connects to (GRAFT-0073): link-local (cloud
 /// metadata lives there), unspecified, and known metadata addresses. Loopback and
-/// private networks stay allowed (local dev servers).
-fn blocked_ip(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
+/// private networks stay allowed (local dev servers). An IPv4 address embedded
+/// in IPv6 (mapped, compatible, NAT64, 6to4, Teredo) is judged as that IPv4
+/// address (SPEC-0006 AC342).
+pub(crate) fn blocked_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let blocked_v4 = |v4: Ipv4Addr| v4.is_link_local() || v4.is_unspecified() || v4.octets() == [100, 100, 100, 200];
     match ip {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.octets() == [100, 100, 100, 200],
+        IpAddr::V4(v4) => blocked_v4(v4),
         IpAddr::V6(v6) => {
-            (v6.segments()[0] & 0xffc0) == 0xfe80
+            let s = v6.segments();
+            let o = v6.octets();
+            // Teredo (2001:0::/32): server IPv4 in bits 32..64, client IPv4
+            // (inverted) in the last 32 bits.
+            let teredo = s[0] == 0x2001 && s[1] == 0 && {
+                let server = Ipv4Addr::new(o[4], o[5], o[6], o[7]);
+                let client = Ipv4Addr::new(!o[12], !o[13], !o[14], !o[15]);
+                blocked_v4(server) || blocked_v4(client)
+            };
+            (s[0] & 0xffc0) == 0xfe80
                 || v6.is_unspecified()
-                || v6.segments() == [0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254]
-                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+                || s == [0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254]
+                // Local-use NAT64 (RFC 8215): where the IPv4 sits depends on
+                // the prefix length, so the prefix is refused as a whole.
+                || s[..3] == [0x64, 0xff9b, 1]
+                || teredo
+                || crate::sandbox_net::embedded_v4(v6).is_some_and(blocked_v4)
         }
     }
 }
@@ -400,6 +436,101 @@ mod tests {
         let f = Fixture::new("redirect");
         let out = f.run(&WebFetch, json!({"url": format!("http://{addr}/")}));
         assert!(out.is_error && out.content.contains("refusing"), "{}", out.content);
+    }
+
+    /// Serves `count` requests: `/` redirects to `location(port)`, any other
+    /// path answers with a body naming the path.
+    fn redirecting_server(count: usize, location: fn(u16) -> String) -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..count {
+                let Ok((mut s, _)) = listener.accept() else { return };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = r.read_line(&mut first);
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let _ = if path == "/" {
+                    write!(
+                        s,
+                        "HTTP/1.1 302 Found\r\nlocation: {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        location(addr.port())
+                    )
+                } else {
+                    let body = format!("INTERNAL {path}");
+                    write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+            }
+        });
+        addr
+    }
+
+    // SPEC-0006 AC340, AC341
+    #[test]
+    fn cross_host_redirects_are_reported_not_followed() {
+        let addr = redirecting_server(2, |port| format!("http://localhost:{port}/admin"));
+        let f = Fixture::new("redirect-cross-host");
+        let out = f.run(&WebFetch, json!({"url": format!("http://{addr}/")}));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(!out.content.contains("INTERNAL"), "internal response leaked: {}", out.content);
+        let target = format!("http://localhost:{}/admin", addr.port());
+        assert!(out.content.contains(&format!("redirects to {target}")), "{}", out.content);
+        assert!(out.content.contains("call web_fetch"), "{}", out.content);
+        // A different port or scheme is a different origin too.
+        let a = url::Url::parse("http://127.0.0.1:80/").unwrap();
+        for other in ["http://127.0.0.1:81/", "https://127.0.0.1/", "http://localhost/"] {
+            assert!(!same_origin(&a, &url::Url::parse(other).unwrap()), "{other}");
+        }
+        assert!(same_origin(&a, &url::Url::parse("http://127.0.0.1/x?y").unwrap()));
+    }
+
+    // SPEC-0006 AC340
+    #[test]
+    fn same_origin_redirects_are_followed() {
+        let addr = redirecting_server(2, |_| "/docs".into());
+        let f = Fixture::new("redirect-same-host");
+        let out = f.run(&WebFetch, json!({"url": format!("http://{addr}/")}));
+        assert!(!out.is_error && out.content.contains("INTERNAL /docs"), "{}", out.content);
+    }
+
+    // SPEC-0006 AC342, AC343
+    #[test]
+    fn ipv4_embedded_in_ipv6_is_judged_as_ipv4() {
+        use std::net::{IpAddr, Ipv6Addr};
+        let v6 = |s: &str| IpAddr::V6(s.parse::<Ipv6Addr>().unwrap());
+        // 169.254.169.254 = a9fe:a9fe; Teredo client is stored inverted (5601:5601).
+        for blocked in [
+            "::ffff:169.254.169.254",
+            "::169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "2001:0:a9fe:a9fe::1",
+            "2001:0:4136:e378:8000:63bf:5601:5601",
+        ] {
+            assert!(blocked_ip(v6(blocked)), "{blocked}");
+            assert!(check_destination(&format!("http://[{blocked}]/")).is_err(), "{blocked}");
+        }
+        // Loopback is allowed for web_fetch, embedded or not (consistent with 127.0.0.1).
+        for allowed in [
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "2002:7f00:1::1",
+            "2001:0:4136:e378:8000:63bf:80ff:fffe",
+            "::1",
+            "2001:db8::1",
+        ] {
+            assert!(!blocked_ip(v6(allowed)), "{allowed}");
+        }
     }
 
     #[test]

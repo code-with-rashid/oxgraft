@@ -1,0 +1,4 @@
+title = "Edit one CRLF line in a file that mixes CRLF and LF"
+tags = ["edit", "line-endings", "whitespace"]
+timeout_secs = 300
+max_turns = 15

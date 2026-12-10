@@ -10,7 +10,10 @@
 # last_reviewed: the upstream release tag (or commit) whose changes are fully
 # reflected in learning/harnesses/<id>.md. Empty = never reviewed.
 # scripts/watch-harnesses.mjs compares this with upstream and reports drift.
+# tag_pattern: optional regex for repos that tag several products; the newest
+# matching tag (by version order) counts as the latest release.
 # Licenses verified via the GitHub API on 2026-11-24; re-check on each review.
+# Catch-up review of 13 harnesses on 2026-12-08 (autopilot, see learning/autopilot.md).
 
 [[harness]]
 id = "codex"
@@ -19,7 +22,8 @@ repo = "openai/codex"
 license = "Apache-2.0"
 language = "Rust"
 policy = "adapt"
-last_reviewed = "rust-v0.172.0"
+last_reviewed = "rust-v0.175.0"
+tag_pattern = "^rust-v\\d+\\.\\d+\\.\\d+$"
 focus = ["sandbox", "approval", "edit_format"]
 
 [[harness]]
@@ -29,7 +33,7 @@ repo = "aaif-goose/goose"
 license = "Apache-2.0"
 language = "Rust"
 policy = "adapt"
-last_reviewed = "v1.61.0"
+last_reviewed = "v1.62.0"
 focus = ["mcp", "recipes", "extensions"]
 
 [[harness]]
@@ -39,7 +43,8 @@ repo = "anomalyco/opencode"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v1.19.6"
+last_reviewed = "v2.5.1"
+tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["approval", "sessions", "server_api"]
 
 [[harness]]
@@ -49,7 +54,7 @@ repo = "anthropics/claude-code"
 license = "proprietary"
 language = "TypeScript"
 policy = "reference"
-last_reviewed = "v2.1.332"
+last_reviewed = "v2.1.341"
 focus = ["context", "skills", "hooks", "subagents"]
 notes = "The public repo holds issues, plugins and the changelog, not the source."
 
@@ -60,7 +65,7 @@ repo = "google-gemini/gemini-cli"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.71.1"
+last_reviewed = "v0.73.0"
 focus = ["context", "tools"]
 
 [[harness]]
@@ -70,7 +75,7 @@ repo = "earendil-works/pi"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v1.6.0"
+last_reviewed = "v1.9.0"
 focus = ["minimal_tools", "sessions", "compaction"]
 
 [[harness]]
@@ -80,7 +85,8 @@ repo = "deepseek-ai/deepseek-harness"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "dsh-v0.2.3-alpha.2"
+last_reviewed = "dsh-v0.2.3-alpha.4"
+tag_pattern = "^dsh-v\\d+\\.\\d+\\.\\d+(-(alpha|beta|rc)\\.\\d+)?$"
 focus = ["plugins", "event_log", "profiles"]
 
 [[harness]]
@@ -90,7 +96,7 @@ repo = "Aider-AI/aider"
 license = "Apache-2.0"
 language = "Python"
 policy = "adapt"
-last_reviewed = "v0.86.0"
+last_reviewed = "v0.86.2"
 focus = ["edit_format", "context", "git"]
 
 [[harness]]
@@ -100,7 +106,7 @@ repo = "cline/cline"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v4.1.27"
+last_reviewed = "v4.1.28"
 focus = ["checkpoints", "approval", "headless"]
 
 [[harness]]
@@ -110,7 +116,7 @@ repo = "Kilo-Org/kilocode"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v7.8.32"
+last_reviewed = "v7.8.44"
 focus = ["modes", "orchestration"]
 
 [[harness]]
@@ -121,7 +127,7 @@ license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
 status = "archived"
-last_reviewed = ""
+last_reviewed = "v3.54.0"
 focus = ["modes"]
 notes = "Archived upstream (checked 2026-11-24). Keep for history; do not expect releases."
 
@@ -133,7 +139,8 @@ repo = "continuedev/continue"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v2.0.0-vscode"
+last_reviewed = "v2.1.0-vscode"
+tag_pattern = "^v\\d+\\.\\d+\\.\\d+-vscode$"
 focus = ["ide", "checks"]
 
 [[harness]]
@@ -143,7 +150,8 @@ repo = "QwenLM/qwen-code"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.28.4"
+last_reviewed = "v0.29.8"
+tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["context", "tools"]
 
 [[harness]]
@@ -153,7 +161,7 @@ repo = "OpenHands/OpenHands"
 license = "MIT"
 language = "Python"
 policy = "adapt"
-last_reviewed = "v1.45.0"
+last_reviewed = "v1.51.0"
 focus = ["sandbox", "remote_workspace", "events"]
 notes = "Agent core lives in OpenHands/software-agent-sdk (MIT, Python)."
 
@@ -185,6 +193,302 @@ license = "FSL-1.1-MIT"
 spdx = "NOASSERTION"   # what the GitHub API reports for this license
 language = "Go"
 policy = "clean-room"
-last_reviewed = "v0.102.0"
+last_reviewed = "v0.105.0"
 focus = ["tui", "lsp"]
 notes = "FSL-1.1-MIT: source-available; Competing Use excluded, so clean-room only. Each version becomes MIT two years after release."
+
+# Discovery (`pnpm watch -- --discover`, run weekly by the harness-watch
+# workflow): GitHub searches for harnesses we don't watch yet. Triage each
+# candidate: add it above with a first review, or add it to `ignore` with a
+# reason so it stops being reported.
+[[harness]]
+id = "hermes-agent"
+name = "Hermes Agent"
+repo = "NousResearch/hermes-agent"
+license = "MIT"
+language = "Python"
+policy = "adapt"
+last_reviewed = "v2026.9.24"
+tag_pattern = '^v\d{4}\.\d+\.\d+$'
+focus = ["compaction_recall", "tool_deferral", "memory", "evals"]
+
+[[harness]]
+id = "deepagents"
+name = "Deep Agents"
+repo = "langchain-ai/deepagents"
+license = "MIT"
+language = "Python"
+policy = "adapt"
+last_reviewed = "deepagents-code==0.2.19"
+tag_pattern = '^deepagents-code==\d+\.\d+\.\d+$'
+focus = ["rubric_grader", "tool_result_offload", "compaction"]
+
+[[harness]]
+id = "oh-my-pi"
+name = "oh-my-pi"
+repo = "can1357/oh-my-pi"
+license = "MIT"
+language = "TypeScript"
+policy = "adapt"
+last_reviewed = "v19.4.10"
+focus = ["hashline_edits", "lsp", "subagent_isolation"]
+
+[[harness]]
+id = "vtcode"
+name = "VT Code"
+repo = "vinhnx/vtcode"
+license = "MIT OR Apache-2.0"
+spdx = "Apache-2.0"   # what the GitHub API reports for this dual license
+language = "Rust"
+policy = "adapt"
+last_reviewed = "0.189.0"
+tag_pattern = '^\d+\.\d+\.\d+$'
+focus = ["tool_surface", "context_pruning", "verification", "sandbox"]
+
+[[harness]]
+id = "forgecode"
+name = "Forge Code"
+repo = "tailcallhq/forgecode"
+license = "Apache-2.0"
+language = "Rust"
+policy = "adapt"
+last_reviewed = "v2.14.0"
+focus = ["compaction", "loop_detection", "multi_patch"]
+
+[[harness]]
+id = "letta-code"
+name = "Letta Code"
+repo = "letta-ai/letta-code"
+license = "Apache-2.0"
+language = "TypeScript"
+policy = "adapt"
+last_reviewed = "v0.34.98"
+focus = ["memory", "secrets", "compaction"]
+
+[[harness]]
+id = "kimi-code"
+name = "Kimi Code"
+repo = "MoonshotAI/kimi-code"
+license = "MIT"
+language = "TypeScript"
+policy = "adapt"
+last_reviewed = "@moonshot-ai/kimi-code@2.9.1"
+tag_pattern = '^@moonshot-ai/kimi-code@\d+\.\d+\.\d+$'
+focus = ["permission_policy", "modes", "workspace_trust"]
+
+[[harness]]
+id = "warp"
+name = "Warp"
+repo = "warpdotdev/warp"
+license = "AGPL-3.0-only"
+spdx = "AGPL-3.0"
+language = "Rust"
+policy = "clean-room"
+last_reviewed = "master@81190eb"
+status = "manual"  # releases untagged since 2026-06; reviewed at a master commit
+focus = ["approval_ux", "hosting_other_agents"]
+
+[[harness]]
+id = "codewhale"
+name = "Codewhale"
+repo = "codewhale-hq/Codewhale"
+license = "MIT"
+language = "Rust"
+policy = "adapt"
+last_reviewed = "v0.10.5"
+tag_pattern = '^v\d+\.\d+\.\d+$'
+focus = ["permission_dial", "prompt_cache_stability", "rate_limits", "receipts"]
+
+[[harness]]
+id = "jcode"
+name = "jcode"
+repo = "1jehuang/jcode"
+license = "MIT"
+language = "Rust"
+policy = "adapt"
+last_reviewed = "v1.5.0"
+tag_pattern = '^v\d+\.\d+\.\d+$'  # skips selfdev-linux-*, mobile-*, v1.0.0-preview.* tags
+focus = ["prompt_cache_monitor", "search_tool", "command_risk", "swarm"]
+
+[[harness]]
+id = "deepcode"
+name = "DeepCode"
+repo = "HKUDS/DeepCode"
+license = "MIT"
+language = "Python"
+policy = "adapt"
+last_reviewed = "v2.4.0"
+tag_pattern = '^v\d+\.\d+\.\d+$'
+focus = ["goal_verification", "loop_guard", "budget_wrap_up"]
+
+[[harness]]
+id = "freehand"
+name = "Freehand"
+repo = "microsoft/FreeHand"
+license = "MIT"
+language = "Python"
+policy = "adapt"
+last_reviewed = "v0.1.5"
+tag_pattern = '^v\d+\.\d+\.\d+$'
+focus = ["model_managed_context", "turn_meter", "minimal_scaffolding"]
+
+[[harness]]
+id = "janus"
+name = "Janus"
+repo = "janus-sh/Janus"
+license = "MIT"
+language = "JavaScript"
+policy = "adapt"
+last_reviewed = "v0.3.2"
+tag_pattern = '^v\d+\.\d+\.\d+$'
+focus = ["model_fallback", "rate_limit_rests"]  # a distribution of pi (watched); review the router only
+
+[[harness]]
+id = "command-code"
+name = "Command Code"
+repo = "CommandCodeAI/command-code"
+license = "UNLICENSED"  # npm package license; the GitHub repo has no LICENSE and holds only a readme and a mods registry
+language = "TypeScript"
+policy = "reference"
+last_reviewed = "npm@1.96.1"
+status = "manual"  # no GitHub tags or releases; versions ship on npm (`npm view command-code version`)
+focus = ["tool_input_repair", "permission_ladder", "session_scratchpad", "taste"]
+notes = "Closed source. Docs: commandcode.ai/docs, also bundled as markdown in the npm package (dist/bundled/command-code-knowledge/reference/); read those and CHANGELOG.md only, never dist/*.mjs."
+
+[[harness]]
+id = "fuxi"
+name = "FuXi"
+repo = "fuxicodex/Fuxi"
+license = "proprietary"
+language = "Go"
+policy = "reference"
+last_reviewed = "v0.1.8"
+tag_pattern = '^v?\d+\.\d+\.\d+$'  # releases tagged 0.1.1 … v0.1.8; skips the floating `v1` action tag
+focus = ["model_routing", "multi_window", "command_classifier"]
+notes = "Closed source; the repo holds docs, installers, CHANGELOG and the issue tracker. Tool names, hook events and remote control closely mirror Claude Code (watched)."
+
+[[harness]]
+id = "mistral-vibe"
+name = "Mistral Vibe"
+repo = "mistralai/mistral-vibe"
+license = "Apache-2.0"
+language = "Python"  # Python CLI and app server; a Rust CLI and harness core in the same repo
+policy = "adapt"
+last_reviewed = "v3.2.2"
+tag_pattern = '^v\d+\.\d+\.\d+$'
+focus = ["smart_approve", "git_rails", "headless_outcomes", "worktrees"]
+notes = "Pull requests are not accepted upstream; read the CHANGELOG (very detailed) and docs/ first, code only where needed."
+
+[[harness]]
+id = "copilot-cli"
+name = "GitHub Copilot CLI"
+repo = "github/copilot-cli"
+license = "proprietary"  # LICENSE.md: "GitHub Copilot CLI License", run and redistribute unmodified copies only
+language = "TypeScript"
+policy = "reference"
+last_reviewed = "v1.0.124"
+tag_pattern = '^v\d+\.\d+\.\d+$'  # skips prerelease tags such as v1.0.125-0
+focus = ["assisted_permissions", "os_sandbox", "shell_output_condensing", "autopilot"]
+notes = "Closed source; the repo holds README, changelog.md, install script, a container image and the issue tracker. A release tag can point at the commit before its changelog entry: read changelog.md on the default branch. Docs: docs.github.com/copilot (Copilot CLI)."
+
+[discover]
+active_days = 60
+queries = [
+  "topic:coding-agent stars:>2000",
+  "topic:ai-coding-agent stars:>2000",
+  "topic:coding-assistant stars:>5000",
+  "topic:swe-agent stars:>1000",
+  "\"coding agent\" in:description stars:>5000",
+]
+ignore = [
+  "hesreallyhim/awesome-claude-code",  # curated list, not a harness
+  "bojieli/ai-agent-book",             # book
+  "nocobase/nocobase",                 # low-code platform
+  "YaoApp/yao",                        # app engine
+  # Triaged 2026-12-08 (autopilot discovery pass):
+  "garrytan/gstack",                   # skills/workflow pack for other agents, not a harness
+  "VoltAgent/awesome-design-md",       # curated list
+  "Leonxlnx/taste-skill",              # skill pack
+  "JuliusBrussee/caveman",             # skill + output-shortening proxy
+  "pbakaus/impeccable",                # design skill pack
+  "addyosmani/agent-skills",           # skill pack
+  "ayghri/i-have-adhd",                # skill
+  "ChromeDevTools/chrome-devtools-mcp",# MCP server
+  "JCodesMore/ai-website-cloner-template", # template
+  "multica-ai/multica",                # workspace for running other agents
+  "herdrdev/herdr",                    # runtime/manager for other agents
+  "headroomlabs-ai/headroom",          # tool-output compression proxy; idea noted, not a harness
+  "openinterpreter/openinterpreter",   # general computer-use agent; stale releases
+  "ultraworkers/claw-code",            # Claude Code rewrite: provenance risk
+  "Kuberwastaken/claurst",             # Claude Code reimplementation: provenance risk
+  "paoloanzn/free-code",               # Claude Code fork: provenance risk
+  "XiaomiMiMo/MiMo-Code",              # opencode fork
+  "MoonshotAI/kimi-cli",               # archived; replaced by MoonshotAI/kimi-code
+  "plandex-ai/plandex",                # inactive since 2025-10
+  "coder/mux",                         # multi-agent manager, not a harness
+  "just-every/code",                   # codex fork
+  "ccch1mneyyy/dsh-Go",                # AGPL port of deepseek-harness (watched)
+  "mksglu/context-mode",               # plugin that keeps tool output out of context; idea noted (GRAFT-0111)
+  "vercel/turborepo",                  # build system
+  "alirezarezvani/claude-skills",      # skill pack
+  "rohitg00/agentmemory",              # memory add-on for other agents
+  "google-labs-code/design.md",        # format spec
+  "GoogleChrome/modern-web-guidance",  # guidance pack
+  "gastownhall/beads",                 # memory/issue tracker add-on
+  "manaflow-ai/cmux",                  # terminal for running agents
+  "BloopAI/vibe-kanban",               # agent manager
+  "OthmanAdi/planning-with-files",     # planning skill
+  "getpaseo/paseo",                    # agent orchestration UI
+  "coleam00/Archon",                   # workflow builder around other agents
+  # Triaged 2026-12-09 (discovery pass; jcode and DeepCode added above):
+  "labring/sealos",                    # cloud deployment platform with a deploy agent, not a coding harness
+  "emcie-co/parlant",                  # framework for customer-facing chat agents
+  "google-labs-code/stitch-skills",    # skill pack
+  "ParadevAI/Paradev",                 # workspace/orchestrator that runs other CLI agents in worktrees
+  "The-PR-Agent/pr-agent",             # PR review bot, not a coding harness
+  "chenhg5/cc-connect",                # chat-app bridge to other agents
+  "GLips/Figma-Context-MCP",           # MCP server
+  "NanmiCoder/cc-haha",                # desktop workbench around Claude Code and other CLIs; source-available license
+  "kajisho5/ffmpeg-skill",             # skill/MCP tool for video editing
+  "miqdadbadjuber/anti-slop",          # rulebook/skill pack for other agents
+  "ccch1mneyyy/dsh-TUI",               # TUI front end for deepseek-harness (watched)
+  "vastsa/PI-Desktop",                 # desktop workspace built on pi (watched)
+  "microsoft/TokenEconomizer",         # cost-control plugin for other agents; ideas noted, not a harness
+  # Triaged 2026-12-09 (second discovery pass; Freehand and Janus added above):
+  "algorithmicsuperintelligence/openevolve", # evolutionary program-search framework (AlphaEvolve-style), not a coding harness
+  "gepa-ai/gepa",                      # prompt/text optimisation framework; could tune prompts, not a harness
+  "FlorianBruniaux/claude-code-ultimate-guide", # guide and templates for Claude Code
+  "google/agents-cli",                 # skills/CLI that teach other coding agents to build Google Cloud agents
+  "Q00/ouroboros",                     # spec-first interview/check workflow that drives other coding agents
+  "KunAgent/Kun",                      # desktop AI workspace (code, docs, chat) orchestrating external agents
+  "rllm-org/rllm",                     # RL training framework that wraps other harnesses
+  "WhiteTowerAI/ohmygame",             # game-building desktop app with an agent, not a general coding harness
+  "PurpleDoubleD/locally-uncensored",  # AGPL local AI studio (chat, images, video) with a coding mode
+  "cloudflare/vibesdk",                # hosted app-builder platform on Cloudflare, not a local harness
+  "nexu-io/html-video",                # HTML-to-video templates driven by other agents
+  "INK-Q/agy-fast",                    # MCP/latency plugin for Google Antigravity
+  "HarnessRouter/harnessrouter",       # API layer that runs other harnesses as backends
+  # Triaged 2026-12-09 (third discovery pass; Command Code and FuXi added above):
+  "JetBrains/go-modern-guidelines",    # Go guidelines for other agents
+  "tutti-os/tutti",                    # multi-user collaboration space that connects existing agents
+  "DSH-APP/DSHA",                      # Android runtime for deepseek-harness (watched)
+  "zeronsh/zeron",                     # control plane for Claude Code, Codex and other agents
+  "BytePioneer-AI/codex-host",         # GUI for delegating across other harnesses
+  "Windy3f3f3f3f/how-claude-code-works", # tutorial on Claude Code internals
+  "SeemSeam/claude_codex_bridge",      # multi-agent workspace that runs other CLIs
+  "Gentleman-Programming/gentle-shell", # pi package/workspace (pi watched)
+  "aoci-spec/aoci-code",               # codebase/schema map that other agents read; idea close to `map` (GRAFT-0053)
+  "openlit/openlit",                   # LLM/agent observability platform
+  "Pinvou/pinvou-agent",               # desktop work/design agent; coding is delegated to Codex/Claude Code over ACP
+  "cocoindex-io/cocoindex-code",       # code search engine CLI/MCP for other agents
+  "Windy3f3f3f3f/claude-code-from-scratch", # tutorial reimplementation of Claude Code
+  "teaql/teaql-agent-kit",             # app-modelling kit and context tools for other coding agents
+  "amElnagdy/delegate-skills",         # skills that delegate a task to another agent CLI
+  "CoderLuii/HolyClaude",              # container workstation bundling Claude Code and other CLIs
+  "NeuralNomadsAI/CodeNomad",          # desktop/web/mobile client for opencode (watched)
+  # Triaged 2026-12-10 (fourth discovery pass; Mistral Vibe and Copilot CLI added above):
+  "esengine/DeepSeek-Reasonix",        # MIT harness, unmaintained since 2026-11-12 (final v2.61.0); revisit an active fork
+  "superagent-ai/grok-cli",            # MIT harness for the Grok API; inactive since 2026-05-15 (grok-dev@1.1.7)
+  "jackwener/OpenCLI",                 # browser-automation CLI and site adapters for other agents, not a harness
+  "iOfficeAI/AionUi",                  # desktop "cowork" GUI over Claude Code, Codex and other CLIs via ACP; engine lives in iOfficeAI/aionrs
+]

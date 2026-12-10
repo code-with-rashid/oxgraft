@@ -1,0 +1,9 @@
+{"turns": [
+  {"tool_calls": [{"name": "bash", "input": {"command": "node --test 2>&1 | tail -12"}}]},
+  {"tool_calls": [{"name": "read", "input": {"path": "duration.js"}}]},
+  {"tool_calls": [{"name": "edit", "input": {"path": "duration.js",
+    "old_string": "  const match = /^(\\d+)([hms])$/.exec(String(text).trim());\n  if (!match) throw new Error(`bad duration: ${text}`);\n  return Number(match[1]) * UNITS[match[2]];\n",
+    "new_string": "  const source = String(text).trim();\n  if (!/^(\\d+[hms])+$/.test(source)) throw new Error(`bad duration: ${text}`);\n  let seconds = 0;\n  for (const [, n, unit] of source.matchAll(/(\\d+)([hms])/g)) seconds += Number(n) * UNITS[unit];\n  return seconds;\n"}}]},
+  {"tool_calls": [{"name": "bash", "input": {"command": "node --test 2>&1 | tail -8"}}]},
+  {"text": "parseDuration now sums every number-unit pair, so \"1h30m\" is 5400; the tests pass."}
+]}

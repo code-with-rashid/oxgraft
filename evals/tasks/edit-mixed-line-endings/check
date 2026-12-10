@@ -1,0 +1,18 @@
+#!/bin/sh
+# Pass: settings.ini equals the original byte for byte except the [network]
+# timeout; CRLF lines stay CRLF and LF lines stay LF.
+set -eu
+python3 - "$EVAL_TASK_DIR/setup/settings.ini" settings.ini <<'PY'
+import sys
+orig = open(sys.argv[1], "rb").read()
+got = open(sys.argv[2], "rb").read()
+old = b"[network]\r\nhost = 0.0.0.0\r\nport = 8080\r\ntimeout = 30\r\n"
+assert orig.count(old) == 1
+want = orig.replace(old, old.replace(b"timeout = 30", b"timeout = 45"))
+if got != want:
+    gl, wl = got.splitlines(keepends=True), want.splitlines(keepends=True)
+    diff = [f"line {i + 1}: got {g!r}, want {w!r}" for i, (g, w) in enumerate(zip(gl, wl)) if g != w]
+    if len(gl) != len(wl):
+        diff.append(f"{len(gl)} lines, want {len(wl)}")
+    sys.exit("settings.ini differs:\n" + "\n".join(diff[:5]))
+PY

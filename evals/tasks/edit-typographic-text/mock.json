@@ -1,0 +1,48 @@
+{
+ "note": "ASCII old_string against typographic text: matched since GRAFT-0207.",
+ "turns": [
+  {
+   "tool_calls": [
+    {
+     "name": "read",
+     "input": {
+      "path": "docs/GUIDE.md"
+     }
+    },
+    {
+     "name": "read",
+     "input": {
+      "path": "app/messages.py"
+     }
+    }
+   ]
+  },
+  {
+   "tool_calls": [
+    {
+     "name": "edit",
+     "input": {
+      "path": "docs/GUIDE.md",
+      "old_string": "Set `retries` to 3 - the default - unless",
+      "new_string": "Set `retries` to 5 - the default - unless"
+     }
+    }
+   ]
+  },
+  {
+   "tool_calls": [
+    {
+     "name": "edit",
+     "input": {
+      "path": "app/messages.py",
+      "old_string": "FAREWELL = \"See you soon - your",
+      "new_string": "FAREWELL = \"Goodbye - your"
+     }
+    }
+   ]
+  },
+  {
+   "text": "The default retry count is now 5 and FAREWELL starts with Goodbye."
+  }
+ ]
+}

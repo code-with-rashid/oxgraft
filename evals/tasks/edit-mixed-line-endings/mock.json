@@ -1,0 +1,7 @@
+{"note": "Uses the edit tool, which keeps each line's own ending in mixed files since GRAFT-0112.",
+ "turns": [
+  {"tool_calls": [{"name": "read", "input": {"path": "settings.ini"}}]},
+  {"tool_calls": [{"name": "edit", "input": {"path": "settings.ini", "old_string": "port = 8080\ntimeout = 30", "new_string": "port = 8080\ntimeout = 45"}}]},
+  {"tool_calls": [{"name": "bash", "input": {"command": "grep -n timeout settings.ini | od -c | head"}}]},
+  {"text": "Changed the [network] timeout to 45 without touching any line ending."}
+]}

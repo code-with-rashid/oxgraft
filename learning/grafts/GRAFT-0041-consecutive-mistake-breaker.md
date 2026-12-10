@@ -37,3 +37,14 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 591): harness refusals are not mistakes
+
+Results the harness made without running the call (past the 32-calls-per-turn
+cap, after Ctrl-C, in a reply cut off at `max_tokens`, or a verify-gate
+refusal) fed the breaker as failing calls, so a turn of 44 valid calls
+stopped as "12 consecutive tool errors", and Ctrl-C in a turn of 13+ calls
+was reported the same way instead of as the interrupt. Those results now
+leave the count as it is, in the sequential loop and the parallel batch
+(SPEC-0006 AC303; tests `per_turn_cap_refusals_are_not_mistakes`,
+`ctrl_c_in_a_long_turn_reports_the_interrupt`).

@@ -106,12 +106,23 @@ impl Strategy for InertReads {
 impl ApprovalPolicy for InertReads {
     fn decide(&self, action: &Action) -> Decision {
         let decision = self.rules.decide(action);
-        if action.tool == "bash" && decision == Decision::Ask && is_inert(&action.resource) {
+        // A risk rail (e.g. a network fetcher, GRAFT-0150) is never auto-allowed here,
+        // even if a reader ever learned to reach the network.
+        if action.tool == "bash"
+            && decision == Decision::Ask
+            && is_inert(&action.resource)
+            && self.rules.shell_risk(&action.resource).is_none()
+        {
             // Arguments the rules would deny reading (e.g. `cat .env`) still ask.
             let words: Vec<&str> = action.resource.split_whitespace().skip(1).collect();
             let denied = words.iter().any(|w| {
-                let path = w.trim_matches(['"', '\'']);
-                self.rules.decide(&Action { tool: "read".into(), resource: path.into() }) == Decision::Deny
+                let word = w.trim_matches(['"', '\'']);
+                // Option values too: `--file=.env.local`, `-f.env.local` (GRAFT-0128).
+                let value = word.split_once('=').map(|(_, v)| v);
+                let attached = (word.starts_with('-') && !word.starts_with("--")).then(|| word.get(2..)).flatten();
+                [Some(word), value, attached].into_iter().flatten().filter(|p| !p.is_empty()).any(|path| {
+                    self.rules.decide(&Action { tool: "read".into(), resource: path.into() }) == Decision::Deny
+                })
             });
             if !denied {
                 return Decision::Allow;
@@ -193,7 +204,69 @@ mod tests {
         assert_eq!(p.decide(&bash("cargo test")), Decision::Ask);
         assert_eq!(p.decide(&bash("cat secret.txt")), Decision::Deny, "a deny rule beats inert auto-allow");
         assert_ne!(p.decide(&bash("cat .env")), Decision::Allow, "paths the rules deny reading are not auto-allowed");
-        assert_eq!(p.decide(&bash("cat .env README.md")), Decision::Ask);
+        // SPEC-0006 AC94: `.env` is a file argument here, so the `*.env` deny applies.
+        assert_eq!(p.decide(&bash("cat .env README.md")), Decision::Deny);
         assert_eq!(p.decide(&Action { tool: "edit".into(), resource: "a.rs".into() }), Decision::Ask);
+    }
+
+    #[test]
+    fn env_readers_are_never_auto_allowed() {
+        // GRAFT-0128: commands that print secrets from .env files or the environment.
+        let p = InertReads::default();
+        for c in [
+            "cat .env.local",
+            "cat config/.env.production",
+            "head -n 5 .env.development",
+            "grep -r KEY .env.prod",
+            "grep -f.env.local x",
+            "diff .env.example .env.local",
+            "tail apps/web/.env.local",
+            "git show HEAD:.env",
+            "git show HEAD:config/.env.local",
+            "git diff -- .env",
+            "git log -p .env.local",
+            "printenv",
+            "printenv AWS_SECRET_ACCESS_KEY",
+            "env",
+            "env -0",
+            "set",
+            "export -p",
+            "declare -x",
+            "cat /proc/self/environ",
+        ] {
+            assert_ne!(p.decide(&bash(c)), Decision::Allow, "{c}");
+        }
+        // Templates stay readable without asking.
+        for c in ["cat .env.example", "head config/.env.sample", "grep KEY .env.template"] {
+            assert_eq!(p.decide(&bash(c)), Decision::Allow, "{c}");
+        }
+    }
+
+    #[test]
+    fn wrapped_commands_are_never_inert() {
+        // GRAFT-0117: a wrapper in front of a reader (or of anything) is not auto-allowed.
+        let p = InertReads::default();
+        for c in [
+            "env rm -rf x",
+            "env cat README.md",
+            "timeout 5 sh -c 'rm x'",
+            "timeout 5 cat README.md",
+            "nice cat README.md",
+            "command cat README.md",
+            "xargs cat",
+            "sh -c 'ls'",
+            "bash -c ls",
+            "eval ls",
+            "cmd /c dir",
+            "pwsh -c ls",
+            "sudo ls",
+            "X=1 ls",
+        ] {
+            assert!(!is_inert(c), "{c} should not be inert");
+            assert_ne!(p.decide(&bash(c)), Decision::Allow, "{c}");
+        }
+        // A deny behind a wrapper still wins under inert_reads.
+        let p = InertReads::new(OrderedRules::with_extra(vec![Rule::new("bash", "cat secret*", Decision::Deny)]));
+        assert_eq!(p.decide(&bash("timeout 5 cat secret.txt")), Decision::Deny);
     }
 }

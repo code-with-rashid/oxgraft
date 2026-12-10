@@ -1,0 +1,12 @@
+# Default strategies, but once a request nears the context window the oldest
+# large tool outputs are sent as short stubs (GRAFT-0111, ADR 0008), which
+# delays compaction. Trial: not the default until an evaluation shows it keeps
+# task success at fewer tokens.
+name = "lean-context"
+description = "Default strategies with older tool outputs pruned from the request before compaction."
+
+[strategies]
+edit_format = "search_replace"
+context = "prune_old_tool_output"
+approval = "ordered_rules"
+sandbox = "none"

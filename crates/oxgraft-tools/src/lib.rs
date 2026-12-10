@@ -2,28 +2,62 @@
 
 pub mod background;
 mod bash;
+mod beneath;
+pub mod custom;
 mod extra;
 mod files;
+pub mod lsp;
 pub mod mcp;
 mod repomap;
 mod sandbox;
+pub mod sandbox_net;
 mod search;
+mod symbols;
 pub mod util;
 mod web;
 
 use oxgraft_seams::Tool;
 
-pub use bash::{Bash, ShellKind, shell_kind, shell_program};
-pub use extra::{Skill, SkillInfo, Todo, discover_skills, skill_dirs, skills_prompt};
+pub use bash::{Bash, ShellKind, shell_kind, shell_program, shell_program_for};
+pub use extra::{
+    SKILL_FILE_CAP, SKILL_FRONTMATTER_CAP, Skill, SkillInfo, SkippedSkill, Todo, discover_skills,
+    discover_skills_reporting, skill_dirs, skills_prompt,
+};
 pub use files::{Edit, Ls, Read, Write};
 pub use repomap::RepoMap;
 pub use search::{Glob, Grep};
 pub use web::WebFetch;
 
-/// Whether the OS sandbox used by `workspace_write` works in this workspace.
-pub fn sandbox_check(workspace: &std::path::Path) -> Result<(), String> {
+/// Tell the OS sandbox the session's scratchpad (GRAFT-0205), or `None`: a
+/// writable path equal to it gets no protected names (SPEC-0006 AC251).
+pub fn set_sandbox_scratchpad(dir: Option<&std::path::Path>) {
+    sandbox::set_scratchpad(dir);
+}
+
+/// Whether the OS sandbox used by `workspace_write` works in this workspace; on
+/// success, the sandbox program it runs (for `doctor`).
+pub fn sandbox_check(workspace: &std::path::Path) -> Result<String, String> {
     sandbox::check(workspace)
 }
+
+/// The names the OS sandbox keeps read-only at the top of every writable
+/// root: directories (`.github/workflows` below `.github`) and files. Kept in
+/// step with core's `sandbox_expansion::PROTECTED_NAMES` (SPEC-0006 AC335).
+pub use sandbox::{READ_ONLY_DIRS as SANDBOX_READ_ONLY_DIRS, READ_ONLY_FILES as SANDBOX_READ_ONLY_FILES};
+
+/// GRAFT-0212 (trial, SPEC-0006 AC360-AC366): the credential stores and
+/// workspace `.env` files the OS sandbox hides when this is on, and what the
+/// model is told about them.
+pub use sandbox::{
+    CREDENTIAL_DIRS as SANDBOX_CREDENTIAL_DIRS, CREDENTIAL_FILES as SANDBOX_CREDENTIAL_FILES,
+    hidden_credentials_note as sandbox_hidden_credentials_note, is_env_secret,
+    set_hide_credentials as set_sandbox_hide_credentials,
+};
+
+/// The writable paths the OS sandbox allows of its own (Seatbelt's
+/// temporary directories on macOS, none elsewhere), which hooks pin files
+/// in too (SPEC-0006 AC384).
+pub use sandbox::os_writable_paths as sandbox_os_writable_paths;
 
 /// Default cap on characters returned to the model per tool call.
 pub const DEFAULT_MAX_OUTPUT: usize = 30_000;
@@ -36,7 +70,7 @@ pub fn builtin() -> Vec<Box<dyn Tool>> {
         Box::new(Edit),
         Box::new(Ls),
         Box::new(Glob),
-        Box::new(Grep),
+        Box::new(Grep::default()),
         Box::new(RepoMap),
         Box::new(Bash),
         Box::new(background::BashOutput),
@@ -45,16 +79,27 @@ pub fn builtin() -> Vec<Box<dyn Tool>> {
     ]
 }
 
+/// Turn on `grep_symbols` (GRAFT-0189, trial): the `grep` tool in `tools`
+/// names the definition enclosing its hits. Other tools are left alone.
+pub fn use_grep_symbols(tools: &mut [Box<dyn Tool>], edit_format: &dyn oxgraft_seams::EditFormat) {
+    for slot in tools.iter_mut() {
+        if slot.spec(edit_format).name == "grep" {
+            *slot = Box::new(Grep { symbols: true });
+        }
+    }
+}
+
 /// Built-in tools plus the `skill` tool when skills are installed, and the
-/// system-prompt section that advertises them.
-pub fn for_workspace(workspace: &std::path::Path) -> (Vec<Box<dyn Tool>>, Option<String>) {
+/// system-prompt section that advertises them, and the skill files skipped as
+/// unsafe or unreadable (GRAFT-0194), for a warning.
+pub fn for_workspace(workspace: &std::path::Path) -> (Vec<Box<dyn Tool>>, Option<String>, Vec<SkippedSkill>) {
     let mut tools = builtin();
-    let skills = discover_skills(workspace);
+    let (skills, skipped) = discover_skills_reporting(workspace);
     let prompt = skills_prompt(&skills);
     if !skills.is_empty() {
         tools.push(Box::new(Skill { skills }));
     }
-    (tools, prompt)
+    (tools, prompt, skipped)
 }
 
 #[cfg(test)]
@@ -62,10 +107,28 @@ pub(crate) mod testing {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    use oxgraft_seams::{FileSnapshot, Tool, ToolContext, ToolOutput};
+    use oxgraft_seams::{EditFormat, FileSnapshot, Tool, ToolContext, ToolOutput};
     use oxgraft_strategies::edit::SearchReplace;
     use oxgraft_strategies::sandbox::NoSandbox;
     use serde_json::Value;
+
+    /// Write an executable `#!/bin/sh` script with `body` at `path`.
+    ///
+    /// A child `sh` writes it, never this process. A write descriptor opened
+    /// here is inherited by any child another test thread forks while it is
+    /// open, and until that child execs, running the script fails with
+    /// "Text file busy" (ETXTBSY). Writing elsewhere and renaming doesn't
+    /// help: the busy count belongs to the file, not its name.
+    #[cfg(target_os = "linux")] // its only callers are Linux-only tests
+    pub fn write_script(path: &std::path::Path, body: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not write {}", path.display());
+    }
 
     pub struct Fixture {
         pub dir: PathBuf,
@@ -92,12 +155,33 @@ pub(crate) mod testing {
         }
 
         pub fn run(&self, tool: &dyn Tool, input: Value) -> ToolOutput {
+            self.run_with(tool, input, &SearchReplace)
+        }
+
+        pub fn run_with(&self, tool: &dyn Tool, input: Value, edit_format: &dyn EditFormat) -> ToolOutput {
+            self.run_ctx(tool, input, edit_format, false)
+        }
+
+        /// Run with `read_images` on (GRAFT-0181).
+        pub fn run_reading_images(&self, tool: &dyn Tool, input: Value) -> ToolOutput {
+            self.run_ctx(tool, input, &SearchReplace, true)
+        }
+
+        fn run_ctx(
+            &self,
+            tool: &dyn Tool,
+            input: Value,
+            edit_format: &dyn EditFormat,
+            read_images: bool,
+        ) -> ToolOutput {
             let ctx = ToolContext {
                 workspace: &self.dir,
-                edit_format: &SearchReplace,
+                edit_format,
                 sandbox: &NoSandbox,
                 snapshots: &self.snapshots,
                 max_output_chars: 2_000,
+                save_outputs: true,
+                read_images,
                 cancel: &self.cancel,
             };
             tool.run(&input, &ctx)

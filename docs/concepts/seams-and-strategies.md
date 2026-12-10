@@ -16,8 +16,8 @@ flowchart LR
     end
     subgraph seams["Seams → strategies"]
         direction TB
-        ef["<b>edit_format</b><br/>whole_file · search_replace<br/>search_replace_tolerant · apply_patch"]
-        ap["<b>approval</b><br/>ordered_rules · inert_reads · allow_all"]
+        ef["<b>edit_format</b><br/>whole_file · search_replace<br/>search_replace_tolerant · apply_patch · hashline"]
+        ap["<b>approval</b><br/>ordered_rules · inert_reads · git_history_rails · allow_all"]
         sb["<b>sandbox</b><br/>none · workspace_write"]
         cx["<b>context</b><br/>pinned_then_in_order"]
     end
@@ -41,15 +41,33 @@ license and graft record, and `oxgraft strategies` prints them.
 | edit_format | `search_replace` | Aider | GRAFT-0001 |
 | edit_format | `search_replace_tolerant` | Aider | GRAFT-0015 |
 | edit_format | `apply_patch` | Codex | GRAFT-0024 |
+| edit_format | `hashline` | oh-my-pi | GRAFT-0172 |
 | approval | `ordered_rules` | OpenCode | GRAFT-0002 |
 | approval | `inert_reads` | Crush | GRAFT-0047 |
+| approval | `git_history_rails` | Mistral Vibe | GRAFT-0215 |
 | approval | `allow_all` | Oxgraft | |
 | sandbox | `none` | Oxgraft | |
 | sandbox | `workspace_write` | Codex | GRAFT-0025 |
 | context | `pinned_then_in_order` | Oxgraft | |
+| context | `prune_old_tool_output` | OpenCode | GRAFT-0111 |
+| context | `trace_compaction` | Forge Code | GRAFT-0159 |
+| context | `summary_with_trace_fallback` | Forge Code | GRAFT-0159 |
 
-The `context` seam is selected but not yet consulted by the agent loop:
-context is currently managed by compaction alone.
+Before each request the agent loop asks the `context` strategy which older
+tool results to keep once the request nears the context window (ADR 0008).
+`pinned_then_in_order` keeps them all, so compaction is the only context
+management in the default profile; `prune_old_tool_output` sends the oldest
+large ones as short stubs first.
+
+A context strategy may also compact without a model call (ADR 0012):
+`trace_compaction` replaces the oldest ~20% of the history with a trace of
+what was said, read, changed and run, and keeps the rest unchanged;
+`summary_with_trace_fallback` asks the model for a summary as usual and uses
+such a trace only when the summary fails.
+
+A sandbox's confinement can also carry a host allowlist (ADR 0013): with
+`sandbox_network` set, `workspace_write` commands keep their empty network but
+may reach the listed hosts over HTTP(S) through Oxgraft's proxy (GRAFT-0174).
 
 ## Profiles
 
@@ -58,9 +76,15 @@ context is currently managed by compaction alone.
 | `default` | search_replace | ordered_rules | none | everyday use |
 | `tolerant` | search_replace_tolerant | ordered_rules | none | models that mangle whitespace |
 | `codex-like` | apply_patch | ordered_rules | none | GPT-5 / Codex-family models |
+| `hashline` | hashline | ordered_rules | none | edits by line number and snapshot tag; never shown lines are refused (trial) |
 | `fewer-prompts` | search_replace | inert_reads | none | `ls`, `cat`, `grep`… run without asking |
+| `git-rails` | search_replace | git_history_rails | none | force pushes, remote deletes and hook skips always ask (trial) |
+| `lean-context` | search_replace | ordered_rules | none | long sessions: old tool output pruned before compaction |
+| `trace-compaction` | search_replace | ordered_rules | none | long sessions: compaction without a model call (trial) |
+| `summary-fallback` | search_replace | ordered_rules | none | a failed compaction summary falls back to a trace (trial) |
 | `sandboxed` | search_replace | ordered_rules | workspace_write | unattended runs on Linux / macOS |
 | `ci` | search_replace | allow_all | none | inside a disposable container |
+| `minimal` | search_replace | ordered_rules | none | evaluation floor: short prompt, `bash` only, turn meter (GRAFT-0199) |
 | `baseline` | whole_file | ordered_rules | none | the floor every graft is measured against |
 
 `profile = "auto"` (the default) picks `codex-like` for GPT-5, Codex, o3 and

@@ -118,9 +118,10 @@ oxgraft run --json --yes --model mock:script.json "make the greeting take a name
 {"type":"turn_started","turn":1}
 {"type":"message","role":"assistant","text":"Let me look at the greeting first."}
 {"type":"tool_call","id":"mock_1_0","tool":"read","input":{"path":"src/greet.py"}}
+{"type":"approval_resolved","id":"mock_1_0","decision":"allow","decided_by":"policy"}
 {"type":"tool_result","id":"mock_1_0","ok":true,"output":"     1\tprint(\"hello world\")\n"}
 {"type":"approval_requested","id":"mock_2_0","tool":"edit","resource":"src/greet.py"}
-{"type":"approval_resolved","id":"mock_2_0","decision":"allow"}
+{"type":"approval_resolved","id":"mock_2_0","decision":"allow","decided_by":"user"}
 {"type":"tool_result","id":"mock_3_0","ok":true,"output":"exit code: 0\n--- stdout ---\nhello Ada\n"}
 {"type":"files_changed","files":["src/greet.py"]}
 {"type":"session_finished","ok":true,"turns":4,"input_tokens":622,"output_tokens":43}

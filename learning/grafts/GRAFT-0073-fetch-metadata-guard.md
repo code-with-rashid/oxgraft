@@ -27,7 +27,7 @@ No fetch ever reaches a metadata service, while local dev servers stay reachable
 
 ## Implementation
 
-`check_destination` refuses metadata hostnames and hosts resolving to IPv4/IPv6 link-local, unspecified, AWS IPv6 (fd00:ec2::254) or Alibaba (100.100.100.200) metadata addresses; redirects are followed by hand (max 5) and every hop is checked. Loopback and private networks stay allowed. DNS rebinding between check and connect remains a known gap.
+`check_destination` refuses metadata hostnames and hosts resolving to IPv4/IPv6 link-local, unspecified, AWS IPv6 (fd00:ec2::254) or Alibaba (100.100.100.200) metadata addresses; redirects are followed by hand (max 5) only within the same scheme, host and port, and every hop is checked; a cross-origin redirect is reported to the model, which must fetch the target with its own (approved) call (SPEC-0006 AC340-AC341). IPv4 addresses embedded in IPv6 (mapped, compatible, NAT64, 6to4, Teredo) are judged as IPv4 (AC342-AC343). Loopback and private networks stay allowed. DNS rebinding between check and connect remains a known gap.
 
 ## Evaluation
 

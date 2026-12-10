@@ -1,0 +1,4 @@
+title = "Track decisions across six long meeting transcripts (~290 KB)"
+tags = ["long-context", "read"]
+timeout_secs = 600
+max_turns = 25

@@ -16,17 +16,29 @@ pub mod sandbox;
 use oxgraft_seams::{ApprovalPolicy, ContextStrategy, EditFormat, Sandbox, StrategyInfo};
 
 pub fn edit_formats() -> Vec<Box<dyn EditFormat>> {
-    vec![Box::new(edit::WholeFile), Box::new(edit::SearchReplace), Box::new(edit::Tolerant), Box::new(edit::ApplyPatch)]
+    vec![
+        Box::new(edit::WholeFile),
+        Box::new(edit::SearchReplace),
+        Box::new(edit::Tolerant),
+        Box::new(edit::ApplyPatch),
+        Box::new(edit::Hashline),
+    ]
 }
 
 pub fn contexts() -> Vec<Box<dyn ContextStrategy>> {
-    vec![Box::new(context::PinnedThenInOrder)]
+    vec![
+        Box::new(context::PinnedThenInOrder),
+        Box::new(context::PruneOldToolOutput),
+        Box::new(context::TraceCompaction),
+        Box::new(context::SummaryWithTraceFallback),
+    ]
 }
 
 pub fn approvals() -> Vec<Box<dyn ApprovalPolicy>> {
     vec![
         Box::new(approval::OrderedRules::default()),
         Box::new(approval::InertReads::default()),
+        Box::new(approval::GitHistoryRails::default()),
         Box::new(approval::AllowAll),
     ]
 }

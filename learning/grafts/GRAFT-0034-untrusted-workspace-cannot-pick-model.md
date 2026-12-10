@@ -37,3 +37,11 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+Review fix (iteration 572, review-core3 #4): an untrusted workspace could
+raise the user's `max_session_tokens` (and `max_turns`, `max_tokens`), turn
+compaction off with `context_window = 0` or make it thrash with a tiny
+window, and change the shown cost with `price`. The budgets now only lower
+the user's values, and `context_window`, `compact_at` and `price` are ignored
+with a notice (SPEC-0004 AC52). Tests: `untrusted_workspaces_only_tighten_budgets`,
+`untrusted_workspace_cannot_raise_budgets_or_window`.

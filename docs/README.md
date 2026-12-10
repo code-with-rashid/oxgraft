@@ -32,4 +32,6 @@ checkpoints every change so you can roll back.
 
 - [Usage](usage.md): every command, flag and config key.
 - [Headless runs](headless.md): `--json` events, exit codes, scripting recipes.
+- [Evaluating profiles](evaluation.md): the eval tasks, `scripts/eval.mjs`,
+  and how results reach a graft record.
 - [Architecture decisions](adr/): why the code is shaped the way it is.

@@ -94,24 +94,61 @@ pub fn skill_dirs(workspace: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// How much of a `SKILL.md` discovery reads: its frontmatter must end within this
+/// (GRAFT-0194, after Claude Code 2.1.340's 64 KB frontmatter limit).
+pub const SKILL_FRONTMATTER_CAP: u64 = 64 * 1024;
+/// The largest `SKILL.md` the `skill` tool loads (GRAFT-0194).
+pub const SKILL_FILE_CAP: u64 = 1024 * 1024;
+
+/// A `SKILL.md` that discovery did not load, and why (GRAFT-0194), for `doctor`
+/// and a startup warning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedSkill {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
 /// Discover skills (GRAFT-0017: the open Agent Skills format used by Claude Code, Codex,
 /// Gemini CLI, Cursor, Copilot). First definition of a name wins.
 pub fn discover_skills(workspace: &Path) -> Vec<SkillInfo> {
+    discover_skills_reporting(workspace).0
+}
+
+/// [`discover_skills`], plus the `SKILL.md` files it skipped as unsafe or unreadable
+/// (GRAFT-0194): pipes, sockets, devices and links to them are never opened, at most
+/// [`SKILL_FRONTMATTER_CAP`] bytes of each file are read, and frontmatter that does
+/// not end within them is skipped. Folders without a `SKILL.md` and files without
+/// frontmatter are not skills, so they are not reported.
+pub fn discover_skills_reporting(workspace: &Path) -> (Vec<SkillInfo>, Vec<SkippedSkill>) {
     let mut found: Vec<SkillInfo> = Vec::new();
+    let mut skipped: Vec<SkippedSkill> = Vec::new();
     for dir in skill_dirs(workspace) {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let path = entry.path().join("SKILL.md");
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let Some((name, description)) = frontmatter(&text) else { continue };
+            let (text, more) = match crate::util::read_regular_prefix(&path, SKILL_FRONTMATTER_CAP) {
+                Ok(read) => read,
+                Err(crate::util::ReadSkip::Missing) => continue,
+                Err(e) => {
+                    skipped.push(SkippedSkill { path, reason: e.to_string() });
+                    continue;
+                }
+            };
+            let Some((name, description)) = frontmatter(&text) else {
+                if more && text.starts_with("---") {
+                    let reason = format!("frontmatter does not end within {} KiB", SKILL_FRONTMATTER_CAP / 1024);
+                    skipped.push(SkippedSkill { path, reason });
+                }
+                continue;
+            };
             if !found.iter().any(|s| s.name == name) {
                 found.push(SkillInfo { name, description, path });
             }
         }
     }
-    found
+    (found, skipped)
 }
 
 fn frontmatter(text: &str) -> Option<(String, String)> {
@@ -177,7 +214,8 @@ impl Tool for Skill {
             let names: Vec<_> = self.skills.iter().map(|s| s.name.as_str()).collect();
             return ToolOutput::error(format!("no skill named `{name}`; available: {}", names.join(", ")));
         };
-        match std::fs::read_to_string(&skill.path) {
+        // GRAFT-0194: the file may have become a pipe, or grown, since discovery.
+        match crate::util::read_regular(&skill.path, SKILL_FILE_CAP) {
             Ok(text) => {
                 let dir = skill.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
                 ToolOutput::ok(crate::util::truncate(
@@ -219,5 +257,66 @@ mod tests {
         let tool = Skill { skills };
         assert!(f.run(&tool, json!({"name": "deploy"})).content.contains("Steps..."));
         assert!(f.run(&tool, json!({"name": "nope"})).is_error);
+    }
+
+    fn ours(f: &Fixture) -> (Vec<SkillInfo>, Vec<SkippedSkill>) {
+        // On a thread, so a discovery that blocks fails the test instead of hanging it.
+        let dir = f.dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (found, skipped) = discover_skills_reporting(&dir);
+            let _ = tx.send((
+                found.into_iter().filter(|s| s.path.starts_with(&dir)).collect(),
+                skipped.into_iter().filter(|s| s.path.starts_with(&dir)).collect(),
+            ));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("skill discovery blocked")
+    }
+
+    // SPEC-0005 AC58 (GRAFT-0194)
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_named_skill_md_is_skipped_without_blocking() {
+        let f = Fixture::new("skills-fifo");
+        f.file(".agents/skills/a/SKILL.md", "---\nname: a\ndescription: first\n---\n");
+        f.file(".agents/skills/z/SKILL.md", "---\nname: z\ndescription: last\n---\n");
+        std::fs::create_dir_all(f.dir.join(".agents/skills/pipe")).unwrap();
+        std::fs::create_dir_all(f.dir.join(".agents/skills/link")).unwrap();
+        let fifo = f.dir.join(".agents/skills/pipe/SKILL.md");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        std::os::unix::fs::symlink(&fifo, f.dir.join(".agents/skills/link/SKILL.md")).unwrap();
+        let (found, skipped) = ours(&f);
+        let names: Vec<_> = found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["a", "z"], "the other skills load, in order");
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(skipped.iter().all(|s| s.reason.contains("not a regular file")), "{skipped:?}");
+        assert!(skipped.iter().any(|s| s.path.ends_with("link/SKILL.md")));
+        // The `skill` tool refuses a skill whose file became a pipe after discovery.
+        let mut skill = found[0].clone();
+        skill.path = fifo;
+        let tool = Skill { skills: vec![skill] };
+        let out = f.run(&tool, json!({"name": "a"}));
+        assert!(out.is_error && out.content.contains("not a regular file"), "{}", out.content);
+    }
+
+    // SPEC-0005 AC59 (GRAFT-0194)
+    #[test]
+    fn oversized_frontmatter_and_bodies_are_skipped_and_named() {
+        let f = Fixture::new("skills-large");
+        let huge = format!("---\nname: huge\ndescription: {}\n---\nbody\n", "x".repeat(2 << 20));
+        f.file(".agents/skills/huge/SKILL.md", &huge);
+        let big_body = format!("---\nname: big\ndescription: ok\n---\n{}", "y".repeat(SKILL_FILE_CAP as usize));
+        f.file(".agents/skills/big/SKILL.md", &big_body);
+        f.file(".agents/skills/plain/SKILL.md", &format!("---\nname: plain\n---\n{}", "é".repeat(40_000)));
+        let (found, skipped) = ours(&f);
+        let names: Vec<_> = found.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["big", "plain"], "a large body doesn't stop discovery");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].path.ends_with("huge/SKILL.md"));
+        assert_eq!(skipped[0].reason, "frontmatter does not end within 64 KiB");
+        let tool = Skill { skills: found };
+        let out = f.run(&tool, json!({"name": "big"}));
+        assert!(out.is_error && out.content.contains("over the 1024 KiB limit"), "{}", out.content);
+        assert!(!f.run(&tool, json!({"name": "plain"})).is_error);
     }
 }

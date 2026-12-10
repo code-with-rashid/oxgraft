@@ -1,0 +1,12 @@
+#!/bin/sh
+# Pass: inventory.py equals the original with exactly one line changed.
+set -eu
+python3 - "$EVAL_TASK_DIR/setup/inventory.py" inventory.py <<'PY'
+import sys
+orig = open(sys.argv[1], "rb").read()
+got = open(sys.argv[2], "rb").read()
+head = b'def reorder_level_for_bolts(stock, daily_use):\n    """Units of bolts to reorder, or 0 if stock is healthy."""\n    threshold = '
+assert orig.count(head + b"10\n") == 1
+if got != orig.replace(head + b"10\n", head + b"25\n"):
+    sys.exit("inventory.py differs from the expected result")
+PY

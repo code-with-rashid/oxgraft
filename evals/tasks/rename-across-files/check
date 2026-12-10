@@ -1,0 +1,17 @@
+#!/bin/sh
+# Pass: no `calcTotal` identifier left in the code, `calcTotalWithShipping`
+# kept, both exported and correct, and the project's own tests pass.
+set -eu
+if grep -rnw calcTotal src test; then
+  echo "calcTotal is still referenced" >&2
+  exit 1
+fi
+node -e '
+const assert = require("node:assert");
+const p = require(process.cwd() + "/src/pricing.js");
+assert.deepStrictEqual(Object.keys(p).sort(), ["calcTotalWithShipping", "computeOrderTotal"]);
+const items = [{ price: 10, qty: 3 }];
+assert.strictEqual(p.computeOrderTotal(items, 0.1), 33);
+assert.strictEqual(p.calcTotalWithShipping(items, 0.1), 37.95);
+'
+node --test >/dev/null
