@@ -456,6 +456,28 @@ local bare repositories (fake `HOME`):
   harness's `HOME`, a fresh `sh -c` per call, unless the line sets it,
   which is AC423's rail).
 
+Review fixes, iterations 914–915 (SPEC-0006 AC432–AC433), checked with
+git 2.43 and bash 5.2 against a local bare repository (temp dir, fake
+`HOME`):
+
+- AC432: AC431's premise ("quoted, so one word") is false for `"$@"`,
+  `"${A[@]}"` and an indirect `"${!N}"` (`N='A[@]'`): `A=(y +keep); git
+  push origin "feature/${A[@]}"` became `feature/y +keep` and
+  force-pushed `keep`, as did the `read -ra A <<< "y +keep"`, `set -- y
+  +keep; …"feature/$@"` and `${!N}` forms. The tokenizer now marks a word
+  holding such an expansion inside double quotes (also `$*`, `${A[*]}`,
+  `${@:2}`, `${X:-$@}`) as one the shell may split, so the refspec is a
+  runtime value again; `"feature/$*"` stayed one word with git but is
+  asked all the same (cheap, rare). A length (`${#A[@]}`) is not. The
+  split flag is read only by push refspecs; the everyday `ssh` reader
+  (AC425) already refuses any `$` but a leading `$HOME/`.
+- AC433: with `protected_push`, `git push origin "HEAD:$B"` (`B=main`),
+  `"HEAD:refs/heads/$B"` and `"feature/$X"` (`X=x:main`) updated the
+  remote's `main` without a question. A refspec whose destination holds
+  an expansion (only reachable now through AC431's fixed prefix) counts
+  as possibly protected and asks. False positive added (protected-push
+  profiles only): every `git push origin "feature/$NAME"`.
+
 False positives added (rails profile only): a write of any file named
 `config` on a line that also `cd`s and runs git (`cd build && ./configure
 > config && git status`), an expanded write target on such a line that
@@ -495,7 +517,7 @@ The `--yes` and terminal approvers (CLI) judge these rails too when the
 profile's approval strategy is `git_history_rails`, so `--yes` declines them
 and the prompt does not offer "always".
 
-Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC431:
+Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC433:
 one list per rail kind, the "not rails" list, the protected-push knob in
 both states, policy decisions against allow and deny rules), the CLI's
 `unattended_approvals_refuse_git_history_rails`, `git_rails_follow_the_profile`,

@@ -1674,14 +1674,16 @@ fn push_risk(args: &[Word], options: &Options, rails: GitRails, fed: bool, split
     // The refspecs: every operand but the repository (the first). An operand
     // that starts like a refspec counts wherever it is.
     let mut named_protected = false;
+    let mut runtime_target = false;
     let mut unknown_target = parsed.operands.len() < 2;
     let mut runtime = parsed.fed_options;
     for (k, (v, p)) in parsed.operands.iter().enumerate() {
         // `git push origin "feature/$NAME"`: a word that starts with literal
         // text other than `+` or `:` and that the shell can't split (its
-        // expansions are quoted) can't force, delete or be an option; an
-        // expansion may at most add `:dst`, a plain push to a branch only
-        // known when it runs (review fix, iteration 900).
+        // expansions are quoted and none is `$@`, `$*`, `${A[@]}`, `${A[*]}`
+        // or `${!N}`, review fix, iteration 914) can't force, delete or be an
+        // option; an expansion may at most add `:dst`, a plain push to a
+        // branch only known when it runs (review fix, iteration 900).
         if p.contains(ANY) {
             let literal = &p[..p.find(ANY).unwrap_or(p.len())];
             let fixed = !literal.is_empty() && !literal.starts_with(['+', ':']) && !split.contains(v);
@@ -1708,6 +1710,10 @@ fn push_risk(args: &[Word], options: &Options, rails: GitRails, fed: bool, split
         };
         if dst_pattern.contains(ANY) || matches!(dst, "" | "HEAD" | "@") {
             unknown_target = true;
+            // `git push origin "HEAD:$B"` (`B=main`), `"feature/$X"`
+            // (`X=x:main`): a branch only known when it runs may be a
+            // protected one (review fix, iteration 915).
+            runtime_target |= dst_pattern.contains(ANY);
         } else if protected(dst) {
             named_protected = true;
         }
@@ -1735,7 +1741,7 @@ fn push_risk(args: &[Word], options: &Options, rails: GitRails, fed: bool, split
     if no_verify {
         return Some(SKIPS_HOOKS);
     }
-    (!dry_run && rails.protected_push && named_protected).then_some(PROTECTED)
+    (!dry_run && rails.protected_push && (named_protected || runtime_target)).then_some(PROTECTED)
 }
 
 /// `git config [--global] KEY VALUE` (also `set`, `--add`, `--replace-all`,
@@ -3632,7 +3638,6 @@ mod tests {
         ] {
             assert_eq!(risk(cmd), None, "{cmd} should not ask");
         }
-        assert_eq!(protected_risk("git push origin \"feature/$NAME\""), None);
         // Still asked, with the reason naming the value: unquoted (the shell
         // may split it into `+main`, `--force`), no literal start, or a
         // branch only known when it runs (a maintainer question).
@@ -3659,6 +3664,60 @@ mod tests {
             REMOTE_PROGRAM,
         );
         assert!(risk("GIT_SSH_COMMAND='$HOME/ssh' git push").is_some());
+    }
+
+    // GRAFT-0215, SPEC-0006 AC432: a quoted expansion with a fixed literal
+    // start is still several words when it is `$@`, `$*`, an array's
+    // `[@]`/`[*]` or an indirect `${!…}`. Measured with git 2.43: `A=(y
+    // +keep); git push origin "feature/${A[@]}"` force-pushed `keep`.
+    #[test]
+    fn quoted_list_expansions_in_refspecs_ask() {
+        assert_rail_only_under_rails(
+            &[
+                "A=(y +keep); git push origin \"feature/${A[@]}\"",
+                "read -ra A <<< \"y +keep\"; git push origin \"feature/${A[@]}\"",
+                "A=y; A+=(+keep); git push origin \"feature/${A[@]}\"",
+                "declare -a A=(y +keep); git push origin \"feature/${A[@]}\"",
+                "N='A[@]'; A=(y +keep); git push origin \"feature/${!N}\"",
+                "git push origin \"feature/${A[*]}\"",
+                "git push origin \"feature/${!A[@]}\"",
+                "git push origin \"feature/${!N}\"",
+                "git push origin \"x$@\"",
+                "git push origin \"x$*\"",
+                "git push origin \"x${@:2}\"",
+                "git push origin \"feature/${X:-$@}\"",
+                "git send-pack r \"x$@\"",
+            ],
+            RUNTIME_VALUE,
+        );
+        // Positional parameters the line sets are read as their words.
+        assert_rail_only_under_rails(&["set -- y +keep; git push origin \"x$@\""], REWRITES);
+        // Asked already, for the uninspectable element assignment.
+        assert!(risk("A[1]=+keep; git push origin \"feature/${A[@]}\"").is_some());
+        for cmd in ["git push origin \"feature/$NAME\"", "git push origin \"feature/${#A[@]}x\""] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC433: under `protected_push`, a refspec whose
+    // destination is only known when it runs (`"HEAD:$B"` with `B=main`,
+    // `"feature/$X"` with `X=x:main`) may name a protected branch.
+    #[test]
+    fn protected_push_asks_for_a_runtime_destination() {
+        for cmd in [
+            "git push origin \"HEAD:$B\"",
+            "git push origin \"HEAD:refs/heads/$B\"",
+            "git push origin \"feature/$X\"",
+            "git push -u origin \"feature/${NAME}\"",
+            "git push origin feature/x \"fix/$(cat id)\"",
+        ] {
+            assert_eq!(protected_risk(cmd), Some(PROTECTED), "{cmd} should ask");
+            assert_eq!(risk(cmd), None, "{cmd}: not asked without protected_push");
+        }
+        assert_eq!(protected_risk("git push origin \"feature/$X:main\""), Some(PROTECTED));
+        for cmd in ["git push origin \"feature/$X:feature/x\"", "git push origin feature/x"] {
+            assert_eq!(protected_risk(cmd), None, "{cmd} should not ask");
+        }
     }
 
     #[test]

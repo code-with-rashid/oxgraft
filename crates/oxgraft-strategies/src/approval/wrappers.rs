@@ -37,7 +37,8 @@ struct Token {
     /// brace list (`{a,b}`, `{1..3}`) is [`ANY`] (review fix 265).
     pattern: String,
     /// It holds an expansion outside double quotes, which the shell may
-    /// split into more words (GRAFT-0215, review fix, iteration 900).
+    /// split into more words (GRAFT-0215, review fix, iteration 900), or a
+    /// [`list_expansion`] inside them (`"x$@"`, review fix, iteration 914).
     split: bool,
 }
 
@@ -106,11 +107,26 @@ fn expansion(chars: &mut Chars, value: &mut String) -> bool {
     }
 }
 
-/// The body of a `"…"` or `$"…"` (opening quote read). `None` when it isn't closed.
-fn double_quoted(chars: &mut Chars, value: &mut String, segs: &mut Vec<Seg>) -> Option<()> {
+/// Whether `expansion` (a parameter expansion as written, `$@`, `${A[@]}`)
+/// may be several words, or text joined with `IFS`, even inside double
+/// quotes: `$@`, `$*`, an array's `[@]` or `[*]` (also `${@:2}`, `${X:-$@}`)
+/// or an indirect `${!…}` (whose target may be `@` or `A[@]`). A length
+/// (`${#A[@]}`) is one number (GRAFT-0215, review fix, iteration 914).
+fn list_expansion(expansion: &str) -> bool {
+    if expansion.strip_prefix("${#").is_some_and(|rest| !rest.contains('$')) {
+        return false;
+    }
+    ["$@", "$*", "${@", "${*", "${!", "[@]", "[*]"].iter().any(|l| expansion.contains(l))
+}
+
+/// The body of a `"…"` or `$"…"` (opening quote read). `None` when it isn't
+/// closed; otherwise whether it holds a [`list_expansion`], which the shell
+/// may still make several words.
+fn double_quoted(chars: &mut Chars, value: &mut String, segs: &mut Vec<Seg>) -> Option<bool> {
+    let mut list = false;
     loop {
         match chars.next()? {
-            (_, '"') => return Some(()),
+            (_, '"') => return Some(list),
             (_, '\\') => match chars.next()? {
                 (_, ch) if matches!(ch, '"' | '\\' | '$' | '`') => {
                     value.push(ch);
@@ -125,8 +141,11 @@ fn double_quoted(chars: &mut Chars, value: &mut String, segs: &mut Vec<Seg>) -> 
                 }
             },
             (_, '$') => {
+                let from = value.len();
                 value.push('$');
-                segs.push(if expansion(chars, value) { Seg::Dynamic } else { Seg::Quoted('$') });
+                let dynamic = expansion(chars, value);
+                list |= dynamic && list_expansion(&value[from..]);
+                segs.push(if dynamic { Seg::Dynamic } else { Seg::Quoted('$') });
             }
             (_, '`') => {
                 value.push('`');
@@ -254,7 +273,8 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
                 }
                 '"' => {
                     quoted = true;
-                    double_quoted(&mut chars, &mut value, &mut segs)?;
+                    // `"x$@"`, `"feature/${A[@]}"`: still several words.
+                    split |= double_quoted(&mut chars, &mut value, &mut segs)?;
                 }
                 '\\' => {
                     quoted = true;
@@ -280,7 +300,7 @@ fn tokens(s: &str) -> Option<Vec<Token>> {
                 '$' if next == Some('"') => {
                     chars.next();
                     quoted = true;
-                    double_quoted(&mut chars, &mut value, &mut segs)?;
+                    split |= double_quoted(&mut chars, &mut value, &mut segs)?;
                 }
                 '$' => {
                     value.push('$');

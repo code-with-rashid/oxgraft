@@ -2964,3 +2964,29 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   $HOMEX/k'`. Maintainer question: whether `git push origin "$(git branch
   --show-current)"` (the current branch, always a plain push unless the
   name starts with `+` or `:`) should stop asking.
+- **AC432** (GRAFT-0215, review fix, iteration 914; amends AC431) Under
+  `git_history_rails`, a double-quoted expansion that may still be several
+  words (`$@`, `${@…}`, an array's `${A[@]}`, an indirect `${!…}`, whose
+  target may be `A[@]`) or text joined with `IFS` (`$*`, `${A[*]}`), also
+  nested (`${X:-$@}`), makes its word one the shell may split, as an
+  unquoted expansion does: a refspec holding one is a value only known
+  when it runs (AC431's `RUNTIME_VALUE`, or AC396's reason when the line's
+  own `set --` shows a force), whatever literal text starts it. Measured
+  with bash 5.2 and git 2.43 against a local bare repository (fake
+  `HOME`): `A=(y +keep); git push origin "feature/${A[@]}"`, `read -ra A
+  <<< "y +keep"; …"feature/${A[@]}"`, `set -- y +keep; git push origin
+  "feature/$@"` and `N='A[@]'; …"feature/${!N}"` each force-pushed `keep`
+  (`"feature/$*"` stayed one word; asked all the same). A length
+  (`"feature/${#A[@]}"`) is one number and is not. Words read by AC425's
+  everyday `ssh` already refuse every `$` but a leading `$HOME/`.
+- **AC433** (GRAFT-0215, review fix, iteration 915; amends AC431 and the
+  `protected_push` knob) With `protected_push` on, a push refspec whose
+  destination is only known when it runs but that AC431 lets through
+  (`git push origin "HEAD:$B"`, `"HEAD:refs/heads/$B"`, `"feature/$X"`,
+  `-u origin "feature/${NAME}"`) may name a protected branch and asks
+  (`it pushes to a protected branch`). Measured with git 2.43: `B=main;
+  git push origin "HEAD:$B"`, `"HEAD:refs/heads/$B"` and `X=x:main; git
+  push origin "feature/$X"` each updated the remote's `main`. Not asked
+  with `protected_push` on: `git push origin "feature/$X:feature/x"`, `git
+  push origin feature/x`. With `protected_push` off none of these ask
+  (`git push origin "feature/$NAME"` stays unasked, AC431).
