@@ -83,7 +83,7 @@ solo projects push to `main` routinely.
 
 ## Implementation
 
-Iterations 804–806, 838–841 and 856–860. A new approval strategy, `git_history_rails`
+Iterations 804–806, 838–841, 856–860, 866–869 and 873–876. A new approval strategy, `git_history_rails`
 (`crates/oxgraft-strategies/src/approval/history.rs`), behind the trial
 profile `git-rails` (`default.toml` is unchanged). It wraps `ordered_rules`
 like `inert_reads` does; its rail class is judged per simple command by the
@@ -278,17 +278,84 @@ alias). Not rails: a relative or empty include given on the command line
 `GIT_CONFIG` is read only by `git config`, a kept false positive) and
 `git config include.path …` writes (GRAFT-0042's git-config rail).
 
+Review fixes, iterations 874–876 (SPEC-0006 AC422–AC424), checked with
+git 2.43 against local bare repositories (fake `HOME`, a program that
+writes a marker):
+
+- AC422: `git rebase -x 'git push -f origin HEAD:main' HEAD~1`
+  force-pushed, `git rebase --exec 'git push origin :other'` and `git
+  bisect run git push origin :other` deleted `other`, and `git submodule
+  foreach` (also `--recursive`) ran its command, all unasked. A command
+  git runs from the line (`rebase -x`/`--exec`, from `--ex`, attached or
+  in a cluster; `bisect run`; `submodule foreach`; the `filter-branch`
+  filters; `difftool -x`/`--extcmd`; `for-each-repo`) is now judged like
+  a command line with these rails, as AC418's program values are (several
+  words both as argv and as shell text, since git runs one word through
+  the shell); one that can't be read or comes from `xargs` input asks.
+  On a command this policy can't read, an argument with a space is judged
+  the same way (an alias of `rebase -x`). `git rebase -x 'cargo test'`,
+  `git bisect run make test`, `git submodule foreach git pull` don't ask.
+- AC423: `HOME=/x git push` with `remote.origin.mirror=true` in
+  `/x/.gitconfig` mirror-pushed (deleting a remote branch), with
+  `core.hooksPath=/dev/null` a commit skipped a failing pre-commit hook,
+  and `HOME=/x git status` ran a global `core.fsmonitor`;
+  `XDG_CONFIG_HOME` alike. Setting `HOME`, `XDG_CONFIG_HOME` (or Git for
+  Windows' `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`) as a prefix, an
+  `export`/`declare` word or an `env` word now asks at any git command
+  after it on the line, with its own reason. Decision: an empty value and
+  a clearly unchanged one (`HOME=$HOME`, `"$HOME"`, `${HOME}`, `HOME=~`,
+  `XDG_CONFIG_HOME=$HOME/.config`, `~/.config`, itself) stay unasked;
+  everything else asks, also when the assignment only prefixes another
+  program before git (`HOME=/x npm test && git commit`), since that
+  program may run git too.
+- AC424: each of these ran an agent program, and now asks with the
+  far-side-program reason (widened to name them): an `ext::` URL (push,
+  clone, ls-remote, `remote add`, `remote set-url`, `config
+  remote.x.url`, `submodule add`, `--repo=`, an `url.<ext::…>.insteadOf`)
+  once `protocol.ext.allow`/`protocol.allow` is `user` or `always`
+  (measured: both enable it) or `GIT_ALLOW_PROTOCOL` names `ext`; `-c`
+  (also `clone -c`, `git config`) of `protocol.allow`/`protocol.ext.allow`
+  other than `never`, `core.gitProxy`, `core.sshCommand` other than an
+  everyday `ssh`; `GIT_SSH` other than `ssh`; `GIT_SSH_COMMAND` other than
+  an everyday `ssh`; `GIT_PROXY_COMMAND`; `--exec-path=DIR` and
+  `GIT_EXEC_PATH` (measured: fetch and push ran `git-upload-pack` and
+  `git-receive-pack` from it, `ls-remote https://…` its
+  `git-remote-https`, `git pushf` its `git-pushf`; `status` ran nothing,
+  but any subcommand asks). An everyday `ssh` is `ssh`/`/usr/bin/ssh` with
+  `-i`, `-p`, `-l`, flags, `-F /dev/null` and `-o` settings that run or
+  load no program (no `ProxyCommand`, `LocalCommand`, `Include`,
+  `PKCS11Provider`), no quotes or expansions. AC417's earlier answers
+  were: `core.sshCommand`/`GIT_SSH_COMMAND` only counted alongside `-c`
+  push configuration, and their text was judged as a command line (AC418);
+  both still hold. Already rails on every profile, kept: `git config`
+  writes of `core.sshCommand`, `core.gitProxy`, `url.*.insteadOf` and
+  `protocol.*.allow always` (GRAFT-0042's git-config rail), and their
+  `GIT_CONFIG_KEY_n`/`--config-env` forms.
+
+False positives added (rails profile only): `git commit -m 'HOME=/x'`
+(an assignment-looking quoted word counts, so `export "HOME=/x"` does
+too), `HOME=/x npm test && git commit`, `git log --grep=ext::`, `git
+--exec-path=/usr/lib/git-core status`, `GIT_SSH_COMMAND='ssh -o
+"IdentitiesOnly yes"'` (quotes inside), `git -c protocol.allow=user
+status`, and an alias saved before the session given an argument with a
+space that reads as a rail (`git lg --grep 'git push -f x'`).
+
 Known gaps: a saved alias whose name and arguments look harmless (`git
 pa` where `pa` is `push --all`) is only caught when saved on the line; a
 refspec only known when it runs outside `xargs` (`git push origin "$R"`
 with `R=:main` exported earlier) is read as a non-force push; `remote.*.url`
-/ `pushurl` changes (where a push goes) are not rails.
+/ `pushurl` changes (where a push goes) are not rails; `HOME` or
+`GIT_SSH_COMMAND` set without an assignment word (`read HOME`, `printf -v
+HOME`) or by a file the line sources; a program other than git that runs git
+under a changed `HOME` (`HOME=/x make deploy`); a remote helper other than
+`ext` found on a `PATH` the line changes (`PATH=.:$PATH git push x::y`
+runs `./git-remote-x`).
 
 The `--yes` and terminal approvers (CLI) judge these rails too when the
 profile's approval strategy is `git_history_rails`, so `--yes` declines them
 and the prompt does not offer "always".
 
-Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC421:
+Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC424:
 one list per rail kind, the "not rails" list, the protected-push knob in
 both states, policy decisions against allow and deny rules), the CLI's
 `unattended_approvals_refuse_git_history_rails`, `git_rails_follow_the_profile`,

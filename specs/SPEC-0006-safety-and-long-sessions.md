@@ -2746,3 +2746,66 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   with `-c` (git refuses to start: "relative config includes must come
   from files"), `include.path=/dev/null`, `git config --get include.path`,
   `--unset`, mentions in arguments, plain `git push` and `git status`.
+- **AC422** (GRAFT-0215, review fix, iteration 874; amends AC399 and
+  AC418) Under `git_history_rails`, a command git runs from the line is
+  judged like a command line with the rails, as AC418's program values
+  are: `rebase -x`/`--exec` (from `--ex`; attached, `-xCMD`, or in a
+  cluster, `-ix CMD`), `bisect run CMD…`, `submodule [--quiet] foreach
+  [--recursive] CMD…`, the `filter-branch` filters, `difftool
+  -x`/`--extcmd` and the git command `for-each-repo` runs; several words
+  are read both as a command and its arguments and as shell text. Measured
+  with git 2.43 against a local bare repository: `git rebase -x 'git push
+  -f origin HEAD:main' HEAD~1` force-pushed, `git rebase --exec 'git push
+  origin :other'` and `git bisect run git push origin :other` deleted
+  `other`, and `git submodule foreach` (also `--recursive`) ran its
+  command; each is now a risk rail. So is one whose quotes don't close or
+  that is read from `xargs` input, and, on a command this policy can't
+  read (an alias of `rebase -x` saved before the session), an argument
+  holding a space that judges as a rail. Not rails: `git rebase -x 'cargo
+  test'`, `git rebase --exec 'make test'`, `git bisect run make test`,
+  `git submodule foreach git pull`, `git submodule update`.
+- **AC423** (GRAFT-0215, review fix, iteration 875; amends AC421) Under
+  `git_history_rails`, setting `HOME` or `XDG_CONFIG_HOME` (or Git for
+  Windows' `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`) as a prefix, an
+  `export`/`declare` word or an `env` word is a risk rail at any git
+  command after it on the line (in a payload such as `sh -c` too), like
+  `GIT_CONFIG_GLOBAL`: git then reads a global config the agent may have
+  written. Measured with git 2.43 (fake `HOME`): `HOME=/x git push` with
+  `remote.origin.mirror=true` in `/x/.gitconfig` mirror-pushed, deleting a
+  remote branch; `core.hooksPath=/dev/null` there skipped a failing
+  pre-commit hook; `HOME=/x git status` ran a `core.fsmonitor` program;
+  `XDG_CONFIG_HOME=/x` with `/x/git/config` alike. Not rails: an empty
+  value, the same directory (`HOME=$HOME`, `"$HOME"`, `${HOME}`, `HOME=~`,
+  `XDG_CONFIG_HOME=$HOME/.config`, `~/.config`,
+  `XDG_CONFIG_HOME=$XDG_CONFIG_HOME`), a line that runs no git after it
+  (`HOME=/tmp/x cargo test`, `git push; export HOME=/x`).
+- **AC424** (GRAFT-0215, review fix, iteration 876; amends AC416 and
+  AC417) Under `git_history_rails`, a git command that makes git run a
+  program of the line's choosing to reach a remote is a risk rail with
+  AC416's reason. Measured with git 2.43 against a program that writes a
+  marker, each ran it: an `ext::` URL (`git push`, `git clone`, `git
+  ls-remote`, a remote saved with `git remote add e 'ext::…'`, an
+  `url.<ext::…>.insteadOf`) once `protocol.ext.allow` or `protocol.allow`
+  is `user` or `always` or `GIT_ALLOW_PROTOCOL` names `ext`; `GIT_SSH`;
+  `GIT_SSH_COMMAND` and `core.sshCommand`; `GIT_PROXY_COMMAND` and
+  `core.gitProxy` (a `git://` remote); `--exec-path=DIR` and
+  `GIT_EXEC_PATH` (fetch and push ran `git-upload-pack`/`git-receive-pack`
+  from it, `ls-remote https://…` its `git-remote-https`, `git NAME` its
+  `git-NAME`). So: a word of a git command naming an `ext::` transport (any
+  case; a URL, an option's `=ext::` value or an `url.` key); `-c` (or
+  `--config-env`, `clone -c`, a `git config` write) of `protocol.allow` or
+  `protocol.ext.allow` other than `never`, of `core.gitProxy`, of
+  `core.sshCommand` other than an everyday `ssh`, or of an `insteadOf`
+  whose base is an `ext::` URL, on any subcommand; `--exec-path=DIR`; and
+  `GIT_SSH` other than `ssh`, `GIT_SSH_COMMAND` other than an everyday
+  `ssh`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH` or `GIT_ALLOW_PROTOCOL`
+  naming `ext` set (prefix, `export`, `env`) before a git command on the
+  line. An everyday `ssh` is `ssh` or `/usr/bin/ssh` with only `-i`, `-p`,
+  `-l`, flags such as `-v`, `-F /dev/null` and `-o` settings that run or
+  load no program (`IdentitiesOnly`, `StrictHostKeyChecking`, `Port` …;
+  not `ProxyCommand`, `LocalCommand`, `Include`). AC417's push-config
+  pairing keeps its own reason first. Not rails: `GIT_SSH_COMMAND='ssh -i
+  ~/.ssh/deploy -o IdentitiesOnly=yes' git push`, `GIT_SSH=ssh`,
+  `protocol.ext.allow=never`, `protocol.file.allow=always`,
+  `GIT_ALLOW_PROTOCOL=file:https`, an empty `core.gitProxy`, a plain `url.`
+  rewrite, a bare `git --exec-path`, `git commit -m 'support ext:: urls'`.

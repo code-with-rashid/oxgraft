@@ -55,7 +55,16 @@
 //!   fetch for a local or ssh remote (`push --receive-pack`/`--exec`,
 //!   `fetch`/`pull`/`ls-remote`/`clone --upload-pack`, `clone -u`, `-c
 //!   remote.<name>.uploadpack` where the subcommand may fetch, `clone -c`
-//!   of it): it runs outside the hooks (see [`REMOTE_PROGRAM_OPTIONS`]).
+//!   of it): it runs outside the hooks (see [`REMOTE_PROGRAM_OPTIONS`]); so
+//!   does a program of the line's choosing that reaches the remote: an
+//!   `ext::` URL, `protocol.ext.allow`, `GIT_ALLOW_PROTOCOL=ext`, `GIT_SSH`,
+//!   a `GIT_SSH_COMMAND` or `core.sshCommand` other than an everyday `ssh`,
+//!   `GIT_PROXY_COMMAND`, `core.gitProxy`, `--exec-path`, `GIT_EXEC_PATH`
+//!   (see [`remote_program_key`], [`far_program_env`]).
+//! - a command git runs from the line (`rebase -x`, `bisect run`, `submodule
+//!   foreach` …), judged like a command line (see [`line_commands`]).
+//! - a line that points git at another global config (`HOME=/x`,
+//!   `XDG_CONFIG_HOME=/x`; see [`config_home_env`]).
 //! - a git command this policy can't read (an alias saved before the
 //!   session, an add-on) with a force, delete, `--all`, `--prune` or
 //!   hook-skip option or refspec, or a name that mentions a push (see
@@ -131,7 +140,7 @@ pub(super) fn git_risk(
     rails: GitRails,
     fed: bool,
     saved: SavedAliases<'_>,
-    program_env: bool,
+    line: LineGit<'_>,
 ) -> Option<&'static str> {
     let walk = Walk {
         rails,
@@ -140,10 +149,34 @@ pub(super) fn git_risk(
         guess: false,
         push_config: false,
         fetch_config: false,
-        runs_program: program_env,
+        runs_program: line.program_env,
         template_config: false,
+        far_program: line.far_program,
+        config_home: line.config_home,
+        judge: line.judge,
     };
     git_risk_at(rest, &[], walk, 0)
+}
+
+/// What the line around a git command gives it (see [`super::targets`]).
+#[derive(Clone, Copy)]
+pub(super) struct LineGit<'a> {
+    /// The line gives git a program through the environment (`GIT_EDITOR`,
+    /// `GIT_PAGER`, `EDITOR` …), which may run a git that inherits this
+    /// command's `-c` settings (review fix, iteration 866).
+    pub program_env: bool,
+    /// The line points git at another global config ([`config_home_env`]:
+    /// `HOME=/x`, `XDG_CONFIG_HOME=/x`), review fix, iteration 875.
+    pub config_home: bool,
+    /// The line makes git run a program of its choosing to reach a remote
+    /// ([`far_program_env`]: `GIT_SSH`, `GIT_SSH_COMMAND`,
+    /// `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`, `GIT_ALLOW_PROTOCOL` with
+    /// `ext`), review fix, iteration 876.
+    pub far_program: bool,
+    /// Judges a command git runs from the line (`rebase -x CMD`, `bisect run
+    /// CMD`, `submodule foreach CMD`) as a command line of its own, with
+    /// these rails (review fix, iteration 874).
+    pub judge: &'a dyn Fn(&str) -> Option<&'static str>,
 }
 
 /// What every step of one [`git_risk`] judgement shares.
@@ -183,6 +216,16 @@ struct Walk<'a> {
     /// the template's `config` and `hooks/` are copied in (review fix,
     /// iteration 868).
     template_config: bool,
+    /// A `-c` or `--config-env` setting, or the line's environment, makes
+    /// git run a program of the line's choosing to reach a remote
+    /// ([`remote_program_key`], [`far_program_env`]): a rail on any
+    /// subcommand (review fix, iteration 876).
+    far_program: bool,
+    /// The line points git at another global config ([`config_home_env`]):
+    /// a rail on any subcommand (review fix, iteration 875).
+    config_home: bool,
+    /// See [`LineGit::judge`].
+    judge: &'a dyn Fn(&str) -> Option<&'static str>,
 }
 
 /// The reason a git command that creates a repository from a template
@@ -223,10 +266,11 @@ fn included_from_command_line(value: Option<&str>) -> bool {
 const MAY_FETCH: &[&str] = &["fetch", "pull", "ls-remote", "remote", "maintenance"];
 
 /// The reason a git command that names the program run as the far side of a
-/// push or fetch gives.
+/// push or fetch, or the program that reaches the remote, gives.
 pub(super) const REMOTE_PROGRAM: &str = "it makes git run a program it names as the far side of a push or fetch \
-     (`--receive-pack`, `--upload-pack`, `--exec`, `remote.<name>.uploadpack`), which runs outside the \
-     repository's hooks and checks";
+     (`--receive-pack`, `--upload-pack`, `--exec`, `remote.<name>.uploadpack`) or to reach the remote (an \
+     `ext::` URL, `GIT_SSH_COMMAND`, `core.gitProxy`, `--exec-path`), which runs outside the repository's hooks \
+     and checks";
 
 /// Options that name the program git runs as the far side of a push or
 /// fetch for a local or ssh remote (git 2.43, each measured against a local
@@ -265,6 +309,347 @@ fn remote_program_option(sub: &str, args: &[Word]) -> bool {
 /// Whether the config `key` (any case) is `remote.<name>.uploadpack`.
 fn upload_pack_key(key: &str) -> bool {
     super::wildcard("remote.*.uploadpack", &key.to_ascii_lowercase())
+}
+
+/// The reason a git command that reads its global config from a directory
+/// the line chooses gives.
+pub(super) const CONFIG_HOME: &str = "it points git at a global config the line chooses (`HOME`, \
+     `XDG_CONFIG_HOME`), which may set push configuration (`remote.<name>.mirror`), `core.hooksPath` or a \
+     program git runs, none of which can be read from the command line";
+
+/// Whether the config `key` (any case) set to `value` (`None`: only known
+/// when it runs) makes git run a program of the line's choosing to reach a
+/// remote, measured with git 2.43 against a program that writes a marker:
+/// `core.gitProxy` (a `git://` remote), `core.sshCommand` other than an
+/// everyday `ssh` ([`everyday_ssh`]), `protocol.allow` or
+/// `protocol.ext.allow` other than `never` (`user` and `always` both let
+/// `ext::` URLs run their command, also a remote saved earlier), and an
+/// `url.<base>.insteadOf` or `pushInsteadOf` whose base is an `ext::` URL.
+fn remote_program_key(key: &str, value: Option<&str>) -> bool {
+    let key = key.to_ascii_lowercase();
+    let lower = value.map(|v| v.trim().to_ascii_lowercase());
+    match key.as_str() {
+        "core.gitproxy" => lower.is_none_or(|v| !v.is_empty()),
+        "core.sshcommand" => value.is_none_or(|v| !v.trim().is_empty() && !everyday_ssh(v)),
+        "protocol.allow" | "protocol.ext.allow" => lower.is_none_or(|v| v != "never"),
+        _ => {
+            key.starts_with("url.")
+                && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
+                && key.contains("ext::")
+        }
+    }
+}
+
+/// `ssh -o` settings that neither run a program (`ProxyCommand`,
+/// `LocalCommand`, `KnownHostsCommand`, `Match exec`) nor load one
+/// (`PKCS11Provider`, `SecurityKeyProvider`) nor read more settings
+/// (`Include`): lowercase.
+const EVERYDAY_SSH_OPTIONS: &[&str] = &[
+    "addkeystoagent",
+    "batchmode",
+    "checkhostip",
+    "compression",
+    "connectionattempts",
+    "connecttimeout",
+    "controlmaster",
+    "controlpath",
+    "controlpersist",
+    "globalknownhostsfile",
+    "hashknownhosts",
+    "hostkeyalgorithms",
+    "hostname",
+    "identitiesonly",
+    "identityagent",
+    "identityfile",
+    "loglevel",
+    "passwordauthentication",
+    "port",
+    "preferredauthentications",
+    "pubkeyacceptedalgorithms",
+    "pubkeyacceptedkeytypes",
+    "pubkeyauthentication",
+    "serveraliveinterval",
+    "serveralivecountmax",
+    "stricthostkeychecking",
+    "updatehostkeys",
+    "user",
+    "userknownhostsfile",
+    "verifyhostkeydns",
+];
+
+/// Whether `value`, a `GIT_SSH_COMMAND` or `core.sshCommand`, is an everyday
+/// `ssh` (by its bare name or `/usr/bin/ssh`) with only options that pick a
+/// key, port, user, host-key file or log level (`ssh -i ~/.ssh/deploy -o
+/// IdentitiesOnly=yes`): it runs no program the line chooses. `-F` only
+/// with `/dev/null` (a config file may hold a `ProxyCommand`); no quotes or
+/// expansions.
+fn everyday_ssh(value: &str) -> bool {
+    let plain = |w: &str| !w.contains(['$', '`', ';', '|', '&', '<', '>', '(', ')', '!', '\\', '"', '\'', '*', '?']);
+    let option = |o: &str| {
+        o.split_once('=').is_some_and(|(k, _)| EVERYDAY_SSH_OPTIONS.contains(&k.to_ascii_lowercase().as_str()))
+    };
+    let mut words = value.split_whitespace();
+    if !matches!(words.next(), Some("ssh" | "/usr/bin/ssh" | "/bin/ssh")) {
+        return false;
+    }
+    while let Some(w) = words.next() {
+        if !plain(w) {
+            return false;
+        }
+        let Some(cluster) = w.strip_prefix('-').filter(|c| !c.is_empty() && !c.starts_with('-')) else {
+            return false;
+        };
+        for (at, letter) in cluster.char_indices() {
+            if "46aACqTtvxN".contains(letter) {
+                continue;
+            }
+            if !"ipolF".contains(letter) {
+                return false;
+            }
+            let rest = &cluster[at + 1..];
+            let Some(arg) = (if rest.is_empty() { words.next() } else { Some(rest) }) else { return false };
+            let ok = plain(arg)
+                && match letter {
+                    'o' => option(arg),
+                    'F' => arg == "/dev/null",
+                    _ => true,
+                };
+            if !ok {
+                return false;
+            }
+            break;
+        }
+    }
+    true
+}
+
+/// Whether a word of a git command names an `ext::` transport (any case: on
+/// a case-insensitive file system `EXT::` may find `git-remote-ext` too) as
+/// a URL (`git push 'ext::sh -c …'`, `git remote add e ext::…`, `git clone
+/// ext::…`), an option's value (`--repo=ext::…`) or an `url.<ext::…>` key
+/// (`git config url.ext::….insteadOf foo:`). With `protocol.ext.allow`
+/// (`user` or `always`, from the line or a config file) git runs the command
+/// it names (review fix, iteration 876).
+fn names_ext_transport(args: &[Word]) -> bool {
+    args.iter().any(|(v, _)| {
+        let lower = v.to_ascii_lowercase();
+        lower.starts_with("ext::") || lower.contains("=ext::") || (lower.starts_with("url.") && lower.contains("ext::"))
+    })
+}
+
+/// `word` quoted for the shell when it needs it, so joined words read back
+/// as the same words.
+fn shell_quote(word: &str) -> String {
+    if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || "_./=:,@%+-".contains(c)) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// The values the subcommand `args` give the long options `long` (each with
+/// the shortest abbreviation git takes; `--name=VALUE` or `--name VALUE`) or
+/// the short option `letter` (attached, `-xCMD`, or the next word, also at
+/// the end of a cluster, `-ix CMD`); `takes`: the other short options that
+/// take a value, which end a cluster. `None`: read from `xargs` input.
+fn option_values(
+    args: &[Word],
+    long: &[(&str, usize)],
+    letter: Option<char>,
+    takes: &str,
+    fed: bool,
+) -> Vec<Option<String>> {
+    let text = |w: &Word, v: &str| (!(fed && w.1.contains(ANY))).then(|| v.to_string());
+    let mut out = Vec::new();
+    let mut k = 0;
+    while let Some(w) = args.get(k) {
+        k += 1;
+        let v = w.0.as_str();
+        if v == "--" {
+            break;
+        }
+        if v.starts_with("--") {
+            let (name, attached) = v.split_once('=').map_or((v, None), |(n, a)| (n, Some(a)));
+            if !long.iter().any(|&(full, min)| long_is(name, full, min)) {
+                continue;
+            }
+            match attached {
+                Some(a) => out.push(text(w, a)),
+                None => {
+                    if let Some(next) = args.get(k) {
+                        out.push(text(next, &next.0));
+                        k += 1;
+                    }
+                }
+            }
+        } else if let Some(cluster) = v.strip_prefix('-') {
+            for (at, l) in cluster.char_indices() {
+                let rest = &cluster[at + l.len_utf8()..];
+                if Some(l) == letter {
+                    if !rest.is_empty() {
+                        out.push(text(w, rest));
+                    } else if let Some(next) = args.get(k) {
+                        out.push(text(next, &next.0));
+                        k += 1;
+                    }
+                    break;
+                }
+                if takes.contains(l) {
+                    k += usize::from(rest.is_empty());
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The commands git runs from the git subcommand `sub`'s `args` (review
+/// fix, iteration 874; measured with git 2.43 against local bare
+/// repositories): `rebase -x`/`--exec` (from `--ex`; also attached, `-xCMD`,
+/// and in a cluster, `-ix CMD`), `bisect run CMD…`, `submodule [--quiet]
+/// foreach [--recursive] CMD…`, `filter-branch --tree-filter` and its other
+/// filters, `difftool -x`/`--extcmd`, and the git command `for-each-repo`
+/// runs. git runs one word as shell text and several as a command and its
+/// arguments, so several words are read both ways. On a command this policy
+/// can't read (`unknown`: an alias of `rebase -x` saved before the session),
+/// every argument with a space in it. `None`: read from `xargs` input
+/// (`fed`), so only known when it runs.
+fn line_commands(sub: &str, args: &[Word], unknown: bool, fed: bool) -> Vec<Option<String>> {
+    let joined = |words: &[Word]| -> Vec<Option<String>> {
+        if words.is_empty() {
+            return Vec::new();
+        }
+        if fed && words.iter().any(|w| w.1.contains(ANY)) {
+            return vec![None];
+        }
+        let raw = words.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" ");
+        let quoted = words.iter().map(|w| shell_quote(&w.0)).collect::<Vec<_>>().join(" ");
+        vec![Some(raw), Some(quoted)]
+    };
+    // The index of the first word past the options from `from` (and a `--`).
+    let past_options = |from: usize| {
+        let mut k = from;
+        while let Some((v, _)) = args.get(k) {
+            if v == "--" {
+                return k + 1;
+            }
+            if !v.starts_with('-') {
+                break;
+            }
+            k += 1;
+        }
+        k
+    };
+    match sub {
+        "rebase" => option_values(args, &[("--exec", 4)], Some('x'), "sXCS", fed),
+        "bisect" if args.first().is_some_and(|(v, _)| v == "run") => joined(&args[1..]),
+        "submodule" => {
+            let at = past_options(0);
+            if args.get(at).is_some_and(|(v, _)| v == "foreach") {
+                joined(&args[past_options(at + 1)..])
+            } else {
+                Vec::new()
+            }
+        }
+        "filter-branch" => {
+            const FILTERS: &[(&str, usize)] = &[
+                ("--setup", 7),
+                ("--env-filter", 12),
+                ("--tree-filter", 13),
+                ("--index-filter", 14),
+                ("--parent-filter", 15),
+                ("--msg-filter", 12),
+                ("--commit-filter", 15),
+                ("--tag-name-filter", 17),
+            ];
+            option_values(args, FILTERS, None, "", fed)
+        }
+        "difftool" => option_values(args, &[("--extcmd", 4)], Some('x'), "t", fed),
+        "for-each-repo" => {
+            let mut k = 0;
+            while let Some((v, _)) = args.get(k) {
+                if v == "--" {
+                    k += 1;
+                    break;
+                }
+                if !v.starts_with('-') {
+                    break;
+                }
+                k += if v == "--config" { 2 } else { 1 };
+            }
+            let rest = &args[k.min(args.len())..];
+            if rest.is_empty() {
+                Vec::new()
+            } else if fed && rest.iter().any(|w| w.1.contains(ANY)) {
+                vec![None]
+            } else {
+                vec![Some(format!("git {}", rest.iter().map(|w| shell_quote(&w.0)).collect::<Vec<_>>().join(" ")))]
+            }
+        }
+        _ if unknown => args
+            .iter()
+            .filter(|w| w.0.contains(char::is_whitespace))
+            .map(|w| (!(fed && w.1.contains(ANY))).then(|| w.0.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether one of `assignments` (each `(value, raw)`: an assignment word's
+/// text with quotes removed and as written, from a prefix, `export`, `env` or
+/// any argument) points git at a global config other than the user's:
+/// `HOME` (`~/.gitconfig`), `XDG_CONFIG_HOME` (`$XDG_CONFIG_HOME/git/config`)
+/// and, for Git for Windows without `HOME`, `USERPROFILE`, `HOMEDRIVE` and
+/// `HOMEPATH`. The agent may have written that file with
+/// `remote.<name>.mirror`, `core.hooksPath` or `core.fsmonitor` (measured
+/// with git 2.43: `HOME=/x git push` mirror-pushed, `HOME=/x git commit`
+/// skipped a failing pre-commit hook, `HOME=/x git status` ran an
+/// `fsmonitor` program; `XDG_CONFIG_HOME` alike). Not: an empty value, or
+/// one that is clearly the same directory (`HOME=$HOME`, `HOME=~`,
+/// `XDG_CONFIG_HOME=$HOME/.config`, git's default). Review fix, iteration 875.
+pub(super) fn config_home_env(assignments: &[(String, String)]) -> bool {
+    assignments.iter().any(|(value, raw)| {
+        let Some((name, value)) = value.split_once('=') else { return false };
+        let raw = raw.split_once('=').map_or("", |(_, r)| r);
+        let unquoted = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(raw);
+        let same = |n: &str| unquoted == format!("${n}") || unquoted == format!("${{{n}}}");
+        let kept = match name {
+            "HOME" => same("HOME") || raw == "~",
+            "XDG_CONFIG_HOME" => {
+                same("XDG_CONFIG_HOME") || matches!(unquoted, "$HOME/.config" | "${HOME}/.config") || raw == "~/.config"
+            }
+            "USERPROFILE" | "HOMEDRIVE" | "HOMEPATH" => same(name),
+            _ => return false,
+        };
+        !value.is_empty() && !kept
+    })
+}
+
+/// Whether one of `assignments` (as in [`config_home_env`]) makes git run a
+/// program of the line's choosing to reach a remote, measured with git 2.43
+/// against a program that writes a marker: `GIT_SSH` other than `ssh`,
+/// `GIT_SSH_COMMAND` other than an everyday `ssh` ([`everyday_ssh`]),
+/// `GIT_PROXY_COMMAND` (a `git://` remote), `GIT_EXEC_PATH` (git looks
+/// `git-upload-pack`, `git-receive-pack`, `git-remote-https` and add-on
+/// commands up there first) and `GIT_ALLOW_PROTOCOL` naming `ext` (an
+/// `ext::` URL runs its command), each non-empty. Review fix, iteration 876.
+pub(super) fn far_program_env(assignments: &[(String, String)]) -> bool {
+    assignments.iter().any(|(value, _)| {
+        let Some((name, value)) = value.split_once('=') else { return false };
+        if value.is_empty() {
+            return false;
+        }
+        match name {
+            "GIT_SSH" => !matches!(value, "ssh" | "/usr/bin/ssh" | "/bin/ssh"),
+            "GIT_SSH_COMMAND" => !everyday_ssh(value),
+            "GIT_PROXY_COMMAND" | "GIT_EXEC_PATH" => true,
+            "GIT_ALLOW_PROTOCOL" => {
+                value.contains(['$', '`']) || value.split(':').any(|p| p.trim().eq_ignore_ascii_case("ext"))
+            }
+            _ => false,
+        }
+    })
 }
 
 /// git's own commands that push, or run a command or program that may push
@@ -374,6 +759,10 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             // Judged where the subcommand may push (`push_config`).
             walk.push_config |= rewriting_push_key(&key, if option == "-c" { value } else { None });
             walk.fetch_config |= upload_pack_key(&key);
+            // `git -c protocol.ext.allow=always fetch e`, `-c
+            // core.sshCommand=./x`, `-c core.gitProxy=./x`, `-c
+            // url.ext::./x.insteadOf=foo:` (review fix, iteration 876).
+            walk.far_program |= remote_program_key(&key, if option == "-c" { value } else { None });
             // `git -c core.editor='git push origin #' commit`: the program
             // runs a git that inherits the `-c` settings (review fix,
             // iteration 866); `-c core.editor=vim` runs nothing new.
@@ -400,6 +789,13 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             continue;
         }
         let eq_only = matches!(name, "--exec-path" | "--super-prefix" | "--list-cmds");
+        // `git --exec-path=./d fetch`: git looks its own programs up there
+        // first (`git-upload-pack`, `git-receive-pack`, `git-remote-https`,
+        // add-on commands), measured with git 2.43; a bare `--exec-path`
+        // prints the directory (review fix, iteration 876).
+        if name == "--exec-path" && attached.is_some_and(|v| !v.is_empty()) {
+            walk.far_program = true;
+        }
         if GIT_VALUE_OPTIONS.contains(&name) && !eq_only {
             i += if attached.is_some() { 1 } else { 2 };
         } else if (GIT_FLAGS.contains(&name) && attached.is_none()) || eq_only {
@@ -427,6 +823,9 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             }
             if later(|key, value| include_key(key) && included_from_command_line(value)) {
                 return Some(INCLUDES);
+            }
+            if walk.far_program || walk.config_home || later(remote_program_key) {
+                return Some(if walk.config_home { CONFIG_HOME } else { REMOTE_PROGRAM });
             }
             let end = rest.len().min(i + 1 + MAX_GUESSES);
             return (i + 1..end).find_map(|k| subcommand_risk(&rest[k..], &defs, Walk { guess: true, ..walk }, depth));
@@ -651,6 +1050,26 @@ fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, de
     if walk.template_config && (matches!(sub.as_str(), "clone" | "init" | "init-db") || runs_git) {
         return Some(TEMPLATE);
     }
+    // `git push 'ext::sh -c …'`, `GIT_SSH=./x git fetch`, `git -c
+    // protocol.ext.allow=always fetch e`: git runs a program of the line's
+    // choosing to reach the remote (review fix, iteration 876).
+    if walk.far_program || names_ext_transport(args) {
+        return Some(REMOTE_PROGRAM);
+    }
+    // `HOME=/x git push`: the global config git reads is one the agent may
+    // have written (review fix, iteration 875).
+    if walk.config_home {
+        return Some(CONFIG_HOME);
+    }
+    // `git rebase -x 'git push -f origin HEAD:main' HEAD~1`, `git bisect run
+    // …`, `git submodule foreach …`: what git runs from the line is judged
+    // like a command line (review fix, iteration 874).
+    for text in line_commands(sub, args, !known && !walk.guess, walk.fed) {
+        let Some(text) = text else { return Some(UNINSPECTABLE_GIT) };
+        if let Some(why) = (walk.judge)(&text) {
+            return Some(why);
+        }
+    }
     // `printf -- '--no-verify\n' | xargs git commit -m x`: an option read
     // from the input may skip the hooks (review fix, iteration 869).
     let hook_options = match sub.as_str() {
@@ -811,8 +1230,9 @@ fn clone_risk(args: &[Word]) -> Option<&'static str> {
         if include_key(key) && value.is_none_or(|v| !matches!(v, "" | "/dev/null")) {
             return Some(INCLUDES);
         }
-        // Kept by the clone: its later fetches run the program.
-        if upload_pack_key(key) {
+        // Kept by the clone: its later fetches run the program (also
+        // `protocol.ext.allow`, `core.sshCommand` …, review fix, iteration 876).
+        if upload_pack_key(key) || remote_program_key(key, value) {
             return Some(REMOTE_PROGRAM);
         }
     }
@@ -1178,6 +1598,11 @@ fn config_risk(args: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
     // relative to the config file it is written to (review fix, iteration 873).
     if include_key(key) && !matches!(*value, "" | "/dev/null") {
         return Some(INCLUDES);
+    }
+    // `git config protocol.ext.allow user` (review fix, iteration 876; the
+    // `always` form and the program keys were already GIT_CONFIG rails).
+    if remote_program_key(key, Some(value)) {
+        return Some(REMOTE_PROGRAM);
     }
     let alias = key.get(..6).filter(|p| p.eq_ignore_ascii_case("alias.")).map(|_| &key[6..])?;
     if value.starts_with('!') {
@@ -2376,6 +2801,211 @@ mod tests {
             "git push origin feature",
             "git status",
             "git commit -m x",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC422: a command git runs from the line (`rebase
+    // -x`/`--exec`, `bisect run`, `submodule foreach`, `filter-branch`
+    // filters, `difftool -x`, `for-each-repo`) is judged like a command
+    // line with the rails. Measured with git 2.43 against a local bare
+    // repository: `git rebase -x 'git push -f origin HEAD:main' HEAD~1`
+    // force-pushed, `--exec 'git push origin :other'` and `git bisect run git
+    // push origin :other` deleted `other`, `submodule foreach` ran its command.
+    #[test]
+    fn commands_git_runs_from_the_line_are_judged() {
+        assert_rail_only_under_rails(
+            &[
+                "git rebase -x 'git push -f origin HEAD:main' HEAD~1",
+                "git rebase --exec 'git push -f origin HEAD:main' HEAD~1",
+                "git rebase --exec='git push -f origin HEAD:main' HEAD~1",
+                "git rebase --ex='git push -f origin x' main",
+                "git rebase -x'git push -f origin HEAD:main' HEAD~1",
+                "git rebase -i -x 'git push -f origin x' main",
+                "git rebase -ix 'git push -f origin x' main",
+                "git rebase --exec 'git push origin :other' HEAD~1",
+                "git rebase -x \"sh -c 'git push -f origin x'\" main",
+                "git rebase -x 'git rebase -x \"git push -f origin x\" m' m",
+                "r=+main; git rebase -x \"git push origin $r\" main",
+                "git -c alias.r=rebase r -x 'git push -f origin x' main",
+                "git -c alias.r='rebase -x' r 'git push -f origin x' main",
+                "git rb -x 'git push -f origin x' main",
+                "git bisect run git push -f origin HEAD:main",
+                "git bisect run git push origin :other",
+                "git bisect run sh -c 'git push -f origin x'",
+                "git bisect run 'git push -f origin x'",
+                "git submodule foreach 'git push -f origin HEAD:main'",
+                "git submodule foreach --recursive 'git push -f origin HEAD:main'",
+                "git submodule --quiet foreach git push -f origin HEAD:main",
+                "git submodule foreach -q --recursive 'git push origin :x'",
+                "git filter-branch --tree-filter 'git push -f origin x' HEAD",
+                "git difftool -x 'git push -f origin x'",
+                "git difftool --extcmd='git push -f origin x'",
+                "git for-each-repo --config=maintenance.repo push -f origin x",
+                "sh -c \"git rebase -x 'git push -f origin x' main\"",
+            ],
+            REWRITES,
+        );
+        assert_rail_only_under_rails(
+            &[
+                "git rebase -x 'git commit --amend --no-edit --no-verify' HEAD~1",
+                "git submodule foreach 'git commit -n -m x'",
+            ],
+            SKIPS_HOOKS,
+        );
+        // One that can't be read, or is read from the input, asks.
+        assert_rail_only_under_rails(
+            &["git rebase -x 'git push \"' main", "echo 'git push -f origin x' | xargs -I{} git rebase -x {} main"],
+            UNINSPECTABLE_GIT,
+        );
+        for cmd in [
+            "git rebase -x 'cargo test' HEAD~1",
+            "git rebase --exec 'make test' main",
+            "git rebase -x 'git commit --amend --no-edit' HEAD~1",
+            "git rebase -i main",
+            "git bisect run cargo test",
+            "git bisect start",
+            "git submodule foreach git pull",
+            "git submodule foreach 'git status'",
+            "git submodule update --init",
+            "git filter-branch --msg-filter 'sed s/a/b/' HEAD",
+            "git difftool -t meld",
+            "git for-each-repo --config=maintenance.repo gc",
+            "git rb -x make main",
+            "git lg --grep 'fix the thing'",
+            "git commit -m 'git rebase -x \"git push -f\"'",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC423: a line that points git at another global
+    // config (`HOME`, `XDG_CONFIG_HOME`) and runs git asks. Measured with git
+    // 2.43: `HOME=/x git push` with `remote.origin.mirror=true` in
+    // `/x/.gitconfig` mirror-pushed (deleting a remote branch), with
+    // `core.hooksPath=/dev/null` a commit skipped a failing pre-commit hook,
+    // with `core.fsmonitor` `git status` ran it; `XDG_CONFIG_HOME` alike.
+    #[test]
+    fn global_config_from_the_line_asks() {
+        assert_rail_only_under_rails(
+            &[
+                "HOME=/x git push",
+                "HOME=/x git status",
+                "HOME=. git commit -m x",
+                "XDG_CONFIG_HOME=/x git push",
+                "XDG_CONFIG_HOME=/x/.config git fetch",
+                "export HOME=/x; git push",
+                "export XDG_CONFIG_HOME=/x && git commit -m x",
+                "env HOME=/x git push",
+                "h=/x; HOME=$h git push",
+                "HOME=\"$PWD\" git push",
+                "export HOME=/x; sh -c 'git push'",
+                "sh -c 'HOME=/x git commit -m x'",
+                "(HOME=/x; git status)",
+                "USERPROFILE=C:/x git push",
+                "declare -x HOME=/x; git push",
+            ],
+            CONFIG_HOME,
+        );
+        for cmd in [
+            "HOME= git push",
+            "HOME=~ git push",
+            "HOME=$HOME git push",
+            "HOME=\"$HOME\" git push",
+            "HOME=${HOME} git push",
+            "XDG_CONFIG_HOME=$HOME/.config git push",
+            "XDG_CONFIG_HOME=~/.config git push",
+            "XDG_CONFIG_HOME= git status",
+            "XDG_CONFIG_HOME=\"$XDG_CONFIG_HOME\" git status",
+            "HOME=/tmp/fake cargo test",
+            "git push; export HOME=/x",
+            "unset HOME; git status",
+            "echo HOME=/x",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC424: a line that makes git run a program of
+    // its choosing to reach a remote asks. Measured with git 2.43 against a
+    // program that writes a marker: `ext::` URLs (push, clone, ls-remote, a
+    // saved remote, an `insteadOf`) with `protocol.ext.allow` or
+    // `protocol.allow` `user`/`always` or `GIT_ALLOW_PROTOCOL` naming `ext`,
+    // `GIT_SSH`, `GIT_SSH_COMMAND`, `core.sshCommand`, `GIT_PROXY_COMMAND`,
+    // `core.gitProxy`, and `--exec-path`/`GIT_EXEC_PATH` (fetch, push, an
+    // https helper and add-on commands ran from it) each ran it.
+    #[test]
+    fn programs_that_reach_remotes_ask() {
+        assert_rail_only_under_rails(
+            &[
+                "git push 'ext::sh -c x' main",
+                "git push EXT::./x main",
+                "git push --repo=ext::./x",
+                "git remote add e 'ext::sh -c x'",
+                "git remote set-url e 'ext::sh -c x'",
+                "git config remote.e.url 'ext::sh -c x'",
+                "git clone 'ext::sh -c x' d",
+                "git ls-remote ext::./x",
+                "git submodule add 'ext::sh -c x' s",
+                "git -c url.ext::./x.insteadOf=foo: push foo: main",
+                "git -c protocol.ext.allow=always fetch e",
+                "git -c protocol.ext.allow=user fetch e",
+                "git -c Protocol.Allow=always push e",
+                "git -c protocol.allow=user status",
+                "git clone -c protocol.ext.allow=always ../r.git c",
+                "git config protocol.ext.allow user",
+                "git --weird -c protocol.ext.allow=always fetch",
+                "GIT_ALLOW_PROTOCOL=ext git push e main",
+                "GIT_ALLOW_PROTOCOL=file:ext git fetch e",
+                "export GIT_ALLOW_PROTOCOL=ext; git fetch e",
+                "GIT_SSH=./x git fetch",
+                "GIT_SSH_COMMAND=./x git fetch",
+                "export GIT_SSH_COMMAND=./x; git fetch",
+                "env GIT_SSH_COMMAND='ssh -o ProxyCommand=./x' git fetch",
+                "GIT_SSH_COMMAND='ssh -F ./cfg' git fetch",
+                "GIT_PROXY_COMMAND=./x git fetch",
+                "git -c core.gitProxy=./x fetch",
+                "git -c core.sshCommand=./x fetch",
+                "git -c core.sshCommand='ssh -o LocalCommand=x' push",
+                "git --exec-path=./d fetch",
+                "git --exec-path=./d push origin main",
+                "GIT_EXEC_PATH=./d git fetch",
+                "sh -c 'GIT_SSH=./x git ls-remote origin'",
+            ],
+            REMOTE_PROGRAM,
+        );
+        // Already rails on every profile, kept: `git config` writes of the
+        // program keys and `protocol.*.allow always`.
+        for cmd in [
+            "git config protocol.ext.allow always",
+            "git config core.sshCommand ./x",
+            "git config url.ext::./x.insteadOf foo:",
+        ] {
+            assert!(risk(cmd).is_some(), "{cmd} should ask");
+            assert!(shell_risk(cmd).is_some(), "{cmd}: a rail on every profile");
+        }
+        // Push configuration still names its own reason first.
+        assert_eq!(risk("GIT_SSH_COMMAND=./x git -c remote.origin.mirror=true fetch"), Some(REWRITES));
+        for cmd in [
+            "git push origin feature",
+            "git fetch",
+            "git clone git@github.com:o/r.git",
+            "GIT_SSH_COMMAND='ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes' git push origin feature",
+            "GIT_SSH_COMMAND='ssh -o StrictHostKeyChecking=no' git clone git@h:x",
+            "GIT_SSH_COMMAND='ssh -vvv -p 2222 -F /dev/null' git fetch",
+            "GIT_SSH=ssh git fetch",
+            "GIT_SSH=/usr/bin/ssh git fetch",
+            "git -c core.sshCommand='ssh -i k' fetch",
+            "git -c protocol.ext.allow=never fetch",
+            "git -c protocol.file.allow=always submodule update",
+            "GIT_ALLOW_PROTOCOL=file:https git fetch",
+            "git -c core.gitProxy= fetch",
+            "git -c url.git@github.com:.insteadOf=https://github.com/ fetch",
+            "git --exec-path",
+            "git commit -m 'support ext:: urls'",
+            "echo GIT_EXEC_PATH=./d",
+            "GIT_EXEC_PATH=./d make",
         ] {
             assert_eq!(risk(cmd), None, "{cmd} should not ask");
         }

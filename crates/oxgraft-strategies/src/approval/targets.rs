@@ -55,9 +55,9 @@ use std::rc::Rc;
 use super::history::{self, GitRails};
 use super::signals;
 use super::wrappers::{
-    ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, git_call, git_key_runs_programs,
-    here_strings, prefix_assignments, program, shell_script_args, shell_sets, source_words, split_quoted, text_words,
-    unwrap,
+    ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_texts, assignment_words, command_args, git_call,
+    git_key_runs_programs, here_strings, prefix_assignments, program, shell_script_args, shell_sets, source_words,
+    split_quoted, text_words, unwrap,
 };
 
 const DELETES: &str =
@@ -2984,6 +2984,14 @@ struct Cx<'a> {
     /// ([`sets_program_env`]): a git it runs inherits a git command's `-c`
     /// settings (GRAFT-0215, review fix, iteration 866; with `git` only).
     git_program_env: bool,
+    /// The line so far points git at another global config
+    /// ([`history::config_home_env`]: `HOME=/x`, `export XDG_CONFIG_HOME=/x`):
+    /// review fix, iteration 875; with `git` only.
+    git_config_home: bool,
+    /// The line so far makes git run a program of its choosing to reach a
+    /// remote ([`history::far_program_env`]: `GIT_SSH`, `GIT_EXEC_PATH` …):
+    /// review fix, iteration 876; with `git` only.
+    git_far_program: bool,
 }
 
 impl Cx<'_> {
@@ -3165,6 +3173,14 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
         // be read asks (GRAFT-0215, review fix, iteration 867).
         if cx.git.is_some() && sets_program_env(part) {
             cx.git_program_env = true;
+        }
+        // `HOME=/x git push`, `export XDG_CONFIG_HOME=/x`, `env GIT_SSH=./x
+        // git fetch`: sticky for the rest of the line, as an export may
+        // reach a later git (review fixes, iterations 875 and 876).
+        if cx.git.is_some() {
+            let assignments = assignment_texts(part);
+            cx.git_config_home |= history::config_home_env(&assignments);
+            cx.git_far_program |= history::far_program_env(&assignments);
         }
         for word in text_words(part) {
             if let Some((name, value)) = word.split_once('=')
@@ -5230,7 +5246,15 @@ fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
             (deletes && any(&words, &|r| r != Reach::Inside)).then_some(DELETES)
         }
         "git" => git_clean(rest, cx).or_else(|| {
-            cx.git.and_then(|rails| history::git_risk(rest, rails, cx.fed, cx.git_aliases, cx.git_program_env))
+            cx.git.and_then(|rails| {
+                let line = history::LineGit {
+                    program_env: cx.git_program_env,
+                    config_home: cx.git_config_home,
+                    far_program: cx.git_far_program,
+                    judge: &|text| git_line_command(text, cx, rails),
+                };
+                history::git_risk(rest, rails, cx.fed, cx.git_aliases, line)
+            })
         }),
         "chmod" | "chown" | "chgrp" => {
             let (mut targets, flags) = operands(rest, "", &["reference"]);
@@ -5253,6 +5277,28 @@ fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// Why `text`, a command git runs from the line (`rebase -x CMD`, `bisect run
+/// CMD`, `submodule foreach CMD`), is a rail when judged as a line of its
+/// own with the git history rails, like a program value of AC418
+/// (GRAFT-0215, review fix, iteration 874): one whose quotes don't close
+/// asks, as does one nested deeper than [`MAX_LEVELS`].
+fn git_line_command(text: &str, cx: Cx<'_>, rails: GitRails) -> Option<&'static str> {
+    thread_local! {
+        static NESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    if command_args(text).is_none() {
+        return Some(history::UNINSPECTABLE_GIT);
+    }
+    let nested = NESTED.get();
+    if nested >= MAX_LEVELS {
+        return Some(TOO_DEEP);
+    }
+    NESTED.set(nested + 1);
+    let why = super::rails::git_history_risk_in(text, cx.roots, rails);
+    NESTED.set(nested);
+    why
 }
 
 /// `find START… EXPR` that deletes (`-delete`, `-exec rm …`): a rail when a

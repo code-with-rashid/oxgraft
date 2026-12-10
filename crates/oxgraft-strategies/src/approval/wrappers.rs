@@ -2243,6 +2243,18 @@ pub(super) fn assignment_words(part: &str) -> Option<Vec<String>> {
     (!toks.is_empty() && toks.iter().all(assigns)).then(|| toks.into_iter().map(|t| t.value).collect())
 }
 
+/// The words of `part` that read as assignments once quotes are removed (a
+/// prefix, an `export`, `declare` or `env` word, or any argument), each as
+/// `(value, raw)`: its text with quotes removed and as written (GRAFT-0215,
+/// review fix, iteration 875).
+pub(super) fn assignment_texts(part: &str) -> Vec<(String, String)> {
+    let Some(toks) = tokens(part) else { return Vec::new() };
+    toks.into_iter()
+        .filter(|t| is_assignment(&t.value))
+        .map(|t| (t.value.clone(), part.get(t.start..t.end).unwrap_or_default().to_string()))
+        .collect()
+}
+
 /// The values of the words of `part` that were quoted or are assignments
 /// (`x='rm -r ~'`, `<<< 'rm -r ~'`), or the whole part when a quote is left
 /// open: where a command held as text may hide (review fix 387).
