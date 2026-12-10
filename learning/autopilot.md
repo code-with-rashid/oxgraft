@@ -233,7 +233,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
   - [x] (894–895) GRAFT-0217: Oxgraft's own git commands ignore `refs/replace/` (`GIT_NO_REPLACE_OBJECTS=1`)
   - [x] (896–897) GRAFT-0218: stdio MCP servers stopped in steps (close stdin, SIGTERM group, SIGKILL)
 - [x] Independent regression review of 885–897: report review-regress14: 1 serious (PRE), 2 correctness, 5 minor
-  - [ ] (898–900) git rails: second repository's config (`--git-dir`, `GIT_DIR`, `-C`, `cd` plus writes to `<dir>/config`), `wait -p HOME`, prefixed runtime refspecs (`"feature/$NAME"`) not asked, a reason that says the value is unknown
+  - [x] (898–900) git rails: second repository's config (`--git-dir`, `GIT_DIR`, `-C`, `cd` plus writes to `<dir>/config`), `wait -p HOME`, prefixed runtime refspecs (`"feature/$NAME"`) not asked, a reason that says the value is unknown
   - [x] (901–902) headers helper: mask only credential-like headers (not `X-Org`, versions), linear masking
   - [x] (903–905) MCP stop and stdout: Windows tree kill after EOF, stop never blocks on a stuck stdin write, late Drop joined; `chat` reports a stdout failure, `run` error path prints the note
 - [ ] Flaky `sandboxed_curl_reaches_only_listed_hosts` (sandbox_network.rs:124, socket-dir leftover check fails under parallel load)
@@ -647,3 +647,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 05:04: review-regress14 of 885–897: 1 serious PRE rails bypass (second repository's config via `--git-dir`), header masking hides ordinary words, MCP stop can block on a stuck write; queued 898–905, 3 fix agents started (R154–R156).
 - 2026-12-10 05:18: merged 903–905 (MCP stop never blocks on a stuck write, late stops joined, Windows tree always ended; `chat` and failed `run` report lost stdout); full check (check-145) passes.
 - 2026-12-10 05:22: merged 901–902 (headers helper masks only credential-like and random-looking values, linear masking); full check (check-146) passed except `sandboxed_curl_reaches_only_listed_hosts` (leftover socket-dir assertion under parallel load), which passes 3/3 alone; queued a look at that flake.
+- 2026-12-10 05:26: merged 898–900 (git rails: another repository's config and `--git-dir`/`GIT_DIR` pushes, `wait -p`/`coproc`/`{NAME}>` assignments, fixed-prefix quoted refspecs no longer ask, RUNTIME_VALUE reason); full check (check-147) passes.
