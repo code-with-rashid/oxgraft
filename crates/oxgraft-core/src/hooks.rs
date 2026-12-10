@@ -358,8 +358,11 @@ pub struct HookEnv<'a> {
 /// instead, and one whose files changed while it ran is reported (AC123).
 #[derive(Debug, Default)]
 pub struct Pins {
+    // A hook's command is shared by its entries, not copied into each, so
+    // a long hook with many names is pinned in time proportional to it
+    // (SPEC-0005 AC194).
     /// (command, file as the shell opens it, digest).
-    pins: Vec<(String, std::path::PathBuf, String)>,
+    pins: Vec<(HookCommand, std::path::PathBuf, String)>,
     /// Files pinned as not a file that the hook itself made while it ran
     /// (`go build -o app`, `make tags`), with what they held when it ended:
     /// (command, file, digest). A later run checks they still hold it
@@ -368,7 +371,7 @@ pub struct Pins {
     /// Names pinned as not a file that the command declares as what its
     /// program writes: (command, path). Only these are taken as the hook's
     /// output (SPEC-0005 AC182).
-    outputs: Vec<(String, std::path::PathBuf)>,
+    outputs: Vec<(HookCommand, std::path::PathBuf)>,
     /// Hooks not run at all: (command, why).
     refused: Vec<(String, String)>,
     warnings: Vec<String>,
@@ -376,7 +379,7 @@ pub struct Pins {
     /// that no root reached when the pins were taken, so they are not
     /// pinned: (command, path). A sandbox expansion that would reach one is
     /// refused ([`Self::unpinned_in`], SPEC-0005 AC133).
-    unpinned: Vec<(String, std::path::PathBuf)>,
+    unpinned: Vec<(HookCommand, std::path::PathBuf)>,
 }
 
 impl Clone for Pins {
@@ -392,6 +395,9 @@ impl Clone for Pins {
         }
     }
 }
+
+/// A hook's command, shared by the entries [`Pins`] keeps for it.
+type HookCommand = std::sync::Arc<str>;
 
 /// What the files a hook runs were like just before it started: compared
 /// again when it ends ([`Pins::recheck`]), with how each is pinned.
@@ -452,7 +458,11 @@ impl Pins {
         };
         let path = std::env::var_os("PATH");
         let mut out = Self::default();
+        // One shared copy of each command: hooks with the same command share
+        // their entries, as `check` finds them by command.
+        let mut commands: std::collections::HashMap<&str, HookCommand> = std::collections::HashMap::new();
         for hook in hooks {
+            let command = commands.entry(hook.command.as_str()).or_insert_with(|| hook.command.as_str().into()).clone();
             let start = hook.start_in.as_deref().unwrap_or(workspace);
             let path = match &path {
                 Some(p) if hook.start_in.is_some() => Some(path_outside(workspace, p)),
@@ -467,13 +477,11 @@ impl Pins {
             let mut found = crate::hook_scan::scan(&hook.command, &env);
             for file in found.files {
                 if !roots.reach(&file) {
-                    out.unpin(&hook.command, file);
+                    out.unpin(&command, file);
                     continue;
                 }
-                let entry = (hook.command.clone(), file.clone(), content_digest(&file));
-                if !out.pins.contains(&entry) {
-                    out.pins.push(entry);
-                }
+                // Kept once each when all hooks are read (SPEC-0005 AC194).
+                out.pins.push((command.clone(), file.clone(), content_digest(&file)));
             }
             if strict {
                 found.unreadable.append(&mut found.strict_unreadable);
@@ -492,7 +500,7 @@ impl Pins {
                     continue;
                 }
                 if !roots.reach(&given.path) {
-                    out.unpin(&hook.command, given.path);
+                    out.unpin(&command, given.path);
                 } else if strict {
                     let what = if given.path.is_dir() { "the directory " } else { "" };
                     found.unreadable.push(format!(
@@ -507,14 +515,11 @@ impl Pins {
                 // A bare word that names no file now (`mytool hook`) is
                 // pinned as not a file: one the agent puts there later is
                 // refused (AC157).
+                let outputs: std::collections::HashSet<&Path> = found.outputs.iter().map(|p| p.as_path()).collect();
                 for name in found.names.iter().filter(|n| !pinned(n) && roots.reach(&n.path)) {
-                    let entry = (hook.command.clone(), name.path.clone(), NOT_A_FILE.to_string());
-                    if !out.pins.contains(&entry) {
-                        out.pins.push(entry);
-                    }
-                    let output = (hook.command.clone(), name.path.clone());
-                    if found.outputs.contains(&name.path) && !out.outputs.contains(&output) {
-                        out.outputs.push(output);
+                    out.pins.push((command.clone(), name.path.clone(), NOT_A_FILE.to_string()));
+                    if outputs.contains(name.path.as_path()) {
+                        out.outputs.push((command.clone(), name.path.clone()));
                     }
                 }
                 // Only the `.git` at a writable root's top is protected; one
@@ -568,6 +573,12 @@ impl Pins {
                 ));
             }
         }
+        // Each kept once, in order, with a set keyed by the shared command
+        // (one per text): a long hook is pinned in time proportional to it
+        // (SPEC-0005 AC194).
+        dedupe(&mut out.pins, |(c, p, d)| (c.as_ptr() as usize, p.clone(), d.clone()));
+        dedupe(&mut out.outputs, |(c, p)| (c.as_ptr() as usize, p.clone()));
+        dedupe(&mut out.unpinned, |(c, p)| (c.as_ptr() as usize, p.clone()));
         out
     }
 
@@ -602,11 +613,9 @@ impl Pins {
         out
     }
 
-    fn unpin(&mut self, command: &str, path: std::path::PathBuf) {
-        let entry = (command.to_string(), path);
-        if !self.unpinned.contains(&entry) {
-            self.unpinned.push(entry);
-        }
+    /// Kept once when all hooks are read ([`dedupe`]).
+    fn unpin(&mut self, command: &HookCommand, path: std::path::PathBuf) {
+        self.unpinned.push((command.clone(), path));
     }
 
     /// A file a hook runs that is not pinned (no root reached it when the
@@ -617,7 +626,7 @@ impl Pins {
     pub fn unpinned_in(&self, dir: &Path) -> Option<(&str, &Path)> {
         let roots = Roots::new(dir, &[]);
         let refused = |c: &str| self.refused.iter().any(|(r, _)| r == c);
-        self.unpinned.iter().find(|(c, p)| !refused(c) && roots.reach(p)).map(|(c, p)| (c.as_str(), p.as_path()))
+        self.unpinned.iter().find(|(c, p)| !refused(c) && roots.reach(p)).map(|(c, p)| (&**c, p.as_path()))
     }
 
     /// `Err` naming the first pinned script of `hook` that changed; else
@@ -627,15 +636,27 @@ impl Pins {
             return Err(why.clone());
         }
         let mut stamps = Vec::new();
+        // Looked up in sets, so a hook with many names is checked in time
+        // proportional to it (SPEC-0005 AC194).
+        let outputs: std::collections::HashSet<&Path> =
+            self.outputs.iter().filter(|(c, _)| **c == *hook.command).map(|(_, p)| p.as_path()).collect();
+        let made: std::collections::HashMap<std::path::PathBuf, String> = self
+            .made
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(c, _, _)| *c == hook.command)
+            .map(|(_, p, d)| (p.clone(), d.clone()))
+            .collect();
         for (command, path, digest) in self.of(hook) {
             if digest == NOT_A_FILE {
                 // A bare word given to a program Oxgraft doesn't know: a
                 // directory made there (a build's output) is still data, and
                 // so is a file the hook made itself, while it holds what the
                 // hook left (AC172).
-                let made = self.made_digest(command, path);
+                let made = made.get(path);
                 match made {
-                    Some(made) if path.is_file() && content_digest(path) != made => {
+                    Some(made) if path.is_file() && content_digest(path) != *made => {
                         return Err(format!(
                             "hook `{command}` was not run: it gives a program Oxgraft doesn't know the word {}, a \
                              file the hook made when it last ran, which changed since, and the agent can write \
@@ -654,7 +675,7 @@ impl Pins {
                     }
                     _ => {}
                 }
-                let output = self.outputs.iter().any(|(c, p)| c == command && p == path);
+                let output = outputs.contains(path.as_path());
                 stamps.push((path.clone(), stamp(path), if output { Pinned::Output } else { Pinned::NotAFile }));
                 continue;
             }
@@ -672,16 +693,30 @@ impl Pins {
         Ok(PinStamps(stamps))
     }
 
-    /// What the file `path` held when `command`, which made it, last ended.
-    fn made_digest(&self, command: &str, path: &Path) -> Option<String> {
-        let made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        made.iter().find(|(c, p, _)| c == command && p == path).map(|(_, _, d)| d.clone())
-    }
-
     /// `Err` when a file of `hook` changed (was written, replaced or
     /// renamed, even back to what it held) between [`Self::check`] and now:
     /// the hook may have run a file the agent swapped in (SPEC-0005 AC123).
     pub fn recheck(&self, hook: &Hook, before: &PinStamps) -> Result<(), String> {
+        // Outputs the hook changed, recorded together in one pass (AC194).
+        let mut changed = std::collections::HashSet::new();
+        let result = self.recheck_files(hook, before, &mut changed);
+        if !changed.is_empty() {
+            let mut made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            made.retain(|(c, p, _)| !(*c == hook.command && changed.contains(p.as_path())));
+            for path in changed.into_iter().filter(|p| p.is_file()) {
+                made.push((hook.command.clone(), path.to_path_buf(), content_digest(path)));
+            }
+        }
+        result
+    }
+
+    /// [`Self::recheck`]; the outputs that changed are put in `changed`.
+    fn recheck_files<'b>(
+        &self,
+        hook: &Hook,
+        before: &'b PinStamps,
+        changed: &mut std::collections::HashSet<&'b Path>,
+    ) -> Result<(), String> {
         for (path, stamps, pinned) in &before.0 {
             if *pinned == Pinned::Output {
                 // A name the command declares as its program's output that
@@ -689,11 +724,7 @@ impl Pins {
                 // build -o app`): what it holds now is what a later run
                 // checks (AC172, AC182).
                 if stamp(path) != *stamps {
-                    let mut made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    made.retain(|(c, p, _)| !(*c == hook.command && p == path));
-                    if path.is_file() {
-                        made.push((hook.command.clone(), path.clone(), content_digest(path)));
-                    }
+                    changed.insert(path.as_path());
                 }
                 continue;
             }
@@ -728,8 +759,8 @@ impl Pins {
         Ok(())
     }
 
-    fn of<'s>(&'s self, hook: &'s Hook) -> impl Iterator<Item = &'s (String, std::path::PathBuf, String)> {
-        self.pins.iter().filter(move |(c, _, _)| *c == hook.command)
+    fn of<'s>(&'s self, hook: &'s Hook) -> impl Iterator<Item = &'s (HookCommand, std::path::PathBuf, String)> {
+        self.pins.iter().filter(move |(c, _, _)| **c == *hook.command)
     }
 
     /// What to tell the user when the configuration loads.
@@ -794,6 +825,12 @@ fn resolve(path: &Path) -> std::path::PathBuf {
 /// The digest of a pin that only asks that no file be there (SPEC-0005
 /// AC157); never a SHA-256.
 const NOT_A_FILE: &str = "not-a-file";
+
+/// `list` with each item kept only where its `key` first appears.
+fn dedupe<T, K: std::hash::Hash + Eq>(list: &mut Vec<T>, key: impl Fn(&T) -> K) {
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|item| seen.insert(key(item)));
+}
 
 /// SHA-256 of what `path` holds now, or `absent` / `unreadable:<kind>`.
 fn content_digest(path: &Path) -> String {
@@ -2193,6 +2230,12 @@ mod tests {
             "time -p npm test",
             "git -c safe.directory=* status",
             "coproc { sh ./hook.sh; }",
+            // SPEC-0005 AC189-AC194 (iterations 861-865): `sh -c` is read
+            // whatever `BASH_ENV`/`ENV` Oxgraft inherits (AC192).
+            "sh -c 'npm test'",
+            "sh -c 'cd web && npm run lint'",
+            "time ! npm test",
+            "curl -o out https://example.com/x; npx eslint src/*.ts",
         ];
         let pins = take(&common, true);
         assert!(pins.refused.is_empty(), "{:?}", pins.refused);
@@ -2245,6 +2288,11 @@ mod tests {
             ". ./x.sh; echo done",
             "BASH_ENV=./x.sh bash -c 'npm test'",
             "builtin cd sub; sh ./hook.sh",
+            // AC189-AC190 (iterations 861-862).
+            "time ! export PATH=./src:$PATH; mytool",
+            "time -p ! ! hash -r; mytool",
+            "BASH_ENV='$(sh ./x.sh)' bash ./hook.sh",
+            "export BASH_ENV='`sh ./x.sh`'; ./hook.sh",
         ];
         for command in not_modelled {
             assert!(take(&[command], true).refused.iter().any(|(c, _)| c == command), "{command}");
@@ -2497,6 +2545,10 @@ mod tests {
             (format!("{mkout} -o other3"), "other3"),
             (format!("{make} out4; {mkout} out4"), "out4"),
             (format!("{cc} -o out5; {mkout} out5"), "out5"),
+            // SPEC-0005 AC193: nor is one a glob given to another program
+            // may match.
+            (format!("{cc} -o out6; {mkout} o*6"), "out6"),
+            (format!("{curl} -o out7; {mkout} ./ou?7"), "out7"),
         ] {
             let h = Hook { command, ..hook("") };
             let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], true, ShellSyntax::Sh);
@@ -2511,6 +2563,111 @@ mod tests {
         std::fs::write(ws.join("other2"), "planted\n").unwrap();
         let why = pins.check(&h2).unwrap_err();
         assert!(why.contains("named no file when Oxgraft started"), "{why}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // SPEC-0005 AC189-AC191 (review, iterations 861-863): under dash, bash
+    // and `bash --posix`, a hook that ran a file the agent wrote after the
+    // pins were taken (`time !` before a builtin, a `BASH_ENV` the shell
+    // expands, `select` from `PATH`) is refused, or the file is caught
+    // before it runs. Without pins, dash does run it.
+    #[cfg(unix)]
+    #[test]
+    fn strict_mode_catches_time_negation_startup_text_and_select_under_real_shells() {
+        let base = std::env::temp_dir().join(format!("oxgraft-hook-r861-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["ws/bin", "tools"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let base = base.canonicalize().unwrap();
+        let ws = base.join("ws");
+        let marker = base.join("ran");
+        crate::test_util::write_script(&ws.join("hook.sh"), "exit 0");
+        crate::test_util::write_script(&ws.join("x.sh"), "exit 0");
+        // A `time` program outside the workspace, as `/usr/bin/time` is.
+        crate::test_util::write_script(&base.join("tools/time"), "[ \"$1\" = -p ] && shift; exec \"$@\"");
+        let path = format!("PATH=\"$OXGRAFT_WORKSPACE/bin:{}:$PATH\"", base.join("tools").display());
+        let cases = [
+            (format!("{path}; time ! export PATH=/usr/bin:/bin; mytool"), "bin/mytool", true),
+            (format!("{path}; time -p ! export PATH=/usr/bin:/bin; mytool"), "bin/mytool", true),
+            (format!("{path}; time ! ! export PATH=/usr/bin:/bin; mytool"), "bin/mytool", true),
+            (format!("{path}; time ! hash -r; mytool"), "bin/mytool", true),
+            ("BASH_ENV='$(sh ./x.sh)' bash ./hook.sh".to_string(), "x.sh", true),
+            ("export BASH_ENV='`sh ./x.sh`'; bash ./hook.sh".to_string(), "x.sh", true),
+            (format!("{path}; select foo"), "bin/select", false),
+            (format!("{path}; time ! true"), "bin/!", false),
+        ];
+        let shells: Vec<Shell> = [("dash", &[][..]), ("bash", &[]), ("bash", &["--posix"])]
+            .iter()
+            .filter(|(p, _)| Command::new(p).args(["-c", "true"]).status().is_ok_and(|s| s.success()))
+            .map(|(p, a)| Shell {
+                program: p.into(),
+                args: a.iter().map(|s| s.to_string()).chain(["-c".to_string()]).collect(),
+            })
+            .collect();
+        for shell in &shells {
+            for (command, planted, refused) in &cases {
+                for (_, other, _) in &cases {
+                    let _ = std::fs::remove_file(ws.join(other));
+                }
+                let _ = std::fs::remove_file(&marker);
+                crate::test_util::write_script(&ws.join("x.sh"), "exit 0");
+                let h = Hook { command: command.clone(), ..hook("") };
+                let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], true, ShellSyntax::Sh);
+                assert_eq!(!pins.refused.is_empty(), *refused, "{command}: {:?}", pins.refused);
+                // The agent writes the file after the pins are taken.
+                crate::test_util::write_script(&ws.join(planted), &format!("echo ran > {}", marker.display()));
+                let env = HookEnv { pins: Some(&pins), ..HookEnv::default() };
+                let result = h.run_in(&env, shell, &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
+                assert!(matches!(result, HookResult::Failed(_)), "{shell:?} {command}: {result:?}");
+                assert!(!marker.exists(), "{shell:?} {command}: the agent's file ran");
+                if shell.program == Path::new("dash") {
+                    // Without pins, dash runs it: the case is a real one.
+                    let env = HookEnv::default();
+                    let _ = h.run_in(&env, shell, &ws, HookEvent::PreTool, "bash", "{}", None, &NEVER);
+                    assert!(marker.exists(), "{command}: dash did not run the agent's file");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // SPEC-0005 AC194 (review, iteration 865): a hook with many names is
+    // pinned and checked in time proportional to it: each entry shares
+    // the hook's command, and repeats and outputs are found with sets (it
+    // was quadratic: 2000 `mytool fN` took 3 s, 2000 `curl -o oN u;
+    // mytool oN` 22 s). On Unix, where the real `PATH` is read as it is.
+    #[cfg(unix)]
+    #[test]
+    fn many_names_are_pinned_in_linear_time() {
+        let base = std::env::temp_dir().join(format!("oxgraft-hook-linear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ws = base.canonicalize().unwrap();
+        let shapes = |n: usize| {
+            [
+                (0..n).map(|i| format!("mytool f{i}")).collect::<Vec<_>>().join("; "),
+                (0..n).map(|i| format!("curl -o o{i} u; mytool o{i}")).collect::<Vec<_>>().join("; "),
+            ]
+        };
+        let timed = |command: &str| {
+            let h = Hook { command: command.to_string(), ..hook("") };
+            let start = Instant::now();
+            let pins = Pins::take(std::slice::from_ref(&h), &ws, &[], true, ShellSyntax::Sh);
+            assert!(pins.refused.is_empty(), "{:?}", pins.refused);
+            assert!(pins.check(&h).is_ok());
+            start.elapsed()
+        };
+        // Judged by growth, each time the best of three, as
+        // `many_assignments_are_judged_in_linear_time` is: a quarter and
+        // the full size, about 4x when linear and 16x when quadratic.
+        let best = |command: &str| [timed(command), timed(command), timed(command)].into_iter().min().unwrap();
+        for (quarter, full) in shapes(500).iter().zip(shapes(2000).iter()) {
+            let small = best(quarter);
+            let took = best(full);
+            assert!(took < small * 8 + Duration::from_millis(300), "{}… took {took:?} vs {small:?}", &full[..20]);
+            assert!(took < Duration::from_secs(20), "{}… took {took:?}", &full[..20]);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

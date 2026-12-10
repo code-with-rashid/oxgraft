@@ -1265,3 +1265,53 @@ scripts) without letting a cloned repository run code unasked.
 - **AC188** (review, iteration 855; amends AC180) Past 1024 variables the
   hook is not modelled, and says so, also when a command (`read`, `eval`)
   already left every variable unknown.
+- **AC189** (review, iteration 861; amends AC184) The check after `time`
+  looks past any number of `!`, `-p` and `--`: `time ! export PATH=…`,
+  `time -p ! export …`, `time ! ! export …` and `time ! hash -r` are not
+  modelled, as `time export …` is (bash negates the builtin and runs it in
+  the shell; dash's `time` program changes nothing there). dash's `time`
+  program runs a `!` it finds on `PATH` with the rest as its words, so a
+  `!` after `time` is looked up there too (`time ! make lint` pins a `!`
+  the agent could put on a `PATH` it can write).
+- **AC190** (review, iteration 862; amends AC130 and AC185) A shell
+  expands `BASH_ENV` and `ENV` (parameters, command substitution,
+  arithmetic) before it runs the file they name: a value the hook sets
+  that holds `$` or a backtick (`BASH_ENV='$(sh ./x.sh)' bash ./h.sh`,
+  ``export BASH_ENV='`sh ./x.sh`'; ./bb.sh``), or that can't be read
+  (`read BASH_ENV`, `printf -v BASH_ENV`), is not modelled. A plain path
+  is pinned as before, for a script (`BASH_ENV=./a.sh bash ./h.sh`) as
+  for `bash -c`.
+- **AC191** (review, iteration 863; amends AC186) The bash-only list was
+  checked again with `dash -c 'type NAME'`, reserved words included:
+  `select` and `function` are not found by dash either, which runs a
+  program by that name from `PATH` (`PATH=$OXGRAFT_WORKSPACE/bin:$PATH;
+  select foo`), so they are looked up there too. `compopt`, `disown`,
+  `suspend` and `bind`, which the scan already looked up as programs, are
+  on the list.
+- **AC192** (review, iteration 864; amends AC185) `BASH_ENV` and `ENV`
+  count for a shell the command starts only when it reads them, as dash,
+  bash and `bash --posix` do: `BASH_ENV` only for `bash` that is not
+  interactive and not in POSIX mode (`--posix`; `sh` is dash, or bash
+  started as `sh`, which reads neither when not interactive), `ENV` only
+  for an interactive shell (`-i`), and for bash only in POSIX mode.
+  `flock -c` and `script -c` run `$SHELL` (`/bin/sh` when it is unset),
+  read the same way, either variable when it can't be read; `watch` runs
+  `sh`. Any other shell (`zsh`, `ksh`) counts both, as before. So an
+  inherited `BASH_ENV` or `ENV` no longer refuses `sh -c 'npm test'`,
+  `flock F -c …` (with a `SHELL` that is not bash) or `watch`; it still
+  refuses `bash -c …`, whose start-up file may change what the code runs.
+  `POSIXLY_CORRECT` and `SHELLOPTS`, which also stop bash reading
+  `BASH_ENV`, are not taken into account.
+- **AC193** (review, iteration 865; amends AC187) A declared output is
+  also not taken as the hook's output when a program the scan doesn't
+  know is given a glob that could match it (`curl -o out URL; mytool o*`,
+  `mytool ./o?t`, `mytool [o]ut`; read generously: a bracket matches any
+  letter, and a pattern with `..`, `**` or an extended glob matches
+  anything), a word that can't be read (a variable the hook may not get,
+  a value Oxgraft sets per call) or words from `xargs` input. A glob that
+  can't match it (`mytool src/*.js`) changes nothing.
+- **AC194** (review, iteration 865; amends AC180) Pinning a hook takes time
+  proportional to it: the entries of a hook share its command instead of
+  each holding a copy, and repeats, declared outputs and the files a hook
+  made are found with sets (2000 `mytool fN;` took 3 s and 2000 `curl -o
+  oN u; mytool oN;` 22 s; each now takes well under a second).
