@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–814 and 822–824 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -254,6 +254,19 @@ helpers). AC155 now states that protected config can name workspace files
 PATH has a writable dir (e.g. direnv `PATH_add bin`), or pin a fixed program
 list? check inherited `GIT_EDITOR`/`EDITOR`/`GIT_SSH_COMMAND` with relative
 paths? are file-writing options like `git diff --output=` in scope?
+Review-regress8 fixes 815–821 (scanner): no panics on non-ASCII options or a
+bare `xargs -I`; branches, loops, pipelines and `&` keep their own variables
+and `PATH` (joined where they meet; a variable that differs becomes unknown,
+`PATH` keeps every possibility, also for git's PATH check); hook-set `HOME`/
+`XDG_*` refused; the test-collector exception covers only words after the
+collector, and package selectors (`pnpm --filter`, `npm -w`, `cargo -p`,
+`cypress --spec`) are data; `.`/`./...` count as directories for unknown
+programs; files the hook itself made (`go build -o app`, `make tags`) are
+pinned by content after the run; caps on cwd/PATH alternatives (16) and value
+length (64 KiB). Questions: a file the agent writes while the hook runs is
+taken as hook output; document or tighten? after a restart, earlier hook
+outputs are refused at startup; pin them by content? add `golangci-lint` and
+`staticcheck` (now refused with `./...`) to the collector list?
 Review-regress8 fixes 822–824: an OpenAI refusal wins over `length`, and tool
 calls in a refused reply get error results so history stays valid; the MCP
 watcher stops an exited server's group before reaping it (no pid reuse race);
