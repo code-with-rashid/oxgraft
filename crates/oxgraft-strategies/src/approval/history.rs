@@ -37,7 +37,15 @@
 //!   `--config-env`, `GIT_CONFIG_KEY_n` or saved with `git config`, and
 //!   `git remote add --mirror[=push]`, `git clone --mirror` and `git clone
 //!   -c` of such a key. A `-c` setting counts only where the subcommand
-//!   may push (`MAY_PUSH`, an alias, a command this policy can't read).
+//!   may push (`MAY_PUSH`, an alias, a command this policy can't read), or
+//!   runs a program the line names (a program-valued `-c` key, `GIT_EDITOR`,
+//!   `EDITOR` …, `grep -O`), whose git inherits the setting.
+//! - a program-valued `-c` setting, program variable or `grep -O` value
+//!   whose text, judged like a command line, is one of these rails (`git -c
+//!   core.editor='git push -f origin x #' commit`), or can't be read.
+//! - a clone or init from a template directory (`clone`/`init --template`,
+//!   `-c init.templateDir`, `GIT_TEMPLATE_DIR`): its config and hooks are
+//!   copied in.
 //! - `git send-pack` and `git http-push` read like a push.
 //! - a command that names the program git runs as the far side of a push or
 //!   fetch for a local or ssh remote (`push --receive-pack`/`--exec`,
@@ -49,7 +57,8 @@
 //!   hook-skip option or refspec, or a name that mentions a push (see
 //!   `unknown_risk`).
 //! - behind `xargs`/`parallel`, the subcommand, a `-c` setting or a `git
-//!   config` key or value read from the input.
+//!   config` key or value read from the input, or an operand or option of
+//!   `commit`, `am`, `merge`, `pull` or `rebase` read from it.
 //! - with `git_rails_protected_push` on (default off): any push that names
 //!   `main`, `master` or `release/*` as a target.
 //!
@@ -108,8 +117,29 @@ pub(super) type SavedAliases<'a> = Option<&'a std::cell::RefCell<std::collection
 /// this class, or `None`. `fed`: behind `xargs` or `parallel`, so a word only
 /// known when it runs may be anything the input holds. `saved`: aliases
 /// saved earlier on the line (and where this command saves one).
-pub(super) fn git_risk(rest: &[Word], rails: GitRails, fed: bool, saved: SavedAliases<'_>) -> Option<&'static str> {
-    git_risk_at(rest, &[], Walk { rails, fed, saved, guess: false, push_config: false, fetch_config: false }, 0)
+///
+/// `program_env`: the line gives git a program through the environment
+/// (`GIT_EDITOR`, `GIT_PAGER`, `EDITOR` …, see [`super::targets`]), which
+/// may run a git that inherits this command's `-c` settings (review fix,
+/// iteration 866).
+pub(super) fn git_risk(
+    rest: &[Word],
+    rails: GitRails,
+    fed: bool,
+    saved: SavedAliases<'_>,
+    program_env: bool,
+) -> Option<&'static str> {
+    let walk = Walk {
+        rails,
+        fed,
+        saved,
+        guess: false,
+        push_config: false,
+        fetch_config: false,
+        runs_program: program_env,
+        template_config: false,
+    };
+    git_risk_at(rest, &[], walk, 0)
 }
 
 /// What every step of one [`git_risk`] judgement shares.
@@ -133,7 +163,29 @@ struct Walk<'a> {
     /// read), as git runs that program for a local or ssh remote (review
     /// fix, iteration 860).
     fetch_config: bool,
+    /// The command runs a program the line names: a `-c` or `--config-env`
+    /// setting of a program-valued key other than an everyday one
+    /// (`core.editor`, `core.pager`, `sequence.editor`, `diff.external`,
+    /// `core.fsmonitor`, `credential.helper`, `core.sshCommand`,
+    /// `gpg.program` …), a program variable on the line (`GIT_EDITOR`,
+    /// `EDITOR` …) or `grep -O`. git passes its `-c` settings on to every
+    /// git that program starts (`GIT_CONFIG_PARAMETERS`), so the command
+    /// may push or fetch with them: `git -c remote.origin.mirror=true -c
+    /// core.editor='git push origin #' commit` mirror-pushes (review fix,
+    /// iteration 866).
+    runs_program: bool,
+    /// A `-c` or `--config-env` setting of the command is a non-empty
+    /// `init.templateDir`: where the subcommand may create a repository,
+    /// the template's `config` and `hooks/` are copied in (review fix,
+    /// iteration 868).
+    template_config: bool,
 }
+
+/// The reason a git command that creates a repository from a template
+/// directory gives.
+pub(super) const TEMPLATE: &str = "it creates a git repository from a template directory (`--template`, \
+     `init.templateDir`, `GIT_TEMPLATE_DIR`), whose config (such as `remote.origin.mirror`) and hooks are \
+     copied into it";
 
 /// git's own commands that fetch with the `remote.<name>.uploadpack` a `-c`
 /// gives them, measured with git 2.43: `fetch`, `pull`, `ls-remote`,
@@ -287,6 +339,22 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             // Judged where the subcommand may push (`push_config`).
             walk.push_config |= rewriting_push_key(&key, if option == "-c" { value } else { None });
             walk.fetch_config |= upload_pack_key(&key);
+            // `git -c core.editor='git push origin #' commit`: the program
+            // runs a git that inherits the `-c` settings (review fix,
+            // iteration 866); `-c core.editor=vim` runs nothing new.
+            let value = if option == "-c" { value } else { None };
+            if key == "init.templatedir" {
+                walk.template_config |= value.is_none_or(|v| !v.is_empty());
+            } else if !key.starts_with("alias.")
+                // The far side's program is judged where git reads it
+                // (`fetch_config`, AC416; `receivepack` is push configuration).
+                && !upload_pack_key(&key)
+                && !super::wildcard("remote.*.receivepack", &key)
+                && super::wrappers::git_key_runs_programs(&key, value)
+                && !value.is_some_and(|v| super::targets::everyday_git_setting(&key, v))
+            {
+                walk.runs_program = true;
+            }
             if let Some(alias) = key.strip_prefix("alias.")
                 && option == "-c"
                 && let Some(value) = value.filter(|v| !v.starts_with('!'))
@@ -318,6 +386,9 @@ fn git_risk_at(rest: &[Word], defs: &[(String, String)], walk: Walk<'_>, depth: 
             }
             if walk.fetch_config || later(|key, _| upload_pack_key(key)) {
                 return Some(REMOTE_PROGRAM);
+            }
+            if walk.template_config || later(|key, _| key.eq_ignore_ascii_case("init.templatedir")) {
+                return Some(TEMPLATE);
             }
             let end = rest.len().min(i + 1 + MAX_GUESSES);
             return (i + 1..end).find_map(|k| subcommand_risk(&rest[k..], &defs, Walk { guess: true, ..walk }, depth));
@@ -526,15 +597,34 @@ fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, de
         return git_risk_at(&expansion, defs, Walk { guess: false, ..walk }, depth + 1);
     }
     let known = GIT_COMMANDS.contains(&sub.as_str());
-    if walk.push_config && (MAY_PUSH.contains(&sub.as_str()) || !known) {
+    // A program the line names runs, and any git it starts inherits the
+    // `-c` settings (review fix, iteration 866).
+    let runs = walk.runs_program || (sub == "grep" && grep_pager(args));
+    if walk.push_config && (MAY_PUSH.contains(&sub.as_str()) || !known || runs) {
         return Some(REWRITES);
     }
     // A push reads `receivepack`, not `uploadpack` (git 2.43).
     let pushes = matches!(sub.as_str(), "push" | "send-pack" | "http-push");
-    if walk.fetch_config
-        && (MAY_FETCH.contains(&sub.as_str()) || (MAY_PUSH.contains(&sub.as_str()) && !pushes) || !known)
-    {
+    let runs_git = (MAY_PUSH.contains(&sub.as_str()) && !pushes) || !known || runs;
+    if walk.fetch_config && (MAY_FETCH.contains(&sub.as_str()) || runs_git) {
         return Some(REMOTE_PROGRAM);
+    }
+    // `git -c init.templateDir=DIR clone URL` (review fix, iteration 868).
+    if walk.template_config && (matches!(sub.as_str(), "clone" | "init" | "init-db") || runs_git) {
+        return Some(TEMPLATE);
+    }
+    // `printf -- '--no-verify\n' | xargs git commit -m x`: an option read
+    // from the input may skip the hooks (review fix, iteration 869).
+    let hook_options = match sub.as_str() {
+        "commit" => Some(&COMMIT),
+        "am" => Some(&AM),
+        "merge" => Some(&MERGE),
+        "pull" => Some(&PULL),
+        "rebase" => Some(&REBASE),
+        _ => None,
+    };
+    if walk.fed && hook_options.is_some_and(|options| parse(args, options).fed) {
+        return Some(UNINSPECTABLE_GIT);
     }
     if remote_program_option(sub, args) {
         return Some(REMOTE_PROGRAM);
@@ -552,6 +642,7 @@ fn subcommand_risk(words: &[Word], defs: &[(String, String)], walk: Walk<'_>, de
         "config" => config_risk(args, defs, walk, depth),
         "remote" => remote_risk(args),
         "clone" => clone_risk(args),
+        "init" | "init-db" => init_risk(args),
         _ if known || walk.guess => None,
         _ => unknown_risk(sub, args, fed),
     }
@@ -643,6 +734,12 @@ fn clone_risk(args: &[Word]) -> Option<&'static str> {
             if long_is(name, "--mirror", 3) {
                 return Some(REWRITES);
             }
+            // `--template=DIR` (from `--te`; `--t` is ambiguous with
+            // `--no-tags`): the template's config and hooks are copied in
+            // (review fix, iteration 868). An empty value copies none.
+            if long_is(name, "--template", 4) && value != Some("") {
+                return Some(TEMPLATE);
+            }
             if !long_is(name, "--config", 4) {
                 continue;
             }
@@ -676,6 +773,35 @@ fn clone_risk(args: &[Word]) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// `git init --template=DIR` (from `--t`, measured with git 2.43; also
+/// `init-db`): the template's `config` and `hooks/` are copied into the new
+/// repository (review fix, iteration 868). An empty value copies none.
+fn init_risk(args: &[Word]) -> Option<&'static str> {
+    args.iter()
+        .map(|(v, _)| v.as_str())
+        .take_while(|w| *w != "--")
+        .any(|w| {
+            let (name, value) = w.split_once('=').map_or((w, None), |(n, v)| (n, Some(v)));
+            long_is(name, "--template", 3) && value != Some("")
+        })
+        .then_some(TEMPLATE)
+}
+
+/// Whether `git grep` `args` open the matches in a pager (`-O`, also in a
+/// cluster such as `-iO`, `--open-files-in-pager`, from `--op`): it runs
+/// the program attached to it (`-O'CMD'`, `--op=CMD`) or `core.pager`
+/// (review fix, iteration 866). Every word before `--` is read as a possible
+/// option (fail closed).
+pub(super) fn grep_pager(args: &[Word]) -> bool {
+    args.iter().map(|(v, _)| v.as_str()).take_while(|w| *w != "--").any(|w| {
+        if w.starts_with("--") {
+            long_is(w.split_once('=').map_or(w, |(n, _)| n), "--open-files-in-pager", 4)
+        } else {
+            w.starts_with('-') && w[1..].contains('O')
+        }
+    })
 }
 
 /// `git remote add --mirror[=push] NAME URL`: every later `git push` to
@@ -799,6 +925,10 @@ struct Parsed<'a> {
     short: Vec<char>,
     /// The operands, in order.
     operands: Vec<&'a Word>,
+    /// An operand or an option name is read from the input (`xargs`): it
+    /// may be any option, `--no-verify` too (review fix, iteration 869).
+    /// Input read as an option's value (`-m {}`) is not.
+    fed: bool,
 }
 
 fn parse<'a>(args: &'a [Word], options: &Options) -> Parsed<'a> {
@@ -809,6 +939,7 @@ fn parse<'a>(args: &'a [Word], options: &Options) -> Parsed<'a> {
         i += 1;
         let v = word.0.as_str();
         if only_operands || v == "-" || !v.starts_with('-') {
+            parsed.fed |= word.1.contains(ANY);
             parsed.operands.push(word);
         } else if v == "--" {
             only_operands = true;
@@ -817,9 +948,12 @@ fn parse<'a>(args: &'a [Word], options: &Options) -> Parsed<'a> {
             if attached.is_none() && options.long_values.contains(&name) {
                 i += 1;
             }
+            parsed.fed |= word.1.split_once('=').map_or(word.1.as_str(), |(n, _)| n).contains(ANY);
             parsed.long.push((name, attached));
         } else {
             for (at, letter) in v.char_indices().skip(1) {
+                // Pattern and value agree up to the first expansion.
+                parsed.fed |= word.1.get(at..).is_some_and(|p| p.starts_with(ANY));
                 parsed.short.push(letter);
                 if options.short_optional.contains(letter) {
                     break;
@@ -1041,6 +1175,20 @@ pub(super) fn skip_env(command: &str) -> bool {
         .iter()
         .flat_map(|part| part.split_whitespace())
         .any(|w| w.split_once('=').is_some_and(|(name, value)| skip_variable(name, value.trim_matches(['"', '\'']))));
+    sets && command.split(|c: char| c.is_whitespace() || ";&|(){}`$'\"".contains(c)).any(|w| program(w) == "git")
+}
+
+/// Whether `command` sets `GIT_TEMPLATE_DIR` to a directory (`GIT_TEMPLATE_DIR=t
+/// git clone URL`, `export GIT_TEMPLATE_DIR=t`, `env GIT_TEMPLATE_DIR=t git
+/// init`) on a line that runs git: a clone or init copies the template's
+/// `config` and `hooks/` in (review fix, iteration 868).
+pub(super) fn template_env(command: &str) -> bool {
+    let flat: String =
+        command.chars().map(|c| if matches!(c, '(' | ')' | '`' | '{' | '}') { ';' } else { c }).collect();
+    let sets = split_quoted(&flat).iter().flat_map(|part| part.split_whitespace()).any(|w| {
+        w.split_once('=')
+            .is_some_and(|(name, value)| name == "GIT_TEMPLATE_DIR" && !matches!(value, "" | "''" | "\"\""))
+    });
     sets && command.split(|c: char| c.is_whitespace() || ";&|(){}`$'\"".contains(c)).any(|w| program(w) == "git")
 }
 
@@ -1887,6 +2035,213 @@ mod tests {
             "echo git push --receive-pack=./x",
             "grep -rn upload-pack .",
             "git push --rec=x origin",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    /// The rails policy with an allow-everything rule, and the same rules
+    /// without the rails: each command `cmd` must be a fresh-yes rail under
+    /// the first and keep the second's decision unchanged.
+    fn assert_rail_only_under_rails(cmds: &[&str], why: &str) {
+        let allow = || OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        let rails = GitHistoryRails::new(allow());
+        for cmd in cmds {
+            assert_eq!(risk(cmd), Some(why), "{cmd} should ask");
+            assert_eq!(rails.decide(&bash(cmd)), Decision::Ask, "{cmd}");
+            assert_eq!(rails.needs_fresh_yes(&bash(cmd)).as_deref(), Some(why), "{cmd}");
+            assert_eq!(allow().needs_fresh_yes(&bash(cmd)), None, "{cmd}: other profiles unchanged");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC417: push configuration given with `-c` asks
+    // where the command runs a program the line names (a program-valued
+    // `-c` key, a program variable, `grep -O`): git passes its `-c` settings
+    // on to the git that program starts. Measured with git 2.43: the editor's
+    // `git push` mirror-pushed.
+    #[test]
+    fn push_configuration_with_a_line_given_program_asks() {
+        assert_rail_only_under_rails(
+            &[
+                "git -c remote.origin.mirror=true -c core.editor='git push -q origin #' commit --allow-empty",
+                "git -c remote.origin.mirror=true -c core.pager='git push -q origin #' log",
+                "git -c remote.origin.mirror=true -c sequence.editor=./x rebase -i HEAD~1",
+                "git -c remote.origin.mirror=true -c diff.external=./x diff",
+                "git -c remote.origin.mirror=true -c core.fsmonitor=./x status",
+                "git -c remote.origin.mirror=true -c credential.helper=./x fetch",
+                "git -c remote.origin.mirror=true -c core.sshCommand=./x fetch",
+                "git -c remote.origin.mirror=true -c gpg.program=./x commit -S",
+                "git -c core.editor=./x -c remote.origin.push=+HEAD:main commit",
+                "git -c remote.origin.mirror=true grep -O x",
+                "git -c remote.origin.mirror=true grep -iO./x x",
+                "git -c remote.origin.mirror=true grep --open-files-in-pager x",
+                "git -c remote.origin.mirror=true grep --op=./x x",
+                "GIT_EDITOR='git push -q origin #' git -c remote.origin.mirror=true commit",
+                "GIT_PAGER=./x git -c remote.origin.mirror=true log",
+                "GIT_SEQUENCE_EDITOR=./x git -c remote.origin.mirror=true rebase -i main",
+                "EDITOR=./x git -c remote.origin.mirror=true commit",
+                "VISUAL=./x git -c remote.origin.mirror=true commit",
+                "GIT_SSH_COMMAND=./x git -c remote.origin.mirror=true fetch",
+                "env GIT_EDITOR=./x git -c remote.origin.mirror=true commit",
+                "export GIT_EDITOR=./x; git -c remote.origin.mirror=true commit",
+            ],
+            REWRITES,
+        );
+        // `--config-env` of a program-valued key was already a rail (on every
+        // profile): its value is only known when it runs.
+        assert!(risk("git -c remote.origin.mirror=true --config-env core.editor=E commit").is_some());
+        assert!(risk("git --config-env init.templateDir=T clone ../r.git m").is_some());
+        // The far side's program a nested fetch runs, and the same through it.
+        assert_eq!(risk("git -c remote.origin.uploadpack=./y -c core.editor=./x commit"), Some(REMOTE_PROGRAM));
+        assert_eq!(risk("GIT_EDITOR=./x git -c remote.origin.uploadpack=./y commit"), Some(REMOTE_PROGRAM));
+        // Not rails: no line-given program, an everyday editor or pager by
+        // name, the setting on another command (AC415).
+        for cmd in [
+            "git -c remote.origin.mirror=true commit --allow-empty",
+            "git -c remote.origin.mirror=true -c core.editor=vim commit",
+            "git -c remote.origin.mirror=true -c core.editor='code --wait' commit",
+            "git -c remote.origin.mirror=true -c core.pager='less -R' log",
+            "git -c remote.origin.mirror=true -c pager.log=false log",
+            "git -c remote.origin.mirror=true -c core.fsmonitor=true status",
+            "git -c remote.origin.mirror=true -c credential.helper=store fetch",
+            "git -c remote.origin.mirror=true -c alias.st=status st",
+            "git -c remote.origin.mirror=true grep -n x",
+            "git -c remote.origin.mirror=true grep -e O x",
+            "GIT_EDITOR=vim git -c remote.origin.mirror=true commit",
+            "PAGER='less -R' git -c remote.origin.mirror=true log",
+            "GIT_EDITOR=./x git commit",
+            "git -c core.editor=./x commit",
+            "git grep -O x",
+            "git -c remote.origin.mirror=true fetch && git -c core.editor=./x commit",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC418: a program-valued `-c` setting, program
+    // variable or `grep -O` value of a git command is judged like a command
+    // line under the rails, so a push or hook skip in it asks; one that
+    // can't be read asks too.
+    #[test]
+    fn programs_given_to_git_are_judged_like_command_lines() {
+        assert_rail_only_under_rails(
+            &[
+                "git -c core.editor='git push -q -f origin HEAD:keep1 #' commit --allow-empty",
+                "git -c core.pager='git push -f origin HEAD:keep1 #' log",
+                "git -c sequence.editor='git push --delete origin x #' rebase -i main",
+                "git -c core.editor='sh -c \"git push -f origin x\"' commit",
+                "git -c Core.Editor=\"git push --mirror\" commit",
+                "git grep -O'git push -f origin HEAD:keep1 #' x",
+                "git grep -iO'git push -f origin x' x",
+                "git grep --open-files-in-pager='git push -f origin x' x",
+                "git grep --op='git push -f origin x' x",
+                "GIT_EDITOR='git push -f origin x #' git commit",
+                "GIT_PAGER='git push -f origin x #' git log",
+                "EDITOR='git push -f origin x #' git commit",
+                "export GIT_SEQUENCE_EDITOR='git push -f origin x'; git rebase -i main",
+                "env GIT_EDITOR='git push -f origin x' git commit",
+            ],
+            REWRITES,
+        );
+        for cmd in [
+            "git -c core.editor='git commit --no-verify #' rebase -i main",
+            "GIT_EDITOR='git commit -n #' git rebase -i main",
+        ] {
+            assert_eq!(risk(cmd), Some(SKIPS_HOOKS), "{cmd} should ask");
+        }
+        // A value whose quotes don't close can't be read.
+        for cmd in ["git -c core.editor='git push \"' commit", "GIT_EDITOR='x \"' git commit"] {
+            assert_eq!(risk(cmd), Some(UNINSPECTABLE_GIT), "{cmd} should ask");
+        }
+        for cmd in [
+            "git -c core.editor=vim commit",
+            "git -c core.editor='git status #' commit",
+            "git -c core.pager='less -R' log",
+            "git -c core.pager=delta diff",
+            "git grep -O x",
+            "git grep -Ovim x",
+            "GIT_EDITOR='code --wait' git commit",
+            "GIT_PAGER=cat git log",
+            "export EDITOR=nvim; git commit",
+            "git commit -m 'EDITOR=x'",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC419: a clone or init from a template directory
+    // asks: its `config` (`remote.origin.mirror=true`) and `hooks/` are
+    // copied in (measured with git 2.43; clone takes `--te`, init `--t`).
+    #[test]
+    fn repositories_from_template_directories_ask() {
+        assert_rail_only_under_rails(
+            &[
+                "git clone --template=tpl ../r.git m",
+                "git clone --template tpl ../r.git m",
+                "git clone --te=tpl ../r.git m",
+                "git clone -q ../r.git m --templat=tpl",
+                "git -c init.templateDir=tpl clone ../r.git m",
+                "git -c Init.TemplateDir=tpl init x",
+                "git -c init.templateDir=tpl submodule update --init",
+                "git -c init.templateDir=tpl -c alias.c=clone c ../r.git m",
+                "git -c init.templateDir=tpl -c core.editor=./x commit",
+                "git --weird -c init.templateDir=tpl clone ../r.git m",
+                "GIT_TEMPLATE_DIR=tpl git clone ../r.git m",
+                "export GIT_TEMPLATE_DIR=tpl; git init x",
+                "env GIT_TEMPLATE_DIR=tpl git init x",
+                "git init --template=tpl x",
+                "git init --t=tpl x",
+                "git init-db --template tpl x",
+                "sh -c 'git clone --template=tpl ../r.git m'",
+            ],
+            TEMPLATE,
+        );
+        for cmd in [
+            "git clone ../r.git m",
+            "git clone --template= ../r.git m",
+            "git clone --tags ../r.git m",
+            "git clone -c init.templateDir=tpl ../r.git m",
+            "git -c init.templateDir=tpl status",
+            "git -c init.templateDir= clone ../r.git m",
+            "git init x",
+            "git init --template= x",
+            "GIT_TEMPLATE_DIR= git init x",
+            "echo GIT_TEMPLATE_DIR",
+        ] {
+            assert_eq!(risk(cmd), None, "{cmd} should not ask");
+        }
+    }
+
+    // GRAFT-0215, SPEC-0006 AC420: behind `xargs` or `parallel`, a
+    // hook-running subcommand that reads an operand or option from the
+    // input asks (it may be `--no-verify`); input read as an option's value
+    // doesn't.
+    #[test]
+    fn hook_running_subcommands_fed_by_xargs_ask() {
+        assert_rail_only_under_rails(
+            &[
+                "printf -- '--no-verify\\n' | xargs git commit -q -m x",
+                "printf -- '--no-verify\\n' | xargs -I{} git commit -m x {}",
+                "echo x | xargs -I{} git commit -m x -{}",
+                "echo x | xargs -I{} git commit -m x --{}",
+                "echo n | parallel git commit -m x",
+                "echo x | xargs git merge",
+                "echo x | xargs git rebase",
+                "echo x | xargs git am",
+                "echo x | xargs git pull origin",
+                "echo x | xargs git -C repo commit -m x",
+            ],
+            UNINSPECTABLE_GIT,
+        );
+        for cmd in [
+            "echo msg | xargs -I{} git commit -m {}",
+            "echo msg | xargs git commit -m",
+            "echo msg | xargs git commit -F",
+            "ls | xargs -I{} git -C {} commit -m x",
+            "ls | xargs -I{} git -C {} pull",
+            "echo a.txt | xargs git add",
+            "echo a | xargs git log",
+            "git commit -m x",
         ] {
             assert_eq!(risk(cmd), None, "{cmd} should not ask");
         }

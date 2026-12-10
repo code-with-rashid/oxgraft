@@ -2671,3 +2671,55 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   ls-remote origin`, `git clone URL`, `git rebase --exec`, `git -c
   remote.<name>.uploadpack=…` on `push`, `clone`, `archive` or `status`
   (git doesn't read it there), `git -c remote.<name>.receivepack=… fetch`.
+- **AC417** (GRAFT-0215, review fix, iteration 866; amends AC415) Under
+  `git_history_rails`, an AC406 `-c` setting is also a risk rail where the
+  command runs a program the line names, as git passes its `-c` settings
+  on to every git that program starts (`GIT_CONFIG_PARAMETERS`; measured
+  with git 2.43: `git -c remote.origin.mirror=true -c core.editor='git
+  push origin #' commit --allow-empty` mirror-pushed): a `-c` setting of a
+  program-valued key other than an everyday one (`core.editor`,
+  `core.pager`, `sequence.editor`, `diff.external`, `core.fsmonitor`,
+  `credential.helper`, `core.sshCommand`, `gpg.program` …; not `vim`,
+  `less -R`, `code --wait`, `store`, `true`), a variable git reads a program
+  from given on the line as an assignment, `export` or `env` word
+  (`GIT_EDITOR`, `GIT_PAGER`, `GIT_SEQUENCE_EDITOR`, `EDITOR`, `VISUAL`,
+  `GIT_SSH_COMMAND` …, other than an everyday editor or pager), or `git
+  grep -O` (also in a cluster, `--open-files-in-pager`, from `--op`). The
+  same holds for AC416's `-c remote.<name>.uploadpack`. Not rails: the
+  setting with no such program (`git -c remote.origin.mirror=true commit`),
+  with `-c core.editor=vim` or `GIT_EDITOR=vim`, or on another command
+  (`git -c remote.origin.mirror=true fetch && git -c core.editor=./x
+  commit`).
+- **AC418** (GRAFT-0215, review fix, iteration 867; amends AC399) Under
+  `git_history_rails`, the program a git command is given by a
+  program-valued `-c` setting, a variable git reads a program from, or a
+  `git grep -O`/`--open-files-in-pager=` value is judged like a command
+  line with the rails: `git -c core.editor='git push -f origin x #'
+  commit`, `git -c core.pager=…`, `git grep -O'git push -f …'`,
+  `GIT_EDITOR='git push -f …' git commit` and `export
+  GIT_SEQUENCE_EDITOR=…` are risk rails, as is one whose quotes don't close
+  (it can't be read). Not rails: `git -c core.editor=vim commit`, `git -c
+  core.editor='git status #' commit`, `git grep -O x`, `GIT_PAGER=cat git
+  log`.
+- **AC419** (GRAFT-0215, review fix, iteration 868; amends AC413) Under
+  `git_history_rails`, creating a repository from a template directory is
+  a risk rail: the template's `config` (`remote.origin.mirror=true` makes a
+  later plain `git push` mirror) and `hooks/` are copied in. Measured with
+  git 2.43: `git clone --template=DIR` (from `--te`; `--t` is ambiguous),
+  `git init --template=DIR` (from `--t`; also `init-db`), `git -c
+  init.templateDir=DIR` on `clone`, `init`, an alias, the AC415 commands
+  that run what the line gives them (`submodule`), a command this policy
+  can't read, after an unknown global option or with an AC417 program, and
+  `GIT_TEMPLATE_DIR=DIR` (assignment, `export`, `env`) on a line that runs
+  git. Not rails: `git clone URL`, `--template=` (empty: no template),
+  `git clone -c init.templateDir=DIR` (applied after the template is
+  copied, so it is not used), `git -c init.templateDir=DIR status`.
+- **AC420** (GRAFT-0215, review fix, iteration 869; amends AC414) Behind
+  `xargs` or `parallel`, `git commit`, `am`, `merge`, `pull` or `rebase`
+  given an operand or option read from the input is a risk rail: it may be
+  `--no-verify` (measured with git 2.43: `printf -- '--no-verify\n' |
+  xargs git commit -q -m x` skipped a failing pre-commit hook). `git push`
+  already asks with any input word (AC396). Not rails: input read as an
+  option's value (`xargs -I{} git commit -m {}`, `xargs git commit -m`),
+  as a global option's value (`xargs -I{} git -C {} commit -m x`), or by
+  another subcommand (`xargs git add`, `xargs git log`).

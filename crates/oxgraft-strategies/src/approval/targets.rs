@@ -55,8 +55,9 @@ use std::rc::Rc;
 use super::history::{self, GitRails};
 use super::signals;
 use super::wrappers::{
-    ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, git_key_runs_programs, here_strings,
-    prefix_assignments, program, shell_script_args, shell_sets, source_words, split_quoted, text_words, unwrap,
+    ANY, PRINTERS, SHELLS, Sets, Unwrapped, assignment_words, command_args, git_call, git_key_runs_programs,
+    here_strings, prefix_assignments, program, shell_script_args, shell_sets, source_words, split_quoted, text_words,
+    unwrap,
 };
 
 const DELETES: &str =
@@ -151,6 +152,10 @@ pub(super) fn target_risk_with(command: &str, roots: &[String], git: Option<GitR
     // `HUSKY=0 git commit`, `export SKIP=lint; git commit` (GRAFT-0215).
     if git.is_some() && history::skip_env(command) {
         return Some(history::SKIPS_HOOKS);
+    }
+    // `GIT_TEMPLATE_DIR=DIR git clone URL` (review fix, iteration 868).
+    if git.is_some() && history::template_env(command) {
+        return Some(history::TEMPLATE);
     }
     let Settings { volatile, positional_volatile, set, values, bound } = settings(command);
     // The text as the shell joins words split by quotes (review fix 474);
@@ -1333,6 +1338,56 @@ fn git_program_settings(part: &str) -> Vec<String> {
     out
 }
 
+/// The programs `git grep -O'CMD'` (also in a cluster, `-iO'CMD'`) or
+/// `--open-files-in-pager=CMD` (from `--op=`) in `part` names, quotes
+/// removed (GRAFT-0215, review fix, iteration 867; measured with git 2.43:
+/// the value is attached only). Every word after a `grep` word of a git
+/// command is read as a possible option (fail closed).
+fn git_grep_pagers(part: &str) -> Vec<String> {
+    let words: Vec<String> = command_args(part).unwrap_or_default().into_iter().map(|(v, _)| v).collect();
+    let Some(git) = words.iter().position(|w| program(w) == "git") else { return Vec::new() };
+    let Some(grep) = words[git..].iter().position(|w| w == "grep") else { return Vec::new() };
+    let mut out = Vec::new();
+    for w in words[git + grep + 1..].iter().take_while(|w| *w != "--") {
+        if let Some((name, value)) = w.split_once('=')
+            && name.len() >= 4
+            && "--open-files-in-pager".starts_with(name)
+        {
+            out.push(value.to_string());
+        } else if !w.starts_with("--")
+            && let Some(cluster) = w.strip_prefix('-')
+            && let Some((_, value)) = cluster.split_once('O')
+            && !value.is_empty()
+        {
+            out.push(value.to_string());
+        }
+    }
+    out
+}
+
+/// Whether `part` gives a program through a variable git reads one from
+/// (`GIT_EDITOR`, `GIT_PAGER`, `GIT_SEQUENCE_EDITOR`, `EDITOR`, `VISUAL`,
+/// `PAGER`, `GIT_SSH_COMMAND`, `GIT_EXTERNAL_DIFF`, `GIT_ASKPASS` …, see
+/// [`names_a_command`]), as an assignment, an `export` or an `env` word,
+/// other than an everyday editor or pager by name (`GIT_EDITOR=vim`,
+/// `PAGER='less -R'`): GRAFT-0215, review fix, iteration 866.
+fn sets_program_env(part: &str) -> bool {
+    text_words(part).iter().any(|w| {
+        let Some((name, value)) = w.split_once('=') else { return false };
+        if !is_name(name) || !names_a_command(name) || value.is_empty() {
+            return false;
+        }
+        let key = if name.contains("EDITOR") || name == "VISUAL" {
+            "core.editor"
+        } else if name.contains("PAGER") {
+            "core.pager"
+        } else {
+            return true;
+        };
+        !everyday_git_setting(key, value)
+    })
+}
+
 /// Pagers and editors an everyday `core.pager`, `core.editor`,
 /// `sequence.editor` or `pager.<cmd>` names (review fix M1, iteration 540),
 /// each with the options it may take there: ones that only change how it
@@ -1465,7 +1520,7 @@ fn names_known_program(words: &[&str], known: &[(&str, &[&str])]) -> bool {
 /// `cache --timeout=3600`); `gpg` or `gpg2` as `gpg.program`; a URL rewrite
 /// without a transport helper (`url.git@github.com:.insteadOf`; the
 /// rewritten URL is the key).
-fn everyday_git_setting(key: &str, value: &str) -> bool {
+pub(super) fn everyday_git_setting(key: &str, value: &str) -> bool {
     let value = value.trim();
     let words: Vec<&str> = value.split_whitespace().collect();
     let plain = |w: &str| !w.contains(['$', '`', ';', '|', '&', '<', '>', '(', ')', '!', '\\']);
@@ -2925,6 +2980,10 @@ struct Cx<'a> {
     /// Aliases `git config alias.NAME VALUE` saved earlier on the line, which
     /// later git commands resolve (GRAFT-0215; with `git` only).
     git_aliases: history::SavedAliases<'a>,
+    /// The line so far gives a program through a variable git reads one from
+    /// ([`sets_program_env`]): a git it runs inherits a git command's `-c`
+    /// settings (GRAFT-0215, review fix, iteration 866; with `git` only).
+    git_program_env: bool,
 }
 
 impl Cx<'_> {
@@ -3100,14 +3159,24 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
             return Some(ALIAS);
         }
         // `MANPAGER='rm -r ~' man ls`, `export GIT_EDITOR='pkill node'`: a
-        // variable a program reads a command from (review fix 469).
+        // variable a program reads a command from (review fix 469). Under
+        // the git history rails every such value is judged, so a push in
+        // `GIT_EDITOR='git push -f origin x #'` is seen, and one that can't
+        // be read asks (GRAFT-0215, review fix, iteration 867).
+        if cx.git.is_some() && sets_program_env(part) {
+            cx.git_program_env = true;
+        }
         for word in text_words(part) {
             if let Some((name, value)) = word.split_once('=')
                 && names_a_command(name)
-                && (mentions_verb(value) || signals::mentions_any_signaller(value))
-                && let Some(why) = walk(value, &mut { *cx }, &mut vars.clone(), depth + 1)
+                && (mentions_verb(value) || signals::mentions_any_signaller(value) || cx.git.is_some())
             {
-                return Some(why);
+                if cx.git.is_some() && command_args(value).is_none() {
+                    return Some(history::UNINSPECTABLE_GIT);
+                }
+                if let Some(why) = walk(value, &mut { *cx }, &mut vars.clone(), depth + 1) {
+                    return Some(why);
+                }
             }
         }
         // `gh alias set k '!kill -9 -1'`, `git config alias.k '!rm -r ~'`:
@@ -3159,6 +3228,22 @@ fn walk(command: &str, cx: &mut Cx<'_>, vars: &mut Vars, depth: usize) -> Option
                 && let Some(why) = walk(&value, &mut { *cx }, &mut vars.clone(), depth + 1)
             {
                 return Some(why);
+            }
+        }
+        // Under the git history rails every program value of a git command
+        // (`-c core.editor=…`, `GIT_EDITOR=…`, `git grep -O'CMD'`) is
+        // judged like a command line, and one that can't be read asks: `git
+        // -c core.editor='git push -f origin x #' commit` (GRAFT-0215, review
+        // fix, iteration 867).
+        if cx.git.is_some() {
+            let programs = git_call(part).map(|call| call.programs).unwrap_or_default();
+            for value in programs.into_iter().flatten().chain(git_grep_pagers(part)) {
+                if command_args(&value).is_none() {
+                    return Some(history::UNINSPECTABLE_GIT);
+                }
+                if let Some(why) = walk(&value, &mut { *cx }, &mut vars.clone(), depth + 1) {
+                    return Some(why);
+                }
             }
         }
         // In a line that defines a function, a command that destroys or
@@ -5144,8 +5229,9 @@ fn judge(args: &[Word], cx: Cx<'_>) -> Option<&'static str> {
             let words: Vec<&Word> = rest.iter().filter(|(v, _)| !v.starts_with('-')).collect();
             (deletes && any(&words, &|r| r != Reach::Inside)).then_some(DELETES)
         }
-        "git" => git_clean(rest, cx)
-            .or_else(|| cx.git.and_then(|rails| history::git_risk(rest, rails, cx.fed, cx.git_aliases))),
+        "git" => git_clean(rest, cx).or_else(|| {
+            cx.git.and_then(|rails| history::git_risk(rest, rails, cx.fed, cx.git_aliases, cx.git_program_env))
+        }),
         "chmod" | "chown" | "chgrp" => {
             let (mut targets, flags) = operands(rest, "", &["reference"]);
             if !has(&flags, &["-R", "--recursive"]) {

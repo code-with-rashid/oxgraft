@@ -222,6 +222,41 @@ means something else): plain `git push`/`git fetch`, `git fetch -u`
 kept: an alias of `rebase` used with `--exec` (`git rb --exec make`)
 asks, as an alias of `push --exec` can't be told from it.
 
+Review fixes, iterations 866–869 (SPEC-0006 AC417–AC420), checked with
+git 2.43 against local bare repositories (fake `HOME`):
+
+- AC417: `git -c remote.origin.mirror=true -c core.editor='git push origin
+  #' commit --allow-empty` mirror-pushed (the editor's git inherits `-c`
+  through `GIT_CONFIG_PARAMETERS`) while `commit` was not a command that
+  may push. `-c` push configuration (and AC416's uploadpack) now also asks
+  where the command runs a program the line names: a program-valued `-c`
+  key other than an everyday one (`core.pager`, `sequence.editor`,
+  `diff.external`, `core.fsmonitor`, `credential.helper`,
+  `core.sshCommand`, `gpg.program` …; `vim`, `less -R`, `store` don't
+  count), a program variable on the line (`GIT_EDITOR`, `GIT_PAGER`,
+  `GIT_SEQUENCE_EDITOR`, `EDITOR`, `VISUAL`, `GIT_SSH_COMMAND` …, as a
+  prefix, `export` or `env` word; sticky for the rest of the line), or
+  `git grep -O` (`--open-files-in-pager`, from `--op`).
+- AC418: `git -c core.editor='git push -f origin HEAD:keep1 #' commit`
+  force-pushed unasked. Under the rails every program value of a git
+  command (`-c` key, program variable, `grep -O`) is now walked like a
+  command line, and one whose quotes don't close asks.
+- AC419: `git clone --template=DIR` (from `--te`), `git init --template`
+  (from `--t`), `-c init.templateDir` and `GIT_TEMPLATE_DIR` copied a
+  template `config` with `remote.origin.mirror=true` (a later plain push
+  mirrored) and its `hooks/`. They ask now; `--template=` (empty) and
+  `git clone -c init.templateDir` (measured: not used) don't.
+- AC420: `printf -- '--no-verify\n' | xargs git commit -q -m x` skipped a
+  failing pre-commit hook. `commit`, `am`, `merge`, `pull` and `rebase`
+  given an operand or option from `xargs`/`parallel` input ask; input read
+  as an option's value (`xargs -I{} git commit -m {}`) doesn't.
+
+False positives added (rails profile only): `git diff --name-only | xargs
+git commit -m fix` asks (an operand from the input may be `--no-verify`);
+`GIT_EDITOR=./x git -c remote.origin.mirror=true fetch` asks (fail closed:
+the program isn't matched to the commands that run it); `git -c
+init.templateDir=DIR submodule update` asks.
+
 Known gaps: a saved alias whose name and arguments look harmless (`git
 pa` where `pa` is `push --all`) is only caught when saved on the line; a
 refspec only known when it runs outside `xargs` (`git push origin "$R"`
@@ -232,7 +267,7 @@ The `--yes` and terminal approvers (CLI) judge these rails too when the
 profile's approval strategy is `git_history_rails`, so `--yes` declines them
 and the prompt does not offer "always".
 
-Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC416:
+Tests: `approval::history::tests` (SPEC-0006 AC396–AC402, AC406–AC409 and AC412–AC420:
 one list per rail kind, the "not rails" list, the protected-push knob in
 both states, policy decisions against allow and deny rules), the CLI's
 `unattended_approvals_refuse_git_history_rails`, `git_rails_follow_the_profile`,
