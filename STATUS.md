@@ -17,6 +17,261 @@ of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 `profiles/default.toml`. None of it has been tried against a real model yet;
 the maintainer's real-model test is still the next step.
 
+## Decisions waiting for a maintainer
+
+Every open question from this file and from `learning/autopilot.md` (Needs a
+maintainer, Log), gathered 2026-12-10, with duplicates merged. Groups and
+items are ordered by impact, fail-open and security first. Each item gives
+the question, what the code does today, the options, and where it came from
+(numbers are iterations in `learning/iterations.md`). When you decide one,
+delete it here and record the decision in the iteration log.
+
+### 1. Safety boundary and shell rails
+
+1. **Accept ADR 0020 (the OS sandbox is the safety boundary; shell rails are
+   advisory)?** Today the parse-based rails keep growing and each review round
+   finds narrower escapes (encoded code, interpreters, script-and-run);
+   no further rails rounds are queued. Options: accept (rails stay a question
+   layer), keep growing the parser, or the ADR's fallback C. One cheap
+   follow-up is left: judge output redirection outside the workspace as an
+   overwrite. (Known problems; ADR 0020; GRAFT-0190; 534, 545–552)
+2. **Accept ADR 0021 (tools mask secrets before cutting or saving output)?**
+   Today a secret that straddles a truncation point can reach the model partly
+   unmasked, and full outputs saved under `.oxgraft/outputs/` are unmasked.
+   Options: accept the `SecretMask` seam on `ToolContext`, or live with the gap.
+   (ADR 0021; 553–558)
+3. **Should repo-controlled checks stop running in untrusted workspaces?**
+   Today `verify_command` and `finish_check` run in the workspace by design, and
+   a user-configured language server runs the repo's build scripts once a
+   `diagnostics` call is approved. Options: keep, or turn them off in untrusted
+   workspaces (the fail-closed choice). (577–584, review-planted2)
+
+### 2. Strict hook scanning scope (hooks in untrusted or sandboxed workspaces)
+
+1. **Run hooks from the hashed bytes, and/or sandbox the hooks themselves?**
+   Today hook scripts are pinned by SHA-256 at start and stamped before and
+   after each run, so a swap during the run is detected and fails the hook, but
+   not prevented. Options: run a private copy of the hashed bytes (closes the
+   race, changes `$0`), run hooks in the sandbox, or keep static scanning only
+   (which can't be complete). (726–731, 760–763; SPEC-0005 AC123)
+2. **What does strict mode promise about files a known program loads by
+   itself?** Today `make`, `npm run`, `cargo`, `pytest`, git hooks via
+   `core.hooksPath` (husky, lefthook), git filters and `.golangci.yml` linter
+   plugins still run agent-writable files (AC155 says protected config may name
+   workspace files). Options: say plainly in the docs that strict mode protects
+   only the hook's own text; pin or warn on such hooks under sandboxed
+   profiles; refuse hook-running git subcommands whose hooks point inside a
+   writable root. (700–707, review-regress7 Q1, review-regress8 Q1, 830–837)
+3. **Unknown programs.** Today, in strict mode an unknown program runs unless
+   given a workspace file or directory path (then the hook is refused); outside
+   strict mode nothing is checked. Options: keep; refuse unless listed; also
+   warn outside strict mode. (742–745, 795–799, review-regress7 Q2)
+4. **Unreadable hooks in trusted, unsandboxed workspaces.** Today they are
+   named at start and refused only where the workspace is untrusted or
+   sandboxed; elsewhere they run. Options: refuse everywhere, or keep. (726–731)
+5. **Workspace `PATH` entries and shims.** Today bare programs are pinned at
+   every `PATH` place up to the one that holds them; git in a strict hook is
+   refused when `PATH` holds an agent-writable dir (e.g. direnv `PATH_add
+   bin`); after `.`/`source` a bare program is refused (so `. .venv/bin/activate
+   && pytest` is refused); `node_modules/.bin`/`.venv/bin` shims run by `npx` or
+   `uv run` are not covered. Options: pin (current) or strip workspace `PATH`
+   entries; for git, refuse (current) or pin a fixed list (gpg, ssh, credential
+   helpers); cover the shims; warn after `.` in trusted workspaces too.
+   (726–731, 810–814, 830–837, review-regress9 Q1)
+6. **Which `/bin/sh` is the threat model: dash, bash, bash --posix?** Today
+   the scanner takes the stricter reading where they differ (macOS and Fedora
+   `sh` is bash in POSIX mode, where aliases and arithmetic are live).
+   Options: keep all three, or narrow to one. (760–763, review-regress7 Q3)
+7. **Inherited environment.** Today inherited `GIT_*` variables are trusted,
+   inherited `GIT_EDITOR`/`EDITOR`/`GIT_SSH_COMMAND` with relative paths are not
+   checked, and a fixed list of load variables set by the hook (`NODE_OPTIONS`,
+   `PYTHONPATH`, `GEM_HOME`, `CLASSPATH`, `LUA_*`, …) is refused. Options:
+   check inherited values too; trim the load list if it refuses real hooks.
+   (795–799, 810–814, 830–837)
+8. **File-writing program options.** Today `git diff --output=`, and `xargs git
+   diff` getting `--output=/abs` from its input, can write outside the sandbox
+   and are not refused. In scope or not? (810–814, review-regress9 Q5)
+9. **Hook outputs across restarts and subagents.** Today files a hook declares
+   as output (`-o`, `--output`, make targets) are pinned by content after the
+   run, but after a restart they are refused at startup; cloned `Pins` in
+   subagents may or may not share hook-made stamps. Options: pin earlier outputs
+   by content at start; share stamps or not. (815–821, review-regress9 Q3)
+10. **Built-in lists to confirm.** The formatter/linter allowlist (`cargo fmt`,
+    `prettier --write .`, `ruff check src/`, `npm test`): keep, extend or make
+    configurable? Test-collector directory exemptions (`pytest`, `go test`,
+    golangci-lint, staticcheck, govulncheck): acceptable? `pnpm --filter ./sub`
+    is now allowed as data: intended? Allow `git lfs` by pinning `git-lfs` on
+    `PATH` (refused today)? (742–745, 795–799, review-regress8 Q4,
+    review-regress9 Q2)
+11. **Strictness that refuses ordinary hooks.** Today refused: inherited
+    shell-set variables the hook doesn't assign (`SHELL`, `COLUMNS`,
+    `PS1`–`PS4`), any quoted builtin name (`"echo"` too, not only
+    `eval`/`export`-like ones), and `wait "$pid"`. Options: allow some, or keep.
+    (790–794)
+12. **Hook files and sandbox expansion; temp-dir scripts.** Today a sandbox
+    expansion that would make an unpinned hook file writable is refused, and
+    hook scripts in the temp dir are pinned like workspace ones. Options:
+    refuse (current) or re-pin; keep or drop temp-dir pinning. (742–745,
+    700–707)
+
+### 3. Sandbox and credentials
+
+1. **Credential hiding defaults (GRAFT-0212, `sandbox_hide_credentials`, off
+   by default).** Should the `sandboxed` profile turn it on (needs evidence and
+   an ADR)? Add a user-configurable path list? Should `read`/`grep` refuse
+   linked `.env` files when hiding is on? Today none of these. (720–721)
+2. **Seatbelt details for hidden files (untested on a Mac).** Today, with
+   hiding on, Seatbelt denies writes and creation of `.env` names (only
+   unlink/rename would be the narrower option), hard links made in the
+   session are not denied (probe `file-link` on a Mac?), a hidden file fails
+   with "Permission denied" rather than reading empty, and `.env` directories
+   are allowed through a `vnode-type DIRECTORY` allowance (keep it, or only
+   document it until tested?). (750–757, 768–772)
+3. **Relative `XDG_CONFIG_HOME`.** Today, with credentials hidden, it refuses
+   sandboxed commands. Option: resolve it against the workspace and set it
+   absolute instead. (800–802)
+4. **Should top-level hooks be able to drop secrets (opt-in `hide_secrets`)?**
+   Today only writing subagents' hooks start without secrets. (700–707)
+5. **Git config `[include]` handling in the sandbox.** Today: a symlinked
+   include target in the workspace refuses the sandbox; a missing include is
+   covered by an empty read-only placeholder file (alternatives: read-only
+   parent dir, or refuse); `core.hooksPath` is taken from conditional includes
+   whatever the condition (may make an unused dir read-only); an unparsable file
+   behind a non-matching condition still refuses; `..`-traversed dirs are pinned
+   (no `mv`/`rmdir` of them inside the sandbox); the lookup refuses past 1024
+   files seen. Accept each? (710–711, 734–738; SPEC-0006 AC355–AC359)
+6. **macOS without the Command Line Tools.** Today the `/usr/bin/git` stub
+   refuses the sandbox (unconfirmed on a Mac). Should `trusted_git` skip the
+   stub? (710–711)
+7. **Leftover processes (GRAFT-0211, `stop_leftovers`, off by default).** Also
+   stop leftovers for `run` on a terminal and on `/clear`? Write a
+   subreaper/cgroup ADR for `setsid` escapes? (720–721)
+8. **Sandboxed `git commit` is refused** because `.git` is read-only. The
+   writable-roots plumbing now exists (writing subagents, sandbox expansion),
+   but `.git` is never granted. Add an opt-out? (GRAFT-0133; autopilot Needs a
+   maintainer)
+9. **Placeholders and bwrap ownership.** On Linux, empty read-only
+   placeholders for missing protected paths (e.g. `.claude/`) can stay behind
+   with overlapping sessions or a crash; a user-installed bwrap (`~/.local/bin`,
+   Linuxbrew) is refused because it must be root-owned. Acceptable? (GRAFT-0133,
+   GRAFT-0134; 210, 229; autopilot Needs a maintainer)
+
+### 4. Git rails trial (GRAFT-0215, profile `git-rails`)
+
+1. **Should a plain push to `main` ask?** Today only with
+   `git_rails_protected_push = true`. (804–806)
+2. **Unnamed `--force-with-lease`.** Today it fails closed (asks). Keep? (804–806)
+3. **Hook-skip variables.** Keep the `SKIP`/`HUSKY`/`LEFTHOOK` list? (804–806)
+4. **Should `approvals suggest` honour these rails?** Today it doesn't know
+   them. (804–806)
+5. **Unknown aliases.** Today an unknown subcommand or alias carrying `-n`/`-d`,
+   force/delete/no-verify flags, `+`/`:` refspecs, or named like
+   push/force/verify asks. Drop `-n`/`-d` (log/branch aliases ask now)? Keep the
+   name check? (838–841)
+6. **More push config as rails.** Make `remote set-url --push`, `pushurl` and
+   `pushDefault` rails? Ask on any `push.default` change (today only
+   `matching`)? (838–841)
+7. **Evaluation** is blocked on an API key; bar: fires on no listed routine
+   command. (GRAFT-0215 record)
+
+### 5. Approvals, trust and tools
+
+1. **Workspace skills shadow the user's own skills by name** with no trust
+   check (subagents have one). Should untrusted workspaces be allowed to
+   override user skills? (review-tools)
+2. **Should allow/ask rules apply to `task`, `tool_search` and `recall`?**
+   Today only deny-by-name is enforced for them. (700–707)
+3. **Type-ahead guard (GRAFT-0213, on by default, CLI only).** Add an opt-out?
+   Is dropping the early line (with a notice) acceptable, rather than keeping
+   it as the next chat message? Add a pty dev-dependency for an end-to-end
+   test? (714–716)
+4. **Should the bash tool set `pipefail`** (or report each stage's status), so
+   `cargo test | tail` fails? Today only checks Oxgraft runs (`verify_command`,
+   `--until`) use it. (776–778)
+5. **Hidden characters.** Today U+FE00–FE0D and supplementary variation
+   selectors (CJK variation sequences) are always hidden, and U+0600–0605 are
+   refused. Keep both? (726–731, 750–757)
+6. **`decided_by` for `--yes`.** Today `approval_resolved` says `user` when
+   `--yes` answered (as documented). Add an optional field telling a person
+   from the automatic yes? (264)
+
+### 6. Agents and front matter
+
+1. **`tools: {}`**: every tool (current) or none? (768–772)
+2. **Key capitalisation.** Keys are case-sensitive, so `Tools:` or a prose
+   line `* Tools: Bash` is ignored and the agent gets every tool. Fail closed
+   instead? (768–772, 842–844)
+3. **Renumber SPEC-0006 AC393–AC394** (front matter, filed there because
+   SPEC-0005 numbers were reserved)? (800–802)
+
+### 7. Providers, MCP and compaction
+
+1. **MCP parameter-name filter.** Today MCP tools whose parameter names model
+   APIs refuse are left out with a warning for every provider. Apply it only
+   to Anthropic/Bedrock? (776–778, review-regress8 Q3)
+2. **Refusals.** Should refused tool calls emit `tool_call`/`tool_result`
+   events (today they only get error results in history)? Is a refusal that is
+   shown only at stream end acceptable? (822–824, 842–844)
+3. **Overflow heuristics.** A gateway `400 … read body failed` counts as a
+   context overflow only when the request is ≥ 50% of the window, and a 402/429
+   never does. Accept the threshold and the veto? (714–716, 750–757)
+4. **GRAFT-0214 (provider headers helper).** User config only? Also an
+   `api_key_command`? (776–778)
+5. **Compaction.** Apply the "not smaller = failed" rule to model summaries too
+   (today only to the model-free trace)? (670–677)
+6. **Process reaping.** `waitid` with `WNOWAIT` is untested on macOS and
+   unavailable on OpenBSD. Acceptable? (review-regress9 Q4)
+
+### 8. ADR-blocked grafts
+
+1. **ADR 0017 / GRAFT-0198** (model-directed context pruning; request-view
+   stubs, stored history untouched): accept? Implementation also waits for
+   GRAFT-0199 eval results.
+2. **ADR 0019 / GRAFT-0201** (reasoning-token count on the thinking line; seam
+   change: optional `Usage.reasoning_tokens`): accept?
+3. **ADR 0018 / GRAFT-0189** (seen-line folding for `grep`; the first part
+   shipped as `grep_symbols`): accept?
+4. **ADR 0022** (event consumers skip unknown event types; 623): accept?
+
+### 9. Grafts, evals and upstream
+
+1. **Real-model smoke tests** (Anthropic, OpenAI-compatible, Ollama;
+   streaming on and off) need your keys. Every graft is still `trial`, and no
+   graft is proposed for `adopted` or for `profiles/default.toml`. (Next up;
+   autopilot Needs a maintainer)
+2. **Upstream follow-ups.** Measure how much tool output is progress noise
+   before a shell-output condensing graft (Copilot CLI)? Propose Vibe's
+   approval-prompt timeout? Watch a Reasonix fork if one takes over? (Discovery
+   2026-12-10)
+3. **qwen-code v0.29.8** can't be read from this session (release page 403,
+   repo access refused); review it by hand or grant access. (630)
+
+### 10. Process
+
+1. **Confirm or revert the PR #4 behaviour changes** listed under "Needs the
+   maintainer" and in the CLI (660–664), sandbox (680–686, 692–699) and
+   extensions (700–707) paragraphs below, including the default-on trials
+   0180, 0194–0196, 0206–0207 and GRAFT-0213.
+
+**Answered since asked** (dropped from the list):
+- Non-UTF-8 workspace paths in the sandbox: refused up front (734–738).
+- Mixed list/map `tools:` blocks: fail closed, the agent gets no tools
+  (800–802; test `mixed` in `crates/oxgraft-cli/src/agents.rs`).
+- Monorepo selector options as data: yes, package selectors are data (815–821).
+- Add golangci-lint/staticcheck to the collector list: done, with
+  govulncheck (830–837).
+- A file the agent writes while a hook runs taken as hook output: tightened,
+  only declared outputs are adopted (830–837).
+- A prose line mentioning "tool" gave no tools: such lines now keep the
+  agent's tools unless their key is exactly `tools` (842–844).
+- Rails follow-up "make `mv` and `rsync --delete` with outside paths verbs":
+  done (462–472).
+- Autopilot log "Open" notes: untrusted `context_window`/`max_session_tokens`
+  can only tighten budgets (569–576); `/commit` on a FIFO `.gitattributes` is
+  refused up front (588).
+
+## Detailed history (PR #4)
+
 **Needs the maintainer** (also in `learning/autopilot.md`): behaviour changes
 to review in PR #4: a pre_tool hook's stdout is now read: JSON with
 `decision: "deny"`/`"block"` or an unknown decision blocks the call, `"ask"`
@@ -121,11 +376,8 @@ can't be renamed inside the sandbox. 710–711 close the `[include]` gap: config
 files the workspace's repos read or include (any `includeIf` condition) are
 read-only in the sandbox, a missing one as an empty placeholder file; a
 symlink on the way, a broken config or >10 levels / >64 files refuses the
-sandbox (SPEC-0006 AC355–AC359). Maintainer question: on a Mac without the
-Command Line Tools the `/usr/bin/git` stub now refuses the sandbox (unconfirmed;
-should `trusted_git` skip the stub?). Also: is refusing a symlinked include
-target in the workspace acceptable, and is the placeholder file for a missing
-include preferred over a read-only parent or refusal?
+sandbox (SPEC-0006 AC355–AC359). Maintainer questions on the Mac git stub,
+symlinked include targets and placeholders (see Decisions).
 Hook pinning after review-regress4 (726–731): hook commands are read as `sh`
 reads them (quotes, `$OXGRAFT_WORKSPACE`, leading `cd`, wrappers, interpreter
 options, `sh -c`, here-docs), bare programs are pinned at every `PATH` place
@@ -136,24 +388,14 @@ hooks see the parent workspace, and a pinned file written while a hook runs
 fails it loudly (detected, not prevented). Worktree patches use `-U3`; notes and
 rails share one hidden-character rule (family emoji allowed in notes; selector
 runs hidden in commands); named agents: empty/null `tools:` means all, OpenCode
-maps honoured. Questions: run hooks from the hashed bytes (closes the race,
-changes `$0`)? refuse unreadable hooks in trusted unsandboxed workspaces too?
-pin `PATH` programs (current) or strip workspace `PATH` entries? accept that
-U+FE00–FE0D and supplementary variation selectors (CJK variation sequences)
-are always hidden? Is a non-UTF-8 workspace path supported by the sandbox, or
-refused up front? (734–738 now refuse the sandbox for any protected path that
-isn't UTF-8.)
+maps honoured. Questions (see Decisions).
 Config-include lookup after review-regress4 (734–738): include paths resolve as
 the kernel does (a missing directory a `..` steps out of gets a read-only
 placeholder; an existing one is pinned), lookups are cached per file (warm
 1.8 ms for 1 repo, ~3 ms for 21; was 11–89 ms), no git runs inside a repo,
 `core.hooksPath` is taken from every included file whatever its condition,
 directory includes are skipped, refusal messages name the file and key, and
-non-UTF-8 protected paths refuse the sandbox. Questions: accept `hooksPath`
-from conditional includes (may make an unused dir read-only)? should an
-unparsable file behind a non-matching condition still refuse? is pinning
-`..`-traversed dirs (no `mv`/`rmdir` in the sandbox) acceptable? is 1024 a
-reasonable total file cap?
+non-UTF-8 protected paths refuse the sandbox. Questions (see Decisions).
 Windows hook paths (740–741): Git Bash drive paths (`/c/x`) and verbatim
 `\\?\C:\...` workspace paths map to the real file; other driveless roots
 (`/usr`, `/opt`, `/bin/sh`) are reported unreadable, so on Windows a hook
@@ -169,10 +411,8 @@ a workspace file path refuses the hook (formatters/linters on a built-in list
 still run: `cargo fmt`, `prettier --write .`, `ruff check src/`, `npm test`);
 a sandbox expansion that would make an unpinned hook file writable is refused;
 named-agent `tools:` compact and commented lists read correctly (fail closed
-otherwise); the approval `[e]dit` prompt has the type-ahead guard. Questions:
-make the formatter/linter allowlist configurable or extend it? refuse or
-re-pin on an expansion over a hook file? warn about unknown programs outside
-strict mode? fail closed on mixed list/map `tools:` blocks? MCP and language-server
+otherwise); the approval `[e]dit` prompt has the type-ahead guard. Questions
+(see Decisions). MCP and language-server
 `PATH` filtering and program lookup use the same link-aware rule (758).
 Hook pinning, design note (review-regress6, fixes 760–773 in flight): three
 reviews in a row found shell forms the hook scanner reported clean although
@@ -186,28 +426,17 @@ On Windows without Git Bash, hooks run through PowerShell and strict mode now
 refuses them (774, AC148); `OXGRAFT_SHELL` is still trusted as POSIX. Static
 shell analysis can't be complete, so the stronger fix is still the maintainer
 question above: run hooks from the hashed bytes (private copy) and/or put hooks
-themselves in the sandbox. Question: which `/bin/sh` is the threat model? (macOS
-and Fedora are bash in POSIX mode, where aliases and arithmetic evaluation are
-live.)
+themselves in the sandbox. Open: which `/bin/sh` is the threat model (see Decisions).
 Review-regress7 (of 758–772) found the allowlist covers shell syntax only: 8
 serious holes (dash vs bash readings of `${x:-'}` / `$'…'` / here-doc `\`-newline,
 shell-set variables such as `$OLDPWD`/`$_` read from Oxgraft's env, `{fd}<`,
 `xargs -I`, git options that run programs (`grep -O`, `--upload-pack`, `GIT_DIR`,
-`-C`), `jobs -x`), fixes in flight (790–802). Questions: (1) strict mode still
-runs `make`, `npm run`, `cargo`, `pytest` whose behaviour comes from
-agent-writable files; should the docs say plainly that strict mode protects
-only the hook's own text? (2) should unknown programs keep running in strict
-mode with only path-looking arguments checked, or be refused unless listed?
-(3) which shells are in scope (dash, bash, bash --posix)? the fixes take the
-stricter reading where they differ.
+`-C`), `jobs -x`), fixes in flight (790–802). Questions (see Decisions).
 Review-regress7 fixes 790–794: strict mode now refuses `'` inside a
 double-quoted `${…}`, `$'…'`/`$"…"`, shell-set variables (`$OLDPWD`, `$_`,
 `$BASH_REMATCH`, `$LINENO`, …), `{fd}<` redirections, here-doc lines ending in
 `\`, `jobs -x`, `complete`, empty script words, quoted or expanded builtin
-names, and expansions nested 32+ deep. Questions: allow inherited shell-set
-variables the hook doesn't assign (`SHELL`, `COLUMNS`, `PS1`–`PS4`)? narrow the
-quoted-builtin refusal to `eval`/`export`-like builtins (today `"echo"` is
-refused too)? `wait "$pid"` is refused; acceptable?
+names, and expansions nested 32+ deep. Questions (see Decisions).
 Review-regress7 fixes 795–799: strict mode refuses `xargs -I` replace words
 as programs/scripts, git is an allowlist of ~85 subcommands with options that
 run programs (`grep -O`, `--upload-pack`, `--exec`, `rebase -x`, remote
@@ -215,9 +444,7 @@ helpers), `--git-dir`/`--work-tree`/`GIT_*` assignments, and git run below a
 writable root's top (`cd sub && git …`) refused; a workspace directory given
 to an unknown program refuses (test collectors such as `pytest`, `go test`
 excepted); glued `-s./x`, `@file` and bare words that later become files are
-pinned; `unset PATH` searches the cwd. Questions: allow `git lfs` by pinning
-`git-lfs` on PATH? is the directory-collector list right? are inherited
-`GIT_*` variables trusted (today yes)?
+pinned; `unset PATH` searches the cwd. Questions (see Decisions).
 Discovery (2026-12-10): Mistral Vibe (Apache-2.0, adapt) and GitHub Copilot
 CLI (closed, reference) are now watched (34 harnesses); DeepSeek-Reasonix
 (unmaintained), grok-cli (inactive), OpenCLI and AionUi (not harnesses) ignored.
@@ -225,35 +452,23 @@ GRAFT-0215 proposed: always ask before force-pushes, remote branch deletes and
 `--no-verify` (today a `git push*` allow rule lets `git push --force origin
 main` through); now a trial strategy `git_history_rails`, profile `git-rails`
 (804–806; `--yes` refuses these, `--yes-risky` approves). A plain push to
-main asks only with `git_rails_protected_push = true`. More questions: keep
-failing closed on an unnamed `--force-with-lease`? keep the `SKIP`/`HUSKY`/
-`LEFTHOOK` variable list? should `approvals suggest` honour these rails? Next:
-evaluate on eval transcripts (bar: fires on no listed routine command). Questions: should a plain push
-to `main` ask too? measure how much tool output is progress noise before a
-shell-output condensing graft (Copilot CLI)? propose Vibe's approval-prompt
-timeout? watch a Reasonix fork if one takes over? (The watcher's `--discover`
+main asks only with `git_rails_protected_push = true`. Next:
+evaluate on eval transcripts (bar: fires on no listed routine command).
+Questions (see Decisions). (The watcher's `--discover`
 search returns HTTP 401 here; `gh api search/repositories` works.)
 Review-regress8 (of 774–802): 6 serious (`xargs git` reading options from
 input, abbreviated git options such as `--upload=`, branch-local assignments
 taken as always run, hook-set `HOME` pointing git/python at workspace config,
 `git config K V --get`, collector exception covering `npx -p ./evil`), two
-startup panics (`mytool -é`, `xargs -I`); fixes in flight (810–824). Questions:
-(1) do git hooks via `core.hooksPath` (husky, lefthook) and filters in the
-protected config count as "what a known program loads by itself", or should
-strict mode refuse hook-running git subcommands when they point inside a root?
-(2) allow monorepo selector options (`--filter`, `-F`, `-w`, `--workspace`,
-`-p`) as data? (3) should the MCP parameter-name filter apply only to
-Anthropic/Bedrock? (4) are `pytest`/`go test` exemptions acceptable?
+startup panics (`mytool -é`, `xargs -I`); fixes in flight (810–824). Questions
+(see Decisions).
 Review-regress8 fixes 810–814 (git): `xargs git` with no literal subcommand,
 abbreviated long options (`--upload=`, `--templ=`) and short clusters
 (`-qnu./p`) refused; `git config K V --get` is a write; legacy reads (`git
 config user.email`), `fetch -u` and output-only `-c` keys allowed; strict mode
 refuses git when PATH holds an agent-writable directory (gpg, ssh, credential
 helpers). AC155 now states that protected config can name workspace files
-(husky `.husky/_` stubs, filters). Questions: refuse every strict git hook when
-PATH has a writable dir (e.g. direnv `PATH_add bin`), or pin a fixed program
-list? check inherited `GIT_EDITOR`/`EDITOR`/`GIT_SSH_COMMAND` with relative
-paths? are file-writing options like `git diff --output=` in scope?
+(husky `.husky/_` stubs, filters). Questions (see Decisions).
 Review-regress8 fixes 815–821 (scanner): no panics on non-ASCII options or a
 bare `xargs -I`; branches, loops, pipelines and `&` keep their own variables
 and `PATH` (joined where they meet; a variable that differs becomes unknown,
@@ -263,27 +478,18 @@ collector, and package selectors (`pnpm --filter`, `npm -w`, `cargo -p`,
 `cypress --spec`) are data; `.`/`./...` count as directories for unknown
 programs; files the hook itself made (`go build -o app`, `make tags`) are
 pinned by content after the run; caps on cwd/PATH alternatives (16) and value
-length (64 KiB). Questions: a file the agent writes while the hook runs is
-taken as hook output; document or tighten? after a restart, earlier hook
-outputs are refused at startup; pin them by content? add `golangci-lint` and
-`staticcheck` (now refused with `./...`) to the collector list?
+length (64 KiB). Questions (see Decisions).
 Review-regress8 fixes 822–824: an OpenAI refusal wins over `length`, and tool
 calls in a refused reply get error results so history stays valid; the MCP
 watcher stops an exited server's group before reaping it (no pid reuse race);
 agent front matter reads prose continuation lines (bullets, quotes, `...`) but
-still refuses anything that could change `tools`. Questions: any prose line
-mentioning "tool" still gives no tools; acceptable? should refused tool calls
-emit `tool_call`/`tool_result` events?
+still refuses anything that could change `tools`. Questions (see Decisions).
 Review-regress9 (of 803–824): 2 serious, both older than this branch (`time`
 treated as a wrapper so `time HOME=. git status` slips through; PATH not reset
 after `. .venv/bin/activate`), new gaps in the git rails trial (push config via
 `-c remote.origin.push=+HEAD:main`, `remote.*.mirror`, saved aliases with
 `-f`), front matter alias names (`*k: [Read]`); fixes in flight (830–844).
-Questions: (1) cover `node_modules/.bin`/`.venv/bin` shims (npx, uv run) in
-strict mode? (2) `pnpm --filter ./sub` is now allowed; intended? (3) should
-cloned `Pins` share hook-made stamps across subagents? (4) `waitid` WNOWAIT is
-untested on macOS and unavailable on OpenBSD; acceptable? (5) `xargs git diff`
-with `--output=/abs` from input writes outside the sandbox; in scope?
+Questions (see Decisions).
 Review-regress9 fixes 830–837 (scanner): `time` is a reserved prefix (an
 assignment after it is refused); wrapper programs (`nohup`, `env`, `timeout`)
 are looked up on PATH; after `.`/`source` a bare program lookup is refused in
@@ -292,37 +498,29 @@ subshell; more load variables (`PYTHONUSERBASE`, `PERL5DB`, `LUA_*`,
 `CLASSPATH`, `GEM_*`, `GIT_EXEC_PATH`, …) refused; golangci-lint/staticcheck/
 govulncheck take `./...`; only declared outputs (`-o`, `--output`, make
 targets) are adopted as hook output; scans stay fast (HashSet dedupe, 1024
-variable cap). Questions: `.golangci.yml` can load linter plugins, same class
-as Makefile/husky; accept? warn after `.` in trusted workspaces too? is the
-load-variable list right (`GEM_HOME`, `CLASSPATH` may refuse real hooks)?
+variable cap). Questions (see Decisions).
 Review-regress9 fixes 838–841 (git rails trial): push config via `-c`,
 `--config-env`, `GIT_CONFIG_*` and `git config` writes (`remote.*.push`,
 `remote.*.mirror`, `receivepack`, `push.default=matching`), `remote add
 --mirror`, unknown subcommands/aliases carrying force/delete/no-verify flags or
 `+`/`:` refspecs (or named like push/force/verify), alias depth limit,
 `send-pack`/`http-push`, and per-subcommand `--no-verify` abbreviations now ask.
-Questions: drop `-n`/`-d` from the unknown-alias check (log/branch aliases
-ask)? keep the name check? make `set-url --push`/`pushurl`/`pushDefault`
-rails? any `push.default` change asks?
+Questions (see Decisions).
 Review-regress9 fixes 842–844: a streamed OpenAI refusal is saved exactly as
 shown (the part that starts first streams; the other is shown at the end);
 front-matter alias names are compared as every YAML reader would read them
 (`*k: [Read]` refused), and prose lines that mention "tool" keep the agent's
-tools unless their key is exactly `tools`. Questions: keep `* Tools: Bash` as
-prose (keys are case-sensitive)? is a refusal shown only at stream end OK?
+tools unless their key is exactly `tools`. Questions (see Decisions).
 Upstream triage (776–778, watcher 23:24): OpenAI structured refusals end the
 turn as a refusal (opencode v2.5.1); stdio MCP servers run in their own process
 group and are stopped with their helpers; MCP tools whose parameter names model
 APIs refuse are left out with a warning (pi v1.9.0); GRAFT-0214 (provider
-headers helper, after claude-code v2.1.341) proposed. Questions: should the
-bash tool set `pipefail` (or report each stage's status) so `cargo test | tail`
-fails? GRAFT-0214: user config only, and also an `api_key_command`?
+headers helper, after claude-code v2.1.341) proposed. Questions (see Decisions).
 Review-regress7 fixes 800–802: agent/command front matter after a BOM is read,
 and front matter that can't be read exactly gives the agent no tools (filed as
-SPEC-0006 AC393–394 because SPEC-0005 numbers were reserved; renumber?); a
+SPEC-0006 AC393–394 because SPEC-0005 numbers were reserved); a
 relative `XDG_CONFIG_HOME` now refuses sandboxed commands when credentials are
-hidden (question: resolve it against the workspace and set it absolute
-instead?).
+hidden. Questions (see Decisions).
 Review-regress6 fixes 768–772: under Seatbelt, directories above a hidden
 store in a temp dir or writable root can't be renamed; `~/.config/git/
 credentials`, `$XDG_CONFIG_HOME/git/credentials`, `AZURE_CONFIG_DIR` and `NETRC`
@@ -330,9 +528,7 @@ stores are hidden; a relative `XDG_CONFIG_HOME` is ignored; `.env` directories
 are allowed again under Seatbelt via a `vnode-type DIRECTORY` allowance
 (untested on a Mac); named-agent `tools:` reads quoted keys and flow maps and
 fails closed on anything unparsable; keycap emoji are no longer "hidden".
-Questions: keep the `vnode-type` allowance or only document it until tested on
-a Mac? should `tools: {}` mean every tool (current) or none? should a `Tools:`
-key with other capitalisation fail closed (today it is ignored, so every tool)?
+Questions (see Decisions).
 Review-regress5 fixes 750–757 (sandbox and text): with credential hiding on,
 Seatbelt also denies writes to `.env` names and hidden stores (so `mv .env x`
 and creating a `.env` fail; hard links made in the session are still not
@@ -343,29 +539,21 @@ link is skipped, and a hidden file fails to open ("Permission denied") rather
 than reading empty. Hidden characters are judged by Default_Ignorable + Cf
 (ZWJ only between pictographs; U+0600–0605 now refused). A `400 … read body
 failed` is an overflow only when the request is ≥ 50% of the context window.
-Questions: deny `.env` creation under Seatbelt, or only unlink/rename? probe
-`file-link` on a Mac? hidden file "Permission denied" vs empty? the 50%
-threshold? keep refusing U+0600–0605?
+Questions (see Decisions).
 Triage follow-ups (714–716), behaviour changes: `bash_output` holds back a
 split UTF-8 character until the next poll; a gateway `400 … read body failed`
 compacts and retries once, and a 402/429 never counts as a context overflow;
 at a terminal, input typed before an approval prompt is flushed and any line
 within 750 ms of the prompt is ignored and asked again (GRAFT-0213 trial, on
-by default, CLI only; Windows has the time window only). Questions: should
-GRAFT-0213 have an opt-out? is dropping the early line (with a notice), rather
-than keeping it as the next chat message, acceptable? add a pty dev-dependency
-for an end-to-end test? accept the 402/429 overflow veto?
+by default, CLI only; Windows has the time window only). Questions
+(see Decisions).
 Trials 720–721, both off by default: `sandbox_hide_credentials = true` hides
 `~/.ssh`, `~/.aws`, `~/.gnupg`, cloud/kube/gh CLI config, `~/.netrc`,
 `~/.git-credentials`, `~/.docker/config.json` and workspace `.env*` (not
 templates) from sandboxed commands (GRAFT-0212; bwrap verified, Seatbelt
 untested); `stop_leftovers = true` stops what a chat's foreground commands left
 running in their process group when the chat ends (GRAFT-0211; Unix; `setsid`
-escapes; Windows not covered). Questions: should the `sandboxed` profile turn
-credential hiding on (needs evidence and an ADR)? a user-configurable path
-list? should `read`/`grep` refuse linked `.env` files when hiding is on? stop
-leftovers for `run` on a TTY and on `/clear`? a subreaper/cgroup ADR for
-`setsid` escapes?
+escapes; Windows not covered). Questions (see Decisions).
 Extensions (700–707), behaviour changes for the maintainer: writing subagents
 run no `verify_command`, and their hooks start in the parent workspace without
 secrets; hook scripts in the workspace, temp dir or sandbox-writable roots are
@@ -375,17 +563,12 @@ hooks with no `tools` filter now fire for `task`, `tool_search` and `recall`,
 and `--deny-tool` hides those tools; `session_end` fires once; agent files
 listing Edit/Write/Bash give exactly those tools, and a list of only unknown
 names gives none; memory notes with variation selectors are refused;
-`{"decision": null}` means no decision. Questions: should top-level hooks also
-be able to drop secrets (opt-in `hide_secrets`)? should pinning cover files a
-program reads itself (Makefile, `package.json`) or warn on such hooks under
-sandboxed profiles? should allow/ask rules apply to `task` and the other
-internal tools (only deny-by-name is enforced)? should temp-dir hook scripts
-stay pinned?
+`{"decision": null}` means no decision. Questions (see Decisions).
 Compaction (670–677): with `trace_compaction` the task appears once; a model-free
 trace that wouldn't shrink the history is not used; an overflow from the newest
 tool results is recovered by cutting results in the summary request only;
 `/compact` restates the latest task (`Session.latest_task`, new optional field).
-Open question: the "not smaller = failed" rule is not applied to model summaries.
+The "not smaller = failed" rule is not applied to model summaries (see Decisions).
 Maintainer question (review-tools): workspace skills can shadow the user's own
 skills by name with no trust check (subagents have one). Not changed; decide
 whether untrusted workspaces may override user skills.
