@@ -2,7 +2,7 @@
 id: GRAFT-0214
 title: Get short-lived provider credentials from a user-configured helper command
 kind: adopt
-status: proposed
+status: trial
 seam: provider
 donor: claude-code
 donor_version: "v2.1.341"
@@ -60,6 +60,60 @@ it needs a change to the provider seam beyond passing extra headers.
 Not started. Likely the CLI config (`ProviderSection`) plus a header hook
 on the HTTP providers; no core change. Name the setting after what it does
 (`headers_command`), and consider `api_key_command` as a thin special case.
+
+### As implemented (iterations 870–872, trial)
+
+Clean room from Claude Code's public changelog entry only (`reference`
+policy); no donor code was seen. SPEC-0001 AC144–AC151. Not a strategy: an
+opt-in provider setting (like GRAFT-0200's fallback), off unless the user
+config sets it, so there is no profile and `profiles/default.toml` is
+unchanged.
+
+```toml
+# ~/.config/oxgraft/config.toml (user config only)
+[provider]
+headers_command = ["/usr/local/bin/gateway-token", "--audience", "llm"]
+headers_providers = ["anthropic"]   # required: no other provider sees the headers
+headers_ttl_secs = 300              # default; 0 = run for every request
+```
+
+- `crates/oxgraft-providers/src/headers.rs`: `HeadersCommand` runs the
+  helper (no shell, stdin null, stderr discarded, home directory as cwd,
+  30 s timeout then killed), parses `Name: value` lines strictly, caches
+  them for the TTL, and `send` wraps each request: a 401/403 drops the
+  cache, re-runs the helper and repeats the request once (streams only
+  before any answer arrived). Helper headers replace same-named built-in
+  ones, so a listed provider needs no environment key. Fails closed with an
+  `Auth` error naming the program, never quoting output; values are kept
+  for tool-output masking (`fetched_values`, GRAFT-0145) and never appear in
+  `Debug`.
+- Program resolution: absolute, `~/…`, or a bare name on an absolute
+  `PATH` directory; never inside the workspace or the current directory.
+  The user names the program, so unlike Vertex's auto-discovered gcloud
+  there is no owner/mode check and the environment is inherited (an SSO
+  CLI needs it).
+- Wired into the Anthropic and OpenAI-compatible providers only; Bedrock
+  (SigV4-signed headers) and Vertex (own token) are refused at config load.
+  `oxgraft_providers::Options::headers` carries one shared helper to the
+  main, fallback, subagent and `/model` providers; `build` attaches it only
+  to providers in `headers_providers`.
+- CLI: `[provider] headers_command`, `headers_providers`,
+  `headers_ttl_secs` are read from the user config only; a workspace config
+  (trusted or not) that sets them gets a warning and is ignored. A string
+  `headers_command` is refused (use `["sh", "-c", "…"]` to opt into a
+  shell). `oxgraft config` and `oxgraft doctor` name the program and
+  providers, never arguments or values; doctor does not run it.
+- No core or seam change. `api_key_command` was not added: a helper that
+  prints `x-api-key: …` or `Authorization: Bearer …` covers it.
+
+Tests: `headers::tests::*` (format, merge, settings, program location),
+`tests/headers_helper.rs` (fake server: token expiring after N requests →
+exactly one re-run per expiry; refused twice; streams and OpenAI-compatible;
+TTL; failing/hanging/silent/malformed/missing helpers send nothing;
+scoping), `config::tests::headers_command_settings_are_checked`,
+`workspaces_cannot_set_a_headers_command`, e2e
+`a_headers_command_supplies_the_gateway_credential` (credential from the
+helper, value masked in a tool result sent to the model, absent from output).
 
 ## Evaluation
 

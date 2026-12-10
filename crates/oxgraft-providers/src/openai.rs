@@ -111,6 +111,8 @@ pub struct OpenAiCompatible {
     preset: Preset,
     base_url: String,
     api_key: Option<String>,
+    /// Extra headers from `[provider] headers_command` (GRAFT-0214).
+    helper: Option<std::sync::Arc<crate::headers::HeadersCommand>>,
 }
 
 impl std::fmt::Debug for OpenAiCompatible {
@@ -125,22 +127,37 @@ fn env(name: &str) -> Option<String> {
 
 impl OpenAiCompatible {
     pub fn from_env(preset: Preset) -> Result<Self, ProviderError> {
+        Self::from_env_with(preset, None)
+    }
+
+    /// [`OpenAiCompatible::from_env`] with headers from a helper command
+    /// (GRAFT-0214): then no key in the environment is needed.
+    pub fn from_env_with(
+        preset: Preset,
+        helper: Option<std::sync::Arc<crate::headers::HeadersCommand>>,
+    ) -> Result<Self, ProviderError> {
         let base_url = env(preset.base_env).unwrap_or_else(|| preset.base_url.into()).trim_end_matches('/').to_string();
         let api_key = preset.key_env.and_then(env);
         let local = preset.key_env.is_none() || preset.id == "compatible";
-        if api_key.is_none() && !local {
+        if api_key.is_none() && !local && helper.is_none() {
             return Err(ProviderError::new(
                 preset.id,
                 ErrorKind::Config,
                 format!("no credentials: set {} or pick another model with --model", preset.key_env.unwrap_or("")),
             ));
         }
-        Ok(Self { preset, base_url, api_key })
+        Ok(Self { preset, base_url, api_key, helper })
     }
 
     /// Explicit construction (tests, embedding).
     pub fn new(preset: Preset, base_url: &str, api_key: Option<String>) -> Self {
-        Self { preset, base_url: base_url.trim_end_matches('/').into(), api_key }
+        Self { preset, base_url: base_url.trim_end_matches('/').into(), api_key, helper: None }
+    }
+
+    /// Add headers from a helper command to every request (GRAFT-0214).
+    pub fn with_headers_command(mut self, helper: std::sync::Arc<crate::headers::HeadersCommand>) -> Self {
+        self.helper = Some(helper);
+        self
     }
 
     pub fn request_body(&self, req: &CompletionRequest) -> Value {
@@ -541,7 +558,14 @@ impl Provider for OpenAiCompatible {
 
     fn complete(&self, req: &CompletionRequest) -> Result<Completion, ProviderError> {
         let url = format!("{}/chat/completions", self.base_url);
-        let v = post_json(self.preset.id, &url, &self.headers(), &self.request_body(req), Duration::from_secs(600))?;
+        let body = self.request_body(req);
+        let v = crate::headers::send(
+            self.helper.as_deref(),
+            self.preset.id,
+            &self.headers(),
+            &mut |headers| post_json(self.preset.id, &url, headers, &body, Duration::from_secs(600)),
+            &|| true,
+        )?;
         parse_response(self.preset.id, &v)
     }
 
@@ -553,27 +577,30 @@ impl Provider for OpenAiCompatible {
         }
         let url = format!("{}/chat/completions", self.base_url);
         let mut state = StreamState::default();
-        let mut shown = false;
+        let shown = std::cell::Cell::new(false);
         // Whether the stream started: an error chunk in it is the model's
         // answer, not a rejection of streaming.
-        let mut started = false;
-        let result = crate::http::post_sse(
+        let started = std::cell::Cell::new(false);
+        // A refused helper header (GRAFT-0214) is fetched again only before
+        // the stream started, so the state is still fresh for the retry.
+        let result = crate::headers::send(
+            self.helper.as_deref(),
             self.preset.id,
-            &url,
             &self.headers(),
-            &body,
-            Duration::from_secs(600),
-            &mut |_, data| {
-                started = true;
-                state.apply(self.preset.id, data, &mut |t| {
-                    shown = true;
-                    on_text(t)
+            &mut |headers| {
+                crate::http::post_sse(self.preset.id, &url, headers, &body, Duration::from_secs(600), &mut |_, data| {
+                    started.set(true);
+                    state.apply(self.preset.id, data, &mut |t| {
+                        shown.set(true);
+                        on_text(t)
+                    })
                 })
             },
+            &|| !started.get(),
         );
         match result {
             // A server that rejects streaming (or its options) gets a plain request instead.
-            Err(e) if e.kind == ErrorKind::BadRequest && e.status.is_some() && !shown && !started => {
+            Err(e) if e.kind == ErrorKind::BadRequest && e.status.is_some() && !shown.get() && !started.get() => {
                 let completion = self.complete(req)?;
                 let text: String = completion
                     .content
@@ -601,7 +628,7 @@ mod tests {
 
     fn provider(id: &str) -> OpenAiCompatible {
         let preset = *PRESETS.iter().find(|p| p.id == id).unwrap();
-        OpenAiCompatible { preset, base_url: preset.base_url.into(), api_key: Some("k".into()) }
+        OpenAiCompatible { preset, base_url: preset.base_url.into(), api_key: Some("k".into()), helper: None }
     }
 
     // SPEC-0001 AC4

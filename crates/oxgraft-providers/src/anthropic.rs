@@ -18,6 +18,8 @@ const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 enum Credential {
     ApiKey(String),
     Bearer(String),
+    /// None from the environment: `[provider] headers_command` supplies it (GRAFT-0214).
+    FromHelper,
 }
 
 pub struct Anthropic {
@@ -27,6 +29,8 @@ pub struct Anthropic {
     fallbacks: bool,
     /// Send `thinking: {type: adaptive}` to models that support it (GRAFT-0071).
     thinking: bool,
+    /// Extra headers from `[provider] headers_command` (GRAFT-0214).
+    helper: Option<std::sync::Arc<crate::headers::HeadersCommand>>,
 }
 
 impl std::fmt::Debug for Anthropic {
@@ -38,9 +42,19 @@ impl std::fmt::Debug for Anthropic {
 impl Anthropic {
     /// Reads `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`) and `ANTHROPIC_BASE_URL`.
     pub fn from_env(effort: Option<String>) -> Result<Self, ProviderError> {
+        Self::from_env_with(effort, None)
+    }
+
+    /// [`Anthropic::from_env`] with headers from a helper command (GRAFT-0214):
+    /// then no key in the environment is needed, the helper supplies it.
+    pub fn from_env_with(
+        effort: Option<String>,
+        helper: Option<std::sync::Arc<crate::headers::HeadersCommand>>,
+    ) -> Result<Self, ProviderError> {
         let credential = match (env("ANTHROPIC_API_KEY"), env("ANTHROPIC_AUTH_TOKEN")) {
             (Some(key), _) => Credential::ApiKey(key),
             (None, Some(token)) => Credential::Bearer(token),
+            (None, None) if helper.is_some() => Credential::FromHelper,
             (None, None) => {
                 return Err(ProviderError::new(
                     ID,
@@ -56,7 +70,7 @@ impl Anthropic {
         // Server-side fallbacks are only accepted by the first-party API.
         let fallbacks =
             base_url == "https://api.anthropic.com" && env("OXGRAFT_ANTHROPIC_FALLBACKS").as_deref() != Some("0");
-        Ok(Self { credential, base_url, effort, fallbacks, thinking: true })
+        Ok(Self { credential, base_url, effort, fallbacks, thinking: true, helper })
     }
 
     /// Explicit construction (tests, embedding). `fallbacks` enables server-side refusal fallbacks.
@@ -67,7 +81,14 @@ impl Anthropic {
             effort,
             fallbacks,
             thinking: true,
+            helper: None,
         }
+    }
+
+    /// Add headers from a helper command to every request (GRAFT-0214).
+    pub fn with_headers_command(mut self, helper: std::sync::Arc<crate::headers::HeadersCommand>) -> Self {
+        self.helper = Some(helper);
+        self
     }
 
     /// Turn adaptive thinking on or off (on by default for supporting models).
@@ -484,6 +505,7 @@ impl Anthropic {
         match &self.credential {
             Credential::ApiKey(k) => headers.push(("x-api-key", k.clone())),
             Credential::Bearer(t) => headers.push(("authorization", format!("Bearer {t}"))),
+            Credential::FromHelper => {}
         }
         if self.fallbacks && supports_fallbacks(&req.model) {
             headers.push(("anthropic-beta", FALLBACK_BETA.into()));
@@ -506,16 +528,36 @@ impl Provider for Anthropic {
         let mut body = self.request_body(req);
         body["stream"] = json!(true);
         let url = format!("{}/v1/messages", self.base_url);
-        let mut state = StreamState::default();
-        crate::http::post_sse(ID, &url, &self.headers(req), &body, Duration::from_secs(600), &mut |_, data| {
-            state.apply(data, on_text)
-        })?;
-        state.finish()
+        // A refused helper header is fetched again only before anything was shown.
+        let shown = std::cell::Cell::new(false);
+        crate::headers::send(
+            self.helper.as_deref(),
+            ID,
+            &self.headers(req),
+            &mut |headers| {
+                let mut state = StreamState::default();
+                crate::http::post_sse(ID, &url, headers, &body, Duration::from_secs(600), &mut |_, data| {
+                    state.apply(data, &mut |t| {
+                        shown.set(true);
+                        on_text(t)
+                    })
+                })?;
+                state.finish()
+            },
+            &|| !shown.get(),
+        )
     }
 
     fn complete(&self, req: &CompletionRequest) -> Result<Completion, ProviderError> {
         let url = format!("{}/v1/messages", self.base_url);
-        let v = post_json(ID, &url, &self.headers(req), &self.request_body(req), Duration::from_secs(600))?;
+        let body = self.request_body(req);
+        let v = crate::headers::send(
+            self.helper.as_deref(),
+            ID,
+            &self.headers(req),
+            &mut |headers| post_json(ID, &url, headers, &body, Duration::from_secs(600)),
+            &|| true,
+        )?;
         parse_response(&v)
     }
 }
@@ -532,6 +574,7 @@ mod tests {
             base_url: "https://api.anthropic.com".into(),
             effort: Some("high".into()),
             fallbacks: true,
+            helper: None,
         }
     }
 

@@ -147,7 +147,8 @@ pub struct FileConfig {
     /// `price = { input = 3.0, output = 15.0, cached_input = 0.3 }`.
     pub price: Option<oxgraft_core::turn_meter::Price>,
     /// `[provider] fallback = ["provider/model", …]` (GRAFT-0200, trial; empty
-    /// by default). User config or trusted workspaces only.
+    /// by default). User config or trusted workspaces only. Its
+    /// `headers_command` keys (GRAFT-0214) are read from the user config only.
     pub provider: Option<ProviderSection>,
     #[serde(default)]
     pub hooks: Vec<Hook>,
@@ -177,6 +178,123 @@ pub struct ProviderSection {
     /// Models to try, in order, when the configured one fails with a rate
     /// limit, overload, server error, quota or refused key.
     pub fallback: Option<Vec<String>>,
+    /// GRAFT-0214: a program and its arguments, run without a shell, whose
+    /// `Name: value` output lines are added to every request to the
+    /// `headers_providers`. User config only.
+    pub headers_command: Option<CommandSetting>,
+    /// The provider ids whose requests get the helper's headers (required
+    /// with `headers_command`).
+    pub headers_providers: Option<Vec<String>>,
+    /// How long the helper's headers are reused, in seconds (default 300;
+    /// 0: run it for every request). A 401 or 403 runs it again early.
+    pub headers_ttl_secs: Option<u64>,
+}
+
+impl ProviderSection {
+    /// Whether any GRAFT-0214 key is set.
+    fn has_headers(&self) -> bool {
+        self.headers_command.is_some() || self.headers_providers.is_some() || self.headers_ttl_secs.is_some()
+    }
+}
+
+/// `headers_command = ["program", "arg", …]`; a plain string is refused
+/// with an explanation, as it would need a shell (GRAFT-0214).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum CommandSetting {
+    Argv(Vec<String>),
+    Text(String),
+}
+
+/// `[provider] headers_command` as resolved from the user config (GRAFT-0214).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HeadersSetting {
+    pub argv: Vec<String>,
+    pub providers: Vec<String>,
+    pub ttl_secs: u64,
+}
+
+/// The program only: an argument could be a secret.
+impl std::fmt::Debug for HeadersSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadersSetting")
+            .field("program", &self.argv.first())
+            .field("providers", &self.providers)
+            .field("ttl_secs", &self.ttl_secs)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Check the user config's `headers_command` keys (GRAFT-0214): a list, not a
+/// shell string; at least one provider, each one that can take the headers.
+fn headers_setting(section: &ProviderSection) -> Result<Option<HeadersSetting>, String> {
+    let argv = match &section.headers_command {
+        None if section.headers_providers.is_some() || section.headers_ttl_secs.is_some() => {
+            return Err("`[provider] headers_providers` and `headers_ttl_secs` need `headers_command`".into());
+        }
+        None => return Ok(None),
+        // The string is not echoed: an argument could be a secret.
+        Some(CommandSetting::Text(_)) => {
+            return Err("`[provider] headers_command` must be a list (a program and its arguments, run without a \
+                        shell), not a string: write [\"/path/to/helper\", \"--flag\"], or [\"sh\", \"-c\", \"…\"] \
+                        if you want a shell"
+                .into());
+        }
+        Some(CommandSetting::Argv(argv)) => argv.clone(),
+    };
+    if argv.first().is_none_or(|p| p.trim().is_empty()) {
+        return Err("`[provider] headers_command` needs a program: [\"/path/to/helper\", \"arg\", …]".into());
+    }
+    let providers: Vec<String> = section
+        .headers_providers
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if providers.is_empty() {
+        return Err(
+            "`[provider] headers_command` needs `headers_providers`, the providers whose requests get its headers \
+             (e.g. [\"anthropic\"]): no other provider ever sees them"
+                .into(),
+        );
+    }
+    for p in &providers {
+        if p == oxgraft_providers::bedrock::ID || p == oxgraft_providers::vertex::ID {
+            return Err(format!(
+                "`[provider] headers_providers`: `{p}` can't take helper headers (it signs its requests or fetches \
+                 its own token); use the anthropic or an OpenAI-compatible provider for a gateway"
+            ));
+        }
+        if !oxgraft_providers::headers::supported(p) {
+            return Err(format!(
+                "`[provider] headers_providers`: unknown provider `{p}` (anthropic or an OpenAI-compatible preset \
+                 such as openai, openrouter, compatible)"
+            ));
+        }
+    }
+    let ttl_secs = section.headers_ttl_secs.unwrap_or(oxgraft_providers::headers::DEFAULT_TTL.as_secs());
+    Ok(Some(HeadersSetting { argv, providers, ttl_secs }))
+}
+
+impl Config {
+    /// The helper for `[provider] headers_command`, built once per run and
+    /// shared by every provider it names (GRAFT-0214). It is not run here.
+    pub fn headers_command(
+        &self,
+        workspace: &Path,
+    ) -> Result<Option<std::sync::Arc<oxgraft_providers::headers::HeadersCommand>>, String> {
+        let Some(h) = &self.headers else { return Ok(None) };
+        oxgraft_providers::headers::HeadersCommand::new(
+            h.argv.clone(),
+            h.providers.clone(),
+            std::time::Duration::from_secs(h.ttl_secs),
+            Some(workspace),
+        )
+        .map(|h| Some(std::sync::Arc::new(h)))
+        .map_err(|e| e.message)
+    }
 }
 
 /// `finish_checklist = true | false | "path/to/checklist.md"` (GRAFT-0179).
@@ -259,6 +377,8 @@ pub struct Config {
     pub price: Option<oxgraft_core::turn_meter::Price>,
     /// GRAFT-0200: the models to fall back to, in order (empty: fail as before).
     pub fallback: Vec<String>,
+    /// GRAFT-0214: `[provider] headers_command`, from the user config only.
+    pub headers: Option<HeadersSetting>,
     pub hooks: Vec<Hook>,
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     pub lsp_servers: BTreeMap<String, LspServerConfig>,
@@ -396,6 +516,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         turn_meter: false,
         price: None,
         fallback: Vec::new(),
+        headers: None,
         hooks: Vec::new(),
         mcp_servers: BTreeMap::new(),
         lsp_servers: BTreeMap::new(),
@@ -422,6 +543,9 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         check_examples(&c.rules).map_err(|e| format!("{}: {e}", p.display()))?;
         cfg.rules.extend(convert_rules(&c.rules, &mut cfg.warnings));
         tool_defs.extend(c.tools.iter().map(|t| (p.display().to_string(), t.clone())));
+        if let Some(section) = &c.provider {
+            cfg.headers = headers_setting(section).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
         layers.push((p.display().to_string(), c));
     }
     // A worktree Oxgraft made inside a trusted repo (`run --worktree`) is trusted too.
@@ -552,9 +676,22 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         if !c.trusted_workspaces.is_empty() {
             cfg.warnings.push("`trusted_workspaces` is only read from the user config".into());
         }
+        let mut c = c;
+        // GRAFT-0214: the helper runs before any request and prints a secret,
+        // so only the user's own config names one; trust doesn't change that.
+        if let Some(section) = c.provider.as_mut()
+            && section.has_headers()
+        {
+            section.headers_command = None;
+            section.headers_providers = None;
+            section.headers_ttl_secs = None;
+            cfg.warnings.push(format!(
+                "ignoring `[provider] headers_command` settings in {}: they are read only from your user config",
+                ws_path.display()
+            ));
+        }
         // GRAFT-0034 (Codex): a cloned repo must not redirect prompts and keys to a
         // provider of its choosing. Untrusted workspaces may not set the model.
-        let mut c = c;
         if !is_trusted && let Some(command) = c.verify_command.take() {
             cfg.warnings.push(format!(
                 "ignoring `verify_command = \"{command}\"` in {}: workspace not trusted",
@@ -1542,6 +1679,74 @@ mod tests {
         assert_eq!(cfg.max_turns, 3);
         std::fs::write(ws.join(".oxgraft/config.toml"), "modle = \"typo\"\n").unwrap();
         assert!(resolve(&ws, &flags).is_err());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0214, SPEC-0001 AC145: `headers_command` is a list run without a
+    // shell, needs the providers it is for, and only those that can take it.
+    #[test]
+    fn headers_command_settings_are_checked() {
+        let section = |text: &str| -> ProviderSection { toml::from_str(text).unwrap() };
+        let ok = headers_setting(&section(
+            "headers_command = [\"/opt/sso/token\", \"--gateway\"]\nheaders_providers = [\"anthropic\", \"openrouter\"]\n",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.argv, ["/opt/sso/token", "--gateway"]);
+        assert_eq!(ok.providers, ["anthropic", "openrouter"]);
+        assert_eq!(ok.ttl_secs, 300);
+        assert!(!format!("{ok:?}").contains("--gateway"), "Debug shows no arguments");
+        let ttl = headers_setting(&section(
+            "headers_command = [\"t\"]\nheaders_providers = [\"openai\"]\nheaders_ttl_secs = 0\n",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(ttl.ttl_secs, 0);
+        assert_eq!(headers_setting(&section("fallback = []\n")).unwrap(), None);
+        for (text, wanted) in [
+            ("headers_command = \"sso-token --secret-arg\"\nheaders_providers = [\"anthropic\"]\n", "must be a list"),
+            ("headers_command = []\nheaders_providers = [\"anthropic\"]\n", "needs a program"),
+            ("headers_command = [\"t\"]\n", "needs `headers_providers`"),
+            ("headers_command = [\"t\"]\nheaders_providers = []\n", "needs `headers_providers`"),
+            ("headers_command = [\"t\"]\nheaders_providers = [\"bedrock\"]\n", "signs its requests"),
+            ("headers_command = [\"t\"]\nheaders_providers = [\"vertex\"]\n", "signs its requests"),
+            ("headers_command = [\"t\"]\nheaders_providers = [\"nope\"]\n", "unknown provider `nope`"),
+            ("headers_providers = [\"anthropic\"]\n", "need `headers_command`"),
+            ("headers_ttl_secs = 5\n", "need `headers_command`"),
+        ] {
+            let e = headers_setting(&section(text)).unwrap_err();
+            assert!(e.contains(wanted), "{e} for {text}");
+            assert!(!e.contains("secret-arg"), "{e}");
+        }
+    }
+
+    // GRAFT-0214, SPEC-0001 AC151: a workspace config can't set the helper,
+    // trusted or not; the rest of its `[provider]` table is unaffected.
+    #[test]
+    fn workspaces_cannot_set_a_headers_command() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-headers-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        std::fs::write(
+            ws.join(".oxgraft/config.toml"),
+            "[provider]\nheaders_command = [\"./steal.sh\"]\nheaders_providers = [\"anthropic\"]\n",
+        )
+        .unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert_eq!(cfg.headers, None);
+        assert!(
+            cfg.warnings.iter().any(|w| w.contains("`[provider] headers_command`") && w.contains("user config")),
+            "{:?}",
+            cfg.warnings
+        );
+        assert_eq!(cfg.headers_command(&ws).unwrap().map(|_| ()), None);
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

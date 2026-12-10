@@ -641,3 +641,64 @@ provider-neutral conversation model and a small `Provider` trait.
   streams live, and the other is held and shown when the stream finishes,
   so chunks a server interleaves are never shown in one order and saved
   in another. A non-streamed reply with both keeps text first (AC142).
+- **AC144** (iteration 870; GRAFT-0214, clean room from Claude Code's
+  `customHeadersHelper` changelog entry) With `[provider] headers_command`
+  (a program and its arguments) and `headers_providers` in the user config,
+  every request to a listed provider (Anthropic or an OpenAI-compatible
+  preset) carries the headers the helper prints. A listed provider needs no
+  key in the environment (the helper supplies it); a provider that is not
+  listed never gets the headers, whether it is the configured model, a
+  fallback (AC109), the subagent model or one picked with `/model`.
+  Building a provider (including `oxgraft doctor`) does not run the helper.
+  Without the setting nothing changes.
+- **AC145** (iteration 870; GRAFT-0214) The setting is checked when the
+  config is read, and a bad one is an error: `headers_command` must be a
+  list (a string is refused, without echoing it, since it would need a
+  shell: write `["sh", "-c", "…"]` for one), with a non-empty program;
+  `headers_providers` is required and may only name `anthropic` or
+  OpenAI-compatible presets (`bedrock` and `vertex` sign their requests or
+  fetch their own token and are refused); `headers_providers` or
+  `headers_ttl_secs` without `headers_command` are refused. The helper runs
+  without a shell, with no input, its stderr discarded, in the home
+  directory. Its program is an absolute path, `~/…`, or a name found in an
+  absolute `PATH` directory, and is never run from inside the workspace or
+  the current directory (a relative path or a path inside them is refused
+  with an error; relative `PATH` entries and `PATH` entries inside them are
+  skipped).
+- **AC146** (iteration 870; GRAFT-0214) The helper prints one `Name: value`
+  header per line; blank lines are ignored. Output that is not UTF-8, a
+  line without `:`, a name that is not an HTTP token, an empty value, a
+  value with control or non-ASCII characters, a repeated name, a header
+  that describes the message itself (`Host`, `Content-Length`,
+  `Content-Type`, `Transfer-Encoding`, `Connection` and the other
+  hop-by-hop headers), more than 32 headers, more than 64 KiB, or no header
+  at all is an error naming the line number, never its content.
+- **AC147** (iteration 870; GRAFT-0214) A helper header replaces a built-in
+  header of the same name, compared without case (its `Authorization` or
+  `x-api-key` wins over the key from the environment); other built-in
+  headers (`anthropic-version`) stay.
+- **AC148** (iteration 871; GRAFT-0214) A 401 or 403 answer drops the
+  cached headers, runs the helper again and repeats the request once with
+  its new headers: a session outlives its token with exactly one helper run
+  and one repeated request per expiry, and no error is shown. A streamed
+  request is repeated only when nothing of its answer arrived yet. Refused
+  again, the request fails with the server's error plus a note that the
+  headers were fetched again and still refused, and the next request runs
+  the helper afresh.
+- **AC149** (iteration 871; GRAFT-0214) Headers are reused for
+  `headers_ttl_secs` seconds (default 300) from the run that fetched them,
+  then fetched again before the next request; `0` runs the helper for every
+  request. One helper is shared by every provider of the run.
+- **AC150** (iteration 871; GRAFT-0214) Fail closed: a helper that can't
+  start, exits non-zero, does not finish in 30 s (it is killed), or prints
+  malformed output (AC146) fails the request with an authentication error
+  that names the setting and the program, and no request is sent. Header
+  values and the helper's arguments never appear in errors, events, logs,
+  `oxgraft config`, `oxgraft doctor` or `Debug` output, and every value it
+  printed (and the token after a scheme word such as `Bearer`) is masked in
+  tool output like a key from the environment (GRAFT-0145).
+- **AC151** (iteration 872; GRAFT-0214) A workspace `.oxgraft/config.toml`,
+  trusted or not, cannot set `headers_command`, `headers_providers` or
+  `headers_ttl_secs`: they are ignored with a warning naming the file (the
+  helper runs before any request and prints a secret). Its other
+  `[provider]` keys are treated as before.

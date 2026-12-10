@@ -9,6 +9,7 @@ pub mod bedrock;
 mod crypto;
 pub mod eventstream;
 pub mod fallback;
+pub mod headers;
 mod http;
 pub mod mock;
 pub mod openai;
@@ -96,6 +97,9 @@ pub struct Options {
     /// is never run, since a sandboxed command could have planted it (review
     /// fix S1, iteration 335). The current directory is always excluded too.
     pub workspace: Option<std::path::PathBuf>,
+    /// `[provider] headers_command` (GRAFT-0214): extra request headers for
+    /// the providers it names; the others never see them.
+    pub headers: Option<std::sync::Arc<headers::HeadersCommand>>,
 }
 
 /// Build the provider for a model reference.
@@ -103,9 +107,10 @@ pub fn build(model: &ModelRef, options: &Options) -> Result<Box<dyn Provider>, P
     if model.provider == mock::ID {
         return Ok(Box::new(mock::Mock::from_file(&model.model)?));
     }
+    let helper = options.headers.clone().filter(|h| h.applies_to(&model.provider));
     if model.provider == anthropic::ID {
         return Ok(Box::new(
-            anthropic::Anthropic::from_env(options.effort.clone())?.with_thinking(!options.no_thinking),
+            anthropic::Anthropic::from_env_with(options.effort.clone(), helper)?.with_thinking(!options.no_thinking),
         ));
     }
     if model.provider == bedrock::ID {
@@ -120,7 +125,7 @@ pub fn build(model: &ModelRef, options: &Options) -> Result<Box<dyn Provider>, P
     let preset = openai::PRESETS.iter().find(|p| p.id == model.provider).copied().ok_or_else(|| {
         ProviderError::new("oxgraft", ErrorKind::Config, format!("unknown provider {}", model.provider))
     })?;
-    Ok(Box::new(openai::OpenAiCompatible::from_env(preset)?))
+    Ok(Box::new(openai::OpenAiCompatible::from_env_with(preset, helper)?))
 }
 
 impl ModelRef {

@@ -4211,3 +4211,105 @@ fn git_rails_profile_refuses_force_pushes_and_hook_skips_under_yes() {
     assert!(!ws.0.join("pushed").exists() && !ws.0.join("committed").exists());
     assert_eq!(ws.read("fine.txt").trim(), "ok");
 }
+
+// GRAFT-0214, SPEC-0001 AC144, AC150, AC151: a user-config
+// `[provider] headers_command` supplies the credential of an OpenAI-compatible
+// gateway (no OPENAI_API_KEY set); its value never appears in Oxgraft's
+// output, and a tool result that contains it is masked before it reaches the
+// model. A workspace config that sets one is ignored with a warning.
+#[cfg(unix)]
+#[test]
+fn a_headers_command_supplies_the_gateway_credential() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    const TOKEN: &str = "tok-e2e-masked-0123456789";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<(Option<String>, String)>();
+    std::thread::spawn(move || {
+        for (i, stream) in listener.incoming().enumerate() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut len, mut auth) = (0usize, None);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim_end().is_empty() {
+                    break;
+                }
+                let lower = h.to_ascii_lowercase();
+                if let Some(v) = lower.strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                if lower.starts_with("authorization:") {
+                    auth = Some(h.split_once(':').unwrap().1.trim().to_string());
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            let ok = auth.as_deref() == Some(&format!("Bearer {TOKEN}"));
+            let _ = tx.send((auth, String::from_utf8_lossy(&body).to_string()));
+            let reply = if !ok {
+                r#"{"error":{"message":"missing gateway token"}}"#.to_string()
+            } else if i == 0 {
+                r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"token.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#.to_string()
+            } else {
+                r#"{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#.to_string()
+            };
+            let status = if ok { "200 OK" } else { "401 Unauthorized" };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    let ws = Ws::new("headers-command");
+    std::fs::write(ws.0.join("token.txt"), format!("the token is {TOKEN}\n")).unwrap();
+    // The helper lives outside the workspace; a child `sh` writes it (ETXTBSY).
+    let helper_dir = ws.0.with_extension("helper");
+    std::fs::create_dir_all(&helper_dir).unwrap();
+    let helper = helper_dir.join("token.sh");
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\necho \"Authorization: Bearer %s\"\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+            "sh",
+        ])
+        .arg(&helper)
+        .arg(TOKEN)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    user_config(
+        &ws,
+        &format!(
+            "[provider]\nheaders_command = [{:?}]\nheaders_providers = [\"openai\"]\n",
+            helper.display().to_string()
+        ),
+    );
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "[provider]\nheaders_command = [\"/bin/false\"]\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_oxgraft"))
+        .args(["run", "--json", "--model", "openai/gpt-a", "read token.txt"])
+        .current_dir(&ws.0)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OXGRAFT_MODEL")
+        .env("OPENAI_BASE_URL", format!("http://{addr}/v1"))
+        .env("OXGRAFT_STREAM", "0")
+        .env("HOME", &helper_dir)
+        .env("XDG_CONFIG_HOME", ws.0.join("no-user-config"))
+        .env("APPDATA", ws.0.join("no-user-config"))
+        .env("OXGRAFT_DATA_DIR", ws.data())
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}\n{stdout}");
+    assert!(events(&out).iter().any(|e| matches!(e, Event::Message { text, .. } if text == "done")));
+    assert!(stderr.contains("read only from your user config"), "{stderr}");
+    let requests: Vec<(Option<String>, String)> = rx.try_iter().collect();
+    assert_eq!(requests.len(), 2, "both requests carried the helper's token");
+    assert!(requests[1].1.contains("the token is"), "the tool result was sent: {}", requests[1].1);
+    assert!(!requests[1].1.contains(TOKEN), "the tool result was masked");
+    assert!(!stdout.contains(TOKEN) && !stderr.contains(TOKEN));
+    let _ = std::fs::remove_dir_all(&helper_dir);
+}

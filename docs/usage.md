@@ -131,6 +131,53 @@ oxgraft run --model vertex/claude-sonnet-4-5@20250929 "…"
   check. Tokens are masked in tool output, including fetched ones and the refresh
   token and client secret of an Application Default Credentials file.
 
+### Gateway tokens from a helper command
+
+Company gateways (LiteLLM, Portkey, an internal proxy) often want a
+short-lived token from an SSO tool. Instead of exporting it by hand and
+restarting when it expires, name a helper in your **user** config
+(trial, GRAFT-0214; off unless set):
+
+```toml
+# ~/.config/oxgraft/config.toml
+[provider]
+headers_command = ["/usr/local/bin/gateway-token", "--audience", "llm"]
+headers_providers = ["anthropic"]   # required: only these providers get the headers
+headers_ttl_secs = 300              # default; 0 runs the helper for every request
+```
+
+```sh
+export ANTHROPIC_BASE_URL=https://llm-gateway.example.internal
+oxgraft run --model anthropic/claude-sonnet-5-5 "…"   # no ANTHROPIC_API_KEY needed
+```
+
+- The helper prints one header per line, `Name: value`
+  (`Authorization: Bearer eyJ…`, `x-api-key: …`, `X-Team: infra`). Its
+  headers replace Oxgraft's own of the same name, so a listed provider needs
+  no key in the environment. Providers not in `headers_providers` never see
+  them, including fallback and subagent models.
+- It runs without a shell: the list is the program and its arguments. For a
+  pipeline write `["sh", "-c", "sso-cli token | jq -r '\"Authorization: Bearer \" + .token'"]`.
+  The program is an absolute path, `~/…`, or a name on an absolute `PATH`
+  directory; never one inside the workspace or the current directory. It
+  starts in your home directory with no input; its stderr is discarded.
+- It runs before the first request, again after `headers_ttl_secs`, and
+  again once when the server answers 401 or 403 (the request is then
+  repeated once). A session outlives its token without a restart.
+- Fail closed: if the helper can't start, exits non-zero, takes more than
+  30 s (it is stopped) or prints anything else than header lines, the request
+  fails with an error naming the program, and nothing is sent. Errors never
+  quote its output: run it yourself to see what it printed.
+- Values are never shown in events, errors, `oxgraft config` or
+  `oxgraft doctor` (which names the program but does not run it), and are
+  masked in tool output like keys from the environment.
+- Only your user config can set it. A workspace `.oxgraft/config.toml` that
+  does, trusted or not, is ignored with a warning: the helper runs before
+  anything else and prints a secret.
+- `anthropic` and the OpenAI-compatible presets (`openai`, `openrouter`,
+  `compatible`, …) can take the headers. `bedrock` and `vertex` can't (they
+  sign their requests or fetch their own token): naming them is an error.
+
 ### Local models (Ollama, LM Studio)
 
 - Start Ollama with a bigger context, or it silently drops the start of long
@@ -329,6 +376,11 @@ fallback = []                  # trial: models to try in order when the configur
                                # for every model on that key). Never after the configured model's refusal, 400 or
                                # context overflow. Empty = fail as before. User config or trusted workspaces only.
                                # Tokens, cost and the context window are counted as the configured model's
+# headers_command = ["/usr/local/bin/gateway-token"]  # trial, user config only: a program and its arguments (no
+                               # shell) printing `Name: value` header lines for gateway tokens; see "Gateway tokens
+                               # from a helper command". Fails closed: no request without its headers
+# headers_providers = ["anthropic"]  # required with headers_command: the only providers that get the headers
+# headers_ttl_secs = 300       # reuse the headers this long (0: every request); a 401/403 re-runs it once
 
 [[hooks]]
 event = "post_tool"            # pre_tool | post_tool | session_start | session_end | user_prompt | stop

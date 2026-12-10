@@ -1118,6 +1118,8 @@ struct Setup {
     fallbacks: FallbackQueue,
     /// `[provider] fallback`, so `/model` puts the new model at its head.
     fallback: Vec<String>,
+    /// `[provider] headers_command` (GRAFT-0214), for models switched to in chat.
+    headers: Option<std::sync::Arc<oxgraft_providers::headers::HeadersCommand>>,
     /// Where the user's hooks and MCP servers start in an untrusted workspace
     /// (SPEC-0005 AC76): removed when the run ends. Last, so it outlives `tools`.
     _start_dir: StartPlan,
@@ -1244,12 +1246,15 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         )
     })?;
     let model_ref = oxgraft_providers::parse_model(&model_spec).map_err(usage)?;
+    // GRAFT-0214: one helper for the run, shared by every provider it names.
+    let headers = cfg.headers_command(&ws).map_err(usage)?;
     let provider = oxgraft_providers::build(
         &model_ref,
         &oxgraft_providers::Options {
             effort: cfg.effort.clone(),
             no_thinking: !cfg.thinking,
             workspace: Some(ws.clone()),
+            headers: headers.clone(),
         },
     )
     .map_err(usage)?;
@@ -1514,6 +1519,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
                 effort: cfg.effort.clone(),
                 no_thinking: !cfg.thinking,
                 workspace: Some(ws.clone()),
+                headers: headers.clone(),
             };
             let p =
                 oxgraft_providers::build(&m, &options).map_err(|e| usage(format!("subagent_model: {}", e.message)))?;
@@ -1533,6 +1539,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
                 effort: cfg.effort.clone(),
                 no_thinking: !cfg.thinking,
                 workspace: Some(ws.clone()),
+                headers: headers.clone(),
             },
             &config,
         )
@@ -1541,6 +1548,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         ws,
         fallbacks,
         fallback: cfg.fallback.clone(),
+        headers,
         effort: cfg.effort.clone(),
         thinking: cfg.thinking,
         bell: cfg.bell,
@@ -2063,6 +2071,17 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
             "{:<20} {}",
             "provider.fallback",
             if cfg.fallback.is_empty() { "(none)".to_string() } else { cfg.fallback.join(", ") }
+        ),
+        // GRAFT-0214: the program and its providers, never its arguments.
+        format!(
+            "{:<20} {}",
+            "provider.headers_command",
+            cfg.headers.as_ref().map_or("(none)".to_string(), |h| format!(
+                "`{}` for {} (reused {} s)",
+                h.argv.first().map_or("", String::as_str),
+                h.providers.join(", "),
+                h.ttl_secs
+            ))
         ),
         format!("{:<20} {}", "profile", cfg.profile),
         format!("{:<20} {}", "approval_mode", cfg.approval_mode),
@@ -2906,6 +2925,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                     effort: effort.clone(),
                     no_thinking: !thinking,
                     workspace: Some(s.ws.clone()),
+                    headers: s.headers.clone(),
                 };
                 // GRAFT-0200: the new model heads the configured chain (SPEC-0001 AC123).
                 let built = oxgraft_providers::parse_model(wanted)
@@ -3570,6 +3590,20 @@ fn doctor(common: &Common, live: bool) -> CliResult {
         }
     };
     if let Some(cfg) = &cfg {
+        // GRAFT-0214: the headers helper is checked and named here, not run.
+        let headers = match cfg.headers_command(&ws) {
+            Ok(h) => {
+                if let Some(s) = &cfg.headers {
+                    let program = s.argv.first().map_or("", String::as_str);
+                    line(true, "headers", format!("`{program}` for {} (not run by doctor)", s.providers.join(", ")));
+                }
+                h
+            }
+            Err(e) => {
+                line(false, "headers", e);
+                None
+            }
+        };
         match &cfg.model {
             None => {
                 line(false, "model", "none configured: set ANTHROPIC_API_KEY or pass --model provider/model".into())
@@ -3577,7 +3611,11 @@ fn doctor(common: &Common, live: bool) -> CliResult {
             Some(spec) => match oxgraft_providers::parse_model(spec).and_then(|m| {
                 oxgraft_providers::build(
                     &m,
-                    &oxgraft_providers::Options { workspace: Some(ws.clone()), ..Default::default() },
+                    &oxgraft_providers::Options {
+                        workspace: Some(ws.clone()),
+                        headers: headers.clone(),
+                        ..Default::default()
+                    },
                 )
                 .map(|_| m)
             }) {
@@ -3596,6 +3634,7 @@ fn doctor(common: &Common, live: bool) -> CliResult {
                             effort: cfg.effort.clone(),
                             no_thinking: !cfg.thinking,
                             workspace: Some(ws.clone()),
+                            headers: headers.clone(),
                         };
                         match oxgraft_providers::build(&m, &options) {
                             Ok(provider) => {
@@ -3616,6 +3655,7 @@ fn doctor(common: &Common, live: bool) -> CliResult {
                 effort: cfg.effort.clone(),
                 no_thinking: !cfg.thinking,
                 workspace: Some(ws.clone()),
+                headers: headers.clone(),
             };
             match oxgraft_providers::parse_model(spec).and_then(|m| oxgraft_providers::build(&m, &options).map(|_| m)) {
                 Ok(m) => line(true, "subagent", format!("{spec} (credentials found for `{}`)", m.provider)),

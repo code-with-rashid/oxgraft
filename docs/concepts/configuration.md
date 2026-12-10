@@ -25,6 +25,7 @@ something doesn't apply.
 | `instructions` | added up across layers |
 | `[[rules]]`, `[[hooks]]`, `[[tools]]`, `[mcp_servers]` | user's first, then the workspace's (if trusted); flags `--allow-tool` / `--deny-tool` come last |
 | `trusted_workspaces` | read from the user config only |
+| `[provider] headers_command`, `headers_providers`, `headers_ttl_secs` | read from the user config only, even in a trusted workspace (the helper prints a secret; see [Gateway tokens from a helper command](../usage.md#gateway-tokens-from-a-helper-command)) |
 
 Rules are not "last file wins": all of them apply, any matching deny wins,
 otherwise the last matching rule decides. See [Safety](safety.md).
