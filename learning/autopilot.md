@@ -35,7 +35,7 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 - [x] First review of codewhale-hq/Codewhale (v0.10.4)
 
 ### Improve the harness
-- [ ] Implement the highest-value proposed grafts as trial strategies (implement-graft skill)
+- [ ] Implement the highest-value proposed grafts as trial strategies (implement-graft skill) (GRAFT-0214 done as trial setting 870–872)
 - [x] Known problem: the `context` seam is selected but never consulted by the loop (ADR 0008, GRAFT-0111)
 - [x] Backlog: parallel read-only tool calls (trial: GRAFT-0173, `parallel_reads`)
 - [x] Backlog: sandbox network egress via an allowlisting proxy (trial: GRAFT-0174, ADR 0013)

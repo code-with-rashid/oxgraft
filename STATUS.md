@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–860 and 866–869 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-09: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–860 and 866–872 (412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -244,6 +244,13 @@ delete it here and record the decision in the iteration log.
 
 ### 7. Providers, MCP and compaction
 
+0. **GRAFT-0214 trial: `[provider] headers_command` (870–872).** Opt-in,
+   user config only, list form (no shell), required `headers_providers`, TTL
+   cache, one re-run on 401/403, fails closed. Questions: is requiring
+   `headers_providers` right? Does it replace `api_key_command` (§7.4)? Show
+   a stderr excerpt when the helper fails? Should a failing helper count as
+   an `Auth` error (a fallback chain then rests the model for 6 hours)?
+   Allow a helper in `~/bin` when the workspace is the home folder?
 1. **MCP parameter-name filter.** Today MCP tools whose parameter names model
    APIs refuse are left out with a warning for every provider. Apply it only
    to Anthropic/Bedrock? (776–778, review-regress8 Q3)
