@@ -3,7 +3,7 @@ id: pi
 repo: earendil-works/pi
 license: MIT
 policy: adapt
-last_reviewed: "v1.9.0"
+last_reviewed: "v1.10.0"
 status: reviewed
 ---
 
@@ -11,7 +11,7 @@ status: reviewed
 
 [earendil-works/pi](https://github.com/earendil-works/pi) · MIT · policy `adapt`
 
-Reviewed at `v1.9.0` (first review `v1.6.0`) from upstream docs, the coding-agent CHANGELOG (and source where marked **Verified**, policy permitting).
+Reviewed at `v1.10.0` (first review `v1.6.0`) from upstream docs, the coding-agent CHANGELOG (and source where marked **Verified**, policy permitting).
 Claims without "Verified" are what the docs say.
 
 Base: https://github.com/earendil-works/pi/blob/v1.9.0 — core harness in `packages/coding-agent`, provider layer in `packages/ai`. v1.6.0 → v1.9.0 notes: [CHANGELOG.md](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/CHANGELOG.md) (1.6.1, 1.7.0, 1.8.0, 1.9.0).
@@ -54,6 +54,11 @@ Base: https://github.com/earendil-works/pi/blob/v1.9.0 — core harness in `pack
 - (v1.9.0) An invalid `keybindings.json` warns at startup and falls back to defaults instead of being ignored silently ([#12735](https://github.com/earendil-works/pi/issues/12735)). Oxgraft has no keybindings file; its config files are parsed with `deny_unknown_fields` and fail loudly.
 - (main after v1.9.0) MCP tool-name collisions are hashed on **both** tools whatever the listing order, so a relisting never hands a name to another tool, and a call refuses a tool the server no longer lists ([6c1ee82](https://github.com/earendil-works/pi/commit/6c1ee82cb29b848632d0beb62869ca72d28b8b1c)); a sign-in source's token goes only to the server at that source's own address ([75ce89f](https://github.com/earendil-works/pi/commit/75ce89fbfd9c594af8a173a803b8e40f2f4fcb9f))
 
+- (1.9.1) The system prompt names the model it is sent to, in a `model` section that follows model switches; pi's changelog says that without it Qwen4 35B A3B skipped reasoning on about half of its agent turns ([changelog](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/CHANGELOG.md)). **Oxgraft (verified, request captured from a fake server):** the system prompt's Environment section gives workspace, OS and date but not the model (→ GRAFT-0226, to measure with a local model).
+- (1.10.0) The same `AGENTS.md` reached through a symlink, or in different casing on Windows, is added to the system prompt once ([#13004](https://github.com/earendil-works/pi/issues/13004), [changelog](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/CHANGELOG.md)). **Verified in Oxgraft:** with `CLAUDE.md -> AGENTS.md` (a common setup) the system prompt holds the same text twice, as `<file path="AGENTS.md">` and `<file path="CLAUDE.md">`, because `prompt::project_instructions` de-duplicates by name, not by the file it resolves to (→ GRAFT-0221).
+- (1.10.0) llama.cpp thinking levels come from the chat template's `reasoning_effort_levels` and are sent as `reasoning_effort` with `enable_thinking: true` in `chat_template_kwargs`, so a level turns thinking on even where the server sets `reasoning = off` ([changelog](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/CHANGELOG.md)). Useful when Oxgraft's local-model presets get a reasoning control.
+- (1.9.1) Exit no longer hangs when a stdio MCP launcher exits and leaves a process holding its output open (gives up after ~2.5 s); wrapper-started servers (`cmd /c x.bat`, `npx`) no longer outlive pi on Windows ([#12749](https://github.com/earendil-works/pi/issues/12749)). Oxgraft already bounds the stop to about 2 s (GRAFT-0218) and kills the Windows tree with `taskkill /T`.
+
 ## Limitations to avoid
 
 - Destructive bash runs without any prompt when no extension is installed.
@@ -66,6 +71,8 @@ Base: https://github.com/earendil-works/pi/blob/v1.9.0 — core harness in `pack
 - (v1.6.0–1.8.0) Release cadence is high and much of each release is provider/model churn and TUI fixes; a large share of fixes (1.6.1–1.8.0) are retry/overflow misclassifications, so pattern lists need continuous upkeep.
 - (main after v1.9.0) Exported sessions summed usage from assistant messages only, missing cache warming, compaction and branch summaries (1100 vs 7510 tokens in the fix's example; [ef2c459](https://github.com/earendil-works/pi/commit/ef2c4592f02eb25d7878d11b2583599b4079277d)): every usage total must be computed from one place
 
+- Until 1.10.0, the cache-miss notice blamed a model switch when the provider returned another spelling of the model id than the one configured (`claude-opus-5.5` served as `claude-opus-5-5`) ([#13009](https://github.com/earendil-works/pi/issues/13009)). Oxgraft checked: `cache_watch` compares the requested model, not the returned one, so it doesn't share this.
+
 ## Change log of our reviews
 
 | Date | Upstream range | Reviewer | Summary |
@@ -74,3 +81,4 @@ Base: https://github.com/earendil-works/pi/blob/v1.9.0 — core harness in `pack
 | 2026-12-08 | v1.6.0 → v1.8.0 | autopilot review agent | overflow compact-and-retry with per-provider patterns, in-stream retry classifier, Git Bash command via env var (8 KB truncation), resume keeps restriction flags, terminal-loss shutdown; MCP stateless revision; still no built-in approval or sandbox |
 | 2026-12-09 | v1.8.0 → v1.9.0 (coding-agent CHANGELOG 1.9.0) | autopilot review agent | Codemode `api()` lookup and a shorter description (tool list moves to a system-prompt section), Google AI Ultra sign-in, ranked/labelled models, llama.cpp fixes. Taken: MCP tools with parameter names providers reject kept from the request (Oxgraft sent them, breaking every Anthropic/Bedrock request: now left out with a warning, SPEC-0005 AC161) and stdio MCP helpers stopped with their server (verified in Oxgraft: only the server was killed; now its process group, also when it exits by itself, SPEC-0005 AC160). Still no built-in approval or sandbox |
 | 2026-12-10 | v1.9.0 → main@b097416 (no new tag; 31 commit messages, mostly the p4 app and its Mac launcher) | watch round agent (iterations 907–911) | Exported-session usage totals now count every usage entry; MCP tool names hashed on both colliding tools independent of order; tokens bound to the sign-in source's own address. Oxgraft checked: run usage adds subagent and compaction calls (`usage.add` at each completion); a colliding unchanged MCP name (`mcp__a__b__c` from server `a__b` tool `c` and server `a` tool `b__c`) is refused for the second registration with a warning (GRAFT-0120): safe but order-dependent, noted, not proposed. `last_reviewed` stays `v1.9.0` |
+| 2026-12-12 | v1.9.0 → v1.10.0 (coding-agent and ai CHANGELOG 1.9.1 and 1.10.0) | watch round agent (iterations 928–935) | Model named in the system prompt (→ GRAFT-0226), one copy of an instructions file reached twice (→ GRAFT-0221, verified duplicate in Oxgraft), llama.cpp template thinking levels, pending MCP namespaces in codemode, MCP stop bounded. Already in Oxgraft: bounded MCP stop, model-switch cache check on the requested id |

@@ -3,7 +3,7 @@ id: codex
 repo: openai/codex
 license: Apache-2.0
 policy: adapt
-last_reviewed: "rust-v0.175.0"
+last_reviewed: "rust-v0.177.3"
 status: reviewed
 ---
 
@@ -11,10 +11,13 @@ status: reviewed
 
 [openai/codex](https://github.com/openai/codex) · Apache-2.0 · policy `adapt`
 
-Reviewed at `rust-v0.175.0` (first review at `rust-v0.172.0`) from upstream docs, release notes, commit messages (and source where marked **Verified**, policy permitting).
+Reviewed at `rust-v0.177.3` (first review at `rust-v0.172.0`) from upstream docs, release notes, commit messages (and source where marked **Verified**, policy permitting).
 Claims without "Verified" are what the docs say. The 2026-12-10 round read the pre-release line `rust-v0.175.0` →
 `rust-v0.177.0-alpha.5` (no stable `rust-v0.176.0` was tagged); `last_reviewed` stays at the newest stable tag because
 `tag_pattern` only matches stable tags, and items from that line are marked with the alpha that first contains them.
+The 2026-12-12 round read the stable release notes of `rust-v0.176.0`, `rust-v0.177.0` and `rust-v0.177.1`–`rust-v0.177.3`
+(from the release commits; GitHub release pages unreachable) and the commits after `rust-v0.177.0-alpha.5`; most items were
+already recorded from the alphas.
 
 > Docs note: at this tag `docs/*.md` are stubs linking to a docs site that now redirects to learn.chatgpt.com, so doc claims below are not pinned to the tag.
 
@@ -59,6 +62,11 @@ Claims without "Verified" are what the docs say. The 2026-12-10 round read the p
 - (0.176.0-alpha.40) The network proxy classifies `64:ff9b::/96` NAT64 addresses by their embedded IPv4 address and treats `64:ff9b:1::/48` as non-public ([#66295](https://github.com/openai/codex/commit/45d27b87dc3bb9c89cae2c5347fc9b8f9576c384)). Oxgraft already covers both (`sandbox_net.rs`, `web.rs` tests).
 - (0.177.0-alpha.2) While a `PreToolUse` hook can still block or rewrite a shell or patch call, its arguments are left out of metadata sent to the model, and a denial reports the hook's reason without echoing the blocked input ([#66517](https://github.com/openai/codex/commit/c41d3113a9bbcd0a38b428693546659c8abb3aee)).
 
+- (0.176.0) The Linux sandbox can start its inner helper through a preserved file descriptor of the running executable instead of a path, so replacing that path after start can't substitute another program; the workload can't reach the pinned executable through its own descriptors or the supervisor's procfs entry ([#66488](https://github.com/openai/codex/commit/47d22e35a0)). For Oxgraft's open question (STATUS "Run hooks from the hashed bytes") the technique is only a partial answer: running a hook script through a descriptor opened before hashing defeats a *replaced* path (rename over it), but not an in-place rewrite of the same file, because a script, unlike a running executable, is not write-locked; a private copy of the hashed bytes remains the complete fix. Not proposed.
+- (0.176.0) A legacy stdio or HTTP MCP server that rejects the new discovery probe (even as an `isError` tool result) falls back to plain `initialize` instead of failing to connect ([#65734](https://github.com/openai/codex/commit/47a65c7457), #65753–#65755). Oxgraft sends `initialize` first and has no discovery probe, so it doesn't share the failure.
+- (0.177.0) Steering messages typed during automatic compaction are sent in the first request after it (#66531); MCP tool-call arguments and errors are bounded in paginated history (#66519); project instruction loading gets five minutes before it times out (#66604).
+- (0.176.0) `codex exec` fails before any work when it needs OpenAI credentials it doesn't have (#65604); `codex exec review` ends with an error instead of hanging when git can't resolve the target (#66137). Oxgraft checked: `oxgraft run` with no `ANTHROPIC_API_KEY` stops at once with "no credentials: set ANTHROPIC_API_KEY".
+
 ## Limitations to avoid
 
 - Patch context differing only in leading indentation still applies (last `trim()` fallback).
@@ -86,3 +94,4 @@ Claims without "Verified" are what the docs say. The 2026-12-10 round read the p
 | 2026-12-08 | rust-v0.172.0 → rust-v0.174.0 (release notes, ~570 commit messages incl. alphas, selected source) | autopilot review agent | protected `.git`/`.agents` inside writable roots, untrusted-`bwrap` skip, symlink-alias bind ordering, MCP HTTP session-expiry recovery, MCP stdio env allowlist, review invalidated by hook input rewrites, exec honours approvals; hooks still fail open by default |
 | 2026-12-09 | rust-v0.174.0 → rust-v0.175.0 (release notes from the release commit, 180 commit subjects, ~12 commit messages read in full; no source needed) | autopilot review agent | Auto-review default flipped on, then back to manual before the tag; `--approve-for-me` scoped to the first conversation; conversation-scoped MCP approvals bound to the exact tool registration; `apply_patch` hooks also run for shell-intercepted patches; plugin-declared hooks; session ownership checks for V1 subagent tools; explicit targets in multi-environment turns; `exec` stays interruptible when stdout blocks. No new proposal: Oxgraft has no shell-intercepted patches or multiple execution environments, and already handles SIGTERM on its own thread (`stop_on_termination`), not behind stdout writes |
 | 2026-12-10 | rust-v0.175.0 → rust-v0.177.0-alpha.5 (pre-releases only, no new stable tag; 355 commit subjects, ~20 commit messages read in full; no source needed) | watch round agent (iterations 880–884) | Hardening and robustness: stdio MCP process groups stopped gracefully and waited for, background terminals get `SIGTERM` before `SIGKILL`, FIFO write destinations refused, replacement refs ignored in baseline repos, partial writes on nonblocking stdout resumed, permission replies bound to live requests, compaction shares sampling's retries, NAT64 destinations classified, hook-pending arguments withheld from the model. Oxgraft checked: NAT64, FIFO writes, compaction retries and instruction-file hangs already covered; **verified** that `run --json` panics on a nonblocking or closed stdout and that Oxgraft's own `git diff HEAD` honours `refs/replace/`. Proposed GRAFT-0216, GRAFT-0217, GRAFT-0218. `last_reviewed` stays `rust-v0.175.0` (stable-only `tag_pattern`) |
+| 2026-12-12 | rust-v0.175.0 → rust-v0.177.3 (release notes of 0.176.0, 0.177.0, 0.177.1–0.177.3 from the release commits; 7 commits after alpha.5 on the release branch; 5 commit messages read in full; no source needed) | watch round agent (iterations 928–935) | Stable tags confirm the alpha line already recorded; new: fd-pinned inner sandbox helper (a way to run hooks from the hashed bytes), legacy MCP init fallback, steers kept across compaction, GPT-6.3 Astra as the bundled default. Already in Oxgraft: NAT64-aware proxy and web guard, compaction with the turn retry policy, TERM-then-KILL for background commands, early credential check. Nothing proposed |

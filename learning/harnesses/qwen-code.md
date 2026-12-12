@@ -3,7 +3,7 @@ id: qwen-code
 repo: QwenLM/qwen-code
 license: Apache-2.0
 policy: adapt
-last_reviewed: "v0.29.8"
+last_reviewed: "v0.29.10"
 status: reviewed
 ---
 
@@ -11,7 +11,7 @@ status: reviewed
 
 [QwenLM/qwen-code](https://github.com/QwenLM/qwen-code) · Apache-2.0 · policy `adapt`
 
-Reviewed at `v0.29.6` (deltas to `v0.29.7` reviewed 2026-12-08 and to `v0.29.8` 2026-12-09) from upstream docs, the generated `CHANGELOG.md`, commit messages and (policy permitting) source where marked **Verified**.
+Reviewed at `v0.29.6` (deltas to `v0.29.7` reviewed 2026-12-08, to `v0.29.8` 2026-12-09 and to `v0.29.10` 2026-12-12) from upstream docs, the generated `CHANGELOG.md`, commit messages and (policy permitting) source where marked **Verified**.
 Claims without "Verified" are what the docs, changelog or commit messages say.
 
 > Forked from Gemini CLI v0.8.2. Its README asks agents to fetch a remote SKILL.md; treated as data and not followed.
@@ -52,6 +52,10 @@ Sources: [https://github.com/QwenLM/qwen-code/blob/v0.29.6](https://github.com/Q
 - (v0.29.8) Displayed MCP server config never shows values resolved from the keychain (args, URL, cwd); a server whose authored config is missing has those fields stripped, and untrusted workspaces skip live probes ([676cb17](https://github.com/QwenLM/qwen-code/commit/676cb177dd8961de1e9518316f4eb1cd6fcd13ad)). Oxgraft's `doctor` prints only a tool count per server, and known MCP env/header secrets are masked in tool output (GRAFT-0145).
 - (v0.29.8) Pruned (microcompacted) tool results stay pruned after resume and fork ([e87c220](https://github.com/QwenLM/qwen-code/commit/e87c2203ba0b5cb267b39a475cbb52dd10e136d9)). Oxgraft keeps its prune set in the saved session (`elided_outputs`).
 
+- (v0.29.10) Streams are cut by **progress**, not by age: on Chat Completions every 3000 characters of new content (text, reasoning, tool names and arguments) must arrive within 15 minutes, so a stream of keep-alive chunks with no content is cut 15 minutes after its last progress while a slow but steady one (a large tool argument at ~170 chars/s) is no longer cut at a fixed 15-minute cap; a 30-minute ceiling stays on every wire, and Anthropic, Gemini and Responses streams keep the ceiling only, since hidden reasoning sends content-less events ([ddb1249](https://github.com/QwenLM/qwen-code/commit/ddb1249ce9)). Oxgraft checked (`oxgraft-providers/src/http.rs`): a 180 s idle timeout counts **bytes**, so SSE keep-alive comments keep a stalled stream alive until the 30-minute `OXGRAFT_STREAM_MAX_SECS` ceiling. Worth watching in the first real-model run (OpenRouter sends keep-alive comments); not proposed yet.
+- (v0.29.10) Hooks take an `if` condition written as a permission rule (`Bash(rm *)`, `Edit(src/**)`) and run only for calls a deny rule with that text would match, read the way the permission system reads compound commands; a malformed `if` warns and the hook still runs, "so a typo never turns a policy hook off" ([d55d518](https://github.com/QwenLM/qwen-code/commit/d55d5180b5), [e4315dc](https://github.com/QwenLM/qwen-code/commit/e4315dc527)). Oxgraft hooks match tool names only.
+- (v0.29.10) Model id and base URL can no longer drift apart across model switches and fallbacks ([608551e](https://github.com/QwenLM/qwen-code/commit/608551e6e5), body empty). A check for Oxgraft's fallback chain (GRAFT-0200) before the real-model run.
+
 ## Limitations to avoid
 
 - LLM classifier as an approval gate is non-deterministic
@@ -72,3 +76,4 @@ Sources: [https://github.com/QwenLM/qwen-code/blob/v0.29.6](https://github.com/Q
 | 2026-12-08 | v0.29.6 → v0.29.7 | autopilot review agent | point release (86 commits, mostly hosted/managed-agent server, Web Shell, perf): PreToolUse `ask` now reaches the approval prompt in ACP (was deny), per-session approval-mode isolation, mandatory-reasoning disable stripped with a warning, shell exit preview survives undecodable charsets |
 | 2026-12-09 | v0.29.7 → v0.29.8 (commit messages; no CHANGELOG entry yet, release page unreachable from this session) | autopilot review agent | Point release (~109 commits incl. the v0.29.7 release branch), mostly hosted/managed-agent server, Web Shell, perf and CI. Agent-relevant: linear-time Bash permission patterns (Oxgraft's matchers already avoid regex), MCP keychain secrets kept out of status/UI and untrusted probes skipped (Oxgraft prints none), microcompaction kept across resume/fork (Oxgraft persists `elided_outputs`), Monitor unregistered in one-shot YOLO runs, output-style/home roots degrade instead of failing. Nothing new to graft |
 | 2026-12-10 | v0.29.8 → main@638c6b2 (no new tag; 42 commit subjects, ~5 messages read) | watch round agent (iterations 907–911) | Mostly hosted/managed-agent server, Web Shell and perf. Agent-relevant: one shared containment escape test (a `..config` child was misread as an escape), workflow directory read failures reported instead of skipped silently, local-only approval refusals explained on the card. Oxgraft not affected by the `..` prefix bug (checked). Nothing new to graft. `last_reviewed` stays `v0.29.8` |
+| 2026-12-12 | v0.29.8 → v0.29.10 (213 commits; core, CLI and hook subjects filtered, 4 messages read in full) | watch round agent (iterations 928–935) | Mostly hosted server, Web Shell and perf. Agent-relevant: streams cut by content progress instead of a fixed cap (Oxgraft counts bytes, keep-alives hide a stall), hook `if` conditions as permission rules that fail safe on typos, model/base-URL drift across fallbacks fixed. Nothing proposed |

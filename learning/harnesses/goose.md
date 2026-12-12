@@ -3,7 +3,7 @@ id: goose
 repo: aaif-goose/goose
 license: Apache-2.0
 policy: adapt
-last_reviewed: "v1.62.0"
+last_reviewed: "v1.63.0"
 status: reviewed
 ---
 
@@ -11,7 +11,7 @@ status: reviewed
 
 [aaif-goose/goose](https://github.com/aaif-goose/goose) · Apache-2.0 · policy `adapt`
 
-Reviewed at `v1.62.0` (first review at `v1.60.2`) from upstream docs, commit messages (and source where marked **Verified**, policy permitting).
+Reviewed at `v1.63.0` (first review at `v1.60.2`) from upstream docs, commit messages (and source where marked **Verified**, policy permitting).
 Claims without "Verified" are what the docs say.
 
 ## By seam
@@ -41,6 +41,10 @@ Claims without "Verified" are what the docs say.
 - "Reasoning consumed the output budget" is detected (`length` stop, thinking present, no visible output) and surfaced instead of an empty reply ([#11551](https://github.com/aaif-goose/goose/commit/3f455b0fc2efdd4caecd926a85ed367890d6c443)).
 - **Verified**: imported/shared sessions are sanitised: local approval mode and extensions win, stored approvals, recipe shell checks and containers are dropped ([fe5dd15](https://github.com/aaif-goose/goose/commit/fe5dd1583f795bf5a72e03009bdc87be3d12cd94)).
 
+- **Verified** (v1.63.0): subdirectory `.goosehints` are delivered in the tool result that first touches the folder instead of being rebuilt into the system prompt, so the prompt cache survives moving around the repository ([#14144](https://github.com/aaif-goose/goose/commit/f50f81c3b)); ancestor hints are no longer reloaded ([#13223](https://github.com/aaif-goose/goose/commit/a4a4edd92)). Oxgraft already does this (GRAFT-0037: `prompt::nested_instructions` appends to the tool result, once per run).
+- (v1.63.0) An MCP tool with no description is sent to Anthropic without a `description` field rather than `null` ([#14079](https://github.com/aaif-goose/goose/commit/45322b404)). Oxgraft checked: MCP tools always carry a `[MCP server `name`]` prefix, so the description is never empty.
+- (v1.63.0) Responses API reasoning item ids are kept and replayed ([#13683](https://github.com/aaif-goose/goose/commit/f49f860f4)); rustls prefers post-quantum key exchange workspace-wide ([#14115](https://github.com/aaif-goose/goose/commit/6240e3d88)); Anthropic default moves to Claude Sonnet 5.5 ([#14126](https://github.com/aaif-goose/goose/commit/9cb35ed08)).
+
 ## Limitations to avoid
 
 - Autonomous approval by default.
@@ -59,3 +63,4 @@ Claims without "Verified" are what the docs say.
 | 2026-11-25 | first review at v1.60.2 | research agent for the Oxgraft build session | adversary reviewer, fork/edit sessions, MCP-first; Autonomous default, fail-open hooks |
 | 2026-11-25 | v1.60.2 → v1.61.0 (release notes) | Oxgraft build session (Claude Code) | Thinking-only turns recovered (→ GRAFT-0090), terminal controls stripped from assistant text (→ GRAFT-0091), edit no-op reported (Oxgraft already does), MCP headers treated as secrets |
 | 2026-12-08 | v1.61.0 → v1.62.0 (45 commits, selected source) | autopilot review agent | bounded head+tail shell capture, reasoning tokens outside completion_tokens, tool call flushed on early `[DONE]`, reasoning-ate-the-budget warning; security: shared-session import sanitised, ACP recipe re-render removed |
+| 2026-12-12 | v1.62.0 → v1.63.0 (12 commits, messages read, two diffs) | watch round agent (iterations 928–935) | Small release: subdirectory hints moved into tool results to keep the prompt cache (Oxgraft already, GRAFT-0037), MCP tools without description, Responses reasoning ids, post-quantum TLS, new Anthropic default. Nothing proposed |

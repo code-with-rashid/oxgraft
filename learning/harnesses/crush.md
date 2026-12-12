@@ -3,7 +3,7 @@ id: crush
 repo: charmbracelet/crush
 license: FSL-1.1-MIT
 policy: clean-room
-last_reviewed: "v0.105.0"
+last_reviewed: "v1.0.0"
 status: reviewed
 ---
 
@@ -13,7 +13,7 @@ status: reviewed
 
 > GitHub reports no standard SPDX license; treat as source-available until checked.
 
-Reviewed at `v0.105.0` from upstream docs, README and commit subjects only (clean-room: no source opened). Nothing here is **Verified** against source; behaviour claims are what the docs or commit subjects say.
+Reviewed at `v1.0.0` from upstream docs, README and commit subjects only (clean-room: no source opened). Nothing here is **Verified** against source; behaviour claims are what the docs or commit subjects say.
 
 > License is FSL-1.1-MIT (source-available; Competing Use excluded; each version becomes MIT after two years). Oxgraft is a competing agent: clean-room only, README and docs read, no source.
 
@@ -49,6 +49,10 @@ Sources: [https://github.com/charmbracelet/crush/blob/v0.105.0](https://github.c
 - `safe_commands` match exact command lines only; extra flags ask again ([permissions](https://github.com/charmbracelet/crush/blob/v0.105.0/docs/configuration/03-permissions.md))
 - (main after v0.105.0, commit messages and docs only) Every tool result is capped in the agent before it reaches the model, whatever the tool ([2d5e33f](https://github.com/charmbracelet/crush/commit/2d5e33f5df23ca8d049dc4ce2172878064045cc2)); requests carry a hash of the session id in `x-session-id`/`x-session-affinity` plus an optional per-provider `session_affinity_header` (LiteLLM's `x-litellm-session-id`) so gateways keep a session on one upstream and its prompt cache warm ([370a12f](https://github.com/charmbracelet/crush/commit/370a12fc924cd550e0290e70d0a15a60fa2714d1), docs `providers/02-custom.md`) → GRAFT-0220; auto-summarize threshold configurable ([589aecf](https://github.com/charmbracelet/crush/commit/589aecf23046c31283e964a5c8df94bbb0a329d2); Oxgraft has `compact_at`)
 
+- (v1.0.0) **Compaction that keeps the working set** ([f5715f8](https://github.com/charmbracelet/crush/commit/f5715f81), docs only): a compaction keeps the most recent conversation **word for word** (`tail-tokens`, default 15% of the window, capped at 25%) and summarizes only what came before; `prune-tool-results` (default on) replaces older tool output with a one-line note naming what ran once the window is 60% full, **without changing stored history**; opt-in `observe-memory` records decisions and constraints after each turn (one small-model call) and keeps them verbatim beside every checkpoint ([options](https://github.com/charmbracelet/crush/blob/v1.0.0/docs/configuration/05-options.md#option-compaction)). Oxgraft's model summary keeps **nothing** verbatim: `summary_shaped` sets `keep_from` to the end of the history (`agent.rs`), so the last tool results and the user's latest words survive only as paraphrase (→ GRAFT-0222). Oxgraft already has the view-only pruning (GRAFT-0111, opt-in) and cumulative file lists (GRAFT-0209).
+- (v1.0.0) A compaction can be **previewed** before it replaces the session: the server writes a checkpoint to read, then accepts or discards it ([endpoints](https://github.com/charmbracelet/crush/blob/v1.0.0/docs/server/api/06-endpoints.md)).
+- (v1.0.0) Interactive terminals shared by user and agent: a permission granted to start a terminal covers only its command, a grant for input covers only that exact input, and denied commands typed into a terminal are blocked ([027ea8e](https://github.com/charmbracelet/crush/commit/027ea8e5), [fc6a097](https://github.com/charmbracelet/crush/commit/fc6a0974), [b5a163c](https://github.com/charmbracelet/crush/commit/b5a163cd)); the user can open private terminals the agent can't see ([2f56fc3](https://github.com/charmbracelet/crush/commit/2f56fc3c)). Commit subjects only; bodies empty.
+
 ## Limitations to avoid
 
 - Hooks do not fire inside subagents (policy bypass via task); still true at v0.105.0 ("tool and turn events only fire for the top-level agent", [hooks execution](https://github.com/charmbracelet/crush/blob/v0.105.0/docs/integrations/hooks/02-execution.md))
@@ -60,6 +64,9 @@ Sources: [https://github.com/charmbracelet/crush/blob/v0.105.0](https://github.c
 - Security fixes ship with empty commit bodies and no advisories, so their scope can't be checked without reading source
 - (main after v0.105.0) Message-store races fixed only now: deltas arriving during a flush were lost ([8e9040c](https://github.com/charmbracelet/crush/commit/8e9040cfa8cc82013e24263d0e8efe842dc3a653)), deleted messages came back ([064780f](https://github.com/charmbracelet/crush/commit/064780fb6563f150f2aaa1d4044ffd131d4d8f55)), and updating reasoning dropped its signature ([a80e4cc](https://github.com/charmbracelet/crush/commit/a80e4ccb8960c8c37cdbb8d93b986f692c005503)); all with empty commit bodies
 
+- (v1.0.0) A persistent `default_mode` of `sysadmin` skips every prompt **and** the dangerous-command block list, and the mode menu sets it as the default with a right-click or `d` and a number; only `--normal` brings prompts back for one launch ([options](https://github.com/charmbracelet/crush/blob/v1.0.0/docs/configuration/05-options.md#option-default-mode)). Oxgraft keeps the riskiest setting per run only (`--yes-risky` needs `--yes`), and an untrusted workspace can't pick approval settings (GRAFT-0034).
+- (v1.0.0) "Compact sessions that used Claude's extended thinking" was a fix ([4bae1fb](https://github.com/charmbracelet/crush/commit/4bae1fbc), body empty): compaction requests over a history with thinking blocks failed before. Oxgraft's summary request sends the history with its thinking blocks unchanged plus a user instruction; this has never run against a real Anthropic model and belongs on the real-model checklist.
+
 ## Change log of our reviews
 
 | Date | Upstream range | Reviewer | Summary |
@@ -67,3 +74,4 @@ Sources: [https://github.com/charmbracelet/crush/blob/v0.105.0](https://github.c
 | 2026-11-25 | first review at v0.102.0 | research agent for the Oxgraft build session | FSL-1.1-MIT (clean-room only); inert-command auto-allow, first-deny-wins hooks; hooks skip subagents, executable config |
 | 2026-12-08 | v0.102.0 → v0.105.0 (docs, README, commit subjects only) | autopilot review agent | security batch (repo git config, wrapper-aware block list, symlinks, rg option injection, LSP edits, fetch-subagent approvals); custom tools and provider plugins; background-job completion reports; cache warming; MCP name hashing; project plugins run unprompted |
 | 2026-12-10 | v0.105.0 → main@d96b60b (no new tag; 41 commit subjects, bodies mostly empty; two docs diffs; clean-room, no source) | watch round agent (iterations 907–911) | Agent: oversized tool results capped centrally, per-provider session-affinity header for gateway routing (→ GRAFT-0220), configurable auto-summarize threshold, built-in coreutils ("turtle") on by default, interrupted tool calls shown as warnings, reasoning signatures kept on update, store flush/delete races. Oxgraft checked: Anthropic `signature_delta` appended to the raw block (not affected); central tool-result cap **missing** (verified, see GRAFT-0219). `last_reviewed` stays `v0.105.0` |
+| 2026-12-12 | main@d96b60b → v1.0.0 (57 commit subjects, bodies empty; docs diffs of `05-options.md` and `06-endpoints.md`; clean-room, no source and no prompt templates opened) | watch round agent (iterations 928–935) | 1.0: compaction keeps a verbatim recent tail, view-only tool-result pruning at 60%, optional decision memory, checkpoint preview (→ GRAFT-0222); shared interactive terminals with exact-input grants and private terminals; modes menu with a persistent `sysadmin` default (avoid); thinking-history compaction fix (real-model check for Oxgraft) |
