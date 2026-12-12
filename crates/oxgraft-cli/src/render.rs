@@ -304,7 +304,7 @@ impl Drop for Human {
 }
 
 /// A likely fix for a provider failure, from its message.
-pub fn failure_hint(reason: &str) -> Option<&'static str> {
+pub fn failure_hint(reason: &str) -> Option<String> {
     let r = reason.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| r.contains(n));
     if has(&[
@@ -313,37 +313,107 @@ pub fn failure_hint(reason: &str) -> Option<&'static str> {
         "tools are not supported",
         "function calling is not",
     ]) {
-        Some(
-            "this model can't call tools, which Oxgraft needs; pick a tool-calling model (`oxgraft doctor --live` checks)",
-        )
-    } else if has(&[
-        "http 401",
-        "http 403",
-        "invalid x-api-key",
-        "invalid api key",
-        "incorrect api key",
-        "unauthorized",
-    ]) {
-        Some("the API key was rejected; check the key env var for this provider (`oxgraft models` lists them)")
-    } else if has(&["http 404", "model not found", "not_found_error", "no such model", "does not exist"]) {
-        Some(
-            "the model name wasn't found; check it with the provider (`oxgraft models` shows the format; `ollama list` for Ollama)",
-        )
+        return Some(
+            "this model can't call tools, which Oxgraft needs; pick a tool-calling model (`oxgraft doctor --live` checks)"
+                .into(),
+        );
+    }
+    if let Some(hint) = auth_hint(reason) {
+        return Some(hint);
+    }
+    let hint = if has(&["http 404", "model not found", "not_found_error", "no such model", "does not exist"]) {
+        "the model name wasn't found; check it with the provider (`oxgraft models` shows the format; `ollama list` for Ollama)"
     } else if has(&[
         "connection refused",
         "network error calling http://localhost",
         "network error calling http://127.0.0.1",
     ]) {
-        Some("nothing answered on the local server; is it running (`ollama serve`, LM Studio's server)?")
+        "nothing answered on the local server; is it running (`ollama serve`, LM Studio's server)?"
     } else if has(&["context length", "context window", "maximum context", "prompt is too long", "too many tokens"]) {
-        Some(
-            "the conversation is larger than the model's window; set `context_window` lower so Oxgraft compacts earlier",
-        )
+        "the conversation is larger than the model's window; set `context_window` lower so Oxgraft compacts earlier"
     } else if has(&["http 429", "rate limit", "overloaded"]) {
-        Some("the provider is rate-limiting or overloaded; wait, then `oxgraft run --resume last \"continue\"`")
+        "the provider is rate-limiting or overloaded; wait, then `oxgraft run --resume last \"continue\"`"
     } else {
-        None
+        return None;
+    };
+    Some(hint.into())
+}
+
+/// The hint for a request the provider refused (GRAFT-0223, SPEC-0001
+/// AC161, AC162): a rejected key (HTTP 401, `authentication_error`, key
+/// wording) is told apart from a refusal (HTTP 403, `permission_error`,
+/// `PERMISSION_DENIED`) of a request whose key was accepted or not needed,
+/// and a provider that sends no key is never told its key was rejected.
+fn auth_hint(reason: &str) -> Option<String> {
+    let r = reason.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| r.contains(n));
+    let status = http_status(&r);
+    // `ollama: HTTP 403: …`: the provider id the error starts with.
+    let provider = reason.split_once(": ").map(|(p, _)| p.trim()).unwrap_or_default();
+    let keyless = oxgraft_providers::openai::PRESETS.iter().any(|p| p.id == provider && p.key_env.is_none());
+    let key_words = has(&[
+        "invalid x-api-key",
+        "invalid api key",
+        "incorrect api key",
+        "invalid_api_key",
+        "api key not valid",
+        "api_key_invalid",
+        "authentication_error",
+    ]);
+    let refusal_words = has(&["permission_error", "permission_denied", "accessdenied", "forbidden"]);
+    // The words count only where the status doesn't decide: a 401 is a key
+    // problem, a 403 a refusal unless its text names the key.
+    let rejected_key = match status {
+        Some(401) => true,
+        Some(403) => key_words,
+        Some(_) => false,
+        None => key_words || (r.contains("unauthorized") && !refusal_words),
+    };
+    if rejected_key {
+        return Some(if keyless {
+            format!(
+                "the server asked for credentials, but `{provider}` sends no API key; if it sits behind a proxy or \
+                 gateway that wants one, give it with `headers_command` for this provider"
+            )
+        } else {
+            "the API key was rejected; check the key env var for this provider (`oxgraft models` lists them)".into()
+        });
     }
+    if status != Some(403) && !(status.is_none() && refusal_words) {
+        return None;
+    }
+    let kind = error_type_in(reason).map(|k| format!(", {k}")).unwrap_or_default();
+    Some(if keyless {
+        format!(
+            "the server refused this request (HTTP 403{kind}); `{provider}` sends no API key, so this is not a key \
+             problem: look for a proxy, firewall or gateway policy in front of the server, or a region or IP block"
+        )
+    } else {
+        format!(
+            "the provider refused this request (HTTP 403{kind}), which is not how a rejected key is answered (that is \
+             401): access to this model, a region or IP block, or a gateway or account policy; the provider's \
+             message above says which"
+        )
+    })
+}
+
+/// The first `http NNN` status in a lower-cased failure reason.
+fn http_status(r: &str) -> Option<u16> {
+    r.match_indices("http ").find_map(|(i, _)| {
+        let digits = r.get(i + 5..i + 8)?;
+        let after = r[i + 8..].chars().next();
+        (digits.bytes().all(|b| b.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit()))
+            .then(|| digits.parse().ok())
+            .flatten()
+    })
+}
+
+/// The provider's error type a refused request's message carries
+/// (`… (error type: permission_error)`, added by the providers).
+fn error_type_in(reason: &str) -> Option<&str> {
+    let start = reason.find("(error type: ")? + "(error type: ".len();
+    let rest = &reason[start..];
+    Some(&rest[..rest.find(')')?])
 }
 
 pub fn models() {
@@ -504,6 +574,45 @@ mod tests {
             assert!(failure_hint(reason).is_some_and(|h| h.contains(expect)), "{reason}");
         }
         assert!(failure_hint("reached max turns (50)").is_none());
+    }
+
+    // SPEC-0001 AC161, AC162 (GRAFT-0223): one case per cause, each with the
+    // message a provider gives (AC160); no case gets a wrong hint.
+    #[test]
+    fn refusals_are_told_apart_from_rejected_keys() {
+        let key = "the API key was rejected";
+        let hint = |reason: &str| failure_hint(reason).unwrap_or_else(|| panic!("no hint for {reason}"));
+        // A rejected key, however it is said.
+        for reason in [
+            "anthropic: HTTP 401: invalid x-api-key (error type: authentication_error)",
+            "openai: HTTP 401: Incorrect API key provided (error type: invalid_api_key)",
+            "anthropic: stream error: bad key (error type: authentication_error)",
+            "gemini: HTTP 403: API key not valid. Please pass a valid API key.",
+            "openrouter: Unauthorized",
+        ] {
+            assert!(hint(reason).contains(key), "{reason}: {}", hint(reason));
+        }
+        // A refusal: the key was accepted, or never needed.
+        for (reason, kind) in [
+            ("anthropic: HTTP 403: no access to this model (error type: permission_error)", "permission_error"),
+            ("anthropic: stream error: no access (error type: permission_error)", "permission_error"),
+            ("gemini: HTTP 403: denied (error type: PERMISSION_DENIED)", "PERMISSION_DENIED"),
+            ("openai: HTTP 403: Forbidden by gateway policy", ""),
+            ("openai: HTTP 403: Unauthorized region", ""),
+        ] {
+            let h = hint(reason);
+            assert!(!h.contains(key) && h.contains("refused this request") && h.contains(kind), "{reason}: {h}");
+            assert!(h.contains("region or IP block"), "{reason}: {h}");
+        }
+        // A provider that sends no key is never told its key was rejected.
+        let region = hint("ollama: HTTP 403: Access denied: requests from your region are not allowed.");
+        assert!(!region.contains(key) && region.contains("`ollama` sends no API key"), "{region}");
+        let asked = hint("lmstudio: HTTP 401: Unauthorized");
+        assert!(!asked.contains(key) && asked.contains("headers_command"), "{asked}");
+        // Other failures are untouched.
+        assert!(failure_hint("openai: HTTP 400: bad request").is_none());
+        assert!(hint("openai: HTTP 404: The model `gpt-x` does not exist").contains("model name"));
+        assert_eq!(super::http_status("x: http 4031: y http 403: z"), Some(403));
     }
 
     // SPEC-0004 AC44 (review fix M3, iteration 333): a notice printed while a

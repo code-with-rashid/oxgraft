@@ -282,7 +282,7 @@ fn send(
                 provider: provider.into(),
                 kind,
                 status: Some(code),
-                message: format!("HTTP {code}: {}", error_message(&text)),
+                message: with_error_type(format!("HTTP {code}: {}", error_message(&text)), code, &text),
                 retry_after_ms,
             })
         }
@@ -401,6 +401,36 @@ pub(crate) fn classify(status: u16) -> ErrorKind {
     }
 }
 
+/// The provider's own name for an error, from its body, most specific
+/// first: an OpenAI-style `error.code` (`invalid_api_key`), Google's
+/// `error.status` (`PERMISSION_DENIED`), Anthropic's `error.type`
+/// (`permission_error`). Numbers and the bare word `error` don't count
+/// (GRAFT-0223).
+pub(crate) fn error_type(body: &str) -> Option<String> {
+    let v = serde_json::from_str::<Value>(body).ok()?;
+    ["/error/code", "/error/status", "/error/type", "/code", "/type"].iter().find_map(|p| {
+        let s = v.pointer(p)?.as_str()?.trim();
+        let plain = !s.is_empty()
+            && s.len() <= 64
+            && !s.eq_ignore_ascii_case("error")
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        plain.then(|| s.to_string())
+    })
+}
+
+/// `message` with the provider's error type added for a refused request
+/// (HTTP 401 or 403) when the body names one and the message doesn't
+/// already, so a refusal can be told apart from a rejected key
+/// (GRAFT-0223, SPEC-0001 AC160).
+pub(crate) fn with_error_type(message: String, status: u16, body: &str) -> String {
+    match error_type(body) {
+        Some(kind) if matches!(status, 401 | 403) && !message.contains(&kind) => {
+            format!("{message} (error type: {kind})")
+        }
+        _ => message,
+    }
+}
+
 /// The most characters of an error body kept in an error message.
 const ERROR_MESSAGE_CHARS: usize = 500;
 
@@ -442,6 +472,29 @@ mod tests {
         assert_eq!(classify(401), ErrorKind::Auth);
         assert_eq!(classify(400), ErrorKind::BadRequest);
         assert_eq!(classify(404), ErrorKind::BadRequest);
+    }
+
+    // SPEC-0001 AC160 (GRAFT-0223): the provider's own error type, most
+    // specific first, only for a refused request.
+    #[test]
+    fn refusals_carry_the_providers_error_type() {
+        let anthropic = r#"{"type":"error","error":{"type":"permission_error","message":"no access"}}"#;
+        assert_eq!(error_type(anthropic).as_deref(), Some("permission_error"));
+        let openai =
+            r#"{"error":{"message":"Incorrect API key","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+        assert_eq!(error_type(openai).as_deref(), Some("invalid_api_key"));
+        let google = r#"{"error":{"code":403,"message":"denied","status":"PERMISSION_DENIED"}}"#;
+        assert_eq!(error_type(google).as_deref(), Some("PERMISSION_DENIED"));
+        assert_eq!(error_type(r#"{"type":"error","message":"x"}"#), None);
+        assert_eq!(error_type("Access denied: requests from your region are not allowed."), None);
+        assert_eq!(error_type(r#"{"error":{"type":"two words"}}"#), None);
+        assert_eq!(
+            with_error_type("HTTP 403: no access".into(), 403, anthropic),
+            "HTTP 403: no access (error type: permission_error)"
+        );
+        assert_eq!(with_error_type("HTTP 500: no access".into(), 500, anthropic), "HTTP 500: no access");
+        let named = "HTTP 401: permission_error: no access".to_string();
+        assert_eq!(with_error_type(named.clone(), 401, anthropic), named, "named once");
     }
 
     // SPEC-0001 AC8

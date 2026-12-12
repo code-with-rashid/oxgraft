@@ -453,6 +453,13 @@ impl StreamState {
                 let message = crate::http::cut_message(
                     v.pointer("/error/message").and_then(Value::as_str).unwrap_or("stream error"),
                 );
+                // A refusal names its type, as an HTTP error does (GRAFT-0223).
+                let message = match v.pointer("/error/type").and_then(Value::as_str) {
+                    Some(kind @ ("authentication_error" | "permission_error")) => {
+                        format!("{message} (error type: {kind})")
+                    }
+                    _ => message,
+                };
                 let mut err =
                     ProviderError::new(self.provider, ErrorKind::BadRequest, format!("stream error: {message}"));
                 // An error event carries the error type Anthropic documents
@@ -876,5 +883,10 @@ mod tests {
         assert_eq!(state.apply(&long, &mut |_| {}).unwrap_err().message, format!("stream error: {}", "x".repeat(500)));
         let unknown = error("some_future_error");
         assert_eq!((unknown.kind, unknown.status), (ErrorKind::BadRequest, None));
+        // SPEC-0001 AC160 (GRAFT-0223): a refusal names its type, as over HTTP.
+        let refused = error("permission_error");
+        assert_eq!((refused.kind, refused.status), (ErrorKind::Auth, Some(403)));
+        assert_eq!(refused.message, "stream error: m (error type: permission_error)");
+        assert_eq!(error("api_error").message, "stream error: m");
     }
 }

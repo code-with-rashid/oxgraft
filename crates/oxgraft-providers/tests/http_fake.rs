@@ -341,3 +341,44 @@ fn gemini_rate_limits_are_retried_with_the_body_delay() {
     assert_eq!(err.kind, ErrorKind::Transient, "{err}");
     assert_eq!(err.retry_after_ms, Some(36_000));
 }
+
+// SPEC-0001 AC160 (GRAFT-0223): a refused request keeps the `Auth` kind (for
+// retries and the fallback chain) and names the provider's own error type;
+// a body without one is left as it was.
+#[test]
+fn refusals_name_the_providers_error_type_over_http() {
+    let (url, _rx) = serve_once(
+        403,
+        "",
+        r#"{"type":"error","error":{"type":"permission_error","message":"no access to this model"}}"#,
+    );
+    let err = Anthropic::new("k", &url, None, false).complete(&req("m")).unwrap_err();
+    assert_eq!((err.kind, err.status), (ErrorKind::Auth, Some(403)));
+    assert_eq!(err.message, "HTTP 403: no access to this model (error type: permission_error)");
+
+    let (url, _rx) = serve_once(
+        401,
+        "",
+        r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+    );
+    let err = Anthropic::new("bad", &url, None, false).complete(&req("m")).unwrap_err();
+    assert_eq!((err.kind, err.status), (ErrorKind::Auth, Some(401)));
+    assert!(err.message.ends_with("(error type: authentication_error)"), "{err}");
+
+    // The watch round's reproduction: a region block in plain text, from a
+    // provider that sends no key.
+    let (url, _rx) = serve_once(403, "", "Access denied: requests from your region are not allowed.");
+    let ollama = *PRESETS.iter().find(|p| p.id == "ollama").unwrap();
+    let err = OpenAiCompatible::new(ollama, &url, None).complete(&req("test")).unwrap_err();
+    assert_eq!((err.kind, err.status), (ErrorKind::Auth, Some(403)));
+    assert_eq!(err.to_string(), "ollama: HTTP 403: Access denied: requests from your region are not allowed.");
+
+    let (url, _rx) = serve_once(
+        403,
+        "",
+        r#"{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported","type":"request_forbidden"}}"#,
+    );
+    let openai = *PRESETS.iter().find(|p| p.id == "openai").unwrap();
+    let err = OpenAiCompatible::new(openai, &url, Some("sk".into())).complete(&req("gpt")).unwrap_err();
+    assert!(err.message.ends_with("(error type: unsupported_country_region_territory)"), "{err}");
+}

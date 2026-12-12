@@ -786,3 +786,29 @@ provider-neutral conversation model and a small `Provider` trait.
   characters are not masked on their own. A `Basic` credential is also
   remembered decoded: `user:pass` and each of its parts of 8 or more
   characters.
+- **AC160** (GRAFT-0223) An HTTP 401 or 403 error message names the
+  provider's own error type when the body gives one and the message does
+  not already hold it: `HTTP 403: <message> (error type: <type>)`, from
+  `error.type` (Anthropic `permission_error`), `error.status` (Google
+  `PERMISSION_DENIED`) or a string `error.code` (`invalid_api_key`); numbers
+  and the bare word `error` are not types. An Anthropic stream error event
+  of type `authentication_error` or `permission_error` carries it the same
+  way. The error kind stays `Auth` for both statuses, so retries and the
+  fallback chain (AC110) decide as before.
+- **AC161** (GRAFT-0223) The hint after a failed run tells a rejected key
+  from a refused request. HTTP 401, or, without a status, key wording
+  (`invalid x-api-key`, `incorrect api key`, `api key not valid`,
+  `authentication_error`, `unauthorized`, …) gets "the API key was
+  rejected". HTTP 403, or, without a status, `permission_error`,
+  `PERMISSION_DENIED`, `AccessDenied` or `forbidden`, gets "the provider
+  refused this request (HTTP 403, <type>)", naming the type (AC160), and
+  says that a rejected key is answered with 401 and what else refuses a
+  request (model access, a region or IP block, a gateway or account
+  policy); it never says the key was rejected, unless the 403's own text
+  names the key.
+- **AC162** (GRAFT-0223) A provider that sends no API key (`ollama`,
+  `lmstudio`) is never told its key was rejected: a 403 gets a refusal hint
+  saying it sends no key and to look for a proxy, firewall, gateway policy
+  or a region or IP block; a 401 says the server asked for credentials this
+  provider doesn't send, and that `headers_command` can supply them for a
+  proxy or gateway.
