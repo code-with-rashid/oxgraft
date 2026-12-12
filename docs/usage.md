@@ -200,7 +200,7 @@ oxgraft run -q "summarise CHANGELOG.md" > summary.txt   # only the final answer
 oxgraft run -q --output-schema schema.json "…"   # final answer is JSON matching the schema
 oxgraft run --resume last "now add docs"  # continue the latest session
 oxgraft run --fork last@4 "try it another way"  # new session from the first 4 messages of another
-oxgraft run --until "cargo test" "fix the failing test"  # not done until the check passes
+oxgraft run --until "cargo test" "fix the failing test"  # not done until the check passes (trusted workspaces only)
 oxgraft run --rubric done.md "add the --verbose flag"   # a grader model checks the diff and answer against done.md
 oxgraft run --worktree "try the refactor"   # on a new branch in .oxgraft/worktrees/, checkout untouched
 oxgraft worktree list                     # worktrees kept by writing subagents (writing_subagents = true), with their changes
@@ -339,7 +339,7 @@ compact_at = 0                 # trial: also compact once a request reaches this
 recall = false                 # trial: archive what compaction replaces (.oxgraft/sessions/<id>.archive.jsonl) and give the model a `recall` tool to search it
 compaction_file_lists = false  # trial: after each compaction, list the files modified (shell changes included, with checkpoints) and read so far, newest first, capped
 instructions = "Use British English. Prefer small commits."   # added to the system prompt (also --append-system-prompt)
-verify_command = "auto"       # or a command; after edits, failures go back to the model (trusted workspaces)
+verify_command = "auto"       # or a command; after edits, failures go back to the model (trusted workspaces only, even from this file)
 verify_gate = 3                # trial, off by default: after 3 file changes with no test or build run, refuse more until one runs
 stale_results_stop = 12        # trial, off by default: after 8 tool results in a row that repeat ones already seen this run, warn the model; at 12, stop (exit 3)
 finish_checklist = false       # trial: true, or a checklist file (<= 4 KiB); once per message, a run that changed files is asked to check its work before finishing (see "How Oxgraft works")
@@ -422,6 +422,12 @@ cloned repository can't change which model you talk to or what runs without
 asking until you add it to `trusted_workspaces`. If those files change after
 you trusted the workspace (a `git pull` adds a hook), it is untrusted again
 until you review the change and run `oxgraft trust`.
+
+Your own `verify_command`, `--until` and `[lsp_servers]` also need a trusted
+workspace, because they run or analyse the project's code with no approval
+(tests, build scripts, proc macros): in an untrusted one `verify_command` is
+not run, no language server starts and `--until` is refused (exit 2), each
+with a message that says how to trust the workspace.
 
 ### Hooks
 
@@ -777,6 +783,11 @@ env_vars = ["VIRTUAL_ENV"]          # same environment rules as MCP servers
   macros, plugins); where the sandbox isn't available the call fails instead of
   running unconfined. Under the sandbox, a server that needs the network (to
   fetch dependencies) or a writable cache in your home directory may fail.
+- Servers start only in a trusted workspace. In an untrusted one no server
+  starts (so there is no `diagnostics` tool and `diagnostics_after_edit` is
+  off) and one warning says why: a language server may run the repository's
+  build scripts or plugins. Add the workspace to `trusted_workspaces`, then
+  run `oxgraft trust`.
 - When the session ends, the server and everything it started are stopped.
 - Like any tool that isn't read-only, `diagnostics` asks before each call in
   `suggest` mode; allow it with a rule (`tool = "diagnostics"`, `resource = "*"`,

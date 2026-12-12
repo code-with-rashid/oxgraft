@@ -83,7 +83,7 @@ Ignore what you don't recognise.
 |---|---|---|
 | `0` | done | the model finished and every finish check passed |
 | `1` | failed | provider error after retries, bad credentials, internal error |
-| `2` | usage or config error | unknown flag, bad model string, a rule's self-test failed |
+| `2` | usage or config error | unknown flag, bad model string, a rule's self-test failed, `--until` in an untrusted workspace |
 | `3` | stopped by a guard | max turns, token budget, refusal, mistake breaker, stale results (`stale_results_stop`), interrupt |
 | `130` | interrupted twice | second Ctrl-C |
 
@@ -93,6 +93,17 @@ Fail a CI job unless the tests pass at the end:
 
 ```sh
 oxgraft run --mode full-auto --until "cargo test" "fix the failing tests"
+```
+
+`--until` runs the project's own code with no approval, so it works only in a
+trusted workspace; elsewhere the run is refused with exit 2 before anything
+runs (the same goes for your `verify_command` and language servers, which are
+then off). In CI, trust the checkout you run in before the run, in the user
+config of the account that runs Oxgraft:
+
+```sh
+mkdir -p ~/.config/oxgraft
+printf 'trusted_workspaces = ["%s"]\n' "$PWD" >> ~/.config/oxgraft/config.toml
 ```
 
 Check the work against criteria that a command can't test (docs updated, no

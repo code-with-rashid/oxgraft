@@ -90,7 +90,7 @@ See [Sessions, checkpoints and undo](concepts/sessions-and-undo.md).
 ```sh
 oxgraft --mode auto-edit                 # edits without asking; commands still ask
 oxgraft run --allow-tool 'bash:cargo *' "fix the failing test"
-oxgraft run --until "cargo test" "fix the failing test"   # not done until tests pass
+oxgraft run --until "cargo test" "fix the failing test"   # not done until tests pass (trusted workspaces only)
 ```
 
 Risky commands (`rm -rf`, `curl … | sh`, `sudo`) ask every time, whatever

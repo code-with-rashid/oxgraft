@@ -123,8 +123,14 @@ cwd = "workspace"
 ```
 
 In a trusted workspace they start in the workspace, as before.
-`verify_command` from your user config always runs in the workspace: its job
-is to run the project's own checks, which run the project's code.
+
+`verify_command` from your user config, `oxgraft run --until` and your
+`[lsp_servers]` work on the project's own code, which can mean running it
+(tests, build scripts, proc macros, plugins), with no approval. So in an
+untrusted workspace they are off: `verify_command` is not run and no language
+server starts (one warning each at start), and `--until` is refused with exit
+2. Each message says how to trust the workspace: add it to
+`trusted_workspaces`, then run `oxgraft trust`.
 
 ## "Why didn't my setting apply?"
 
@@ -139,6 +145,9 @@ is to run the project's own checks, which run the project's code.
 | Your own hook or MCP server can't find a file in the repo | in an untrusted workspace it starts in a private empty directory; use `$OXGRAFT_WORKSPACE` (hooks), set `cwd = "workspace"` on it in your user config, or trust the workspace |
 | ``MCP server `fs` not started: its argument `.` is a relative path`` | the same, for a server given `.`: use an absolute path, `cwd = "workspace"`, or trust the workspace |
 | `verify_command = "auto"` does nothing | `auto` works only in trusted workspaces |
+| ``not running `verify_command = "cargo test"` here: this workspace is not trusted`` | your own `verify_command` runs only in trusted workspaces; add the repo to `trusted_workspaces`, then `oxgraft trust` |
+| ``--until is refused here: this workspace is not trusted`` | the same for `--until` |
+| ``not starting language server(s) `rust` here`` · the model has no `diagnostics` tool | language servers start only in trusted workspaces |
 | ``ignoring `max_turns` in …: workspace not trusted, and it may only lower the user's value`` | an untrusted workspace can tighten budgets, not raise them |
 | ``ignoring `verify_gate` in …: workspace not trusted, and it may only make the user's check stricter, never turn it off`` | an untrusted workspace can tighten checks and lower costs, not loosen or raise them |
 | `checkpoints = false` in the repo, yet checkpoints are taken | only your user config or a trusted workspace can turn them off |

@@ -68,10 +68,11 @@ sequenceDiagram
 5. **Tool calls** pass through the [safety pipeline](safety.md) one by one.
    A call that names an unknown tool or has broken JSON is sent back to the
    model privately (up to twice) instead of polluting the history.
-6. **After a turn that changed something**, `verify_command` runs (if set)
-   and a [checkpoint](sessions-and-undo.md) is taken.
+6. **After a turn that changed something**, `verify_command` runs (if set,
+   and only in a trusted workspace) and a [checkpoint](sessions-and-undo.md)
+   is taken.
 7. **A final answer** must pass the finish checks: `--output-schema`,
-   `--until "<command>"` and `stop` hooks. A failure goes back to the model
+   `--until "<command>"` (refused in an untrusted workspace) and `stop` hooks. A failure goes back to the model
    as feedback, up to 3 times each.
 
 ### Pre-finish checklist (trial)

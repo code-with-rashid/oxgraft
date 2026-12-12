@@ -138,7 +138,7 @@ but ignores everything that could run code or change what you agreed to:
 | `hooks`, `mcp_servers`, `.mcp.json` | ignored | used |
 | `rules`, `approval_mode` | ignored | used |
 | `model`, `profile`, `profiles/*.toml` | ignored | used |
-| `verify_command`, `instructions`, `subagent_model` | ignored | used |
+| `verify_command`, `instructions`, `subagent_model` | ignored (and yours is off too, see below) | used |
 | `finish_checklist` file (`true` needs no trust) | built-in list used | used |
 | named subagents in `.agents/agents/` | ignored | used |
 | `sandbox_network`, `sandbox_expansion`, `writing_subagents`, `scratchpad`, `memory`, `diagnostics_after_edit`, `[provider] fallback` | ignored | used |
@@ -151,6 +151,26 @@ but ignores everything that could run code or change what you agreed to:
 
 Oxgraft prints one line per ignored setting, so nothing is silently dropped.
 `oxgraft doctor` shows the trust state.
+
+Some of **your own** settings are off in an untrusted workspace too: the ones
+that point a program at the repository's code and run it with no approval.
+A check runs the project's tests and build scripts, and a language server
+may run build scripts, proc macros, plugins or a compiler the project names,
+so Oxgraft can't tell whether they run code the repository planted. They are
+off until you trust the workspace (fail closed):
+
+| Your setting | Untrusted | Trusted |
+|---|---|---|
+| `verify_command` | not run (one warning at start) | runs after edits |
+| `oxgraft run --until "<command>"` | refused (exit 2, nothing runs) | runs before "done" |
+| `[lsp_servers]`, `diagnostics_after_edit` | no server starts; no `diagnostics` tool | used |
+| `hooks`, `mcp_servers` | start in a private empty directory, not the workspace | start in the workspace |
+
+The message names what was turned off and how to trust the workspace: add it
+to `trusted_workspaces` in your user config, then run `oxgraft trust` (or just
+`oxgraft trust` when it is listed and only its config changed). Commands the
+model runs through its tools are unaffected: they go through approval as
+usual.
 
 Trust covers the files you trusted, not just the path. The first time a
 trusted workspace loads, Oxgraft records a SHA-256 fingerprint of its
