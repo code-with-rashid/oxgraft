@@ -20,7 +20,7 @@ const repoUrl = "https://github.com/code-with-rashid/oxgraft/blob/main/";
 
 // order: within a section, files are listed in this order in the sidebar.
 const sections = [
-  { dest: "start", dir: "docs", files: ["README.md", "getting-started.md", "try-without-a-key.md"] },
+  { dest: "start", dir: "docs", files: ["README.md", "getting-started.md", "try-without-a-key.md", "first-real-run.md"] },
   {
     dest: "concepts",
     dir: "docs/concepts",
