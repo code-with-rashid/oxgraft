@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-09
 ---
 
@@ -261,7 +261,9 @@ documented, not fixed.
   regimes to document and test. The frozen list still needs maintaining when
   shells or tools change.
 
-## Decision (proposed)
+## Decision
+
+Accepted by the maintainer on 2026-12-12 (option B; C is the fallback).
 
 Adopt **B**: the OS sandbox is the safety boundary for unattended runs, and
 the rails are an advisory question layer. **C** is the fallback if B's
@@ -283,7 +285,7 @@ If B is accepted:
 5. macOS gains a Seatbelt signal restriction, or GRAFT-0195's direct forms
    stay rails there.
 
-## Consequences (if accepted)
+## Consequences
 
 - **Profiles** (no edit in this ADR). `profiles/default.toml` keeps
   `sandbox = "none"` until evidence supports a change (AGENTS.md: defaults
