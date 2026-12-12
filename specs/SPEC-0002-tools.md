@@ -129,7 +129,8 @@ tools beat many overlapping ones) that is safe by default.
   returns a summary line, then `path:line:col severity message [code]` per
   diagnostic, 1-based, sorted by position, one line each (200 characters), at
   most 100 lines; no diagnostics before the deadline is an error.
-- **AC41** Language servers come only from `[lsp_servers.<name>]` in the user
+- **AC41** (amended by SPEC-0005 AC198: none start in an untrusted
+  workspace) Language servers come only from `[lsp_servers.<name>]` in the user
   config; one in a workspace's `.oxgraft/config.toml` is ignored with a warning,
   even in a trusted workspace.
 - **AC42** The server program must be an absolute path or a bare name found on
@@ -198,7 +199,8 @@ tools beat many overlapping ones) that is safe by default.
   output limit (`max_output_chars`) as well as the 200-line cap; only the lines
   shown count as seen, and the reply says how many unseen lines were left out.
 - **AC70** `diagnostics_after_edit = true` (GRAFT-0175; default false; user
-  config or a trusted workspace, ignored with a warning elsewhere) makes the
+  config or a trusted workspace, ignored with a warning elsewhere; off in an
+  untrusted workspace, SPEC-0005 AC198) makes the
   binary wrap `edit` and `write` (after the hashline wrappers, when those
   apply); off, their output is unchanged. It needs `[lsp_servers]`, uses the
   same servers as `diagnostics` (one per server entry, started on first use,

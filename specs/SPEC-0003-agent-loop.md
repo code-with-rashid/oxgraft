@@ -56,7 +56,8 @@ trips. Every step is an event on the protocol stream.
 - **AC10** `@path` imports in instruction files resolve only to files inside the
   workspace (after following symlinks); absolute paths, `..` and links out are
   left as plain text, so a repository can't pull private files into the prompt.
-- **AC11** With a finish check (`oxgraft run --until "<command>"`), a reply
+- **AC11** (amended by SPEC-0005 AC197: refused in an untrusted workspace)
+  With a finish check (`oxgraft run --until "<command>"`), a reply
   without tool calls ends the run only if the command passes; otherwise its
   output goes back to the model and the run continues, up to 3 times, after
   which the run stops with `finish check … still failing`. The check comes only

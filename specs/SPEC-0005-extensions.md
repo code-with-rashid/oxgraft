@@ -56,7 +56,7 @@ scripts) without letting a cloned repository run code unasked.
   then retried, a tool call fails with "MCP session expired; reconnected, call
   again" and is not replayed. Setting both or neither of
   `command` and `url` is an error for that server.
-- **AC10** `verify_command = "auto"` resolves, in trusted workspaces only, to
+- **AC10** (amended by AC195) `verify_command = "auto"` resolves, in trusted workspaces only, to
   the project's own quick check by marker file (Cargo.toml, go.mod, a
   package.json typecheck/check/lint script, Python project files); otherwise no
   verify command runs and a warning says why.
@@ -290,7 +290,7 @@ scripts) without letting a cloned repository run code unasked.
   `OXGRAFT_FINAL_MESSAGE_FILE`) names a private temporary file with the whole
   text, removed when the hook ends; if that file cannot be written the hook
   fails (a pre_tool call is blocked, fail closed).
-- **AC75** (review fix, iteration 579) In an untrusted workspace (where every
+- **AC75** (review fix, iteration 579; amended by AC195-AC196) In an untrusted workspace (where every
   hook and MCP server comes from the user config), a stdio MCP server and a
   hook start outside the workspace: in the user's home directory, or an
   empty directory in Oxgraft's data directory when the workspace contains the
@@ -1315,3 +1315,39 @@ scripts) without letting a cloned repository run code unasked.
   each holding a copy, and repeats, declared outputs and the files a hook
   made are found with sets (2000 `mytool fN;` took 3 s and 2000 `curl -o
   oN u; mytool oN;` 22 s; each now takes well under a second).
+- **AC195** (maintainer decision 2026-12-12, iteration 924; amends AC10,
+  AC75, SPEC-0003 AC11, SPEC-0002 AC41, AC43 and AC70) In a workspace
+  that is not trusted (not in the user config's `trusted_workspaces`, or
+  listed but with executable config that changed since its fingerprint
+  was recorded, GRAFT-0118), Oxgraft starts by itself no program whose job
+  is to work on the workspace's code: the checks (`verify_command`, `run
+  --until`) and language servers. Such a program runs with no approval,
+  and Oxgraft can't tell whether it runs the repository's own code (build
+  scripts, test files, compiler plugins, settings that name a program), so
+  it is off wherever it is configured, the user config included (fail
+  closed). The rule for the user's own settings: one that starts a program
+  outside the workspace (hooks and MCP servers, AC75-AC78) keeps working;
+  one that points a program at the workspace's code is off until the
+  workspace is trusted. Commands the model runs through tools are judged
+  by approval as before. Every message about it names the cause and how to
+  trust the workspace: listed but changed, `oxgraft trust`; not listed,
+  add it to `trusted_workspaces` in the user config (named by path), then
+  `oxgraft trust` (which never edits the user config itself).
+- **AC196** (iteration 924) In an untrusted workspace `verify_command` from
+  the user config is not run (one from the workspace was already ignored,
+  and `"auto"` already off): one warning at start names the command and
+  says why and how to trust, the same line appears under `oxgraft config`,
+  which shows `verify_command (none)`, and the run goes on without the
+  automatic check (`verify_prompt` may then ask the model to check its
+  work through its tools).
+- **AC197** (iteration 924) `oxgraft run --until "<command>"` in an
+  untrusted workspace is refused before any model request or event: exit
+  2, an error naming the command, the cause and how to trust (naming
+  `oxgraft trust`). It is refused rather than dropped, because a run that
+  reports done must have passed the check it was given.
+- **AC198** (iteration 924) In an untrusted workspace no language server
+  from the user config is started: the `diagnostics` tool is not offered
+  and `diagnostics_after_edit` is off. One warning at start names the
+  servers, why, and how to trust; `oxgraft config` shows `lsp_servers
+  (none)` and the warning. In a trusted workspace nothing changes (and a
+  workspace still can't name a server, SPEC-0002 AC41).
