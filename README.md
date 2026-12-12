@@ -18,9 +18,10 @@ evidence for each change.**
   servers and a read-only helper agent.
 - **Safe by default.** File tools stay inside the workspace; edits and commands
   ask first, or pick a mode (`--mode read-only | auto-edit | full-auto`);
-  pipe-to-shell, `rm -rf`, raw disk writes and `sudo` always ask; agent config,
-  CI and `.git` edits always ask; optional OS sandbox (bubblewrap / Seatbelt) that
-  fails closed; a cloned repository can't run its hooks or MCP servers, or choose
+  pipe-to-shell, `rm -rf`, raw disk writes and `sudo` always ask (best-effort
+  questions, not a boundary); agent config, CI and `.git` edits always ask; an
+  OS sandbox (bubblewrap / Seatbelt) that fails closed is the boundary for
+  unattended runs, which warn without one; a cloned repository can't run its hooks or MCP servers, or choose
   your model, profile or approval mode, until you trust it; web and MCP content
   is fenced as untrusted.
 - **Easy to undo.** Every changing turn is checkpointed in a private git repo

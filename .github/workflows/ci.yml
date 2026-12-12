@@ -35,6 +35,9 @@ jobs:
           cargo run -q -p oxgraft -- profile profiles/default.toml --json
           cargo run -q -p oxgraft -- profile profiles/baseline.toml
           cargo run -q -p oxgraft -- profile profiles/ci.toml
+      - name: smoke-test the eval runner (mock model, no key)
+        if: runner.os == 'Linux'
+        run: node scripts/eval.mjs --smoke
 
   repo:
     name: repo checks and docs site

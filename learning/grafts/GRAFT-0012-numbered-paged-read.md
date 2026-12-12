@@ -37,3 +37,8 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+Review fix (iteration 561, review-core2 #8): `read` with `limit` near
+`u64::MAX` overflowed `start + limit` (a panic caught as a tool error). The
+offset and limit arithmetic now saturates (SPEC-0002 AC93). Test:
+`read_huge_limit_and_offset`.

@@ -37,17 +37,17 @@ Tick items in the same change that completes them. Target for M1–M4: 2026-12-0
 ## Backlog from reviews (ranked; each needs a graft record first)
 
 1. ~~Git-ref checkpoints per turn~~ (done: GRAFT-0046)
-2. Sandbox network egress via a proxy with an allowlist, empty by default (claude-code, codex)
+2. ~~Sandbox network egress via a proxy with an allowlist, empty by default~~ (trial: GRAFT-0174, `sandbox_network`, ADR 0013)
 3. ~~Self-testing approval rules~~ (done: GRAFT-0043)
 4. ~~Deterministic risk rails for shell~~ (done: GRAFT-0042)
 5. ~~Auto-allow inert read-only shell commands~~ (trial: GRAFT-0047, profile `fewer-prompts`)
 6. ~~Re-query on malformed tool calls~~ (done: GRAFT-0044)
-7. ~~Review-on-submit~~ (change summary after each run: GRAFT-0048; a pre-finish checklist is still open)
-8. ~~Goal mode~~ (`run --until <check>`: GRAFT-0054; a model-based verifier is still open)
+7. ~~Review-on-submit~~ (change summary after each run: GRAFT-0048; pre-finish checklist: trial `finish_checklist`, GRAFT-0179)
+8. ~~Goal mode~~ (`run --until <check>`: GRAFT-0054; model-based verifier: `run --rubric`, GRAFT-0163, trial)
 9. ~~Fork a session~~ (`--fork ID@N`: GRAFT-0049; a browsable session tree is still open)
 10. ~~Batched multi-edits matched against the original file~~ (done: GRAFT-0050)
-11. ~~Repo map under a budget~~ (`map` tool: GRAFT-0053); LSP diagnostics after edits (opencode, claude-code) still open
-12. Worktree-isolated writing subagents (claude-code); sandbox expansion on denial (gemini-cli; a denial hint is done, iteration 72)
+11. ~~Repo map under a budget~~ (`map` tool: GRAFT-0053); LSP diagnostics after edits: opt-in trial `diagnostics_after_edit` (GRAFT-0175)
+12. ~~Worktree-isolated writing subagents~~ (trial: GRAFT-0176, `writing_subagents`); sandbox expansion on denial: trial `sandbox_expansion` (GRAFT-0178, ADR 0015)
 
 Done on `next` (iterations 78–97, draft PR #1): `@file` mentions, custom
 commands, chat `!command`, todo reminder, full output for truncated shell
@@ -56,9 +56,12 @@ model context defaults, model aliases, session export and prune, standing
 instructions, failure hints, per-command and per-host "always", `--plan`,
 adaptive thinking, MCP over HTTP, web_fetch metadata guard.
 
-Still open (new): parallel read-only tool calls within a turn; a live "thinking"
-indicator in the terminal; switching model or mode inside chat; Bedrock and
-Vertex; image input.
+Opt-in trial: parallel read-only tool calls within a turn (`parallel_reads`, GRAFT-0173).
+Done: switching model or mode inside chat (`/model`, `/mode`).
+Done: image input (`run --image`, `@shot.png`; GRAFT-0177, ADR 0014).
+Done: a live "thinking" line in the terminal (GRAFT-0180; no token count yet).
+Done: images in tool results (trial `read_images`, GRAFT-0181, ADR 0016).
+Done: Claude on Amazon Bedrock and Google Vertex AI (trials, GRAFT-0182/0183).
 
 ## Docs
 
@@ -69,12 +72,17 @@ Vertex; image input.
 
 ## M4: Evidence
 
+- [x] Offline evaluation runner: 8 tasks in `evals/tasks`, `scripts/eval.mjs`
+      (graft-template tables, isolated workspaces, "blocked" without a key),
+      `pnpm eval:smoke` with the mock model in `pnpm check` and CI (iteration 185)
+- [ ] First real-model runs: default vs baseline vs tolerant vs lean-context
+      (needs an API key; `run-evals` skill)
 - [ ] agentic-arena adapter for oxgraft (headless JSONL)
 - [ ] Evaluate GRAFT-0001, 0015, 0024 (edit formats) against baseline; record results
-- [ ] Results page on the docs site generated from graft records
+- [x] Results page on the docs site generated from graft records (iteration 219, `/learning/results/`)
 - [ ] README benchmark table: Oxgraft profiles vs donor harnesses on shared tasks
 
 ## Later
 
-- TUI (ratatui), IDE extension, web console for session replays, image input,
-  more providers (Bedrock, Vertex), Landlock-based sandbox without bubblewrap.
+- TUI (ratatui), IDE extension, web console for session replays,
+  more providers, Landlock-based sandbox without bubblewrap.

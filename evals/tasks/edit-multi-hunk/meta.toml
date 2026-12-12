@@ -1,0 +1,6 @@
+title = "Several scattered changes in one module: insert, replace, delete, append"
+tags = ["edit", "multi-hunk"]
+timeout_secs = 300
+max_turns = 15
+# mock.json uses hashline edits, so offline (mock) runs use only this profile.
+mock_profiles = ["hashline"]

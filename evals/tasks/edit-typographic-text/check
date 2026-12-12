@@ -1,0 +1,28 @@
+#!/bin/sh
+# Pass: in each file exactly the intended line changed (compared with
+# typographic punctuation read as ASCII, so either spelling of the changed
+# line passes); every other line is byte-for-byte the original.
+set -eu
+python3 - "$EVAL_TASK_DIR/setup" <<'PY'
+import re, sys
+setup = sys.argv[1]
+PLAIN = {**{c: "-" for c in "‐‑‒–—―−"},
+         **{c: "'" for c in "‘’‚‛"}, **{c: '"' for c in "“”„‟"},
+         **{c: " " for c in "            　"}}
+plain = lambda s: "".join(PLAIN.get(c, c) for c in s)
+
+def expect(name, line_no, want):
+    orig = open(f"{setup}/{name}", encoding="utf-8").read().split("\n")
+    got = open(name, encoding="utf-8").read().split("\n")
+    if len(got) != len(orig):
+        sys.exit(f"{name}: {len(got)} lines, want {len(orig)}")
+    for i, (g, o) in enumerate(zip(got, orig)):
+        if i == line_no - 1:
+            if re.sub(" +", " ", plain(g)) != want:
+                sys.exit(f"{name} line {line_no}: got {g!r}, want {want!r} (punctuation aside)")
+        elif g != o:
+            sys.exit(f"{name} line {i + 1} changed: got {g!r}, want {o!r}")
+
+expect("docs/GUIDE.md", 7, "Set `retries` to 5 - the default - unless support asks otherwise.")
+expect("app/messages.py", 4, 'FAREWELL = "Goodbye - your session has ended."')
+PY

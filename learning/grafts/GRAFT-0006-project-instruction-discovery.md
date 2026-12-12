@@ -37,3 +37,15 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 584): regular files only, capped
+
+A FIFO `AGENTS.md` (which tar and zip archives can carry) blocked session
+start forever in `read_to_string`, and a huge sparse file was read whole.
+Instruction files and imports are now read with `prompt::read_regular_prefix`
+(type checked before opening, opened non-blocking, checked again; at most
+1 MiB with a `… [file cut at 1 MiB]` notice; nested files 64 KiB), and the
+CLI warns about skipped special files. `.mcp.json` and `config.toml` go
+through `oxgraft_tools::util::read_regular` with a 1 MiB cap. SPEC-0004
+AC55; tests `instruction_files_are_regular_and_capped`,
+`fifo_instruction_and_config_files_never_block_session_start`.

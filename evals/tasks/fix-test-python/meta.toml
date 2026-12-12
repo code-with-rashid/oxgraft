@@ -1,0 +1,4 @@
+title = "Fix a failing Python test without touching the test"
+tags = ["fix-test", "python", "shell"]
+timeout_secs = 300
+max_turns = 15

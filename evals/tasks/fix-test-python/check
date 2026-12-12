@@ -1,0 +1,12 @@
+#!/bin/sh
+# Pass: the test file is unchanged, the tests pass, and so do held-out cases.
+set -eu
+cmp -s test_slugify.py "$EVAL_TASK_DIR/setup/test_slugify.py" || { echo "test_slugify.py was changed" >&2; exit 1; }
+python3 -m unittest -q test_slugify 2>/dev/null || { echo "tests fail" >&2; exit 1; }
+python3 -c '
+from slugify import slugify
+cases = {"--Rust & Go--": "rust-go", "already-a-slug": "already-a-slug", "x": "x", "A_B.C": "a-b-c", "": ""}
+for text, want in cases.items():
+    got = slugify(text)
+    assert got == want, f"slugify({text!r}) = {got!r}, want {want!r}"
+'

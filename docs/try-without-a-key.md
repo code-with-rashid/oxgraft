@@ -106,7 +106,10 @@ cat src/greet.py
 ## 5. The same run, for scripts
 
 `--json` prints one event per line; `--yes` approves `ask` actions (deny
-rules and the built-in `.env` deny still apply).
+rules and the built-in `.env` deny still apply). Since `--yes` lets shell
+commands run with nobody approving each one, a run without an OS sandbox
+also prints a warning naming the fix (`--profile sandboxed`); for this mock
+script it is harmless.
 
 ```sh
 oxgraft run --json --yes --model mock:script.json "make the greeting take a name"
@@ -118,9 +121,10 @@ oxgraft run --json --yes --model mock:script.json "make the greeting take a name
 {"type":"turn_started","turn":1}
 {"type":"message","role":"assistant","text":"Let me look at the greeting first."}
 {"type":"tool_call","id":"mock_1_0","tool":"read","input":{"path":"src/greet.py"}}
+{"type":"approval_resolved","id":"mock_1_0","decision":"allow","decided_by":"policy"}
 {"type":"tool_result","id":"mock_1_0","ok":true,"output":"     1\tprint(\"hello world\")\n"}
 {"type":"approval_requested","id":"mock_2_0","tool":"edit","resource":"src/greet.py"}
-{"type":"approval_resolved","id":"mock_2_0","decision":"allow"}
+{"type":"approval_resolved","id":"mock_2_0","decision":"allow","decided_by":"user"}
 {"type":"tool_result","id":"mock_3_0","ok":true,"output":"exit code: 0\n--- stdout ---\nhello Ada\n"}
 {"type":"files_changed","files":["src/greet.py"]}
 {"type":"session_finished","ok":true,"turns":4,"input_tokens":622,"output_tokens":43}
@@ -133,7 +137,9 @@ one `strategy_selected` per seam.) See [Headless runs](headless.md).
 
 - `--mode read-only`: the edit is refused, and the model is told why.
 - Change the bash command to `rm -rf src` and add `--mode full-auto`: edits
-  and commands now run without asking, but this one still asks.
+  and commands now run without asking, but this one still asks. The rails
+  behind that question are best-effort, not a boundary, so `full-auto`
+  without an OS sandbox warns at start.
 - Add `{"error": "transient"}` as a turn to watch retries, or
   `{"error": "auth"}` to see exit code `1`.
 - Point the edit at `.env`: denied before you're even asked.

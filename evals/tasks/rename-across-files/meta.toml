@@ -1,0 +1,4 @@
+title = "Rename a function across four files without touching a look-alike"
+tags = ["edit", "multi-file", "rename"]
+timeout_secs = 300
+max_turns = 20

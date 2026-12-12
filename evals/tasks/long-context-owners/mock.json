@@ -1,0 +1,10 @@
+{"turns": [
+  {"text": "Reading the meetings in order.", "tool_calls": [{"name": "read", "input": {"path": "notes/meeting-01.md"}}]},
+  {"tool_calls": [{"name": "read", "input": {"path": "notes/meeting-02.md"}}]},
+  {"tool_calls": [{"name": "read", "input": {"path": "notes/meeting-03.md"}}]},
+  {"tool_calls": [{"name": "read", "input": {"path": "notes/meeting-04.md"}}]},
+  {"tool_calls": [{"name": "read", "input": {"path": "notes/meeting-05.md"}}]},
+  {"tool_calls": [{"name": "read", "input": {"path": "notes/meeting-06.md"}}]},
+  {"tool_calls": [{"name": "write", "input": {"path": "owners.txt", "content": "parser: Amara\nscheduler: Farah\nstorage: Keiko\nui: Ines\n"}}]},
+  {"text": "Parser moved from Chen to Amara and storage from Dalia to Keiko; scheduler (Farah) and ui (Ines) never changed."}
+]}
