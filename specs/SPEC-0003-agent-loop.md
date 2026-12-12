@@ -712,3 +712,21 @@ trips. Every step is an event on the protocol stream.
   model at session start (staged, too), and in `/commit`, which stages the
   changed file, writes the message from the real diff and commits the
   change. Commands the model runs through the bash tool are not affected.
+- **AC178** (ADR 0021, GRAFT-0145, amends AC22) A known secret that spans
+  the cut of a head-and-tail truncation (`[... characters truncated]`)
+  shows no fragment of itself: tools mask the full text, through the masker
+  core passes in their context, before they cut it. With a 42-character key
+  at offset 40 of a 282-character output cut to 100 characters, no prefix of
+  the key is left (review `review-core` finding 3).
+- **AC179** (ADR 0021) A known secret that spans a clipped line (`read`'s
+  `[line truncated]`, a saved output's preview `[line clipped]`) shows no
+  fragment of itself either.
+- **AC180** (ADR 0021) A known secret split across chunks of a `bash`
+  command's output (two reads of its pipe) shows no fragment of itself in
+  the result, in its head-and-tail buffer or in its saved copy: each chunk
+  goes through a stream masker (AC94) before it is kept, so the byte cap of
+  the saved copy counts masked bytes.
+- **AC181** (ADR 0021) A full output saved under `.oxgraft/outputs/`
+  (oversized tool results, `bash` output) holds `<secret-hidden>`, never the
+  secret. Without a masker in the tool's context (tests, embedders that set
+  none) output is saved and cut as before.

@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-09
 ---
 
@@ -51,14 +51,16 @@ not depend on `oxgraft-tools`. `oxgraft-seams` changes only with an ADR.
    test in a process, and per-agent `AgentConfig.secrets` would be ignored.
    Rejected.
 
-## Decision (proposed)
+## Decision
+
+Accepted by the maintainer on 2026-12-12.
 
 Option 3.
 
 - `oxgraft-seams` gains a trait, no new dependency:
 
   ```rust
-  /// Hides known secret values in tool output (ADR 00NN, GRAFT-0145).
+  /// Hides known secret values in tool output (ADR 0021, GRAFT-0145).
   pub trait SecretMask: Send + Sync {
       /// `text` with every known secret replaced by `<secret-hidden>`.
       fn mask(&self, text: &str) -> String;
