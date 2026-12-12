@@ -799,7 +799,7 @@ struct RunState {
     /// (mtime, size, inode: review fix 347).
     seen: HashMap<PathBuf, Option<crate::changed_reads::Stamp>>,
     /// Subdirectory instruction files already shown this run.
-    instructions: HashSet<PathBuf>,
+    instructions: HashSet<String>,
     /// Checkpoint repo, when enabled and working.
     checkpoints: Option<crate::checkpoint::Checkpoints>,
     /// Checkpoints that failed in a row since the last one that worked

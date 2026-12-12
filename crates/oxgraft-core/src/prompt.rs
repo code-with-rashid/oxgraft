@@ -125,7 +125,7 @@ pub fn instruction_update(old: &str, new: &str) -> Option<InstructionUpdate> {
     let mut shown = 0usize;
     for (sign, line) in line_diff(&a, &b) {
         // Which instruction file each side is in, from the `<file path="…">` tags.
-        if let Some(name) = line.strip_prefix("<file path=\"").and_then(|r| r.strip_suffix("\">")) {
+        if let Some(name) = file_tag_name(line) {
             match sign {
                 ' ' => (old_file, new_file) = (name.to_string(), name.to_string()),
                 '-' => old_file = name.to_string(),
@@ -324,29 +324,87 @@ pub fn skipped_instruction_files(workspace: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The file named by an instruction block's opening tag
+/// (`<file path="AGENTS.md">`, or with `also="…"`, GRAFT-0221).
+fn file_tag_name(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("<file path=\"")?;
+    let (name, tail) = rest.split_once('"')?;
+    (tail == ">" || (tail.starts_with(" also=\"") && tail.ends_with("\">"))).then_some(name)
+}
+
+/// What a file is on disk, so two names that reach one file count once
+/// (GRAFT-0221): its device and inode on Unix (a symlink, a hard link, or
+/// another spelling on a case-insensitive file system), elsewhere its
+/// canonical path, case folded on Windows. `None` if it can't be read.
+fn file_identity(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(path).ok()?;
+        Some(format!("{}:{}", meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let real = path.canonicalize().ok()?.to_string_lossy().into_owned();
+        Some(if cfg!(windows) { real.to_lowercase() } else { real })
+    }
+}
+
+/// Files already put into the instructions: by name (as written) and by
+/// [`file_identity`].
+#[derive(Default)]
+struct Included {
+    names: Vec<String>,
+    ids: Vec<String>,
+}
+
 /// Concatenate the instruction files that exist, resolving `@path` import lines
-/// (the Claude Code / Gemini CLI convention) one level deep and skipping duplicates.
+/// (the Claude Code / Gemini CLI convention) one level deep and skipping duplicates:
+/// a file reached by two names (a symlinked `CLAUDE.md`, a hard link, another
+/// case) is put in once, under its first name, with the other names it was
+/// reached by in `also` (GRAFT-0221, SPEC-0003 AC182).
 pub fn project_instructions(workspace: &Path) -> String {
-    let mut seen = Vec::<String>::new();
-    let mut out = String::new();
+    let mut included = Included::default();
+    // Each block: its name, the names that reach the same file, its text.
+    let mut blocks: Vec<(String, Vec<String>, String)> = Vec::new();
     let root = workspace.canonicalize().ok();
     for name in INSTRUCTION_FILES {
+        let path = workspace.join(name);
         // A symlinked instruction file must not pull in a file from outside the workspace.
-        let inside = match (workspace.join(name).canonicalize(), &root) {
+        let inside = match (path.canonicalize(), &root) {
             (Ok(file), Some(root)) => file.starts_with(root),
             _ => false,
         };
         if !inside {
             continue;
         }
-        // A regular file only, at most 1 MiB (SPEC-0004 AC55): a FIFO must not hang session start.
-        let Ok(text) = read_instruction_file(&workspace.join(name)) else { continue };
-        let expanded = expand_imports(workspace, &text, &mut seen);
-        if seen.contains(&name.to_string()) || expanded.trim().is_empty() {
+        let id = file_identity(&path);
+        if let Some(id) = &id
+            && included.ids.contains(id)
+        {
+            // Already in, under another name: say so on its block, if it has one
+            // (a file reached only through an `@` import has none).
+            if let Some((_, also, _)) =
+                blocks.iter_mut().find(|(first, _, _)| file_identity(&workspace.join(first)).as_ref() == Some(id))
+            {
+                also.push(name.to_string());
+            }
             continue;
         }
-        seen.push(name.to_string());
-        out.push_str(&format!("\n<file path=\"{name}\">\n{}\n</file>\n", expanded.trim()));
+        // A regular file only, at most 1 MiB (SPEC-0004 AC55): a FIFO must not hang session start.
+        let Ok(text) = read_instruction_file(&path) else { continue };
+        let expanded = expand_imports(workspace, &text, &mut included);
+        if included.names.contains(&name.to_string()) || expanded.trim().is_empty() {
+            continue;
+        }
+        included.names.push(name.to_string());
+        included.ids.extend(id);
+        blocks.push((name.to_string(), Vec::new(), expanded.trim().to_string()));
+    }
+    let mut out = String::new();
+    for (name, also, text) in blocks {
+        let also = if also.is_empty() { String::new() } else { format!(" also=\"{}\"", also.join(", ")) };
+        out.push_str(&format!("\n<file path=\"{name}\"{also}>\n{text}\n</file>\n"));
     }
     if out.chars().count() > MAX_INSTRUCTIONS_CHARS {
         out = out.chars().take(MAX_INSTRUCTIONS_CHARS).collect::<String>() + "\n… [instructions truncated]";
@@ -354,7 +412,7 @@ pub fn project_instructions(workspace: &Path) -> String {
     out
 }
 
-fn expand_imports(workspace: &Path, text: &str, seen: &mut Vec<String>) -> String {
+fn expand_imports(workspace: &Path, text: &str, included: &mut Included) -> String {
     text.lines()
         .map(|line| {
             let t = line.trim();
@@ -363,7 +421,7 @@ fn expand_imports(workspace: &Path, text: &str, seen: &mut Vec<String>) -> Strin
                 return line.to_string();
             }
             let target = t[1..].trim_start_matches("./").to_string();
-            if seen.contains(&target) {
+            if included.names.contains(&target) {
                 return String::new();
             }
             // Imports stay inside the workspace: no `..`, absolute paths or symlinks out,
@@ -372,9 +430,18 @@ fn expand_imports(workspace: &Path, text: &str, seen: &mut Vec<String>) -> Strin
                 (Ok(file), Ok(root)) => file.starts_with(&root),
                 _ => false,
             };
+            if !inside || target.contains("..") {
+                return line.to_string();
+            }
+            // The same file under another name is not put in twice (GRAFT-0221).
+            let id = file_identity(&workspace.join(&target));
+            if id.as_ref().is_some_and(|id| included.ids.contains(id)) {
+                return String::new();
+            }
             match read_instruction_file(&workspace.join(&target)) {
-                Ok(content) if inside && !target.contains("..") => {
-                    seen.push(target);
+                Ok(content) => {
+                    included.names.push(target);
+                    included.ids.extend(id);
                     content
                 }
                 _ => line.to_string(),
@@ -410,17 +477,22 @@ pub fn today() -> String {
 pub fn nested_instructions(
     workspace: &Path,
     file: &Path,
-    shown: &mut std::collections::HashSet<std::path::PathBuf>,
+    shown: &mut std::collections::HashSet<String>,
 ) -> Option<String> {
     let root = workspace.canonicalize().ok()?;
     let mut dir = file.parent()?.to_path_buf();
     let mut found = Vec::new();
+    // The root instruction files are in the system prompt already: a nested
+    // name that reaches one of them is not shown again (GRAFT-0221).
+    let at_root: Vec<String> = INSTRUCTION_FILES.iter().filter_map(|n| file_identity(&root.join(n))).collect();
     while dir.starts_with(&root) && dir != root {
         for name in ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] {
             let candidate = dir.join(name);
             // Symlinks out of the workspace are skipped, as for the root files (review fix).
             let inside = candidate.canonicalize().is_ok_and(|real| real.starts_with(&root) && real.is_file());
-            if inside && shown.insert(candidate.clone()) {
+            // Once per file, whatever names reach it (GRAFT-0221, SPEC-0003 AC183).
+            let Some(id) = inside.then(|| file_identity(&candidate)).flatten() else { continue };
+            if !at_root.contains(&id) && shown.insert(id) {
                 found.push(candidate);
             }
         }
@@ -733,5 +805,82 @@ mod mention_tests {
             assert_eq!(skipped_instruction_files(&ws).len(), 1);
         }
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0221, SPEC-0003 AC182: a file reached by two names is put in once,
+    // under its first name, saying which other names reach it; separate
+    // files with the same text are both kept, in the usual format.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_reached_by_two_names_goes_in_once() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-prompt-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "Always run the MARKER-42 check.").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", ws.join("CLAUDE.md")).unwrap();
+        let text = project_instructions(&ws);
+        assert_eq!(text.matches("MARKER-42").count(), 1, "{text}");
+        assert!(text.contains("<file path=\"AGENTS.md\" also=\"CLAUDE.md\">\nAlways run"), "{text}");
+        // A hard link is the same file too.
+        std::fs::hard_link(ws.join("AGENTS.md"), ws.join("GEMINI.md")).unwrap();
+        let text = project_instructions(&ws);
+        assert_eq!(text.matches("MARKER-42").count(), 1, "{text}");
+        assert!(text.contains("<file path=\"AGENTS.md\" also=\"CLAUDE.md, GEMINI.md\">"), "{text}");
+
+        // An import that reaches an included file under another name adds nothing.
+        std::fs::remove_file(ws.join("CLAUDE.md")).unwrap();
+        std::fs::remove_file(ws.join("GEMINI.md")).unwrap();
+        std::fs::write(ws.join("docs/rules.md"), "RULES-7 apply.").unwrap();
+        std::os::unix::fs::symlink("rules.md", ws.join("docs/link.md")).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "@docs/rules.md").unwrap();
+        std::fs::write(ws.join("CLAUDE.md"), "@docs/link.md\nClaude extra.").unwrap();
+        let text = project_instructions(&ws);
+        assert_eq!(text.matches("RULES-7").count(), 1, "{text}");
+        assert!(text.contains("Claude extra."), "{text}");
+
+        // Separate files with the same text: both kept, no `also`.
+        std::fs::write(ws.join("AGENTS.md"), "Same rule.").unwrap();
+        std::fs::write(ws.join("CLAUDE.md"), "Same rule.").unwrap();
+        let text = project_instructions(&ws);
+        assert_eq!(
+            text,
+            "\n<file path=\"AGENTS.md\">\nSame rule.\n</file>\n\n<file path=\"CLAUDE.md\">\nSame rule.\n</file>\n"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0221, SPEC-0003 AC183: a subdirectory instruction file is shown
+    // once whatever names reach it, and not when it is a root instruction file.
+    #[cfg(unix)]
+    #[test]
+    fn nested_instructions_are_shown_once_per_file() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-prompt-nested-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join("pkg/src")).unwrap();
+        std::fs::create_dir_all(ws.join("app")).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        std::fs::write(ws.join("AGENTS.md"), "ROOT-RULE").unwrap();
+        std::fs::write(ws.join("pkg/AGENTS.md"), "PKG-RULE").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", ws.join("pkg/CLAUDE.md")).unwrap();
+        std::os::unix::fs::symlink("../AGENTS.md", ws.join("app/AGENTS.md")).unwrap();
+        let mut shown = std::collections::HashSet::new();
+        let nested = nested_instructions(&ws, &ws.join("pkg/src/x.rs"), &mut shown).unwrap();
+        assert_eq!(nested.matches("PKG-RULE").count(), 1, "{nested}");
+        assert!(nested_instructions(&ws, &ws.join("pkg/y.rs"), &mut shown).is_none(), "shown once per run");
+        assert!(nested_instructions(&ws, &ws.join("app/z.rs"), &mut shown).is_none(), "the root file is in the prompt");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // GRAFT-0221, SPEC-0003 AC184: the pinned prompt's diff reads a tag with
+    // `also` as its file.
+    #[test]
+    fn instruction_update_reads_tags_with_also() {
+        let tag = "<file path=\"AGENTS.md\" also=\"CLAUDE.md\">";
+        let old = format!("\n{tag}\nuse tabs\n</file>\n");
+        let new = format!("\n{tag}\nuse spaces\n</file>\n");
+        let update = instruction_update(&old, &new).unwrap();
+        assert_eq!(update.files, vec!["AGENTS.md"], "{}", update.text);
+        assert_eq!(file_tag_name("<file path=\"AGENTS.md\">"), Some("AGENTS.md"));
+        assert_eq!(file_tag_name("<file path=\"AGENTS.md\" other>"), None);
     }
 }

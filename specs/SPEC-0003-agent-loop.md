@@ -731,3 +731,20 @@ trips. Every step is an event on the protocol stream.
   (oversized tool results, `bash` output) holds `<secret-hidden>`, never the
   secret. Without a masker in the tool's context (tests, embedders that set
   none) output is saved and cut as before.
+- **AC182** (GRAFT-0221) An instruction file reached by two names (a
+  symlinked `CLAUDE.md -> AGENTS.md`, a hard link, the same name in another
+  case on a case-insensitive file system) is put into the system prompt
+  once, under the first name in `INSTRUCTION_FILES` order, as
+  `<file path="AGENTS.md" also="CLAUDE.md">`. Files are compared by what
+  they are on disk (device and inode on Unix; the canonical path elsewhere,
+  case folded on Windows), not by name. An `@` import that reaches a file
+  already put in under another name is left out too. Workspaces whose
+  names are separate files get the same prompt as before, byte for byte,
+  and none of them is left out.
+- **AC183** (GRAFT-0221) A subdirectory instruction file (shown with the
+  result of a tool that touched a file below it, GRAFT-0037) is shown once
+  per run per file, whatever names reach it, and not at all when it is one
+  of the root instruction files, which the system prompt already holds.
+- **AC184** (GRAFT-0221, with GRAFT-0160 AC23) The pinned prompt's
+  instruction diff reads a block tag with `also="…"` as its file, so its
+  changed lines are grouped under that file.

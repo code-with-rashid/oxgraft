@@ -2,13 +2,13 @@
 id: GRAFT-0221
 title: Put an instruction file into the prompt once when two names reach the same file
 kind: avoid
-status: proposed
+status: trial
 seam: context
 donor: pi
 donor_version: "v1.10.0"
 license: MIT
 origin: clean-room
-strategy: ""
+strategy: ""  # none: shared prompt assembly (prompt.rs), always on; no seam, no flag
 opened: 2026-12-12
 decided: ""
 ---
@@ -51,12 +51,48 @@ workspace where the names are separate files loses one of them.
 
 ## Implementation
 
-Seam `context`, prompt assembly in `oxgraft-core` (not a new strategy: a fix to
-shared loading). Keep the first name in `INSTRUCTION_FILES` order as the
-`<file path>` shown, and say in the block which other names point to it
-(`<file path="AGENTS.md" also="CLAUDE.md">`) so the model knows both are
-covered. Apply the same identity check to nested instructions
-(`nested_instructions`) and to the pinned-prompt diff (GRAFT-0160).
+Trial, iteration 942 (SPEC-0003 AC182-AC184). Clean-room: only pi's
+changelog entry was read (pi's policy is `adapt`, but no code was looked at,
+so origin stays `clean-room`). Prompt assembly in `oxgraft-core/src/prompt.rs`,
+as the record proposed; no seam or strategy change.
+
+- **Identity, not name** (`file_identity`): device and inode on Unix (so a
+  symlink, a hard link, or another case on a case-insensitive file system
+  is the same file), elsewhere the canonical path, lower-cased on Windows.
+  Not run on Windows or macOS.
+- **Root files** (`project_instructions`): a name in `INSTRUCTION_FILES`
+  that reaches a file already put in is skipped, and its name is added to
+  the first block's tag: `<file path="AGENTS.md" also="CLAUDE.md">` (also
+  `also="CLAUDE.md, GEMINI.md"`). The first name in list order is kept, as
+  proposed.
+- **Imports**: an `@` import whose target is a file already put in under
+  another name adds nothing (`@docs/link.md` with `docs/link.md ->
+  rules.md` after `@docs/rules.md`). The common `CLAUDE.md` holding only
+  `@AGENTS.md` was already sent once (imports were deduplicated by name)
+  and gets no `also`, so its prompt is unchanged.
+- **Nested instructions** (`nested_instructions`): shown once per run per
+  file, whatever names reach it (the run's set now holds identities), and
+  not at all when the file is one of the root instruction files, which the
+  system prompt already holds (`pkg/AGENTS.md -> ../AGENTS.md`).
+- **Pinned prompt diff** (GRAFT-0160): `instruction_update` reads a tag
+  with `also` as its file (`file_tag_name`); the snapshot it diffs comes
+  from `project_instructions`, so it is deduplicated too.
+
+**On by default, no profile or setting (why).** Repo practice: a prompt
+change that is a behaviour choice goes behind a setting (`pin_system_prompt`,
+GRAFT-0160, "not a correctness bug, only a cache cost") or a profile, and
+must be evaluated before it becomes a default. This one is a correctness
+fix of an existing rule rather than a choice: `project_instructions` already
+promised "skipping duplicates" and did so by name, which misses links; the
+same bytes sent twice carry no information, and there is nothing to compare
+against in an evaluation except a duplicate. Workspaces whose names are
+separate files get a byte-identical prompt (tested), so the default
+benchmark set is unaffected; only workspaces with linked names change, and
+only by losing the duplicate and gaining the `also` attribute. GRAFT-0107
+(local instruction files, symlink check) changed prompt assembly the same
+way, unconditionally, as a `trial`. If the maintainer prefers the `also`
+attribute itself (a new piece of prompt text) behind a setting, it is one
+`if` in `project_instructions`.
 
 ## Evaluation
 
@@ -69,6 +105,19 @@ covered. Apply the same identity check to nested instructions
 Reproduction: see "Oxgraft today"; the fake server is a 15-line Python
 `http.server` that answers one chat completion and writes the request to a file.
 
+Tests: `a_file_reached_by_two_names_goes_in_once` (symlink, hard link,
+aliased import, separate identical files kept byte for byte),
+`nested_instructions_are_shown_once_per_file`,
+`instruction_update_reads_tags_with_also` (prompt.rs; the first two Unix
+only), and the record's reproduction end to end,
+`a_symlinked_claude_md_is_sent_once` (`first_run_repros.rs`: a git repository
+with `CLAUDE.md -> AGENTS.md`, `oxgraft run -m ollama/test`, the fake server's
+saved request): `MARKER-42` once, under `<file path="AGENTS.md"
+also="CLAUDE.md">`. Before, the system prompt held it twice. Existing prompt
+tests unchanged and passing. No eval run yet; the hypothesis' measurement
+(half the instruction characters on the reproduction) holds by construction.
+
 ## Decision
 
-Pending.
+Open. Question for a maintainer: keep the `also="…"` attribute (tells the
+model that `CLAUDE.md` is covered too) or send the bare tag?

@@ -139,3 +139,26 @@ fn a_first_turn_overflow_sends_no_summary_and_names_the_parts() {
         assert!(hint.contains("defer_mcp_tools") && !hint.contains("so Oxgraft compacts earlier"), "{hint}");
     }
 }
+
+// SPEC-0003 AC182 (GRAFT-0221): a git repository with `AGENTS.md` and
+// `CLAUDE.md -> AGENTS.md` sends the instructions once, under `AGENTS.md`,
+// saying `CLAUDE.md` reaches the same file.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_claude_md_is_sent_once() {
+    let ws = Ws::new("symlink");
+    let git = |args: &[&str]| {
+        let ok = Command::new("git").args(args).current_dir(&ws.0).output().is_ok_and(|o| o.status.success());
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(ws.0.join("AGENTS.md"), "Always run the MARKER-42 check.\n").unwrap();
+    std::os::unix::fs::symlink("AGENTS.md", ws.0.join("CLAUDE.md")).unwrap();
+    let (base, served) = serve(200, r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#);
+    let out = ws.run_ollama_with(&base, "stream = false\n");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let body: serde_json::Value = serde_json::from_str(&served.lock().unwrap()[0]).unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(system.matches("MARKER-42").count(), 1, "{system}");
+    assert!(system.contains("<file path=\"AGENTS.md\" also=\"CLAUDE.md\">"), "{system}");
+}
