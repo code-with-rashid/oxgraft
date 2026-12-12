@@ -396,7 +396,9 @@ fn lsp_diagnostics_from_user_configured_servers_only() {
          env = {{ OXGRAFT_LSP_FIXTURE_PIDFILE = \"{}\", OXGRAFT_LSP_FIXTURE_CHILD = \"1\" }}\n",
         pids.display().to_string().replace('\\', "/")
     );
-    std::fs::write(user_dir.join("config.toml"), format!("[lsp_servers.fixture]\n{server}")).unwrap();
+    // SPEC-0005 AC198: language servers start only in a trusted workspace.
+    std::fs::write(user_dir.join("config.toml"), format!("{}[lsp_servers.fixture]\n{server}", trusted_line(&ws)))
+        .unwrap();
     let call = json!([{"tool_calls": [{"name": "diagnostics", "input": {"path": "src/a.rs"}}]}, {"text": "done"}]);
     let model = ws.script(call.clone());
     let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "check it"]);
@@ -460,7 +462,10 @@ fn lsp_diagnostics_after_edits_when_enabled() {
     let server = format!(
         "[lsp_servers.fixture]\ncommand = \"{exe}\"\nargs = [\"__lsp-fixture\"]\nextensions = [\"rs\"]\ntimeout_secs = 30\n"
     );
-    let config = |extra: &str| std::fs::write(user_dir.join("config.toml"), format!("{extra}\n{server}")).unwrap();
+    // SPEC-0005 AC198: language servers start only in a trusted workspace.
+    let trust = trusted_line(&ws);
+    let config =
+        |extra: &str| std::fs::write(user_dir.join("config.toml"), format!("{trust}{extra}\n{server}")).unwrap();
     let broken = "fn main() {\n    let x: u8 = ERROR: mismatched types\n}\n";
     let turns = json!([
         {"tool_calls": [{"name": "write", "input": {"path": "src/a.rs", "content": broken}}]},
@@ -544,7 +549,7 @@ fn lsp_diagnostics_after_edits_when_enabled() {
     }
 
     // A workspace can't turn it on unless trusted.
-    config("");
+    std::fs::write(user_dir.join("config.toml"), &server).unwrap();
     std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
     std::fs::write(ws.0.join(".oxgraft/config.toml"), "diagnostics_after_edit = true\n").unwrap();
     let out = ws.oxgraft(&["config"]);
@@ -920,6 +925,7 @@ fn approval_modes_change_what_runs_without_asking() {
 #[test]
 fn run_until_a_check_passes() {
     let ws = Ws::new("until");
+    user_config(&ws, &trusted_line(&ws));
     let model = ws.script(json!([
         {"text": "done already?"},
         {"tool_calls": [{"name": "write", "input": {"path": "ok.txt", "content": "ok\n"}}]},
@@ -931,6 +937,97 @@ fn run_until_a_check_passes() {
     assert!(ws.0.join("ok.txt").exists());
 }
 
+// SPEC-0005 AC195-AC198 (maintainer decision 2026-12-12): in an untrusted
+// workspace the user's own `verify_command` and language servers don't run (the
+// run says so, naming `oxgraft trust`), and `--until` is refused before any
+// model request; once the workspace is trusted, all three work as before.
+#[test]
+fn checks_and_language_servers_stay_off_in_untrusted_workspaces() {
+    let ws = Ws::new("untrusted-checks");
+    std::fs::create_dir_all(ws.0.join("src")).unwrap();
+    std::fs::write(ws.0.join("src/a.rs"), "fn main() {\n    let x: u8 = ERROR: mismatched types\n}\n").unwrap();
+    let exe = env!("CARGO_BIN_EXE_oxgraft").replace('\\', "/");
+    let pids = ws.0.with_extension("lsp-pids");
+    let settings = format!(
+        "verify_command = \"echo ran > verified.txt\"\n\
+         [lsp_servers.fixture]\ncommand = \"{exe}\"\nargs = [\"__lsp-fixture\"]\nextensions = [\"rs\"]\n\
+         timeout_secs = 20\nenv = {{ OXGRAFT_LSP_FIXTURE_PIDFILE = \"{}\" }}\n",
+        pids.display().to_string().replace('\\', "/")
+    );
+    let turns = json!([
+        {"tool_calls": [{"name": "write", "input": {"path": "b.txt", "content": "b\n"}}]},
+        {"tool_calls": [{"name": "diagnostics", "input": {"path": "src/a.rs"}}]},
+        {"text": "done"}
+    ]);
+
+    // Untrusted: the run goes on without the check and without `diagnostics`.
+    user_config(&ws, &settings);
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &ws.script(turns.clone()), "x"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr
+            .contains("not running `verify_command = \"echo ran > verified.txt\"` here: this workspace is not trusted"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("not starting language server(s) `fixture` here"), "{stderr}");
+    assert_eq!(stderr.matches("`oxgraft trust`").count(), 2, "{stderr}");
+    assert!(stderr.contains("trusted_workspaces"), "{stderr}");
+    assert!(!ws.0.join("verified.txt").exists(), "verify_command ran in an untrusted workspace");
+    let results = tool_results(&out);
+    assert!(results.len() == 1 && results[0].0, "{results:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("unknown tool `diagnostics`"), "the tool is not offered: {stdout}");
+    assert!(!pids.exists(), "a language server started in an untrusted workspace");
+    // `oxgraft config` shows both off, and why.
+    let shown = String::from_utf8_lossy(&ws.oxgraft(&["config"]).stdout).to_string();
+    assert!(shown.contains("not running `verify_command"), "{shown}");
+    assert!(shown.lines().any(|l| l.starts_with("lsp_servers") && l.ends_with("(none)")), "{shown}");
+    assert!(shown.lines().any(|l| l.starts_with("verify_command") && l.ends_with("(none)")), "{shown}");
+
+    // `--until` is refused up front: exit 2, nothing run, no session events.
+    let out = ws.oxgraft(&[
+        "run",
+        "--json",
+        "--yes",
+        "--until",
+        "echo ran > until.txt",
+        "--model",
+        &ws.script(json!([{"text": "done"}])),
+        "x",
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--until is refused here: this workspace is not trusted"), "{stderr}");
+    assert!(stderr.contains("`echo ran > until.txt`") && stderr.contains("`oxgraft trust`"), "{stderr}");
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(!ws.0.join("until.txt").exists());
+
+    // Trusted: the same settings run (a new file, so the turn changes something).
+    user_config(&ws, &format!("{}{settings}", trusted_line(&ws)));
+    std::fs::remove_file(ws.0.join("b.txt")).unwrap();
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &ws.script(turns), "x"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("oxgraft trust"), "{stderr}");
+    assert!(ws.0.join("verified.txt").exists(), "verify_command did not run once trusted");
+    let results = tool_results(&out);
+    assert!(results[1].0 && results[1].1.contains("1 error"), "{results:?}");
+    let out = ws.oxgraft(&[
+        "run",
+        "--json",
+        "--yes",
+        "--until",
+        "echo ran > until.txt",
+        "--model",
+        &ws.script(json!([{"text": "done"}])),
+        "x",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ws.0.join("until.txt").exists());
+    let _ = std::fs::remove_file(&pids);
+}
+
 // GRAFT-0193, SPEC-0003 AC112-AC113: a check whose pipeline hides a failing
 // stage (`false | cat`) fails where the shell has pipefail; where it hasn't
 // (`sh` is dash on Debian and Ubuntu) the run says so instead of passing silently.
@@ -938,6 +1035,7 @@ fn run_until_a_check_passes() {
 #[test]
 fn a_failing_pipeline_stage_never_passes_a_check_silently() {
     let ws = Ws::new("pipefail-check");
+    user_config(&ws, &trusted_line(&ws));
     let model =
         ws.script(json!([{"text": "done"}, {"text": "done"}, {"text": "done"}, {"text": "done"}, {"text": "done"}]));
     let out = ws.oxgraft(&["run", "--json", "--yes", "--until", "false | cat", "--model", &model, "x"]);
@@ -1931,9 +2029,10 @@ fn sigterm_stops_language_servers() {
     std::fs::write(
         user_dir.join("config.toml"),
         format!(
-            "diagnostics_after_edit = true\ndiagnostics_after_edit_ms = 200\n\
+            "{}diagnostics_after_edit = true\ndiagnostics_after_edit_ms = 200\n\
              [lsp_servers.slow]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"echo $$ > '{}'; exec sleep 300\"]\n\
              extensions = [\"rs\"]\ntimeout_secs = 60\n",
+            trusted_line(&ws),
             pid_file.display()
         ),
     )
@@ -3458,6 +3557,12 @@ fn named_script(ws: &Ws, name: &str, turns: serde_json::Value) -> String {
 }
 
 /// GRAFT-0200: write the user config (the workspace's own is not trusted).
+/// The user-config line that trusts `ws` (SPEC-0005 AC195: checks and
+/// language servers run only in a trusted workspace).
+fn trusted_line(ws: &Ws) -> String {
+    format!("trusted_workspaces = [{:?}]\n", ws.0.display().to_string())
+}
+
 fn user_config(ws: &Ws, text: &str) {
     let dir = ws.0.join("no-user-config").join("oxgraft");
     std::fs::create_dir_all(&dir).unwrap();
@@ -3953,7 +4058,8 @@ fn a_writing_subagent_runs_no_verify_command() {
     }
     let ws = Ws::new("writer-verify");
     committed_repo(&ws, &[("README.md", "hi\n"), ("check.sh", "true\n")]);
-    user_config(&ws, "writing_subagents = true\nverify_command = \"sh ./check.sh\"\n");
+    // Trusted, so the parent's `verify_command` is on (SPEC-0005 AC196).
+    user_config(&ws, &format!("{}writing_subagents = true\nverify_command = \"sh ./check.sh\"\n", trusted_line(&ws)));
     let turns = json!([
         {"tool_calls": [{"name": "task", "input": {"description": "x", "prompt": "x", "isolation": "worktree"}}]},
         {"tool_calls": [{"name": "read", "input": {"path": "check.sh"}}]},

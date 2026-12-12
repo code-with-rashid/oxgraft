@@ -389,6 +389,9 @@ pub struct Config {
     pub sources: Vec<String>,
     /// The workspace is listed in the user config's `trusted_workspaces`.
     pub trusted: bool,
+    /// How to trust this workspace, for messages naming what stays off until
+    /// it is (SPEC-0005 AC195): it always names `oxgraft trust`.
+    pub trust_hint: String,
 }
 
 pub fn user_config_path() -> Option<PathBuf> {
@@ -525,6 +528,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         warnings: Vec::new(),
         sources: Vec::new(),
         trusted: false,
+        trust_hint: String::new(),
     };
 
     // Read by the providers, which fall back to their default on a bad value;
@@ -557,11 +561,13 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
     });
     // GRAFT-0118: trust also needs the executable config to be what the user trusted
     // (a worktree is checked against the repository it came from).
+    let listed = trusted_root.is_some();
     let is_trusted = match trusted_root {
         None => false,
         Some(root) => check_fingerprint(trust::store_path().as_deref(), &root, workspace, &mut cfg.warnings),
     };
     cfg.trusted = is_trusted;
+    cfg.trust_hint = trust_hint(listed);
     let local_profiles = std::fs::read_dir(workspace.join("profiles"))
         .map(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "toml")))
         .unwrap_or(false);
@@ -1120,16 +1126,63 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
     if cfg.verify_command.as_deref().is_some_and(|v| v.trim() == "auto") {
         cfg.verify_command = if is_trusted { detect_verify_command(workspace) } else { None };
         if !is_trusted {
-            cfg.warnings.push(
-                "`verify_command = \"auto\"` is off here: it runs the project's own build scripts, so the workspace must be trusted"
-                    .into(),
-            );
+            cfg.warnings.push(format!(
+                "`verify_command = \"auto\"` is off here: it runs the project's own build scripts, so the workspace \
+                 must be trusted. To run it, {}",
+                cfg.trust_hint
+            ));
         }
+    }
+    if !is_trusted {
+        untrusted_checks_off(&mut cfg);
     }
     if cfg.model.is_none() && env("ANTHROPIC_API_KEY").or_else(|| env("ANTHROPIC_AUTH_TOKEN")).is_some() {
         cfg.model = Some(format!("anthropic/{}", oxgraft_providers::anthropic::DEFAULT_MODEL));
     }
     Ok(cfg)
+}
+
+/// How to trust the workspace (SPEC-0005 AC195): listed in `trusted_workspaces`
+/// but changed since its fingerprint was recorded, `oxgraft trust` alone; not
+/// listed, add it there first (`oxgraft trust` never edits the user config).
+fn trust_hint(listed: bool) -> String {
+    if listed {
+        "review the repository's changes, then run `oxgraft trust`".into()
+    } else {
+        format!(
+            "add this workspace to `trusted_workspaces` in {}, then run `oxgraft trust`",
+            user_config_path().map_or("your user config".into(), |p| p.display().to_string())
+        )
+    }
+}
+
+/// Programs whose job is to work on the workspace's code, which Oxgraft would
+/// start by itself with no approval: checks and language servers. Oxgraft can't
+/// tell whether one runs the repository's own code (build scripts, test files,
+/// compiler plugins), so in an untrusted workspace they are off, wherever they
+/// are configured (fail closed; SPEC-0005 AC195-AC198). The user's hooks and
+/// MCP servers, which start outside the workspace (AC75-AC78), stay on.
+fn untrusted_checks_off(cfg: &mut Config) {
+    if let Some(command) = cfg.verify_command.take() {
+        cfg.warnings.push(format!(
+            "not running `verify_command = \"{command}\"` here: this workspace is not trusted, and the check would run \
+             the repository's own code (its build scripts and tests) with no approval. To run it, {}",
+            cfg.trust_hint
+        ));
+    }
+    if !cfg.lsp_servers.is_empty() {
+        let names: Vec<String> = cfg.lsp_servers.keys().map(|n| format!("`{n}`")).collect();
+        let after_edit = std::mem::take(&mut cfg.diagnostics_after_edit);
+        cfg.lsp_servers.clear();
+        cfg.warnings.push(format!(
+            "not starting language server(s) {} here: this workspace is not trusted, and a language server may run \
+             the repository's own code (build scripts, plugins, compiler settings), so the `diagnostics` tool{} \
+             off. To use it, {}",
+            names.join(", "),
+            if after_edit { " and `diagnostics_after_edit` are" } else { " is" },
+            cfg.trust_hint
+        ));
+    }
 }
 
 /// An untrusted workspace may only tighten what the layers before it (the
@@ -1571,6 +1624,53 @@ mod tests {
         assert!(resolve(&ws, &flags).is_ok());
         std::fs::write(ws.join(".oxgraft/config.toml"), "finish_checklist = 3\n").unwrap();
         assert!(resolve(&ws, &flags).is_err(), "only true, false or a path");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0005 AC195, AC196, AC198 (maintainer decision 2026-12-12): in an
+    // untrusted workspace, the user's own `verify_command` and language servers
+    // are off (they would run the repository's code with no approval), with a
+    // warning that names what, why, and `oxgraft trust`; hooks and MCP servers
+    // (which start outside the workspace, AC75-AC78) are left alone.
+    #[test]
+    fn untrusted_workspaces_turn_off_checks_and_language_servers() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-checks-off-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        let mut cfg = resolve(&ws, &flags).unwrap();
+        cfg.warnings.clear();
+        cfg.verify_command = Some("cargo test -q".into());
+        cfg.diagnostics_after_edit = true;
+        cfg.lsp_servers.clear();
+        cfg.hooks.clear();
+        cfg.lsp_servers
+            .insert("rust".into(), LspServerConfig { command: "rust-analyzer".into(), ..Default::default() });
+        cfg.hooks.push(toml::from_str::<Hook>("event = \"post_tool\"\ncommand = \"cargo fmt\"\n").unwrap());
+        cfg.trust_hint = trust_hint(false);
+        untrusted_checks_off(&mut cfg);
+        assert_eq!(cfg.verify_command, None);
+        assert!(cfg.lsp_servers.is_empty());
+        assert!(!cfg.diagnostics_after_edit);
+        assert_eq!(cfg.hooks.len(), 1, "hooks are not this rule's business");
+        let [verify, lsp] = cfg.warnings.as_slice() else { panic!("{:?}", cfg.warnings) };
+        assert!(verify.contains("not running `verify_command = \"cargo test -q\"`"), "{verify}");
+        assert!(verify.contains("not trusted") && verify.contains("`oxgraft trust`"), "{verify}");
+        assert!(lsp.contains("language server(s) `rust`"), "{lsp}");
+        assert!(lsp.contains("`diagnostics` tool and `diagnostics_after_edit` are off"), "{lsp}");
+        assert!(lsp.contains("`trusted_workspaces`") && lsp.contains("`oxgraft trust`"), "{lsp}");
+        // Nothing to turn off: no warning.
+        cfg.warnings.clear();
+        untrusted_checks_off(&mut cfg);
+        assert!(cfg.warnings.is_empty());
+        // Listed but changed: `oxgraft trust` alone.
+        assert!(trust_hint(true).contains("run `oxgraft trust`") && !trust_hint(true).contains("trusted_workspaces"));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

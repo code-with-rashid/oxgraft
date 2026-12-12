@@ -1130,6 +1130,9 @@ struct Setup {
     fallback: Vec<String>,
     /// `[provider] headers_command` (GRAFT-0214), for models switched to in chat.
     headers: Option<std::sync::Arc<oxgraft_providers::headers::HeadersCommand>>,
+    /// How to trust the workspace when it isn't trusted (SPEC-0005 AC197:
+    /// `--until` is refused there); `None` when it is.
+    untrusted: Option<String>,
     /// Where the user's hooks and MCP servers start in an untrusted workspace
     /// (SPEC-0005 AC76): removed when the run ends. Last, so it outlives `tools`.
     _start_dir: StartPlan,
@@ -1582,6 +1585,7 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         model: model_spec,
         config,
         tools,
+        untrusted: (!cfg.trusted).then(|| cfg.trust_hint.clone()),
         _start_dir: start_plan,
     })
 }
@@ -1778,6 +1782,15 @@ fn run(
     }
     let common = &resumed_common(common, resume.as_deref(), fork.as_deref())?;
     let mut s = setup(common)?;
+    // SPEC-0005 AC197: the finish check runs the repository's own code with no
+    // approval, so it runs only in a trusted workspace. Refused rather than
+    // dropped: a run that reports "done" must have passed the check it was given.
+    if let (Some(check), Some(hint)) = (&until, &s.untrusted) {
+        return Err(usage(format!(
+            "--until is refused here: this workspace is not trusted, and `{check}` would run the repository's own \
+             code (its build scripts and tests) with no approval. To use it, {hint}; or run without --until"
+        )));
+    }
     s.config.finish_check = until;
     s.config.output_schema = output.schema.clone();
     s.config.rubric = output.rubric.clone();
