@@ -301,7 +301,8 @@ impl Tool for Grep {
                     if last_shown.is_some_and(|shown_to| j <= shown_to) {
                         continue;
                     }
-                    let l: String = l.trim_end().chars().take(MAX_MATCH_LINE).collect();
+                    // Secrets hidden before the line is clipped (ADR 0021, SPEC-0003 AC179).
+                    let l: String = crate::util::mask(ctx, l.trim_end()).chars().take(MAX_MATCH_LINE).collect();
                     let is_match = j == i || (j > i && re.is_match(lines[j]));
                     if is_match && j != i {
                         break; // the next match prints itself, with its own context
@@ -606,5 +607,19 @@ mod tests {
         let out = f.run(&Glob, json!({"pattern": "*.txt"}));
         assert!(!out.content.contains("secret"), "{}", out.content);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    // SPEC-0003 AC179 (ADR 0021): a key across the clip of a long grep match
+    // line leaves no fragment.
+    #[test]
+    fn grep_masks_a_secret_before_clipping_a_match_line() {
+        const KEY: &str = "QZk-ant-0123456789abcdefghijklmnopqrstuvwx";
+        let f = Fixture::new("grep-mask-clip");
+        f.file("a.txt", &format!("needle {}{KEY}{}\n", ".".repeat(MAX_MATCH_LINE - 20), ".".repeat(50)));
+        let out = f.run_masked(&Grep::default(), json!({"pattern": "needle"}), KEY, 100_000);
+        assert!(!out.is_error && out.content.contains("needle"), "{}", out.content);
+        for n in 1..=KEY.len() {
+            assert!(!out.content.contains(&KEY[..n]), "{n} characters leaked: {}", out.content);
+        }
     }
 }

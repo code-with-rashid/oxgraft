@@ -311,6 +311,22 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
     format!("{head_part}\n\n... [{} characters truncated] ...\n\n{tail_part}", total - head - tail)
 }
 
+/// `text` with the known secrets of `ctx` hidden (ADR 0021, GRAFT-0145);
+/// unchanged when the context has no masker. Tools call it on the full text
+/// before they cut or save it: a secret cut in two matches nothing later.
+pub fn mask<'t>(ctx: &oxgraft_seams::ToolContext<'_>, text: &'t str) -> std::borrow::Cow<'t, str> {
+    match ctx.mask {
+        Some(m) => std::borrow::Cow::Owned(m.mask(text)),
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
+/// [`truncate`] to `ctx.max_output_chars`, after hiding known secrets in the
+/// whole text, so one that spans the cut leaves no fragment (SPEC-0003 AC178).
+pub fn truncate_masked(ctx: &oxgraft_seams::ToolContext<'_>, text: &str) -> String {
+    truncate(&mask(ctx, text), ctx.max_output_chars)
+}
+
 /// Lines longer than this are clipped in a preview of saved output (GRAFT-0152).
 const PREVIEW_LINE_CHARS: usize = 1_000;
 
@@ -319,6 +335,8 @@ const PREVIEW_LINE_CHARS: usize = 1_000;
 /// long, save it in full under `.oxgraft/outputs/<stamp>-<tool>.txt` and return
 /// a head-and-tail preview (long lines clipped) plus a note naming the file.
 /// When saving is off (`--ephemeral`) or fails, the text is just truncated.
+/// Known secrets are hidden first, in the preview and the saved file alike
+/// (ADR 0021, SPEC-0003 AC178-AC181).
 /// Returns the preview and the note separately, so callers that wrap the
 /// preview as untrusted can keep the note outside the wrapper.
 pub fn spill(ctx: &oxgraft_seams::ToolContext<'_>, tool: &str, text: &str) -> (String, String) {
@@ -336,6 +354,7 @@ pub fn untrusted_output(ctx: &oxgraft_seams::ToolContext<'_>, tool: &str, source
 }
 
 fn spill_as(ctx: &oxgraft_seams::ToolContext<'_>, tool: &str, text: &str, fence: Option<&str>) -> (String, String) {
+    let text = &*mask(ctx, text);
     let total = text.chars().count();
     if total <= ctx.max_output_chars {
         return (text.to_string(), String::new());
@@ -1048,5 +1067,85 @@ mod tests {
         assert!(!out.contains("saved to"), "{out}");
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    /// A 42-character key; its first letters appear in no marker or
+    /// placeholder, so any prefix of it in the output is a leak.
+    const KEY42: &str = "QZk-ant-0123456789abcdefghijklmnopqrstuvwx";
+
+    fn no_prefix_of(key: &str, out: &str) {
+        for n in 1..=key.len() {
+            assert!(!out.contains(&key[..n]), "{n} characters of the key leaked: {out}");
+        }
+    }
+
+    fn masked_ctx<'a>(
+        f: &'a crate::testing::Fixture,
+        mask: &'a crate::testing::Masker,
+        max_output_chars: usize,
+        save_outputs: bool,
+    ) -> oxgraft_seams::ToolContext<'a> {
+        oxgraft_seams::ToolContext { max_output_chars, mask: Some(mask), ..ctx(f, save_outputs) }
+    }
+
+    // SPEC-0003 AC178 (ADR 0021, review-core finding 3): a 42-character key at
+    // offset 40 of a 282-character output cut to 100 characters showed its
+    // first 20 characters; masked through the context before the cut, no
+    // prefix of it is left.
+    #[test]
+    fn a_secret_across_the_head_tail_cut_leaves_no_fragment() {
+        assert_eq!(KEY42.len(), 42);
+        let text = format!("{}{KEY42}{}", ".".repeat(40), ".".repeat(200));
+        assert_eq!(text.chars().count(), 282);
+        // The finding, as it was: the cut splits the key and keeps 20 characters.
+        let plain = truncate(&text, 100);
+        assert!(plain.contains(&KEY42[..20]) && !plain.contains(KEY42), "{plain}");
+        // Masked through the context first.
+        let f = crate::testing::Fixture::new("mask-cut");
+        let mask = crate::testing::Masker(KEY42);
+        let out = truncate_masked(&masked_ctx(&f, &mask, 100, false), &text);
+        no_prefix_of(KEY42, &out);
+        // `cap_output` and `untrusted_output` mask before they cut too.
+        for save in [false, true] {
+            let ctx = masked_ctx(&f, &mask, 100, save);
+            no_prefix_of(KEY42, &cap_output(&ctx, "grep", &text));
+            no_prefix_of(KEY42, &untrusted_output(&ctx, "web_fetch", "https://x.test/", &text));
+        }
+        // Without a masker nothing changes (the cut is the same as before).
+        assert_eq!(truncate_masked(&ctx(&f, false), &text), truncate(&text, 2_000));
+    }
+
+    // SPEC-0003 AC179 (ADR 0021): a key across the clip of a long line in a
+    // saved output's preview leaves no fragment.
+    #[test]
+    fn a_secret_across_a_clipped_preview_line_leaves_no_fragment() {
+        let f = crate::testing::Fixture::new("mask-clip");
+        let mask = crate::testing::Masker(KEY42);
+        let line = format!("{}{KEY42}{}", ".".repeat(PREVIEW_LINE_CHARS - 10), ".".repeat(500));
+        let text = format!("head\n{line}\n{}tail", "y\n".repeat(2_000));
+        let (preview, note) = spill(&masked_ctx(&f, &mask, 2_000, true), "mcp__srv__tool", &text);
+        assert!(preview.contains("[line clipped]"), "{preview}");
+        no_prefix_of(KEY42, &preview);
+        let saved = f.read(saved_path(&note));
+        assert!(saved.contains("<secret-hidden>") && !saved.contains(KEY42), "AC181");
+    }
+
+    // SPEC-0003 AC181 (ADR 0021): the full output saved under
+    // `.oxgraft/outputs/` holds `<secret-hidden>`, never the key, fenced
+    // untrusted output included; with no masker it is saved as it was.
+    #[test]
+    fn saved_outputs_hold_the_placeholder_not_the_secret() {
+        let f = crate::testing::Fixture::new("mask-saved");
+        let mask = crate::testing::Masker(KEY42);
+        let text = format!("{}\nKEY={KEY42}\n{}", "a\n".repeat(1_000), "b\n".repeat(1_000));
+        let masked = masked_ctx(&f, &mask, 2_000, true);
+        let out = cap_output(&masked, "grep", &text);
+        let saved = f.read(saved_path(&out));
+        assert!(saved.contains("KEY=<secret-hidden>\n") && !saved.contains(KEY42), "{saved}");
+        let out = untrusted_output(&masked, "web_fetch", "https://x.test/", &text);
+        let saved = f.read(saved_path(&out));
+        assert!(saved.starts_with("<untrusted") && saved.contains("KEY=<secret-hidden>") && !saved.contains(KEY42));
+        let out = cap_output(&ctx(&f, true), "grep", &text);
+        assert!(f.read(saved_path(&out)).contains(KEY42), "no masker: saved as before");
     }
 }

@@ -278,7 +278,7 @@ impl Bash {
             Err(e) => return ToolOutput::error(format!("could not start shell: {e}")),
         };
         if background && input.get("background").and_then(Value::as_bool).unwrap_or(false) {
-            return match crate::background::start(child, command, placeholders) {
+            return match crate::background::start(child, command, placeholders, ctx.mask) {
                 Ok(id) => {
                     // Hosts refused to it show in its own output (review fix C6).
                     if let Some(session) = proxy {
@@ -309,7 +309,7 @@ impl Bash {
             ("stdout", child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)),
             ("stderr", child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)),
         ] {
-            let capture = Arc::new(Mutex::new(Capture::new(STREAM_BUDGET)));
+            let capture = Arc::new(Mutex::new(Capture::new(STREAM_BUDGET).masked(ctx.mask.map(|m| m.stream()))));
             captures.push(capture.clone());
             if let Some(mut pipe) = pipe {
                 let done = done_tx.clone();
@@ -335,6 +335,7 @@ impl Bash {
                     // open until here (review fix 273).
                     let mut guard = capture.lock().unwrap_or_else(|e| e.into_inner());
                     let c = &mut *guard;
+                    c.finish_mask(&spill);
                     c.ended = true;
                     if let Some(buffer) = &c.forward {
                         buffer.lock().unwrap_or_else(|e| e.into_inner()).close_pipe(&mut c.carry);
@@ -435,12 +436,19 @@ impl Bash {
                 break;
             }
         }
-        let snapshot = |c: &Arc<Mutex<Capture>>| {
-            let c = c.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = |c: &Arc<Mutex<Capture>>, name: &str| {
+            let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
+            // A pipe still open (a child kept it) gives up what its masker
+            // holds back now. One moved to the background keeps masking
+            // what it forwards there.
+            if moved.is_none() {
+                let save = ctx.save_outputs;
+                c.seal(&|| if save { new_output_file(ctx.workspace, &format!("-{name}")) } else { None });
+            }
             (c.text(), c.spilled().map(|rel| (rel.to_string(), c.spill_written, c.spill_dropped)))
         };
-        let (stdout, stdout_file) = snapshot(&captures[0]);
-        let (stderr, stderr_file) = snapshot(&captures[1]);
+        let (stdout, stdout_file) = snapshot(&captures[0], "stdout");
+        let (stderr, stderr_file) = snapshot(&captures[1], "stderr");
         let mut out = String::new();
         match status {
             Some(s) => out.push_str(&format!("exit code: {}\n", exit_description(s))),
@@ -801,6 +809,18 @@ struct Capture {
     spill_written: u64,
     /// Bytes not written to the spill file because it reached `spill_cap`.
     spill_dropped: u64,
+    /// Hides known secrets in the stream before anything is kept, forwarded
+    /// or saved, so one split across reads or cut by the head/tail gap or the
+    /// byte cap leaves no fragment (ADR 0021, SPEC-0003 AC180-AC181). `None`
+    /// keeps bytes as they arrive.
+    mask: Option<Box<dyn oxgraft_seams::SecretStream>>,
+    /// The start of a UTF-8 character cut off at the end of the last read,
+    /// held until its rest arrives, so the masker gets whole text.
+    undecoded: Vec<u8>,
+    /// The result was taken while the pipe was still open and the masker
+    /// gave up what it held back: later output is not kept, so a secret
+    /// can't be split between what was shown and what comes after.
+    sealed: bool,
 }
 
 enum Spill {
@@ -840,10 +860,57 @@ impl Capture {
             spill_cap,
             spill_written: 0,
             spill_dropped: 0,
+            mask: None,
+            undecoded: Vec::new(),
+            sealed: false,
         }
     }
 
+    /// Mask the stream with `mask` (ADR 0021).
+    fn masked(mut self, mask: Option<Box<dyn oxgraft_seams::SecretStream>>) -> Self {
+        self.mask = mask;
+        self
+    }
+
+    /// Take a chunk read from the pipe: decoded and masked first when there
+    /// is a masker (each chunk through the stream masker, SPEC-0003 AC180),
+    /// then kept, forwarded and saved.
     fn push(&mut self, bytes: &[u8], open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
+        if self.sealed {
+            return;
+        }
+        let Some(mask) = self.mask.as_mut() else { return self.keep(bytes, open) };
+        self.undecoded.extend_from_slice(bytes);
+        let whole = crate::util::utf8_complete_prefix(&self.undecoded);
+        let text = String::from_utf8_lossy(&self.undecoded[..whole]).into_owned();
+        self.undecoded.drain(..whole);
+        let out = mask.push(&text);
+        if !out.is_empty() {
+            self.keep(out.as_bytes(), open);
+        }
+    }
+
+    /// The pipe ended: keep what the masker still holds back.
+    fn finish_mask(&mut self, open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
+        let Some(mut mask) = self.mask.take() else { return };
+        let rest = String::from_utf8_lossy(&std::mem::take(&mut self.undecoded)).into_owned();
+        let mut out = mask.push(&rest);
+        out.push_str(&mask.finish());
+        if !out.is_empty() {
+            self.keep(out.as_bytes(), open);
+        }
+    }
+
+    /// The result is being taken while the pipe is still open (a child kept
+    /// it): keep what the masker holds back, and nothing after it.
+    fn seal(&mut self, open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
+        if self.mask.is_some() {
+            self.finish_mask(open);
+            self.sealed = true;
+        }
+    }
+
+    fn keep(&mut self, bytes: &[u8], open: &dyn Fn() -> Option<(std::fs::File, PathBuf, String)>) {
         if let Some(buffer) = self.forward.clone() {
             // The copy being written keeps growing only up to the cap (review fix).
             if matches!(self.spill, Spill::File(..)) {
@@ -1878,5 +1945,97 @@ mod tests {
             assert_eq!(c.text(), "ab\u{FFFD}", "budget {budget}");
             assert_eq!(buffer.lock().unwrap().text(), "");
         }
+    }
+
+    const KEY42: &str = "QZk-ant-0123456789abcdefghijklmnopqrstuvwx";
+
+    fn no_prefix_of_key(out: &str) {
+        for n in 1..=KEY42.len() {
+            assert!(!out.contains(&KEY42[..n]), "{n} characters of the key leaked: {out}");
+        }
+    }
+
+    // SPEC-0003 AC180-AC181 (ADR 0021): a key split across two reads of the
+    // pipe, at every split, and across the head/tail gap and the saved copy,
+    // leaves no fragment: chunks go through the stream masker before they
+    // are kept or saved. The cap counts masked bytes.
+    #[test]
+    fn capture_masks_a_secret_split_across_chunks() {
+        let mask = crate::testing::Masker(KEY42);
+        let no_file = || None;
+        for split in 0..=KEY42.len() {
+            let mut c = Capture::new(1 << 20).masked(Some(oxgraft_seams::SecretMask::stream(&mask)));
+            c.push(format!("key: {}", &KEY42[..split]).as_bytes(), &no_file);
+            c.push(format!("{} é done", &KEY42[split..]).as_bytes(), &no_file);
+            c.finish_mask(&no_file);
+            assert_eq!(c.text(), "key: <secret-hidden> é done", "split at {split}");
+        }
+        // A character split between reads still decodes whole.
+        let mut c = Capture::new(1 << 20).masked(Some(oxgraft_seams::SecretMask::stream(&mask)));
+        c.push(&"é".as_bytes()[..1], &no_file);
+        c.push(&"é".as_bytes()[1..], &no_file);
+        c.finish_mask(&no_file);
+        assert_eq!(c.text(), "é");
+
+        // Over the budget: the key lands across the head/tail gap and in the
+        // saved copy, split in chunks of 7.
+        let dir = std::env::temp_dir().join(format!("oxgraft-capture-mask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || new_output_file(&dir, "-stdout");
+        let stream = format!("{}{KEY42}{}", ".".repeat(30), ".".repeat(300));
+        let mut c = Capture::with_spill_cap(64, 1_000).masked(Some(oxgraft_seams::SecretMask::stream(&mask)));
+        for chunk in stream.as_bytes().chunks(7) {
+            c.push(chunk, &open);
+        }
+        c.finish_mask(&open);
+        no_prefix_of_key(&c.text());
+        let rel = c.spilled().unwrap().to_string();
+        let saved = std::fs::read_to_string(dir.join(rel)).unwrap();
+        assert_eq!(saved, format!("{}<secret-hidden>{}", ".".repeat(30), ".".repeat(300)));
+        assert_eq!(c.spill_written, saved.len() as u64, "the cap counts masked bytes");
+        // Without a masker the bytes are kept as they arrive.
+        let mut c = Capture::new(1 << 20);
+        c.push(&KEY42.as_bytes()[..5], &no_file);
+        assert_eq!(c.text(), &KEY42[..5]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // SPEC-0003 AC180-AC181 (ADR 0021): a command that prints a key in two
+    // writes, around a pause (two reads of its pipe), and enough output to be
+    // cut and saved, shows no fragment of it, and its saved copies hold the
+    // placeholder.
+    #[test]
+    fn bash_masks_a_secret_split_across_reads_and_saved() {
+        if !matches!(shell_kind(), ShellKind::Posix(_)) {
+            return;
+        }
+        let f = Fixture::new("bash-mask");
+        let (a, b) = KEY42.split_at(20);
+        let cmd = format!("printf 'key: {a}'; sleep 0.3; printf '{b} done\\n'");
+        let out = f.run_masked(&Bash, json!({"command": cmd}), KEY42, 2_000);
+        assert!(out.content.contains("key: <secret-hidden> done"), "{}", out.content);
+        no_prefix_of_key(&out.content);
+        // Long enough to be cut at 100 characters and saved in full.
+        let cmd =
+            format!("i=0; while [ $i -lt 40 ]; do echo line$i; i=$((i+1)); done; printf '{a}'; sleep 0.3; echo '{b}'");
+        let out = f.run_masked(&Bash, json!({"command": cmd}), KEY42, 100);
+        assert!(out.content.contains("full output saved to"), "{}", out.content);
+        no_prefix_of_key(&out.content);
+        let rel = out.content.split("saved to ").nth(1).unwrap().split(';').next().unwrap();
+        let saved = f.read(rel);
+        assert!(saved.contains("<secret-hidden>") && !saved.contains(a) && !saved.contains(b), "{saved}");
+    }
+
+    // ADR 0021: a pipe a child keeps open still shows what arrived; output
+    // without a secret isn't held back.
+    #[test]
+    fn masked_output_survives_a_child_holding_the_pipe() {
+        if !matches!(shell_kind(), ShellKind::Posix(_)) {
+            return;
+        }
+        let f = Fixture::new("bash-mask-held");
+        let cmd = format!("printf 'visible {}'; sleep 30 &", &KEY42[..10]);
+        let out = f.run_masked(&Bash, json!({"command": cmd}), KEY42, 2_000);
+        assert!(out.content.contains(&format!("visible {}", &KEY42[..10])), "{}", out.content);
     }
 }

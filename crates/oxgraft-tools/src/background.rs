@@ -164,10 +164,14 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Register a spawned child whose stdout/stderr are piped; returns its id.
 /// `placeholders` (from the OS sandbox) are kept until the process is stopped and forgotten.
+/// With `mask`, each pipe's output goes through a stream masker before it is
+/// kept, so a known secret split across reads, or across two `bash_output`
+/// looks, leaves no fragment (ADR 0021, SPEC-0003 AC180).
 pub fn start(
     mut child: Child,
     command: &str,
     placeholders: Option<crate::sandbox::Placeholders>,
+    mask: Option<&dyn oxgraft_seams::SecretMask>,
 ) -> Result<u32, String> {
     let mut reg = registry().lock().map_err(|_| "background registry poisoned")?;
     prune(&mut reg);
@@ -190,18 +194,37 @@ pub fn start(
     }
     for mut pipe in pipes {
         let out = output.clone();
+        let mut masker = mask.map(|m| m.stream());
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             let mut carry = Vec::new();
+            // Bytes of a character cut off at the end of a read, before masking.
+            let mut undecoded = Vec::new();
             while let Ok(n) = pipe.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
+                let masked;
+                let bytes = match masker.as_mut() {
+                    Some(m) => {
+                        undecoded.extend_from_slice(&buf[..n]);
+                        let whole = crate::util::utf8_complete_prefix(&undecoded);
+                        masked = m.push(&String::from_utf8_lossy(&undecoded[..whole]));
+                        undecoded.drain(..whole);
+                        masked.as_bytes()
+                    }
+                    None => &buf[..n],
+                };
                 if let Ok(mut o) = out.lock() {
-                    o.push_from(&mut carry, &buf[..n]);
+                    o.push_from(&mut carry, bytes);
                 }
             }
             if let Ok(mut o) = out.lock() {
+                if let Some(m) = masker.as_mut() {
+                    let mut rest = m.push(&String::from_utf8_lossy(&undecoded));
+                    rest.push_str(&m.finish());
+                    o.push_from(&mut carry, rest.as_bytes());
+                }
                 o.close_pipe(&mut carry);
             }
         });
@@ -768,6 +791,31 @@ mod tests {
         assert!(stopped.content.contains("exited"), "{}", stopped.content);
         assert!(f.run(&BashOutput, json!({"id": 999_999})).is_error);
         assert!(f.run(&BashOutput, json!({})).content.contains("echo started"));
+    }
+
+    // SPEC-0003 AC180 (ADR 0021): a background command that prints a key in
+    // two writes shows no fragment of it in the look between them, and the
+    // placeholder in the look after; plain output before it shows at once.
+    #[test]
+    fn a_secret_split_across_bash_output_looks_leaves_no_fragment() {
+        if !matches!(crate::shell_kind(), crate::ShellKind::Posix(_)) {
+            return;
+        }
+        const KEY: &str = "QZk-ant-0123456789abcdefghijklmnopqrstuvwx";
+        let f = Fixture::new("background-mask");
+        let (a, b) = KEY.split_at(20);
+        let cmd = format!("echo ready; printf 'key: {a}'; sleep 1; printf '{b} done\\n'; sleep 30");
+        let out = f.run_masked(&crate::Bash, json!({"command": cmd, "background": true}), KEY, 2_000);
+        let id: u64 = out.content.split_whitespace().nth(3).unwrap().trim_end_matches(';').parse().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let first = f.run(&BashOutput, json!({"id": id}));
+        assert!(first.content.contains("ready\nkey: ") && !first.content.contains(&a[..2]), "{}", first.content);
+        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        let second = f.run(&BashOutput, json!({"id": id, "kill": true}));
+        assert!(second.content.contains("<secret-hidden> done"), "{}", second.content);
+        for n in 1..=KEY.len() {
+            assert!(!second.content.contains(&KEY[..n]), "{n} characters leaked: {}", second.content);
+        }
     }
 
     // SPEC-0002 AC119: a character split across two polls arrives whole in the

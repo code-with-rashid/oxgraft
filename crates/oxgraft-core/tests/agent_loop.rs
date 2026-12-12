@@ -1965,6 +1965,39 @@ fn known_secrets_are_masked_in_tool_output() {
     assert!(shown.contains("The key is <secret-hidden>") && !shown.contains(key), "{shown}");
 }
 
+// SPEC-0003 AC178, AC181 (ADR 0021): core hands its secrets to the tools, so
+// a key cut by `read`'s truncation shows no fragment in the tool result, and
+// the full grep output saved under `.oxgraft/outputs/` holds the placeholder.
+#[test]
+fn secrets_are_masked_before_tools_cut_or_save_output() {
+    let ws = Ws::new("secrets-cut");
+    let key = "QZk-ant-0123456789abcdefghijklmnopqrstuvwx";
+    std::fs::write(ws.0.join("keys.txt"), format!("{}{key}{}\n", ".".repeat(40), ".".repeat(200))).unwrap();
+    std::fs::write(ws.0.join("big.txt"), format!("needle {key}\n{}", "needle\n".repeat(50))).unwrap();
+    let (status, events, _) = run_with(
+        &ws,
+        json!({"turns": [
+            {"tool_calls": [{"name": "read", "input": {"path": "keys.txt"}}]},
+            {"tool_calls": [{"name": "grep", "input": {"pattern": "needle"}}]},
+            {"text": "done"}
+        ]}),
+        |c| {
+            c.secrets = oxgraft_core::Secrets::fixed(vec![key.into()]);
+            c.max_output_chars = 100;
+        },
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    let results = tool_results(&events);
+    assert!(results[0].1.contains("characters truncated"), "{results:?}");
+    for (_, out) in &results {
+        assert!(!out.contains(&key[..2]), "a fragment of the key leaked: {out}");
+    }
+    let rel = results[1].1.split("saved to ").nth(1).unwrap().split(';').next().unwrap();
+    let saved = std::fs::read_to_string(ws.0.join(rel)).unwrap();
+    assert!(saved.contains("needle <secret-hidden>") && !saved.contains(key), "{saved}");
+}
+
 struct CacheKeySpy {
     inner: Mock,
     ids: std::sync::Mutex<Vec<Option<String>>>,

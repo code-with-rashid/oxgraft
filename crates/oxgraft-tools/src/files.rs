@@ -254,10 +254,13 @@ impl Tool for Read {
         if looks_binary(&bytes) {
             return ToolOutput::error(format!("`{path}` looks like a binary file ({} bytes); not shown", bytes.len()));
         }
-        let text = String::from_utf8_lossy(&bytes);
-        if text.is_empty() {
+        let lossy = String::from_utf8_lossy(&bytes);
+        if lossy.is_empty() {
             return ToolOutput::ok(format!("(`{path}` is empty)"));
         }
+        // Known secrets are hidden in the whole file before a long line is
+        // clipped or the result cut (ADR 0021, SPEC-0003 AC178-AC179).
+        let text = crate::util::mask(ctx, &lossy);
         let lines: Vec<&str> = text.lines().collect();
         // Saturating: any `u64` is accepted for `offset` and `limit` (SPEC-0002 AC93).
         let start = usize::try_from(offset - 1).unwrap_or(usize::MAX);
@@ -960,7 +963,7 @@ impl Tool for Ls {
         if out.is_empty() {
             out = "(empty directory)".into();
         }
-        ToolOutput::ok(truncate(&out, ctx.max_output_chars))
+        ToolOutput::ok(crate::util::truncate_masked(ctx, &out))
     }
 }
 
@@ -2027,5 +2030,26 @@ mod open_beneath {
             assert!(out.is_error && out.content.contains("cannot write `ro.txt`"), "{}", out.content);
             assert_eq!(f.read("ro.txt"), "a\n");
         }
+    }
+
+    // SPEC-0003 AC179 (ADR 0021): a key across `read`'s line clip
+    // (`[line truncated]`) leaves no fragment, and `ls` masks before it cuts.
+    #[test]
+    fn read_masks_a_secret_before_clipping_its_line() {
+        const KEY: &str = "QZk-ant-0123456789abcdefghijklmnopqrstuvwx";
+        let f = Fixture::new("read-mask-clip");
+        f.file("long.txt", &format!("{}{KEY}{}\nnext\n", ".".repeat(MAX_LINE_CHARS - 10), ".".repeat(50)));
+        let plain = f.run(&Read, json!({"path": "long.txt"}));
+        assert!(plain.content.contains("[line truncated]") && plain.content.contains(&KEY[..10]), "the old leak");
+        let out = f.run_masked(&Read, json!({"path": "long.txt"}), KEY, 100_000);
+        // The clip may cut the placeholder, never the key.
+        assert!(!out.is_error && out.content.contains("<secret-hi … [line truncated]"), "{}", out.content);
+        for n in 1..=KEY.len() {
+            assert!(!out.content.contains(&KEY[..n]), "{n} characters leaked");
+        }
+        assert!(out.content.contains("next"), "{}", out.content);
+        f.file(&format!("d/{KEY}"), "");
+        let out = f.run_masked(&Ls, json!({"path": "d"}), KEY, 10);
+        assert!(!out.content.contains(&KEY[..2]), "{}", out.content);
     }
 }

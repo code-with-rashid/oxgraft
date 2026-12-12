@@ -218,9 +218,9 @@ impl Tool for Skill {
         match crate::util::read_regular(&skill.path, SKILL_FILE_CAP) {
             Ok(text) => {
                 let dir = skill.path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-                ToolOutput::ok(crate::util::truncate(
+                ToolOutput::ok(crate::util::truncate_masked(
+                    ctx,
                     &format!("Skill `{name}` (files relative to {dir}):\n\n{text}"),
-                    ctx.max_output_chars,
                 ))
             }
             Err(e) => ToolOutput::error(format!("cannot read skill `{name}`: {e}")),

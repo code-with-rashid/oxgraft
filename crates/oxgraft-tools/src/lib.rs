@@ -130,6 +130,48 @@ pub(crate) mod testing {
         assert!(status.success(), "could not write {}", path.display());
     }
 
+    /// A masker for one secret (ADR 0021), standing in for core's `Secrets`:
+    /// tools here can't depend on core.
+    pub struct Masker(pub &'static str);
+
+    impl oxgraft_seams::SecretMask for Masker {
+        fn mask(&self, text: &str) -> String {
+            text.replace(self.0, "<secret-hidden>")
+        }
+
+        fn stream(&self) -> Box<dyn oxgraft_seams::SecretStream> {
+            Box::new(MaskerStream { secret: self.0, pending: String::new() })
+        }
+    }
+
+    /// Holds back the end of the text that could still begin the secret.
+    struct MaskerStream {
+        secret: &'static str,
+        pending: String,
+    }
+
+    impl oxgraft_seams::SecretStream for MaskerStream {
+        fn push(&mut self, chunk: &str) -> String {
+            self.pending.push_str(chunk);
+            let mut out = String::new();
+            while let Some(i) = self.pending.find(self.secret) {
+                out.push_str(&self.pending[..i]);
+                out.push_str("<secret-hidden>");
+                self.pending.drain(..i + self.secret.len());
+            }
+            let len = self.pending.len();
+            let cut = (len.saturating_sub(self.secret.len() - 1)..len)
+                .find(|&i| self.pending.is_char_boundary(i) && self.secret.starts_with(&self.pending[i..]))
+                .unwrap_or(len);
+            out.extend(self.pending.drain(..cut));
+            out
+        }
+
+        fn finish(&mut self) -> String {
+            std::mem::take(&mut self.pending).replace(self.secret, "<secret-hidden>")
+        }
+    }
+
     pub struct Fixture {
         pub dir: PathBuf,
         pub snapshots: Mutex<Vec<FileSnapshot>>,
@@ -160,6 +202,30 @@ pub(crate) mod testing {
 
         pub fn run_with(&self, tool: &dyn Tool, input: Value, edit_format: &dyn EditFormat) -> ToolOutput {
             self.run_ctx(tool, input, edit_format, false)
+        }
+
+        /// Run with a masker for `secret` in the context (ADR 0021) and
+        /// output cut at `max_output_chars`.
+        pub fn run_masked(
+            &self,
+            tool: &dyn Tool,
+            input: Value,
+            secret: &'static str,
+            max_output_chars: usize,
+        ) -> ToolOutput {
+            let mask = Masker(secret);
+            let ctx = ToolContext {
+                workspace: &self.dir,
+                edit_format: &SearchReplace,
+                sandbox: &NoSandbox,
+                snapshots: &self.snapshots,
+                max_output_chars,
+                save_outputs: true,
+                read_images: false,
+                mask: Some(&mask),
+                cancel: &self.cancel,
+            };
+            tool.run(&input, &ctx)
         }
 
         /// Run with `read_images` on (GRAFT-0181).
