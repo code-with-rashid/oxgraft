@@ -221,7 +221,7 @@ oxgraft --profile sandboxed run "…"       # shell commands confined to the wor
 oxgraft --mode read-only run "explain the auth flow"   # no edits or commands at all
 oxgraft run --plan "migrate to the new API"     # read-only; ends with a plan. Then: oxgraft run --resume last --mode suggest "go ahead"
 oxgraft --mode auto-edit                  # edits without asking; commands still ask
-oxgraft --mode full-auto run "…"          # edits and commands without asking (risky ones still ask)
+oxgraft --mode full-auto run "…"          # edits and commands without asking (risky ones still ask); warns without an OS sandbox
 oxgraft run --allow-tool 'bash:cargo *' --deny-tool web_fetch "…"   # per-run permissions
 ```
 
@@ -233,6 +233,14 @@ appears when output is piped or with `--json`, `TERM=dumb` hides it, `NO_COLOR` 
 and `thinking_indicator = false` turns it off. With messages piped into
 chat, each line is a message and actions that need approval are declined
 unless you pass `--yes` (see [Headless runs](headless.md)).
+
+The questions risky commands get (the risk rails) are best-effort, not a
+containment guarantee (ADR 0020). When shell commands run with nobody
+approving each one (`--yes`, `--yes-risky`, `full-auto`, an allow rule for
+`bash`, or an `allow_all` profile such as `ci`), use `--profile sandboxed`,
+or a container with a profile that sets `outer_sandbox = true` (as `ci`
+does); otherwise the run warns at start. See
+[Unattended runs need a sandbox](concepts/safety.md#unattended-runs-need-a-sandbox).
 
 Exit codes: `0` done, `1` provider or internal failure, `2` usage/config error,
 `3` stopped by a guard (max turns, token budget, refusal, interrupt).
@@ -363,6 +371,7 @@ writing_subagents = false      # trial: `task` may start subagents that edit and
 scratchpad = false             # trial (user config or trusted workspace): each session gets a private scratch directory outside the workspace (<data dir>/scratchpad/<session>-<hash>) for throwaway scripts and notes, named in the system prompt, writable by sandboxed bash commands, shared with writing subagents, listed after compaction; removed with the session or after 30 days unused
 sandbox_hide_credentials = false  # trial: sandboxed commands can't read ~/.ssh, ~/.aws, ~/.gnupg and other credential stores, or workspace .env / .env.* files (templates such as .env.example stay readable); any config may turn it on, only yours or a trusted workspace off (see "Hiding credentials" in docs/concepts/safety.md)
 stop_leftovers = false         # trial (user config or trusted workspace; Unix): when `chat` ends, stop what the model's foreground commands left running in their process group (`server &`, `nohup … &`); the result names them; `setsid` and daemons escape; `run` keeps them running
+unattended_requires_sandbox = false  # refuse shell commands in runs where nobody approves each one (`--yes`, `full-auto`, `bash` allow rules, `allow_all`) unless the profile's OS sandbox confines them or it sets `outer_sandbox = true`; false only warns (a later release refuses by default); any config may turn it on, only yours or a trusted workspace off
 git_rails_protected_push = false  # trial, with the `git-rails` profile: also ask before any push that names main, master or release/* (force pushes and deletes always ask there); any config may turn it on, only yours or a trusted workspace off
 
 # User config only: workspaces whose own hooks and MCP servers may run.
@@ -977,13 +986,13 @@ strategy and the harness it was learned from.
 | `tolerant` | search_replace_tolerant | none | models that mangle whitespace |
 | `codex-like` | apply_patch | none | Codex-family models |
 | `hashline` | hashline | none | trial: edits name line numbers and the snapshot tag `read` shows (`@1a2b`, then `replace 12-14` / `insert after N` / `delete N-M` with `+` lines), so old text is never retyped; an older tag (`stale_file`) or lines never shown in full (`not_read`, the lines are shown) are refused |
-| `sandboxed` | search_replace | workspace_write | unattended runs on Linux/macOS |
+| `sandboxed` | search_replace | workspace_write | unattended runs on Linux/macOS (the recommended profile for autonomous work) |
 | `fewer-prompts` | search_replace | none | read-only shell commands (`ls`, `cat`, `grep`…) run without asking |
 | `git-rails` | search_replace | none | trial: force pushes, remote branch and tag deletes, `--mirror`/`--all`/`--prune` pushes and hook skips (`--no-verify`, `commit -n`, `core.hooksPath`, `HUSKY=0`) ask every time, even under allow rules or `--yes` |
 | `lean-context` | search_replace | none | older tool output is sent as stubs once a long session nears the context window |
 | `trace-compaction` | search_replace | none | compaction makes no model call: the oldest messages become a trace of files, commands and todos |
 | `summary-fallback` | search_replace | none | when the compaction summary fails, the older messages become such a trace instead |
-| `ci` | search_replace | none (approve all) | inside an outer container |
+| `ci` | search_replace | none (approve all) | inside an outer container (declares it with `outer_sandbox = true`) |
 | `baseline` | whole_file | none | the floor every graft is measured against |
 | `minimal` | search_replace | none | evaluation floor for prompt and tools: a short descriptive system prompt, only `bash` (and `bash_output`), turn meter on; approvals as in `default` |
 
@@ -1002,3 +1011,10 @@ is kept after it; the environment, project instructions and your
 `instructions` still follow; a session pinned with `pin_system_prompt` and
 resumed under other base instructions is pinned again, with a warning), and `turn_meter = true` turns the turn meter on. Unknown tool names
 get a warning at start.
+
+`outer_sandbox = true` (a top-level profile key, like `turn_meter`) declares
+that something outside Oxgraft, a container or a VM, confines the run, so an
+unattended run under a profile without an OS sandbox doesn't warn or, with
+`unattended_requires_sandbox = true`, refuse its shell commands (SPEC-0006
+AC435). The built-in `ci` profile sets it. Set it only where that is true:
+Oxgraft can't check it.

@@ -7,6 +7,20 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
 
 # SPEC-0006: Safety and long sessions
 
+## What is guaranteed and what is a question (ADR 0020)
+
+ADR 0020 (accepted 2026-12-12, option B; option C is the fallback) sets
+the boundary. The containment guarantee for shell commands is the OS
+sandbox (AC1, AC10) plus checkpoints for the workspace's own files. The
+risk rails (AC6, AC13–AC15 and the target, signal and git rails after them)
+are best-effort questions: they ask before commands that often do
+irreversible damage, but they read shell text and are not a complete model
+of the shell, so a command can reach the same effect in a form they don't
+recognise. They are not a containment guarantee, and a criterion below that
+says a form "asks" or is "never auto-allowed" describes the question, not
+a boundary. A run where shell commands run without a person seeing each one
+needs a working OS sandbox or an outer one it declares (AC435).
+
 ## Acceptance criteria
 
 - **AC1** With `sandbox = "workspace_write"`, shell commands can write only in the
@@ -58,7 +72,10 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   to read it again.
 - **AC13** `--yes` approves `ask` actions except risk-rail shell commands,
   which are declined with a message telling the model why; `--yes-risky`
-  (which requires `--yes`) approves those too.
+  (which requires `--yes`) approves those too. The rails are questions, not a
+  boundary (ADR 0020): a run that approves shell commands without a person
+  and has no working OS sandbox and no declared outer sandbox warns now and
+  will refuse them in a later release (AC435).
 - **AC14** Shell commands that fetch from the network (`curl`, `wget`, `nc`,
   `ncat`, `netcat`, and PowerShell's `Invoke-WebRequest`/`iwr`/
   `Invoke-RestMethod`/`irm`), anywhere in the line, behind wrappers or later in
@@ -2999,3 +3016,28 @@ grafts: [GRAFT-0020, GRAFT-0021, GRAFT-0023, GRAFT-0025, GRAFT-0042, GRAFT-0076,
   none, and `git push origin "feature/$NAME"` stays unasked beside them.
   Known gap: a nameref declared inside a function body that the line calls
   is not yet detected there.
+- **AC435** (ADR 0020, accepted 2026-12-12; amends AC13) A run is
+  *unattended* when shell commands can run without a person approving each
+  one: the profile's approval strategy is `allow_all`, the mode is
+  `full-auto`, an allow rule covers `bash` (config, `--allow-tool`, any
+  pattern), or `--yes` / `--yes-risky` approves what would ask. Headless
+  `run` without any of these declines every shell command that asks, so it
+  is not unattended by itself. When an unattended run has no working OS
+  sandbox (its sandbox doesn't confine shell commands, as with `sandbox =
+  "none"`) and its profile doesn't declare an outer one (`outer_sandbox =
+  true`, set in the `ci` profile), it prints one stderr line at start naming
+  the cause and the fix (the `sandboxed` profile, or `outer_sandbox = true`
+  where an outer container confines the run; on Windows, which has no OS
+  sandbox, WSL or a container), and `run --json` also emits it as a
+  `warning` event after the session preamble. This release only warns; with
+  `unattended_requires_sandbox = true` (default false; any config may turn
+  it on, only the user config or a trusted workspace may turn it off) every
+  shell command (`bash` and custom shell tools) is refused instead, with the
+  same cause given to the model, and the line says so. A later release
+  refuses by default. In `chat` the check is made per approval mode:
+  switching with `/mode` into an unattended mode prints the line, and
+  refusal applies only in those modes. Silent: a profile whose sandbox
+  confines shell commands (`sandboxed`, where no OS sandbox works the
+  commands are refused by AC1 anyway), a profile with `outer_sandbox =
+  true`, interactive `suggest`, `auto-edit` and `read-only` without `--yes`
+  or bash allow rules, and any run whose rules deny every shell command.

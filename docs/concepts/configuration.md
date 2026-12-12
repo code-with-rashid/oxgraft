@@ -138,7 +138,8 @@ server starts (one warning each at start), and `--until` is refused with exit
 |---|---|
 | ``ignoring `approval_mode = "full-auto"` in …/.oxgraft/config.toml: workspace not trusted`` | add the repo to `trusted_workspaces` in your user config |
 | `approval_mode = "auto-edit"` is in your config but edits still ask | `OXGRAFT_APPROVAL_MODE` or `--mode` overrides it, or an `ask` rule of yours matches later; check `oxgraft config` |
-| `--allow-tool bash` still asks for `rm -rf build` | risk rails ask every time, whatever the rules |
+| `--allow-tool bash` still asks for `rm -rf build` | risk rails ask every time, whatever the rules (best-effort questions; the OS sandbox is what contains commands) |
+| ``warning: unattended shell commands without an OS sandbox`` at start | `--yes`, `full-auto`, a `bash` allow rule or `allow_all` runs commands nobody reviews; use `--profile sandboxed`, or set `outer_sandbox = true` in a profile when a container confines the run |
 | An allow rule never fires | a deny rule matches too, and deny wins; or a later rule matches the same thing |
 | ``rule `bash cargo *`: example `cargo test` is listed under `match` but the pattern does not match it`` | a rule's `match` / `not_match` self-test failed; fix the pattern |
 | Hooks or MCP servers from the repo don't run | the workspace isn't trusted |

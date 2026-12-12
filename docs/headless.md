@@ -15,6 +15,20 @@ as `--mode auto-edit`. Even with `--yes`, risky shell commands (pipe-to-shell,
 `rm -rf`, `sudo`, raw disk writes …) are declined with a note to the model;
 add `--yes-risky` only in a disposable sandbox.
 
+Those risky-command checks are best-effort questions, not a containment
+guarantee (ADR 0020): they read shell text and miss forms they don't
+recognise. When shell commands run with nobody approving each one (`--yes`,
+`--yes-risky`, `--mode full-auto`, an allow rule for `bash`, or the `ci`
+profile's `allow_all`), only an OS sandbox contains them. Use `--profile
+sandboxed` (bubblewrap on Linux, Seatbelt on macOS), or run in a container or
+VM with a profile that declares it with `outer_sandbox = true`, as the
+built-in `ci` profile does. Otherwise the run prints a warning at start
+(also a `warning` event with `--json`); with `unattended_requires_sandbox =
+true` in your config its shell commands are refused instead, and a later
+release will refuse them by default. Windows has no OS sandbox: run
+unattended work in WSL or a container. See
+[Unattended runs need a sandbox](concepts/safety.md#unattended-runs-need-a-sandbox).
+
 The same holds for `oxgraft chat` (or plain `oxgraft`) with messages piped
 into it: each line is a message, never an answer to a prompt, so `ask`
 actions are declined unless you pass `--yes`, and a notice at the start says
@@ -94,6 +108,10 @@ Fail a CI job unless the tests pass at the end:
 ```sh
 oxgraft run --mode full-auto --until "cargo test" "fix the failing tests"
 ```
+
+`full-auto` runs shell commands unasked, so this belongs in a container (with
+`--profile ci`, which declares it) or under `--profile sandboxed`; otherwise
+it warns at start, as above.
 
 `--until` runs the project's own code with no approval, so it works only in a
 trusted workspace; elsewhere the run is refused with exit 2 before anything

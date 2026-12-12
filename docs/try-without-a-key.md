@@ -106,7 +106,10 @@ cat src/greet.py
 ## 5. The same run, for scripts
 
 `--json` prints one event per line; `--yes` approves `ask` actions (deny
-rules and the built-in `.env` deny still apply).
+rules and the built-in `.env` deny still apply). Since `--yes` lets shell
+commands run with nobody approving each one, a run without an OS sandbox
+also prints a warning naming the fix (`--profile sandboxed`); for this mock
+script it is harmless.
 
 ```sh
 oxgraft run --json --yes --model mock:script.json "make the greeting take a name"
@@ -134,7 +137,9 @@ one `strategy_selected` per seam.) See [Headless runs](headless.md).
 
 - `--mode read-only`: the edit is refused, and the model is told why.
 - Change the bash command to `rm -rf src` and add `--mode full-auto`: edits
-  and commands now run without asking, but this one still asks.
+  and commands now run without asking, but this one still asks. The rails
+  behind that question are best-effort, not a boundary, so `full-auto`
+  without an OS sandbox warns at start.
 - Add `{"error": "transient"}` as a turn to watch retries, or
   `{"error": "auth"}` to see exit code `1`.
 - Point the edit at `.env`: denied before you're even asked.

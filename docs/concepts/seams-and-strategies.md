@@ -82,8 +82,8 @@ may reach the listed hosts over HTTP(S) through Oxgraft's proxy (GRAFT-0174).
 | `lean-context` | search_replace | ordered_rules | none | long sessions: old tool output pruned before compaction |
 | `trace-compaction` | search_replace | ordered_rules | none | long sessions: compaction without a model call (trial) |
 | `summary-fallback` | search_replace | ordered_rules | none | a failed compaction summary falls back to a trace (trial) |
-| `sandboxed` | search_replace | ordered_rules | workspace_write | unattended runs on Linux / macOS |
-| `ci` | search_replace | allow_all | none | inside a disposable container |
+| `sandboxed` | search_replace | ordered_rules | workspace_write | unattended runs on Linux / macOS (recommended for autonomous work) |
+| `ci` | search_replace | allow_all | none | inside a disposable container (declares it: `outer_sandbox = true`) |
 | `minimal` | search_replace | ordered_rules | none | evaluation floor: short prompt, `bash` only, turn meter (GRAFT-0199) |
 | `baseline` | whole_file | ordered_rules | none | the floor every graft is measured against |
 

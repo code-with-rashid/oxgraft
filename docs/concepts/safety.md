@@ -14,7 +14,7 @@ flowchart TB
     subgraph percall["For every tool call"]
         guard["Loop guard · pre_tool hooks · read-before-edit"]
         rules["<b>Rules</b>: deny wins, else last match<br/>(built-ins → mode → your config → flags)"]
-        rails["<b>Risk rails</b>: pipe-to-shell, rm -rf, deletes outside<br/>the workspace, raw disk, sudo, kill, git config,<br/>curl/wget/nc → always ask"]
+        rails["<b>Risk rails</b> (best-effort questions): pipe-to-shell, rm -rf, deletes outside<br/>the workspace, raw disk, sudo, kill, git config,<br/>curl/wget/nc → always ask"]
         protected["<b>Protected paths</b>: .git, CI, agent config → always ask"]
         human["<b>You</b>: y / n / always / edit the command / say what to do instead"]
     end
@@ -91,8 +91,12 @@ Three things to notice:
   (`git config alias.x '!…'`, `> .git/hooks/pre-commit`), and commands whose
   program or script can't be read before they run (`$(echo kill) -9 -1`,
   `base64 -d | sh`, scripts nested too deep to inspect). Under `--yes` these are
-  declined. The rails are a question layer for mistakes, not a complete
-  parser of the shell: for untrusted work, use the OS sandbox below.
+  declined. The rails are best-effort questions for common mistakes, not a
+  containment guarantee: they read shell text, and the same effect can be
+  written in forms they don't recognise (a variable, a file the command
+  wrote, an interpreter's `-e`). What actually contains a command is the OS
+  sandbox below, with checkpoints for the workspace's own files (ADR 0020).
+  For unattended or untrusted work, use the `sandboxed` profile.
 
 ## Approval modes
 
@@ -244,10 +248,42 @@ against a planted repository:
   descriptions, file names) is printed with control characters escaped, so
   a planted file can't send escape sequences to your terminal.
 
+## Unattended runs need a sandbox
+
+When shell commands run without you approving each one, no question is
+left to catch what the rails miss, so the OS sandbox has to hold. A run is
+unattended when the mode is `full-auto`, an allow rule covers `bash`
+(`--allow-tool bash`, `bash:cargo *`, or the same in your config), you pass
+`--yes` or `--yes-risky`, or the profile approves everything (`allow_all`,
+as `ci` does). A headless `run` without any of these declines every shell
+command that would ask, so it isn't unattended by itself.
+
+If an unattended run has no OS sandbox and its profile doesn't declare an
+outer one, Oxgraft prints one line at start:
+
+```text
+oxgraft: warning: unattended shell commands without an OS sandbox: `full-auto` mode runs shell commands without asking, and profile `default` has sandbox `none` …
+```
+
+The line ends with the fix: use `--profile sandboxed`, or, when a container
+or VM already confines the run, a profile that sets `outer_sandbox = true`
+(the built-in `ci` profile does). On Windows, which has no OS sandbox, run
+Oxgraft in WSL with the `sandboxed` profile, or in a container. `run
+--json` also sends the line as a `warning` event.
+
+This release only warns; a later one will refuse these commands. To refuse
+them now, set `unattended_requires_sandbox = true` in your config: every
+shell command in an unattended run is then refused (the model is told why),
+and the rest of the run goes on. In `chat` the check follows the mode, so
+`/mode full-auto` warns, or refuses shell commands in that mode only.
+Interactive `suggest` and `auto-edit` stay as they are: you see each command.
+(SPEC-0006 AC435.)
+
 ## The OS sandbox
 
 Rules decide *whether* a command runs; the sandbox limits *what it can do*
-once it runs. The `sandboxed` profile runs shell commands under bubblewrap
+once it runs. It, and not the risk rails, is the safety boundary for
+commands nobody reviews (ADR 0020). The `sandboxed` profile runs shell commands under bubblewrap
 (Linux) or Seatbelt (macOS) with no network and writes only inside the
 workspace. Inside the workspace, `.git` and per-project agent config
 (`.oxgraft`, `.agents`, `.claude`, `.mcp.json`, `AGENTS.md`, …) stay read-only,
@@ -339,7 +375,8 @@ service to run something (`launchctl submit`, `open`, `osascript`); this is
 unconfirmed (ADR 0020, known sandbox gaps).
 
 On Windows there is no OS sandbox yet; use `read-only` or
-`suggest` there, or run inside a container with the `ci` profile.
+`suggest` there, or run inside WSL with the `sandboxed` profile or inside a
+container with the `ci` profile.
 
 ### Hiding credentials (trial)
 
@@ -540,5 +577,6 @@ checks); see [headless](../headless.md).
 - Secret scrubbing hides variables from a command's environment; on Linux a
   command could still read Oxgraft's own environment through `/proc` unless
   it runs in the `sandboxed` profile.
-- Rules match text. They are a seatbelt for mistakes, not a sandbox against a
-  determined attacker; use the OS sandbox for that.
+- Rules and risk rails match text. They are best-effort questions for
+  mistakes, not a sandbox against a determined attacker or a confused model;
+  the guarantee is the OS sandbox plus checkpoints (ADR 0020).
