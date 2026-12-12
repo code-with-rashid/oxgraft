@@ -353,21 +353,23 @@ fn a_subagent_gets_what_is_left_of_the_budget() {
 
 // SPEC-0006 AC307: a context overflow on the last turn compacts and sends
 // the request again within that turn, instead of paying for the summary and
-// ending "reached max turns".
+// ending "reached max turns". The last turn follows a model reply: with none
+// yet there is nothing to compact (AC438, GRAFT-0224).
 #[test]
 fn an_overflow_on_the_last_turn_is_retried_within_it() {
     let ws = Ws::new("overflow-last");
     let provider = Counting::new(json!([
+        {"tool_calls": [{"name": "ls", "input": {}}]},
         {"error": "context_overflow"},
         {"text": "summary"},
         {"text": "the answer"}
     ]));
     let mut config = AgentConfig::new("mock", ws.0.clone());
-    config.max_turns = 1;
+    config.max_turns = 2;
     let (out, _, _) = run(&ws, &provider, config, &mut |_, _| {});
     assert_eq!(out.status, Status::Done, "calls {}", provider.calls());
     assert_eq!(out.final_text, "the answer");
-    assert_eq!(provider.calls(), 3);
+    assert_eq!(provider.calls(), 4);
 }
 
 // SPEC-0006 AC307: so is a request whose raised output limit the provider

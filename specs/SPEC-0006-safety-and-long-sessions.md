@@ -3041,3 +3041,27 @@ needs a working OS sandbox or an outer one it declares (AC435).
   commands are refused by AC1 anyway), a profile with `outer_sandbox =
   true`, interactive `suggest`, `auto-edit` and `read-only` without `--yes`
   or bash allow rules, and any run whose rules deny every shell command.
+- **AC438** (GRAFT-0224, amends GRAFT-0131) A context overflow while the
+  history holds no model reply yet (only the task, as on a new run's first
+  turn) is not compacted: a compaction keeps the task as written and there
+  is nothing to summarise, so no summary request is sent. The run fails at
+  once (one request in all) with the provider's error and "not compacted,
+  as there is nothing to compact yet: the request is ~N tokens, which
+  compacting can't shrink; largest parts: …", naming each MCP server's
+  tools, the other tools, each instruction file, the rest of the system
+  prompt and the task, largest first, with estimated tokens (at most six,
+  then how many smaller parts). A history with a model reply, or with
+  images (which a compaction names in text), is compacted as before.
+- **AC439** (GRAFT-0224) When an overflow ends a run after compaction was
+  tried (it failed, or the request overflowed again) and the system prompt
+  and tool definitions are at least half of the request, the reason adds
+  "the system prompt and tool definitions alone are ~N tokens, which
+  compacting can't shrink; largest parts: …". The CLI's hint for a reason
+  that says so names a larger window (Ollama: `OLLAMA_CONTEXT_LENGTH`),
+  fewer or deferred MCP tools (`defer_mcp_tools`) and shorter instruction
+  files, and says a lower `context_window` won't help; it no longer
+  advises lowering `context_window`. Other overflows keep that advice.
+- **AC440** (GRAFT-0224) With `context_window` known, a run warns once,
+  before its first request, when the system prompt and tool definitions
+  alone are at least half of the window, naming their largest parts as in
+  AC438.

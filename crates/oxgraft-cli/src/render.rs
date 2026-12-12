@@ -329,6 +329,12 @@ pub fn failure_hint(reason: &str) -> Option<String> {
         "network error calling http://127.0.0.1",
     ]) {
         "nothing answered on the local server; is it running (`ollama serve`, LM Studio's server)?"
+    } else if r.contains(oxgraft_core::context::FIXED_PART_MARKER) {
+        // GRAFT-0224: what doesn't fit is what compaction can't shrink.
+        "the system prompt and tool definitions don't fit the model's window, and compacting can't shrink them: \
+         use a model or server setting with a larger window (Ollama: `OLLAMA_CONTEXT_LENGTH`), turn off or defer \
+         MCP servers (`defer_mcp_tools = true`), or shorten the instruction files named above; a lower \
+         `context_window` won't help"
     } else if has(&["context length", "context window", "maximum context", "prompt is too long", "too many tokens"]) {
         "the conversation is larger than the model's window; set `context_window` lower so Oxgraft compacts earlier"
     } else if has(&["http 429", "rate limit", "overloaded"]) {
@@ -613,6 +619,22 @@ mod tests {
         assert!(failure_hint("openai: HTTP 400: bad request").is_none());
         assert!(hint("openai: HTTP 404: The model `gpt-x` does not exist").contains("model name"));
         assert_eq!(super::http_status("x: http 4031: y http 403: z"), Some(403));
+    }
+
+    // SPEC-0006 AC439 (GRAFT-0224): an overflow that names the part compaction
+    // can't shrink gets advice that can help; other overflows keep theirs.
+    #[test]
+    fn overflows_of_the_fixed_part_get_their_own_hint() {
+        let reason = format!(
+            "ollama: HTTP 400: This model's maximum context length is 8192 tokens; not compacted, as there is \
+             nothing to compact yet: the request is ~9000 tokens, {}; largest parts: MCP server `big` ~7000 tokens",
+            oxgraft_core::context::FIXED_PART_MARKER
+        );
+        let hint = failure_hint(&reason).unwrap();
+        assert!(hint.contains("defer_mcp_tools") && hint.contains("OLLAMA_CONTEXT_LENGTH"), "{hint}");
+        assert!(hint.contains("won't help") && !hint.contains("so Oxgraft compacts earlier"), "{hint}");
+        let plain = failure_hint("anthropic: HTTP 400: prompt is too long: 210000 tokens").unwrap();
+        assert!(plain.contains("set `context_window` lower"), "{plain}");
     }
 
     // SPEC-0004 AC44 (review fix M3, iteration 333): a notice printed while a

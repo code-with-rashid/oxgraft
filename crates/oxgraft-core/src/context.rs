@@ -321,6 +321,129 @@ pub fn cut_results(mut messages: Vec<Message>, max: usize) -> Vec<Message> {
     messages
 }
 
+/// Words in a failure reason that say what was sent can't be made smaller
+/// by compacting (GRAFT-0224); the CLI's hint looks for them. Lower case.
+pub const FIXED_PART_MARKER: &str = "which compacting can't shrink";
+
+/// Share of the known context window (percent) the system prompt and tool
+/// definitions may fill before the run warns, once, which parts are large
+/// (GRAFT-0224, SPEC-0006 AC440).
+pub const FIXED_PART_WARN_SHARE: u64 = 50;
+
+/// Estimated tokens of what every request carries whatever the history: the
+/// system prompt and the tool definitions (as `effective_compact_at` counts them).
+pub fn fixed_tokens(system: &str, tools: &[oxgraft_seams::ToolSpec]) -> usize {
+    estimate_tokens(system) + estimate_tokens(&serde_json::to_string(tools).unwrap_or_default())
+}
+
+/// The parts of the system prompt and tool definitions with their estimated
+/// tokens, largest first (GRAFT-0224): each MCP server's tools together, the
+/// other tools together, each project instruction file (`<file path="…">`
+/// blocks) and the rest of the system prompt. Empty parts are left out.
+pub fn fixed_parts(system: &str, tools: &[oxgraft_seams::ToolSpec]) -> Vec<(String, usize)> {
+    let mut parts: Vec<(String, usize)> = Vec::new();
+    // Tools: one part per MCP server (`mcp__<server>__<tool>`), one for the rest.
+    let mut groups: Vec<(Option<String>, usize, usize)> = Vec::new();
+    for tool in tools {
+        let server = tool.name.strip_prefix("mcp__").and_then(|r| r.split_once("__")).map(|(s, _)| s.to_string());
+        let tokens = estimate_tokens(&serde_json::to_string(tool).unwrap_or_default());
+        match groups.iter_mut().find(|(s, _, _)| *s == server) {
+            Some((_, n, t)) => {
+                *n += 1;
+                *t += tokens;
+            }
+            None => groups.push((server, 1, tokens)),
+        }
+    }
+    for (server, n, tokens) in groups {
+        let tools = if n == 1 { "1 tool".to_string() } else { format!("{n} tools") };
+        let name = match server {
+            Some(server) => format!("MCP server `{server}` ({tools})"),
+            None => format!("built-in and custom tools ({tools})"),
+        };
+        parts.push((name, tokens));
+    }
+    // Instruction files: the `<file path="…">` blocks of the system prompt.
+    let mut rest = String::new();
+    let mut file: Option<(String, String)> = None;
+    for line in system.split_inclusive('\n') {
+        match &mut file {
+            Some((name, text)) => {
+                if line.trim_end() == "</file>" {
+                    parts.push((format!("instruction file {name}"), estimate_tokens(text) + estimate_tokens(line)));
+                    file = None;
+                } else {
+                    text.push_str(line);
+                }
+            }
+            None => match line.strip_prefix("<file path=\"").and_then(|r| r.split_once('"')) {
+                Some((name, _)) => file = Some((name.to_string(), line.to_string())),
+                None => rest.push_str(line),
+            },
+        }
+    }
+    if let Some((name, text)) = file {
+        // A block cut by the instruction cap has no closing tag.
+        parts.push((format!("instruction file {name}"), estimate_tokens(&text)));
+    }
+    parts.push(("the rest of the system prompt".into(), estimate_tokens(&rest)));
+    parts.retain(|(_, tokens)| *tokens > 0);
+    parts.sort_by_key(|part| std::cmp::Reverse(part.1));
+    parts
+}
+
+/// Parts listed at most in [`describe_parts`].
+const MAX_PARTS_SHOWN: usize = 6;
+
+/// `name ~N tokens, …` for the largest `parts`, at most [`MAX_PARTS_SHOWN`].
+pub fn describe_parts(parts: &[(String, usize)]) -> String {
+    let mut shown: Vec<String> =
+        parts.iter().take(MAX_PARTS_SHOWN).map(|(name, tokens)| format!("{name} ~{tokens} tokens")).collect();
+    if parts.len() > MAX_PARTS_SHOWN {
+        shown.push(format!("{} smaller parts", parts.len() - MAX_PARTS_SHOWN));
+    }
+    shown.join(", ")
+}
+
+/// Whether compacting `messages` can't make a request smaller (GRAFT-0224,
+/// SPEC-0006 AC438): no model reply yet, so there is nothing to summarise;
+/// a compaction keeps the task as written. Images count as something to
+/// compact, since a compaction names them in text.
+pub fn nothing_to_compact(messages: &[Message]) -> bool {
+    !messages.iter().any(|m| m.role == Role::Assistant || m.has_images() || m.has_tool_images())
+}
+
+/// Why an overflowing request that has nothing to compact failed, naming its
+/// largest parts (GRAFT-0224, SPEC-0006 AC438): `request` is the one sent,
+/// its messages counted as one part.
+pub fn nothing_to_compact_reason(request: &oxgraft_seams::CompletionRequest) -> String {
+    let mut parts = fixed_parts(&request.system, &request.tools);
+    let messages: usize = request.messages.iter().flat_map(|m| &m.content).map(block_tokens).sum();
+    let label = if request.messages.len() == 1 { "the task".to_string() } else { "the messages so far".to_string() };
+    parts.push((label, messages));
+    parts.sort_by_key(|part| std::cmp::Reverse(part.1));
+    let total = fixed_tokens(&request.system, &request.tools) + messages;
+    format!(
+        "not compacted, as there is nothing to compact yet: the request is ~{total} tokens, {FIXED_PART_MARKER}; \
+         largest parts: {}",
+        describe_parts(&parts)
+    )
+}
+
+/// When the system prompt and tool definitions are at least half of
+/// `request` ([`body_tokens`]), what they are and their largest parts, for
+/// the reason of an overflow compaction did not cure (GRAFT-0224, SPEC-0006
+/// AC439); `None` when the history is the larger part.
+pub fn fixed_part_reason(request: &oxgraft_seams::CompletionRequest) -> Option<String> {
+    let fixed = fixed_tokens(&request.system, &request.tools);
+    (fixed.saturating_mul(2) >= body_tokens(request)).then(|| {
+        format!(
+            "the system prompt and tool definitions alone are ~{fixed} tokens, {FIXED_PART_MARKER}; largest parts: {}",
+            describe_parts(&fixed_parts(&request.system, &request.tools))
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,5 +750,78 @@ mod tests {
         for kept in ["t8a", "t8b", "t9a", "t9b"] {
             assert!(!elided.contains(kept), "{kept} is in the last two batches: {elided:?}");
         }
+    }
+
+    // GRAFT-0224, SPEC-0006 AC438: the parts are each MCP server's tools, the
+    // other tools, each instruction file and the rest of the prompt, largest
+    // first, and a history with no model reply has nothing to compact.
+    #[test]
+    fn fixed_parts_are_named_largest_first() {
+        use oxgraft_seams::ToolSpec;
+        let tool = |name: &str, size: usize| ToolSpec {
+            name: name.into(),
+            description: "d".repeat(size),
+            input_schema: serde_json::json!({}),
+        };
+        let tools = vec![
+            tool("read", 400),
+            tool("mcp__github__create_issue", 4_000),
+            tool("mcp__github__list_issues", 4_000),
+            tool("mcp__db__query", 800),
+        ];
+        let system = format!(
+            "base\n\nProject instructions:\n\n<file path=\"AGENTS.md\" also=\"CLAUDE.md\">\n{}\n</file>\n\n\
+             <file path=\"GEMINI.md\">\nshort\n</file>\n",
+            "a".repeat(2_000)
+        );
+        let parts = fixed_parts(&system, &tools);
+        let names: Vec<&str> = parts.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "MCP server `github` (2 tools)",
+                "instruction file AGENTS.md",
+                "MCP server `db` (1 tool)",
+                "built-in and custom tools (1 tool)",
+                "instruction file GEMINI.md",
+                "the rest of the system prompt",
+            ],
+            "{parts:?}"
+        );
+        assert!(parts.windows(2).all(|w| w[0].1 >= w[1].1), "{parts:?}");
+        let total: usize = parts.iter().map(|(_, t)| t).sum();
+        let fixed = fixed_tokens(&system, &tools);
+        assert!(total.abs_diff(fixed) * 10 < fixed, "the parts add up to about the whole: {total} vs {fixed}");
+        let described = describe_parts(&parts);
+        assert!(described.starts_with("MCP server `github` (2 tools) ~"), "{described}");
+        assert!(!described.contains("smaller parts"), "six parts are all shown: {described}");
+        let seven: Vec<(String, usize)> = (0..7).map(|i| (format!("p{i}"), 7 - i)).collect();
+        assert!(describe_parts(&seven).ends_with("p5 ~2 tokens, 1 smaller parts"), "{}", describe_parts(&seven));
+
+        let task = vec![Message::user("task")];
+        assert!(nothing_to_compact(&task));
+        let image = Block::Image { media_type: "image/png".into(), data: "A".into() };
+        assert!(!nothing_to_compact(&[Message { role: Role::User, content: vec![image] }]));
+        let replied = vec![Message::user("task"), Message::assistant(vec![Block::text("ok")])];
+        assert!(!nothing_to_compact(&replied));
+    }
+
+    // GRAFT-0224, SPEC-0006 AC439: the fixed part is named only when it is
+    // at least half of the request.
+    #[test]
+    fn the_fixed_part_is_named_only_when_it_dominates() {
+        let request = |history: usize| oxgraft_seams::CompletionRequest {
+            model: "m".into(),
+            system: "s".repeat(4_000),
+            messages: vec![Message::user("h".repeat(history))],
+            tools: vec![],
+            max_tokens: 100,
+            session_id: None,
+        };
+        let named = fixed_part_reason(&request(1_000)).unwrap();
+        assert!(named.contains("alone are ~1001 tokens") && named.contains(FIXED_PART_MARKER), "{named}");
+        assert!(fixed_part_reason(&request(40_000)).is_none());
+        let first = nothing_to_compact_reason(&request(40));
+        assert!(first.contains("the task ~10 tokens") && first.contains("the request is ~1011 tokens"), "{first}");
     }
 }

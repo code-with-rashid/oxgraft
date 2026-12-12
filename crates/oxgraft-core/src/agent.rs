@@ -1935,6 +1935,7 @@ impl<'a> Agent<'a> {
         let mut back_to_back = 0u32;
         let mut last_compaction: Option<u32> = None;
         let mut compact_at_warned = false;
+        let mut fixed_part_warned = false;
         let mut images_fitted_warned = false;
         // GRAFT-0191: the last request's context (input + output), the
         // estimate of the next request's size, and the tools it offered.
@@ -2050,6 +2051,30 @@ impl<'a> Agent<'a> {
                 // Keeps this session on one provider prompt cache (GRAFT-0146).
                 session_id: Some(session.id.clone()),
             };
+            // GRAFT-0224 (SPEC-0006 AC440): warn once when the system prompt
+            // and tool definitions alone fill half the known window.
+            if depth == 0
+                && !fixed_part_warned
+                && let Some(window) = self.config.context_window
+            {
+                let fixed = crate::context::fixed_tokens(&request.system, &request.tools) as u64;
+                if fixed.saturating_mul(100) >= window.saturating_mul(crate::context::FIXED_PART_WARN_SHARE) {
+                    fixed_part_warned = true;
+                    emit(&Event::Warning {
+                        message: format!(
+                            "the system prompt and tool definitions alone are ~{fixed} tokens, {}% of the \
+                             {window}-token context window, and compacting can't shrink them; largest parts: {}. \
+                             Fewer or deferred MCP tools (`defer_mcp_tools = true`), shorter instruction files or a \
+                             larger window leave room for the work",
+                            fixed * 100 / window.max(1),
+                            crate::context::describe_parts(&crate::context::fixed_parts(
+                                &request.system,
+                                &request.tools
+                            ))
+                        ),
+                    });
+                }
+            }
             let sent_at = std::time::Instant::now();
             let completion = if self.config.stream {
                 // Both closures need `emit`; route retries through a cell (ADR 0007).
@@ -2134,6 +2159,14 @@ impl<'a> Agent<'a> {
                     ) && !overflow_retried =>
                 {
                     overflow_retried = true;
+                    // GRAFT-0224 (SPEC-0006 AC438): with no model reply yet there
+                    // is nothing to summarise (a compaction keeps the task as
+                    // written), so a summary request would be paid for in vain.
+                    // Fail at once, naming what is large.
+                    if crate::context::nothing_to_compact(&session.messages) {
+                        let reason = format!("{e}; {}", crate::context::nothing_to_compact_reason(&request));
+                        return self.finish(session, depth, emit, Status::Failed(reason), turn, usage, final_text);
+                    }
                     emit(&Event::Warning {
                         message: "the request is too large for the model's context window; compacting and retrying"
                             .into(),
@@ -2165,11 +2198,25 @@ impl<'a> Agent<'a> {
                             final_text,
                         );
                     }
-                    let reason = format!("{e} (and compacting the context failed)");
+                    let mut reason = format!("{e} (and compacting the context failed)");
+                    // GRAFT-0224 (SPEC-0006 AC439): name the part compaction can't shrink.
+                    if let Some(fixed) = crate::context::fixed_part_reason(&request) {
+                        reason = format!("{reason}; {fixed}");
+                    }
                     return self.finish(session, depth, emit, Status::Failed(reason), turn, usage, final_text);
                 }
                 Err(e) => {
-                    return self.finish(session, depth, emit, Status::Failed(e.to_string()), turn, usage, final_text);
+                    let mut reason = e.to_string();
+                    // GRAFT-0224 (SPEC-0006 AC439): an overflow after the one
+                    // compaction, where the fixed part is most of the request.
+                    if crate::context::is_context_overflow(
+                        &e,
+                        crate::context::near_window(&request, self.config.context_window),
+                    ) && let Some(fixed) = crate::context::fixed_part_reason(&request)
+                    {
+                        reason = format!("{reason}; {fixed}");
+                    }
+                    return self.finish(session, depth, emit, Status::Failed(reason), turn, usage, final_text);
                 }
             };
             usage.add(completion.usage);

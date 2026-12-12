@@ -104,3 +104,38 @@ fn a_refused_request_to_ollama_is_not_blamed_on_a_key() {
     assert!(hint.contains("refused this request (HTTP 403)") && hint.contains("`ollama` sends no API key"), "{hint}");
     assert_eq!(served.lock().unwrap().len(), 1, "a refusal is not retried");
 }
+
+// SPEC-0006 AC438, AC439 (GRAFT-0224): an overflow on the first turn sends no
+// summary request and no retry, and the hint no longer advises a lower
+// `context_window`. With streaming off that is one request; with it on, the
+// provider's existing plain re-send of a 400 before the stream starts (for
+// servers that reject streaming) makes it two identical ones.
+#[test]
+fn a_first_turn_overflow_sends_no_summary_and_names_the_parts() {
+    const TOO_LONG: &str = "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens. \
+                            Please reduce the length of the messages.";
+    for (config, requests) in [("stream = false\n", 1), ("", 2)] {
+        let ws = Ws::new("overflow");
+        let (base, served) = serve(400, TOO_LONG);
+        let out = ws.run_ollama_with(&base, config);
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        let bodies = served.lock().unwrap().clone();
+        assert_eq!(bodies.len(), requests, "{config:?}: {stderr}");
+        let first: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        for body in &bodies {
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["messages"], first["messages"], "the same request, never a summary request");
+        }
+        assert!(
+            stderr.contains("nothing to compact yet") && stderr.contains("built-in and custom tools ("),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("compacting and retrying") && !stderr.contains("context compaction failed"),
+            "{stderr}"
+        );
+        let hint = hint(&out);
+        assert!(hint.contains("defer_mcp_tools") && !hint.contains("so Oxgraft compacts earlier"), "{hint}");
+    }
+}
