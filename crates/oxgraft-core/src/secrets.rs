@@ -134,9 +134,10 @@ fn mask_with(text: &str, values: &[String]) -> String {
 }
 
 /// Masks a stream of chunks. A secret split across chunks is still masked:
-/// the unmasked text keeps its last `longest - 1` bytes back until more text
-/// or [`finish`] arrives, because an occurrence starting before that point
-/// would already be complete in the buffer. A run of secrets that reaches
+/// of its last `longest - 1` bytes, the unmasked text keeps back the longest
+/// end that is the start of a secret until more text or [`finish`] arrives,
+/// because an occurrence starting before that point would already be
+/// complete in the buffer. A run of secrets that reaches
 /// into that tail is held back whole, since a later occurrence can still
 /// overlap or touch it, so the output is always the same as masking the whole
 /// text at once (iteration 340). The held text is kept unmasked: masking it
@@ -163,10 +164,16 @@ impl StreamMasker {
         }
         self.pending.push_str(chunk);
         let runs = secret_runs(&self.pending, &self.values);
-        let mut cut = self.pending.len().saturating_sub(self.hold);
-        while !self.pending.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        // Hold back only the longest end that could still begin a secret
+        // (ADR 0021): an occurrence starting earlier is already complete, and
+        // plain text, such as a background command's last line, isn't
+        // delayed until more output arrives.
+        let len = self.pending.len();
+        let mut cut = (len.saturating_sub(self.hold)..len)
+            .find(|&i| {
+                self.pending.is_char_boundary(i) && self.values.iter().any(|v| v.starts_with(&self.pending[i..]))
+            })
+            .unwrap_or(len);
         // A run that crosses or touches the cut may still grow: keep it whole.
         if let Some(&(s, _)) = runs.iter().find(|&&(s, e)| s < cut && e >= cut) {
             cut = s;
@@ -261,6 +268,17 @@ mod tests {
         }
         out.push_str(&m.finish());
         assert_eq!(out, "a long line of plain text, ünïcode too");
+    }
+
+    #[test]
+    fn plain_text_is_not_held_back() {
+        // ADR 0021: only an end that could begin a secret waits for more
+        // text, so a background command's last line shows at once.
+        let mut m = Secrets::fixed(vec![KEY.into()]).stream();
+        assert_eq!(m.push("listening on :3000\n"), "listening on :3000\n");
+        assert_eq!(m.push("key sk-te"), "key ");
+        assert_eq!(m.push("st-0123456789abcdef ok"), "<secret-hidden> ok");
+        assert_eq!(m.finish(), "");
     }
 
     #[test]

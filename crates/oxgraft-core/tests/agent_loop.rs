@@ -5344,7 +5344,8 @@ fn a_restarted_answer_streams_afresh() {
             Err(ProviderError::new("restarting", oxgraft_seams::ErrorKind::Config, "the loop streams"))
         }
         fn stream(&self, _: &CompletionRequest, on_text: &mut dyn FnMut(&str)) -> Result<Completion, ProviderError> {
-            on_text("half an ans");
+            // Ends in the start of the secret, which the masker holds back.
+            on_text("half an answer sk-test-0123");
             self.0.store(true, Ordering::Relaxed);
             on_text("whole answer");
             Ok(Completion {
@@ -5356,7 +5357,9 @@ fn a_restarted_answer_streams_afresh() {
     }
     let flag = Arc::new(AtomicBool::new(false));
     let events = run(&Restarting(flag.clone()), Some(flag));
-    assert_eq!(deltas(&events), "whole answer", "{events:?}");
+    // The held tail is dropped, never joined to the new answer; text that
+    // can't begin a secret was not held, so it streamed (ADR 0021).
+    assert_eq!(deltas(&events), "half an answer whole answer", "{events:?}");
 }
 
 // GRAFT-0199 review fix, SPEC-0003 AC151: a profile's tool allowlist bounds
