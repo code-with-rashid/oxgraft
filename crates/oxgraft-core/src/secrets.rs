@@ -66,6 +66,28 @@ impl Secrets {
     }
 }
 
+/// Tools mask through the context with this before they cut or save output
+/// (ADR 0021, SPEC-0003 AC178-AC181).
+impl oxgraft_seams::SecretMask for Secrets {
+    fn mask(&self, text: &str) -> String {
+        Secrets::mask(self, text)
+    }
+
+    fn stream(&self) -> Box<dyn oxgraft_seams::SecretStream> {
+        Box::new(Secrets::stream(self))
+    }
+}
+
+impl oxgraft_seams::SecretStream for StreamMasker {
+    fn push(&mut self, chunk: &str) -> String {
+        StreamMasker::push(self, chunk)
+    }
+
+    fn finish(&mut self) -> String {
+        StreamMasker::finish(self)
+    }
+}
+
 /// Byte spans of every occurrence of every value in `text`, overlapping ones
 /// included, merged where they overlap or touch, in order (GRAFT-0145,
 /// iteration 340). Replacing values one after another, longest first, lets one

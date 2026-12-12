@@ -876,6 +876,7 @@ mod tests {
             max_output_chars: 2_000,
             save_outputs,
             read_images: false,
+            mask: None,
             cancel: &f.cancel,
         }
     }

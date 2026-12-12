@@ -182,6 +182,7 @@ pub(crate) mod testing {
                 max_output_chars: 2_000,
                 save_outputs: true,
                 read_images,
+                mask: None,
                 cancel: &self.cancel,
             };
             tool.run(&input, &ctx)

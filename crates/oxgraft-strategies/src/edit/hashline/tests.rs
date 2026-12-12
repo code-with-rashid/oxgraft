@@ -201,6 +201,7 @@ impl Ws {
             max_output_chars: self.max_output_chars,
             save_outputs: false,
             read_images: false,
+            mask: None,
             cancel: &self.cancel,
         };
         let t = self.tools.iter().find(|t| t.spec(&Hashline).name == tool).unwrap();

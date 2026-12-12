@@ -896,6 +896,8 @@ struct ToolEnv<'a> {
     save_outputs: bool,
     read_images: bool,
     cancel: &'a AtomicBool,
+    /// Known secrets, hidden by tools before they cut or save output (ADR 0021).
+    mask: &'a dyn oxgraft_seams::SecretMask,
 }
 
 /// A tool's output, the undo snapshots it took, and the modification time of
@@ -927,6 +929,7 @@ fn run_tool(tool: &dyn Tool, name: &str, input: &Value, file: Option<&std::path:
         save_outputs: env.save_outputs,
         read_images: env.read_images,
         cancel: env.cancel,
+        mask: Some(env.mask),
     };
     let output = catch_unwind(AssertUnwindSafe(|| tool.run(input, &ctx))).unwrap_or_else(|_| {
         ToolOutput::error(format!("internal error: the `{name}` tool panicked; the session continues"))
@@ -3917,6 +3920,7 @@ impl<'a> Agent<'a> {
             save_outputs: !session.ephemeral,
             read_images: self.config.read_images,
             cancel: &self.config.cancel,
+            mask: &self.config.secrets,
         }
     }
 

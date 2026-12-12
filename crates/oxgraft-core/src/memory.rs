@@ -678,6 +678,7 @@ mod tests {
             save_outputs: false,
             read_images: false,
             cancel: &cancel,
+            mask: None,
         };
         let out = tool.run(&input, &ctx);
         assert!(

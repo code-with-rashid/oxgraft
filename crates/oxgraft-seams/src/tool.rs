@@ -147,6 +147,28 @@ pub struct FileSnapshot {
     pub original: Option<Vec<u8>>,
 }
 
+/// Hides known secret values in tool output (ADR 0021, GRAFT-0145). Core
+/// implements it with its secret registry; tools mask the full text with it
+/// before they cut it or save it, so a secret that spans a cut never shows as
+/// a fragment (SPEC-0003 AC178-AC181).
+pub trait SecretMask: Send + Sync {
+    /// `text` with every known secret replaced by `<secret-hidden>`.
+    fn mask(&self, text: &str) -> String;
+    /// A masker for text that arrives in chunks: what `push` returns,
+    /// followed by `finish`, equals `mask` of the whole text.
+    fn stream(&self) -> Box<dyn SecretStream>;
+}
+
+/// Masks a stream of chunks (see [`SecretMask::stream`]). It may hold back the
+/// end of a chunk until the next one (or `finish`) shows whether a secret
+/// starts there.
+pub trait SecretStream: Send {
+    /// Feed a chunk; returns the masked text that is safe to show now.
+    fn push(&mut self, chunk: &str) -> String;
+    /// The text held back so far, masked.
+    fn finish(&mut self) -> String;
+}
+
 /// Everything a tool may use while running.
 pub struct ToolContext<'a> {
     pub workspace: &'a Path,
@@ -165,6 +187,9 @@ pub struct ToolContext<'a> {
     pub read_images: bool,
     /// Set when the user interrupts; long-running tools should stop promptly.
     pub cancel: &'a std::sync::atomic::AtomicBool,
+    /// Known secret values to hide before output is cut or saved (ADR 0021).
+    /// Core sets it from `AgentConfig.secrets`; `None` leaves output as is.
+    pub mask: Option<&'a dyn SecretMask>,
 }
 
 impl std::fmt::Debug for ToolContext<'_> {
