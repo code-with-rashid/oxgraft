@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-10: autonomous catch-up on branch `ccr-5b53497d-kxyrin` (draft PR #4), iterations 157–483 and 486–632, 640–642, 645–650, 655–657, 660–665, 670–677, 680–686 and 690–707, 710–716, 720–721, 726–731, 734–738, 740–745, 750–758, 760–763, 768–772, 774–778, 790–806, 810–824 and 830–844 and 850–918 (779–789, 807–809, 825–829, 845–849, 412–413, 424–429, 450–459, 484–485, 633–639, 643–644, 651–654, 658–659, 666–669, 678–679, 687–689, 717–719, 722–725, 732–733, 739, 746–749, 759, 764–767 and 773 unused)._
+_Last updated: 2026-12-12: maintainer decisions on the top five open questions, built on branch `ccr-5b53497d-kxyrin` (draft PR #4) as iterations 919–942 (923, 927, 938–939 unused), by a Claude Code agent session. Earlier: autonomous catch-up, iterations 157–918 (see the iteration log for gaps)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -16,6 +16,27 @@ queue and log: `learning/autopilot.md`. A scheduled task runs a weekly triage
 of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 `profiles/default.toml`. None of it has been tried against a real model yet;
 the maintainer's real-model test is still the next step.
+
+**2026-12-12 (maintainer decisions, iterations 919–942).** The maintainer
+decided the top five open questions: ADR 0020 accepted (option B, C as the
+fallback), ADR 0021 accepted, repo-controlled checks off in untrusted
+workspaces, the PR #4 behaviour changes kept (merge PR #4 after the
+real-model smoke test passes), and the maintainer runs the smoke test
+himself. Built: ADR 0021's `SecretMask` in `ToolContext` (920–922);
+`verify_command`, `run --until` and language servers off in untrusted
+workspaces (924–926); ADR 0020 migration steps 1–2 (docs and SPEC-0006 say
+the rails are questions; unattended runs without a sandbox warn, opt-in
+`unattended_requires_sandbox = true` refuses, `outer_sandbox = true` in the
+`ci` profile; 936–937); a watch round of six harnesses with GRAFT-0221 to
+0226 proposed (928–935); and three first-run fixes as `trial`: GRAFT-0223
+(403 is not "key rejected"), 0224 (name what doesn't fit instead of
+compacting nothing), 0221 (an instruction file reached by two names goes
+into the prompt once) (940–942). New questions from this work are in group
+11 below. Three tests fail on the agent's machine for local reasons, the
+same on the base commit: `hooks_whose_scripts_changed_during_the_session_do_not_run`
+(no bwrap), `hook_env_sets_the_start_and_hides_secrets` (long `env`),
+`a_writer_marks_the_scratchpad_as_the_users_workspace`; CI is the judge.
+The real-model run checklist is `docs/first-real-run.md`.
 
 **Autopilot ended 2026-12-10 07:22 UTC (hourly scheduled task disabled).** The last night's work (iterations
 774–918): fifteen independent regression reviews with their fixes (strict
@@ -50,23 +71,13 @@ delete it here and record the decision in the iteration log.
 
 ### 1. Safety boundary and shell rails
 
-1. **Accept ADR 0020 (the OS sandbox is the safety boundary; shell rails are
-   advisory)?** Today the parse-based rails keep growing and each review round
-   finds narrower escapes (encoded code, interpreters, script-and-run);
-   no further rails rounds are queued. Options: accept (rails stay a question
-   layer), keep growing the parser, or the ADR's fallback C. One cheap
-   follow-up is left: judge output redirection outside the workspace as an
-   overwrite. (Known problems; ADR 0020; GRAFT-0190; 534, 545–552)
-2. **Accept ADR 0021 (tools mask secrets before cutting or saving output)?**
-   Today a secret that straddles a truncation point can reach the model partly
-   unmasked, and full outputs saved under `.oxgraft/outputs/` are unmasked.
-   Options: accept the `SecretMask` seam on `ToolContext`, or live with the gap.
-   (ADR 0021; 553–558)
-3. **Should repo-controlled checks stop running in untrusted workspaces?**
-   Today `verify_command` and `finish_check` run in the workspace by design, and
-   a user-configured language server runs the repo's build scripts once a
-   `diagnostics` call is approved. Options: keep, or turn them off in untrusted
-   workspaces (the fail-closed choice). (577–584, review-planted2)
+Decided 2026-12-12 (see "Answered since asked"): ADR 0020 and ADR 0021
+accepted, repo-controlled checks off in untrusted workspaces. Still open
+from ADR 0020: migration steps 3–5 (indirection rules behind `sandbox =
+"none"`, the bar for new rail rules, the macOS Seatbelt signal rule) and
+when refusal becomes the default. Most questions in groups 2 and 4 should
+now be re-read in that light: under B, an escape through indirection is
+closed by the sandbox, not by more parsing.
 
 ### 2. Strict hook scanning scope (hooks in untrusted or sandboxed workspaces)
 
@@ -381,7 +392,8 @@ delete it here and record the decision in the iteration log.
    saved. Is 141 right (alternative 0)? Move `sessions`, `export`, `diff`,
    `doctor` to the same writer?
 1. **Real-model smoke tests** (Anthropic, OpenAI-compatible, Ollama;
-   streaming on and off) need your keys. Every graft is still `trial`, and no
+   streaming on and off) need your keys. Decided 2026-12-12: the maintainer
+   runs them himself; checklist in `docs/first-real-run.md`. Every graft is still `trial`, and no
    graft is proposed for `adopted` or for `profiles/default.toml`. (Next up;
    autopilot Needs a maintainer)
 2. **Upstream follow-ups.** Measure how much tool output is progress noise
@@ -393,12 +405,52 @@ delete it here and record the decision in the iteration log.
 
 ### 10. Process
 
-1. **Confirm or revert the PR #4 behaviour changes** listed under "Needs the
-   maintainer" and in the CLI (660–664), sandbox (680–686, 692–699) and
-   extensions (700–707) paragraphs below, including the default-on trials
-   0180, 0194–0196, 0206–0207 and GRAFT-0213.
+1. **Merge PR #4** once the real-model smoke test passes (decided
+   2026-12-12: the PR #4 behaviour changes are kept).
+
+### 11. From the 2026-12-12 work
+
+1. **`oxgraft trust` on a new workspace.** It still refuses a workspace that
+   isn't in `trusted_workspaces` (it never edits the user config), so a new
+   repo needs two steps before its checks and language servers run. Should
+   `oxgraft trust` add the workspace itself? (924–926)
+2. **`run --until` in an untrusted workspace is refused (exit 2), not
+   skipped**, so CI jobs that use `--until` in an untrusted checkout must
+   trust it first (recipe in `docs/headless.md`). Keep? (925)
+3. **ADR 0021 additions beyond the ADR text:** background commands mask each
+   pipe (a key split across two `bash_output` calls showed in pieces), and
+   core's stream masker now holds back only an ending that could start a
+   secret (plain text from an abandoned streamed attempt now shows). Confirm
+   or revert. Known gaps: binary bash output is saved with U+FFFD when a mask
+   is set; a secret starting exactly as a result is taken while a child
+   holds the pipe can show its visible part. (920–922)
+4. **ADR 0020 step 2 shape:** headless `run` alone is not unattended (it
+   declines asks); any `bash` allow rule, however narrow, counts; refusal
+   (opt-in) is per shell command, not the whole run; the outer sandbox is a
+   profile key `outer_sandbox = true`, not a sandbox id. Eval runs under
+   `default` with `--yes` now emit one more `warning` event. (936–937)
+5. **GRAFT-0221/0223/0224 are on with no profile**, recorded like
+   0216–0218. GRAFT-0221 adds `also="CLAUDE.md"` to the instruction file tag
+   (the one new piece of prompt text): keep, or put it behind a setting?
+   GRAFT-0224 part 3 (a breakdown in `oxgraft doctor`) is not done. Found,
+   not fixed: with streaming on, the OpenAI-compatible provider re-sends a
+   400 that arrives before the stream starts as a plain request, so a
+   first-turn overflow still costs two requests. (940–942)
+6. **Watch-round proposals not built yet:** GRAFT-0222 (keep the newest
+   turns verbatim after a model summary), 0225 (ask before a file tool edits
+   a script a hook runs), 0226 (name the model in the system prompt).
+   Harnesses that moved but weren't reviewed: deepseek-harness, OpenHands,
+   deepagents, oh-my-pi, vtcode, kimi-code, jcode, mistral-vibe,
+   copilot-cli. (928–935)
 
 **Answered since asked** (dropped from the list):
+- 2026-12-12, maintainer: accept ADR 0020 option B, C as the fallback
+  (was 1.1; steps 1–2 built in 936–937).
+- 2026-12-12, maintainer: accept ADR 0021 (was 1.2; built in 920–922).
+- 2026-12-12, maintainer: repo-controlled checks stop running in untrusted
+  workspaces, fail closed (was 1.3; built in 924–926).
+- 2026-12-12, maintainer: keep the PR #4 behaviour changes, merge after the
+  smoke test (was 10.1).
 - Non-UTF-8 workspace paths in the sandbox: refused up front (734–738).
 - Mixed list/map `tools:` blocks: fail closed, the agent gets no tools
   (800–802; test `mixed` in `crates/oxgraft-cli/src/agents.rs`).
