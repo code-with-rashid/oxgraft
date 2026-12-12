@@ -4613,3 +4613,173 @@ fn failed_run_with_closed_stdout_still_says_output_stopped() {
     assert!(err.contains("answer.txt"), "the failure is named: {err}");
     assert_eq!(err.matches("oxgraft: stdout closed; output stopped").count(), 1, "{err}");
 }
+
+/// The unattended line (SPEC-0006 AC435), as `run` prints it on stderr.
+const UNATTENDED_WARNING: &str = "oxgraft: warning: unattended shell commands without an OS sandbox";
+const UNATTENDED_REFUSAL: &str = "oxgraft: shell commands are refused in this run";
+
+/// A profile like `ci` (`allow_all`, no sandbox) that doesn't declare an
+/// outer sandbox, written into the workspace; returns its path.
+fn allow_all_profile(ws: &Ws) -> String {
+    let p = ws.0.join("approve-all.toml");
+    std::fs::write(
+        &p,
+        "name = \"approve-all\"\n[strategies]\nedit_format = \"search_replace\"\ncontext = \
+         \"pinned_then_in_order\"\napproval = \"allow_all\"\nsandbox = \"none\"\n",
+    )
+    .unwrap();
+    p.display().to_string()
+}
+
+// SPEC-0006 AC435 (ADR 0020): every way of running shell commands that
+// nobody approves warns once at start without a sandbox (stderr, and a
+// `warning` event after the preamble with --json); this release still runs
+// the command.
+#[test]
+fn unattended_runs_without_a_sandbox_warn() {
+    let ws = Ws::new("unattended-warn");
+    let profile = allow_all_profile(&ws);
+    let cases: [(&[&str], &str); 5] = [
+        (&["--yes"], "`--yes` approves"),
+        (&["--yes", "--yes-risky"], "`--yes-risky` approves"),
+        (&["--mode", "full-auto"], "`full-auto` mode"),
+        (&["--allow-tool", "bash:ls*"], "`bash:ls*`"),
+        (&["--profile", &profile], "(`allow_all`)"),
+    ];
+    for (flags, cause) in cases {
+        let model = ws.script(json!([
+            {"tool_calls": [{"name": "bash", "input": {"command": list_cmd()}}]},
+            {"text": "done"}
+        ]));
+        let mut args = vec!["run", "--json", "--model", &model];
+        args.extend_from_slice(flags);
+        args.push("list the files");
+        let out = ws.oxgraft(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{flags:?}: {err}");
+        assert_eq!(err.matches(UNATTENDED_WARNING).count(), 1, "{flags:?}: {err}");
+        let line = err.lines().find(|l| l.starts_with(UNATTENDED_WARNING)).unwrap();
+        assert!(line.contains(cause), "{flags:?}: {line}");
+        let fix = if cfg!(windows) { "WSL" } else { "--profile sandboxed" };
+        assert!(line.contains(fix) && line.contains("outer_sandbox = true"), "{line}");
+        let ev = events(&out);
+        let at = ev
+            .iter()
+            .position(|e| matches!(e, Event::Warning { message } if message.contains(cause)))
+            .unwrap_or_else(|| panic!("{flags:?}: no warning event: {ev:?}"));
+        assert!(ev[..at].iter().all(|e| matches!(e, Event::SessionStarted { .. } | Event::StrategySelected { .. })));
+        let ran = ev.iter().any(|e| matches!(e, Event::ToolResult { output, .. } if output.contains("exit code: 0")));
+        assert!(ran, "{flags:?}: a warning must not stop the command: {ev:?}");
+    }
+}
+
+// SPEC-0006 AC435: silent where shell commands are confined (`sandboxed`;
+// without a working OS sandbox its commands are refused by AC1), where the
+// profile declares an outer sandbox (`ci`), in a headless run that declines
+// every ask, and where every shell command is denied.
+#[test]
+fn unattended_check_is_silent_when_confined_declared_or_attended() {
+    let ws = Ws::new("unattended-silent");
+    let cases: [&[&str]; 5] = [
+        &["--profile", "sandboxed", "--yes"],
+        &["--profile", "sandboxed", "--mode", "full-auto"],
+        &["--profile", "ci", "--yes"],
+        &[],
+        &["--yes", "--deny-tool", "bash"],
+    ];
+    for flags in cases {
+        let model = ws.script(json!([
+            {"tool_calls": [{"name": "bash", "input": {"command": list_cmd()}}]},
+            {"text": "done"}
+        ]));
+        let mut args = vec!["run", "--json", "--model", &model];
+        args.extend_from_slice(flags);
+        args.push("list the files");
+        let out = ws.oxgraft(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{flags:?}: {err}");
+        assert!(!err.contains(UNATTENDED_WARNING) && !err.contains(UNATTENDED_REFUSAL), "{flags:?}: {err}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("unattended shell commands"), "{flags:?}: {stdout}");
+    }
+}
+
+// SPEC-0006 AC435: with `unattended_requires_sandbox = true` (here from an
+// untrusted workspace, which may turn it on) shell commands are refused with
+// the cause; other tools still run.
+#[test]
+fn unattended_requires_sandbox_refuses_shell_commands() {
+    let ws = Ws::new("unattended-refuse");
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "unattended_requires_sandbox = true\n").unwrap();
+    std::fs::write(ws.0.join("app.txt"), "version = 1\n").unwrap();
+    let edit = "<<<<<<< SEARCH\nversion = 1\n=======\nversion = 2\n>>>>>>> REPLACE";
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo hi > made.txt"}}]},
+        {"tool_calls": [{"name": "read", "input": {"path": "app.txt"}}]},
+        {"tool_calls": [{"name": "edit", "input": {"path": "app.txt", "edit": edit}}]},
+        {"text": "done"}
+    ]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--model", &model, "bump it"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(err.matches(UNATTENDED_REFUSAL).count(), 1, "{err}");
+    assert!(!err.contains(UNATTENDED_WARNING), "{err}");
+    assert!(!ws.0.join("made.txt").exists(), "the shell command ran");
+    assert_eq!(ws.read("app.txt"), "version = 2\n", "edits still run");
+    let ev = events(&out);
+    let refused = ev.iter().any(|e| {
+        matches!(e, Event::ToolResult { ok: false, output, .. }
+            if output.contains("unattended_requires_sandbox") && output.contains("`--yes` approves"))
+    });
+    assert!(refused, "{ev:?}");
+    // The `sandboxed` profile is still silent and refuses nothing more.
+    let model = ws.script(json!([{"text": "done"}]));
+    let out = ws.oxgraft(&["run", "--json", "--yes", "--profile", "sandboxed", "--model", &model, "x"]);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(UNATTENDED_REFUSAL));
+}
+
+// SPEC-0006 AC435: an interactive chat in `suggest` mode, where a person
+// answers each shell command, stays silent; `/mode full-auto` prints the
+// line; and with the opt-in only the unattended mode refuses commands.
+#[test]
+fn chat_checks_unattended_per_mode() {
+    let ws = Ws::new("unattended-chat");
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo one > one.txt"}}]},
+        {"text": "first done"},
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo two > two.txt"}}]},
+        {"text": "second done"}
+    ]));
+    let out = chat_with(
+        &ws,
+        &["--approvals-from-stdin", "--model", &model],
+        "write one\ny\n/mode full-auto\nwrite two\n/exit\n",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    let (before, after) = err.split_once("mode: full-auto").unwrap_or_else(|| panic!("{err}"));
+    assert!(!before.contains(UNATTENDED_WARNING), "suggest mode warned: {err}");
+    assert_eq!(after.matches(UNATTENDED_WARNING).count(), 1, "{err}");
+    assert!(ws.0.join("one.txt").exists() && ws.0.join("two.txt").exists(), "{err}");
+
+    // With the opt-in, full-auto refuses; suggest still asks the person.
+    std::fs::create_dir_all(ws.0.join(".oxgraft")).unwrap();
+    std::fs::write(ws.0.join(".oxgraft/config.toml"), "unattended_requires_sandbox = true\n").unwrap();
+    std::fs::remove_file(ws.0.join("one.txt")).unwrap();
+    std::fs::remove_file(ws.0.join("two.txt")).unwrap();
+    let model = ws.script(json!([
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo one > one.txt"}}]},
+        {"text": "first done"},
+        {"tool_calls": [{"name": "bash", "input": {"command": "echo two > two.txt"}}]},
+        {"text": "second done"}
+    ]));
+    let out = chat_with(
+        &ws,
+        &["--approvals-from-stdin", "--model", &model],
+        "write one\ny\n/mode full-auto\nwrite two\n/exit\n",
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.matches(UNATTENDED_REFUSAL).count(), 1, "{err}");
+    assert!(ws.0.join("one.txt").exists(), "suggest mode: the person approved it: {err}");
+    assert!(!ws.0.join("two.txt").exists(), "full-auto ran a shell command unconfined: {err}");
+}

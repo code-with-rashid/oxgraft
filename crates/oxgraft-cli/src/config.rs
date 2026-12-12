@@ -130,6 +130,12 @@ pub struct FileConfig {
     /// even without force (default false). Any config may turn it on; only
     /// the user config or a trusted workspace may turn it off.
     pub git_rails_protected_push: Option<bool>,
+    /// Refuse shell commands in a run where nobody approves each one
+    /// (`--yes`, `full-auto`, `bash` allow rules, `allow_all`) unless an OS
+    /// sandbox confines them or the profile declares an outer one (ADR 0020,
+    /// SPEC-0006 AC435; default false: only warn). Any config may turn it on;
+    /// only the user config or a trusted workspace may turn it off.
+    pub unattended_requires_sandbox: Option<bool>,
     /// Before the model finishes a turn that changed files, send it a short
     /// self-review checklist once (GRAFT-0179, trial; default false): `true`
     /// for the built-in list, or the path of a checklist file (at most 4 KiB).
@@ -366,6 +372,8 @@ pub struct Config {
     pub stop_leftovers: bool,
     /// GRAFT-0215: `git_history_rails` also asks before pushes to protected branches.
     pub git_rails_protected_push: bool,
+    /// SPEC-0006 AC435: unattended shell commands without a sandbox are refused, not only warned about.
+    pub unattended_requires_sandbox: bool,
     /// GRAFT-0179: the pre-finish checklist, loaded (`None`: off).
     pub finish_checklist: Option<oxgraft_core::finish_checklist::Checklist>,
     /// Where a checklist file came from, for `oxgraft config`.
@@ -513,6 +521,7 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         sandbox_hide_credentials: false,
         stop_leftovers: false,
         git_rails_protected_push: false,
+        unattended_requires_sandbox: false,
         finish_checklist: None,
         finish_checklist_file: None,
         wrap_up_on_limit: false,
@@ -776,6 +785,16 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
             c.git_rails_protected_push = None;
             cfg.warnings.push(format!(
                 "ignoring `git_rails_protected_push = false` in {}: workspace not trusted (set it in the user config)",
+                ws_path.display()
+            ));
+        }
+        // SPEC-0006 AC435: refusing unattended shell commands without a
+        // sandbox only adds a refusal, so any workspace may turn it on;
+        // turning it off is the user's choice.
+        if !is_trusted && c.unattended_requires_sandbox == Some(false) {
+            c.unattended_requires_sandbox = None;
+            cfg.warnings.push(format!(
+                "ignoring `unattended_requires_sandbox = false` in {}: workspace not trusted (set it in the user config)",
                 ws_path.display()
             ));
         }
@@ -1048,6 +1067,10 @@ pub fn resolve(workspace: &Path, flags: &Flags<'_>) -> Result<Config, String> {
         }
         if let Some(v) = layer.git_rails_protected_push {
             cfg.git_rails_protected_push = v;
+            used = true;
+        }
+        if let Some(v) = layer.unattended_requires_sandbox {
+            cfg.unattended_requires_sandbox = v;
             used = true;
         }
         if let Some(v) = layer.sandbox_expansion {
@@ -1589,6 +1612,31 @@ mod tests {
         std::fs::write(ws.join(".oxgraft/config.toml"), "git_rails_protected_push = false\n").unwrap();
         let cfg = resolve(&ws, &flags).unwrap();
         assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `git_rails_protected_push = false`")));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    // SPEC-0006 AC435 (ADR 0020): `unattended_requires_sandbox` is off by
+    // default (warn only); an untrusted workspace may turn it on (it only
+    // refuses more) but not off.
+    #[test]
+    fn untrusted_workspaces_may_only_turn_on_unattended_refusal() {
+        let ws = std::env::temp_dir().join(format!("oxgraft-cfg-unattended-{}", std::process::id()));
+        std::fs::create_dir_all(ws.join(".oxgraft")).unwrap();
+        let flags = Flags {
+            instructions: None,
+            model: None,
+            profile: None,
+            effort: None,
+            max_turns: None,
+            approval_mode: None,
+        };
+        assert!(!resolve(&ws, &flags).unwrap().unattended_requires_sandbox);
+        std::fs::write(ws.join(".oxgraft/config.toml"), "unattended_requires_sandbox = true\n").unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(!cfg.trusted && cfg.unattended_requires_sandbox);
+        std::fs::write(ws.join(".oxgraft/config.toml"), "unattended_requires_sandbox = false\n").unwrap();
+        let cfg = resolve(&ws, &flags).unwrap();
+        assert!(cfg.warnings.iter().any(|w| w.contains("ignoring `unattended_requires_sandbox = false`")));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

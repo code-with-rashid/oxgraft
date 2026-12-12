@@ -11,6 +11,7 @@ mod secrets;
 mod stdout;
 mod suggest;
 mod trust;
+mod unattended;
 
 use std::io::{BufRead, IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
@@ -1100,6 +1101,11 @@ struct Setup {
     sandbox_network: Vec<String>,
     /// GRAFT-0215: `git_history_rails` also asks before protected pushes.
     git_rails_protected_push: bool,
+    /// SPEC-0006 AC435: refuse unattended shell commands without a sandbox.
+    unattended_requires_sandbox: bool,
+    /// SPEC-0006 AC435: what the unattended check found for the starting
+    /// mode (already printed and applied to `toolkit`).
+    unattended: Option<unattended::Finding>,
     /// GRAFT-0211: `chat` stops foreground commands' leftovers at session end.
     stop_leftovers: bool,
     /// GRAFT-0175: what diagnostics after edits asks; chat points it at the
@@ -1277,11 +1283,20 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
     let mut rules = mode_rules(&cfg.approval_mode).map_err(usage)?;
     rules.extend(cfg.rules.clone());
     rules.extend(flag_rules(&common.allow_tool, &common.deny_tool));
-    let toolkit = Toolkit::assemble(
+    let mut toolkit = Toolkit::assemble(
         profile,
         available_with(rules.clone(), &cfg.sandbox_network, Some(&ws), cfg.git_rails_protected_push),
     )
     .map_err(usage)?;
+    // SPEC-0006 AC435 (ADR 0020): shell commands nobody approves need an OS
+    // sandbox or a declared outer one; warn, or refuse them with the opt-in.
+    let approvals =
+        unattended::Approvals { mode: &cfg.approval_mode, rules: &rules, yes: common.yes, yes_risky: common.yes_risky };
+    let unattended = unattended::check(&toolkit, &approvals, cfg.unattended_requires_sandbox);
+    if let Some(finding) = &unattended {
+        unattended::print(finding);
+        unattended::apply(&mut toolkit, finding);
+    }
     let mut config = AgentConfig::new(&model_ref.model, ws.clone());
     config.max_turns = cfg.max_turns;
     config.max_tokens = cfg.max_tokens;
@@ -1578,6 +1593,8 @@ fn setup(common: &Common) -> Result<Setup, (u8, String)> {
         },
         sandbox_network: cfg.sandbox_network.clone(),
         git_rails_protected_push: cfg.git_rails_protected_push,
+        unattended_requires_sandbox: cfg.unattended_requires_sandbox,
+        unattended,
         stop_leftovers: cfg.stop_leftovers,
         diagnostics_gate,
         mode: cfg.approval_mode.clone(),
@@ -1835,8 +1852,17 @@ fn run(
     });
     let started = std::time::Instant::now();
     let before = session.checkpoints.len();
+    // SPEC-0006 AC435: with `--json` the unattended line is also a
+    // `warning` event, sent after the session preamble.
+    let mut unattended_event =
+        s.unattended.as_ref().filter(|_| json).map(|f| Event::Warning { message: f.line.clone() });
     let mut out = |e: &Event| {
         if json {
+            if !matches!(e, Event::SessionStarted { .. } | Event::StrategySelected { .. })
+                && let Some(warning) = unattended_event.take()
+            {
+                stdout::line(&warning.to_jsonl());
+            }
             // One whole line per event, whatever the pipe does (GRAFT-0216).
             stdout::line(&e.to_jsonl());
         } else if output.quiet {
@@ -2151,6 +2177,7 @@ fn describe_config(ws: &Path, cfg: &config::Config) -> Vec<String> {
         format!("{:<20} {}", "sandbox_hide_credentials", cfg.sandbox_hide_credentials),
         format!("{:<20} {}", "stop_leftovers", cfg.stop_leftovers),
         format!("{:<20} {}", "git_rails_protected_push", cfg.git_rails_protected_push),
+        format!("{:<20} {}", "unattended_requires_sandbox", cfg.unattended_requires_sandbox),
         format!(
             "{:<20} {}",
             "finish_checklist",
@@ -2706,8 +2733,11 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
     // rebuilt with extra deny rules when `/resume` picks up a session's
     // (GRAFT-0139). They live until exit, like switched-to providers.
     // With diagnostics after edits, a second set for its gate (SPEC-0002 AC80).
-    let build_toolkits = |deny: &[String], gate: bool| -> Result<&'static [Toolkit], (u8, String)> {
-        let toolkits = MODES
+    // SPEC-0006 AC435: each mode's toolkit has its own unattended check;
+    // `/mode` prints a mode's finding when it switches to it.
+    type Built = (&'static [Toolkit], Vec<Option<unattended::Finding>>);
+    let build_toolkits = |deny: &[String], gate: bool| -> Result<Built, (u8, String)> {
+        let built = MODES
             .iter()
             .map(|m| {
                 let mut rules = mode_rules(m).map_err(usage)?;
@@ -2715,18 +2745,28 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                 rules.extend(flag_rules(&[], deny));
                 let rules = if gate { gate_rules(rules) } else { rules };
                 let profile = Profile::from_toml(&s.profile_text).map_err(usage)?;
-                Toolkit::assemble(
+                let mut toolkit = Toolkit::assemble(
                     profile,
-                    available_with(rules, &s.sandbox_network, Some(&s.ws), s.git_rails_protected_push),
+                    available_with(rules.clone(), &s.sandbox_network, Some(&s.ws), s.git_rails_protected_push),
                 )
-                .map_err(usage)
+                .map_err(usage)?;
+                // The diagnostics gate's toolkits judge edits, never commands.
+                let approvals =
+                    unattended::Approvals { mode: m, rules: &rules, yes: common.yes, yes_risky: common.yes_risky };
+                let finding =
+                    if gate { None } else { unattended::check(&toolkit, &approvals, s.unattended_requires_sandbox) };
+                if let Some(f) = &finding {
+                    unattended::apply(&mut toolkit, f);
+                }
+                Ok((toolkit, finding))
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Box::leak(toolkits.into_boxed_slice()))
+            .collect::<Result<Vec<_>, (u8, String)>>()?;
+        let (toolkits, findings): (Vec<_>, Vec<_>) = built.into_iter().unzip();
+        Ok((Box::leak(toolkits.into_boxed_slice()), findings))
     };
-    let mut mode_toolkits = build_toolkits(&[], false)?;
+    let (mut mode_toolkits, mut mode_findings) = build_toolkits(&[], false)?;
     let gate = s.diagnostics_gate.clone();
-    let mut gate_toolkits = if gate.is_some() { build_toolkits(&[], true)? } else { &[] };
+    let mut gate_toolkits = if gate.is_some() { build_toolkits(&[], true)?.0 } else { &[] };
     // Point the gate at mode `i` whenever the agent's toolkit changes.
     let sync_gate = |toolkits: &'static [Toolkit], i: usize| {
         if let (Some(g), Some(t)) = (&gate, toolkits.get(i)) {
@@ -2854,7 +2894,7 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                             let extra: Vec<String> =
                                 merged.deny_tools.iter().filter(|d| !common.deny_tool.contains(d)).cloned().collect();
                             let built = build_toolkits(&extra, false).and_then(|t| {
-                                Ok((t, if gate.is_some() { build_toolkits(&extra, true)? } else { &[] }))
+                                Ok((t, if gate.is_some() { build_toolkits(&extra, true)?.0 } else { &[] }))
                             });
                             match built {
                                 Ok(t) => Some(t),
@@ -2873,8 +2913,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                                 continue;
                             }
                         }
-                        if let Some((t, g)) = toolkits {
+                        if let Some(((t, f), g)) = toolkits {
                             mode_toolkits = t;
+                            mode_findings = f;
                             gate_toolkits = g;
                         }
                         session = other;
@@ -3029,6 +3070,9 @@ fn chat(common: &Common, resume: Option<String>, fork: Option<String>, approvals
                         let _ = session.save();
                     }
                     eprintln!("mode: {mode} (risky commands and protected paths still ask)");
+                    if let Some(finding) = &mode_findings[i] {
+                        unattended::print(finding);
+                    }
                 } else {
                     eprintln!("unknown mode `{wanted}`; choose one of: {}", MODES.join(", "));
                 }

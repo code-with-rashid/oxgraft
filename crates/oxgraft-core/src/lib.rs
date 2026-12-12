@@ -94,6 +94,12 @@ pub struct Profile {
     /// Turn the turn meter on (GRAFT-0197); the config can also turn it on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_meter: bool,
+    /// Something outside Oxgraft (a container, a VM) confines this run
+    /// (ADR 0020, SPEC-0006 AC435): an unattended run without an OS sandbox
+    /// then neither warns nor refuses shell commands. Not checked: the
+    /// profile's word for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outer_sandbox: bool,
     pub strategies: Selection,
 }
 
@@ -298,8 +304,13 @@ sandbox = "s1"
     fn session_fields_parse_and_are_validated() {
         let plain = Profile::from_toml(PROFILE).unwrap();
         assert_eq!((plain.tools.as_ref(), plain.system_prompt.as_ref(), plain.turn_meter), (None, None, false));
+        assert!(!plain.outer_sandbox);
         let json = serde_json::to_string(&plain).unwrap();
         assert!(!json.contains("tools") && !json.contains("system_prompt") && !json.contains("turn_meter"), "{json}");
+        assert!(!json.contains("outer_sandbox"), "{json}");
+        // SPEC-0006 AC435: the outer-sandbox declaration is a profile key.
+        let outer = Profile::from_toml(&PROFILE.replace("[strategies]", "outer_sandbox = true\n[strategies]")).unwrap();
+        assert!(outer.outer_sandbox);
 
         let text = PROFILE.replace(
             "[strategies]",
