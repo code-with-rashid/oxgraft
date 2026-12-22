@@ -36,6 +36,11 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 
 ### Improve the harness
 - [ ] Implement the highest-value proposed grafts as trial strategies (implement-graft skill) (GRAFT-0214 done as trial setting 870–872)
+- [ ] (2026-12-22 watch, not yet checked) `find -prune -delete` also deletes the pruned folder (claude-code 2.1.35x refuses it): does the rails/rules path ask?
+- [ ] (2026-12-22 watch) NUL bytes in command output: do they break later provider requests?
+- [ ] (2026-12-22 watch) Windows `shell_kind()` searches relative PATH entries for `sh.exe` (bash.rs); MCP and headers code skip them (mistral-vibe 3.2.5 fixed the same)
+- [ ] (2026-12-22 watch) Can a trusted repo's `.mcp.json` name a user-level MCP secret? (copilot-cli 1.0.125 fixed repo plugins reading user MCP secrets)
+- [ ] (2026-12-22 watch) 429 retried at two layers inside the fallback chain (GRAFT-0200)? qwen-code 0.30.9 fixed the same multiplication
 - [x] Known problem: the `context` seam is selected but never consulted by the loop (ADR 0008, GRAFT-0111)
 - [x] Backlog: parallel read-only tool calls (trial: GRAFT-0173, `parallel_reads`)
 - [x] Backlog: sandbox network egress via an allowlisting proxy (trial: GRAFT-0174, ADR 0013)
@@ -661,3 +666,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 06:02: merged 914–917 (quoted list expansions in refspecs ask, protected_push asks on runtime destinations, MCP reconnect text fenced, fail-closed header masking); full check (check-150) passes. Handoff written in STATUS.md; autopilot stops at the first tick after 07:00.
 - 2026-12-10 06:17: quick review of 914–917: one serious gap (a `declare -n` nameref splits a quoted refspec into a force push) fixed in 918 with Basic first-colon split and MCP defuse dedupe; remaining minor items recorded in STATUS.md; full check (check-152) passes.
 - 2026-12-10 07:22: autopilot stopped (07:00 deadline reached); hourly scheduled task disabled. Last push 521264f, CI green on Linux, macOS and Windows. Next steps for a maintainer: STATUS.md "Decisions waiting for a maintainer" and the known open issues in its handoff paragraph.
+- 2026-12-22 04:46: weekly harness watch (12-15 and 12-22 runs together): 23 harnesses reviewed, freebuff added, oh-my-hermes ignored, GRAFT-0227–0241 recorded; fixes 943–947 (inert_reads option parsing, no redirects on model requests, zsh precommand words, bounded stdio MCP messages, no secret placeholder written back). Five follow-ups queued above.

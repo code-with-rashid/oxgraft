@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-12: maintainer decisions on the top five open questions, built on branch `ccr-5b53497d-kxyrin` (draft PR #4) as iterations 919–942 (923, 927, 938–939 unused), by a Claude Code agent session. Earlier: autonomous catch-up, iterations 157–918 (see the iteration log for gaps)._
+_Last updated: 2026-12-22: weekly harness watch (both the 12-15 and 12-22 scheduled runs, done together on 12-22), iterations 943–947, by a Claude Code agent session. Before that, 2026-12-12: maintainer decisions on the top five open questions, built on branch `ccr-5b53497d-kxyrin` (draft PR #4) as iterations 919–942 (923, 927, 938–939 unused), by a Claude Code agent session. Earlier: autonomous catch-up, iterations 157–918 (see the iteration log for gaps)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -17,12 +17,30 @@ of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 `profiles/default.toml`. None of it has been tried against a real model yet;
 the maintainer's real-model test is still the next step.
 
-**2026-12-22 (iteration 944, security fix).** Model requests (and the
-Vertex token refresh) no longer follow HTTP redirects: ureq forwarded
-`x-api-key` and other non-`Authorization` key headers to a redirect's
-host. A 3xx is now an error naming the status and target host (SPEC-0001
-AC163). No preset relied on a redirect; a user whose `base_url` redirects
-(e.g. `http://` to `https://`) must set the final URL.
+**2026-12-22 (weekly harness watch, iterations 943–947).** The weekly
+scheduled run for 12-15 fired late, together with 12-22, so one round
+covered both. All 23 harnesses with new releases were reviewed at their
+latest tags (`pnpm watch --git` shows 0 behind), CodebuffAI/freebuff was
+discovered and given a first review (35 watched; `main@bb2f3ad`, it has not
+tagged since May), and rlaope/oh-my-hermes was triaged to `discover.ignore`.
+GRAFT-0227 to 0241 recorded. Reviewers found four real problems in Oxgraft,
+each fixed with a spec criterion and tests:
+- 943 (GRAFT-0228): `inert_reads` let `sort -uo f`, `sort --out=f`,
+  `sort '-o' f`, `sort --co=prog` and `tree -no f` write unasked (SPEC-0002 AC139).
+- 944 (GRAFT-0227, security): model requests followed HTTP redirects and
+  sent `x-api-key` and similar key headers to the redirect's host
+  (reproduced); a 3xx is now an error naming status and host (SPEC-0001 AC163).
+- 945 (GRAFT-0230): with `bash *` allowed and `git push*` denied,
+  `zsh -c 'noglob git push'`, `=git push` and `emulate sh -c '…'` got
+  through; zsh words are now unwrapped or fail closed (SPEC-0006 AC441).
+- 946 (GRAFT-0231): a stdio MCP server that never sent a newline grew
+  memory without limit; messages are capped at 64 MiB like HTTP and the
+  server is stopped (SPEC-0002 AC140).
+- 947 (GRAFT-0229): a model that wrote back a file it had read with a
+  masked secret replaced the key with the literal `<secret-hidden>`; `write`
+  and `edit` now refuse a change that adds the marker (SPEC-0002 AC141).
+New questions are in group 12 below; things noticed but not yet checked
+are queued in `learning/autopilot.md`.
 
 **2026-12-12 (maintainer decisions, iterations 919–942).** The maintainer
 decided the top five open questions: ADR 0020 accepted (option B, C as the
@@ -44,13 +62,6 @@ same on the base commit: `hooks_whose_scripts_changed_during_the_session_do_not_
 (no bwrap), `hook_env_sets_the_start_and_hides_secrets` (long `env`),
 `a_writer_marks_the_scratchpad_as_the_users_workspace`; CI is the judge.
 The real-model run checklist is `docs/first-real-run.md`.
-
-**2026-12-22 (iteration 945).** Fixed a deny-rule bypass through zsh
-words: a script run by `zsh -c` now reads `noglob`, `nocorrect`, `-`,
-`=cmd` and `emulate … -c` as wrappers, and fails closed on other
-`emulate`/`setopt`/`unsetopt` (SPEC-0006 AC441). Open: other zsh-only
-syntax that changes parsing (`disable -r`, `zmodload`, global aliases) is
-not modelled; the rails' `=` reading is dialect-blind (a bash `=rm` asks).
 
 **Autopilot ended 2026-12-10 07:22 UTC (hourly scheduled task disabled).** The last night's work (iterations
 774–918): fifteen independent regression reviews with their fixes (strict
@@ -453,9 +464,30 @@ closed by the sandbox, not by more parsing.
 6. **Watch-round proposals not built yet:** GRAFT-0222 (keep the newest
    turns verbatim after a model summary), 0225 (ask before a file tool edits
    a script a hook runs), 0226 (name the model in the system prompt).
-   Harnesses that moved but weren't reviewed: deepseek-harness, OpenHands,
-   deepagents, oh-my-pi, vtcode, kimi-code, jcode, mistral-vibe,
-   copilot-cli. (928–935)
+   (The harnesses that moved but weren't reviewed then were all reviewed
+   on 2026-12-22.) (928–935)
+
+### 12. From the 2026-12-22 watch round
+
+1. **A `base_url` that redirects now fails** (944): e.g. `http://` to
+   `https://`; the error says to set the final URL. No preset redirects.
+   Keep it strict, or allow a same-host redirect (credentials would still
+   be sent to the same origin only)?
+2. **`SECRET_PLACEHOLDER` moved into `oxgraft-seams`** (947): tools can't
+   depend on core, so the marker constant now lives in the seam crate and
+   ADR 0021 got a short amendment instead of a new ADR. Confirm, or ask for
+   a separate ADR.
+3. **GRAFT-0172 (hashline edits, trial):** its donor oh-my-pi dropped
+   hashline as its default edit format in v19.5.0 (content-anchored
+   `@@:find`/`@@:rep` instead), with no published rationale. Keep the trial,
+   or mark it for re-evaluation?
+4. **Cline is joining Replit:** Cline accounts and credits wind down
+   (credits end 2027-01-15); the code stays open source. Keep watching it?
+5. **freebuff is watched as `manual`** (no tags since May; every commit is
+   a snapshot sync from a private repo). Its own agent runs shell and
+   writes with no approval and no sandbox. Keep watching, or ignore?
+6. **zsh coverage** (945): `disable -r`, `zmodload` and global aliases are
+   still not modelled; the rails read `=rm` as `rm` in bash too (asks).
 
 **Answered since asked** (dropped from the list):
 - 2026-12-12, maintainer: accept ADR 0020 option B, C as the fallback
