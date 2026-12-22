@@ -53,11 +53,11 @@ freebuff-private", so later reviews have to read diffs, not messages.
   reason, plus a guard against a `write_file` that shrinks an existing file to an unbalanced prefix
   ([truncated-write-guard.ts](https://github.com/CodebuffAI/freebuff/blob/bb2f3ad24c680cda7ba95251fdc900f64cb3a0db/packages/agent-runtime/src/util/truncated-write-guard.ts),
   [docs](https://github.com/CodebuffAI/freebuff/blob/bb2f3ad24c680cda7ba95251fdc900f64cb3a0db/docs/agents-and-tools.md#cut-off-file-edits-are-refused-never-repaired)).
-  Oxgraft's GRAFT-0011 keys on `StopReason::MaxTokens` only, and passes unparseable arguments on as a string (draft graft).
+  Oxgraft's GRAFT-0011 keys on `StopReason::MaxTokens` only, and passes unparseable arguments on as a string (GRAFT-0234).
 - **Compaction re-provides the fresh working set**: newest reads not edited since, stubs with declaration outlines
   for the rest, with a production measurement of the re-read/re-compact loop it fixes
   ([compaction-working-set.ts](https://github.com/CodebuffAI/freebuff/blob/bb2f3ad24c680cda7ba95251fdc900f64cb3a0db/packages/agent-runtime/src/compaction-working-set.ts)).
-  Goes further than GRAFT-0209 (file lists) and GRAFT-0222 (recent tail) (draft graft).
+  Goes further than GRAFT-0209 (file lists) and GRAFT-0222 (recent tail) (GRAFT-0238).
 - **No-progress stop counted by novelty**, not by identical calls: a step progresses only if it changes a file or a
   tool returns output unseen this turn; bookkeeping tools (todos) don't count
   ([turn-progress.ts](https://github.com/CodebuffAI/freebuff/blob/bb2f3ad24c680cda7ba95251fdc900f64cb3a0db/packages/agent-runtime/src/util/turn-progress.ts)).
@@ -86,4 +86,4 @@ freebuff-private", so later reviews have to read diffs, not messages.
 
 | Date | Upstream range | Reviewer | Summary |
 |---|---|---|---|
-| 2026-12-22 | first review at main@bb2f3ad | watch round 2026-12-22 | Added from discovery. Ad-funded Codebuff successor; open CLI/SDK/agents/runtime, closed backend. Cut-off write guard independent of stop reason, compaction working set, novelty-based no-progress stop, shell-dialect hints; no approvals or sandbox for the user's agent, only for advertiser runs. Draft grafts: refuse cut-off writes; compaction working set. |
+| 2026-12-22 | first review at main@bb2f3ad | watch round 2026-12-22 | Added from discovery. Ad-funded Codebuff successor; open CLI/SDK/agents/runtime, closed backend. Cut-off write guard independent of stop reason, compaction working set, novelty-based no-progress stop, shell-dialect hints; no approvals or sandbox for the user's agent, only for advertiser runs. Grafts proposed: refuse cut-off writes (GRAFT-0234); compaction working set (GRAFT-0238). |

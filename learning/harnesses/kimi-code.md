@@ -68,7 +68,7 @@ the commit log 2.9.1..2.10.2 (402 commits) and source where marked **Verified**.
   [tools.md](https://github.com/MoonshotAI/kimi-code/blob/7216a4ce554d24dc36c6584ff3a763d11369764c/docs/en/reference/tools.md#file-tools)
 - **Bound every stdio MCP message** and stop a server that exceeds the bound (or never sends a newline). **Verified**
   ([stdio-read-buffer.ts](https://github.com/MoonshotAI/kimi-code/blob/97bc59ba9cf9a793316cfe63083df98bc2758b2f/packages/agent-core-v2/src/mcpCore/stdio-read-buffer.ts)); Oxgraft's stdio reader is
-  unbounded (HTTP is capped at 64 MiB): draft graft written 2026-12-22.
+  unbounded (HTTP is capped at 64 MiB): GRAFT-0231 (trial).
 - **An empty or thinking-only reply near the context limit triggers compaction, not another retry**
   ([4470efa](https://github.com/MoonshotAI/kimi-code/commit/4470efa34c77ec150fcfd1d834684cbe443bd0a6)); compare GRAFT-0090 empty-reply recovery.
 - **Keep the first user message whole through compaction** (it usually states the task)
@@ -109,4 +109,4 @@ the commit log 2.9.1..2.10.2 (402 commits) and source where marked **Verified**.
 | Date | Upstream range | Reviewer | Summary |
 |---|---|---|---|
 | 2026-12-08 | first review at @moonshot-ai/kimi-code@2.9.1 | autopilot review agent | Verified 15-step permission policy chain (dangerous-command ask skipped when non-interactive), plugin trust label is display-only, three autonomy modes with a middle mode that keeps dangerous/sensitive asks, terminating delegation, injected-instruction budgets, timeout→background shell. No local sandbox; trust prompt defaults to trust |
-| 2026-12-22 | @moonshot-ai/kimi-code@2.9.1 → 2.10.2 (3 releases, 402 commits) | watch round 2026-12-22 reviewer | Compaction rework (first user message kept, empty/thinking-only reply near limit compacts), ordered same-message tool calls, stdio MCP message cap (drafted a graft: Oxgraft's stdio reader is unbounded), MCP/background processes stopped on every exit path, `kimi web` origin hardening, redacted-thinking round-trip fix, experimental TowerExec JS orchestration. Non-interactive runs still skip the dangerous-command ask. |
+| 2026-12-22 | @moonshot-ai/kimi-code@2.9.1 → 2.10.2 (3 releases, 402 commits) | watch round 2026-12-22 reviewer | Compaction rework (first user message kept, empty/thinking-only reply near limit compacts), ordered same-message tool calls, stdio MCP message cap (GRAFT-0231: Oxgraft's stdio reader is unbounded), MCP/background processes stopped on every exit path, `kimi web` origin hardening, redacted-thinking round-trip fix, experimental TowerExec JS orchestration. Non-interactive runs still skip the dangerous-command ask. |

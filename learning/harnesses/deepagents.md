@@ -80,7 +80,7 @@ Much of it is TUI performance; the parts relevant to Oxgraft:
   and `tool_removal`/`tool_addition` on supported models.
 - **The model is told its headless deadline** ([#8508](https://github.com/langchain-ai/deepagents/pull/8508), 0.2.28): with `--timeout`, a notice at the start and at
   50% and 90% of the budget is appended once each and never rewritten
-  ([headless_time.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.29/libs/code/deepagents_code/headless_time.py)). **Verified**. Draft graft proposed
+  ([headless_time.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.29/libs/code/deepagents_code/headless_time.py)). **Verified**. GRAFT-0240 proposed
   2026-12-22 (`run` wall-clock limit told to the model).
 - SDK: automatic summaries reuse the agent's own system prompt, tools and history with the summary instruction
   appended, to hit the cache ([#8424](https://github.com/langchain-ai/deepagents/pull/8424); Oxgraft did this in GRAFT-0119); earlier `write_file`/`edit_file` arguments
@@ -122,7 +122,7 @@ Much of it is TUI performance; the parts relevant to Oxgraft:
   [#8272](https://github.com/langchain-ai/deepagents/pull/8272)); same principle as Oxgraft's pinned prompt (0160).
 - **Tell the model its wall-clock deadline**, at the start and at 50% / 90%, as appended notices that never change the
   prefix ([headless_time.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.29/libs/code/deepagents_code/headless_time.py), [#8508](https://github.com/langchain-ai/deepagents/pull/8508)). Oxgraft has no wall-clock
-  limit for `run`; draft graft proposed 2026-12-22.
+  limit for `run`; GRAFT-0240 proposed 2026-12-22.
 - **Late tools disclosed at a fixed history position instead of the tool list**, so a tool added mid-session doesn't
   invalidate the cache ([#7900](https://github.com/langchain-ai/deepagents/pull/7900)); worth revisiting for `defer_mcp_tools` (0167), whose found tools change the tool
   list and cost one cache miss. Depends on provider support for mid-conversation tools; not proposed.
@@ -162,4 +162,4 @@ Much of it is TUI performance; the parts relevant to Oxgraft:
 |---|---|---|---|
 | 2026-12-08 | first review at deepagents-code==0.2.18 | autopilot review agent | Middleware harness on LangGraph. Verified: rubric grader with enforced criterion coverage, >20k-token tool results offloaded to files, evicted history kept readable, per-model harness profiles. TB-2.1 commit evidence: wrong self-verification is the top failure (48%), soft-bullet directives ignored (0/10). Blog not reachable (partial). Limits: local shell unsandboxed, LLM Auto approval |
 | 2026-12-09 | deepagents-code==0.2.18 → 0.2.19 (23 commits) | autopilot review agent | Small dcode release; most work in Talon. Verified: ACP path skipped MCP approval gates (entry-point drift, fixed #8257); Talon defers MCP schemas by default, binds catalogs of ≤ 10 eagerly (→ GRAFT-0203) and expires idle selections; goals appended after the cached prefix. Blog still not fetched (status stays partial) |
-| 2026-12-22 | deepagents-code==0.2.19 → 0.2.29 (312 commits) | weekly watch agent | Security: project `.env` could redirect Runloop/Modal/Daytona/Ollama endpoints and receive the user's key (fixed #8681, #8688; Oxgraft unaffected, GRAFT-0034). Auto mode reviewed dispatched MCP calls under the wrong name (#8758). MCP dispatch on by default (28.6k → 14.3k tokens); compaction estimate excluded unsent MCP schemas (#8738); late tools disclosed inline to keep the cache (#7900); deadline told to the model in headless runs (draft graft). Blog still not fetched (status stays partial) |
+| 2026-12-22 | deepagents-code==0.2.19 → 0.2.29 (312 commits) | weekly watch agent | Security: project `.env` could redirect Runloop/Modal/Daytona/Ollama endpoints and receive the user's key (fixed #8681, #8688; Oxgraft unaffected, GRAFT-0034). Auto mode reviewed dispatched MCP calls under the wrong name (#8758). MCP dispatch on by default (28.6k → 14.3k tokens); compaction estimate excluded unsent MCP schemas (#8738); late tools disclosed inline to keep the cache (#7900); deadline told to the model in headless runs (GRAFT-0240). Blog still not fetched (status stays partial) |

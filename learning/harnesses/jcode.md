@@ -93,7 +93,7 @@ Note on tags: the repository also carries `selfdev-linux-<sha>`, `mobile-appstor
 - **Leave old images out of requests in batches, down to half a budget** (20 images / 12 MiB → 10 / 6 MiB), request
   only, so the prefix changes once per batch rather than every turn; new attachments protected on first send
   ([image_history.rs at v1.11.8](https://github.com/1jehuang/jcode/blob/v1.11.8/crates/jcode-base/src/compaction/image_history.rs)).
-  Oxgraft names old images in text only at the API's limits, one at a time (SPEC-0001 AC84). Draft graft proposed
+  Oxgraft names old images in text only at the API's limits, one at a time (SPEC-0001 AC84). GRAFT-0239 proposed
   2026-12-22 (batched history-image window).
 - **Attribute cache misses from the bytes actually sent**, not only from the harness's own message list
   ([kv_cache_monitor/wire.rs at v1.11.8](https://github.com/1jehuang/jcode/blob/v1.11.8/crates/jcode-base/src/kv_cache_monitor/wire.rs)).
@@ -137,4 +137,4 @@ Note on tags: the repository also carries `selfdev-linux-<sha>`, `mobile-appstor
 | Date | Upstream range | Reviewer | Summary |
 |---|---|---|---|
 | 2026-12-09 | first review at v1.5.0 | autopilot review agent | Rust, MIT, daemon hosting many sessions, swarm with peer messaging. Daemon-side KV-cache miss classifier with harness-caused causes; agentgrep trims hits against regions the model already saw (scored by recency, compaction and mtime); blast-radius shell risk classifier with absolute deny for home/root/credentials. Limits: no approval prompts, no sandbox, self-dev, opt-out telemetry. Proposed GRAFT-0188 to GRAFT-0190 |
-| 2026-12-22 | v1.5.0 → v1.11.8 (944 commits) | weekly watch agent | Mostly hosted runtime, mobile and cost/telemetry accounting. Verified: creation-time tool restrictions now enforced across restore and delegated execution (bypass fixed in 1.6.0); daemon-wide opt-out of Bash reflection keeps the catastrophic deny; cache-miss classifier compares serialized wire input (refines GRAFT-0188); history images left out of requests in batches to half a 20-image / 12 MiB window (draft graft: batched history-image window). Still partial (browser, ambient, mobile, cloud not reviewed) |
+| 2026-12-22 | v1.5.0 → v1.11.8 (944 commits) | weekly watch agent | Mostly hosted runtime, mobile and cost/telemetry accounting. Verified: creation-time tool restrictions now enforced across restore and delegated execution (bypass fixed in 1.6.0); daemon-wide opt-out of Bash reflection keeps the catastrophic deny; cache-miss classifier compares serialized wire input (refines GRAFT-0188); history images left out of requests in batches to half a 20-image / 12 MiB window (GRAFT-0239: batched history-image window). Still partial (browser, ambient, mobile, cloud not reviewed) |

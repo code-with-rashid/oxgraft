@@ -75,7 +75,7 @@ Changes in 3.2.3–3.2.7:
   ("something the agent itself invokes must execute the file"), asked every time ([_protected_paths.py](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/vibe/app_server/smart_approve/_protected_paths.py),
   [CL2 3.2.5](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/CHANGELOG.md)). Oxgraft's protected paths (GRAFT-0040) cover agent config, `.git/` and CI workflows but not
   `.cargo/config.toml`, `.npmrc`, `.envrc`, `.husky/`, `.pre-commit-config.yaml` or `~/.ssh/authorized_keys`.
-  Drafted as a graft this round.
+  Proposed as GRAFT-0236 this round.
 - (v3.2.5) **Find the shell only through absolute PATH entries outside the workspace** ([CL2 3.2.5](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/CHANGELOG.md)).
   Oxgraft's Windows `shell_kind()` (`crates/oxgraft-tools/src/bash.rs`) joins `sh.exe` to every `PATH` entry,
   relative ones included, while its MCP and headers helpers already filter `is_absolute()` and the workspace; worth a
@@ -104,4 +104,4 @@ Changes in 3.2.3–3.2.7:
 | Date | Upstream range | Reviewer | Summary |
 |---|---|---|---|
 | 2026-12-10 | first review at v3.2.2 | discovery triage agent | Apache-2.0 Python/Rust terminal agent from Mistral. Read README, docs (programmatic mode, ADRs 0004/0006) and CHANGELOG 3.0.0–3.2.2. Smart approve (classifier against the user's request) over deterministic rails, incl. git push/`--no-verify` rails; approval timeouts; headless budgets and typed outcome export; managed worktrees. No local OS sandbox. Proposed GRAFT-0215 |
-| 2026-12-22 | v3.2.2 → v3.2.7 | watch round reviewer | CHANGELOG 3.2.3–3.2.7 and the protected-path module. Protected paths extended to toolchain config that runs code (`.cargo/config.toml`, `.npmrc`, `.envrc`, `.husky/`, pre-commit…) and machine-access files (`authorized_keys`, `sudoers`); Windows shell lookup ignores the working folder; session-only "always allow" for edits; `wait` fails fast when nothing can end it. Drafted a protected-paths graft |
+| 2026-12-22 | v3.2.2 → v3.2.7 | watch round reviewer | CHANGELOG 3.2.3–3.2.7 and the protected-path module. Protected paths extended to toolchain config that runs code (`.cargo/config.toml`, `.npmrc`, `.envrc`, `.husky/`, pre-commit…) and machine-access files (`authorized_keys`, `sudoers`); Windows shell lookup ignores the working folder; session-only "always allow" for edits; `wait` fails fast when nothing can end it. Proposed GRAFT-0236 (protected paths) |
