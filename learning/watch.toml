@@ -161,7 +161,7 @@ repo = "OpenHands/OpenHands"
 license = "MIT"
 language = "Python"
 policy = "adapt"
-last_reviewed = "v1.51.0"
+last_reviewed = "v1.58.0"
 focus = ["sandbox", "remote_workspace", "events"]
 notes = "Agent core lives in OpenHands/software-agent-sdk (MIT, Python)."
 
@@ -182,7 +182,7 @@ repo = "SWE-agent/mini-swe-agent"
 license = "MIT"
 language = "Python"
 policy = "adapt"
-last_reviewed = "v2.4.6"
+last_reviewed = "v3.1.0"
 focus = ["minimal_loop", "evaluation"]
 
 [[harness]]

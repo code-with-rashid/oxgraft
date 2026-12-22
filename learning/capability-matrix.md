@@ -37,9 +37,9 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | roo-code | v3.54.0 (archived, final release) | — |
 | continue | v2.1.0-vscode (archived; version bump only) | — |
 | qwen-code | v0.29.10 | 0040, 0054, 0137, 0184 |
-| openhands | v1.51.0 | 0021, 0042, 0120, 0144 |
+| openhands | v1.58.0 (SDK v1.73.1) | 0021, 0042, 0120, 0144 |
 | swe-agent | v1.1.0 | 0004, 0044, 0048, 0063, 0179 |
-| mini-swe-agent | v2.4.6 | 0007 |
+| mini-swe-agent | v3.1.0 | 0007 |
 | crush | v1.0.0 (clean-room) | 0047, 0125 (proposed 0220, 0222) |
 | hermes-agent | v2026.9.24 | 0169, 0170 |
 | deepagents | deepagents-code==0.2.19 | 0171 |
