@@ -22,7 +22,7 @@ repo = "openai/codex"
 license = "Apache-2.0"
 language = "Rust"
 policy = "adapt"
-last_reviewed = "rust-v0.177.3"
+last_reviewed = "rust-v0.179.0"
 tag_pattern = "^rust-v\\d+\\.\\d+\\.\\d+$"
 focus = ["sandbox", "approval", "edit_format"]
 
@@ -65,7 +65,7 @@ repo = "google-gemini/gemini-cli"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.73.0"
+last_reviewed = "v0.74.1"
 focus = ["context", "tools"]
 
 [[harness]]
@@ -193,7 +193,7 @@ license = "FSL-1.1-MIT"
 spdx = "NOASSERTION"   # what the GitHub API reports for this license
 language = "Go"
 policy = "clean-room"
-last_reviewed = "v1.0.0"
+last_reviewed = "v1.1.0"
 focus = ["tui", "lsp"]
 notes = "FSL-1.1-MIT: source-available; Competing Use excluded, so clean-room only. Each version becomes MIT two years after release."
 
