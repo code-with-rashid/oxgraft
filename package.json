@@ -7,11 +7,13 @@
     "node": ">=22"
   },
   "scripts": {
-    "check": "pnpm check:rust && pnpm check:repo && pnpm site:build",
+    "check": "pnpm check:rust && pnpm check:repo && pnpm eval:smoke && pnpm site:build",
     "check:rust": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
-    "check:repo": "node scripts/check-layering.mjs && node scripts/sync-skills.mjs --check && node scripts/check-learning.mjs",
+    "check:repo": "node --test scripts/watch-harnesses.test.mjs scripts/graft-results.test.mjs scripts/eval.test.mjs && node scripts/check-layering.mjs && node scripts/sync-skills.mjs --check && node scripts/check-learning.mjs",
     "skills:sync": "node scripts/sync-skills.mjs",
     "watch": "node scripts/watch-harnesses.mjs",
+    "eval": "node scripts/eval.mjs",
+    "eval:smoke": "cargo build -q -p oxgraft && node scripts/eval.mjs --smoke",
     "site:dev": "pnpm --filter @oxgraft/site dev",
     "site:build": "pnpm --filter @oxgraft/site build"
   },

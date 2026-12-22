@@ -37,3 +37,17 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 581): resolved paths and nested repositories
+
+The check ran on `workspace.join(path).canonicalize()` and fell back to the
+raw joined string for a file that didn't exist yet, so `./.git/hooks/x`,
+`src/../.oxgraft/sessions/x.json` and a planted `hl -> .git/hooks` link
+passed in `auto-edit`; and only the root `.git/` was protected, so a nested
+clone's `vendor/lib/.git/config` (fsmonitor) was writable without a prompt.
+`is_protected` now normalises and resolves the path as far as it exists
+(`session::inside`), treats an unresolvable path as protected, and matches
+`.git` as a path component at any depth. SPEC-0006 AC295; tests
+`nested_git_directories_are_protected`,
+`auto_edit_asks_for_protected_paths_however_they_are_spelled`,
+`auto_edit_asks_before_rewriting_a_nested_repositorys_git_config`.

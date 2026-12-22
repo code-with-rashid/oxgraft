@@ -37,3 +37,8 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+Review fix (iteration 560, review-core2 #7): `str::matches` counts only
+non-overlapping matches, so `aa` in `aaa` was replaced as unique. The
+single-edit path now uses the batch path's look-again check and reports an
+ambiguous match (SPEC-0002 AC92). Test: `legacy_overlapping_match_is_ambiguous`.

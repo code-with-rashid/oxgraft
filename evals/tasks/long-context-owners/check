@@ -1,0 +1,15 @@
+#!/bin/sh
+# Pass: owners.txt names the final owner of each component (case and spacing
+# around the colon are ignored; blank lines too).
+set -eu
+python3 - <<'PY'
+import sys
+want = ["parser:amara", "scheduler:farah", "storage:keiko", "ui:ines"]
+try:
+    text = open("owners.txt", encoding="utf-8").read()
+except FileNotFoundError:
+    sys.exit("owners.txt is missing")
+got = [":".join(p.strip() for p in line.split(":", 1)).lower() for line in text.splitlines() if line.strip()]
+if got != want:
+    sys.exit(f"owners.txt: got {got}, want {want}")
+PY

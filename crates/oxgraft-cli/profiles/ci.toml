@@ -1,6 +1,9 @@
 # For arena runs and CI, where an outer container provides isolation.
 name = "ci"
 description = "Unattended runs inside an outer sandbox: approve everything."
+# Declares the outer sandbox (ADR 0020, SPEC-0006 AC435): use this profile only
+# where a container or VM really confines the run.
+outer_sandbox = true
 
 [strategies]
 edit_format = "search_replace"

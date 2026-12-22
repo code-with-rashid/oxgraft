@@ -10,3 +10,19 @@ and license, as required by those licenses. Ideas re-implemented clean-room
 are credited in each strategy's Provenance and in learning/grafts/, not here.
 
 (none yet)
+
+Portions of crates/oxgraft-tools/src/mcp.rs (the default MCP server environment
+allowlist) adapted from OpenAI Codex (https://github.com/openai/codex,
+codex-rs/rmcp-client/src/utils.rs at rust-v0.174.0), Copyright 2025 OpenAI,
+licensed under the Apache License 2.0.
+
+Portions of crates/oxgraft-strategies/src/edit/typographic.rs and
+crates/oxgraft-tools/src/files.rs (the table of typographic dashes, quotes and
+spaces read as ASCII when matching edits) adapted from OpenAI Codex
+(https://github.com/openai/codex, codex-rs/apply-patch/src/seek_sequence.rs at
+rust-v0.175.0), Copyright 2025 OpenAI, licensed under the Apache License 2.0.
+
+Portions of crates/oxgraft-core/src/compaction_files.rs (the read-minus-modified
+file lists and their <read-files>/<modified-files> format) adapted from Pi
+(https://github.com/earendil-works/pi, packages/coding-agent/src/core/compaction/utils.ts
+at v1.8.0), Copyright (c) 2026 Earendil Inc., licensed under the MIT License.

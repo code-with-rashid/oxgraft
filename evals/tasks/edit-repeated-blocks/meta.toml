@@ -1,0 +1,6 @@
+title = "Change one block among eight near-identical YAML blocks"
+tags = ["edit", "look-alike"]
+timeout_secs = 300
+max_turns = 15
+# mock.json uses hashline edits, so offline (mock) runs use only this profile.
+mock_profiles = ["hashline"]

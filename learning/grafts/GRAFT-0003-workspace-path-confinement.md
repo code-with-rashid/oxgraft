@@ -37,3 +37,10 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+Review fix (iteration 559, review-core2 #1, serious): `resolve` treated a
+dangling symlink as a missing plain name (`Path::exists` follows links), so
+`write link.txt` created the link's target outside the workspace. A dangling
+link is now followed by hand and its target checked (SPEC-0002 AC91); write
+and edit also refuse a path that turned into a symlink. Test:
+`dangling_symlinks_out_of_the_workspace_are_refused`.

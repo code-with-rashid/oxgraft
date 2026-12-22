@@ -1,0 +1,13 @@
+# Default strategies, but force pushes, remote branch and tag deletes,
+# --mirror/--all/--prune pushes and git commands that skip the repository's
+# hooks (--no-verify, commit -n, core.hooksPath) are asked about every time,
+# even under allow rules, "always" or --yes (GRAFT-0215, after Mistral Vibe).
+# Trial: not the default until an evaluation shows it asks rarely enough.
+name = "git-rails"
+description = "ordered_rules plus risk rails for remote git history and skipped hooks."
+
+[strategies]
+edit_format = "search_replace"
+context = "pinned_then_in_order"
+approval = "git_history_rails"
+sandbox = "none"

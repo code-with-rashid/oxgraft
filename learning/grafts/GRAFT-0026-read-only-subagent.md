@@ -37,3 +37,15 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 592): subagent tokens are the run's
+
+A subagent's tokens were booked to the session's per-model totals but not to
+the parent run's usage, which is what `max_session_tokens`, the turn meter,
+`session_finished` and `--json` use; each subagent also got the whole budget
+for itself, so a run with N subagents could spend about (N+1) times its cost
+cap. The subagent's usage is now added to the run's after the turn's calls
+(the session's totals are still booked once), and the subagent runs with
+what is left of its parent's budget (SPEC-0006 AC305; tests
+`subagent_tokens_count_toward_the_run_budget`,
+`a_subagent_gets_what_is_left_of_the_budget`).

@@ -38,6 +38,7 @@ export default defineConfig({
           items: [
             { label: "How Oxgraft learns", link: "/learning/" },
             { label: "Capability matrix", link: "/learning/capability-matrix/" },
+            { label: "Graft results", link: "/learning/results/" },
             { label: "Harnesses", items: [{ autogenerate: { directory: "learning/harnesses" } }] },
             { label: "Grafts", items: [{ autogenerate: { directory: "learning/grafts" } }] },
           ],

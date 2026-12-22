@@ -37,3 +37,17 @@ evaluation against the `baseline` profile on agentic-arena tasks is pending (ROA
 ## Decision
 
 Pending maintainer review.
+
+## Review fix (iteration 582): no writes or chmod through planted links
+
+A repository could ship `.oxgraft/sessions -> ~/somewhere` (or `.oxgraft ->
+~`): every run wrote the session JSON, lock and undo backups there and
+chmodded the target directory 0700, and a dangling `.oxgraft/.gitignore`
+link passed `!exists()` so its target was created. All writes under
+`.oxgraft/` now go through `session::prepare_state_dir` /
+`prepare_state_file`, which refuse a symlink at `.oxgraft` or any directory
+below it and at the file itself, create `.gitignore` with `create_new`, and
+replace (never follow) a planted temp or backup file. `run`/`chat` fall back
+to an ephemeral session with a warning; prune and the sandbox's placeholder
+lock refuse. SPEC-0004 AC53; tests `planted_state_links_are_refused`,
+`planted_oxgraft_symlinks_never_redirect_session_files`.

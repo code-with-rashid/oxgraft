@@ -1,0 +1,4 @@
+title = "Change one line in a 2,700-line file with look-alike functions"
+tags = ["edit", "large-file"]
+timeout_secs = 300
+max_turns = 15
