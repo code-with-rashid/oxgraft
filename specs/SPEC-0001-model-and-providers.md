@@ -812,3 +812,15 @@ provider-neutral conversation model and a small `Provider` trait.
   or a region or IP block; a 401 says the server asked for credentials this
   provider doesn't send, and that `headers_command` can supply them for a
   proxy or gateway.
+- **AC163** A model request (every provider, streamed or not, including
+  signed Bedrock requests and requests carrying `[provider] headers_command`
+  or extra headers, and the Vertex `authorized_user` token refresh) never
+  follows an HTTP redirect, to any host: the
+  credentials sent (`Authorization`, `x-api-key`, `api-key`,
+  `x-goog-api-key`, `x-amz-security-token`, helper headers) stay with the
+  configured host. A 3xx answer is an error that is not retried, carries the
+  status, and reads "the provider answered <status> redirect to <host>;
+  redirects are not followed so credentials stay with the configured host:
+  set base_url to the final URL". It names only the `Location` host and
+  port (no user info, path or query; a relative `Location` reads "another
+  path on the same host") and never a header value.

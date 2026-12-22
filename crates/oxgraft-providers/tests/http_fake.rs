@@ -382,3 +382,40 @@ fn refusals_name_the_providers_error_type_over_http() {
     let err = OpenAiCompatible::new(openai, &url, Some("sk".into())).complete(&req("gpt")).unwrap_err();
     assert!(err.message.ends_with("(error type: unsupported_country_region_territory)"), "{err}");
 }
+
+// SPEC-0001 AC163: a redirect is never followed, so the key stays with the
+// configured host; the error names the status and the target host only.
+#[test]
+fn redirects_are_not_followed() {
+    for status in [301u16, 302, 307, 308] {
+        for streaming in [false, true] {
+            let (second, second_rx) = serve_once(200, "", r#"{"content":[],"stop_reason":"end_turn"}"#);
+            let second_host = second.trim_start_matches("http://").to_string();
+            let location = format!("location: {second}/v1/messages?key=sk-query-secret\r\n");
+            let (first, first_rx) = serve_once(status, &location, "");
+            let p = Anthropic::new("sk-ant-secret-key", &first, None, false);
+            let err = if streaming {
+                p.stream(&req("m"), &mut |_| {}).unwrap_err()
+            } else {
+                p.complete(&req("m")).unwrap_err()
+            };
+            assert_eq!(header(&first_rx.recv().unwrap(), "x-api-key"), Some("sk-ant-secret-key"));
+            assert!(
+                second_rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+                "{status}: the redirect target received a request"
+            );
+            assert_eq!(err.status, Some(status));
+            assert_eq!(err.kind, ErrorKind::BadRequest, "a redirect is not retried");
+            assert!(err.message.contains(&format!("{status} redirect to {second_host}")), "{err}");
+            assert!(err.message.contains("set base_url to the final URL"), "{err}");
+            assert!(!err.message.contains("sk-"), "{err}");
+        }
+    }
+    // An OpenAI-compatible key in `Authorization` is not sent on either.
+    let (second, second_rx) = serve_once(200, "", r#"{"choices":[]}"#);
+    let (first, _first_rx) = serve_once(307, &format!("location: {second}/chat/completions\r\n"), "");
+    let preset = *PRESETS.iter().find(|p| p.id == "openai").unwrap();
+    let err = OpenAiCompatible::new(preset, &first, Some("sk-test".into())).complete(&req("m")).unwrap_err();
+    assert_eq!(err.status, Some(307));
+    assert!(second_rx.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+}

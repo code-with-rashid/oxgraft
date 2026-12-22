@@ -17,6 +17,13 @@ of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 `profiles/default.toml`. None of it has been tried against a real model yet;
 the maintainer's real-model test is still the next step.
 
+**2026-12-22 (iteration 944, security fix).** Model requests (and the
+Vertex token refresh) no longer follow HTTP redirects: ureq forwarded
+`x-api-key` and other non-`Authorization` key headers to a redirect's
+host. A 3xx is now an error naming the status and target host (SPEC-0001
+AC163). No preset relied on a redirect; a user whose `base_url` redirects
+(e.g. `http://` to `https://`) must set the final URL.
+
 **2026-12-12 (maintainer decisions, iterations 919–942).** The maintainer
 decided the top five open questions: ADR 0020 accepted (option B, C as the
 fallback), ADR 0021 accepted, repo-controlled checks off in untrusted

@@ -232,7 +232,11 @@ fn send(
     timeout: Duration,
     streaming: bool,
 ) -> Result<ureq::Response, ProviderError> {
-    let builder = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(30));
+    // Never follow a redirect (SPEC-0001 AC163): ureq strips only
+    // `Authorization` on a cross-host hop, so `x-api-key`, `api-key`,
+    // `x-goog-api-key`, signed AWS headers and `headers_command` headers
+    // would reach whatever host the redirect names.
+    let builder = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(30)).redirects(0);
     // A stream may legitimately run longer than `timeout`; what matters is that bytes
     // keep arriving, so streams get an idle (per-read) timeout instead of a total one.
     let agent = if streaming {
@@ -248,6 +252,7 @@ fn send(
         request = request.set("content-type", "application/json");
     }
     match request.send_bytes(body) {
+        Ok(response) if (300..=399).contains(&response.status()) => Err(redirect_error(provider, &response)),
         Ok(response) => Ok(response),
         Err(ureq::Error::Status(code, response)) => {
             let header_retry_ms = response.header("retry-after").and_then(|v| retry_after_ms(v, now_secs()));
@@ -290,6 +295,46 @@ fn send(
             Err(ProviderError::new(provider, ErrorKind::Transient, format!("network error calling {url}: {t}")))
         }
     }
+}
+
+/// The error for a 3xx answer (SPEC-0001 AC163). It names the status and the
+/// host the redirect points to, never the full `Location` (its query may hold
+/// a token) and never a header value that was sent.
+fn redirect_error(provider: &str, response: &ureq::Response) -> ProviderError {
+    let code = response.status();
+    let target = match response.header("location").map(location_host) {
+        Some(Some(host)) => format!("redirect to {host}"),
+        Some(None) => "redirect to another path on the same host".to_string(),
+        None => "redirect without a location".to_string(),
+    };
+    ProviderError {
+        provider: provider.into(),
+        kind: ErrorKind::BadRequest,
+        status: Some(code),
+        message: format!(
+            "the provider answered {code} {target}; redirects are not followed so credentials stay with the \
+             configured host: set base_url to the final URL"
+        ),
+        retry_after_ms: None,
+    }
+}
+
+/// The host (and port) of an absolute or scheme-relative `Location`, without
+/// user info, path or query; `None` for a relative one (same host).
+pub(crate) fn location_host(location: &str) -> Option<String> {
+    let location = location.trim();
+    let rest = match location.split_once("://") {
+        Some((scheme, rest))
+            if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) =>
+        {
+            rest
+        }
+        _ => location.strip_prefix("//")?,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host: String = host.chars().filter(|c| !c.is_control()).take(255).collect();
+    Some(if host.is_empty() { "an empty host".to_string() } else { host })
 }
 
 /// A rate-limit response that is really about quota or billing. OpenAI marks it
@@ -464,6 +509,16 @@ mod tests {
     use serde_json::json;
 
     // SPEC-0001 AC5
+    // SPEC-0001 AC163: a redirect names only the target host.
+    #[test]
+    fn redirect_targets_are_reduced_to_their_host() {
+        assert_eq!(location_host("http://127.0.0.1:9/v1?key=sk-secret").as_deref(), Some("127.0.0.1:9"));
+        assert_eq!(location_host("https://user:sk-secret@evil.example/x").as_deref(), Some("evil.example"));
+        assert_eq!(location_host("//evil.example#frag").as_deref(), Some("evil.example"));
+        assert_eq!(location_host("/v1/messages?key=sk-secret"), None);
+        assert_eq!(location_host("v1/messages"), None);
+    }
+
     #[test]
     fn classifies_statuses() {
         assert_eq!(classify(429), ErrorKind::Transient);
