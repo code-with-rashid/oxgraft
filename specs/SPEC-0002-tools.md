@@ -617,3 +617,12 @@ tools beat many overlapping ones) that is safe by default.
   lines instead (e.g. with `edit`) or ask the user. A change that keeps the
   count (an edit elsewhere in a file that already holds the marker) is
   allowed. Masking itself is unchanged.
+- **AC142** (review fix, iteration 950; after mistral-vibe 3.2.5, behaviour
+  only) On Windows the shell is the first `sh.exe` found in an absolute
+  `PATH` directory outside the directory Oxgraft runs in (by the rule of
+  `util::reaches`), then Git for Windows' install paths, then PowerShell. A
+  relative `PATH` entry (`.`, `bin`) or one inside the workspace is skipped,
+  as for MCP servers (SPEC-0005 AC75) and header helpers, so a repository
+  cannot plant the shell every command, hook and check runs in.
+  `OXGRAFT_SHELL` still wins.
+

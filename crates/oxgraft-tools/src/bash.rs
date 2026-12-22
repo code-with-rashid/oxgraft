@@ -53,8 +53,8 @@ pub fn shell_kind() -> ShellKind {
     if let Some(sh) = std::env::var_os("OXGRAFT_SHELL").map(std::path::PathBuf::from) {
         return ShellKind::Posix(sh);
     }
-    let in_path = std::env::var_os("PATH")
-        .and_then(|p| std::env::split_paths(&p).map(|d| d.join("sh.exe")).find(|p| p.is_file()));
+    let cwd = std::env::current_dir().ok();
+    let in_path = std::env::var_os("PATH").and_then(|p| sh_on_path(&p, cwd.as_deref()));
     let git_bash = ["C:\\Program Files\\Git\\bin\\sh.exe", "C:\\Program Files (x86)\\Git\\bin\\sh.exe"]
         .iter()
         .map(std::path::PathBuf::from)
@@ -63,6 +63,18 @@ pub fn shell_kind() -> ShellKind {
         Some(sh) => ShellKind::Posix(sh),
         None => ShellKind::PowerShell,
     }
+}
+
+/// The first `sh.exe` in an absolute `PATH` directory outside `cwd` (where
+/// Oxgraft runs, normally the workspace): a relative entry (`.`, `bin`) or one
+/// inside would let the repository plant the shell every command runs in
+/// (SPEC-0002 AC142), as MCP servers (`mcp::path_outside`) and header helpers
+/// skip them. Not `cfg`-gated, so it is tested everywhere.
+fn sh_on_path(path: &std::ffi::OsStr, cwd: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("sh.exe"))
+        .find(|sh| sh.is_file() && !cwd.is_some_and(|cwd| crate::util::reaches(cwd, sh)))
 }
 
 /// The program and leading arguments that run one command line in this shell.
@@ -2037,5 +2049,28 @@ mod tests {
         let cmd = format!("printf 'visible {}'; sleep 30 &", &KEY42[..10]);
         let out = f.run_masked(&Bash, json!({"command": cmd}), KEY42, 2_000);
         assert!(out.content.contains(&format!("visible {}", &KEY42[..10])), "{}", out.content);
+    }
+
+    // SPEC-0002 AC142: Windows looks for `sh.exe` only in absolute `PATH`
+    // directories outside where Oxgraft runs; relative and workspace entries
+    // could plant the shell.
+    #[test]
+    fn sh_on_path_skips_relative_and_workspace_entries() {
+        let root = std::env::temp_dir().join(format!("oxgraft-sh-on-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (ws, outside) = (root.join("ws"), root.join("git").join("bin"));
+        for dir in [ws.join("bin"), outside.clone()] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("sh.exe"), "").unwrap();
+        }
+        let path = |dirs: &[std::path::PathBuf]| std::env::join_paths(dirs).unwrap();
+        let relative = std::path::PathBuf::from("bin");
+        // A relative entry names `ws/bin` when Oxgraft runs in `ws`; it is never used.
+        let all = path(&[relative.clone(), ws.join("bin"), ws.join("bin").join(".."), outside.clone()]);
+        assert_eq!(sh_on_path(&all, Some(&ws)), Some(outside.join("sh.exe")));
+        assert_eq!(sh_on_path(&path(&[relative, ws.join("bin")]), Some(&ws)), None);
+        // Outside the workspace it is found as before.
+        assert_eq!(sh_on_path(&path(&[ws.join("bin")]), Some(&outside)), Some(ws.join("bin").join("sh.exe")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
