@@ -150,7 +150,7 @@ repo = "QwenLM/qwen-code"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.29.10"
+last_reviewed = "v0.30.9"
 tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["context", "tools"]
 
@@ -230,7 +230,7 @@ repo = "can1357/oh-my-pi"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v19.4.10"
+last_reviewed = "v19.8.9"
 focus = ["hashline_edits", "lsp", "subagent_isolation"]
 
 [[harness]]
