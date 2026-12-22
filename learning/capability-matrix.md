@@ -33,7 +33,7 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | deepseek-harness | dsh-v0.2.3-alpha.4 | — |
 | aider | v0.86.2 (main to 5dc9490 read 2026-12-10) | 0001, 0011, 0015, 0035, 0039, 0053, 0064, 0065, 0079, 0082, 0083, 0088, 0103 |
 | cline | v4.1.30 | 0005, 0020, 0029, 0041, 0046, 0084 |
-| kilocode | v7.8.44 | 0126, 0127, 0128, 0129, 0130, 0148 |
+| kilocode | v7.10.0 | 0126, 0127, 0128, 0129, 0130, 0148 |
 | roo-code | v3.54.0 (archived, final release) | — |
 | continue | v2.1.0-vscode (archived; version bump only) | — |
 | qwen-code | v0.29.10 | 0040, 0054, 0137, 0184 |
@@ -47,7 +47,7 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | vtcode | 0.193.0 | 0185 |
 | forgecode | v2.14.0 | — |
 | letta-code | v0.34.111 | — |
-| kimi-code | @moonshot-ai/kimi-code@2.9.1 | — |
+| kimi-code | @moonshot-ai/kimi-code@2.10.2 | — |
 | warp | master@81190eb (manual review, clean-room) | — |
 | codewhale | v0.10.5 | — |
 | jcode | v1.5.0 | — (proposed 0188–0190) |

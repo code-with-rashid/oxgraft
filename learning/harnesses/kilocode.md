@@ -3,7 +3,7 @@ id: kilocode
 repo: Kilo-Org/kilocode
 license: MIT
 policy: adapt
-last_reviewed: "v7.8.44"
+last_reviewed: "v7.10.0"
 status: reviewed
 ---
 
@@ -11,12 +11,12 @@ status: reviewed
 
 [Kilo-Org/kilocode](https://github.com/Kilo-Org/kilocode) · MIT · policy `adapt`
 
-Reviewed at `v7.8.44` (first review at `v7.8.32`) from upstream docs, changesets, commit log and source where marked **Verified**, policy permitting.
+Reviewed at `v7.10.0` (first review at `v7.8.32`, previous `v7.8.44`) from upstream docs, changesets, commit log and source where marked **Verified**, policy permitting.
 Claims without "Verified" are what the docs say.
 
 > CLI is an OpenCode fork; README says main takes no new features (work moved to a v2 branch).
 
-Sources: [v7.8.32](https://github.com/Kilo-Org/kilocode/blob/v7.8.32) (first review), [v7.8.44](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/) (this review; CLI changelog [packages/opencode/CHANGELOG.md](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/packages/opencode/CHANGELOG.md)). Most v7.8.33–v7.8.44 work is Kilo account, organization policy and Cloud plumbing; the rows below are the harness-relevant part.
+Sources: [v7.8.32](https://github.com/Kilo-Org/kilocode/blob/v7.8.32) (first review), [v7.8.44](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/) (this review; CLI changelog [packages/opencode/CHANGELOG.md](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/packages/opencode/CHANGELOG.md)). Most v7.8.33–v7.8.44 work is Kilo account, organization policy and Cloud plumbing; the rows below are the harness-relevant part. [v7.10.0](https://github.com/Kilo-Org/kilocode/blob/v7.10.0/) (2026-12-22 review; 7.9.0, 7.9.1, 7.9.3, 7.10.0, 198 commits): again mostly organization accounts and managed policy; rows marked *(v7.10.0)* are new.
 
 ## By seam
 
@@ -35,6 +35,12 @@ Sources: [v7.8.32](https://github.com/Kilo-Org/kilocode/blob/v7.8.32) (first rev
 | session | Failed-turn recovery checks cross-process turn ownership, so a second Kilo process on the same data dir does not delete a reply another process is still producing (#16505). Redo boundary fix (#16507). **Verified** (commit message and changed files) | Strength | [session/prompt.ts](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/packages/opencode/src/kilocode/session/prompt.ts), [626e551](https://github.com/Kilo-Org/kilocode/commit/626e5514e060d54cfc263b9e8b91f518de37a50e) |
 | extension | Config loading keeps valid settings and reports each skipped value with file and field path instead of failing the file (#16417); MCP `cwd` honoured (#16475). **Verified** (files changed) | Mixed: lenient loading can silently drop a rule the user meant | [config/recover.ts](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/packages/core/src/config/recover.ts), [06ad704](https://github.com/Kilo-Org/kilocode/commit/06ad7042b333c50a5da4c1334f5d1d2b222b4d09) |
 | delegation | Explore subagent now gets the env-file ask rules (#16476); a delegated agent that cannot prompt gets `deny` for env-file shell readers (#16491) | Strength | see approval rows |
+| approval *(v7.10.0)* | Organization shell rules are matched on a parse tree per executing shell: Bash, **a dedicated zsh grammar** (macOS default shell) and PowerShell. zsh precommand modifiers (`noglob`, `nocorrect`, `-`, `builtin`, `command`, `exec`, `env` incl. `-S` splitting and `$'…'` options), `=cmd` path expansion, `emulate`/`setopt`, dispatchers (`eval`, `source`, `trap`, `iex`, `Start-Process`) and redirects mark the command *uncertain*; uncertain means ask (or deny if the org fallback is deny) **but a recognisable deny inside still wins**. Unsupported or disabled interpreters are refused. **Verified** (#17232, #17257, #17271, 0b5fb3f) | Strength | [managed-shell.ts](https://github.com/Kilo-Org/kilocode/blob/v7.10.0/packages/opencode/src/kilocode/tool/managed-shell.ts), [2a80590](https://github.com/Kilo-Org/kilocode/commit/2a80590440aeeb64a6e0ea66a10623fb331c736e), [f6d6707](https://github.com/Kilo-Org/kilocode/commit/f6d6707c42fa542506565234cb176dba26261306) |
+| approval *(v7.10.0)* | PowerShell rules match through built-in aliases (`rm`/`ri`/`del` → `Remove-Item`, per edition), but an explicit executable name is not treated as an alias. **Verified** (commit message, files) (#17255) | Strength | [3e1334f](https://github.com/Kilo-Org/kilocode/commit/3e1334f255860c0841865d07c0116ce5990bdf9e) |
+| approval *(v7.10.0)* | Organization rules now cover MCP tool and resource calls, plugin tools, project tools and calls made from code-mode scripts; MCP "widget" calls have no approval channel, so a managed ask is refused there; tool globs strict; project tool origin verified across linked checkouts. Refusals tell the user it was organization policy without revealing the rule (#17301). Claimed (changesets) + commit messages | Strength | [CHANGELOG 7.10.0](https://github.com/Kilo-Org/kilocode/blob/v7.10.0/packages/opencode/CHANGELOG.md), [6f48455](https://github.com/Kilo-Org/kilocode/commit/6f4845509c), [704547e](https://github.com/Kilo-Org/kilocode/commit/704547e63007b3d36ad4365f3fa0cf9ebd3d2d49) |
+| approval *(v7.10.0)* | Fail closed on policy: a required organization whose policy cannot be verified or enforced stays blocked instead of falling back to personal access; managed policy versions this build cannot enforce (incl. legacy v1) are refused. Claimed (changesets #17199, #17109) | Strength | [CHANGELOG 7.9.1](https://github.com/Kilo-Org/kilocode/blob/v7.10.0/packages/opencode/CHANGELOG.md) |
+| provider *(v7.10.0)* | New built-in Tinker Serving provider (#17267); DPoP-Nonce retry for the account token client. Kilo account only | Neutral | [CHANGELOG 7.9.3](https://github.com/Kilo-Org/kilocode/blob/v7.10.0/packages/opencode/CHANGELOG.md) |
+| session *(v7.10.0)* | Imported cloud history kept in model context when continuing a cloud session (#17265) | Neutral (cloud-specific) | [8e9ffa6](https://github.com/Kilo-Org/kilocode/commit/8e9ffa693f4d162d22b4e6aefd681dbc6ef4767e) |
 | headless | `kilo run --auto` still approves everything not explicitly denied; without it, a non-interactive run auto-rejects and exits 1 naming the cause. Claimed (docs) | Mixed | [cli.md](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/packages/kilo-docs/pages/code-with-ai/platforms/cli.md) |
 
 ## Strengths worth grafting
@@ -50,6 +56,9 @@ Sources: [v7.8.32](https://github.com/Kilo-Org/kilocode/blob/v7.8.32) (first rev
 - Lower MCP tool JSON Schemas for Gemini (type arrays, combiners, missing `items`). **Verified** ([gemini-schema.ts](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/packages/opencode/src/kilocode/provider/gemini-schema.ts))
 - Cross-process turn ownership so a shared session is not "repaired" under a live writer. **Verified** ([626e551](https://github.com/Kilo-Org/kilocode/commit/626e5514e060d54cfc263b9e8b91f518de37a50e))
 
+- Judge shell rules on a parse tree of the shell that will run the command, treat what can't be parsed as *uncertain* (ask), and keep any deny the parser does recognise inside an uncertain command. **Verified** ([managed-shell.ts](https://github.com/Kilo-Org/kilocode/blob/v7.10.0/packages/opencode/src/kilocode/tool/managed-shell.ts)); zsh-specific words proposed as a draft graft (zsh precommand modifiers and `=cmd`), since Oxgraft allows `zsh -c 'noglob git push'` past a `git push*` deny when `bash *` is allowed (reproduced 2026-12-22).
+- Refuse a policy version the build cannot enforce instead of applying the parts it understands. Claimed ([CHANGELOG 7.9.1](https://github.com/Kilo-Org/kilocode/blob/v7.10.0/packages/opencode/CHANGELOG.md))
+
 ## Limitations to avoid
 
 - Last-match-wins permission rules: a trailing catch-all silently overrides earlier allows
@@ -60,6 +69,10 @@ Sources: [v7.8.32](https://github.com/Kilo-Org/kilocode/blob/v7.8.32) (first rev
 - Env-file shell guards are command-prefix patterns: interpreters (`python -c`, `awk`, `sed -n p`) still print `.env` without the ask ([shell-env-files.ts](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/packages/core/src/kilocode/shell-env-files.ts)). Testable: `awk 1 .env` is not gated.
 - The write identity check verifies the descriptor used for the BOM probe, then reopens the path to write; a swap between the two is not caught (stated in a code comment in [file-mutation.ts](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/packages/core/src/file-mutation.ts)).
 - Lenient config recovery keeps the valid part of a file and drops invalid values with a warning ([config/recover.ts](https://github.com/Kilo-Org/kilocode/blob/v7.8.44/packages/core/src/config/recover.ts)); for permission rules that means a typo in a `deny` silently weakens policy. Oxgraft should stay strict for safety settings.
+- MCP "widget" calls have no approval channel at all; before v7.10.0 they were not checked against organization rules ([6f48455](https://github.com/Kilo-Org/kilocode/commit/6f4845509c)). Every tool entry point, including ones that cannot prompt, must pass the same rules and fail closed on "ask".
+- Until v7.10.0 organization MCP rules did not apply to tool calls made from code-mode scripts ([13711ad](https://github.com/Kilo-Org/kilocode/commit/13711ad79196cf873f97b78b4b06bc4c8cc99c3b)): a script-level tool runner is a second dispatch path that bypasses per-call policy unless it is routed through it.
+- Until v7.10.0 a zsh `env $'-i' …` option written with ANSI-C quoting escaped organization deny rules ([55faeb2](https://github.com/Kilo-Org/kilocode/commit/55faeb249a395630e9730bbdf99f78361f40eaf8)). Testable: quoting an option or command word changes no decision.
+- Shell parsing for policy is still shell-by-shell: `fish`, `dash`, `ksh` and `cmd` are "unsupported" and only refused when the org disables them ([managed-shell.ts](https://github.com/Kilo-Org/kilocode/blob/v7.10.0/packages/opencode/src/kilocode/tool/managed-shell.ts)).
 
 ## Change log of our reviews
 
@@ -67,3 +80,4 @@ Sources: [v7.8.32](https://github.com/Kilo-Org/kilocode/blob/v7.8.32) (first rev
 |---|---|---|---|
 | 2026-11-25 | first review at v7.8.32 | research agent for the Oxgraft build session | OpenCode fork; fail-closed sandbox, snapshots outside project .git; last-match rules, --auto |
 | 2026-12-08 | v7.8.32 → v7.8.44 (12 releases, 394 commits) | autopilot review agent | Mostly Kilo account/organization-policy/Cloud work and autocomplete removal. Harness-relevant: write approvals bound to file identity, apply_patch move destination now approved, case-insensitive path rules on macOS, env-file guards for shell readers and the explore agent, escaped approval text (bidi/zero-width), shell finishes on foreground exit despite held pipes, Gemini schema lowering, cross-process turn ownership, lenient config recovery. Added a By seam table. |
+| 2026-12-22 | v7.8.44 → v7.10.0 (4 releases, 198 commits) | watch round 2026-12-22 reviewer | Mostly organization accounts, cloud sessions and managed policy. Harness-relevant: per-shell parse trees for shell rules (dedicated zsh grammar, PowerShell aliases) with uncertain→ask that keeps inner denials; org rules extended to MCP, plugin, project and code-mode tool calls; policy that can't be enforced is refused. Reproduced in Oxgraft: zsh precommand modifiers (`noglob`, `nocorrect`, `=cmd`, `emulate -c`) inside `zsh -c` bypass a deny when a broader allow exists; drafted a graft. |

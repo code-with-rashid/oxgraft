@@ -116,7 +116,7 @@ repo = "Kilo-Org/kilocode"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v7.8.44"
+last_reviewed = "v7.10.0"
 focus = ["modes", "orchestration"]
 
 [[harness]]
@@ -272,7 +272,7 @@ repo = "MoonshotAI/kimi-code"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "@moonshot-ai/kimi-code@2.9.1"
+last_reviewed = "@moonshot-ai/kimi-code@2.10.2"
 tag_pattern = '^@moonshot-ai/kimi-code@\d+\.\d+\.\d+$'
 focus = ["permission_policy", "modes", "workspace_trust"]
 
