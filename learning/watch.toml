@@ -241,7 +241,7 @@ license = "MIT OR Apache-2.0"
 spdx = "Apache-2.0"   # what the GitHub API reports for this dual license
 language = "Rust"
 policy = "adapt"
-last_reviewed = "0.189.0"
+last_reviewed = "0.193.0"
 tag_pattern = '^\d+\.\d+\.\d+$'
 focus = ["tool_surface", "context_pruning", "verification", "sandbox"]
 
@@ -262,7 +262,7 @@ repo = "letta-ai/letta-code"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v0.34.98"
+last_reviewed = "v0.34.111"
 focus = ["memory", "secrets", "compaction"]
 
 [[harness]]

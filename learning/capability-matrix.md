@@ -44,9 +44,9 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | hermes-agent | v2026.9.24 | 0169, 0170 |
 | deepagents | deepagents-code==0.2.19 | 0171 |
 | oh-my-pi | v19.4.10 | 0172 |
-| vtcode | 0.189.0 | 0185 |
+| vtcode | 0.193.0 | 0185 |
 | forgecode | v2.14.0 | — |
-| letta-code | v0.34.98 | — |
+| letta-code | v0.34.111 | — |
 | kimi-code | @moonshot-ai/kimi-code@2.9.1 | — |
 | warp | master@81190eb (manual review, clean-room) | — |
 | codewhale | v0.10.5 | — |
