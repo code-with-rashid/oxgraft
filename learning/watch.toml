@@ -43,7 +43,7 @@ repo = "anomalyco/opencode"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v2.5.1"
+last_reviewed = "v2.6.7"
 tag_pattern = "^v\\d+\\.\\d+\\.\\d+$"
 focus = ["approval", "sessions", "server_api"]
 
@@ -54,7 +54,7 @@ repo = "anthropics/claude-code"
 license = "proprietary"
 language = "TypeScript"
 policy = "reference"
-last_reviewed = "v2.1.346"
+last_reviewed = "v2.1.354"
 focus = ["context", "skills", "hooks", "subagents"]
 notes = "The public repo holds issues, plugins and the changelog, not the source."
 
