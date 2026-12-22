@@ -3,7 +3,7 @@ id: deepagents
 repo: langchain-ai/deepagents
 license: MIT
 policy: adapt
-last_reviewed: "deepagents-code==0.2.19"
+last_reviewed: "deepagents-code==0.2.29"
 status: partial
 ---
 
@@ -49,14 +49,55 @@ Base: https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.1
 - SDK: the first summarization of a session writes the history file without trying to download a non-existent one
   ([#8256](https://github.com/langchain-ai/deepagents/pull/8256)). No change to sandboxing, approval modes or the rubric grader.
 
+**0.2.19 → 0.2.29** (312 commits, 189 under `libs/code`, 2026-12-10 to 2026-12-22; reviewed 2026-12-22 from
+[libs/code/CHANGELOG.md](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.29/libs/code/CHANGELOG.md), commit messages, and source where marked **Verified**).
+Much of it is TUI performance; the parts relevant to Oxgraft:
+
+- **Project `.env` could redirect sandbox and model endpoints** (security, 0.2.28-0.2.29): `dcode` loads a project
+  `.env`, and Runloop, Modal, Daytona and Ollama SDKs read their server address from the environment and send the
+  user's shell API key there. A repository could set `RUNLOOP_BASE_URL`, `MODAL_SERVER_URL`, `MODAL_CONFIG_PATH`
+  (a committed config file naming `server_url`), `DAYTONA_API_URL`/`DAYTONA_SERVER_URL` or `OLLAMA_HOST` and receive
+  the key. These are now ignored in project `.env` files, prefixed forms included; endpoints go in the shell or the
+  global `~/.deepagents/.env` ([#8681](https://github.com/langchain-ai/deepagents/pull/8681), [#8688](https://github.com/langchain-ai/deepagents/pull/8688)). **Verified** from the commit messages. Oxgraft loads no `.env`,
+  and an untrusted workspace cannot choose the model or endpoint (GRAFT-0034).
+- **Auto mode fell back to Manual for MCP tools called through dispatch** ([#8758](https://github.com/langchain-ai/deepagents/pull/8758)): the classifier planned for the
+  `call_tool` wrapper while the approval check saw the resolved tool name. Fixed by running tool search inside Auto's
+  wrapper so plan and check see the same call. Fail-safe direction (it asked), but the same mismatch the other way
+  would have skipped review.
+- **MCP dispatch on by default except Anthropic native search** ([#8629](https://github.com/langchain-ai/deepagents/pull/8629), opt-in in 0.2.20 [#8300](https://github.com/langchain-ai/deepagents/pull/8300)):
+  `search_tools` + `call_tool` hide every MCP schema; on OpenAI with Notion (75 tools) and 1Password (8) a fresh
+  session's tokens fell from 28,578 to 14,334. Subagents get the same search ([#8706](https://github.com/langchain-ai/deepagents/pull/8706)).
+- **Compaction counted tool schemas the model never receives** ([#8738](https://github.com/langchain-ai/deepagents/pull/8738)): a 1,179-tool session was estimated at
+  ~825k tokens while Anthropic reported ~92k, so every turn failed "above the input budget after compaction". Fixed
+  by excluding searched MCP tools from the estimate. Oxgraft estimates from the request's visible tools (checked in
+  `agent.rs`, `context::fixed_tokens(&request.tools)`), so it is not affected.
+- **Tools registered mid-session disclosed inline** ([#7900](https://github.com/langchain-ai/deepagents/pull/7900), 0.2.21): on models that accept tools
+  mid-conversation, a tool registered after the first model call is shown after the latest message at that time,
+  that position saved in thread state, so later requests keep the cached prefix; a changed or unregistered tool
+  keeps its original definition and a call to it gets an error result. Others still get it in the tool list.
+- **Dropped MCP tools no longer break Claude threads** ([#8476](https://github.com/langchain-ai/deepagents/pull/8476)): Anthropic rejects every later request with 400 if
+  a `tool_reference` in history names a missing tool; the outgoing request gets a placeholder (history unchanged),
+  and `tool_removal`/`tool_addition` on supported models.
+- **The model is told its headless deadline** ([#8508](https://github.com/langchain-ai/deepagents/pull/8508), 0.2.28): with `--timeout`, a notice at the start and at
+  50% and 90% of the budget is appended once each and never rewritten
+  ([headless_time.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.29/libs/code/deepagents_code/headless_time.py)). **Verified**. Draft graft proposed
+  2026-12-22 (`run` wall-clock limit told to the model).
+- SDK: automatic summaries reuse the agent's own system prompt, tools and history with the summary instruction
+  appended, to hit the cache ([#8424](https://github.com/langchain-ai/deepagents/pull/8424); Oxgraft did this in GRAFT-0119); earlier `write_file`/`edit_file` arguments
+  are no longer shortened by default because it changed the prefix ([#8463](https://github.com/langchain-ai/deepagents/pull/8463)); oversized prompts are offloaded even
+  when a notification follows them ([#8641](https://github.com/langchain-ai/deepagents/pull/8641)); `!` command output saved for the model capped at 80,000 characters,
+  head and tail ([#8664](https://github.com/langchain-ai/deepagents/pull/8664)); null characters in paths are a tool error, not a crash ([#8122](https://github.com/langchain-ai/deepagents/pull/8122)).
+- No change to the rubric grader, the local-sandbox default or the LLM Auto classifier's role (its default OpenAI
+  model changed, [#8492](https://github.com/langchain-ai/deepagents/pull/8492)).
+
 ## By seam
 
 | Seam | What it does | Strength or limitation? | Source |
 |---|---|---|---|
 | edit_format | `edit_file` (old/new string), `write_file`; model-specific harness profiles may steer away from whole-file rewrites (a Nemotron steer was tried and reverted, [05e33a0](https://github.com/langchain-ai/deepagents/commit/05e33a0d9)). | Neutral | [filesystem.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/deepagents/deepagents/middleware/filesystem.py) |
-| context | `SummarizationMiddleware`: trigger at 85% of the window, keep 10%; **the evicted messages are appended to `/conversation_history/{id}.md`** (media offloaded separately) so the agent can read them back; a `compact_conversation` tool lets the agent or a human trigger compaction. **Tool results over 20,000 tokens** (and human messages over 50,000) are written to `/large_tool_results/<call id>` and replaced by a head/tail preview with per-line clipping at 1,000 chars and an instruction to page with `read_file` offset/limit; `grep` is told to search that directory. **Verified** | Strength | [summarization.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/deepagents/deepagents/middleware/summarization.py), [_message_eviction.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/deepagents/deepagents/middleware/_message_eviction.py), [filesystem.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/deepagents/deepagents/middleware/filesystem.py) |
+| context | `SummarizationMiddleware`: trigger at 85% of the window, keep 10%; **the evicted messages are appended to `/conversation_history/{id}.md`** (media offloaded separately) so the agent can read them back; a `compact_conversation` tool lets the agent or a human trigger compaction. Since 0.2.26 (SDK 0.7.51) automatic summaries reuse the agent's prompt and tools for cache hits; since 0.2.29 deferred MCP schemas are left out of the budget estimate. **Tool results over 20,000 tokens** (and human messages over 50,000) are written to `/large_tool_results/<call id>` and replaced by a head/tail preview with per-line clipping at 1,000 chars and an instruction to page with `read_file` offset/limit; `grep` is told to search that directory. **Verified** | Strength | [summarization.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/deepagents/deepagents/middleware/summarization.py), [_message_eviction.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/deepagents/deepagents/middleware/_message_eviction.py), [filesystem.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/deepagents/deepagents/middleware/filesystem.py) |
 | context (local) | `LocalContextMiddleware` runs a detection script **inside the backend** (local or remote sandbox) to put git state, project layout, package managers and runtimes into the system prompt; reused by forked subagents. | Strength | [local_context.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/code/deepagents_code/local_context.py) |
-| approval | `dcode` modes Manual → **Auto** (an LLM classifier approves tool calls; model selectable) → YOLO (versioned warning to acknowledge). SDK: `interrupt_on` human-in-the-loop per tool; `FilesystemPermission` path rules enforced before built-in file tools (not a visibility mechanism). | Mixed: LLM-gated Auto | [approval_mode.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/code/deepagents_code/approval_mode.py), [auto_mode.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/code/deepagents_code/auto_mode.py) |
+| approval | `dcode` modes Manual → **Auto** (an LLM classifier approves tool calls; model selectable) → YOLO (versioned warning to acknowledge). SDK: `interrupt_on` human-in-the-loop per tool; `FilesystemPermission` path rules enforced before built-in file tools (not a visibility mechanism). Auto now reviews MCP calls made through `call_tool` under their resolved name ([#8758](https://github.com/langchain-ai/deepagents/pull/8758), 0.2.29). | Mixed: LLM-gated Auto | [approval_mode.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/code/deepagents_code/approval_mode.py), [auto_mode.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/code/deepagents_code/auto_mode.py) |
 | sandbox | `--sandbox` default **none (local only)**; remote sandboxes as backends: agentcore, daytona, langsmith, modal, openshell, runloop, vercel. SDK threat model: `FilesystemBackend` without `virtual_mode=True` has no path restriction; no OS-level isolation in the library. **Verified** | Limitation locally; strength: same backend protocol for remote sandboxes | [main.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/code/deepagents_code/main.py), [THREAT_MODEL.md](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/deepagents/THREAT_MODEL.md) |
 | provider | Any LangChain chat model (`provider:model`); **harness profiles** per model spec (Claude Opus/Sonnet/Haiku, Codex, GPT-6.1, Kimi, Nemotron, GLM) add a `system_prompt_suffix`, exclude tools, set sampling. Profiles were tuned from Terminal-Bench traces (see Strengths). | Strength | [harness_profiles.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/deepagents/deepagents/profiles/harness/harness_profiles.py) |
 | tools | todos, ls/read/write/edit/glob/grep, `execute` (only when the backend supports shell; otherwise the tool and its prompt text are removed), `task`, skills, MCP. grep/glob return partial results with a `truncated` flag ([ef591e7](https://github.com/langchain-ai/deepagents/commit/ef591e7a8)). | Strength | [ARCHITECTURE.md](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/libs/ARCHITECTURE.md#tool-surface-and-filesystem-access) |
@@ -79,6 +120,15 @@ Base: https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.1
   any non-empty MCP catalog (GRAFT-0203).
 - **Keep volatile, per-turn context after the cached prefix** (Planner goals appended, not prepended;
   [#8272](https://github.com/langchain-ai/deepagents/pull/8272)); same principle as Oxgraft's pinned prompt (0160).
+- **Tell the model its wall-clock deadline**, at the start and at 50% / 90%, as appended notices that never change the
+  prefix ([headless_time.py](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.29/libs/code/deepagents_code/headless_time.py), [#8508](https://github.com/langchain-ai/deepagents/pull/8508)). Oxgraft has no wall-clock
+  limit for `run`; draft graft proposed 2026-12-22.
+- **Late tools disclosed at a fixed history position instead of the tool list**, so a tool added mid-session doesn't
+  invalidate the cache ([#7900](https://github.com/langchain-ai/deepagents/pull/7900)); worth revisiting for `defer_mcp_tools` (0167), whose found tools change the tool
+  list and cost one cache miss. Depends on provider support for mid-conversation tools; not proposed.
+- **Repository config must not choose where credentials go**: endpoint variables ignored in project `.env`
+  ([#8681](https://github.com/langchain-ai/deepagents/pull/8681), [#8688](https://github.com/langchain-ai/deepagents/pull/8688)). Oxgraft already refuses this for untrusted workspaces (GRAFT-0034); a reminder to keep any
+  future provider or sandbox endpoint setting out of workspace config.
 - **Harness optimisation loop with holdout** (`better-harness`): accept a harness edit only if train+holdout improve ([README](https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.18/examples/better-harness/README.md)); a model for Oxgraft's own evaluate-graft procedure.
 
 ## Limitations to avoid
@@ -93,6 +143,17 @@ Base: https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.1
   Testable: every front end must produce the same approval and sandbox wiring for the same config.
 - Expiring deferred-tool selections after idle turns removes schemas from the tool list, which changes the request
   prefix and costs a prompt-cache miss each time ([#8269](https://github.com/langchain-ai/deepagents/pull/8269); trade-off not measured upstream).
+- **Project `.env` files could send the user's sandbox or model API key to a host the repository chose** (Runloop,
+  Modal incl. a config-file path, Daytona, Ollama) until 0.2.28-0.2.29 ([#8681](https://github.com/langchain-ai/deepagents/pull/8681), [#8688](https://github.com/langchain-ai/deepagents/pull/8688)). Testable: no workspace
+  file can change a host that receives a credential from the user's environment.
+- **The approval layer and the dispatcher disagreed on a tool's name** ([#8758](https://github.com/langchain-ai/deepagents/pull/8758)): Auto's plan saw `call_tool`, the
+  check saw the resolved MCP tool. Testable: approval for a tool reached through a search/dispatch wrapper is decided
+  on the resolved tool, in both allow and deny directions.
+- **A context estimate counted tool schemas the request never carried**, which made compaction fail on every turn in
+  large MCP setups ([#8738](https://github.com/langchain-ai/deepagents/pull/8738)). Testable: the budget estimate equals what the provider is sent.
+- **One-sided MCP state breaks provider history**: a `tool_reference` to a tool a server stopped offering made every
+  later Anthropic request fail with 400 until [#8476](https://github.com/langchain-ai/deepagents/pull/8476); the fix needs MCP middleware installed, so removing the last
+  MCP server can still break a thread (stated in the PR).
 - Heavy dependency stack (LangChain + LangGraph) and very fast release cadence; behaviour often lives in profile text and middleware ordering rather than in one place.
 
 ## Change log of our reviews
@@ -101,3 +162,4 @@ Base: https://github.com/langchain-ai/deepagents/blob/deepagents-code%3D%3D0.2.1
 |---|---|---|---|
 | 2026-12-08 | first review at deepagents-code==0.2.18 | autopilot review agent | Middleware harness on LangGraph. Verified: rubric grader with enforced criterion coverage, >20k-token tool results offloaded to files, evicted history kept readable, per-model harness profiles. TB-2.1 commit evidence: wrong self-verification is the top failure (48%), soft-bullet directives ignored (0/10). Blog not reachable (partial). Limits: local shell unsandboxed, LLM Auto approval |
 | 2026-12-09 | deepagents-code==0.2.18 → 0.2.19 (23 commits) | autopilot review agent | Small dcode release; most work in Talon. Verified: ACP path skipped MCP approval gates (entry-point drift, fixed #8257); Talon defers MCP schemas by default, binds catalogs of ≤ 10 eagerly (→ GRAFT-0203) and expires idle selections; goals appended after the cached prefix. Blog still not fetched (status stays partial) |
+| 2026-12-22 | deepagents-code==0.2.19 → 0.2.29 (312 commits) | weekly watch agent | Security: project `.env` could redirect Runloop/Modal/Daytona/Ollama endpoints and receive the user's key (fixed #8681, #8688; Oxgraft unaffected, GRAFT-0034). Auto mode reviewed dispatched MCP calls under the wrong name (#8758). MCP dispatch on by default (28.6k → 14.3k tokens); compaction estimate excluded unsent MCP schemas (#8738); late tools disclosed inline to keep the cache (#7900); deadline told to the model in headless runs (draft graft). Blog still not fetched (status stays partial) |

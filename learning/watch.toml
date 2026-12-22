@@ -219,7 +219,7 @@ repo = "langchain-ai/deepagents"
 license = "MIT"
 language = "Python"
 policy = "adapt"
-last_reviewed = "deepagents-code==0.2.19"
+last_reviewed = "deepagents-code==0.2.29"
 tag_pattern = '^deepagents-code==\d+\.\d+\.\d+$'
 focus = ["rubric_grader", "tool_result_offload", "compaction"]
 
@@ -306,7 +306,7 @@ repo = "1jehuang/jcode"
 license = "MIT"
 language = "Rust"
 policy = "adapt"
-last_reviewed = "v1.5.0"
+last_reviewed = "v1.11.8"
 tag_pattern = '^v\d+\.\d+\.\d+$'  # skips selfdev-linux-*, mobile-*, v1.0.0-preview.* tags
 focus = ["prompt_cache_monitor", "search_tool", "command_risk", "swarm"]
 

@@ -42,7 +42,7 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | mini-swe-agent | v3.1.0 | 0007 |
 | crush | v1.0.0 (clean-room) | 0047, 0125 (proposed 0220, 0222) |
 | hermes-agent | v2026.9.24 | 0169, 0170 |
-| deepagents | deepagents-code==0.2.19 | 0171 |
+| deepagents | deepagents-code==0.2.29 | 0171 (0203 trial; draft: `run` wall-clock limit told to the model) |
 | oh-my-pi | v19.8.9 | 0172 |
 | vtcode | 0.193.0 | 0185 |
 | forgecode | v2.14.0 | — |
@@ -50,7 +50,7 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | kimi-code | @moonshot-ai/kimi-code@2.10.2 | — |
 | warp | master@81190eb (manual review, clean-room) | — |
 | codewhale | v0.10.5 | — |
-| jcode | v1.5.0 | — (proposed 0188–0190) |
+| jcode | v1.11.8 | — (0188–0190 trial; draft: batched history-image window) |
 | deepcode | v2.5.0 | — (proposed 0191–0193) |
 | freehand | v0.1.6 | — (proposed 0197–0199, 0210) |
 | janus | v0.3.2 | — (proposed 0200) |
