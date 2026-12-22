@@ -46,8 +46,21 @@ pub fn is_inert(command: &str) -> bool {
     if name.contains('=') || name.starts_with('-') || name.contains(['"', '\'']) {
         return false;
     }
+    // Quotes are removed before an option is read: `sort '-o' f` is `sort -o
+    // f` (review fix, iteration 943).
+    let unquoted: Vec<String> = args.iter().map(|a| a.replace(['"', '\''], "")).collect();
+    let args: Vec<&str> = unquoted.iter().map(String::as_str).collect();
+    // A long option GNU getopt accepts abbreviated: `--out=f` and `--o f` are
+    // `--output` (review fix, iteration 943).
+    let abbreviates = |a: &str, full: &str, min: usize| {
+        let name = a.split('=').next().unwrap_or(a);
+        name.starts_with("--") && name.len() >= min && full.starts_with(name)
+    };
+    // A cluster of short options: `-uo f` holds `-o f` (review fix, iteration 943).
+    let cluster_has = |a: &str, flags: &[char]| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(flags);
     let mutating = |a: &&str| {
         a.starts_with("--output")
+            || abbreviates(a, "--output", 3)
             || a.starts_with("--exec")
             || a.starts_with("--pre")
             || (a.starts_with("-o") && !a.starts_with("--"))
@@ -61,7 +74,15 @@ pub fn is_inert(command: &str) -> bool {
             )
         }),
         // `sort -o file` writes; `rg --pre cmd` runs code; `sort --compress-program` runs code.
-        "sort" => !args.iter().any(|a| mutating(a) || a.starts_with("--compress")),
+        // `sort -uo f`; `sort --co=prog` is `--compress-program=prog`.
+        "sort" => !args.iter().any(|a| {
+            mutating(a)
+                || cluster_has(a, &['o'])
+                || a.starts_with("--compress")
+                || abbreviates(a, "--compress-program", 4)
+        }),
+        // `tree -no f` writes `f`; `tree -RH .` writes `00Tree.html` into every directory.
+        "tree" => !args.iter().any(|a| mutating(a) || cluster_has(a, &['o', 'R'])),
         _ => READERS.contains(&name) && !args.iter().any(mutating),
     }
 }
@@ -158,6 +179,10 @@ mod tests {
             "find . -name Cargo.toml",
             "wc -l src/main.rs",
             "rg fn crates",
+            // Still inert after review fix 943 (SPEC-0002 AC139).
+            "sort -u in.txt",
+            "sort -rn in.txt",
+            "tree -L 2 src",
         ] {
             assert!(is_inert(c), "{c} should be inert");
         }
@@ -181,6 +206,16 @@ mod tests {
             "find . -delete",
             "find . -exec rm {} ;",
             "sort -o out.txt in.txt",
+            // SPEC-0002 AC139: clusters, abbreviations and quotes (review fix, iteration 943).
+            "sort -uo out.txt in.txt",
+            "sort --out=out.txt in.txt",
+            "sort --o out.txt in.txt",
+            "sort --co=sh in.txt",
+            "sort '-o' out.txt in.txt",
+            "sort -\"o\" out.txt in.txt",
+            "tree -no out.txt",
+            "tree -RH . src",
+            "grep --outp=x y",
             "rg --pre ./evil x",
             "cargo test",
             "rm -rf x",

@@ -587,3 +587,10 @@ tools beat many overlapping ones) that is safe by default.
   at startup, `Client::request`), the server's text is still cut at 300
   characters and its `<untrusted`/`</untrusted` are defused the same way,
   so it cannot pose as a fence tag.
+- **AC139** (review fix, iteration 943; amends AC8) Under `inert_reads` an
+  option is read after quote removal (`sort '-o' f`), a GNU long option is
+  read when abbreviated (`sort --out=f`, `--o f`, `--co=prog`), and a cluster
+  of short options is read letter by letter (`sort -uo f`, `tree -no f`,
+  `tree -RH .`): each of these writes a file or runs a program, so it asks.
+  `sort -u`, `sort -rn` and `tree -L 2` stay inert. Learned from letta-code
+  v0.34.111, which fixed the same gaps in its read-only list.
