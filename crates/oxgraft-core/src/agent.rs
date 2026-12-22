@@ -982,6 +982,13 @@ fn run_parallel(jobs: &[Job<'_>], env: &ToolEnv<'_>) -> Vec<Option<Ran>> {
     results.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Command and tool output with each NUL byte written as `\0` (SPEC-0003
+/// AC185): `find -print0` output kept raw goes to every later request as
+/// `\u0000`, which some gateways reject (claude-code 2.1.354).
+fn without_nul(text: String) -> String {
+    if text.contains('\0') { text.replace('\0', "\\0") } else { text }
+}
+
 /// What the model is told about shell confinement (GRAFT-0147, after Codex): a
 /// sandboxed command that fails with "permission denied" or a network error is
 /// otherwise retried or worked around blindly. Nothing is added when commands run
@@ -2518,7 +2525,7 @@ impl<'a> Agent<'a> {
                             return self.finish(session, depth, emit, Status::Stopped(reason), turn, usage, final_text);
                         }
                         finish_failures += 1;
-                        let out = self.config.secrets.mask(&out);
+                        let out = without_nul(self.config.secrets.mask(&out));
                         emit(&Event::Warning { message: format!("finish check `{check}` failed; continuing") });
                         session.messages.push(Message::user(format!(
                             "[The task is not done: the check `{check}` failed. Fix the problems below, then finish \
@@ -2652,7 +2659,8 @@ impl<'a> Agent<'a> {
                         for event in &events {
                             emit(event);
                         }
-                        let output = ToolOutput { content: self.config.secrets.mask(&output.content), ..output };
+                        let output =
+                            ToolOutput { content: without_nul(self.config.secrets.mask(&output.content)), ..output };
                         let output = self.admit_tool_images(session, &results, output, depth);
                         emit(&Event::ToolResult {
                             id: id.clone(),
@@ -2730,7 +2738,7 @@ impl<'a> Agent<'a> {
                     output.content.insert_str(0, &crate::tool_input::repair_note(notes));
                 }
                 // Known secret values never enter the history or the event stream (GRAFT-0145).
-                let output = ToolOutput { content: self.config.secrets.mask(&output.content), ..output };
+                let output = ToolOutput { content: without_nul(self.config.secrets.mask(&output.content)), ..output };
                 let output = self.admit_tool_images(session, &results, output, depth);
                 emit(&Event::ToolResult {
                     id: id.clone(),
@@ -2785,7 +2793,7 @@ impl<'a> Agent<'a> {
                 } else {
                     verify_failures += 1;
                     emit(&Event::Warning { message: format!("verify command `{command}` failed") });
-                    let out = self.config.secrets.mask(&out);
+                    let out = without_nul(self.config.secrets.mask(&out));
                     results.push(Block::text(format!(
                         "[Automatic check `{command}` failed after your changes. Fix the problems below.]\n{out}"
                     )));

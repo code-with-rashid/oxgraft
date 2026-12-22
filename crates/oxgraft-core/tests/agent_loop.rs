@@ -6079,3 +6079,24 @@ fn a_writer_marks_the_scratchpad_as_the_users_workspace() {
     assert!(oxgraft_core::scratchpad::remove(&settings, &run.session.id, &ws.0).is_empty());
     assert!(!run.dir.exists());
 }
+
+// SPEC-0003 AC185: NUL bytes a command prints (`find -print0`) reach neither
+// the history nor the tool_result event; each is written as `\0`.
+#[test]
+fn nul_bytes_in_command_output_are_written_out() {
+    let ws = Ws::new("nul-output");
+    let (status, events, session) = run_with(
+        &ws,
+        json!({"turns": [
+            {"tool_calls": [{"name": "bash", "input": {"command": "printf 'a\\0b\\0'"}}]},
+            {"text": "done"}
+        ]}),
+        |_| {},
+        None,
+    );
+    assert_eq!(status, Status::Done);
+    let results = tool_results(&events);
+    assert!(results[0].1.contains("a\\0b\\0"), "{results:?}");
+    let history = serde_json::to_string(&session.messages).unwrap();
+    assert!(!history.contains('\0') && !history.contains("\\u0000"), "{history}");
+}

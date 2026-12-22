@@ -748,3 +748,9 @@ trips. Every step is an event on the protocol stream.
 - **AC184** (GRAFT-0221, with GRAFT-0160 AC23) The pinned prompt's
   instruction diff reads a block tag with `also="…"` as its file, so its
   changed lines are grouped under that file.
+- **AC185** (review fix, iteration 949; after Claude Code 2.1.354, reference)
+  Each NUL byte in a tool's output (a command's `find -print0`, background
+  output, MCP text) and in an automatic or finish check's output is written
+  as the two characters `\0` before the result enters the history or the
+  `tool_result` event, so no later request carries `\u0000`, which some
+  gateways reject. Other text is unchanged.
