@@ -3,7 +3,7 @@
 The handoff file. Every agent session reads this first and updates it last.
 Keep it short: current truth, not history (history is in git and `learning/`).
 
-_Last updated: 2026-12-22: weekly harness watch (both the 12-15 and 12-22 scheduled runs, done together on 12-22), iterations 943–947, by a Claude Code agent session. Before that, 2026-12-12: maintainer decisions on the top five open questions, built on branch `ccr-5b53497d-kxyrin` (draft PR #4) as iterations 919–942 (923, 927, 938–939 unused), by a Claude Code agent session. Earlier: autonomous catch-up, iterations 157–918 (see the iteration log for gaps)._
+_Last updated: 2026-12-22: weekly harness watch (both the 12-15 and 12-22 scheduled runs, done together on 12-22), iterations 943–950 (948 unused), by a Claude Code agent session. Before that, 2026-12-12: maintainer decisions on the top five open questions, built on branch `ccr-5b53497d-kxyrin` (draft PR #4) as iterations 919–942 (923, 927, 938–939 unused), by a Claude Code agent session. Earlier: autonomous catch-up, iterations 157–918 (see the iteration log for gaps)._
 
 **Branches:** `main` has iterations 1–156. Draft PR #4 (`ccr-5b53497d-kxyrin`)
 adds the 2026-12-08 catch-up, done autonomously while the maintainer is away:
@@ -17,7 +17,7 @@ of the harness-watch issue (Tuesdays). Nothing in PR #4 changes
 `profiles/default.toml`. None of it has been tried against a real model yet;
 the maintainer's real-model test is still the next step.
 
-**2026-12-22 (weekly harness watch, iterations 943–947).** The weekly
+**2026-12-22 (weekly harness watch, iterations 943–950).** The weekly
 scheduled run for 12-15 fired late, together with 12-22, so one round
 covered both. All 23 harnesses with new releases were reviewed at their
 latest tags (`pnpm watch --git` shows 0 behind), CodebuffAI/freebuff was
@@ -39,8 +39,14 @@ each fixed with a spec criterion and tests:
 - 947 (GRAFT-0229): a model that wrote back a file it had read with a
   masked secret replaced the key with the literal `<secret-hidden>`; `write`
   and `edit` now refuse a change that adds the marker (SPEC-0002 AC141).
-New questions are in group 12 below; things noticed but not yet checked
-are queued in `learning/autopilot.md`.
+Five follow-ups from the reviews were then checked: two more fixes, 949
+(a NUL byte in tool output went into history as `\u0000` and was resent in
+every later request; it is now written as `\0`, SPEC-0003 AC185) and 950
+(on Windows, `sh.exe` was looked up in relative `PATH` entries too, so a
+workspace could plant one; SPEC-0002 AC142). `find -prune -delete`, repo
+`.mcp.json` versus user MCP secrets, and 429 retries in the fallback chain
+were checked and are fine (details in `learning/autopilot.md`). New
+questions are in group 12 below.
 
 **2026-12-12 (maintainer decisions, iterations 919–942).** The maintainer
 decided the top five open questions: ADR 0020 accepted (option B, C as the
@@ -486,7 +492,13 @@ closed by the sandbox, not by more parsing.
 5. **freebuff is watched as `manual`** (no tags since May; every commit is
    a snapshot sync from a private repo). Its own agent runs shell and
    writes with no approval and no sandbox. Keep watching, or ignore?
-6. **zsh coverage** (945): `disable -r`, `zmodload` and global aliases are
+6. **A repo `.mcp.json` server with the same name as a user server
+   replaces it silently** (checked 2026-12-22: it gets none of the user
+   entry's `env` or `headers`, so no secret leaks). Warn when it happens?
+7. **A Git for Windows installed inside the start directory is no longer
+   used for `sh.exe`** (950): the price of skipping workspace `PATH`
+   entries. Acceptable?
+8. **zsh coverage** (945): `disable -r`, `zmodload` and global aliases are
    still not modelled; the rails read `=rm` as `rm` in bash too (asks).
 
 **Answered since asked** (dropped from the list):
