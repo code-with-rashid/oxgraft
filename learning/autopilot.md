@@ -36,11 +36,11 @@ logs one line under **Log**, and pushes. Humans may reorder or add items.
 
 ### Improve the harness
 - [ ] Implement the highest-value proposed grafts as trial strategies (implement-graft skill) (GRAFT-0214 done as trial setting 870–872)
-- [ ] (2026-12-22 watch, not yet checked) `find -prune -delete` also deletes the pruned folder (claude-code 2.1.35x refuses it): does the rails/rules path ask?
-- [ ] (2026-12-22 watch) NUL bytes in command output: do they break later provider requests?
-- [ ] (2026-12-22 watch) Windows `shell_kind()` searches relative PATH entries for `sh.exe` (bash.rs); MCP and headers code skip them (mistral-vibe 3.2.5 fixed the same)
-- [ ] (2026-12-22 watch) Can a trusted repo's `.mcp.json` name a user-level MCP secret? (copilot-cli 1.0.125 fixed repo plugins reading user MCP secrets)
-- [ ] (2026-12-22 watch) 429 retried at two layers inside the fallback chain (GRAFT-0200)? qwen-code 0.30.9 fixed the same multiplication
+- [x] (2026-12-22 watch) `find -prune -delete` also deletes the pruned folder (claude-code 2.1.35x refuses it): does the rails/rules path ask? Fine, no change (948 unused): probed, `inert_reads` never allows `-delete`, so `find x -prune -delete` asks like `find x -delete`; `find . -prune -delete`, `find -prune -delete`, `find * …`, `find src/.. …` and `-prune -o … -delete` from the root are rails
+- [x] (2026-12-22 watch) NUL bytes in command output: do they break later provider requests? Fixed (949, SPEC-0003 AC185): reproduced `a\u0000b` in the history; core now writes NUL in tool and check output as `\0`
+- [x] (2026-12-22 watch) Windows `shell_kind()` searches relative PATH entries for `sh.exe` (bash.rs); MCP and headers code skip them (mistral-vibe 3.2.5 fixed the same). Fixed (950, SPEC-0002 AC142): only absolute entries outside the current directory
+- [x] (2026-12-22 watch) Can a trusted repo's `.mcp.json` name a user-level MCP secret? (copilot-cli 1.0.125 fixed repo plugins reading user MCP secrets) Fine, no change (951 unused): probed, a same-named repo server replaces the user's entry whole and gets none of its `env`/`headers`; `${VAR}`/`env_vars` reach only Oxgraft's environment, which a trusted repo's hooks already inherit, and editing `.mcp.json` voids trust (fingerprint)
+- [x] (2026-12-22 watch) 429 retried at two layers inside the fallback chain (GRAFT-0200)? qwen-code 0.30.9 fixed the same multiplication. Fine, no change (952 unused): providers never retry; the chain asks each model at most once per call; probed under core retries, two always-429 models get 6 requests each (the policy's attempts), a Retry-After paces them, one over 60 s stops at 1 each
 - [x] Known problem: the `context` seam is selected but never consulted by the loop (ADR 0008, GRAFT-0111)
 - [x] Backlog: parallel read-only tool calls (trial: GRAFT-0173, `parallel_reads`)
 - [x] Backlog: sandbox network egress via an allowlisting proxy (trial: GRAFT-0174, ADR 0013)
@@ -667,3 +667,4 @@ last commit time, so neighbours can be a few minutes out of order.
 - 2026-12-10 06:17: quick review of 914–917: one serious gap (a `declare -n` nameref splits a quoted refspec into a force push) fixed in 918 with Basic first-colon split and MCP defuse dedupe; remaining minor items recorded in STATUS.md; full check (check-152) passes.
 - 2026-12-10 07:22: autopilot stopped (07:00 deadline reached); hourly scheduled task disabled. Last push 521264f, CI green on Linux, macOS and Windows. Next steps for a maintainer: STATUS.md "Decisions waiting for a maintainer" and the known open issues in its handoff paragraph.
 - 2026-12-22 04:46: weekly harness watch (12-15 and 12-22 runs together): 23 harnesses reviewed, freebuff added, oh-my-hermes ignored, GRAFT-0227–0241 recorded; fixes 943–947 (inert_reads option parsing, no redirects on model requests, zsh precommand words, bounded stdio MCP messages, no secret placeholder written back). Five follow-ups queued above.
+- 2026-12-22 05:20: the five 2026-12-22 watch questions checked: NUL bytes in tool output fixed (949, SPEC-0003 AC185), Windows `sh.exe` from relative or workspace PATH entries fixed (950, SPEC-0002 AC142); `find -prune -delete`, repo `.mcp.json` vs user MCP secrets and 429s in the fallback chain probed and fine (948, 951, 952 unused).
