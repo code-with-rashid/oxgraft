@@ -136,7 +136,7 @@ pub(crate) mod testing {
 
     impl oxgraft_seams::SecretMask for Masker {
         fn mask(&self, text: &str) -> String {
-            text.replace(self.0, "<secret-hidden>")
+            text.replace(self.0, oxgraft_seams::SECRET_PLACEHOLDER)
         }
 
         fn stream(&self) -> Box<dyn oxgraft_seams::SecretStream> {
@@ -156,7 +156,7 @@ pub(crate) mod testing {
             let mut out = String::new();
             while let Some(i) = self.pending.find(self.secret) {
                 out.push_str(&self.pending[..i]);
-                out.push_str("<secret-hidden>");
+                out.push_str(oxgraft_seams::SECRET_PLACEHOLDER);
                 self.pending.drain(..i + self.secret.len());
             }
             let len = self.pending.len();
@@ -168,7 +168,7 @@ pub(crate) mod testing {
         }
 
         fn finish(&mut self) -> String {
-            std::mem::take(&mut self.pending).replace(self.secret, "<secret-hidden>")
+            std::mem::take(&mut self.pending).replace(self.secret, oxgraft_seams::SECRET_PLACEHOLDER)
         }
     }
 

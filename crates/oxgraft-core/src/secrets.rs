@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 /// What a masked value is replaced with.
-pub const PLACEHOLDER: &str = "<secret-hidden>";
+pub const PLACEHOLDER: &str = oxgraft_seams::SECRET_PLACEHOLDER;
 
 /// Values shorter than this are never masked: short strings occur in ordinary
 /// output and masking them would corrupt it.

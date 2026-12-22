@@ -1,5 +1,7 @@
 use oxgraft_seams::model::sniff_image;
-use oxgraft_seams::{Action, EditFormat, Tool, ToolContext, ToolErrorKind, ToolImage, ToolOutput, ToolSpec};
+use oxgraft_seams::{
+    Action, EditFormat, SECRET_PLACEHOLDER, Tool, ToolContext, ToolErrorKind, ToolImage, ToolOutput, ToolSpec,
+};
 use serde_json::{Value, json};
 
 use crate::beneath::{self, Access, OpenError};
@@ -131,6 +133,27 @@ fn too_large_len(len: u64, limit: u64, shown: &str) -> Option<String> {
 
 /// The refusal for files that are not valid UTF-8 (GRAFT-0113, after Claude Code
 /// 2.1.333 and OpenCode 2.4.6 refusing files they can't round-trip).
+/// How often the secret mask's marker occurs in `bytes`.
+fn placeholders(bytes: &[u8]) -> usize {
+    let marker = SECRET_PLACEHOLDER.as_bytes();
+    bytes.windows(marker.len()).filter(|w| *w == marker).count()
+}
+
+/// `write`/`edit` refuse a change that leaves more secret-mask markers in a
+/// file than it has now (a new file has none): tool output shows a known
+/// secret as the marker, and writing that text back would replace the real
+/// value with it (SPEC-0002 AC141, after crush and vtcode).
+fn adds_placeholder(before: Option<&[u8]>, after: &[u8], shown: &str) -> Option<String> {
+    (placeholders(after) > before.map_or(0, placeholders)).then(|| {
+        format!(
+            "refused, `{shown}` unchanged: the text holds `{SECRET_PLACEHOLDER}`, a placeholder for a hidden \
+             secret, not the secret itself; the real value can't be written back through it. Leave that line as \
+             it is in the file and change only the other lines (e.g. `edit` on those lines), or ask the user to \
+             make the change."
+        )
+    })
+}
+
 fn non_utf8(shown: &str) -> String {
     format!("`{shown}` is not valid UTF-8; not edited (use bash for non-UTF-8 files)")
 }
@@ -342,6 +365,9 @@ impl Tool for Write {
         if old_bytes.is_some_and(|b| before.is_none() && !looks_binary(b)) && content.contains('\u{FFFD}') {
             return ToolOutput::failed(ToolErrorKind::NonUtf8, non_utf8(path));
         }
+        if let Some(msg) = adds_placeholder(old_full.as_deref(), content.as_bytes(), path) {
+            return ToolOutput::error(msg);
+        }
         snapshot(ctx, &full, old_full.as_deref());
         // Parent directories are created and the file opened relative to the
         // workspace, never through a link put on the path since `resolve`
@@ -519,6 +545,9 @@ impl Tool for Edit {
             return ToolOutput::failed(ToolErrorKind::NoChange, format!("edit made no change to `{path}`"));
         }
         let updated = if crlf { restore_line_endings(&original, &updated) } else { updated };
+        if let Some(msg) = adds_placeholder(Some(original.as_bytes()), updated.as_bytes(), path) {
+            return ToolOutput::error(msg);
+        }
         snapshot(ctx, &full, Some(original.as_bytes()));
         match overwrite(&mut file, updated.as_bytes()) {
             Ok(()) => {
@@ -1099,6 +1128,63 @@ mod tests {
         let abs = std::env::temp_dir().join("oxgraft-definitely-outside.txt");
         let out = f.run(&Read, json!({"path": abs.to_string_lossy()}));
         assert!(out.content.contains("outside the workspace"), "{}", out.content);
+    }
+
+    // SPEC-0002 AC141
+    #[test]
+    fn the_secret_mask_is_never_written_over_a_hidden_secret() {
+        const KEY: &str = "sk-live-0123456789abcdef";
+        let f = Fixture::new("mask-write");
+        let env = format!("NAME=app\nAPI_KEY={KEY}\nPORT=80\n");
+        f.file(".env", &env);
+        // The model reads the file and sees the marker in place of the key.
+        let shown = f.run_masked(&Read, json!({"path": ".env"}), KEY, 10_000);
+        assert!(shown.content.contains(&format!("API_KEY={SECRET_PLACEHOLDER}")), "{}", shown.content);
+        let refused = |out: &ToolOutput| {
+            out.is_error
+                && out.content.contains("placeholder for a hidden secret")
+                && out.content.contains("can't be written back")
+                && out.content.contains("`edit`")
+                && out.content.contains("ask the user")
+        };
+        // `write` with the marker back in place of the key: refused, file unchanged, no snapshot.
+        let back = format!("NAME=app2\nAPI_KEY={SECRET_PLACEHOLDER}\nPORT=80\n");
+        let out = f.run(&Write, json!({"path": ".env", "content": back}));
+        assert!(refused(&out), "{}", out.content);
+        assert_eq!(f.read(".env"), env);
+        assert!(f.snapshots.lock().unwrap().is_empty());
+        // `edit` whose new text carries the marker: refused in every input form.
+        for input in [
+            json!({"path": ".env", "old_string": format!("API_KEY={KEY}"), "new_string": format!("API_KEY={SECRET_PLACEHOLDER}")}),
+            json!({"path": ".env", "old_string": "PORT=80", "new_string": format!("PORT=80\nKEY2={SECRET_PLACEHOLDER}")}),
+            json!({"path": ".env", "edits": [
+                {"old_string": "NAME=app", "new_string": "NAME=app2"},
+                {"old_string": "PORT=80", "new_string": format!("TOKEN={SECRET_PLACEHOLDER}")},
+            ]}),
+            json!({"path": ".env", "edit": format!("<<<<<<< SEARCH\nPORT=80\n=======\nPORT={SECRET_PLACEHOLDER}\n>>>>>>> REPLACE")}),
+        ] {
+            let out = f.run(&Edit, input.clone());
+            assert!(refused(&out), "{input}: {}", out.content);
+            assert_eq!(f.read(".env"), env, "{input}");
+        }
+        // A new file with the marker counts from zero: refused, not created.
+        let out = f.run(&Write, json!({"path": "new.env", "content": format!("K={SECRET_PLACEHOLDER}\n")}));
+        assert!(refused(&out), "{}", out.content);
+        assert!(!f.dir.join("new.env").exists());
+        // A file that already holds the marker (a doc about masking, say): an
+        // edit elsewhere keeps the count and is allowed, as is a write that keeps it.
+        let doc = format!("Keys show as {SECRET_PLACEHOLDER}.\nSee ADR 0021.\n");
+        f.file("doc.md", &doc);
+        let out = f.run(&Edit, json!({"path": "doc.md", "old_string": "ADR 0021", "new_string": "ADR 21"}));
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(f.read("doc.md"), doc.replace("ADR 0021", "ADR 21"));
+        let out = f.run(&Write, json!({"path": "doc.md", "content": format!("Shown as {SECRET_PLACEHOLDER}.\n")}));
+        assert!(!out.is_error, "{}", out.content);
+        // ...but one more marker in it is refused.
+        let out =
+            f.run(&Write, json!({"path": "doc.md", "content": format!("{SECRET_PLACEHOLDER} {SECRET_PLACEHOLDER}\n")}));
+        assert!(refused(&out), "{}", out.content);
+        assert_eq!(f.read("doc.md"), format!("Shown as {SECRET_PLACEHOLDER}.\n"));
     }
 
     // SPEC-0002 AC6, AC7

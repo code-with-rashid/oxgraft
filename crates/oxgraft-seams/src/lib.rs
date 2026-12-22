@@ -19,7 +19,10 @@ pub use model::{
     Block, Completion, CompletionRequest, ErrorKind, Message, Provider, ProviderError, Role, StopReason, ToolImage,
     ToolSpec, Usage,
 };
-pub use tool::{FileSnapshot, SandboxDenial, SecretMask, SecretStream, Tool, ToolContext, ToolErrorKind, ToolOutput};
+pub use tool::{
+    FileSnapshot, SECRET_PLACEHOLDER, SandboxDenial, SecretMask, SecretStream, Tool, ToolContext, ToolErrorKind,
+    ToolOutput,
+};
 
 /// A capability axis on which harnesses differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]

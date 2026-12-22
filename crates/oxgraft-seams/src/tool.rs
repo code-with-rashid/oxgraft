@@ -147,12 +147,17 @@ pub struct FileSnapshot {
     pub original: Option<Vec<u8>>,
 }
 
+/// What a masked secret is replaced with (ADR 0021). `write` and `edit`
+/// refuse to add it to a file, since the real value can't be written back
+/// through it (SPEC-0002 AC141).
+pub const SECRET_PLACEHOLDER: &str = "<secret-hidden>";
+
 /// Hides known secret values in tool output (ADR 0021, GRAFT-0145). Core
 /// implements it with its secret registry; tools mask the full text with it
 /// before they cut it or save it, so a secret that spans a cut never shows as
 /// a fragment (SPEC-0003 AC178-AC181).
 pub trait SecretMask: Send + Sync {
-    /// `text` with every known secret replaced by `<secret-hidden>`.
+    /// `text` with every known secret replaced by [`SECRET_PLACEHOLDER`].
     fn mask(&self, text: &str) -> String;
     /// A masker for text that arrives in chunks: what `push` returns,
     /// followed by `finish`, equals `mask` of the whole text.

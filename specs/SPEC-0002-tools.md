@@ -605,3 +605,15 @@ tools beat many overlapping ones) that is safe by default.
   AC132-AC136 (stdin EOF, then `SIGTERM`, then `SIGKILL` to its group), so
   it cannot keep streaming. Messages up to the limit are unchanged. A stdio
   server's stderr is not read (it goes to the null device).
+- **AC141** (review fix, iteration 947; after crush v1.1.0 and vtcode
+  0.193.0) Tool output shows a known secret as `<secret-hidden>`
+  (`oxgraft_seams::SECRET_PLACEHOLDER`, ADR 0021), so a model that writes
+  back text it read would replace the real value with the marker. `write`
+  and `edit` (every input form, `edits` included) refuse a change that
+  leaves more occurrences of the marker in the file than it has now (a new
+  file has none). The file is left unchanged and no snapshot is taken; the
+  error says the text holds a placeholder for a hidden secret, that the
+  real value can't be written back through it, and to change the other
+  lines instead (e.g. with `edit`) or ask the user. A change that keeps the
+  count (an edit elsewhere in a file that already holds the marker) is
+  allowed. Masking itself is unchanged.

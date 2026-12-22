@@ -98,3 +98,11 @@ Option 3.
   saved full output holds `<secret-hidden>`, not the secret. Test:
   `oxgraft_tools::util::truncate` of an output with a key at the cut, masked
   through the context, shows no prefix of the key (review-core finding 3).
+
+## Amendment (iteration 947)
+
+The marker moves to the seam as `oxgraft_seams::SECRET_PLACEHOLDER` (core's
+`secrets::PLACEHOLDER` is that constant), so tools can name it without
+depending on core: `write` and `edit` refuse to add it to a file, since the
+real secret can't be written back through it (SPEC-0002 AC141). A constant,
+not a trait change; no new dependency.
