@@ -30,7 +30,7 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | claude-code | v2.1.354 (docs) | 0012, 0013, 0016, 0017, 0018, 0028, 0031, 0036, 0056, 0057, 0062, 0067, 0069, 0070, 0071, 0076, 0077, 0078, 0080, 0081, 0085, 0092, 0093, 0096, 0097, 0098, 0099, 0100, 0102, 0104, 0107, 0109, 0112, 0113, 0114, 0115, 0119, 0173, 0174, 0176, 0182, 0183 (0223, 0224 trial; proposed 0225) |
 | gemini-cli | v0.74.1 | 0027, 0037, 0058, 0116, 0117, 0118 |
 | pi | v1.11.0 | 0023, 0049, 0050, 0131, 0132 (0221 trial; proposed 0226) |
-| deepseek-harness | dsh-v0.2.3-alpha.4 | — |
+| deepseek-harness | dsh-v0.3.0-rc.4 | — |
 | aider | v0.86.2 (main to 5dc9490 read 2026-12-10) | 0001, 0011, 0015, 0035, 0039, 0053, 0064, 0065, 0079, 0082, 0083, 0088, 0103 |
 | cline | v4.1.30 | 0005, 0020, 0029, 0041, 0046, 0084 |
 | kilocode | v7.10.0 | 0126, 0127, 0128, 0129, 0130, 0148 |
@@ -56,6 +56,6 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | janus | v0.3.2 | — (proposed 0200) |
 | command-code | npm@1.96.1 (manual review, docs only) | 0204, 0205 (trial) |
 | fuxi | v0.1.8 (docs only) | — |
-| mistral-vibe | v3.2.2 (clean-room) | 0215 (trial) |
-| copilot-cli | v1.0.124 (changelog only, reference) | — |
+| mistral-vibe | v3.2.7 (changelog; protected-path source read) | 0215 (trial) |
+| copilot-cli | v1.0.129 (changelog only, reference) | — |
 | freebuff | main@bb2f3ad (manual review; tags stopped 2026-05) | — |

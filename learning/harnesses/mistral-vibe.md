@@ -3,7 +3,7 @@ id: mistral-vibe
 repo: mistralai/mistral-vibe
 license: Apache-2.0
 policy: adapt
-last_reviewed: "v3.2.2"
+last_reviewed: "v3.2.7"
 status: partial
 ---
 
@@ -25,6 +25,9 @@ CL, with the release), [docs/programmatic-mode.md](https://github.com/mistralai/
 [ADR 0006 local sessions](https://github.com/mistralai/mistral-vibe/blob/v3.2.2/docs/adr/0006-local-sessions.md),
 [ADR 0004 typed permissioned tools](https://github.com/mistralai/mistral-vibe/blob/v3.2.2/docs/adr/0004-typed-permissioned-tools.md).
 
+Update to `v3.2.7` (2026-12-22): [CHANGELOG](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/CHANGELOG.md) 3.2.3–3.2.7 read in full (below: CL2), plus the smart-approve
+protected-path module that 3.2.5 changed ([_protected_paths.py](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/vibe/app_server/smart_approve/_protected_paths.py), **Verified**: source read at the tag).
+
 ## By seam
 
 | Seam | What it does | Strength or limitation? | Source |
@@ -38,6 +41,18 @@ CL, with the release), [docs/programmatic-mode.md](https://github.com/mistralai/
 | session | Local session journal; rewind forks or truncates in place, explicitly chosen, file restoration separate; queued prompts not part of restore. **Headless**: `--max-turns`, `--max-price`, `--max-tokens` (root plus subagents, discarded attempts counted), `--time-limit` (resumable), `--output-dir` writes `export.json` (version, redacted config, usage, cost, steps, stop reason, outcome, warnings) plus the journal; exit codes 0 finished, 1 usage/config, 2 infrastructure, 3 stopped (turn/token/price limit, deadline, terminated, length, refusal), 4 aborted. | Strength (scored outcomes for evals) | programmatic-mode.md; ADR 0006 |
 | extension | Skills (incl. registry-pinned), plugins (layered on/off), hooks (`/hooks` editor), MCP and connectors, agent profiles (`~/.vibe/agents/*.toml`), trusted folders applied to running sessions live; a trusted project's config can turn a plugin on. | Neutral | CL 3.2.0, 3.2.2 |
 | delegation | `task` subagents; other sessions can be started and messaged; managed git worktrees per session (copy-on-write template clones on macOS/Btrfs/XFS, parallel checkout, cleaned up on archive; untrusted submodules kept rather than inspected). | Neutral | CL 3.1.0, 3.1.1, 3.2.0 |
+
+Changes in 3.2.3–3.2.7:
+
+| Seam | What it does | Strength or limitation? | Source |
+|---|---|---|---|
+| approval | **Protected paths grow two closed lists**, asked every time whatever the classifier says: (1) *toolchain config a tool the agent runs reads without the command naming it* — `.cargo/config.toml` (runner, rustc wrapper), `.npmrc` (`script-shell`, `node-options`), `.yarnrc(.yml)` (`yarnPath`) and `.yarn/` releases/plugins, `.pnpmfile.cjs`, `bunfig.toml`, `.bazelrc`/`.bazeliskrc`/`.bazelversion`/`tools/bazel`, `gradle.properties`, `gradle/wrapper/`, `.mvn/`, mise config, `.pre-commit-config.yaml`, lefthook, plus `.envrc`, `.husky/`, `.git/hooks`, `.git/config`, `core.hooksPath`, shell startup files; project build code (`package.json` scripts, `Makefile`, `build.rs`) deliberately **not** listed; (2) *files that grant access to the machine* — `~/.ssh/authorized_keys(2)`, `~/.ssh/rc`, `~/.ssh/environment`, `sshd_config(.d)`, `sudoers(.d)`, Windows `administrators_authorized_keys`, and any shell line naming them or `ssh-copy-id`/`visudo`, read or write; a write path that starts with `~` or climbs with `..` is held if it names one anywhere. Documented as a heuristic ("only an OS sandbox can make that a guarantee") | Strength (closed, reasoned lists; fail closed on doubtful spellings) | CL2 3.2.5; [_protected_paths.py](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/vibe/app_server/smart_approve/_protected_paths.py) **Verified** |
+| approval | "Always allow" on an in-workspace edit is now session-only (it had approved edits in every project); worktrees Vibe made count as inside the workdir; shell approvals show the agent's one-line description above the command | Strength (fixed over-broad remember) | CL2 3.2.5, 3.2.7 |
+| tools | On Windows a `bash.exe`, `pwsh.exe` or `git.exe` **in the working folder is no longer used to find the shell**: only absolute `PATH` entries and Git install folders are searched (binary planting) | Strength (security fix) | CL2 3.2.5 |
+| tools | `wait` fails at once, telling the model to end its turn, when nothing can end the wait (no subagent, attached session or background process); a second such wait stops the turn | Strength | CL2 3.2.5 |
+| context | Image count per request capped per model (`max_images`, default 8 for unknown local/gateway models); oldest images replaced by a short note instead of the provider refusing the request | Strength | CL2 3.2.5 |
+| session | Queued prompts sent one per turn instead of merged; `/btw` side questions answered without touching history; `/goal` cost budget in USD (`budget_limited`); `/compact` no longer reads a long session's whole history back into memory | Neutral | CL2 3.2.5, 3.2.6 |
+| extension | stdio MCP servers start in the declaring project's folder; two projects running the same MCP command no longer share cached tools; OIDC token falls back to a private 0600 file only in auto mode, `VIBE_TOKEN_STORE=keyring` stays fail-closed; a corporate proxy reusing `MISTRAL_API_KEY` fails closed in sign-in migration | Strength (fail-closed credential storage) | CL2 3.2.5–3.2.7 |
 
 ## Strengths worth grafting
 
@@ -56,6 +71,18 @@ CL, with the release), [docs/programmatic-mode.md](https://github.com/mistralai/
 - Already in Oxgraft: append-only compaction (GRAFT-0023), workspace trust (0019), credential-file rails
   (0128, 0212), parallel worktree subagents (0176), git ignores repo config programs (0125).
 
+- (v3.2.7) **Protect toolchain config that runs code, and machine-access files**: closed lists with a stated rule
+  ("something the agent itself invokes must execute the file"), asked every time ([_protected_paths.py](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/vibe/app_server/smart_approve/_protected_paths.py),
+  [CL2 3.2.5](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/CHANGELOG.md)). Oxgraft's protected paths (GRAFT-0040) cover agent config, `.git/` and CI workflows but not
+  `.cargo/config.toml`, `.npmrc`, `.envrc`, `.husky/`, `.pre-commit-config.yaml` or `~/.ssh/authorized_keys`.
+  Drafted as a graft this round.
+- (v3.2.5) **Find the shell only through absolute PATH entries outside the workspace** ([CL2 3.2.5](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/CHANGELOG.md)).
+  Oxgraft's Windows `shell_kind()` (`crates/oxgraft-tools/src/bash.rs`) joins `sh.exe` to every `PATH` entry,
+  relative ones included, while its MCP and headers helpers already filter `is_absolute()` and the workspace; worth a
+  small fix.
+- (v3.2.5) Per-model image cap that drops the oldest images with a note (Oxgraft: `oxgraft-core/src/image.rs`; check
+  it covers unknown local models).
+
 ## Limitations to avoid
 
 - **Local shell commands run unconfined**: no OS sandbox outside the experimental agent-socket mode (not on
@@ -67,8 +94,14 @@ CL, with the release), [docs/programmatic-mode.md](https://github.com/mistralai/
 - **Closed contribution model**: bug reports only, no pull requests; very long changelog entries mix UI polish and
   safety fixes.
 
+- (v3.2.5) **"Always allow" for an edit applied to every project** until 3.2.5 ([CL2 3.2.5](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/CHANGELOG.md)): remembered
+  answers must be scoped to the session or workspace that gave them.
+- (v3.2.7) **Protected paths are text heuristics**: symlinks, `/proc/self/root`, 8.3 short names and computed `cd`
+  targets are left to the model classifier ([_protected_paths.py](https://github.com/mistralai/mistral-vibe/blob/v3.2.7/vibe/app_server/smart_approve/_protected_paths.py)); still no OS sandbox for local sessions.
+
 ## Change log of our reviews
 
 | Date | Upstream range | Reviewer | Summary |
 |---|---|---|---|
 | 2026-12-10 | first review at v3.2.2 | discovery triage agent | Apache-2.0 Python/Rust terminal agent from Mistral. Read README, docs (programmatic mode, ADRs 0004/0006) and CHANGELOG 3.0.0–3.2.2. Smart approve (classifier against the user's request) over deterministic rails, incl. git push/`--no-verify` rails; approval timeouts; headless budgets and typed outcome export; managed worktrees. No local OS sandbox. Proposed GRAFT-0215 |
+| 2026-12-22 | v3.2.2 → v3.2.7 | watch round reviewer | CHANGELOG 3.2.3–3.2.7 and the protected-path module. Protected paths extended to toolchain config that runs code (`.cargo/config.toml`, `.npmrc`, `.envrc`, `.husky/`, pre-commit…) and machine-access files (`authorized_keys`, `sudoers`); Windows shell lookup ignores the working folder; session-only "always allow" for edits; `wait` fails fast when nothing can end it. Drafted a protected-paths graft |
