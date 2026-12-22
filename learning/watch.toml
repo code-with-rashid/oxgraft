@@ -508,4 +508,6 @@ ignore = [
   "cloudflare/security-audit-skill",   # security-audit skill for other agents, not a harness
   "DeadInternetStudios/100x-engineer-skill", # prompt/verification skill for other agents
   "happier-dev/happier",               # web/desktop/mobile client and orchestrator over other agents
+  # Triaged 2026-12-22 (weekly watch discovery pass; CodebuffAI/freebuff added and reviewed):
+  "rlaope/oh-my-hermes",               # operating layer over hermes-agent (watched); lanes, memory review, DAG runs
 ]
