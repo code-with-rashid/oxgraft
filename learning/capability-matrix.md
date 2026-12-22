@@ -58,3 +58,4 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | fuxi | v0.1.8 (docs only) | — |
 | mistral-vibe | v3.2.2 (clean-room) | 0215 (trial) |
 | copilot-cli | v1.0.124 (changelog only, reference) | — |
+| freebuff | main@bb2f3ad (manual review; tags stopped 2026-05) | — |

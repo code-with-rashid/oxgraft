@@ -391,6 +391,19 @@ tag_pattern = '^v\d+\.\d+\.\d+$'  # skips prerelease tags such as v1.0.125-0
 focus = ["assisted_permissions", "os_sandbox", "shell_output_condensing", "autopilot"]
 notes = "Closed source; the repo holds README, changelog.md, install script, a container image and the issue tracker. A release tag can point at the commit before its changelog entry: read changelog.md on the default branch. Docs: docs.github.com/copilot (Copilot CLI)."
 
+[[harness]]
+id = "freebuff"
+name = "Freebuff"
+repo = "CodebuffAI/freebuff"
+license = "Apache-2.0"
+language = "TypeScript"
+policy = "adapt"
+last_reviewed = "main@bb2f3ad"
+status = "manual"  # v1.0.x (Codebuff CLI) and freebuff-v0.0.x tags stopped 2026-05-24 (sdk-v* 2025-10); main is a snapshot mirror
+tag_pattern = '^freebuff-v\d+\.\d+\.\d+$'  # the Freebuff CLI's own tags, if they resume; v* is the older Codebuff CLI
+focus = ["truncated_write_guard", "compaction_working_set", "turn_progress_stop", "sponsored_run_sandbox"]
+notes = "Every commit is \"Sync public snapshot from freebuff-private\": no useful messages, so review by diff. The server (web/, model routing, ads, registry API) is private; the repo holds the CLI, SDK, agents, agent runtime and evals. docs/agents-and-tools.md is the best architecture source."
+
 [discover]
 active_days = 60
 queries = [
