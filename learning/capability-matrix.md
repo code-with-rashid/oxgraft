@@ -25,14 +25,14 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | Harness | Reviewed at | Grafts taken into Oxgraft |
 |---|---|---|
 | codex | rust-v0.177.3 | 0006, 0008, 0010, 0024, 0025, 0030, 0032, 0034, 0043, 0051, 0052, 0073, 0075, 0089, 0094, 0095, 0101, 0108, 0133, 0134, 0135, 0136, 0147, 0177, 0180, 0216 (trial; 0217, 0218 trial) |
-| goose | v1.63.0 | 0019, 0022, 0033, 0055, 0072, 0090, 0091, 0138 |
+| goose | v1.64.0 | 0019, 0022, 0033, 0055, 0072, 0090, 0091, 0138 |
 | opencode | v2.5.1 (dev to 6d76af4 read 2026-12-10) | 0002, 0003, 0009, 0014, 0026, 0038, 0045, 0059, 0060, 0061, 0066, 0074, 0086, 0087, 0105, 0106, 0110, 0111, 0175 |
 | claude-code | v2.1.346 (docs) | 0012, 0013, 0016, 0017, 0018, 0028, 0031, 0036, 0056, 0057, 0062, 0067, 0069, 0070, 0071, 0076, 0077, 0078, 0080, 0081, 0085, 0092, 0093, 0096, 0097, 0098, 0099, 0100, 0102, 0104, 0107, 0109, 0112, 0113, 0114, 0115, 0119, 0173, 0174, 0176, 0182, 0183 (0223, 0224 trial; proposed 0225) |
 | gemini-cli | v0.73.0 (v0.74.0-preview.0 and main read 2026-12-10) | 0027, 0037, 0058, 0116, 0117, 0118 |
-| pi | v1.10.0 | 0023, 0049, 0050, 0131, 0132 (0221 trial; proposed 0226) |
+| pi | v1.11.0 | 0023, 0049, 0050, 0131, 0132 (0221 trial; proposed 0226) |
 | deepseek-harness | dsh-v0.2.3-alpha.4 | — |
 | aider | v0.86.2 (main to 5dc9490 read 2026-12-10) | 0001, 0011, 0015, 0035, 0039, 0053, 0064, 0065, 0079, 0082, 0083, 0088, 0103 |
-| cline | v4.1.28 | 0005, 0020, 0029, 0041, 0046, 0084 |
+| cline | v4.1.30 | 0005, 0020, 0029, 0041, 0046, 0084 |
 | kilocode | v7.8.44 | 0126, 0127, 0128, 0129, 0130, 0148 |
 | roo-code | v3.54.0 (archived, final release) | — |
 | continue | v2.1.0-vscode (archived; version bump only) | — |
@@ -51,8 +51,8 @@ All 17 originally watched harnesses were re-reviewed at their latest tags on 202
 | warp | master@81190eb (manual review, clean-room) | — |
 | codewhale | v0.10.5 | — |
 | jcode | v1.5.0 | — (proposed 0188–0190) |
-| deepcode | v2.4.0 | — (proposed 0191–0193) |
-| freehand | v0.1.5 | — (proposed 0197–0199, 0210) |
+| deepcode | v2.5.0 | — (proposed 0191–0193) |
+| freehand | v0.1.6 | — (proposed 0197–0199, 0210) |
 | janus | v0.3.2 | — (proposed 0200) |
 | command-code | npm@1.96.1 (manual review, docs only) | 0204, 0205 (trial) |
 | fuxi | v0.1.8 (docs only) | — |

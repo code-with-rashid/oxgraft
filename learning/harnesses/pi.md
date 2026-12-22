@@ -3,7 +3,7 @@ id: pi
 repo: earendil-works/pi
 license: MIT
 policy: adapt
-last_reviewed: "v1.10.0"
+last_reviewed: "v1.11.0"
 status: reviewed
 ---
 
@@ -11,7 +11,7 @@ status: reviewed
 
 [earendil-works/pi](https://github.com/earendil-works/pi) · MIT · policy `adapt`
 
-Reviewed at `v1.10.0` (first review `v1.6.0`) from upstream docs, the coding-agent CHANGELOG (and source where marked **Verified**, policy permitting).
+Reviewed at `v1.11.0` (first review `v1.6.0`) from upstream docs, the coding-agent CHANGELOG (and source where marked **Verified**, policy permitting).
 Claims without "Verified" are what the docs say.
 
 Base: https://github.com/earendil-works/pi/blob/v1.9.0 — core harness in `packages/coding-agent`, provider layer in `packages/ai`. v1.6.0 → v1.9.0 notes: [CHANGELOG.md](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/CHANGELOG.md) (1.6.1, 1.7.0, 1.8.0, 1.9.0).
@@ -58,6 +58,11 @@ Base: https://github.com/earendil-works/pi/blob/v1.9.0 — core harness in `pack
 - (1.10.0) The same `AGENTS.md` reached through a symlink, or in different casing on Windows, is added to the system prompt once ([#13004](https://github.com/earendil-works/pi/issues/13004), [changelog](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/CHANGELOG.md)). **Verified in Oxgraft:** with `CLAUDE.md -> AGENTS.md` (a common setup) the system prompt holds the same text twice, as `<file path="AGENTS.md">` and `<file path="CLAUDE.md">`, because `prompt::project_instructions` de-duplicates by name, not by the file it resolves to (→ GRAFT-0221).
 - (1.10.0) llama.cpp thinking levels come from the chat template's `reasoning_effort_levels` and are sent as `reasoning_effort` with `enable_thinking: true` in `chat_template_kwargs`, so a level turns thinking on even where the server sets `reasoning = off` ([changelog](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/CHANGELOG.md)). Useful when Oxgraft's local-model presets get a reasoning control.
 - (1.9.1) Exit no longer hangs when a stdio MCP launcher exits and leaves a process holding its output open (gives up after ~2.5 s); wrapper-started servers (`cmd /c x.bat`, `npx`) no longer outlive pi on Windows ([#12749](https://github.com/earendil-works/pi/issues/12749)). Oxgraft already bounds the stop to about 2 s (GRAFT-0218) and kills the Windows tree with `taskkill /T`.
+- (1.11.0) A call to a tool the turn doesn't offer gets an error saying **where** the tool is ("not available as a direct tool call: call it from a codemode script") instead of "Tool X not found"; `AgentLoopConfig.missingToolError` lets an app word it ([changelog](https://github.com/earendil-works/pi/blob/v1.11.0/packages/coding-agent/CHANGELOG.md)). Oxgraft already answers an unknown call with the list of available tools and tells a stray `tool_search` call what to do (`agent.rs`); nothing to take.
+- (1.11.0) File tools take a path **as written first**, then macOS spelling variants (U+202F before AM/PM, NFD, curly apostrophe), then plain spaces; an entry named as written always wins, and `edit` names the spelling it matched; a leading `@` (`@types/global.d.ts`) is no longer stripped ([#12758](https://github.com/earendil-works/pi/issues/12758), [changelog](https://github.com/earendil-works/pi/blob/v1.11.0/packages/coding-agent/CHANGELOG.md)). Not checked in Oxgraft; a candidate test: "`read` of a macOS screenshot name with U+202F typed as a plain space finds the file, and never a different existing file".
+- (1.11.0) An image `read` result names its file (`Read image file shots/a.png [image/png]`) so several images stay distinguishable ([changelog](https://github.com/earendil-works/pi/blob/v1.11.0/packages/coding-agent/CHANGELOG.md)). Small; Oxgraft's image read (GRAFT-0181) not checked for this.
+- (1.11.0) Claude 5.6's `schema_enforcement_failed` stop reason is retried with the offending `strict` tools sent non-strict from then on ([ai changelog](https://github.com/earendil-works/pi/blob/v1.11.0/packages/ai/CHANGELOG.md)). Oxgraft sends no `strict` flag today; note for when it does.
+- (1.11.0) Git commands whose output pi reads run ssh with `BatchMode=yes` (unless `GIT_SSH_COMMAND` is set), so a passphrase prompt can't draw over the TUI ([#8417](https://github.com/earendil-works/pi/issues/8417)). Oxgraft sets `GIT_TERMINAL_PROMPT=0` for its shell; its own git reads are local (no remote), so not affected.
 
 ## Limitations to avoid
 
@@ -72,6 +77,8 @@ Base: https://github.com/earendil-works/pi/blob/v1.9.0 — core harness in `pack
 - (main after v1.9.0) Exported sessions summed usage from assistant messages only, missing cache warming, compaction and branch summaries (1100 vs 7510 tokens in the fix's example; [ef2c459](https://github.com/earendil-works/pi/commit/ef2c4592f02eb25d7878d11b2583599b4079277d)): every usage total must be computed from one place
 
 - Until 1.10.0, the cache-miss notice blamed a model switch when the provider returned another spelling of the model id than the one configured (`claude-opus-5.5` served as `claude-opus-5-5`) ([#13009](https://github.com/earendil-works/pi/issues/13009)). Oxgraft checked: `cache_watch` compares the requested model, not the returned one, so it doesn't share this.
+- (1.11.0) `Models.checkAuth()` could refresh an expired OAuth token while only checking, and a retired session's model runtime could lose an OAuth login written during exit ([#11692](https://github.com/earendil-works/pi/issues/11692), [ai changelog](https://github.com/earendil-works/pi/blob/v1.11.0/packages/ai/CHANGELOG.md)): a credential check must be read-only.
+- (1.11.0) Radius credentials could be sent to a gateway other than the one that issued them after `PI_RADIUS_GATEWAY` changed, and a cached catalog of another gateway could send the bearer to that catalog's `baseUrl` ([ai changelog](https://github.com/earendil-works/pi/blob/v1.11.0/packages/ai/CHANGELOG.md)). Testable: "a credential is sent only to the origin recorded when it was issued".
 
 ## Change log of our reviews
 
@@ -82,3 +89,4 @@ Base: https://github.com/earendil-works/pi/blob/v1.9.0 — core harness in `pack
 | 2026-12-09 | v1.8.0 → v1.9.0 (coding-agent CHANGELOG 1.9.0) | autopilot review agent | Codemode `api()` lookup and a shorter description (tool list moves to a system-prompt section), Google AI Ultra sign-in, ranked/labelled models, llama.cpp fixes. Taken: MCP tools with parameter names providers reject kept from the request (Oxgraft sent them, breaking every Anthropic/Bedrock request: now left out with a warning, SPEC-0005 AC161) and stdio MCP helpers stopped with their server (verified in Oxgraft: only the server was killed; now its process group, also when it exits by itself, SPEC-0005 AC160). Still no built-in approval or sandbox |
 | 2026-12-10 | v1.9.0 → main@b097416 (no new tag; 31 commit messages, mostly the p4 app and its Mac launcher) | watch round agent (iterations 907–911) | Exported-session usage totals now count every usage entry; MCP tool names hashed on both colliding tools independent of order; tokens bound to the sign-in source's own address. Oxgraft checked: run usage adds subagent and compaction calls (`usage.add` at each completion); a colliding unchanged MCP name (`mcp__a__b__c` from server `a__b` tool `c` and server `a` tool `b__c`) is refused for the second registration with a warning (GRAFT-0120): safe but order-dependent, noted, not proposed. `last_reviewed` stays `v1.9.0` |
 | 2026-12-12 | v1.9.0 → v1.10.0 (coding-agent and ai CHANGELOG 1.9.1 and 1.10.0) | watch round agent (iterations 928–935) | Model named in the system prompt (→ GRAFT-0226), one copy of an instructions file reached twice (→ GRAFT-0221, verified duplicate in Oxgraft), llama.cpp template thinking levels, pending MCP namespaces in codemode, MCP stop bounded. Already in Oxgraft: bounded MCP stop, model-switch cache check on the requested id |
+| 2026-12-22 | v1.10.0 → v1.11.0 (coding-agent, agent and ai CHANGELOG 1.11.0; the tag range also imports the `roam` and `p4` apps, ~3,000 commits, not reviewed) | watch round agent (2026-12-22) | Decision/image model types in `models.json`, Claude 5.6, Radius billing; missing-tool error says where the tool is (Oxgraft already lists tools); paths tried as written, then macOS spelling variants; image reads name the file; `schema_enforcement_failed` retried non-strict; credentials bound to the issuing gateway; OAuth check no longer refreshes. Nothing proposed |

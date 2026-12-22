@@ -3,7 +3,7 @@ id: freehand
 repo: microsoft/FreeHand
 license: MIT
 policy: adapt
-last_reviewed: "v0.1.5"
+last_reviewed: "v0.1.6"
 status: partial
 ---
 
@@ -25,6 +25,7 @@ First review at `v0.1.4` (2026-12-08, [114545c](https://github.com/microsoft/Fre
 from README, `docs/`, CHANGELOG, and source where marked **Verified** (policy permits). Partial: the desktop app,
 web UI, ACP, providers and the paper itself were not reviewed; benchmark claims are the authors', not verified.
 v0.1.5 reviewed from its [CHANGELOG](https://github.com/microsoft/FreeHand/blob/v0.1.5/CHANGELOG.md) only.
+v0.1.6 reviewed from its [CHANGELOG](https://github.com/microsoft/FreeHand/blob/v0.1.6/CHANGELOG.md) and three commits (**Verified** where marked).
 
 Base: https://github.com/microsoft/FreeHand/blob/v0.1.4
 
@@ -72,6 +73,10 @@ Base: https://github.com/microsoft/FreeHand/blob/v0.1.4
 - Already in Oxgraft: model-set per-call timeout (`timeout_secs`), process-group kill, full output saved for
   oversized results (GRAFT-0060/0152), workspace trust for instructions (GRAFT-0019/0118), tool-pair repair (0020),
   session lock (0126).
+- **v0.1.6: model and sign-in requests no longer follow HTTP redirects**; a 3xx is an error saying "configure the final API address" (**Verified**: a no-redirect `urllib` opener for every API request and `follow_redirects=False` on the Anthropic SDK client, [84502aa](https://github.com/microsoft/FreeHand/commit/84502aa), #803; HTTP MCP likewise, #588). **Oxgraft checked:** MCP (`mcp.rs`) and `web_fetch` (`web.rs`) build their agents with `redirects(0)`, but the provider transport (`oxgraft-providers/src/http.rs` `send`) uses ureq's default of following redirects, so a 3xx from a gateway or a mistyped `*_BASE_URL` sends the request, and headers such as `x-api-key` that ureq doesn't treat as auth, to whatever host the `Location` names (by reading; ureq 2.12 behaviour per method not tested). Draft graft proposed (avoid).
+- v0.1.6: a custom `api_base` no longer inherits `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`; the key must be named (**breaking**, [c6cf586](https://github.com/microsoft/FreeHand/commit/c6cf586), #498). Oxgraft follows the vendor convention (`ANTHROPIC_BASE_URL` with `ANTHROPIC_API_KEY`, preset `*_BASE_URL` with the preset's key) and blocks untrusted workspaces from choosing the URL (GRAFT-0034); noted, not proposed.
+- v0.1.6: during long commands the Anthropic prompt cache is refreshed every 240 s with zero-output requests (paid; `cache_keepalive_s = 0` disables), stopping when refreshing would no longer save money ([31462c9](https://github.com/microsoft/FreeHand/commit/31462c9), #715). A cost trade-off worth measuring only once Oxgraft has long-running background commands in evals.
+- v0.1.6: `max_cost_usd` stops before the next request when past spending is unknown, and a zero budget before the first (#675); after a rejected compacted history the original conversation is restored and the run stops rather than paying for the same summary again (#774; Oxgraft's thrash breaker, GRAFT-0119); a stream carrying only keep-alives is cut after four idle timeouts (#483); a running session can't be deleted (#797) ([CHANGELOG](https://github.com/microsoft/FreeHand/blob/v0.1.6/CHANGELOG.md)).
 
 ## Limitations to avoid
 
@@ -92,6 +97,8 @@ Base: https://github.com/microsoft/FreeHand/blob/v0.1.4
   [CHANGELOG](https://github.com/microsoft/FreeHand/blob/v0.1.5/CHANGELOG.md)). Testable statement: "restoring
   across a case-only rename on a case-insensitive filesystem keeps the file's content". Not checked for Oxgraft's
   `restore` / `--only-agent`.
+- Until v0.1.6 the OpenAI/Anthropic key was sent to any custom `api_base`, and API requests followed redirects ([CHANGELOG](https://github.com/microsoft/FreeHand/blob/v0.1.6/CHANGELOG.md), Security). Testable for Oxgraft: "a 3xx from the model endpoint fails the request and nothing is sent to the `Location` host".
+- Until v0.1.6 undo rewrote unrelated files when a filename held glob characters (#559): testable as "restoring `a[1].txt` touches no `a1.txt`".
 
 ## Change log of our reviews
 
@@ -99,3 +106,4 @@ Base: https://github.com/microsoft/FreeHand/blob/v0.1.4
 |---|---|---|---|
 | 2026-12-09 | first review at v0.1.4 | discovery triage agent | Python, MIT, Microsoft Research. One bash tool, ~200-word descriptive prompt, a meter after each turn, the model edits its own transcript file (reverted if the API rejects it; removed items traced out of view), compaction off by default; no sandbox, no approvals. Paper claims wins on frontier models, losses on weaker ones. Proposed GRAFT-0197 to GRAFT-0199 |
 | 2026-12-09 | v0.1.4..v0.1.5 | release triage agent | CHANGELOG only. Last-resort summary when compaction is off and the window would overflow; terminal control sequences stripped in the TUI; `~/.freehand` made 0700; MCP daemon crash restart and error fixes; case-only rename undo on case-insensitive drives; stale snapshot `index.lock` no longer disables `/undo`. Proposed GRAFT-0210 (recover checkpoints from a stale lock / one-off failure) |
+| 2026-12-22 | v0.1.5 → v0.1.6 (CHANGELOG, 35 commits, three diffs) | watch round agent (2026-12-22) | Security: model, auth and MCP requests no longer follow redirects (verified; Oxgraft's provider transport still follows them → draft avoid graft), custom `api_base` no longer gets the vendor key (breaking), git panel avoids repo hooks/filters. Anthropic cache keep-alive during long commands, budget stops on unknown spend, compaction restore on rejection, keep-alive-only stream timeout, glob-name undo fix |

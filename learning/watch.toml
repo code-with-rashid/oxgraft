@@ -33,7 +33,7 @@ repo = "aaif-goose/goose"
 license = "Apache-2.0"
 language = "Rust"
 policy = "adapt"
-last_reviewed = "v1.63.0"
+last_reviewed = "v1.64.0"
 focus = ["mcp", "recipes", "extensions"]
 
 [[harness]]
@@ -75,7 +75,7 @@ repo = "earendil-works/pi"
 license = "MIT"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v1.10.0"
+last_reviewed = "v1.11.0"
 focus = ["minimal_tools", "sessions", "compaction"]
 
 [[harness]]
@@ -106,7 +106,7 @@ repo = "cline/cline"
 license = "Apache-2.0"
 language = "TypeScript"
 policy = "adapt"
-last_reviewed = "v4.1.28"
+last_reviewed = "v4.1.30"
 focus = ["checkpoints", "approval", "headless"]
 
 [[harness]]
@@ -317,7 +317,7 @@ repo = "HKUDS/DeepCode"
 license = "MIT"
 language = "Python"
 policy = "adapt"
-last_reviewed = "v2.4.0"
+last_reviewed = "v2.5.0"
 tag_pattern = '^v\d+\.\d+\.\d+$'
 focus = ["goal_verification", "loop_guard", "budget_wrap_up"]
 
@@ -328,7 +328,7 @@ repo = "microsoft/FreeHand"
 license = "MIT"
 language = "Python"
 policy = "adapt"
-last_reviewed = "v0.1.5"
+last_reviewed = "v0.1.6"
 tag_pattern = '^v\d+\.\d+\.\d+$'
 focus = ["model_managed_context", "turn_meter", "minimal_scaffolding"]
 
