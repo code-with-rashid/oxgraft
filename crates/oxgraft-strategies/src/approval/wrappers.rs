@@ -1646,6 +1646,82 @@ fn unwrap_one(part: &str, chain: &mut usize) -> Unwrapped {
     }
 }
 
+/// [`unwrap`] for a part zsh runs (SPEC-0006 AC441, iteration 945;
+/// clean-room from the behaviour of Kilo Code's zsh grammar): zsh's
+/// precommand modifiers `noglob`, `nocorrect` and `-` run the rest of the
+/// line, a command word `=name` runs `name` (zsh expands it to its path),
+/// `emulate … -c SCRIPT` runs SCRIPT, and an `emulate`, `setopt` or
+/// `unsetopt` that changes how later words parse is uninspectable. Under
+/// any other shell these words are plain commands, so `zsh` is false there
+/// and the part is read as [`unwrap`] reads it.
+pub(super) fn unwrap_in(part: &str, zsh: bool) -> Unwrapped {
+    if zsh {
+        let run = unwrap_zsh(part);
+        if run != Unwrapped::Plain {
+            return run;
+        }
+    }
+    unwrap(part)
+}
+
+/// The zsh-only reading of [`unwrap_in`]; `Plain` when none applies.
+fn unwrap_zsh(part: &str) -> Unwrapped {
+    let Some(toks) = command_tokens(part) else {
+        return Unwrapped::Opaque;
+    };
+    // Leading assignments and redirections are read by `unwrap`, whose
+    // payload is then read here again.
+    let Some(first) = toks.first().filter(|t| part[..t.start].trim().is_empty() && command_word(part, &toks) == 0)
+    else {
+        return Unwrapped::Plain;
+    };
+    let raw = &part[first.start..first.end];
+    match first.value.as_str() {
+        "noglob" | "nocorrect" | "-" => rest_source(part, &toks, 1),
+        "setopt" | "unsetopt" if toks.len() > 1 => Unwrapped::Opaque,
+        "emulate" if toks.len() > 1 => unwrap_emulate(&toks),
+        // `=git push`; a quoted or doubled `=` is not expanded the same way.
+        v if v.len() > 1 && v.starts_with('=') => {
+            if raw.starts_with('=') && !raw[1..].starts_with(['=', '\'', '"', '$', '\\']) {
+                Unwrapped::Payload(part[first.start + 1..].to_string())
+            } else {
+                Unwrapped::Opaque
+            }
+        }
+        _ => Unwrapped::Plain,
+    }
+}
+
+/// `emulate [-LR] [{+|-}o OPT]… [MODE] -c SCRIPT` runs SCRIPT; any other
+/// `emulate` with arguments changes the options later lines are read with.
+fn unwrap_emulate(toks: &[Token]) -> Unwrapped {
+    let mut i = 1;
+    while let Some(t) = toks.get(i) {
+        match t.value.as_str() {
+            "-c" => {
+                return match toks.get(i + 1) {
+                    Some(s) if i + 2 == toks.len() => Unwrapped::Script(s.value.clone()),
+                    _ => Unwrapped::Opaque,
+                };
+            }
+            "-o" | "+o" => i += 2,
+            v if v.contains('c') && v.starts_with(['-', '+']) => return Unwrapped::Opaque,
+            _ => i += 1,
+        }
+    }
+    Unwrapped::Opaque
+}
+
+/// Whether the command of `part` is zsh (`Some(true)`) or another shell
+/// (`Some(false)`), which decides how the script it runs is read
+/// ([`unwrap_in`]); `None` for any other command, whose payload runs under
+/// the same shell as `part`.
+pub(super) fn runs_zsh(part: &str) -> Option<bool> {
+    let toks = command_tokens(part)?;
+    let name = program(&toks.get(command_word(part, &toks))?.value);
+    SHELLS.contains(&name.as_str()).then(|| name == "zsh")
+}
+
 /// The words of the simple command `part` without its redirections and their
 /// targets (`2>/dev/null`, `< file`, `2> log`), wherever they stand: the one
 /// view every reader of a command's operands uses (review fixes 528 and S1/S2,
@@ -3159,6 +3235,39 @@ mod tests {
 
     fn script(s: &str) -> Unwrapped {
         Unwrapped::Script(s.into())
+    }
+
+    #[test]
+    fn zsh_lines_see_through_precommand_modifiers() {
+        // SPEC-0006 AC441 (iteration 945)
+        for (cmd, want) in [
+            ("noglob git push", payload("git push")),
+            ("nocorrect git push 2>/dev/null", payload("git push 2>/dev/null")),
+            ("- git push", payload("git push")),
+            ("=git push", payload("git push")),
+            ("emulate sh -c 'git push'", script("git push")),
+            ("emulate -LR -o extendedglob zsh -c 'git push'", script("git push")),
+            ("emulate -c 'git push' x", Unwrapped::Opaque),
+            ("emulate -Lc 'git push'", Unwrapped::Opaque),
+            ("emulate sh", Unwrapped::Opaque),
+            ("setopt rc_quotes", Unwrapped::Opaque),
+            ("unsetopt short_loops", Unwrapped::Opaque),
+            ("'=git' push", Unwrapped::Opaque),
+            ("emulate", Unwrapped::Plain),
+            ("setopt", Unwrapped::Plain),
+            ("git push", Unwrapped::Plain),
+            ("timeout 5 noglob git push", payload("noglob git push")),
+        ] {
+            assert_eq!(unwrap_in(cmd, true), want, "{cmd}");
+        }
+        // Other shells run these words as commands of their own.
+        for cmd in ["noglob git push", "=git push", "emulate sh -c 'git push'", "setopt x"] {
+            assert_eq!(unwrap_in(cmd, false), Unwrapped::Plain, "{cmd}");
+        }
+        assert_eq!(runs_zsh("sudo zsh -c x"), None);
+        assert_eq!(runs_zsh("X=1 /bin/zsh -c x"), Some(true));
+        assert_eq!(runs_zsh("bash -c x"), Some(false));
+        assert_eq!(runs_zsh("git push"), None);
     }
 
     #[test]

@@ -198,7 +198,9 @@ impl OrderedRules {
     }
 
     /// Decide one shell command line, seeing through wrappers (GRAFT-0117).
-    fn decide_command(&self, command: &str, depth: usize) -> (Decision, Option<&Rule>) {
+    /// `zsh` says the line is run by zsh, whose precommand modifiers and
+    /// `=cmd` words are wrappers too (SPEC-0006 AC441).
+    fn decide_command(&self, command: &str, depth: usize, zsh: bool) -> (Decision, Option<&Rule>) {
         if depth >= MAX_WRAP_DEPTH {
             return (Decision::Deny, None);
         }
@@ -215,7 +217,7 @@ impl OrderedRules {
         if whole.0 == Decision::Deny {
             return whole;
         }
-        if let Some(deny) = self.nested_deny(command, depth) {
+        if let Some(deny) = self.nested_deny(command, depth, zsh) {
             return deny;
         }
         let mut opaque = false;
@@ -237,7 +239,7 @@ impl OrderedRules {
             }
             // `git 2>&1 push`, `/usr/lib/git-core/git-push` (review fix 283).
             for respelled in wrappers::respellings(part) {
-                let d = self.decide_command(&with_exports(&exported, &respelled), depth);
+                let d = self.decide_command(&with_exports(&exported, &respelled), depth, zsh);
                 if d.0 == Decision::Deny {
                     return d;
                 }
@@ -257,7 +259,7 @@ impl OrderedRules {
             }
             let env: Vec<String> = exported.iter().cloned().chain(wrappers::git_assignments(part)).collect();
             note_exports(&mut exported, part);
-            let (payload, code) = match unwrap(part) {
+            let (payload, code) = match wrappers::unwrap_in(part, zsh) {
                 Unwrapped::Plain => continue,
                 Unwrapped::Opaque => {
                     opaque = true;
@@ -274,7 +276,8 @@ impl OrderedRules {
             }
             // The command a wrapper runs inherits git variables set for it or
             // exported before it (`GIT_SSH_COMMAND=x timeout 5 git fetch`).
-            let inner = self.decide_command(&with_exports(&env, &payload), depth + 1);
+            let inner_zsh = wrappers::runs_zsh(part).unwrap_or(zsh);
+            let inner = self.decide_command(&with_exports(&env, &payload), depth + 1, inner_zsh);
             if severity(inner.0) > severity(worst.0) {
                 worst = inner;
             }
@@ -299,7 +302,7 @@ impl OrderedRules {
     /// `>(…)`, backticks), groups, function bodies and `case` arms (review fix 232):
     /// every `(`, `)`, backtick, `{` and `}` is read as a command separator, which
     /// splits more eagerly than the shell does, so only a deny counts from this view.
-    fn nested_deny(&self, command: &str, depth: usize) -> Option<(Decision, Option<&Rule>)> {
+    fn nested_deny(&self, command: &str, depth: usize, zsh: bool) -> Option<(Decision, Option<&Rule>)> {
         let flat: String =
             command.chars().map(|c| if matches!(c, '(' | ')' | '`' | '{' | '}') { ';' } else { c }).collect();
         if flat == command {
@@ -322,7 +325,7 @@ impl OrderedRules {
                 return Some(d);
             }
             for respelled in wrappers::respellings(part) {
-                let d = self.decide_command(&with_exports(&exported, &respelled), depth);
+                let d = self.decide_command(&with_exports(&exported, &respelled), depth, zsh);
                 if d.0 == Decision::Deny {
                     return Some(d);
                 }
@@ -333,8 +336,8 @@ impl OrderedRules {
                 return Some(d);
             }
             note_exports(&mut exported, part);
-            if let Unwrapped::Payload(p) | Unwrapped::Script(p) = unwrap(part) {
-                let inner = self.decide_command(&p, depth + 1);
+            if let Unwrapped::Payload(p) | Unwrapped::Script(p) = wrappers::unwrap_in(part, zsh) {
+                let inner = self.decide_command(&p, depth + 1, wrappers::runs_zsh(part).unwrap_or(zsh));
                 if inner.0 == Decision::Deny {
                     return Some(inner);
                 }
@@ -363,7 +366,7 @@ impl OrderedRules {
         // An alias's expansion is a full git call of its own, options and all
         // (`-c alias.p='-C . push'`, review fix 267).
         for expansion in &call.aliases {
-            let inner = self.decide_command(expansion, depth + 1);
+            let inner = self.decide_command(expansion, depth + 1, false);
             if inner.0 == Decision::Deny {
                 return Some(inner);
             }
@@ -378,7 +381,7 @@ impl OrderedRules {
         for program in &call.programs {
             match program {
                 Some(script) if !script.contains('$') && !has_substitution(script) => {
-                    let inner = self.decide_command(script, depth + 1);
+                    let inner = self.decide_command(script, depth + 1, false);
                     if inner.0 == Decision::Deny {
                         return Some(inner);
                     }
@@ -402,7 +405,7 @@ impl OrderedRules {
         if action.tool != "bash" {
             return self.decide_one(&action.tool, &action.resource);
         }
-        let worst = self.decide_command(&action.resource, 0);
+        let worst = self.decide_command(&action.resource, 0, false);
         if worst.0 == Decision::Deny {
             return worst;
         }
@@ -1455,5 +1458,76 @@ mod tests {
         // Nesting too deep is denied.
         assert_eq!(allow.decide(&act("bash", "nice nice nice nice nice ls")), Decision::Deny);
         assert_eq!(allow.decide(&act("bash", "nice nice nice nice ls")), Decision::Allow);
+    }
+
+    #[test]
+    fn rules_see_through_zsh_precommand_modifiers() {
+        // SPEC-0006 AC441 (iteration 945): each of these was Allow under
+        // allow-all + `git push*` deny.
+        let strict = strict_rules();
+        let deny_only = OrderedRules::with_extra(vec![Rule::new("bash", "git push*", Decision::Deny)]);
+        for cmd in [
+            "zsh -c 'noglob git push'",
+            "zsh -c 'nocorrect git push origin main'",
+            "zsh -c '- git push'",
+            "zsh -c '=git push'",
+            "zsh -c 'noglob =git push'",
+            "zsh -c 'cd x && nocorrect noglob command git push'",
+            "zsh -c 'X=1 noglob git push'",
+            "zsh -c '2>/dev/null noglob git push'",
+            "zsh -c 'if true; then noglob git push; fi'",
+            "zsh -c 'f() { noglob git push; }; f'",
+            "zsh -c 'exec noglob git push'",
+            "zsh -c 'timeout 5 =git push'",
+            "zsh -c \"emulate sh -c 'git push'\"",
+            "zsh -c \"emulate -L zsh -o extendedglob -c 'git push'\"",
+            "zsh -c \"emulate sh -c 'noglob git push'\"",
+            "sudo zsh -c 'noglob git push'",
+            "/bin/zsh -fc 'noglob git push'",
+            "bash -c \"zsh -c 'noglob git push'\"",
+            "zsh -c \"timeout 5 sh -c 'echo; zsh -c \\\"noglob git push\\\"'\"",
+        ] {
+            assert_eq!(strict.decide(&act("bash", cmd)), Decision::Deny, "{cmd} (allow-all + deny)");
+            assert_eq!(deny_only.decide(&act("bash", cmd)), Decision::Deny, "{cmd} (default + deny)");
+        }
+        // Forms that can't be read with confidence fail closed: denied when a
+        // shell deny rule exists, asked otherwise.
+        let allow = OrderedRules::with_extra(vec![Rule::new("bash", "*", Decision::Allow)]);
+        for cmd in [
+            "zsh -c 'emulate sh; git status'",
+            "zsh -c 'setopt rc_quotes; git status'",
+            "zsh -c 'unsetopt short_loops; git status'",
+            "zsh -c \"emulate sh -c 'git status' extra\"",
+            "zsh -c \"emulate -Lc 'git status'\"",
+            "zsh -c \"emulate sh -c 'git $X'\"",
+            "zsh -c \"'=git' push\"",
+            "zsh -c '==git push'",
+        ] {
+            assert_eq!(strict.decide(&act("bash", cmd)), Decision::Deny, "{cmd} (allow-all + deny)");
+            assert_eq!(allow.decide(&act("bash", cmd)), Decision::Ask, "{cmd} (allow-all)");
+        }
+        // What the rules allow stays allowed under zsh.
+        for cmd in [
+            "zsh -c 'noglob git status'",
+            "zsh -c '=git status'",
+            "zsh -c \"emulate sh -c 'git status'\"",
+            "zsh -c 'emulate'",
+            "zsh -c 'setopt'",
+        ] {
+            assert_eq!(strict.decide(&act("bash", cmd)), Decision::Allow, "{cmd}");
+        }
+        // Other shells read these words as plain commands: unchanged.
+        for cmd in [
+            "noglob git push",
+            "nocorrect git push",
+            "=git push",
+            "bash -c 'noglob git push'",
+            "sh -c '=git push'",
+            "zsh -c \"bash -c 'noglob git push'\"",
+            "emulate sh -c 'git push'",
+            "setopt rc_quotes; git status",
+        ] {
+            assert_eq!(strict.decide(&act("bash", cmd)), Decision::Allow, "{cmd}");
+        }
     }
 }

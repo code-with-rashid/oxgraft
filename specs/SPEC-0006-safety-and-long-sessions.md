@@ -3065,3 +3065,18 @@ needs a working OS sandbox or an outer one it declares (AC435).
   before its first request, when the system prompt and tool definitions
   alone are at least half of the window, naming their largest parts as in
   AC438.
+- **AC441** (GRAFT-0117, iteration 945; clean-room from the behaviour of
+  Kilo Code's zsh grammar) A script run by zsh (`zsh -c SCRIPT`, also behind
+  wrappers such as `sudo zsh -c`) is read with zsh's own command words, so a
+  deny rule also covers the command behind them: the precommand modifiers
+  `noglob`, `nocorrect` and `-` (as well as `command`, `exec` and `builtin`)
+  run the rest of the line, a command word `=name` runs `name`, and
+  `emulate [-LR] [{+|-}o OPT]… [MODE] -c SCRIPT` runs SCRIPT as a script.
+  Forms that can't be read with confidence are uninspectable (denied when a
+  shell deny rule exists, else asked): `emulate` with arguments but no
+  readable `-c SCRIPT`, `setopt` or `unsetopt` with arguments, and a quoted
+  or doubled `=` command word. A script run by any other shell (`sh -c`,
+  `bash -c`, including one started from inside a zsh script) and the shell
+  tool's own lines keep reading these words as plain commands. The risk
+  rails also read a word starting with `=` followed by a name without the
+  `=` (`zsh -c '=rm -rf ~'`).

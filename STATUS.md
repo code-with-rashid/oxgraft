@@ -45,6 +45,13 @@ same on the base commit: `hooks_whose_scripts_changed_during_the_session_do_not_
 `a_writer_marks_the_scratchpad_as_the_users_workspace`; CI is the judge.
 The real-model run checklist is `docs/first-real-run.md`.
 
+**2026-12-22 (iteration 945).** Fixed a deny-rule bypass through zsh
+words: a script run by `zsh -c` now reads `noglob`, `nocorrect`, `-`,
+`=cmd` and `emulate … -c` as wrappers, and fails closed on other
+`emulate`/`setopt`/`unsetopt` (SPEC-0006 AC441). Open: other zsh-only
+syntax that changes parsing (`disable -r`, `zmodload`, global aliases) is
+not modelled; the rails' `=` reading is dialect-blind (a bash `=rm` asks).
+
 **Autopilot ended 2026-12-10 07:22 UTC (hourly scheduled task disabled).** The last night's work (iterations
 774–918): fifteen independent regression reviews with their fixes (strict
 hook scanning, the GRAFT-0215 git-rails trial), GRAFT-0214 gateway-token
