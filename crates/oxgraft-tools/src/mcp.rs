@@ -23,6 +23,75 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// the same treatment up to this generous, stated cap (SPEC-0005 AC73).
 const MAX_HTTP_REPLY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The largest message a stdio server may write (one line, newline not
+/// counted): the same limit as [`MAX_HTTP_REPLY_BYTES`], so both transports
+/// agree (SPEC-0002 AC140, after Kimi Code 2.10.2). The reader never buffers
+/// more than this; a server that goes over it (or never ends its line) fails
+/// the pending calls and is stopped.
+const MAX_STDIO_MESSAGE_BYTES: usize = MAX_HTTP_REPLY_BYTES as usize;
+
+/// What [`read_message`] read.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadMessage {
+    /// A line (newline included, if there was one) is in the buffer.
+    Line,
+    /// The server's output ended with nothing more to read.
+    End,
+    /// The line went over the limit; what was read of it is dropped.
+    TooLong,
+}
+
+/// Read one newline-ended message into `line` (cleared first), holding at
+/// most `max` bytes of it plus the newline at any time (SPEC-0002 AC140).
+fn read_message(reader: &mut impl BufRead, line: &mut Vec<u8>, max: usize) -> std::io::Result<ReadMessage> {
+    line.clear();
+    // A buffer grown for one large message is not kept for the next.
+    if line.capacity() > 1024 * 1024 {
+        *line = Vec::new();
+    }
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(if line.is_empty() { ReadMessage::End } else { ReadMessage::Line });
+        }
+        let (take, content, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, i, true),
+            None => (buf.len(), buf.len(), false),
+        };
+        if line.len() + content > max {
+            *line = Vec::new();
+            return Ok(ReadMessage::TooLong);
+        }
+        let need = line.len() + take;
+        if need > line.capacity() {
+            // Grow geometrically, but never past the limit (plus the newline).
+            let target = need.max(line.capacity() * 2).min(max + 1);
+            line.reserve_exact(target - line.len());
+        }
+        line.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        if done {
+            return Ok(ReadMessage::Line);
+        }
+    }
+}
+
+/// `bytes` as people read a limit: whole MiB or KiB when exact.
+fn size_text(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes >= 1024 && bytes.is_multiple_of(1024) {
+        format!("{} KiB", bytes / 1024)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
 /// The `data` of each event in a server-sent-event body (SPEC-0005 AC72). Lines
 /// may end in CRLF, LF or CR; an empty line ends an event; several `data:` lines
 /// are joined with `\n`; events without data are skipped. A last event with no
@@ -521,7 +590,7 @@ impl Client {
     pub fn spawn(name: &str, config: &ServerConfig, cwd: &std::path::Path) -> Result<Arc<Self>, String> {
         let parent = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
         let env = server_env(&config.env, &config.env_vars, parent);
-        Self::spawn_with(name, config, std::ffi::OsStr::new(&config.command), env, cwd)
+        Self::spawn_with(name, config, std::ffi::OsStr::new(&config.command), env, cwd, MAX_STDIO_MESSAGE_BYTES)
     }
 
     /// Start a stdio server from the user config for an untrusted workspace
@@ -547,7 +616,7 @@ impl Client {
         let path = env.iter().find(|(k, _)| is_path(k)).map(|(_, v)| std::ffi::OsString::from(v));
         let program = crate::lsp::resolve_program(&config.command, workspace, path.as_deref())
             .map_err(|e| format!("MCP server `{name}`: {e}"))?;
-        Self::spawn_with(name, config, program.as_os_str(), env, start_in)
+        Self::spawn_with(name, config, program.as_os_str(), env, start_in, MAX_STDIO_MESSAGE_BYTES)
     }
 
     fn spawn_with(
@@ -556,6 +625,7 @@ impl Client {
         program: &std::ffi::OsStr,
         env: Vec<(String, String)>,
         cwd: &std::path::Path,
+        max_message: usize,
     ) -> Result<Arc<Self>, String> {
         let mut cmd = Command::new(program);
         cmd.args(&config.args)
@@ -610,13 +680,24 @@ impl Client {
             // Raw lines, not `lines()`: one line that isn't UTF-8 (a stray Latin-1
             // log line) is skipped like any other non-JSON line instead of ending
             // the reader (review fix, SPEC-0005 AC71). Only EOF or an I/O error stops it.
+            // Each message is bounded (SPEC-0002 AC140): one over the limit,
+            // or output that never ends its line, ends the reader.
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
+            let mut why = STOPPED.to_string();
+            let mut too_long = false;
             loop {
-                line.clear();
-                match reader.read_until(b'\n', &mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                match read_message(&mut reader, &mut line, max_message) {
+                    Ok(ReadMessage::Line) => {}
+                    Ok(ReadMessage::End) | Err(_) => break,
+                    Ok(ReadMessage::TooLong) => {
+                        why = format!(
+                            "a message is over the {} limit for MCP messages over stdio; the server was stopped",
+                            size_text(max_message)
+                        );
+                        too_long = true;
+                        break;
+                    }
                 }
                 let Ok(msg) = serde_json::from_slice::<Value>(&line) else { continue };
                 let id = msg.get("id").and_then(Value::as_u64);
@@ -641,11 +722,18 @@ impl Client {
             }
             // The server exited or closed its output: fail everything still waiting,
             // and (through `closed`) every later call at once.
+            drop(reader);
             closed.store(true, Ordering::SeqCst);
             if let Ok(mut p) = pending.lock() {
                 for (_, tx) in p.drain() {
-                    let _ = tx.send(Err(Reply::Own(STOPPED.into())));
+                    let _ = tx.send(Err(Reply::Own(why.clone())));
                 }
+            }
+            // A server over the limit can't be read any further: stop it as
+            // any other (stdin EOF, then TERM, then KILL to its group), so it
+            // can't keep streaming (SPEC-0002 AC140).
+            if too_long && let Some(client) = weak.upgrade() {
+                client.begin_stop();
             }
         });
         #[cfg(unix)]
@@ -1501,6 +1589,77 @@ for line in sys.stdin.buffer:
             ..Default::default()
         };
         Client::spawn(name, &cfg, dir).unwrap()
+    }
+
+    // SPEC-0002 AC140: messages are read whole up to the limit; a longer
+    // one, or output with no newline at all, is cut off at the limit: the
+    // reader never takes in or holds more than the limit plus one buffer.
+    #[test]
+    fn stdio_messages_are_bounded_while_read() {
+        struct Counting<R>(R, usize);
+        impl<R: std::io::Read> std::io::Read for Counting<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let max = 64 * 1024;
+        // Endless output with no newline.
+        let mut reader = BufReader::with_capacity(8 * 1024, Counting(std::io::repeat(b'x'), 0));
+        let mut line = Vec::new();
+        assert_eq!(read_message(&mut reader, &mut line, max).unwrap(), ReadMessage::TooLong);
+        assert!(reader.get_ref().1 <= max + 8 * 1024, "read {} bytes", reader.get_ref().1);
+        assert!(line.capacity() <= max + 1, "held {} bytes", line.capacity());
+        // Exactly the limit, then one byte over, then the end.
+        let mut data = vec![b'a'; max];
+        data.push(b'\n');
+        data.extend(vec![b'b'; max + 1]);
+        data.extend(b"\n{}");
+        let mut reader = BufReader::with_capacity(8 * 1024, &data[..]);
+        assert_eq!(read_message(&mut reader, &mut line, max).unwrap(), ReadMessage::Line);
+        assert_eq!(line.len(), max + 1);
+        assert!(line.capacity() <= max + 1);
+        assert_eq!(read_message(&mut reader, &mut line, max).unwrap(), ReadMessage::TooLong);
+        assert_eq!(size_text(max), "64 KiB");
+        assert_eq!(size_text(MAX_STDIO_MESSAGE_BYTES), "64 MiB");
+        assert_eq!(MAX_STDIO_MESSAGE_BYTES as u64, MAX_HTTP_REPLY_BYTES);
+    }
+
+    // SPEC-0002 AC140: a stdio server that writes more than the limit with
+    // no newline fails the pending call with an error naming the server and
+    // the limit, is stopped (its group too), and later calls fail at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stdio_server_over_the_message_limit_fails_the_call_and_is_stopped() {
+        let dir = python_server(
+            "overlong",
+            "    import subprocess\n    h = subprocess.Popen([\"sleep\", \"300\"])\n    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), \"helper\"), \"w\").write(str(h.pid))\n    try:\n        out.write(b\"x\" * (1024 * 1024)); out.flush()\n    except BrokenPipeError:\n        pass\n    time.sleep(300)",
+        );
+        let cfg = ServerConfig {
+            command: "python3".into(),
+            args: vec![dir.join("srv.py").to_string_lossy().into()],
+            ..Default::default()
+        };
+        let parent = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+        let env = server_env(&cfg.env, &cfg.env_vars, parent);
+        let client = Client::spawn_with("big", &cfg, std::ffi::OsStr::new(&cfg.command), env, &dir, 64 * 1024).unwrap();
+        let pid: u32 = {
+            let Transport::Stdio { child, .. } = &client.transport else { unreachable!() };
+            child.lock().unwrap().as_ref().unwrap().id()
+        };
+        let started = std::time::Instant::now();
+        let err =
+            client.call("tools/call", json!({"name": "t", "arguments": {}}), Duration::from_secs(30)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(err.message.contains("MCP server `big`") && err.message.contains("64 KiB limit"), "{err:?}");
+        let helper: u32 = std::fs::read_to_string(dir.join("helper")).unwrap().parse().unwrap();
+        assert!(stops(pid), "the server kept running");
+        assert!(stops(helper), "the server's helper kept running");
+        let again = client.call("tools/call", json!({"name": "t"}), Duration::from_secs(30)).unwrap_err();
+        assert!(again.message.contains("stopped"), "{again:?}");
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // SPEC-0005 AC71: a line that is not UTF-8 is skipped like any other line

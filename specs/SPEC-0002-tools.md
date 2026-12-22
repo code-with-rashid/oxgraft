@@ -594,3 +594,14 @@ tools beat many overlapping ones) that is safe by default.
   `tree -RH .`): each of these writes a file or runs a program, so it asks.
   `sort -u`, `sort -rn` and `tree -L 2` stay inert. Learned from letta-code
   v0.34.111, which fixed the same gaps in its read-only list.
+- **AC140** (review fix, iteration 946; after Kimi Code 2.10.2, clean-room)
+  Each message a stdio MCP server writes (one line, newline not counted) is
+  bounded by the same limit as an HTTP reply (64 MiB). The reader never
+  holds more than the limit of one message: a message over it, or output
+  that never ends its line, fails every pending request with Oxgraft's own
+  error (``MCP server `x`: tools/call: a message is over the 64 MiB limit
+  for MCP messages over stdio; the server was stopped``), later calls fail
+  at once as for any stopped server, and the server is stopped as in
+  AC132-AC136 (stdin EOF, then `SIGTERM`, then `SIGKILL` to its group), so
+  it cannot keep streaming. Messages up to the limit are unchanged. A stdio
+  server's stderr is not read (it goes to the null device).
